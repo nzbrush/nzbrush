@@ -489,9 +489,13 @@ impl FileAssembler {
             file.set_len(total_size)?;
         }
 
-        // Verify whole-file CRC32 if declared in yEnc
+        // Verify whole-file CRC32 if declared in yEnc — combine per-segment CRC32s mathematically
+        // with ZERO disk re-read whenever verified segments partition [0, total_size) cleanly!
         let computed_crc32 = if self.declared_file_crc32.is_some() {
-            let crc = compute_file_crc32(&self.path, &self.metrics)?;
+            let crc = match self.try_combine_segment_crc32(total_size) {
+                Some(combined) => combined,
+                None => compute_file_crc32(&self.path, &self.metrics)?,
+            };
             if let Some(expected) = self.declared_file_crc32 {
                 if crc != expected {
                     return Err(NzbError::Integrity(format!(
@@ -572,6 +576,88 @@ impl FileAssembler {
             kept_segments: kept,
             invalidated_segments: invalidated,
         })
+    }
+
+    /// Combine verified segment CRC32s via GF(2) CRC32-combine so whole-file CRC32 verification
+    /// requires ZERO disk re-reads when segments partition `[0, total_size)` contiguously.
+    fn try_combine_segment_crc32(&self, total_size: u64) -> Option<u32> {
+        let mut by_off: Vec<&VerifiedSegmentRecord> = self.verified_segments.values().collect();
+        by_off.sort_by_key(|s| s.offset);
+        let mut cursor = 0u64;
+        let mut combined_crc = 0u32;
+        for seg in by_off {
+            if seg.offset != cursor {
+                return None;
+            }
+            if cursor == 0 {
+                combined_crc = seg.crc32;
+            } else {
+                combined_crc = crc32_combine(combined_crc, seg.crc32, seg.len);
+            }
+            cursor += seg.len;
+        }
+        if cursor == total_size {
+            Some(combined_crc)
+        } else {
+            None
+        }
+    }
+}
+
+/// Mathematical GF(2) CRC32-combine (IEEE 802.3 polynomial 0xEDB88320):
+/// Given `crc1 = crc32(A)` and `crc2 = crc32(B)` with `len2 = B.len()`, returns `crc32(A || B)`.
+pub fn crc32_combine(mut crc1: u32, crc2: u32, mut len2: u64) -> u32 {
+    if len2 == 0 {
+        return crc1;
+    }
+    let mut odd = [0u32; 32];
+    let mut even = [0u32; 32];
+    odd[0] = 0xEDB8_8320;
+    let mut row = 1u32;
+    for item in odd.iter_mut().skip(1) {
+        *item = row;
+        row <<= 1;
+    }
+    gf2_matrix_square(&mut even, &odd);
+    gf2_matrix_square(&mut odd, &even);
+
+    loop {
+        gf2_matrix_square(&mut even, &odd);
+        if (len2 & 1) != 0 {
+            crc1 = gf2_matrix_times(&even, crc1);
+        }
+        len2 >>= 1;
+        if len2 == 0 {
+            break;
+        }
+        gf2_matrix_square(&mut odd, &even);
+        if (len2 & 1) != 0 {
+            crc1 = gf2_matrix_times(&odd, crc1);
+        }
+        len2 >>= 1;
+        if len2 == 0 {
+            break;
+        }
+    }
+    crc1 ^ crc2
+}
+
+fn gf2_matrix_times(mat: &[u32; 32], mut vec: u32) -> u32 {
+    let mut sum = 0u32;
+    let mut idx = 0usize;
+    while vec != 0 {
+        if (vec & 1) != 0 {
+            sum ^= mat[idx];
+        }
+        vec >>= 1;
+        idx += 1;
+    }
+    sum
+}
+
+fn gf2_matrix_square(square: &mut [u32; 32], mat: &[u32; 32]) {
+    for n in 0..32 {
+        square[n] = gf2_matrix_times(mat, mat[n]);
     }
 }
 

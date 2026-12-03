@@ -444,6 +444,20 @@ impl NotifyEvent {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SmtpTlsMode {
+    Plain,
+    StartTls,
+    ImplicitTls,
+}
+
+impl Default for SmtpTlsMode {
+    fn default() -> Self {
+        Self::Plain
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum NotificationChannelKind {
@@ -455,11 +469,18 @@ pub enum NotificationChannelKind {
         from: String,
         to: Vec<String>,
         template: Option<String>,
+        #[serde(default)]
+        tls_mode: SmtpTlsMode,
+        #[serde(default)]
+        custom_ca_pem: Option<String>,
     },
     Webhook {
         url: String,
         #[serde(default)]
         headers: HashMap<String, String>,
+    },
+    Apprise {
+        urls: Vec<String>,
     },
     Script {
         script_name: String,
@@ -636,6 +657,11 @@ pub struct Config {
     pub watch_dir_scan_secs: u64,
     #[serde(default = "default_rss_interval")]
     pub rss_rate_mins: u64,
+    /// Optional sub-minute RSS poll interval override in seconds (takes precedence over rss_rate_mins if set).
+    #[serde(default)]
+    pub rss_rate_secs: Option<u64>,
+    #[serde(default = "default_schedule_poll_ms")]
+    pub schedule_poll_ms: u64,
     #[serde(default)]
     pub min_free_space_bytes: u64,
 
@@ -755,6 +781,8 @@ impl Config {
             disconnect_on_empty_queue: true,
             watch_dir_scan_secs: default_watch_interval(),
             rss_rate_mins: default_rss_interval(),
+            rss_rate_secs: None,
+            schedule_poll_ms: default_schedule_poll_ms(),
             min_free_space_bytes: 0,
             default_pp: PostProcessLevel::Delete,
             par2_streaming_verify: true,
@@ -888,6 +916,9 @@ fn default_watch_interval() -> u64 {
 }
 fn default_rss_interval() -> u64 {
     60
+}
+fn default_schedule_poll_ms() -> u64 {
+    1000
 }
 fn default_par2_threads() -> usize {
     4

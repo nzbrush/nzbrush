@@ -324,6 +324,7 @@ impl StateStore {
             CREATE TABLE IF NOT EXISTS job_files (
                 nzo_id TEXT NOT NULL,
                 file_index INTEGER NOT NULL,
+                file_order INTEGER NOT NULL DEFAULT 0,
                 filename TEXT NOT NULL,
                 subject TEXT NOT NULL,
                 poster TEXT NOT NULL,
@@ -491,9 +492,9 @@ impl StateStore {
             tx.execute(
                 r#"
                 INSERT INTO job_files (
-                    nzo_id, file_index, filename, subject, poster, post_date,
+                    nzo_id, file_index, file_order, filename, subject, poster, post_date,
                     declared_bytes, groups_json, is_par2, is_par2_recovery
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                ) VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
                 "#,
                 params![
                     job.nzo_id,
@@ -642,7 +643,7 @@ impl StateStore {
                 "SELECT nzo_id, file_index, filename, subject, poster, post_date, declared_bytes,
                         actual_total_size, declared_crc32, groups_json, is_par2, is_par2_recovery,
                         completed, deleted
-                 FROM job_files WHERE nzo_id = ?1 ORDER BY file_index ASC",
+                 FROM job_files WHERE nzo_id = ?1 ORDER BY file_order ASC, file_index ASC",
             )
             .map_err(|e| NzbError::Database(e.to_string()))?;
         let rows = stmt
@@ -710,6 +711,98 @@ impl StateStore {
         )
         .map_err(|e| NzbError::Database(e.to_string()))?;
         Ok(())
+    }
+
+    /// Reorder files inside a job (`move_nzf_bulk` API support).
+    pub fn reorder_job_files(
+        &self,
+        nzo_id: &str,
+        selected_indices: &[usize],
+        target_pos: usize,
+    ) -> Result<bool> {
+        let files = self.get_job_files(nzo_id)?;
+        let active: Vec<usize> = files
+            .into_iter()
+            .filter(|f| !f.deleted)
+            .map(|f| f.file_index)
+            .collect();
+        if active.is_empty() || selected_indices.is_empty() {
+            return Ok(false);
+        }
+        let sel_set: std::collections::HashSet<usize> = selected_indices.iter().copied().collect();
+        let mut moving: Vec<usize> = active
+            .iter()
+            .copied()
+            .filter(|idx| sel_set.contains(idx))
+            .collect();
+        if moving.is_empty() {
+            return Ok(false);
+        }
+        let mut remaining: Vec<usize> = active
+            .into_iter()
+            .filter(|idx| !sel_set.contains(idx))
+            .collect();
+        let insert_at = target_pos.min(remaining.len());
+        let mut new_order = Vec::with_capacity(remaining.len() + moving.len());
+        new_order.extend_from_slice(&remaining[..insert_at]);
+        new_order.append(&mut moving);
+        new_order.extend_from_slice(&remaining.split_off(insert_at));
+
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction()
+            .map_err(|e| NzbError::Database(e.to_string()))?;
+        for (ord, fidx) in new_order.into_iter().enumerate() {
+            tx.execute(
+                "UPDATE job_files SET file_order = ?3 WHERE nzo_id = ?1 AND file_index = ?2",
+                params![nzo_id, fidx as i64, ord as i64],
+            )
+            .map_err(|e| NzbError::Database(e.to_string()))?;
+        }
+        tx.commit().map_err(|e| NzbError::Database(e.to_string()))?;
+        Ok(true)
+    }
+
+    /// Sort active jobs by `name`, `size`, `avg_age`/`age`, `priority`, or `cat` and persist `queue_order`.
+    pub fn sort_active_jobs(&self, sort_by: &str, ascending: bool) -> Result<bool> {
+        let mut jobs = self.list_active_jobs()?;
+        if jobs.is_empty() {
+            return Ok(true);
+        }
+        jobs.sort_by(|a, b| {
+            let ord = match sort_by.to_ascii_lowercase().as_str() {
+                "name" | "filename" => a
+                    .name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase()),
+                "size" | "bytes" => a.bytes_total.cmp(&b.bytes_total),
+                "avg_age" | "age" | "date" => a.post_date.unwrap_or(0).cmp(&b.post_date.unwrap_or(0)),
+                "cat" | "category" => a
+                    .category
+                    .to_ascii_lowercase()
+                    .cmp(&b.category.to_ascii_lowercase()),
+                "priority" => a.priority.cmp(&b.priority),
+                _ => a.queue_order.cmp(&b.queue_order),
+            };
+            if ascending {
+                ord
+            } else {
+                ord.reverse()
+            }
+        });
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction()
+            .map_err(|e| NzbError::Database(e.to_string()))?;
+        for (idx, job) in jobs.iter().enumerate() {
+            tx.execute(
+                "UPDATE jobs SET queue_order = ?2 WHERE nzo_id = ?1",
+                params![job.nzo_id, (idx + 1) as i64],
+            )
+            .map_err(|e| NzbError::Database(e.to_string()))?;
+        }
+        tx.commit().map_err(|e| NzbError::Database(e.to_string()))?;
+        Ok(true)
     }
 
     pub fn get_file_segments(&self, nzo_id: &str, file_index: usize) -> Result<Vec<JobSegmentRecord>> {

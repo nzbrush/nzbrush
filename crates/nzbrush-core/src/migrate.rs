@@ -1,7 +1,10 @@
 use crate::config::{
-    CategoryConfig, Config, PostProcessLevel, Priority, ServerConfig, TlsVerifyLevel,
+    CategoryConfig, Config, NotificationChannel, NotificationChannelKind, NotifyEvent,
+    PostProcessLevel, Priority, RssFeedConfig, RssFilterAction, RssFilterRule, ScheduleAction,
+    ScheduleItem, ServerConfig, SmtpTlsMode, TlsVerifyLevel,
 };
 use crate::error::Result;
+use crate::state::{HistoryRecord, StateStore};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -11,19 +14,26 @@ use std::path::PathBuf;
 pub struct MigrationReport {
     pub imported_servers: Vec<String>,
     pub imported_categories: Vec<String>,
+    pub imported_rss_feeds: Vec<String>,
+    pub imported_schedules: usize,
+    pub imported_notifications: Vec<String>,
     pub imported_keys: Vec<String>,
     pub redacted_secrets_count: usize,
     pub warnings: Vec<String>,
 }
 
 /// Import a legacy nested INI configuration text into a NZBrush `Config`.
-/// Covers `[misc]`, `[servers]`, `[categories]`, proxy, paths, and API keys.
+/// Covers `[misc]`, `[servers]`, `[categories]`, `[rss]`, `[schedules]`, notifications
+/// (`[email]`/`[apprise]`/`[nscript]`/`[ncenter]`), proxy, paths, and API keys.
 /// Secrets are never emitted in the returned `MigrationReport`.
 pub fn import_legacy_ini(ini_text: &str, base_dir: PathBuf) -> Result<(Config, MigrationReport)> {
     let mut cfg = Config::with_base_dir(&base_dir);
     let mut report = MigrationReport {
         imported_servers: Vec::new(),
         imported_categories: Vec::new(),
+        imported_rss_feeds: Vec::new(),
+        imported_schedules: 0,
+        imported_notifications: Vec::new(),
         imported_keys: Vec::new(),
         redacted_secrets_count: 0,
         warnings: Vec::new(),
@@ -35,6 +45,12 @@ pub fn import_legacy_ini(ini_text: &str, base_dir: PathBuf) -> Result<(Config, M
     let mut misc: HashMap<String, String> = HashMap::new();
     let mut servers: HashMap<String, HashMap<String, String>> = HashMap::new();
     let mut categories: HashMap<String, HashMap<String, String>> = HashMap::new();
+    let mut rss_feeds: HashMap<String, HashMap<String, String>> = HashMap::new();
+    let mut rss_filters: HashMap<String, Vec<String>> = HashMap::new();
+    let mut apprise: HashMap<String, String> = HashMap::new();
+    let mut nscript: HashMap<String, String> = HashMap::new();
+    let mut ncenter: HashMap<String, String> = HashMap::new();
+    let mut schedule_lines: Vec<String> = Vec::new();
 
     for raw_line in ini_text.lines() {
         let line = raw_line.trim();
@@ -55,7 +71,16 @@ pub fn import_legacy_ini(ini_text: &str, base_dir: PathBuf) -> Result<(Config, M
             let val = v.trim().trim_matches('"').to_string();
             match section.as_str() {
                 "misc" => {
-                    misc.insert(key, val);
+                    if key == "schedules" && !val.is_empty() {
+                        for item in val.split(',') {
+                            let t = item.trim().trim_matches('"').trim_matches('\'');
+                            if !t.is_empty() {
+                                schedule_lines.push(t.to_string());
+                            }
+                        }
+                    } else {
+                        misc.insert(key, val);
+                    }
                 }
                 "servers" if !subsection.is_empty() => {
                     servers.entry(subsection.clone()).or_default().insert(key, val);
@@ -65,6 +90,30 @@ pub fn import_legacy_ini(ini_text: &str, base_dir: PathBuf) -> Result<(Config, M
                         .entry(subsection.clone())
                         .or_default()
                         .insert(key, val);
+                }
+                "rss" if !subsection.is_empty() => {
+                    if key.starts_with("filter") {
+                        rss_filters.entry(subsection.clone()).or_default().push(val);
+                    } else {
+                        rss_feeds
+                            .entry(subsection.clone())
+                            .or_default()
+                            .insert(key, val);
+                    }
+                }
+                "schedules" => {
+                    if !val.is_empty() {
+                        schedule_lines.push(val);
+                    }
+                }
+                "apprise" => {
+                    apprise.insert(key, val);
+                }
+                "nscript" => {
+                    nscript.insert(key, val);
+                }
+                "ncenter" => {
+                    ncenter.insert(key, val);
                 }
                 _ => {}
             }
@@ -119,6 +168,124 @@ pub fn import_legacy_ini(ini_text: &str, base_dir: PathBuf) -> Result<(Config, M
         cfg.allow_incomplete_nzb = parse_ini_bool(v);
         report.imported_keys.push("allow_incomplete_nzb".into());
     }
+    if let Some(v) = misc.get("rss_rate").and_then(|s| s.parse::<u64>().ok()) {
+        cfg.rss_rate_mins = v.max(1);
+        report.imported_keys.push("rss_rate_mins".into());
+    }
+
+    // Apply email notification settings from [misc]
+    if misc.get("email_endjob").map(|v| v != "0").unwrap_or(false)
+        || misc.get("email_server").map(|s| !s.is_empty()).unwrap_or(false)
+    {
+        if let Some(srv) = misc.get("email_server").filter(|s| !s.is_empty()) {
+            let (host, port) = srv
+                .rsplit_once(':')
+                .and_then(|(h, p)| p.parse::<u16>().ok().map(|pn| (h.to_string(), pn)))
+                .unwrap_or_else(|| (srv.clone(), 587));
+            let pw = misc.get("email_pwd").cloned().unwrap_or_default();
+            if !pw.is_empty() {
+                report.redacted_secrets_count += 1;
+            }
+            let to: Vec<String> = misc
+                .get("email_to")
+                .map(|s| {
+                    s.split(',')
+                        .map(|x| x.trim().to_string())
+                        .filter(|x| !x.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let tls_mode = if port == 465 {
+                SmtpTlsMode::ImplicitTls
+            } else if port == 587 {
+                SmtpTlsMode::StartTls
+            } else {
+                SmtpTlsMode::Plain
+            };
+            cfg.notifications.push(NotificationChannel {
+                name: "email".into(),
+                enabled: true,
+                kind: NotificationChannelKind::Smtp {
+                    host,
+                    port,
+                    username: misc.get("email_account").cloned().unwrap_or_default(),
+                    password: pw,
+                    from: misc.get("email_from").cloned().unwrap_or_default(),
+                    to,
+                    template: None,
+                    tls_mode,
+                    custom_ca_pem: None,
+                },
+                events: vec![NotifyEvent::Complete, NotifyEvent::Failed],
+                categories: vec![],
+            });
+            report.imported_notifications.push("email".into());
+        }
+    }
+
+    // Apply [apprise]
+    if apprise
+        .get("apprise_enable")
+        .map(|v| parse_ini_bool(v))
+        .unwrap_or(false)
+    {
+        let urls: Vec<String> = apprise
+            .get("apprise_urls")
+            .map(|s| {
+                s.split(',')
+                    .map(|u| u.trim().to_string())
+                    .filter(|u| !u.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !urls.is_empty() {
+            report.redacted_secrets_count += urls.len();
+            cfg.notifications.push(NotificationChannel {
+                name: "apprise".into(),
+                enabled: true,
+                kind: NotificationChannelKind::Apprise { urls },
+                events: vec![],
+                categories: vec![],
+            });
+            report.imported_notifications.push("apprise".into());
+        }
+    }
+
+    // Apply [nscript]
+    if nscript
+        .get("nscript_enable")
+        .map(|v| parse_ini_bool(v))
+        .unwrap_or(false)
+    {
+        if let Some(sc) = nscript.get("nscript_script").filter(|s| !s.is_empty() && *s != "None") {
+            cfg.notifications.push(NotificationChannel {
+                name: "nscript".into(),
+                enabled: true,
+                kind: NotificationChannelKind::Script {
+                    script_name: sc.clone(),
+                },
+                events: vec![],
+                categories: vec![],
+            });
+            report.imported_notifications.push("nscript".into());
+        }
+    }
+
+    // Apply [ncenter]
+    if ncenter
+        .get("ncenter_enable")
+        .map(|v| parse_ini_bool(v))
+        .unwrap_or(false)
+    {
+        cfg.notifications.push(NotificationChannel {
+            name: "desktop".into(),
+            enabled: true,
+            kind: NotificationChannelKind::Desktop,
+            events: vec![],
+            categories: vec![],
+        });
+        report.imported_notifications.push("desktop".into());
+    }
 
     // Apply [servers]
     let mut server_names: Vec<String> = servers.keys().cloned().collect();
@@ -150,6 +317,7 @@ pub fn import_legacy_ini(ini_text: &str, base_dir: PathBuf) -> Result<(Config, M
                 Some(3) => TlsVerifyLevel::Strict,
                 _ => TlsVerifyLevel::Medium,
             },
+            ssl_ciphers: map.get("ssl_ciphers").cloned().unwrap_or_default(),
             retention_days: map
                 .get("retention")
                 .and_then(|s| s.parse().ok())
@@ -172,6 +340,10 @@ pub fn import_legacy_ini(ini_text: &str, base_dir: PathBuf) -> Result<(Config, M
                 .map(|v| parse_ini_bool(v))
                 .unwrap_or(false),
             notes: map.get("notes").cloned().unwrap_or_default(),
+            expire_date: map
+                .get("expire_date")
+                .cloned()
+                .filter(|s| !s.is_empty()),
             ..ServerConfig::default()
         };
         if !sc.password.is_empty() {
@@ -204,6 +376,7 @@ pub fn import_legacy_ini(ini_text: &str, base_dir: PathBuf) -> Result<(Config, M
                 .and_then(Priority::from_i32);
             let groups = map
                 .get("newzbin")
+                .or_else(|| map.get("groups"))
                 .map(|s| {
                     s.split(',')
                         .map(|g| g.trim().to_string())
@@ -224,9 +397,161 @@ pub fn import_legacy_ini(ini_text: &str, base_dir: PathBuf) -> Result<(Config, M
         }
     }
 
+    // Apply [rss]
+    let mut feed_names: Vec<String> = rss_feeds.keys().cloned().collect();
+    feed_names.sort();
+    for fname in feed_names {
+        let map = &rss_feeds[&fname];
+        let uri = map.get("uri").cloned().unwrap_or_default();
+        if uri.is_empty() {
+            report
+                .warnings
+                .push(format!("RSS feed '{fname}' missing URI; skipped"));
+            continue;
+        }
+        let mut filters = Vec::new();
+        if let Some(flines) = rss_filters.get(&fname) {
+            for fl in flines {
+                if let Some(rule) = parse_legacy_rss_filter(fl) {
+                    filters.push(rule);
+                }
+            }
+        }
+        cfg.rss_feeds.push(RssFeedConfig {
+            name: fname.clone(),
+            uri,
+            enabled: map.get("enable").map(|v| parse_ini_bool(v)).unwrap_or(true),
+            category: map.get("cat").cloned().filter(|s| !s.is_empty() && s != "*"),
+            pp: map
+                .get("pp")
+                .and_then(|s| s.parse::<i32>().ok())
+                .and_then(PostProcessLevel::from_i32),
+            script: map
+                .get("script")
+                .cloned()
+                .filter(|s| !s.is_empty() && s != "Default"),
+            priority: map
+                .get("priority")
+                .and_then(|s| s.parse::<i32>().ok())
+                .and_then(Priority::from_i32),
+            filters,
+            is_cart: map.get("cart").map(|v| parse_ini_bool(v)).unwrap_or(false),
+            allow_duplicates: map
+                .get("allow_duplicates")
+                .map(|v| parse_ini_bool(v))
+                .unwrap_or(false),
+        });
+        report.imported_rss_feeds.push(fname);
+    }
+
+    // Apply schedules (`minute hour days action [arg]`)
+    for (idx, sline) in schedule_lines.iter().enumerate() {
+        if let Some(item) = parse_legacy_schedule(idx, sline) {
+            cfg.schedules.push(item);
+            report.imported_schedules += 1;
+        } else {
+            report
+                .warnings
+                .push(format!("Unrecognized schedule entry: '{sline}'"));
+        }
+    }
+
     Ok((cfg, report))
+}
+
+/// Import exported history JSON records into a `StateStore`.
+pub fn import_legacy_history_json(store: &StateStore, json_text: &str) -> Result<usize> {
+    let records: Vec<HistoryRecord> = serde_json::from_str(json_text)
+        .map_err(|e| crate::error::NzbError::Parse(format!("Invalid history JSON: {e}")))?;
+    let mut count = 0usize;
+    for rec in records {
+        store.upsert_history(&rec)?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+fn parse_legacy_rss_filter(line: &str) -> Option<RssFilterRule> {
+    // Format: `cat, pp, script, action, pattern, priority, enabled` (comma-separated)
+    let parts: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
+    if parts.len() < 5 {
+        return None;
+    }
+    let action = match parts[3].to_ascii_uppercase().as_str() {
+        "A" | "ACCEPT" => RssFilterAction::Accept,
+        "R" | "REJECT" => RssFilterAction::Reject,
+        "M" | "REQUIRES" => RssFilterAction::Requires,
+        "C" | "REQUIRESCAT" => RssFilterAction::RequiresCat,
+        ">" | "MINSIZE" => RssFilterAction::MinSize,
+        "<" | "MAXSIZE" => RssFilterAction::MaxSize,
+        "F" | "FROM" => RssFilterAction::FromSeasonEpisode,
+        _ => return None,
+    };
+    Some(RssFilterRule {
+        action,
+        pattern: parts[4].to_string(),
+        category: (!parts[0].is_empty() && parts[0] != "*").then(|| parts[0].to_string()),
+        pp: parts[1].parse::<i32>().ok().and_then(PostProcessLevel::from_i32),
+        script: (!parts[2].is_empty() && parts[2] != "Default").then(|| parts[2].to_string()),
+        priority: parts
+            .get(5)
+            .and_then(|s| s.parse::<i32>().ok())
+            .and_then(Priority::from_i32),
+        enabled: parts.get(6).map(|s| parse_ini_bool(s)).unwrap_or(true),
+    })
+}
+
+fn parse_legacy_schedule(idx: usize, line: &str) -> Option<ScheduleItem> {
+    // Format: `minute hour days action [arg]` e.g. `0 23 * speedlimit 1048576` or `30 8 12345 pause`
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    if parts.len() < 4 {
+        return None;
+    }
+    let minute: u8 = parts[0].parse().ok()?;
+    let hour: u8 = parts[1].parse().ok()?;
+    let days: Vec<u8> = if parts[2] == "*" {
+        Vec::new()
+    } else {
+        parts[2]
+            .chars()
+            .filter_map(|c| c.to_digit(10).map(|d| d as u8))
+            .filter(|&d| (1..=7).contains(&d))
+            .collect()
+    };
+    let arg = parts.get(4).copied().unwrap_or("");
+    let action = match parts[3].to_ascii_lowercase().as_str() {
+        "pause" => ScheduleAction::PauseDownload,
+        "resume" => ScheduleAction::ResumeDownload,
+        "pause_post" => ScheduleAction::PausePostProc,
+        "resume_post" => ScheduleAction::ResumePostProc,
+        "speedlimit" => ScheduleAction::SpeedLimit {
+            bps: arg.parse::<u64>().unwrap_or(0),
+        },
+        "enable_server" => ScheduleAction::EnableServer {
+            server: arg.to_string(),
+        },
+        "disable_server" => ScheduleAction::DisableServer {
+            server: arg.to_string(),
+        },
+        "scan_folder" => ScheduleAction::ScanWatchDir,
+        "rss_scan" => ScheduleAction::ReadRss,
+        "backup" => ScheduleAction::Backup,
+        "purge_history" => ScheduleAction::PurgeHistory,
+        "reset_quota" => ScheduleAction::ResetQuota,
+        _ => return None,
+    };
+    Some(ScheduleItem {
+        id: format!("migrated_{idx}"),
+        enabled: true,
+        days,
+        hour,
+        minute,
+        priority: idx as i32,
+        action,
+    })
 }
 
 fn parse_ini_bool(s: &str) -> bool {
     matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
 }
+

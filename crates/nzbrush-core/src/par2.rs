@@ -593,6 +593,19 @@ pub fn repair_par2_set(
     verify: &Par2VerifyReport,
     in_place: bool,
 ) -> Result<Par2RepairReport> {
+    repair_par2_set_with_limits(set, work_dir, verify, in_place, 4, 256)
+}
+
+/// Repair damaged or missing slices in a PAR2 set honoring configured `max_threads`
+/// and `max_memory_mb` stripe bounds.
+pub fn repair_par2_set_with_limits(
+    set: &Par2Set,
+    work_dir: &Path,
+    verify: &Par2VerifyReport,
+    in_place: bool,
+    max_threads: usize,
+    max_memory_mb: usize,
+) -> Result<Par2RepairReport> {
     if !verify.needs_repair {
         return Ok(Par2RepairReport {
             set_id: set.set_id_hex(),
@@ -610,7 +623,9 @@ pub fn repair_par2_set(
     }
 
     let slice_size = set.slice_size as usize;
-    // Build flat global slice map: global_idx -> (file_idx, local_slice_idx, is_valid)
+    let threads = max_threads.max(1);
+    let mem_budget = (max_memory_mb.max(1)) * 1024 * 1024;
+
     struct GlobalSlice {
         filename: String,
         file_len: u64,
@@ -654,7 +669,6 @@ pub fn repair_par2_set(
         .collect();
     let m = missing_indices.len();
 
-    // Select first `m` recovery slices
     let chosen_recovery: Vec<(u32, &Vec<u8>)> = set
         .recovery_slices
         .iter()
@@ -670,8 +684,7 @@ pub fn repair_par2_set(
         )));
     }
 
-    // Build m x m Vandermonde matrix A[r][c] = constants[missing[c]] ^ exponent[r]
-    // and invert A over GF(2^16) using Gauss-Jordan elimination.
+    // Build & invert m x m Vandermonde matrix over GF(2^16)
     let mut mat = vec![vec![0u16; 2 * m]; m];
     for r in 0..m {
         let exp = chosen_recovery[r].0;
@@ -703,83 +716,139 @@ pub fn repair_par2_set(
         }
     }
 
-    // Compute RHS[r] = RecoverySlice[r] XOR sum_{k valid} (constants[k]^exp[r] * InputSlice[k])
-    let mut rhs: Vec<Vec<u8>> = chosen_recovery
-        .iter()
-        .map(|(_, data)| {
-            let mut v = (*data).clone();
-            v.resize(slice_size, 0);
-            v
-        })
-        .collect();
+    // Bound stripe size so `2 * m * stripe_bytes <= mem_budget` (respects `par2_memory_mb`!)
+    // Always keep stripe_bytes even for 16-bit GF(2^16) words.
+    let max_stripe = (mem_budget / (m.max(1) * 2 + 1)).max(4096) & !1usize;
+    let stripe_size = slice_size.min(max_stripe).max(2);
 
-    // Stream each valid input slice once from disk and subtract its contribution from all RHS rows
-    let mut open_files: HashMap<String, File> = HashMap::new();
-    let mut slice_buf = vec![0u8; slice_size];
-
-    for (gidx, gs) in global_slices.iter().enumerate() {
-        if !gs.valid {
-            continue;
-        }
-        let file = match open_files.get_mut(&gs.filename) {
-            Some(f) => f,
-            None => {
-                let f = File::open(work_dir.join(&gs.filename))?;
-                open_files.insert(gs.filename.clone(), f);
-                open_files.get_mut(&gs.filename).unwrap()
-            }
-        };
-        let offset = (gs.local_idx as u64) * set.slice_size;
-        let read_len = ((gs.file_len - offset).min(set.slice_size)) as usize;
-        slice_buf.fill(0);
-        file.seek(SeekFrom::Start(offset))?;
-        file.read_exact(&mut slice_buf[..read_len])?;
-
-        let base = constants[gidx];
-        for (r, (exp, _)) in chosen_recovery.iter().enumerate() {
-            let coeff = gf_pow(base, *exp);
-            gf_mul_add_slice(&mut rhs[r], &slice_buf, coeff);
-        }
-    }
-    drop(open_files);
-
-    // Reconstruct each missing slice: Missing[c] = sum_{r=0..m} A^{-1}[c][r] * RHS[r]
-    // Write directly IN-PLACE to target files (preserving file inode when file exists)!
     let mut repaired_files_set = std::collections::BTreeSet::new();
     let mut rw_files: HashMap<String, File> = HashMap::new();
+    let mut open_ro_files: HashMap<String, File> = HashMap::new();
 
-    for (c, &gidx) in missing_indices.iter().enumerate() {
-        let mut recovered = vec![0u8; slice_size];
-        for r in 0..m {
-            let inv_coeff = mat[c][m + r];
-            gf_mul_add_slice(&mut recovered, &rhs[r], inv_coeff);
+    let mut stripe_off = 0usize;
+    while stripe_off < slice_size {
+        let stripe_len = (slice_size - stripe_off).min(stripe_size);
+        let mut rhs: Vec<Vec<u8>> = chosen_recovery
+            .iter()
+            .map(|(_, data)| {
+                let mut v = vec![0u8; stripe_len];
+                if stripe_off < data.len() {
+                    let take = (data.len() - stripe_off).min(stripe_len);
+                    v[..take].copy_from_slice(&data[stripe_off..stripe_off + take]);
+                }
+                v
+            })
+            .collect();
+
+        let mut slice_buf = vec![0u8; stripe_len];
+        for (gidx, gs) in global_slices.iter().enumerate() {
+            if !gs.valid {
+                continue;
+            }
+            let file = match open_ro_files.get_mut(&gs.filename) {
+                Some(f) => f,
+                None => {
+                    let f = File::open(work_dir.join(&gs.filename))?;
+                    open_ro_files.insert(gs.filename.clone(), f);
+                    open_ro_files.get_mut(&gs.filename).unwrap()
+                }
+            };
+            let base_off = (gs.local_idx as u64) * set.slice_size + (stripe_off as u64);
+            slice_buf.fill(0);
+            if base_off < gs.file_len {
+                let read_len = ((gs.file_len - base_off).min(stripe_len as u64)) as usize;
+                file.seek(SeekFrom::Start(base_off))?;
+                file.read_exact(&mut slice_buf[..read_len])?;
+            }
+
+            let base = constants[gidx];
+            if threads > 1 && m >= 2 {
+                // Parallelize across `rhs` rows using bounded `threads`
+                let chunk_rows = m.div_ceil(threads);
+                std::thread::scope(|s| {
+                    for (t_idx, rhs_chunk) in rhs.chunks_mut(chunk_rows).enumerate() {
+                        let start_r = t_idx * chunk_rows;
+                        let exps: Vec<u32> = (0..rhs_chunk.len())
+                            .map(|k| chosen_recovery[start_r + k].0)
+                            .collect();
+                        let sb = &slice_buf;
+                        s.spawn(move || {
+                            for (dst, exp) in rhs_chunk.iter_mut().zip(exps) {
+                                let coeff = gf_pow(base, exp);
+                                gf_mul_add_slice(dst, sb, coeff);
+                            }
+                        });
+                    }
+                });
+            } else {
+                for (r, (exp, _)) in chosen_recovery.iter().enumerate() {
+                    let coeff = gf_pow(base, *exp);
+                    gf_mul_add_slice(&mut rhs[r], &slice_buf, coeff);
+                }
+            }
         }
 
-        let gs = &global_slices[gidx];
-        let fpath = work_dir.join(&gs.filename);
-        let file = match rw_files.get_mut(&gs.filename) {
-            Some(f) => f,
-            None => {
-                let f = if in_place && fpath.exists() {
-                    OpenOptions::new().read(true).write(true).open(&fpath)?
-                } else {
-                    OpenOptions::new()
-                        .create(true)
-                        .read(true)
-                        .write(true)
-                        .open(&fpath)?
-                };
-                rw_files.insert(gs.filename.clone(), f);
-                rw_files.get_mut(&gs.filename).unwrap()
+        // Reconstruct each missing slice stripe in parallel across `threads`
+        let mut recovered_stripes = vec![vec![0u8; stripe_len]; m];
+        if threads > 1 && m >= 2 {
+            let chunk_cols = m.div_ceil(threads);
+            let rhs_ref = &rhs;
+            let mat_ref = &mat;
+            std::thread::scope(|s| {
+                for (t_idx, rec_chunk) in recovered_stripes.chunks_mut(chunk_cols).enumerate() {
+                    let start_c = t_idx * chunk_cols;
+                    s.spawn(move || {
+                        for (k, dst) in rec_chunk.iter_mut().enumerate() {
+                            let c = start_c + k;
+                            for r in 0..m {
+                                let inv_coeff = mat_ref[c][m + r];
+                                gf_mul_add_slice(dst, &rhs_ref[r], inv_coeff);
+                            }
+                        }
+                    });
+                }
+            });
+        } else {
+            for c in 0..m {
+                for r in 0..m {
+                    let inv_coeff = mat[c][m + r];
+                    gf_mul_add_slice(&mut recovered_stripes[c], &rhs[r], inv_coeff);
+                }
             }
-        };
+        }
 
-        let offset = (gs.local_idx as u64) * set.slice_size;
-        let write_len = ((gs.file_len - offset).min(set.slice_size)) as usize;
-        file.seek(SeekFrom::Start(offset))?;
-        file.write_all(&recovered[..write_len])?;
-        repaired_files_set.insert(gs.filename.clone());
+        for (c, &gidx) in missing_indices.iter().enumerate() {
+            let gs = &global_slices[gidx];
+            let fpath = work_dir.join(&gs.filename);
+            let file = match rw_files.get_mut(&gs.filename) {
+                Some(f) => f,
+                None => {
+                    let f = if in_place && fpath.exists() {
+                        OpenOptions::new().read(true).write(true).open(&fpath)?
+                    } else {
+                        OpenOptions::new()
+                            .create(true)
+                            .read(true)
+                            .write(true)
+                            .open(&fpath)?
+                    };
+                    rw_files.insert(gs.filename.clone(), f);
+                    rw_files.get_mut(&gs.filename).unwrap()
+                }
+            };
+            let abs_off = (gs.local_idx as u64) * set.slice_size + (stripe_off as u64);
+            if abs_off < gs.file_len {
+                let write_len = ((gs.file_len - abs_off).min(stripe_len as u64)) as usize;
+                file.seek(SeekFrom::Start(abs_off))?;
+                file.write_all(&recovered_stripes[c][..write_len])?;
+                repaired_files_set.insert(gs.filename.clone());
+            }
+        }
+
+        stripe_off += stripe_len;
     }
+
+    drop(open_ro_files);
 
     // Ensure exact target lengths & flush
     for fid in &set.recovery_file_ids {
