@@ -180,6 +180,9 @@ async fn main() -> Result<()> {
                     spawn_http_server(engine.clone(), &bind_addr).await?;
                 tracing::info!("NZBrush listening on http://{}", local_addr);
 
+                // Dispatch daemon startup notification across configured channels
+                engine.notify_startup().await;
+
                 // Check provider account expiry warnings on startup
                 let expiry_warnings = engine.check_and_notify_server_expiries().await;
                 for w in expiry_warnings {
@@ -195,7 +198,7 @@ async fn main() -> Result<()> {
                 let bg_loops = engine.spawn_background_loops();
 
                 let should_restart = tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {
+                    _ = wait_for_termination_signal() => {
                         tracing::info!("Shutting down NZBrush gracefully...");
                         false
                     }
@@ -207,6 +210,13 @@ async fn main() -> Result<()> {
                         true
                     }
                 };
+
+                // Gracefully stop active downloads so cached segments flush to disk and SQLite commits cleanly
+                engine.request_shutdown();
+                engine
+                    .wait_for_active_flush(std::time::Duration::from_secs(5))
+                    .await;
+                engine.notify_shutdown().await;
 
                 bg_loops.abort_all();
                 server_handle.abort();
@@ -220,6 +230,27 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
+    }
+}
+
+async fn wait_for_termination_signal() {
+    #[cfg(unix)]
+    {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = sigterm.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
     }
 }
 

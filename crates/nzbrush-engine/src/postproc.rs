@@ -1,8 +1,8 @@
 use crate::fault::FaultInjector;
-use crate::scripts::run_post_proc_script;
+use crate::scripts::{run_post_proc_script, PostProcScriptContext};
 use nzbrush_core::archive::{
     detect_archive_format, extract_archive_set, is_first_rar_volume, resolve_password_candidates,
-    ArchiveFormat, ExtractOutcome, ExtractReport,
+    ArchiveFormat, ExtractOutcome, ExtractReport, PasswordCandidate,
 };
 use nzbrush_core::category::{resolve_category_dir};
 use nzbrush_core::config::{
@@ -11,8 +11,8 @@ use nzbrush_core::config::{
 use nzbrush_core::error::{NzbError, Result};
 use nzbrush_core::nzb::extract_braced_password;
 use nzbrush_core::par2::{
-    load_par2_files, repair_par2_set_with_limits, verify_par2_set, Par2RepairReport,
-    Par2VerifyReport, StreamingPar2Verifier,
+    load_par2_files, refresh_recovery_slices, repair_par2_set_with_limits, verify_par2_set,
+    Par2RepairReport, Par2VerifyReport, StreamingPar2Verifier,
 };
 use nzbrush_core::sorting::{
     assert_within_allowed_roots, collect_files_recursive, plan_file_sort, run_cleanup_and_checks,
@@ -50,8 +50,12 @@ pub enum PostProcResult {
 #[allow(async_fn_in_trait)]
 pub trait Par2VolumeFetcher {
     /// Fetch up to `needed_slices` worth of undownloaded PAR2 recovery volumes belonging to `target_set_id`.
-    /// Returns number of new recovery volume files downloaded.
-    async fn fetch_recovery_volumes(&self, target_set_id: [u8; 16], needed_slices: usize) -> Result<usize>;
+    /// Returns `(files_downloaded, bytes_downloaded)`.
+    async fn fetch_recovery_volumes(
+        &self,
+        target_set_id: [u8; 16],
+        needed_slices: usize,
+    ) -> Result<(usize, u64)>;
 }
 
 /// Run the complete post-processing pipeline for a job.
@@ -60,6 +64,8 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
     cfg: &Config,
     job: &mut JobRecord,
     primary_group: &str,
+    download_time: u64,
+    bytes_tried: u64,
     streaming_par2: Option<&StreamingPar2Verifier>,
     direct_unpack_report: Option<ExtractReport>,
     indexer_header_pw: Option<&str>,
@@ -70,6 +76,11 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
     let mut par2_verify_reports = Vec::new();
     let mut par2_repair_reports = Vec::new();
     let mut verified_ok = false;
+    let mut script_ctx = PostProcScriptContext {
+        download_time,
+        bytes_tried,
+        ..Default::default()
+    };
 
     // Step 1: Verification & Repair (Level >= 1)
     if job.pp_level.as_i32() >= PostProcessLevel::Repair.as_i32() {
@@ -99,17 +110,21 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                         let shortage = vrep
                             .missing_or_damaged_slices
                             .saturating_sub(vrep.available_recovery_slices);
-                        let fetched = fetcher.fetch_recovery_volumes(sid, shortage).await?;
+                        let (fetched, fetched_bytes) =
+                            fetcher.fetch_recovery_volumes(sid, shortage).await?;
+                        if fetched_bytes > 0 {
+                            job.bytes_downloaded =
+                                job.bytes_downloaded.saturating_add(fetched_bytes);
+                            script_ctx.bytes_tried =
+                                script_ctx.bytes_tried.saturating_add(fetched_bytes);
+                        }
                         if fetched > 0 {
                             verify_actions.push(format!(
                                 "Fetched {fetched} additional PAR2 recovery volume(s) on demand"
                             ));
-                            let refreshed_paths = find_par2_files(&job.work_dir)?;
-                            let refreshed_sets = load_par2_files(&refreshed_paths)?;
-                            if let Some(updated) = refreshed_sets.get(&sid) {
-                                set = updated.clone();
-                                vrep = verify_par2_set(&set, &job.work_dir, None)?;
-                            }
+                            // Merge newly fetched recovery slices directly into `set` & `vrep`
+                            // without re-reading any data files from disk!
+                            let _ = refresh_recovery_slices(&mut set, &mut vrep, &job.work_dir)?;
                         }
                     }
 
@@ -126,18 +141,19 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                             actions: verify_actions,
                         });
                         par2_verify_reports.push(vrep);
-                        let script_log =
-                            maybe_run_pp_script(
-                                cfg,
-                                job,
-                                &job.work_dir,
-                                1,
-                                false,
-                                &[],
-                                primary_group,
-                                faults,
-                            )
-                                .await;
+                        job.fail_message = msg.clone();
+                        let script_log = maybe_run_pp_script(
+                            cfg,
+                            job,
+                            &job.work_dir,
+                            1,
+                            false,
+                            &[],
+                            primary_group,
+                            &script_ctx,
+                            faults,
+                        )
+                        .await;
                         return Ok(PostProcResult::Failed {
                             reason: msg,
                             stages,
@@ -153,9 +169,15 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                         cfg.par2_threads,
                         cfg.par2_memory_mb,
                     )?;
+                    let total_read_bytes =
+                        vrep.disk_reread_bytes.saturating_add(rrep.disk_read_bytes);
                     verify_actions.push(format!(
-                        "Repaired {} slice(s) in-place={} across {:?}",
-                        rrep.repaired_slices, rrep.in_place, rrep.repaired_files
+                        "Repaired {} slice(s) in-place={} across {:?} (repair_read={}B, total_reread={}B)",
+                        rrep.repaired_slices,
+                        rrep.in_place,
+                        rrep.repaired_files,
+                        rrep.disk_read_bytes,
+                        total_read_bytes
                     ));
                     par2_repair_reports.push(rrep);
                 }
@@ -182,25 +204,27 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                         });
                     }
                     Err(e) => {
-                        verify_actions.push(format!("SFV verification failed: {e}"));
+                        let reason = sanitize_error_paths(&format!("SFV verification failed: {e}"));
+                        verify_actions.push(reason.clone());
                         stages.push(StageLogEntry {
                             name: "Verify".into(),
                             actions: verify_actions,
                         });
-                        let script_log =
-                            maybe_run_pp_script(
-                                cfg,
-                                job,
-                                &job.work_dir,
-                                1,
-                                false,
-                                &[],
-                                primary_group,
-                                faults,
-                            )
-                                .await;
+                        job.fail_message = reason.clone();
+                        let script_log = maybe_run_pp_script(
+                            cfg,
+                            job,
+                            &job.work_dir,
+                            1,
+                            false,
+                            &[],
+                            primary_group,
+                            &script_ctx,
+                            faults,
+                        )
+                        .await;
                         return Ok(PostProcResult::Failed {
-                            reason: format!("SFV verification failed: {e}"),
+                            reason,
                             stages,
                             script_log,
                         });
@@ -239,6 +263,7 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
             if let Some(du_rep) = direct_unpack_report {
                 used_direct_unpack = true;
                 extracted_any = true;
+                record_extract_password_meta(&du_rep, &passwords, job.password.as_deref(), &mut script_ctx);
                 for src in &du_rep.source_volumes {
                     archive_source_files.insert(src.clone());
                 }
@@ -269,6 +294,12 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                     )? {
                         ExtractOutcome::Success(rep) => {
                             extracted_any = true;
+                            record_extract_password_meta(
+                                &rep,
+                                &passwords,
+                                job.password.as_deref(),
+                                &mut script_ctx,
+                            );
                             for src in &rep.source_volumes {
                                 archive_source_files.insert(src.clone());
                             }
@@ -281,7 +312,8 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                         }
                         ExtractOutcome::WrongPassword { .. } => {
                             let _ = std::fs::remove_dir_all(&unpack_staging);
-                            let msg = "Encrypted archive requires a valid password".to_string();
+                            script_ctx.encrypted = true;
+                            let msg = "Unpacking failed, archive requires a password".to_string();
                             unpack_actions.push(msg.clone());
                             stages.push(StageLogEntry {
                                 name: "Unpack".into(),
@@ -293,6 +325,7 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                                     stages,
                                 }),
                                 EncryptedArchivePolicy::Abort | EncryptedArchivePolicy::Ignore => {
+                                    job.fail_message = msg.clone();
                                     let script_log = maybe_run_pp_script(
                                         cfg,
                                         job,
@@ -301,6 +334,7 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                                         false,
                                         &[],
                                         primary_group,
+                                        &script_ctx,
                                         faults,
                                     )
                                     .await;
@@ -314,12 +348,13 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                         }
                         ExtractOutcome::Corrupt(err) => {
                             let _ = std::fs::remove_dir_all(&unpack_staging);
-                            let msg = format!("Unpack failed: {err}");
+                            let msg = sanitize_error_paths(&format!("Unpack failed: {err}"));
                             unpack_actions.push(msg.clone());
                             stages.push(StageLogEntry {
                                 name: "Unpack".into(),
                                 actions: unpack_actions,
                             });
+                            job.fail_message = msg.clone();
                             let script_log = maybe_run_pp_script(
                                 cfg,
                                 job,
@@ -328,6 +363,7 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                                 false,
                                 &[],
                                 primary_group,
+                                &script_ctx,
                                 faults,
                             )
                             .await;
@@ -467,18 +503,20 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
             }
             UnwantedExtAction::Fail => {
                 let _ = std::fs::remove_dir_all(&publish_staging);
-                let script_log =
-                    maybe_run_pp_script(
-                        cfg,
-                        job,
-                        &job.work_dir,
-                        3,
-                        false,
-                        &[],
-                        primary_group,
-                        faults,
-                    )
-                    .await;
+                script_ctx.unwanted_ext = true;
+                job.fail_message = msg.clone();
+                let script_log = maybe_run_pp_script(
+                    cfg,
+                    job,
+                    &job.work_dir,
+                    3,
+                    false,
+                    &[],
+                    primary_group,
+                    &script_ctx,
+                    faults,
+                )
+                .await;
                 return Ok(PostProcResult::Failed {
                     reason: msg,
                     stages,
@@ -560,6 +598,7 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
         true,
         &final_files,
         primary_group,
+        &script_ctx,
         faults,
     )
     .await;
@@ -604,6 +643,7 @@ async fn maybe_run_pp_script(
     job_ok: bool,
     final_files: &[PathBuf],
     primary_group: &str,
+    ctx: &PostProcScriptContext,
     faults: &FaultInjector,
 ) -> Option<ScriptLogRecord> {
     let sname = job.script.trim();
@@ -615,6 +655,9 @@ async fn maybe_run_pp_script(
     if let Some(ref pw) = job.password {
         secrets.push(pw.as_str());
     }
+    if let Some(ref cpw) = ctx.correct_password {
+        secrets.push(cpw.as_str());
+    }
     match run_post_proc_script(
         cfg,
         sname,
@@ -624,6 +667,7 @@ async fn maybe_run_pp_script(
         job_ok,
         final_files,
         primary_group,
+        ctx,
         &secrets,
     )
     .await
@@ -640,6 +684,73 @@ async fn maybe_run_pp_script(
             finished_at: jiff::Timestamp::now().as_second(),
         }),
     }
+}
+
+fn record_extract_password_meta(
+    rep: &ExtractReport,
+    passwords: &[PasswordCandidate],
+    job_pw: Option<&str>,
+    ctx: &mut PostProcScriptContext,
+) {
+    if rep.encrypted {
+        ctx.encrypted = true;
+        if ctx.correct_password.is_none() {
+            if let Some(ref src) = rep.used_password_source {
+                if let Some(cand) = passwords.iter().find(|p| p.source == *src) {
+                    ctx.correct_password = Some(cand.value.clone());
+                }
+            }
+        }
+        if ctx.correct_password.is_none() {
+            ctx.correct_password = job_pw.map(String::from);
+        }
+    }
+}
+
+/// Replace any local absolute paths embedded in an error string with their basename
+/// so user-facing `fail_message` fields never leak server filesystem paths.
+pub(crate) fn sanitize_error_paths(msg: &str) -> String {
+    let mut out = String::with_capacity(msg.len());
+    let mut rest = msg;
+    while let Some(idx) = rest.find('/') {
+        let before = &rest[..idx];
+        let prev_char = before.chars().last().or_else(|| out.chars().last());
+        let tail = &rest[idx..];
+        let end = tail
+            .find(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | ')' | ']' | ',' | ';'))
+            .unwrap_or(tail.len());
+
+        // Preserve URLs such as `http://host/path` or `https://host/path` verbatim
+        if prev_char == Some(':') && tail.starts_with("//") {
+            out.push_str(before);
+            out.push_str(&tail[..end]);
+            rest = &tail[end..];
+            continue;
+        }
+
+        let is_token_start = match prev_char {
+            None => true,
+            Some(c) => c.is_whitespace() || matches!(c, '\'' | '"' | '(' | '[' | ':' | '='),
+        };
+        if is_token_start {
+            let candidate = &tail[..end];
+            // Treat as a local absolute path when it has at least 2 path segments (`/dir/file`)
+            if candidate.len() > 1 && candidate[1..].contains('/') {
+                out.push_str(before);
+                let trimmed = candidate.trim_end_matches('/');
+                let basename = trimmed.rsplit('/').next().unwrap_or("");
+                if !basename.is_empty() {
+                    out.push_str(basename);
+                }
+                rest = &tail[end..];
+                continue;
+            }
+        }
+        out.push_str(&rest[..=idx]);
+        rest = &rest[idx + 1..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn resolve_job_target_dir(cfg: &Config, category: &str) -> (PathBuf, bool) {
@@ -874,4 +985,29 @@ fn find_archive_entrypoints(files: &[PathBuf]) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_error_paths_strips_local_paths_and_preserves_messages() {
+        assert_eq!(
+            sanitize_error_paths("Failed opening '/private/tmp/nzb_test/work/sample.bin': denied"),
+            "Failed opening 'sample.bin': denied"
+        );
+        assert_eq!(
+            sanitize_error_paths("Download failed - Not on your server(s)"),
+            "Download failed - Not on your server(s)"
+        );
+        assert_eq!(
+            sanitize_error_paths("Unpacking failed, archive requires a password"),
+            "Unpacking failed, archive requires a password"
+        );
+        assert_eq!(
+            sanitize_error_paths("Fetch failed from https://indexer.local/api/nzb/123"),
+            "Fetch failed from https://indexer.local/api/nzb/123"
+        );
+    }
 }

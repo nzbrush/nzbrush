@@ -2,7 +2,9 @@ use crate::fault::FaultInjector;
 use crate::http_client::fetch_nzb_url;
 use crate::indexer::{search_indexers, IndexerSearchResponse};
 use crate::notify::{NotificationDeliveryRecord, Notifier};
-use crate::postproc::{run_post_processing, Par2VolumeFetcher, PostProcResult};
+use crate::postproc::{
+    run_post_processing, sanitize_error_paths, Par2VolumeFetcher, PostProcResult,
+};
 use crate::rss::{
     evaluate_rss_rules, fetch_rss_feed, reevaluate_stored_feed_items, RssPollReport,
 };
@@ -11,7 +13,9 @@ use crate::watch::{WatchScanReport, WatchScanner};
 use jiff::tz::Offset;
 use jiff::Timestamp;
 use futures::stream::{FuturesUnordered, StreamExt};
-use nzbrush_core::archive::{is_first_rar_volume, DirectUnpacker, ExtractReport};
+use nzbrush_core::archive::{
+    is_first_rar_volume, resolve_password_candidates, DirectUnpacker, ExtractReport,
+};
 use nzbrush_core::category::{
     extract_filename_category_prefix, resolve_category, CategoryInputs,
 };
@@ -31,8 +35,10 @@ use nzbrush_core::state::{
     QueueRepairReport, RssItemRecord, SegmentState, StateStore,
 };
 use nzbrush_core::storage::{FileAssembler, ResourceLimiter};
-use nzbrush_core::yenc::decode_yenc;
-use nzbrush_nntp::pool::{ProviderPool, RequiredServerFailure};
+use nzbrush_core::yenc::{decode_yenc, YencFrame};
+use nzbrush_nntp::pool::{
+    FetchStreamOptions, FetchWorkItem, FetchWorkResult, ProviderPool, RequiredServerFailure,
+};
 use nzbrush_nntp::protocol::NntpError;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -41,7 +47,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::Semaphore;
+use tokio::sync::{mpsc, Semaphore};
 
 /// Options supplied when submitting an NZB via API/UI/Watch/RSS/Indexer.
 #[derive(Debug, Clone, Default)]
@@ -97,6 +103,7 @@ struct PendingPostProcData {
     streaming_par2: StreamingPar2Verifier,
     direct_unpack_report: Option<ExtractReport>,
     download_time: u64,
+    bytes_tried: u64,
 }
 
 /// Handles to the 5 background daemon loops spawned by `NzbEngine::spawn_background_loops`.
@@ -130,8 +137,7 @@ pub struct NzbEngine {
     pub notifier: Arc<Notifier>,
     watch_scanner: WatchScanner,
 
-    /// Real async semaphores enforcing `max_inflight_articles` and `max_open_file_handles`.
-    inflight_sem: Arc<Semaphore>,
+    /// Real async semaphore enforcing `max_open_file_handles`.
     open_handles_sem: Arc<Semaphore>,
     /// Handoff map between Download worker and concurrent Post-Processing worker.
     pending_postproc: Mutex<HashMap<String, PendingPostProcData>>,
@@ -151,9 +157,14 @@ pub struct NzbEngine {
     /// Tracks whether queue was previously non-empty to fire end-of-queue script/notification exactly once
     queue_was_active: AtomicBool,
     completed_since_idle: AtomicUsize,
+    processed_since_idle: AtomicUsize,
     quota_bytes_used: AtomicU64,
     restart_requested: AtomicBool,
     restart_notify: Arc<tokio::sync::Notify>,
+    shutdown_requested: AtomicBool,
+    shutdown_notify: Arc<tokio::sync::Notify>,
+    active_download_workers: AtomicUsize,
+    flush_done_notify: Arc<tokio::sync::Notify>,
 }
 
 impl NzbEngine {
@@ -176,7 +187,6 @@ impl NzbEngine {
             cfg.max_open_file_handles,
         ));
 
-        let inflight_sem = Arc::new(Semaphore::new(cfg.max_inflight_articles.max(1)));
         let open_handles_sem = Arc::new(Semaphore::new(cfg.max_open_file_handles.max(4)));
 
         let engine = Arc::new(Self {
@@ -188,7 +198,6 @@ impl NzbEngine {
             faults: Arc::new(FaultInjector::new()),
             notifier: Arc::new(Notifier::new()),
             watch_scanner: WatchScanner::new(),
-            inflight_sem,
             open_handles_sem,
             pending_postproc: Mutex::new(HashMap::new()),
             active_download_ids: Mutex::new(HashSet::new()),
@@ -203,9 +212,14 @@ impl NzbEngine {
             indexer_passwords: Mutex::new(HashMap::new()),
             queue_was_active: AtomicBool::new(false),
             completed_since_idle: AtomicUsize::new(0),
+            processed_since_idle: AtomicUsize::new(0),
             quota_bytes_used: AtomicU64::new(0),
             restart_requested: AtomicBool::new(false),
             restart_notify: Arc::new(tokio::sync::Notify::new()),
+            shutdown_requested: AtomicBool::new(false),
+            shutdown_notify: Arc::new(tokio::sync::Notify::new()),
+            active_download_workers: AtomicUsize::new(0),
+            flush_done_notify: Arc::new(tokio::sync::Notify::new()),
         });
 
         // Apply startup schedule recomputation
@@ -453,6 +467,9 @@ impl NzbEngine {
         let dl_eng = self.clone();
         handles.push(tokio::spawn(async move {
             loop {
+                if dl_eng.is_shutdown_requested() {
+                    break;
+                }
                 match dl_eng.download_next_job().await {
                     Ok(true) => continue,
                     Ok(false) => tokio::time::sleep(Duration::from_millis(50)).await,
@@ -465,6 +482,9 @@ impl NzbEngine {
         let pp_eng = self.clone();
         handles.push(tokio::spawn(async move {
             loop {
+                if pp_eng.is_shutdown_requested() {
+                    break;
+                }
                 match pp_eng.postproc_next_job().await {
                     Ok(true) => continue,
                     Ok(false) => tokio::time::sleep(Duration::from_millis(50)).await,
@@ -874,6 +894,7 @@ impl NzbEngine {
 
     pub fn request_restart(&self) {
         self.restart_requested.store(true, Ordering::SeqCst);
+        self.request_shutdown();
         self.restart_notify.notify_waiters();
     }
 
@@ -886,6 +907,64 @@ impl NzbEngine {
             return;
         }
         self.restart_notify.notified().await;
+    }
+
+    /// Signal all active download workers to stop fetching new articles, flush their
+    /// in-memory article cache to disk, commit pending SQLite updates, and exit cleanly.
+    pub fn request_shutdown(&self) {
+        self.shutdown_requested.store(true, Ordering::SeqCst);
+        self.shutdown_notify.notify_waiters();
+    }
+
+    pub fn is_shutdown_requested(&self) -> bool {
+        self.shutdown_requested.load(Ordering::SeqCst)
+    }
+
+    /// Wait up to `timeout` for all active download workers to finish flushing article cache
+    /// and committing SQLite state after `request_shutdown()`.
+    pub async fn wait_for_active_flush(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while self.active_download_workers.load(Ordering::SeqCst) > 0 {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let notified = self.flush_done_notify.notified();
+            if self.active_download_workers.load(Ordering::SeqCst) == 0 {
+                break;
+            }
+            let _ = tokio::time::timeout(remaining.min(Duration::from_millis(50)), notified).await;
+        }
+    }
+
+    /// Dispatch a daemon startup notification across configured channels.
+    pub async fn notify_startup(&self) {
+        let cfg = self.config_snapshot();
+        self.notifier
+            .dispatch(
+                &cfg,
+                NotifyEvent::Startup,
+                "NZBrush Started",
+                "NZBrush daemon started",
+                None,
+                None,
+            )
+            .await;
+    }
+
+    /// Dispatch a daemon shutdown notification across configured channels.
+    pub async fn notify_shutdown(&self) {
+        let cfg = self.config_snapshot();
+        self.notifier
+            .dispatch(
+                &cfg,
+                NotifyEvent::Shutdown,
+                "NZBrush Shutting Down",
+                "NZBrush daemon shutting down",
+                None,
+                None,
+            )
+            .await;
     }
 
     // =========================================================================
@@ -1586,6 +1665,9 @@ impl NzbEngine {
     /// Pick the next downloadable job respecting global pause, category pause, item pause,
     /// `Force` priority bypass, propagation delay, `top_only`, and jobs already in PP/active download.
     fn select_next_downloadable_job(&self) -> Result<Option<JobRecord>> {
+        if self.is_shutdown_requested() {
+            return Ok(None);
+        }
         let jobs = self.store.list_active_jobs()?;
         if jobs.is_empty() {
             return Ok(None);
@@ -1698,6 +1780,10 @@ impl NzbEngine {
             set: &self.active_download_ids,
             nzo_id: job.nzo_id.clone(),
         };
+        let _worker_guard = ActiveDownloadWorkerGuard::enter(
+            &self.active_download_workers,
+            &self.flush_done_notify,
+        );
 
         self.cancelled_jobs.lock().remove(&job.nzo_id);
         let dl_start = Instant::now();
@@ -1735,7 +1821,7 @@ impl NzbEngine {
                 self.check_idle_and_end_of_queue().await?;
                 Ok(true)
             }
-            DownloadPhaseOutcome::PausedByUser => {
+            DownloadPhaseOutcome::PausedByUser | DownloadPhaseOutcome::PausedByShutdown => {
                 let job_explicitly_paused = self.paused_jobs.lock().contains(&job.nzo_id);
                 if job_explicitly_paused {
                     job.paused = true;
@@ -1798,6 +1884,16 @@ impl NzbEngine {
                 Ok(true)
             }
             DownloadPhaseOutcome::Failed(reason) => {
+                self.notifier
+                    .dispatch(
+                        &cfg,
+                        NotifyEvent::PostProcessStart,
+                        &format!("Post-processing: {}", job.name),
+                        "Finalizing failed download",
+                        Some(&job.category),
+                        Some(&job.nzo_id),
+                    )
+                    .await;
                 self.finalize_failed_job(&mut job, reason, download_time, 0)
                     .await?;
                 drop(_guard);
@@ -1807,6 +1903,7 @@ impl NzbEngine {
             DownloadPhaseOutcome::ReadyForPostProc {
                 streaming_par2,
                 direct_unpack_report,
+                bytes_tried,
             } => {
                 self.pending_postproc.lock().insert(
                     job.nzo_id.clone(),
@@ -1814,6 +1911,7 @@ impl NzbEngine {
                         streaming_par2,
                         direct_unpack_report,
                         download_time,
+                        bytes_tried,
                     },
                 );
                 job.status = JobStatus::Verifying;
@@ -1846,9 +1944,14 @@ impl NzbEngine {
         };
 
         let handoff = self.pending_postproc.lock().remove(&job.nzo_id);
-        let (streaming_par2, direct_unpack_report, download_time) = match handoff {
-            Some(d) => (Some(d.streaming_par2), d.direct_unpack_report, d.download_time),
-            None => (None, None, 0),
+        let (streaming_par2, direct_unpack_report, download_time, bytes_tried) = match handoff {
+            Some(d) => (
+                Some(d.streaming_par2),
+                d.direct_unpack_report,
+                d.download_time,
+                d.bytes_tried,
+            ),
+            None => (None, None, 0, job.bytes_downloaded.max(job.bytes_total)),
         };
 
         let pp_start = Instant::now();
@@ -1888,6 +1991,8 @@ impl NzbEngine {
             &pp_cfg,
             &mut job,
             &primary_group,
+            download_time,
+            bytes_tried,
             streaming_par2.as_ref(),
             direct_unpack_report,
             idx_pw.as_deref(),
@@ -1914,6 +2019,7 @@ impl NzbEngine {
                 self.store.update_job(&job)?;
                 self.record_history_entry(&job, download_time, pp_time)?;
                 self.completed_since_idle.fetch_add(1, Ordering::SeqCst);
+                self.processed_since_idle.fetch_add(1, Ordering::SeqCst);
 
                 self.notifier
                     .dispatch(
@@ -1929,7 +2035,7 @@ impl NzbEngine {
             Ok(PostProcResult::Paused { reason, stages }) => {
                 job.status = JobStatus::Paused;
                 job.paused = true;
-                job.fail_message = reason;
+                job.fail_message = sanitize_error_paths(&reason);
                 job.stage_log.extend(stages);
                 self.store.update_job(&job)?;
             }
@@ -1947,16 +2053,17 @@ impl NzbEngine {
                     .await?;
             }
             Err(NzbError::DiskFull(msg)) => {
+                let clean = sanitize_error_paths(&msg);
                 job.status = JobStatus::Paused;
                 job.paused = true;
-                job.fail_message = msg.clone();
+                job.fail_message = clean.clone();
                 self.store.update_job(&job)?;
                 self.notifier
                     .dispatch(
                         &pp_cfg,
                         NotifyEvent::DiskFull,
                         "Complete Disk Full",
-                        &msg,
+                        &clean,
                         Some(&job.category),
                         Some(&job.nzo_id),
                     )
@@ -1966,7 +2073,7 @@ impl NzbEngine {
                 // Recoverable fault (e.g., publish boundary fault): preserve job state!
                 job.status = JobStatus::Paused;
                 job.paused = true;
-                job.fail_message = e.to_string();
+                job.fail_message = sanitize_error_paths(&e.to_string());
                 self.store.update_job(&job)?;
             }
         }
@@ -2012,7 +2119,8 @@ impl NzbEngine {
             }
             if self.queue_was_active.swap(false, Ordering::SeqCst) {
                 let completed_cnt = self.completed_since_idle.swap(0, Ordering::SeqCst);
-                if completed_cnt > 0 {
+                let processed_cnt = self.processed_since_idle.swap(0, Ordering::SeqCst);
+                if processed_cnt > 0 {
                     if let Some(ref eoqs) = cfg.end_queue_script {
                         if !eoqs.trim().is_empty() && !eoqs.eq_ignore_ascii_case("none") {
                             if let Ok(res) = run_end_of_queue_script(&cfg, eoqs, completed_cnt).await
@@ -2026,7 +2134,9 @@ impl NzbEngine {
                             &cfg,
                             NotifyEvent::QueueDone,
                             "Queue Completed",
-                            &format!("Finished {completed_cnt} job(s)"),
+                            &format!(
+                                "Queue finished ({processed_cnt} job(s) processed, {completed_cnt} completed)"
+                            ),
                             None,
                             None,
                         )
@@ -2069,6 +2179,9 @@ impl NzbEngine {
     }
 
     async fn download_job_files(&self, job: &mut JobRecord) -> Result<DownloadPhaseOutcome> {
+        const DB_BATCH_SIZE: usize = 64;
+        const DB_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
+
         let cfg = self.config_snapshot();
         std::fs::create_dir_all(&job.work_dir)?;
 
@@ -2092,15 +2205,31 @@ impl NzbEngine {
         let mut direct_unpacker: Option<DirectUnpacker> = if cfg.direct_unpack
             && job.pp_level.as_i32() >= PostProcessLevel::Unpack.as_i32()
         {
-            Some(DirectUnpacker::new(
+            let name_pw = extract_braced_password(&job.name).or_else(|| {
+                job.source
+                    .original_filename
+                    .as_deref()
+                    .and_then(extract_braced_password)
+            });
+            let idx_pw = self.indexer_passwords.lock().get(&job.nzo_id).cloned();
+            let candidates = resolve_password_candidates(
+                job.password.as_deref(),
+                name_pw.as_deref(),
+                None,
+                idx_pw.as_deref(),
+                cfg.password_file.as_deref(),
+            );
+            Some(DirectUnpacker::with_passwords(
                 job.work_dir.join(format!("_UNPACK_{}", job.nzo_id)),
                 cfg.flat_unpack,
+                candidates,
             ))
         } else {
             None
         };
 
         let mut missing_data_segments = 0usize;
+        let mut total_bytes_tried: u64 = 0;
         let has_par2_recovery = all_files.iter().any(|f| !f.deleted && f.is_par2_recovery);
         let max_conns_concurrency: usize = cfg
             .servers
@@ -2109,14 +2238,62 @@ impl NzbEngine {
             .map(|s| s.connections)
             .sum::<usize>()
             .max(1);
+        let cpu_decode_cap = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(2, 16)
+            * 2;
 
         for file in ordered_files {
             if self.cancelled_jobs.lock().contains(&job.nzo_id) {
                 return Ok(DownloadPhaseOutcome::Cancelled);
             }
+            if self.is_shutdown_requested() {
+                self.store.update_job(job)?;
+                return Ok(DownloadPhaseOutcome::PausedByShutdown);
+            }
             if self.should_pause_download(job) {
                 self.store.update_job(job)?;
                 return Ok(DownloadPhaseOutcome::PausedByUser);
+            }
+
+            let fpath = job.work_dir.join(&file.filename);
+
+            // Fast-path for already completed (e.g., resumed or migrated) files whose on-disk
+            // payload already exists with the expected size: skip re-downloading and reconciliation,
+            // while still registering PAR2 sets and feeding completed RAR volumes to Direct Unpack.
+            if file.completed && fpath.is_file() {
+                let on_disk_ok = std::fs::metadata(&fpath)
+                    .map(|m| {
+                        file.actual_total_size
+                            .map(|sz| m.len() == sz)
+                            .unwrap_or(m.len() > 0)
+                    })
+                    .unwrap_or(false);
+                if on_disk_ok {
+                    if file.is_par2 && cfg.par2_streaming_verify {
+                        if let Ok(sets) = load_par2_files(std::slice::from_ref(&fpath)) {
+                            for set in sets.values() {
+                                streaming_par2.register_set(set);
+                            }
+                        }
+                    }
+                    if let Some(ref mut du) = direct_unpacker {
+                        let is_rar = nzbrush_core::archive::detect_archive_format(&fpath)
+                            .map(|f| {
+                                matches!(
+                                    f,
+                                    nzbrush_core::archive::ArchiveFormat::Rar4
+                                        | nzbrush_core::archive::ArchiveFormat::Rar5
+                                )
+                            })
+                            .unwrap_or(false);
+                        if is_rar && (du.is_started() || is_first_rar_volume(&fpath)) {
+                            let _ = du.feed_volume(&fpath);
+                        }
+                    }
+                    continue;
+                }
             }
 
             // Enforce `max_open_file_handles` with a real async semaphore permit
@@ -2127,7 +2304,6 @@ impl NzbEngine {
                 .await
                 .map_err(|_| NzbError::Storage("Open file handle limiter closed".into()))?;
 
-            let fpath = job.work_dir.join(&file.filename);
             let mut assembler = FileAssembler::new(
                 fpath.clone(),
                 cfg.direct_write,
@@ -2135,6 +2311,25 @@ impl NzbEngine {
                 self.limiter.metrics.clone(),
             );
             assembler.set_fault(self.faults.current_storage_fault());
+
+            // Guard against edge-case migrated/resumed rows marked Verified without offset/len:
+            // reset them to Pending so FileAssembler::finalize() never sees untracked ranges.
+            let raw_segments = self.store.get_file_segments(&job.nzo_id, file.file_index)?;
+            let untracked_verified: Vec<(u32, SegmentState, u32)> = raw_segments
+                .iter()
+                .filter(|s| {
+                    s.state == SegmentState::Verified
+                        && (s.offset.is_none() || s.decoded_len.is_none())
+                })
+                .map(|s| (s.seg_number, SegmentState::Pending, s.attempts))
+                .collect();
+            if !untracked_verified.is_empty() {
+                self.store.mark_segments_state_batch(
+                    &job.nzo_id,
+                    file.file_index,
+                    &untracked_verified,
+                )?;
+            }
 
             // Reconcile any previously persisted verified segments against disk
             let persisted_verified = self
@@ -2146,13 +2341,16 @@ impl NzbEngine {
                     file.declared_crc32,
                     persisted_verified,
                 )?;
-                for bad_seg in rep.invalidated_segments {
-                    self.store.mark_segment_state(
+                if !rep.invalidated_segments.is_empty() {
+                    let reset_batch: Vec<(u32, SegmentState, u32)> = rep
+                        .invalidated_segments
+                        .into_iter()
+                        .map(|bad_seg| (bad_seg, SegmentState::Pending, 0))
+                        .collect();
+                    self.store.mark_segments_state_batch(
                         &job.nzo_id,
                         file.file_index,
-                        bad_seg,
-                        SegmentState::Pending,
-                        0,
+                        &reset_batch,
                     )?;
                 }
             }
@@ -2165,275 +2363,438 @@ impl NzbEngine {
 
             if !pending.is_empty() {
                 let group = file.groups.first().cloned();
-                // Stream pipelined batches with FuturesUnordered bounded by `max_inflight_articles`
-                // and provider connection concurrency so each completed batch enters decode+write
-                // immediately without waiting for slower batches in a wave.
                 let max_inflight = cfg.max_inflight_articles.max(1);
-                let batch_size = cfg.articles_per_request.max(1).min(max_inflight);
-                let mut chunk_iter = pending
-                    .chunks(batch_size)
-                    .map(|c| c.to_vec())
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .peekable();
+                let effective_max_conns = if max_inflight == 1 {
+                    1
+                } else {
+                    max_conns_concurrency.min(max_inflight).max(1)
+                };
+                let channel_cap = if max_inflight < 16 {
+                    max_inflight.max(1)
+                } else {
+                    max_inflight.clamp(16, 64)
+                };
+                let decode_limit = cpu_decode_cap.min(max_inflight).max(1);
 
-                let mut inflight = FuturesUnordered::new();
+                let work_items: Vec<FetchWorkItem> = pending
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, seg)| FetchWorkItem {
+                        id: idx,
+                        message_id: format!(
+                            "<{}>",
+                            seg.message_id.trim_matches(|c| c == '<' || c == '>')
+                        ),
+                        expected_bytes: seg.declared_bytes.min(4 * 1024 * 1024) as usize,
+                    })
+                    .collect();
 
-                // Drive batches without ever blocking on `inflight_sem` while `inflight` is non-empty,
-                // because `FuturesUnordered` only polls futures (and releases their permits) during `.next().await`.
-                loop {
-                    while !self.cancelled_jobs.lock().contains(&job.nzo_id)
-                        && !self.should_pause_download(job)
-                        && inflight.len() < max_conns_concurrency
+                let stream_opts = FetchStreamOptions {
+                    group: group.clone(),
+                    post_date: job.post_date,
+                    excluded_servers: HashSet::new(),
+                    max_connections: effective_max_conns,
+                };
+
+                let (tx, mut rx) = mpsc::channel::<FetchWorkResult>(channel_cap);
+                let cancel = Arc::new(AtomicBool::new(false));
+                let pool_clone = self.pool.clone();
+                let cancel_for_stream = cancel.clone();
+                let stream_handle = tokio::spawn(async move {
+                    pool_clone
+                        .fetch_stream(work_items, stream_opts, tx, cancel_for_stream)
+                        .await
+                });
+
+                let mut decode_tasks: FuturesUnordered<
+                    tokio::task::JoinHandle<(usize, String, Result<YencFrame>)>,
+                > = FuturesUnordered::new();
+                let mut rx_closed = false;
+
+                let mut pending_db_verified: Vec<(u32, u64, u64, u32)> =
+                    Vec::with_capacity(DB_BATCH_SIZE);
+                let mut pending_db_states: Vec<(u32, SegmentState, u32)> = Vec::new();
+                let mut pending_delta_bytes: u64 = 0;
+                let mut last_total_size: Option<u64> = file.actual_total_size;
+                let mut last_declared_crc32: Option<u32> = file.declared_crc32;
+                let mut file_meta_dirty = false;
+                let mut last_db_flush = Instant::now();
+                let mut stats_dirty_segs = 0usize;
+
+                let mut early_outcome: Option<DownloadPhaseOutcome> = None;
+                let mut poll_tick = tokio::time::interval(Duration::from_millis(15));
+                poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+                let pending_len = pending.len();
+
+                while !rx_closed || !decode_tasks.is_empty() {
+                    if !cancel.load(Ordering::Acquire)
+                        && (self.is_shutdown_requested()
+                            || self.cancelled_jobs.lock().contains(&job.nzo_id)
+                            || (pending_len > 1 && self.should_pause_download(job)))
                     {
-                        let Some(next_len) = chunk_iter.peek().map(|b| b.len()) else {
-                            break;
-                        };
-                        let permits = (next_len.max(1)).min(max_inflight) as u32;
-                        let inflight_permit = if inflight.is_empty() {
-                            self.inflight_sem
-                                .clone()
-                                .acquire_many_owned(permits)
-                                .await
-                                .map_err(|_| {
-                                    NzbError::Storage("Inflight article limiter closed".into())
-                                })?
-                        } else {
-                            match self.inflight_sem.clone().try_acquire_many_owned(permits) {
-                                Ok(p) => p,
-                                Err(_) => break,
-                            }
-                        };
-                        let seg_batch = chunk_iter.next().unwrap();
-                        inflight.push(fetch_segment_batch(
-                            self.pool.clone(),
-                            seg_batch,
-                            group.clone(),
-                            job.post_date,
-                            inflight_permit,
-                        ));
+                        cancel.store(true, Ordering::Release);
                     }
 
-                    let Some((seg_batch, outcome)) = inflight.next().await else {
-                        break;
+                    enum StepEvent {
+                        Received(Option<FetchWorkResult>),
+                        Decoded(std::result::Result<(usize, String, Result<YencFrame>), tokio::task::JoinError>),
+                        Tick,
+                    }
+
+                    let can_recv = !rx_closed && decode_tasks.len() < decode_limit;
+                    let has_decodes = !decode_tasks.is_empty();
+
+                    let event = tokio::select! {
+                        biased;
+                        decoded = decode_tasks.next(), if has_decodes => {
+                            match decoded {
+                                Some(res) => StepEvent::Decoded(res),
+                                None => StepEvent::Tick,
+                            }
+                        }
+                        recv = rx.recv(), if can_recv => StepEvent::Received(recv),
+                        _ = self.shutdown_notify.notified(), if !cancel.load(Ordering::Acquire) => {
+                            cancel.store(true, Ordering::Release);
+                            StepEvent::Tick
+                        }
+                        _ = poll_tick.tick() => StepEvent::Tick,
                     };
 
-                    if let Some(req_fail) = outcome.required_failure {
-                        let _ = assembler.flush_available();
-                        return Ok(DownloadPhaseOutcome::PausedByRequiredServer(req_fail));
-                    }
-
-                    if !outcome.quota_alerts.is_empty() {
-                        let msg = format!(
-                            "Provider quota exceeded: {}",
-                            outcome.quota_alerts.join(", ")
-                        );
-                        self.notifier
-                            .dispatch(
-                                &cfg,
-                                NotifyEvent::QuotaReached,
-                                "Provider Quota Exceeded",
-                                &msg,
-                                Some(&job.category),
-                                Some(&job.nzo_id),
-                            )
-                            .await;
-                    }
-
-                    for (seg, res) in seg_batch.into_iter().zip(outcome.results) {
-                        match res {
-                            Ok((first_srv, first_raw)) => {
-                                // Decode yEnc and, on corrupt body / CRC mismatch, fail over ONLY
-                                // this segment to backup providers excluding servers that returned
-                                // corrupt payloads.
-                                let mut excluded_srvs = HashSet::new();
-                                let decoded_frame = match decode_yenc(&first_raw) {
-                                    Ok(f) => Ok(f),
-                                    Err(first_err) => {
-                                        excluded_srvs.insert(first_srv.clone());
-                                        let mut last_err = first_err;
-                                        let mut recovered = None;
-                                        let bid = format!(
-                                            "<{}>",
-                                            seg.message_id.trim_matches(|c| c == '<' || c == '>')
-                                        );
-                                        loop {
-                                            let fb = self
-                                                .pool
-                                                .fetch_batch_excluding(
-                                                    std::slice::from_ref(&bid),
-                                                    group.as_deref(),
-                                                    job.post_date,
-                                                    &excluded_srvs,
-                                                )
-                                                .await;
-                                            if let Some(req_fail) = fb.required_failure {
-                                                let _ = assembler.flush_available();
-                                                return Ok(
-                                                    DownloadPhaseOutcome::PausedByRequiredServer(
-                                                        req_fail,
-                                                    ),
-                                                );
-                                            }
-                                            match fb.results.into_iter().next() {
-                                                Some(Ok((backup_srv, backup_raw))) => {
-                                                    match decode_yenc(&backup_raw) {
-                                                        Ok(frame) => {
-                                                            recovered = Some(frame);
+                    match event {
+                        StepEvent::Tick => {
+                            if (!pending_db_verified.is_empty() || !pending_db_states.is_empty())
+                                && last_db_flush.elapsed() >= DB_FLUSH_INTERVAL
+                            {
+                                flush_segment_db_batches(
+                                    &self.store,
+                                    &job.nzo_id,
+                                    file.file_index,
+                                    &mut pending_db_verified,
+                                    &mut pending_delta_bytes,
+                                    &mut pending_db_states,
+                                    &mut file_meta_dirty,
+                                    last_total_size,
+                                    last_declared_crc32,
+                                )?;
+                                last_db_flush = Instant::now();
+                            }
+                        }
+                        StepEvent::Received(None) => {
+                            rx_closed = true;
+                        }
+                        StepEvent::Received(Some(work_res)) => {
+                            let seg = &pending[work_res.id];
+                            total_bytes_tried = total_bytes_tried
+                                .saturating_add(work_res.wire_bytes.max(seg.declared_bytes));
+                            match work_res.outcome {
+                                Ok(raw_body) => {
+                                    let id = work_res.id;
+                                    let provider_id = work_res.provider_id;
+                                    // Parallel multi-core yEnc decode on Tokio blocking pool;
+                                    // `raw_body` is dropped immediately once decoded so we never hold
+                                    // both raw and decoded buffers in RAM simultaneously.
+                                    decode_tasks.push(tokio::task::spawn_blocking(move || {
+                                        let decoded = decode_yenc(&raw_body);
+                                        drop(raw_body);
+                                        (id, provider_id, decoded)
+                                    }));
+                                }
+                                Err(NntpError::ArticleNotFound) => {
+                                    pending_db_states.push((
+                                        seg.seg_number,
+                                        SegmentState::Missing,
+                                        seg.attempts + 1,
+                                    ));
+                                    missing_data_segments += 1;
+                                }
+                                Err(e) => {
+                                    pending_db_states.push((
+                                        seg.seg_number,
+                                        SegmentState::Failed,
+                                        seg.attempts + 1,
+                                    ));
+                                    job.warnings.push(format!(
+                                        "Segment {} of '{}' download error: {e}",
+                                        seg.seg_number, file.filename
+                                    ));
+                                    missing_data_segments += 1;
+                                }
+                            }
+                        }
+                        StepEvent::Decoded(Err(join_err)) => {
+                            return Err(NzbError::Storage(format!(
+                                "yEnc decode worker panicked: {join_err}"
+                            )));
+                        }
+                        StepEvent::Decoded(Ok((idx, first_srv, decoded_res))) => {
+                            let seg = &pending[idx];
+                            // On corrupt yEnc / CRC mismatch, fail over ONLY this segment to remaining
+                            // providers (excluding servers that returned corrupt payloads).
+                            let final_decoded = match decoded_res {
+                                Ok(frame) => Ok(frame),
+                                Err(first_err) => {
+                                    let mut excluded_srvs = HashSet::new();
+                                    if !first_srv.is_empty() {
+                                        excluded_srvs.insert(first_srv);
+                                    }
+                                    let mut last_err = first_err;
+                                    let mut recovered = None;
+                                    let bid = format!(
+                                        "<{}>",
+                                        seg.message_id.trim_matches(|c| c == '<' || c == '>')
+                                    );
+                                    let mut req_fail_hit = None;
+                                    loop {
+                                        let fb = self
+                                            .pool
+                                            .fetch_batch_excluding(
+                                                std::slice::from_ref(&bid),
+                                                group.as_deref(),
+                                                job.post_date,
+                                                &excluded_srvs,
+                                            )
+                                            .await;
+                                        if let Some(rf) = fb.required_failure {
+                                            req_fail_hit = Some(rf);
+                                            break;
+                                        }
+                                        match fb.results.into_iter().next() {
+                                            Some(Ok((backup_srv, backup_raw))) => {
+                                                let dec = tokio::task::spawn_blocking(move || {
+                                                    let r = decode_yenc(&backup_raw);
+                                                    drop(backup_raw);
+                                                    r
+                                                })
+                                                .await
+                                                .map_err(|je| {
+                                                    NzbError::Storage(format!(
+                                                        "yEnc failover decode panicked: {je}"
+                                                    ))
+                                                })?;
+                                                match dec {
+                                                    Ok(frame) => {
+                                                        recovered = Some(frame);
+                                                        break;
+                                                    }
+                                                    Err(e2) => {
+                                                        last_err = e2;
+                                                        if !excluded_srvs.insert(backup_srv) {
                                                             break;
                                                         }
-                                                        Err(e2) => {
-                                                            last_err = e2;
-                                                            if !excluded_srvs.insert(backup_srv) {
-                                                                break;
-                                                            }
-                                                        }
                                                     }
                                                 }
-                                                _ => break,
                                             }
-                                        }
-                                        match recovered {
-                                            Some(frame) => Ok(frame),
-                                            None => Err(last_err),
+                                            _ => break,
                                         }
                                     }
-                                };
+                                    if let Some(rf) = req_fail_hit {
+                                        cancel.store(true, Ordering::Release);
+                                        early_outcome =
+                                            Some(DownloadPhaseOutcome::PausedByRequiredServer(rf));
+                                        break;
+                                    }
+                                    match recovered {
+                                        Some(frame) => Ok(frame),
+                                        None => Err(last_err),
+                                    }
+                                }
+                            };
 
-                                match decoded_frame {
-                                    Ok(frame) => {
-                                        let decoded_len = frame.data.len() as u64;
-                                        assembler.set_fault(self.faults.current_storage_fault());
-                                        match assembler.write_segment(
-                                            seg.seg_number,
+                            match final_decoded {
+                                Ok(frame) => {
+                                    let decoded_len = frame.data.len() as u64;
+                                    // Stream-verify PAR2 slices directly from memory BEFORE moving
+                                    // `frame.data` into `FileAssembler` (zero extra buffer clone!).
+                                    if cfg.par2_streaming_verify && !file.is_par2 {
+                                        streaming_par2.feed_contiguous_range(
+                                            &file.filename,
                                             frame.offset,
-                                            frame.data.clone(),
-                                            frame.actual_crc32,
+                                            &frame.data,
                                             frame.total_size,
-                                            frame.declared_file_crc32,
-                                        ) {
-                                            Ok(accepted_new) => {
-                                                // Stream-verify PAR2 slices directly from memory (0 disk rereads!)
-                                                if cfg.par2_streaming_verify && !file.is_par2 {
-                                                    streaming_par2.feed_contiguous_range(
-                                                        &file.filename,
-                                                        frame.offset,
-                                                        &frame.data,
-                                                        frame.total_size,
+                                        );
+                                    }
+                                    assembler.set_fault(self.faults.current_storage_fault());
+                                    match assembler.write_segment(
+                                        seg.seg_number,
+                                        frame.offset,
+                                        frame.data,
+                                        frame.actual_crc32,
+                                        frame.total_size,
+                                        frame.declared_file_crc32,
+                                    ) {
+                                        Ok(accepted_new) => {
+                                            if last_total_size != Some(frame.total_size)
+                                                || (frame.declared_file_crc32.is_some()
+                                                    && last_declared_crc32
+                                                        != frame.declared_file_crc32)
+                                            {
+                                                last_total_size = Some(frame.total_size);
+                                                if frame.declared_file_crc32.is_some() {
+                                                    last_declared_crc32 = frame.declared_file_crc32;
+                                                }
+                                                file_meta_dirty = true;
+                                            }
+                                            pending_db_verified.push((
+                                                seg.seg_number,
+                                                frame.offset,
+                                                decoded_len,
+                                                frame.actual_crc32,
+                                            ));
+                                            stats_dirty_segs += 1;
+
+                                            if accepted_new {
+                                                job.bytes_downloaded += decoded_len;
+                                                pending_delta_bytes += decoded_len;
+                                                let used = self
+                                                    .quota_bytes_used
+                                                    .fetch_add(decoded_len, Ordering::SeqCst)
+                                                    + decoded_len;
+                                                if cfg.quota_size_bytes > 0
+                                                    && used >= cfg.quota_size_bytes
+                                                {
+                                                    cancel.store(true, Ordering::Release);
+                                                    early_outcome = Some(
+                                                        DownloadPhaseOutcome::PausedByQuota(format!(
+                                                            "Global download quota ({} bytes) reached",
+                                                            cfg.quota_size_bytes
+                                                        )),
                                                     );
+                                                    break;
                                                 }
-                                                self.store.update_job_file_meta(
-                                                    &job.nzo_id,
-                                                    file.file_index,
-                                                    Some(frame.total_size),
-                                                    frame.declared_file_crc32,
-                                                    false,
-                                                )?;
-                                                self.store.mark_segment_verified(
-                                                    &job.nzo_id,
-                                                    file.file_index,
-                                                    seg.seg_number,
-                                                    frame.offset,
-                                                    decoded_len,
-                                                    frame.actual_crc32,
-                                                )?;
-                                                if accepted_new {
-                                                    job.bytes_downloaded += decoded_len;
-                                                    let used = self
-                                                        .quota_bytes_used
-                                                        .fetch_add(decoded_len, Ordering::SeqCst)
-                                                        + decoded_len;
-                                                    if cfg.quota_size_bytes > 0
-                                                        && used >= cfg.quota_size_bytes
-                                                    {
-                                                        let _ = assembler.flush_available();
-                                                        self.store.update_job(job)?;
-                                                        return Ok(
-                                                            DownloadPhaseOutcome::PausedByQuota(
-                                                                format!(
-                                                                    "Global download quota ({} bytes) reached",
-                                                                    cfg.quota_size_bytes
-                                                                ),
-                                                            ),
-                                                        );
-                                                    }
-                                                }
-                                            }
-                                            Err(NzbError::DiskFull(msg)) => {
-                                                self.store.update_job(job)?;
-                                                return Ok(DownloadPhaseOutcome::PausedByDiskFull(
-                                                    msg,
-                                                ));
-                                            }
-                                            Err(e) => {
-                                                self.store.update_job(job)?;
-                                                return Ok(
-                                                    DownloadPhaseOutcome::InterruptedForRecovery(
-                                                        e.to_string(),
-                                                    ),
-                                                );
                                             }
                                         }
+                                        Err(NzbError::DiskFull(msg)) => {
+                                            cancel.store(true, Ordering::Release);
+                                            early_outcome =
+                                                Some(DownloadPhaseOutcome::PausedByDiskFull(msg));
+                                            break;
+                                        }
+                                        Err(e) => {
+                                            cancel.store(true, Ordering::Release);
+                                            early_outcome = Some(
+                                                DownloadPhaseOutcome::InterruptedForRecovery(
+                                                    e.to_string(),
+                                                ),
+                                            );
+                                            break;
+                                        }
                                     }
-                                    Err(e) => {
-                                        // Corrupt yEnc / bad pcrc32 / truncated article across all tried providers
-                                        self.store.mark_segment_state(
-                                            &job.nzo_id,
-                                            file.file_index,
-                                            seg.seg_number,
-                                            SegmentState::Failed,
-                                            seg.attempts + 1,
-                                        )?;
-                                        job.warnings.push(format!(
-                                            "Segment {} of '{}' failed integrity check: {e}",
-                                            seg.seg_number, file.filename
-                                        ));
-                                        missing_data_segments += 1;
+                                }
+                                Err(e) => {
+                                    // Corrupt yEnc / bad pcrc32 / truncated article across all tried providers
+                                    pending_db_states.push((
+                                        seg.seg_number,
+                                        SegmentState::Failed,
+                                        seg.attempts + 1,
+                                    ));
+                                    job.warnings.push(format!(
+                                        "Segment {} of '{}' failed integrity check: {e}",
+                                        seg.seg_number, file.filename
+                                    ));
+                                    missing_data_segments += 1;
+                                }
+                            }
+
+                            if pending_db_verified.len() >= DB_BATCH_SIZE
+                                || pending_db_states.len() >= DB_BATCH_SIZE
+                                || last_db_flush.elapsed() >= DB_FLUSH_INTERVAL
+                            {
+                                flush_segment_db_batches(
+                                    &self.store,
+                                    &job.nzo_id,
+                                    file.file_index,
+                                    &mut pending_db_verified,
+                                    &mut pending_delta_bytes,
+                                    &mut pending_db_states,
+                                    &mut file_meta_dirty,
+                                    last_total_size,
+                                    last_declared_crc32,
+                                )?;
+                                last_db_flush = Instant::now();
+                                if stats_dirty_segs >= DB_BATCH_SIZE {
+                                    stats_dirty_segs = 0;
+                                    for st in self.pool.all_stats() {
+                                        let _ = self.store.upsert_server_stats(&st);
                                     }
                                 }
                             }
-                            Err(NntpError::ArticleNotFound) => {
-                                self.store.mark_segment_state(
-                                    &job.nzo_id,
-                                    file.file_index,
-                                    seg.seg_number,
-                                    SegmentState::Missing,
-                                    seg.attempts + 1,
-                                )?;
-                                missing_data_segments += 1;
-                            }
-                            Err(e) => {
-                                self.store.mark_segment_state(
-                                    &job.nzo_id,
-                                    file.file_index,
-                                    seg.seg_number,
-                                    SegmentState::Failed,
-                                    seg.attempts + 1,
-                                )?;
-                                job.warnings.push(format!(
-                                    "Segment {} of '{}' download error: {e}",
-                                    seg.seg_number, file.filename
-                                ));
-                                missing_data_segments += 1;
-                            }
                         }
                     }
-                    self.store.update_job(job)?;
-                    if self.cancelled_jobs.lock().contains(&job.nzo_id) {
-                        let _ = assembler.flush_available();
-                        return Ok(DownloadPhaseOutcome::Cancelled);
-                    }
-                    if self.should_pause_download(job) && inflight.is_empty() {
-                        let _ = assembler.flush_available();
-                        self.store.update_job(job)?;
-                        return Ok(DownloadPhaseOutcome::PausedByUser);
+                }
+
+                // Close receiver so stream workers unblock immediately if we broke out early.
+                drop(rx);
+                drop(decode_tasks);
+                let summary = stream_handle.await.unwrap_or_default();
+
+                if !summary.quota_alerts.is_empty() {
+                    let msg = format!(
+                        "Provider quota exceeded: {}",
+                        summary.quota_alerts.join(", ")
+                    );
+                    self.notifier
+                        .dispatch(
+                            &cfg,
+                            NotifyEvent::QuotaReached,
+                            "Provider Quota Exceeded",
+                            &msg,
+                            Some(&job.category),
+                            Some(&job.nzo_id),
+                        )
+                        .await;
+                }
+
+                // Always commit any remaining batched SQLite writes & server stats before returning.
+                flush_segment_db_batches(
+                    &self.store,
+                    &job.nzo_id,
+                    file.file_index,
+                    &mut pending_db_verified,
+                    &mut pending_delta_bytes,
+                    &mut pending_db_states,
+                    &mut file_meta_dirty,
+                    last_total_size,
+                    last_declared_crc32,
+                )?;
+                if stats_dirty_segs > 0 {
+                    for st in self.pool.all_stats() {
+                        let _ = self.store.upsert_server_stats(&st);
                     }
                 }
-                if self.should_pause_download(job) {
+
+                if let Some(outcome) = early_outcome {
                     let _ = assembler.flush_available();
+                    self.store.update_job(job)?;
+                    return Ok(outcome);
+                }
+
+                if let Some(req_fail) = summary.required_failure {
+                    let _ = assembler.flush_all();
+                    self.store.update_job(job)?;
+                    return Ok(DownloadPhaseOutcome::PausedByRequiredServer(req_fail));
+                }
+
+                if self.cancelled_jobs.lock().contains(&job.nzo_id) {
+                    let _ = assembler.flush_available();
+                    return Ok(DownloadPhaseOutcome::Cancelled);
+                }
+
+                if self.is_shutdown_requested() {
+                    let _ = assembler.flush_all();
+                    self.store.update_job(job)?;
+                    return Ok(DownloadPhaseOutcome::PausedByShutdown);
+                }
+
+                // If paused mid-file (with unfetched segments left), flush all cached data to disk
+                // and pause immediately without attempting to finalize the incomplete file.
+                if self.should_pause_download(job) && !summary.cancelled_items.is_empty() {
+                    let _ = assembler.flush_all();
                     self.store.update_job(job)?;
                     return Ok(DownloadPhaseOutcome::PausedByUser);
                 }
+
+                self.store.update_job(job)?;
             }
 
             // Flush & finalize file
@@ -2474,7 +2835,7 @@ impl NzbEngine {
                 Err(NzbError::DiskFull(msg)) => {
                     return Ok(DownloadPhaseOutcome::PausedByDiskFull(msg));
                 }
-                Err(e) => {
+                Err(_e) => {
                     // Flush whatever partial ranges were received so PAR2 repair can repair missing slices!
                     let _ = assembler.flush_available();
                     if let Some(total) = assembler.total_size() {
@@ -2488,25 +2849,25 @@ impl NzbEngine {
                         du.abort("Incomplete/corrupt volume requires PAR2 repair");
                     }
                     if !has_par2_recovery {
-                        return Ok(DownloadPhaseOutcome::Failed(format!(
-                            "File '{}' incomplete/corrupt and no PAR2 recovery available: {e}",
-                            file.filename
-                        )));
+                        return Ok(DownloadPhaseOutcome::Failed(
+                            "Download failed - Not on your server(s)".to_string(),
+                        ));
                     }
                 }
             }
         }
 
         if missing_data_segments > 0 && !has_par2_recovery {
-            return Ok(DownloadPhaseOutcome::Failed(format!(
-                "Download failed with {missing_data_segments} missing/corrupt segment(s) and no PAR2 recovery"
-            )));
+            return Ok(DownloadPhaseOutcome::Failed(
+                "Download failed - Not on your server(s)".to_string(),
+            ));
         }
 
         let du_report = direct_unpacker.and_then(|du| du.finish());
         Ok(DownloadPhaseOutcome::ReadyForPostProc {
             streaming_par2,
             direct_unpack_report: du_report,
+            bytes_tried: total_bytes_tried.max(job.bytes_downloaded),
         })
     }
 
@@ -2518,18 +2879,20 @@ impl NzbEngine {
         postproc_time: u64,
     ) -> Result<()> {
         let cfg = self.config_snapshot();
+        let clean_reason = sanitize_error_paths(&reason);
         job.status = JobStatus::Failed;
-        job.fail_message = reason.clone();
+        job.fail_message = clean_reason.clone();
         job.completed_at = Some(Timestamp::now().as_second());
         self.store.update_job(job)?;
         self.record_history_entry(job, download_time, postproc_time)?;
+        self.processed_since_idle.fetch_add(1, Ordering::SeqCst);
 
         self.notifier
             .dispatch(
                 &cfg,
                 NotifyEvent::Failed,
                 &format!("Failed: {}", job.name),
-                &reason,
+                &clean_reason,
                 Some(&job.category),
                 Some(&job.nzo_id),
             )
@@ -2572,12 +2935,24 @@ impl NzbEngine {
         download_time: u64,
         postproc_time: u64,
     ) -> Result<()> {
-        let storage_path = job
-            .final_dir
-            .as_ref()
-            .unwrap_or(&job.work_dir)
-            .to_string_lossy()
-            .into_owned();
+        let dir_path = job.final_dir.as_ref().unwrap_or(&job.work_dir);
+        let path_str = dir_path.to_string_lossy().into_owned();
+        let storage_str = if job.status == JobStatus::Completed {
+            if let Some(ref fdir) = job.final_dir {
+                single_file_storage_path(fdir)
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path_str.clone())
+            } else {
+                path_str.clone()
+            }
+        } else {
+            path_str.clone()
+        };
+        let total_bytes = if job.bytes_downloaded > 0 {
+            job.bytes_downloaded
+        } else {
+            job.bytes_total
+        };
         let rec = HistoryRecord {
             nzo_id: job.nzo_id.clone(),
             name: job.name.clone(),
@@ -2595,10 +2970,10 @@ impl NzbEngine {
             },
             script: job.script.clone(),
             status: job.status.as_str().to_string(),
-            fail_message: job.fail_message.clone(),
-            bytes: job.bytes_downloaded.max(job.bytes_total),
-            storage: storage_path.clone(),
-            path: storage_path,
+            fail_message: sanitize_error_paths(&job.fail_message),
+            bytes: total_bytes,
+            storage: storage_str,
+            path: path_str,
             completed: job.completed_at.unwrap_or_else(|| Timestamp::now().as_second()),
             download_time,
             postproc_time,
@@ -2620,6 +2995,7 @@ impl NzbEngine {
 enum DownloadPhaseOutcome {
     Cancelled,
     PausedByUser,
+    PausedByShutdown,
     PausedByRequiredServer(RequiredServerFailure),
     PausedByQuota(String),
     PausedByDiskFull(String),
@@ -2628,6 +3004,7 @@ enum DownloadPhaseOutcome {
     ReadyForPostProc {
         streaming_par2: StreamingPar2Verifier,
         direct_unpack_report: Option<nzbrush_core::archive::ExtractReport>,
+        bytes_tried: u64,
     },
 }
 
@@ -2640,7 +3017,11 @@ struct EnginePar2Fetcher<'a> {
 }
 
 impl<'a> Par2VolumeFetcher for EnginePar2Fetcher<'a> {
-    async fn fetch_recovery_volumes(&self, target_set_id: [u8; 16], needed_slices: usize) -> Result<usize> {
+    async fn fetch_recovery_volumes(
+        &self,
+        target_set_id: [u8; 16],
+        needed_slices: usize,
+    ) -> Result<(usize, u64)> {
         let cfg = self.engine.config_snapshot();
         let files = self.engine.store.get_job_files(&self.nzo_id)?;
         let mut recovery_vols: Vec<JobFileRecord> = files
@@ -2651,6 +3032,7 @@ impl<'a> Par2VolumeFetcher for EnginePar2Fetcher<'a> {
         recovery_vols.sort_by_key(|f| f.declared_bytes);
 
         let mut downloaded_files = 0usize;
+        let mut total_fetched_bytes = 0u64;
         let mut fetched_slices_for_target = 0usize;
 
         for vol in recovery_vols {
@@ -2680,28 +3062,43 @@ impl<'a> Par2VolumeFetcher for EnginePar2Fetcher<'a> {
                 cfg.article_cache_limit_bytes,
                 self.engine.limiter.metrics.clone(),
             );
+            let mut verified_batch: Vec<(u32, u64, u64, u32)> = Vec::with_capacity(segs.len());
+            let mut vol_bytes = 0u64;
 
             for (seg, res) in segs.into_iter().zip(outcome.results) {
                 if let Ok((_, raw)) = res {
                     if let Ok(frame) = decode_yenc(&raw) {
-                        let _ = asm.write_segment(
+                        let decoded_len = frame.data.len() as u64;
+                        if let Ok(accepted_new) = asm.write_segment(
                             seg.seg_number,
                             frame.offset,
                             frame.data,
                             frame.actual_crc32,
                             frame.total_size,
                             frame.declared_file_crc32,
-                        );
-                        let _ = self.engine.store.mark_segment_verified(
-                            &self.nzo_id,
-                            vol.file_index,
-                            seg.seg_number,
-                            frame.offset,
-                            frame.expected_len,
-                            frame.actual_crc32,
-                        );
+                        ) {
+                            verified_batch.push((
+                                seg.seg_number,
+                                frame.offset,
+                                decoded_len,
+                                frame.actual_crc32,
+                            ));
+                            if accepted_new {
+                                vol_bytes = vol_bytes.saturating_add(decoded_len);
+                            }
+                        }
                     }
                 }
+            }
+
+            if !verified_batch.is_empty() || vol_bytes > 0 {
+                let _ = self.engine.store.mark_segments_verified_batch(
+                    &self.nzo_id,
+                    vol.file_index,
+                    &verified_batch,
+                    vol_bytes,
+                );
+                total_fetched_bytes = total_fetched_bytes.saturating_add(vol_bytes);
             }
 
             if asm.finalize().is_ok() {
@@ -2722,24 +3119,60 @@ impl<'a> Par2VolumeFetcher for EnginePar2Fetcher<'a> {
             }
         }
 
-        Ok(downloaded_files)
+        Ok((downloaded_files, total_fetched_bytes))
     }
 }
 
-async fn fetch_segment_batch(
-    pool: Arc<ProviderPool>,
-    seg_batch: Vec<JobSegmentRecord>,
-    group: Option<String>,
-    post_date: Option<i64>,
-    inflight_permit: tokio::sync::OwnedSemaphorePermit,
-) -> (Vec<JobSegmentRecord>, nzbrush_nntp::pool::BatchFetchOutcome) {
-    let _permit = inflight_permit;
-    let bids: Vec<String> = seg_batch
-        .iter()
-        .map(|s| format!("<{}>", s.message_id.trim_matches(|c| c == '<' || c == '>')))
-        .collect();
-    let outcome = pool.fetch_batch(&bids, group.as_deref(), post_date).await;
-    (seg_batch, outcome)
+#[allow(clippy::too_many_arguments)]
+fn flush_segment_db_batches(
+    store: &StateStore,
+    nzo_id: &str,
+    file_index: usize,
+    pending_verified: &mut Vec<(u32, u64, u64, u32)>,
+    pending_delta_bytes: &mut u64,
+    pending_states: &mut Vec<(u32, SegmentState, u32)>,
+    file_meta_dirty: &mut bool,
+    last_total_size: Option<u64>,
+    last_declared_crc32: Option<u32>,
+) -> Result<()> {
+    if *file_meta_dirty {
+        store.update_job_file_meta(nzo_id, file_index, last_total_size, last_declared_crc32, false)?;
+        *file_meta_dirty = false;
+    }
+    if !pending_verified.is_empty() || *pending_delta_bytes > 0 {
+        store.mark_segments_verified_batch(
+            nzo_id,
+            file_index,
+            pending_verified,
+            *pending_delta_bytes,
+        )?;
+        pending_verified.clear();
+        *pending_delta_bytes = 0;
+    }
+    if !pending_states.is_empty() {
+        store.mark_segments_state_batch(nzo_id, file_index, pending_states)?;
+        pending_states.clear();
+    }
+    Ok(())
+}
+
+/// If `dir` contains exactly one regular file and zero subdirectories, return that file's path.
+fn single_file_storage_path(dir: &Path) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut single_file: Option<PathBuf> = None;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            return None;
+        }
+        if p.is_file() {
+            if single_file.is_some() {
+                return None;
+            }
+            single_file = Some(p);
+        }
+    }
+    single_file
 }
 
 fn entries_count_is_one(ids: &[String], warnings: &[String]) -> bool {
@@ -2754,5 +3187,125 @@ struct ActiveJobGuard<'a> {
 impl<'a> Drop for ActiveJobGuard<'a> {
     fn drop(&mut self) {
         self.set.lock().remove(&self.nzo_id);
+    }
+}
+
+struct ActiveDownloadWorkerGuard<'a> {
+    counter: &'a AtomicUsize,
+    notify: &'a tokio::sync::Notify,
+}
+
+impl<'a> ActiveDownloadWorkerGuard<'a> {
+    fn enter(counter: &'a AtomicUsize, notify: &'a tokio::sync::Notify) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self { counter, notify }
+    }
+}
+
+impl<'a> Drop for ActiveDownloadWorkerGuard<'a> {
+    fn drop(&mut self) {
+        if self.counter.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.notify.notify_waiters();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nzbrush_core::config::{NotificationChannel, NotificationChannelKind};
+
+    #[test]
+    fn single_file_storage_path_distinguishes_single_vs_multi_and_subdirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let single_dir = tmp.path().join("single");
+        std::fs::create_dir_all(&single_dir).unwrap();
+        let only_file = single_dir.join("movie.mkv");
+        std::fs::write(&only_file, b"payload").unwrap();
+        assert_eq!(single_file_storage_path(&single_dir), Some(only_file));
+
+        let multi_dir = tmp.path().join("multi");
+        std::fs::create_dir_all(&multi_dir).unwrap();
+        std::fs::write(multi_dir.join("a.bin"), b"a").unwrap();
+        std::fs::write(multi_dir.join("b.bin"), b"b").unwrap();
+        assert_eq!(single_file_storage_path(&multi_dir), None);
+
+        let nested_dir = tmp.path().join("nested");
+        std::fs::create_dir_all(nested_dir.join("sub")).unwrap();
+        std::fs::write(nested_dir.join("a.bin"), b"a").unwrap();
+        assert_eq!(single_file_storage_path(&nested_dir), None);
+    }
+
+    #[tokio::test]
+    async fn startup_shutdown_and_queue_done_after_failed_job_notifications() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+        cfg.notifications = vec![NotificationChannel {
+            name: "audit_webhook".into(),
+            enabled: true,
+            kind: NotificationChannelKind::Webhook {
+                url: "http://127.0.0.1:1/unreachable".into(),
+                headers: HashMap::new(),
+            },
+            events: vec![
+                NotifyEvent::Startup,
+                NotifyEvent::Shutdown,
+                NotifyEvent::PostProcessStart,
+                NotifyEvent::Failed,
+                NotifyEvent::QueueDone,
+            ],
+            categories: vec![],
+        }];
+
+        let engine = NzbEngine::new(cfg).unwrap();
+        engine.notify_startup().await;
+
+        let nzb_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+  <file poster="tester" date="1700000000" subject="Missing [1/1] - &quot;missing.bin&quot; yEnc (1/1)">
+    <groups><group>alt.binaries.test</group></groups>
+    <segments>
+      <segment bytes="1024" number="1">missing_seg@nzbrush.invalid</segment>
+    </segments>
+  </file>
+</nzb>"#;
+
+        let add = engine
+            .add_nzb_bytes(
+                "missing.nzb",
+                nzb_xml.as_bytes(),
+                AddJobOptions {
+                    name: Some("MissingJob".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let nzo_id = &add.nzo_ids[0];
+        engine.run_until_idle().await.unwrap();
+
+        let hist = engine.store.get_history_item(nzo_id).unwrap().unwrap();
+        assert_eq!(hist.status, "Failed");
+        assert_eq!(hist.fail_message, "Download failed - Not on your server(s)");
+        assert!(!hist.fail_message.contains("/tmp/"));
+        assert!(!hist.fail_message.contains("/private/"));
+
+        engine.request_shutdown();
+        engine.wait_for_active_flush(Duration::from_secs(1)).await;
+        engine.notify_shutdown().await;
+
+        let events: Vec<NotifyEvent> = engine
+            .notification_records()
+            .into_iter()
+            .map(|r| r.event)
+            .collect();
+        assert!(events.contains(&NotifyEvent::Startup));
+        assert!(events.contains(&NotifyEvent::PostProcessStart));
+        assert!(events.contains(&NotifyEvent::Failed));
+        assert!(
+            events.contains(&NotifyEvent::QueueDone),
+            "QueueDone must fire even when all jobs failed; got {events:?}"
+        );
+        assert!(events.contains(&NotifyEvent::Shutdown));
     }
 }
