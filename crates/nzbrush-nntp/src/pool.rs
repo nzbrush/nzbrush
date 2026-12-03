@@ -1,7 +1,9 @@
 use crate::client::NntpConnection;
 use crate::protocol::{NntpError, NntpResult};
 use crate::throttle::BandwidthLimiter;
-use chrono::{NaiveDate, Utc};
+use jiff::civil::Date;
+use jiff::tz::Offset;
+use jiff::Timestamp;
 use nzbrush_core::config::{ProxyConfig, ServerConfig};
 use nzbrush_core::state::ServerStatsRecord;
 use parking_lot::Mutex;
@@ -73,7 +75,7 @@ impl ProviderRuntime {
         // Retention optimization
         if cfg.retention_days > 0 {
             if let Some(pdate) = post_date {
-                let age_secs = Utc::now().timestamp().saturating_sub(pdate);
+                let age_secs = Timestamp::now().as_second().saturating_sub(pdate);
                 let max_secs = (cfg.retention_days as i64) * 86_400;
                 if age_secs > max_secs {
                     return false;
@@ -202,7 +204,7 @@ impl ProviderPool {
 
     /// Check all enabled servers for expired or soon-expiring `expire_date` (YYYY-MM-DD, within 7 days).
     pub fn check_expiry_alerts(&self) -> Vec<(String, String)> {
-        let today = Utc::now().date_naive();
+        let today = Offset::UTC.to_datetime(Timestamp::now()).date();
         let mut alerts = Vec::new();
         for p in self.providers.lock().iter() {
             let cfg = p.config.lock();
@@ -210,8 +212,8 @@ impl ProviderPool {
                 continue;
             }
             if let Some(ref exp_str) = cfg.expire_date {
-                if let Ok(exp_date) = NaiveDate::parse_from_str(exp_str.trim(), "%Y-%m-%d") {
-                    let days_left = (exp_date - today).num_days();
+                if let Ok(exp_date) = exp_str.trim().parse::<Date>() {
+                    let days_left = today.until(exp_date).map(|s| s.get_days()).unwrap_or(0);
                     if days_left < 0 {
                         alerts.push((
                             cfg.name.clone(),

@@ -6,7 +6,7 @@ license.workspace = true
 
 [dependencies]
 bzip2.workspace = true
-chrono.workspace = true
+jiff.workspace = true
 crc32fast.workspace = true
 flate2.workspace = true
 globset.workspace = true

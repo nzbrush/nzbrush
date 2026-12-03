@@ -1,5 +1,5 @@
 use crate::http_client::build_http_client;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use globset::Glob;
 use nzbrush_core::config::{Config, PostProcessLevel, Priority, RssFeedConfig, RssFilterAction, RssFilterRule};
 use nzbrush_core::error::{NzbError, Result};
@@ -159,10 +159,10 @@ pub fn parse_rss_xml(xml: &str) -> Result<Vec<ParsedRssEntry>> {
                             }
                         }
                         "pubdate" => {
-                            if let Ok(dt) = DateTime::parse_from_rfc2822(&v) {
-                                pub_date = dt.timestamp();
-                            } else if let Ok(dt) = DateTime::parse_from_rfc3339(&v) {
-                                pub_date = dt.timestamp();
+                            if let Ok(zdt) = jiff::fmt::rfc2822::parse(&v) {
+                                pub_date = zdt.timestamp().as_second();
+                            } else if let Ok(ts) = v.parse::<Timestamp>() {
+                                pub_date = ts.as_second();
                             }
                         }
                         "size" => {
@@ -459,7 +459,7 @@ pub fn reevaluate_stored_feed_items(
     store: &StateStore,
     feed: &RssFeedConfig,
 ) -> Result<Vec<(RssItemRecord, RssEvalOutcome)>> {
-    let now = Utc::now().timestamp();
+    let now = Timestamp::now().as_second();
     let stored = store.list_rss_items(&feed.name)?;
     let mut matched = Vec::new();
     for mut item in stored {

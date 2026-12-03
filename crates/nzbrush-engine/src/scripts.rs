@@ -1,4 +1,4 @@
-use chrono::Utc;
+use jiff::Timestamp;
 use nzbrush_core::config::{Config, PostProcessLevel, Priority};
 use nzbrush_core::error::{NzbError, Result};
 use nzbrush_core::sorting::assert_within_allowed_roots;
@@ -205,7 +205,7 @@ pub async fn run_post_proc_script(
     secrets_to_redact: &[&str],
 ) -> Result<ScriptRunResult> {
     let path = resolve_script_path(cfg, script_name)?;
-    let started_at = Utc::now().timestamp();
+    let started_at = Timestamp::now().as_second();
 
     let files_list: Vec<String> = final_files
         .iter()
@@ -242,7 +242,7 @@ pub async fn run_post_proc_script(
 
     let (exit_code, stdout, stderr, timed_out) =
         exec_script(&path, Some(complete_dir), &env_vars, cfg.script_timeout_secs).await?;
-    let finished_at = Utc::now().timestamp();
+    let finished_at = Timestamp::now().as_second();
     let combined = format_output(&stdout, &stderr, timed_out);
     let redacted = redact_secrets(&combined, secrets_to_redact);
 
@@ -279,7 +279,7 @@ pub async fn run_notification_script(
     secrets_to_redact: &[&str],
 ) -> Result<ScriptRunResult> {
     let path = resolve_script_path(cfg, script_name)?;
-    let started_at = Utc::now().timestamp();
+    let started_at = Timestamp::now().as_second();
 
     let env_vars = build_prefixed_env(
         cfg,
@@ -295,7 +295,7 @@ pub async fn run_notification_script(
 
     let (exit_code, stdout, stderr, timed_out) =
         exec_script(&path, cfg.script_dir.as_deref(), &env_vars, cfg.script_timeout_secs).await?;
-    let finished_at = Utc::now().timestamp();
+    let finished_at = Timestamp::now().as_second();
     let combined = format_output(&stdout, &stderr, timed_out);
     let redacted = redact_secrets(&combined, secrets_to_redact);
 
@@ -327,7 +327,7 @@ pub async fn run_end_of_queue_script(
     completed_count: usize,
 ) -> Result<ScriptRunResult> {
     let path = resolve_script_path(cfg, script_name)?;
-    let started_at = Utc::now().timestamp();
+    let started_at = Timestamp::now().as_second();
 
     let env_vars = build_prefixed_env(
         cfg,
@@ -340,7 +340,7 @@ pub async fn run_end_of_queue_script(
 
     let (exit_code, stdout, stderr, timed_out) =
         exec_script(&path, cfg.script_dir.as_deref(), &env_vars, cfg.script_timeout_secs).await?;
-    let finished_at = Utc::now().timestamp();
+    let finished_at = Timestamp::now().as_second();
     let combined = format_output(&stdout, &stderr, timed_out);
 
     let log_record = ScriptLogRecord {

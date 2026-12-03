@@ -590,8 +590,8 @@ async fn maybe_run_pp_script(
             stage: "postproc".into(),
             exit_code: -1,
             output: format!("Failed to run script: {e}"),
-            started_at: chrono::Utc::now().timestamp(),
-            finished_at: chrono::Utc::now().timestamp(),
+            started_at: jiff::Timestamp::now().as_second(),
+            finished_at: jiff::Timestamp::now().as_second(),
         }),
     }
 }

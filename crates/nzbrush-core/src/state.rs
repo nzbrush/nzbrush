@@ -2,7 +2,7 @@ use crate::config::{PostProcessLevel, Priority};
 use crate::error::{NzbError, Result};
 use crate::nzb::NzbDocument;
 use crate::storage::VerifiedSegmentRecord;
-use chrono::Utc;
+use jiff::Timestamp;
 use parking_lot::Mutex;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -1487,7 +1487,7 @@ impl StateStore {
             if job.published {
                 // Already published before crash: finalize as Completed without re-publishing!
                 job.status = JobStatus::Completed;
-                job.completed_at = Some(Utc::now().timestamp());
+                job.completed_at = Some(Timestamp::now().as_second());
                 self.update_job(&job)?;
                 report.finalized_published_jobs += 1;
                 continue;
@@ -1549,7 +1549,7 @@ impl StateStore {
                             work_dir: orphan.clone(),
                             final_dir: None,
                             queue_order: order,
-                            created_at: Utc::now().timestamp(),
+                            created_at: Timestamp::now().as_second(),
                             completed_at: None,
                             bytes_total: parsed.document.total_declared_bytes(),
                             bytes_downloaded: 0,

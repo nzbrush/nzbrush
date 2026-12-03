@@ -581,8 +581,8 @@ async fn handle_queue(
     let queue_timeleft = engine.format_timeleft(left_bytes);
     let eta = if bps >= 1.0 && left_bytes > 0 {
         let secs = ((left_bytes as f64) / bps).ceil() as i64;
-        (chrono::Utc::now() + chrono::Duration::seconds(secs))
-            .format("%H:%M %a %d %b")
+        (jiff::Timestamp::now() + jiff::SignedDuration::from_secs(secs))
+            .strftime("%H:%M %a %d %b")
             .to_string()
     } else {
         "unknown".to_string()

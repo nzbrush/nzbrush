@@ -20,7 +20,7 @@ axum = { version = "0.7", features = ["multipart", "macros"] }
 base64 = "0.22"
 bytes = "1"
 bzip2 = { version = "0.5", features = ["static"] }
-chrono = { version = "0.4", features = ["serde"] }
+jiff = { version = "1", default-features = false, features = ["std", "serde"] }
 clap = { version = "4", features = ["derive"] }
 crc32fast = "1"
 flate2 = "1"

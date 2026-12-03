@@ -758,7 +758,7 @@ pub fn import_legacy_queue_json(
             work_dir,
             final_dir: None,
             queue_order: order,
-            created_at: chrono::Utc::now().timestamp(),
+            created_at: jiff::Timestamp::now().as_second(),
             completed_at: None,
             bytes_total: declared_bytes,
             bytes_downloaded: 0,

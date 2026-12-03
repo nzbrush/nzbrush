@@ -8,7 +8,8 @@ use crate::rss::{
 };
 use crate::scripts::{run_end_of_queue_script, run_pre_queue_script};
 use crate::watch::{WatchScanReport, WatchScanner};
-use chrono::{Datelike, Timelike, Utc};
+use jiff::tz::Offset;
+use jiff::Timestamp;
 use futures::stream::{FuturesUnordered, StreamExt};
 use nzbrush_core::archive::{is_first_rar_volume, DirectUnpacker, ExtractReport};
 use nzbrush_core::category::{
@@ -206,7 +207,7 @@ impl NzbEngine {
         // Apply startup schedule recomputation
         let startup_actions = {
             let c = engine.config.lock();
-            startup_effective_actions(&c.schedules, Utc::now())
+            startup_effective_actions(&c.schedules, Timestamp::now())
         };
         for act in startup_actions {
             engine.apply_sync_schedule_action(&act);
@@ -477,11 +478,12 @@ impl NzbEngine {
         // 5. Periodic Schedule ticker loop (fires due actions when crossing each minute)
         let sch_eng = self.clone();
         handles.push(tokio::spawn(async move {
-            let mut last_fired_key: Option<(i32, u32, u32, u32)> = None;
+            let mut last_fired_key: Option<(i16, i16, i8, i8)> = None;
             loop {
                 let poll_ms = sch_eng.config.lock().schedule_poll_ms.clamp(50, 5000);
-                let now = Utc::now();
-                let key = (now.year(), now.ordinal(), now.hour(), now.minute());
+                let now = Timestamp::now();
+                let zdt = Offset::UTC.to_datetime(now);
+                let key = (zdt.year(), zdt.day_of_year(), zdt.hour(), zdt.minute());
                 if last_fired_key != Some(key) {
                     last_fired_key = Some(key);
                     let _ = sch_eng.run_schedules_at(now).await;
@@ -1134,9 +1136,9 @@ impl NzbEngine {
             work_dir,
             final_dir: None,
             queue_order: order,
-            created_at: Utc::now().timestamp(),
+            created_at: Timestamp::now().as_second(),
             completed_at: if fail_immediately.is_some() {
-                Some(Utc::now().timestamp())
+                Some(Timestamp::now().as_second())
             } else {
                 None
             },
@@ -1242,7 +1244,7 @@ impl NzbEngine {
     pub async fn poll_rss(&self, force_download_initial: bool) -> Result<RssPollReport> {
         let cfg = self.config_snapshot();
         let mut report = RssPollReport::default();
-        let now = Utc::now().timestamp();
+        let now = Timestamp::now().as_second();
 
         for feed in cfg.rss_feeds.iter().filter(|f| f.enabled) {
             report.feeds_polled += 1;
@@ -1423,7 +1425,7 @@ impl NzbEngine {
     }
 
     /// Execute any schedule rules due at `now`.
-    pub async fn run_schedules_at(&self, now: chrono::DateTime<Utc>) -> Result<usize> {
+    pub async fn run_schedules_at(&self, now: Timestamp) -> Result<usize> {
         let items = self.config.lock().schedules.clone();
         let due = due_schedules_at(&items, now);
         let count = due.len();
@@ -1444,7 +1446,7 @@ impl NzbEngine {
                         .config
                         .lock()
                         .admin_dir
-                        .join(format!("backup_{}.db", now.timestamp()));
+                        .join(format!("backup_{}.db", now.as_second()));
                     let _ = self.store.backup_to(&bpath);
                 }
                 ScheduleAction::PurgeHistory => {
@@ -1504,7 +1506,7 @@ impl NzbEngine {
         let paused_cats = self.paused_categories.lock().clone();
         let active_dl = self.active_download_ids.lock().clone();
         let active_pp = self.active_postproc_ids.lock().clone();
-        let now = Utc::now().timestamp();
+        let now = Timestamp::now().as_second();
 
         let mut seen_non_pp = 0usize;
         for job in jobs {
@@ -1795,7 +1797,7 @@ impl NzbEngine {
                 job.final_dir = Some(final_dir.clone());
                 job.published = true;
                 job.status = JobStatus::Completed;
-                job.completed_at = Some(Utc::now().timestamp());
+                job.completed_at = Some(Timestamp::now().as_second());
                 job.stage_log.extend(stages);
                 self.store.update_job(&job)?;
                 self.record_history_entry(&job, download_time, pp_time)?;
@@ -2321,7 +2323,7 @@ impl NzbEngine {
         let cfg = self.config_snapshot();
         job.status = JobStatus::Failed;
         job.fail_message = reason.clone();
-        job.completed_at = Some(Utc::now().timestamp());
+        job.completed_at = Some(Timestamp::now().as_second());
         self.store.update_job(job)?;
         self.record_history_entry(job, download_time, postproc_time)?;
 
@@ -2400,7 +2402,7 @@ impl NzbEngine {
             bytes: job.bytes_downloaded.max(job.bytes_total),
             storage: storage_path.clone(),
             path: storage_path,
-            completed: job.completed_at.unwrap_or_else(|| Utc::now().timestamp()),
+            completed: job.completed_at.unwrap_or_else(|| Timestamp::now().as_second()),
             download_time,
             postproc_time,
             archived: false,

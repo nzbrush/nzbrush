@@ -1,7 +1,7 @@
 use crate::http_client::build_http_client;
 use crate::scripts::run_notification_script;
 use base64::Engine;
-use chrono::Utc;
+use jiff::Timestamp;
 use nzbrush_core::config::{Config, NotificationChannelKind, NotifyEvent, SmtpTlsMode};
 use parking_lot::Mutex;
 use rustls::pki_types::ServerName;
@@ -97,7 +97,7 @@ impl Notifier {
                             message: message.to_string(),
                             success: res.is_ok(),
                             error: res.err(),
-                            timestamp: Utc::now().timestamp(),
+                            timestamp: Timestamp::now().as_second(),
                         };
                         self.deliveries.lock().push(rec.clone());
                         results.push(rec);
@@ -178,7 +178,7 @@ impl Notifier {
                 message: message.to_string(),
                 success: res.is_ok(),
                 error: res.err(),
-                timestamp: Utc::now().timestamp(),
+                timestamp: Timestamp::now().as_second(),
             };
             self.deliveries.lock().push(rec.clone());
             results.push(rec);

@@ -1,12 +1,14 @@
 use crate::config::{ScheduleAction, ScheduleItem};
-use chrono::{DateTime, Datelike, Timelike, Utc};
+use jiff::tz::Offset;
+use jiff::Timestamp;
 
 /// Evaluate which schedule actions should fire at `now` (exact minute match)
-/// ordered by `priority` descending (higher priority wins when multiple rules share a timestamp).
-pub fn due_schedules_at(items: &[ScheduleItem], now: DateTime<Utc>) -> Vec<ScheduleItem> {
-    let dow = now.weekday().number_from_monday() as u8; // 1=Mon..7=Sun
-    let hour = now.hour() as u8;
-    let minute = now.minute() as u8;
+/// ordered by `priority` ascending (higher priority applied last when multiple rules share a timestamp).
+pub fn due_schedules_at(items: &[ScheduleItem], now: Timestamp) -> Vec<ScheduleItem> {
+    let zdt = Offset::UTC.to_datetime(now);
+    let dow = zdt.weekday().to_monday_one_offset() as u8; // 1=Mon..7=Sun
+    let hour = zdt.hour() as u8;
+    let minute = zdt.minute() as u8;
 
     let mut matched: Vec<ScheduleItem> = items
         .iter()
@@ -22,10 +24,11 @@ pub fn due_schedules_at(items: &[ScheduleItem], now: DateTime<Utc>) -> Vec<Sched
 
 /// Recompute the effective stateful schedule actions at startup by scanning backward across the past 7 days
 /// (handling midnight and day-of-week wraparound cleanly).
-pub fn startup_effective_actions(items: &[ScheduleItem], now: DateTime<Utc>) -> Vec<ScheduleAction> {
+pub fn startup_effective_actions(items: &[ScheduleItem], now: Timestamp) -> Vec<ScheduleAction> {
     let mut events: Vec<(i64, i32, ScheduleAction)> = Vec::new();
-    let now_dow = now.weekday().number_from_monday() as i64;
-    let now_min = (now.hour() * 60 + now.minute()) as i64;
+    let zdt = Offset::UTC.to_datetime(now);
+    let now_dow = zdt.weekday().to_monday_one_offset() as i64;
+    let now_min = (zdt.hour() as i64) * 60 + (zdt.minute() as i64);
     let week_mins = 7 * 24 * 60;
 
     for it in items.iter().filter(|i| i.enabled) {

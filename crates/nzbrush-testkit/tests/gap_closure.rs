@@ -1,4 +1,5 @@
-use chrono::{Datelike, Timelike, Utc};
+use jiff::tz::Offset;
+use jiff::Timestamp;
 use nzbrush_api::spawn_http_server;
 use nzbrush_core::config::{
     Config, EncryptedArchivePolicy, NotificationChannel, NotificationChannelKind, NotifyEvent,
@@ -287,8 +288,8 @@ async fn test_daemon_periodic_rss_and_schedule_loops() {
     );
     let http_srv = MockHttpServer::start(http_state.clone()).await;
 
-    let now = Utc::now();
-    let weekday_num = now.weekday().number_from_monday() as u8;
+    let now = Offset::UTC.to_datetime(Timestamp::now());
+    let weekday_num = now.weekday().to_monday_one_offset() as u8;
 
     let mut cfg = Config::with_base_dir(tmp.path().join("daemon"));
     cfg.rss_rate_secs = Some(1);

@@ -6,7 +6,7 @@ license.workspace = true
 
 [dependencies]
 base64.workspace = true
-chrono.workspace = true
+jiff.workspace = true
 crc32fast.workspace = true
 futures.workspace = true
 globset.workspace = true
