@@ -3,7 +3,7 @@ use clap::{Parser, Subcommand};
 use nzbrush_api::spawn_http_server;
 use nzbrush_core::config::Config;
 use nzbrush_core::migrate::{
-    import_legacy_history_json, import_legacy_ini, import_legacy_queue_json_detailed,
+    import_legacy_history_json, import_legacy_ini_with_context, import_legacy_queue_json_detailed,
 };
 use nzbrush_core::state::StateStore;
 use nzbrush_engine::engine::NzbEngine;
@@ -103,7 +103,12 @@ async fn main() -> Result<()> {
             legacy_download_dir,
         } => {
             let raw = std::fs::read_to_string(&ini)?;
-            let (cfg, report) = import_legacy_ini(&raw, cli.data_dir)?;
+            let (cfg, report) = import_legacy_ini_with_context(
+                &raw,
+                cli.data_dir,
+                Some(&ini),
+                legacy_download_dir.as_deref(),
+            )?;
             cfg.ensure_dirs()?;
             cfg.save_toml(&output)?;
             let mut imported_history = 0usize;
@@ -171,7 +176,14 @@ async fn main() -> Result<()> {
                 if let Some(p) = port {
                     cfg.port = p;
                 }
-                let bind_addr = format!("{}:{}", cfg.host, cfg.port);
+                let raw_host = cfg.host.trim();
+                let bind_addr = if raw_host.contains(':')
+                    && !(raw_host.starts_with('[') && raw_host.ends_with(']'))
+                {
+                    format!("[{raw_host}]:{}", cfg.port)
+                } else {
+                    format!("{raw_host}:{}", cfg.port)
+                };
                 let engine = NzbEngine::new(cfg.clone())?;
                 engine.set_config_path(config_path.clone());
                 let _ = engine.queue_repair();
@@ -211,7 +223,9 @@ async fn main() -> Result<()> {
                     }
                 };
 
-                // Gracefully stop active downloads so cached segments flush to disk and SQLite commits cleanly
+                // Emit initial shutdown notification before draining/flushing active workers
+                engine.notify_shutting_down().await;
+                // Gracefully stop active downloads & post-processing so cached segments flush to disk and SQLite commits cleanly
                 engine.request_shutdown();
                 engine
                     .wait_for_active_flush(std::time::Duration::from_secs(5))

@@ -69,7 +69,10 @@ impl Notifier {
             if !ch.enabled {
                 continue;
             }
-            if !ch.events.is_empty() && !ch.events.contains(&event) {
+            let event_matches = ch.events.is_empty()
+                || ch.events.contains(&event)
+                || (event == NotifyEvent::Shutdown && ch.events.contains(&NotifyEvent::Startup));
+            if !event_matches {
                 continue;
             }
             if is_job_event(event)
@@ -120,7 +123,7 @@ impl Notifier {
                         tmpl.replace("{title}", title)
                             .replace("{message}", message)
                             .replace("{category}", cat)
-                            .replace("{event}", event.as_str())
+                            .replace("{event}", wire_event_type(event))
                     } else {
                         format!("{title}\r\n\r\n{message}")
                     };
@@ -146,7 +149,7 @@ impl Notifier {
                     match run_notification_script(
                         cfg,
                         script_name,
-                        event.as_str(),
+                        wire_event_type(event),
                         title,
                         message,
                         cat,
@@ -193,6 +196,15 @@ fn is_job_event(event: NotifyEvent) -> bool {
             | NotifyEvent::Complete
             | NotifyEvent::Failed
     )
+}
+
+/// Wire event category string emitted to notification channels.
+/// Shutdown notifications belong to the Startup/Shutdown (`"startup"`) category.
+fn wire_event_type(event: NotifyEvent) -> &'static str {
+    match event {
+        NotifyEvent::Shutdown => "startup",
+        other => other.as_str(),
+    }
 }
 
 /// Pure-Rust Apprise URL dispatcher supporting `json://`, `jsons://`, `webhook://`, `webhooks://`,
@@ -517,7 +529,7 @@ async fn send_webhook(
 ) -> Result<(), String> {
     let client = build_http_client(&cfg.proxy, url, 15).map_err(|e| e.to_string())?;
     let mut req = client.post(url).json(&serde_json::json!({
-        "event": event.as_str(),
+        "event": wire_event_type(event),
         "title": title,
         "message": message,
         "category": category,
@@ -645,10 +657,14 @@ async fn send_smtp_email(
         .await
         .map_err(|e| e.to_string())?;
     reader.get_mut().flush().await.map_err(|e| e.to_string())?;
-    let (code, msg) = read_smtp_reply(&mut reader).await?;
+    let (code, ehlo_lines) = read_smtp_reply_lines(&mut reader).await?;
     if code != 250 {
-        return Err(format!("SMTP EHLO failed: {msg}"));
+        return Err(format!(
+            "SMTP EHLO failed: {}",
+            ehlo_lines.last().map(String::as_str).unwrap_or("")
+        ));
     }
+    let mut supports_8bitmime = ehlo_supports_8bitmime(&ehlo_lines);
 
     if tls_mode == SmtpTlsMode::StartTls {
         reader
@@ -682,10 +698,14 @@ async fn send_smtp_email(
             .await
             .map_err(|e| e.to_string())?;
         reader.get_mut().flush().await.map_err(|e| e.to_string())?;
-        let (code, msg) = read_smtp_reply(&mut reader).await?;
+        let (code, tls_ehlo_lines) = read_smtp_reply_lines(&mut reader).await?;
         if code != 250 {
-            return Err(format!("SMTP post-STARTTLS EHLO failed: {msg}"));
+            return Err(format!(
+                "SMTP post-STARTTLS EHLO failed: {}",
+                tls_ehlo_lines.last().map(String::as_str).unwrap_or("")
+            ));
         }
+        supports_8bitmime = ehlo_supports_8bitmime(&tls_ehlo_lines);
     }
 
     if !username.is_empty() {
@@ -740,14 +760,28 @@ async fn send_smtp_email(
 
     let to_hdr = to.join(", ");
     let date_hdr = format_rfc5322_utc(Timestamp::now());
+    let subject_hdr = encode_rfc2047_subject(subject);
+    let use_quoted_printable = !body.is_ascii() && !supports_8bitmime;
+    let cte = if use_quoted_printable {
+        "quoted-printable"
+    } else {
+        "8bit"
+    };
+    let encoded_body = if use_quoted_printable {
+        encode_quoted_printable(body)
+    } else {
+        body.to_string()
+    };
+
     let mut payload = format!(
-        "Date: {date_hdr}\r\nFrom: {from}\r\nTo: {to_hdr}\r\nSubject: {subject}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n"
+        "Date: {date_hdr}\r\nFrom: {from}\r\nTo: {to_hdr}\r\nSubject: {subject_hdr}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: {cte}\r\n\r\n"
     );
-    for line in body.lines() {
-        if line.starts_with('.') {
+    for line in encoded_body.lines() {
+        let clean_line = line.strip_suffix('\r').unwrap_or(line);
+        if clean_line.starts_with('.') {
             payload.push('.');
         }
-        payload.push_str(line);
+        payload.push_str(clean_line);
         payload.push_str("\r\n");
     }
     payload.push_str(".\r\n");
@@ -768,7 +802,15 @@ async fn send_smtp_email(
 }
 
 async fn read_smtp_reply(r: &mut BufReader<SmtpStream>) -> Result<(u16, String), String> {
-    let mut last;
+    let (code, lines) = read_smtp_reply_lines(r).await?;
+    let last = lines.into_iter().last().unwrap_or_default();
+    Ok((code, last))
+}
+
+async fn read_smtp_reply_lines(
+    r: &mut BufReader<SmtpStream>,
+) -> Result<(u16, Vec<String>), String> {
+    let mut lines = Vec::new();
     loop {
         let mut line = String::new();
         let n = tokio::time::timeout(Duration::from_secs(10), r.read_line(&mut line))
@@ -778,17 +820,84 @@ async fn read_smtp_reply(r: &mut BufReader<SmtpStream>) -> Result<(u16, String),
         if n == 0 {
             return Err("SMTP connection closed unexpectedly".to_string());
         }
-        last = line.trim().to_string();
-        if last.len() < 4 || last.as_bytes()[3] != b'-' {
+        let trimmed = line.trim().to_string();
+        let is_cont = trimmed.len() >= 4 && trimmed.as_bytes()[3] == b'-';
+        lines.push(trimmed);
+        if !is_cont {
             break;
         }
     }
-    let code = last
-        .get(..3)
+    let code = lines
+        .last()
+        .and_then(|l| l.get(..3))
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(0);
-    Ok((code, last))
+    Ok((code, lines))
 }
+
+fn ehlo_supports_8bitmime(lines: &[String]) -> bool {
+    lines.iter().any(|line| {
+        let rest = line.get(4..).unwrap_or("");
+        rest.split_whitespace()
+            .any(|tok| tok.eq_ignore_ascii_case("8BITMIME"))
+    })
+}
+
+/// Encode non-ASCII email Subject headers as RFC 2047 UTF-8 Base64 (`=?UTF-8?B?...?=`).
+fn encode_rfc2047_subject(subject: &str) -> String {
+    let clean = subject.replace(['\r', '\n'], " ");
+    if clean.is_ascii() {
+        clean
+    } else {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(clean.as_bytes());
+        format!("=?UTF-8?B?{b64}?=")
+    }
+}
+
+/// Encode UTF-8 text body into RFC 2045 `quoted-printable` (pure 7-bit ASCII, max 76 chars/line).
+fn encode_quoted_printable(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + input.len() / 3);
+    let mut first_line = true;
+    for raw_line in input.split('\n') {
+        if !first_line {
+            out.push_str("\r\n");
+        }
+        first_line = false;
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let bytes = line.as_bytes();
+        let mut col = 0usize;
+        for (idx, &b) in bytes.iter().enumerate() {
+            let is_last = idx + 1 == bytes.len();
+            let literal = match b {
+                33..=60 | 62..=126 => true,
+                b' ' | b'\t' => !is_last,
+                _ => false,
+            };
+            if literal {
+                if col + 1 >= 76 {
+                    out.push_str("=\r\n");
+                    col = 0;
+                }
+                out.push(b as char);
+                col += 1;
+            } else {
+                if col + 3 >= 76 {
+                    out.push_str("=\r\n");
+                    col = 0;
+                }
+                out.push('=');
+                let hi = HEX_UPPER[(b >> 4) as usize] as char;
+                let lo = HEX_UPPER[(b & 0x0F) as usize] as char;
+                out.push(hi);
+                out.push(lo);
+                col += 3;
+            }
+        }
+    }
+    out
+}
+
+const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
 
 fn format_rfc5322_utc(ts: Timestamp) -> String {
     let dt = jiff::tz::Offset::UTC.to_datetime(ts);
@@ -909,5 +1018,180 @@ mod tests {
             raw.contains("Content-Transfer-Encoding: 8bit\r\n"),
             "Missing Content-Transfer-Encoding: {raw}"
         );
+    }
+
+    #[test]
+    fn rfc2047_subject_and_quoted_printable_helpers() {
+        assert_eq!(encode_rfc2047_subject("Plain ASCII"), "Plain ASCII");
+        let encoded = encode_rfc2047_subject("Completed: Café 日本語");
+        assert!(encoded.starts_with("=?UTF-8?B?"));
+        assert!(encoded.ends_with("?="));
+        let inner = &encoded["=?UTF-8?B?".len()..encoded.len() - 2];
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(inner)
+            .unwrap();
+        assert_eq!(String::from_utf8(decoded).unwrap(), "Completed: Café 日本語");
+
+        let qp = encode_quoted_printable("Hello Café=100% \n日本語");
+        assert!(qp.is_ascii(), "quoted-printable must be 7-bit ASCII: {qp}");
+        assert!(qp.contains("=3D"), "must escape '=': {qp}");
+        assert!(qp.contains("=C3=A9"), "must encode UTF-8 bytes: {qp}");
+        assert!(qp.contains("=20\r\n"), "must encode trailing space: {qp}");
+    }
+
+    #[tokio::test]
+    async fn smtp_uses_rfc2047_subject_and_quoted_printable_without_8bitmime() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            reader
+                .get_mut()
+                .write_all(b"220 local.test ESMTP\r\n")
+                .await
+                .unwrap();
+            let mut captured_data = String::new();
+            let mut in_data = false;
+            loop {
+                let mut line = String::new();
+                let n = reader.read_line(&mut line).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                if in_data {
+                    if line == ".\r\n" {
+                        in_data = false;
+                        reader.get_mut().write_all(b"250 OK\r\n").await.unwrap();
+                    } else {
+                        captured_data.push_str(&line);
+                    }
+                    continue;
+                }
+                let upper = line.trim().to_ascii_uppercase();
+                if upper.starts_with("EHLO") {
+                    // Explicitly advertise extensions WITHOUT 8BITMIME
+                    reader
+                        .get_mut()
+                        .write_all(b"250-local.test\r\n250 SIZE 10485760\r\n")
+                        .await
+                        .unwrap();
+                } else if upper.starts_with("MAIL FROM") || upper.starts_with("RCPT TO") {
+                    reader.get_mut().write_all(b"250 OK\r\n").await.unwrap();
+                } else if upper == "DATA" {
+                    in_data = true;
+                    reader.get_mut().write_all(b"354 Go ahead\r\n").await.unwrap();
+                } else if upper == "QUIT" {
+                    reader.get_mut().write_all(b"221 Bye\r\n").await.unwrap();
+                    break;
+                }
+            }
+            captured_data
+        });
+
+        send_smtp_email(
+            "127.0.0.1",
+            addr.port(),
+            "",
+            "",
+            "sender@local",
+            &["rcpt@local".to_string()],
+            "完成: Café",
+            "Downloaded Café — 日本語",
+            SmtpTlsMode::Plain,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let raw = server.await.unwrap();
+        assert!(raw.is_ascii(), "Wire SMTP DATA must be 7-bit ASCII without 8BITMIME: {raw}");
+        assert!(
+            raw.contains("Subject: =?UTF-8?B?"),
+            "Non-ASCII subject must use RFC 2047 UTF-8 Base64: {raw}"
+        );
+        assert!(
+            raw.contains("Content-Transfer-Encoding: quoted-printable\r\n"),
+            "Non-ASCII body without 8BITMIME must use quoted-printable: {raw}"
+        );
+        assert!(raw.contains("Caf=C3=A9"), "Body must be quoted-printable encoded: {raw}");
+    }
+
+    #[tokio::test]
+    async fn smtp_uses_8bit_when_ehlo_advertises_8bitmime() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            reader
+                .get_mut()
+                .write_all(b"220 local.test ESMTP\r\n")
+                .await
+                .unwrap();
+            let mut captured_data = String::new();
+            let mut in_data = false;
+            loop {
+                let mut line = String::new();
+                let n = reader.read_line(&mut line).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                if in_data {
+                    if line == ".\r\n" {
+                        in_data = false;
+                        reader.get_mut().write_all(b"250 OK\r\n").await.unwrap();
+                    } else {
+                        captured_data.push_str(&line);
+                    }
+                    continue;
+                }
+                let upper = line.trim().to_ascii_uppercase();
+                if upper.starts_with("EHLO") {
+                    reader
+                        .get_mut()
+                        .write_all(b"250-local.test\r\n250-8BITMIME\r\n250 OK\r\n")
+                        .await
+                        .unwrap();
+                } else if upper.starts_with("MAIL FROM") || upper.starts_with("RCPT TO") {
+                    reader.get_mut().write_all(b"250 OK\r\n").await.unwrap();
+                } else if upper == "DATA" {
+                    in_data = true;
+                    reader.get_mut().write_all(b"354 Go ahead\r\n").await.unwrap();
+                } else if upper == "QUIT" {
+                    reader.get_mut().write_all(b"221 Bye\r\n").await.unwrap();
+                    break;
+                }
+            }
+            captured_data
+        });
+
+        send_smtp_email(
+            "127.0.0.1",
+            addr.port(),
+            "",
+            "",
+            "sender@local",
+            &["rcpt@local".to_string()],
+            "完成: Café",
+            "Downloaded Café",
+            SmtpTlsMode::Plain,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let raw = server.await.unwrap();
+        assert!(
+            raw.contains("Subject: =?UTF-8?B?"),
+            "Non-ASCII subject must still use RFC 2047: {raw}"
+        );
+        assert!(
+            raw.contains("Content-Transfer-Encoding: 8bit\r\n"),
+            "Server advertising 8BITMIME should use 8bit: {raw}"
+        );
+        assert!(raw.contains("Downloaded Café"), "Body should remain UTF-8: {raw}");
     }
 }

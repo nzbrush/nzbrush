@@ -65,6 +65,7 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
     job: &mut JobRecord,
     primary_group: &str,
     download_time: u64,
+    download_duration_ms: u64,
     bytes_tried: u64,
     streaming_par2: Option<&StreamingPar2Verifier>,
     direct_unpack_report: Option<ExtractReport>,
@@ -78,6 +79,7 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
     let mut verified_ok = false;
     let mut script_ctx = PostProcScriptContext {
         download_time,
+        download_duration_ms,
         bytes_tried,
         ..Default::default()
     };
@@ -204,7 +206,8 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                         });
                     }
                     Err(e) => {
-                        let reason = sanitize_error_paths(&format!("SFV verification failed: {e}"));
+                        let reason =
+                            sanitize_error_paths_for_config(&format!("SFV verification failed: {e}"), cfg);
                         verify_actions.push(reason.clone());
                         stages.push(StageLogEntry {
                             name: "Verify".into(),
@@ -348,7 +351,10 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                         }
                         ExtractOutcome::Corrupt(err) => {
                             let _ = std::fs::remove_dir_all(&unpack_staging);
-                            let msg = sanitize_error_paths(&format!("Unpack failed: {err}"));
+                            let msg = sanitize_error_paths_for_config(
+                                &format!("Unpack failed: {err}"),
+                                cfg,
+                            );
                             unpack_actions.push(msg.clone());
                             stages.push(StageLogEntry {
                                 name: "Unpack".into(),
@@ -708,20 +714,157 @@ fn record_extract_password_meta(
 }
 
 /// Replace any local absolute paths embedded in an error string with their basename
-/// so user-facing `fail_message` fields never leak server filesystem paths.
+/// so user-facing `fail_message` fields never leak server filesystem paths (including paths with spaces).
+#[allow(dead_code)]
 pub(crate) fn sanitize_error_paths(msg: &str) -> String {
+    sanitize_error_paths_with_roots(msg, &[])
+}
+
+/// Sanitize local paths using configured NZBrush root directories plus system temp/home roots.
+pub(crate) fn sanitize_error_paths_for_config(msg: &str, cfg: &Config) -> String {
+    let mut roots: Vec<PathBuf> = vec![
+        cfg.download_dir.clone(),
+        cfg.complete_dir.clone(),
+        cfg.admin_dir.clone(),
+    ];
+    roots.extend(cfg.effective_root_dirs());
+    let refs: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
+    sanitize_error_paths_with_roots(msg, &refs)
+}
+
+/// Sanitize local paths by first stripping any paths rooted under `extra_roots`, system `temp_dir`,
+/// or `HOME` (plus canonicalized variants, sorted longest-first), then applying a space-safe heuristic.
+pub(crate) fn sanitize_error_paths_with_roots(msg: &str, extra_roots: &[&Path]) -> String {
+    let roots = collect_known_roots(extra_roots);
+    let after_roots = strip_known_root_paths(msg, &roots);
+    strip_heuristic_paths(&after_roots)
+}
+
+fn collect_known_roots(extra_roots: &[&Path]) -> Vec<String> {
+    let mut candidates: Vec<PathBuf> = extra_roots.iter().map(|p| p.to_path_buf()).collect();
+    candidates.push(std::env::temp_dir());
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        if !home.is_empty() {
+            candidates.push(PathBuf::from(home));
+        }
+    }
+
+    let mut set: HashSet<String> = HashSet::new();
+    for path in candidates {
+        for variant in [Some(path.clone()), std::fs::canonicalize(&path).ok()]
+            .into_iter()
+            .flatten()
+        {
+            let s = variant.to_string_lossy();
+            let norm = s.trim_end_matches(['/', '\\']);
+            if norm.len() >= 2 && norm.starts_with('/') {
+                set.insert(norm.to_string());
+            }
+        }
+    }
+
+    let mut roots: Vec<String> = set.into_iter().collect();
+    roots.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    roots
+}
+
+fn find_hard_path_end(s: &str, quote: Option<char>) -> usize {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let ch = s[i..].chars().next().unwrap();
+        if let Some(q) = quote {
+            if ch == q || matches!(ch, '\n' | '\r') {
+                return i;
+            }
+        } else {
+            if matches!(ch, '\'' | '"' | '\n' | '\r' | ',' | ';' | ')' | ']') {
+                return i;
+            }
+            if ch == ':' && s[i + 1..].starts_with(char::is_whitespace) {
+                return i;
+            }
+        }
+        i += ch.len_utf8();
+    }
+    s.len()
+}
+
+fn path_replacement(candidate: &str) -> &str {
+    let trimmed = candidate.trim_end_matches(|c: char| c == '/' || c.is_whitespace());
+    let base = trimmed.rsplit('/').next().unwrap_or("");
+    if base.is_empty() {
+        "<path>"
+    } else {
+        base
+    }
+}
+
+fn strip_known_root_paths(msg: &str, roots: &[String]) -> String {
+    let mut current = msg.to_string();
+    for root in roots {
+        if !current.contains(root.as_str()) {
+            continue;
+        }
+        let mut out = String::with_capacity(current.len());
+        let mut rest = current.as_str();
+        while let Some(idx) = rest.find(root.as_str()) {
+            let before = &rest[..idx];
+            let prev_char = before.chars().last().or_else(|| out.chars().last());
+            let is_start = match prev_char {
+                None => true,
+                Some(c) => {
+                    c.is_whitespace() || matches!(c, '\'' | '"' | '(' | '[' | ':' | '=' | ',' | ';')
+                }
+            };
+            let tail = &rest[idx..];
+            let after_root = &tail[root.len()..];
+            let boundary_ok = after_root.is_empty()
+                || after_root.starts_with('/')
+                || after_root.starts_with(|c: char| {
+                    c.is_whitespace() || matches!(c, '\'' | '"' | ')' | ']' | ',' | ';' | ':')
+                });
+
+            if is_start && boundary_ok && !(prev_char == Some(':') && tail.starts_with("//")) {
+                let quote = match prev_char {
+                    Some('\'') => Some('\''),
+                    Some('"') => Some('"'),
+                    _ => None,
+                };
+                let end = find_hard_path_end(tail, quote);
+                let matched = &tail[..end];
+                let trimmed_len = matched
+                    .trim_end_matches(|c: char| c.is_whitespace())
+                    .len();
+                let candidate = &matched[..trimmed_len];
+                out.push_str(before);
+                out.push_str(path_replacement(candidate));
+                rest = &tail[trimmed_len..];
+            } else {
+                let step = idx + 1;
+                out.push_str(&rest[..step]);
+                rest = &rest[step..];
+            }
+        }
+        out.push_str(rest);
+        current = out;
+    }
+    current
+}
+
+fn strip_heuristic_paths(msg: &str) -> String {
     let mut out = String::with_capacity(msg.len());
     let mut rest = msg;
     while let Some(idx) = rest.find('/') {
         let before = &rest[..idx];
         let prev_char = before.chars().last().or_else(|| out.chars().last());
         let tail = &rest[idx..];
-        let end = tail
-            .find(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | ')' | ']' | ',' | ';'))
-            .unwrap_or(tail.len());
 
         // Preserve URLs such as `http://host/path` or `https://host/path` verbatim
         if prev_char == Some(':') && tail.starts_with("//") {
+            let end = tail
+                .find(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | ')' | ']' | ',' | ';'))
+                .unwrap_or(tail.len());
             out.push_str(before);
             out.push_str(&tail[..end]);
             rest = &tail[end..];
@@ -733,6 +876,43 @@ pub(crate) fn sanitize_error_paths(msg: &str) -> String {
             Some(c) => c.is_whitespace() || matches!(c, '\'' | '"' | '(' | '[' | ':' | '='),
         };
         if is_token_start {
+            let quote = match prev_char {
+                Some('\'') => Some('\''),
+                Some('"') => Some('"'),
+                _ => None,
+            };
+            let end = if let Some(q) = quote {
+                find_hard_path_end(tail, Some(q))
+            } else {
+                // Unquoted: capture all directory segments (even with spaces) up to the last `/`
+                // before the next hard delimiter, then capture the filename component cleanly.
+                let hard_end = find_hard_path_end(tail, None);
+                let span = &tail[..hard_end];
+                if let Some(last_slash) = span.rfind('/') {
+                    if last_slash > 0 {
+                        let after_last = &span[last_slash + 1..];
+                        // If the remainder up to hard_end is a filename (e.g. `part 01.rar`) without
+                        // multi-word prose, include the entire filename; otherwise stop at first space.
+                        let trimmed_after = after_last.trim_end();
+                        let looks_like_spaced_filename = !trimmed_after.is_empty()
+                            && trimmed_after.contains('.')
+                            && trimmed_after.split_whitespace().count() <= 4;
+                        if looks_like_spaced_filename {
+                            last_slash + 1 + trimmed_after.len()
+                        } else {
+                            let fname_end = after_last
+                                .find(char::is_whitespace)
+                                .unwrap_or(after_last.len());
+                            last_slash + 1 + fname_end
+                        }
+                    } else {
+                        span.find(char::is_whitespace).unwrap_or(span.len())
+                    }
+                } else {
+                    span.find(char::is_whitespace).unwrap_or(span.len())
+                }
+            };
+
             let candidate = &tail[..end];
             // Treat as a local absolute path when it has at least 2 path segments (`/dir/file`)
             if candidate.len() > 1 && candidate[1..].contains('/') {
@@ -741,6 +921,8 @@ pub(crate) fn sanitize_error_paths(msg: &str) -> String {
                 let basename = trimmed.rsplit('/').next().unwrap_or("");
                 if !basename.is_empty() {
                     out.push_str(basename);
+                } else {
+                    out.push_str("<path>");
                 }
                 rest = &tail[end..];
                 continue;
@@ -1009,5 +1191,33 @@ mod tests {
             sanitize_error_paths("Fetch failed from https://indexer.local/api/nzb/123"),
             "Fetch failed from https://indexer.local/api/nzb/123"
         );
+    }
+
+    #[test]
+    fn sanitize_error_paths_with_spaces_leaks_zero_path_prefix() {
+        let root = Path::new("/Users/alice/My Downloads/incomplete");
+        let quoted =
+            "Unpack failed on '/Users/alice/My Downloads/incomplete/job 1/part 01.rar': corrupt";
+        let clean_quoted = sanitize_error_paths_with_roots(quoted, &[root]);
+        assert_eq!(clean_quoted, "Unpack failed on 'part 01.rar': corrupt");
+        assert!(!clean_quoted.contains("Users"));
+        assert!(!clean_quoted.contains("Downloads"));
+        assert!(!clean_quoted.contains("incomplete"));
+        assert!(!clean_quoted.contains("job 1"));
+
+        let unquoted =
+            "Cannot open /Users/alice/My Downloads/incomplete/job 1/part 01.rar: permission denied";
+        let clean_unquoted = sanitize_error_paths_with_roots(unquoted, &[root]);
+        assert_eq!(clean_unquoted, "Cannot open part 01.rar: permission denied");
+        assert!(!clean_unquoted.contains("Downloads"));
+        assert!(!clean_unquoted.contains("incomplete"));
+
+        // Even without passing the root explicitly, heuristic fallback must strip space-containing prefixes!
+        let clean_fallback_quoted = sanitize_error_paths(quoted);
+        assert_eq!(clean_fallback_quoted, "Unpack failed on 'part 01.rar': corrupt");
+        let clean_fallback_unquoted = sanitize_error_paths(unquoted);
+        assert_eq!(clean_fallback_unquoted, "Cannot open part 01.rar: permission denied");
+        assert!(!clean_fallback_unquoted.contains("Downloads"));
+        assert!(!clean_fallback_unquoted.contains("incomplete"));
     }
 }
