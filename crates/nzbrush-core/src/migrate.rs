@@ -5,7 +5,7 @@ use crate::config::{
 };
 use crate::error::Result;
 use crate::nzb::{parse_nzb, NzbDocument};
-use crate::state::{HistoryRecord, JobRecord, JobSource, JobStatus, SegmentState, StateStore};
+use crate::state::{HistoryRecord, JobRecord, JobSource, JobStatus, StateStore};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
@@ -29,6 +29,18 @@ pub struct MigrationReport {
 /// (`[email]`/`[apprise]`/`[nscript]`/`[ncenter]`), proxy, paths, and API keys.
 /// Secrets are never emitted in the returned `MigrationReport`.
 pub fn import_legacy_ini(ini_text: &str, base_dir: PathBuf) -> Result<(Config, MigrationReport)> {
+    import_legacy_ini_with_context(ini_text, base_dir, None, None)
+}
+
+/// Import a legacy nested INI configuration with optional migration context (`ini_path` and
+/// `legacy_download_dir`) so legacy script environment variable prefixes can be derived
+/// dynamically from the migration inputs without hardcoding any third-party tool names.
+pub fn import_legacy_ini_with_context(
+    ini_text: &str,
+    base_dir: PathBuf,
+    ini_path: Option<&Path>,
+    legacy_download_dir: Option<&Path>,
+) -> Result<(Config, MigrationReport)> {
     let mut cfg = Config::with_base_dir(&base_dir);
     let mut report = MigrationReport {
         imported_servers: Vec::new(),
@@ -187,6 +199,25 @@ pub fn import_legacy_ini(ini_text: &str, base_dir: PathBuf) -> Result<(Config, M
                 ((cfg.bandwidth_max_bps as u128 * pct as u128) / 100) as u64;
         }
         report.imported_keys.push("speedlimit_percent".into());
+    }
+    if let Some(v) = misc.get("script_env_prefixes").filter(|s| !s.is_empty()) {
+        let explicit: Vec<String> = v
+            .split(',')
+            .filter_map(normalize_script_env_prefix)
+            .collect();
+        if !explicit.is_empty() {
+            apply_legacy_script_env_prefixes(&mut cfg, &explicit);
+            report.imported_keys.push("script_env_prefixes".into());
+        }
+    }
+    if let Some(v) = nscript
+        .get("nscript_parameters")
+        .or_else(|| ncenter.get("nscript_parameters"))
+        .or_else(|| misc.get("nscript_parameters"))
+        .filter(|s| !s.is_empty())
+    {
+        cfg.nscript_parameters = v.clone();
+        report.imported_keys.push("nscript_parameters".into());
     }
 
     // Apply email notification settings from [misc]
@@ -472,7 +503,195 @@ pub fn import_legacy_ini(ini_text: &str, base_dir: PathBuf) -> Result<(Config, M
         }
     }
 
+    // Dynamically derive legacy script environment variable prefixes from migration inputs.
+    let fallback_dl_dir = misc
+        .get("download_dir")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir());
+    let effective_legacy_dl = legacy_download_dir.or(fallback_dl_dir.as_deref());
+    let derived_prefixes = derive_legacy_script_env_prefixes(ini_path, effective_legacy_dl);
+    if apply_legacy_script_env_prefixes(&mut cfg, &derived_prefixes)
+        && !report
+            .imported_keys
+            .iter()
+            .any(|k| k == "script_env_prefixes")
+    {
+        report.imported_keys.push("script_env_prefixes".into());
+    }
+
     Ok((cfg, report))
+}
+
+fn normalize_script_env_prefix(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches('"').trim_matches('\'').trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut upper = trimmed.to_ascii_uppercase();
+    if !upper.ends_with('_') {
+        upper.push('_');
+    }
+    let body = upper.trim_end_matches('_');
+    if body.is_empty()
+        || !body
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        || !body.chars().any(|c| c.is_ascii_alphabetic())
+    {
+        return None;
+    }
+    Some(upper)
+}
+
+fn derive_prefix_from_admin_filename(filename: &str) -> Option<String> {
+    let lower = filename.to_ascii_lowercase();
+    if !(lower.ends_with("_nzo_data") || lower.ends_with("_attrib")) {
+        return None;
+    }
+    let head = filename.split('_').next().unwrap_or("");
+    let upper_run: String = head
+        .chars()
+        .take_while(|c| c.is_ascii_uppercase())
+        .collect();
+    if upper_run.len() >= 2 && upper_run.len() <= 8 {
+        Some(format!("{upper_run}_"))
+    } else {
+        None
+    }
+}
+
+fn collect_prefixes_from_admin_dir(admin_dir: &Path, out: &mut Vec<String>) {
+    let Ok(rd) = std::fs::read_dir(admin_dir) else {
+        return;
+    };
+    let mut names: Vec<String> = rd
+        .flatten()
+        .filter(|e| e.path().is_file())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    for fname in names {
+        if let Some(prefix) = derive_prefix_from_admin_filename(&fname) {
+            if !out.contains(&prefix) {
+                out.push(prefix);
+            }
+        }
+    }
+}
+
+fn derive_prefixes_from_legacy_download_dir(dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    if !dir.is_dir() {
+        return out;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    let mut subdirs: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    subdirs.sort();
+
+    for sub in subdirs {
+        let name = sub
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if name.eq_ignore_ascii_case("__admin__") {
+            collect_prefixes_from_admin_dir(&sub, &mut out);
+            continue;
+        }
+        if let Ok(job_rd) = std::fs::read_dir(&sub) {
+            let mut admin_dirs: Vec<PathBuf> = job_rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_dir()
+                        && p.file_name()
+                            .map(|n| n.to_string_lossy().eq_ignore_ascii_case("__admin__"))
+                            .unwrap_or(false)
+                })
+                .collect();
+            admin_dirs.sort();
+            for ad in admin_dirs {
+                collect_prefixes_from_admin_dir(&ad, &mut out);
+            }
+        }
+    }
+    out
+}
+
+fn derive_prefix_from_ini_path(ini_path: &Path) -> Option<String> {
+    let stem = ini_path.file_stem()?.to_string_lossy();
+    let lower = stem.to_ascii_lowercase();
+    if lower.len() < 6 || lower.eq_ignore_ascii_case("nzbrush") || !lower.ends_with("nzbd") {
+        return None;
+    }
+    let before = &lower[..lower.len() - 4];
+    let letters: String = before
+        .chars()
+        .take_while(|c| c.is_ascii_alphabetic())
+        .collect();
+    if letters.len() >= 2 && letters.len() <= 16 {
+        Some(format!("{}_", letters.to_ascii_uppercase()))
+    } else {
+        None
+    }
+}
+
+/// Dynamically derive legacy script environment variable prefixes from migration inputs:
+/// 1. `<legacy_download_dir>/<job>/__ADMIN__/*_nzo_data` (or `*_attrib`) leading uppercase ASCII run (len 2..=8).
+/// 2. `<ini_path>` filename stem ending in `nzbd` (len >= 6, excluding `nzbrush`) leading ASCII letters.
+pub fn derive_legacy_script_env_prefixes(
+    ini_path: Option<&Path>,
+    legacy_download_dir: Option<&Path>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(dl_dir) = legacy_download_dir {
+        for p in derive_prefixes_from_legacy_download_dir(dl_dir) {
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+    }
+    if let Some(ip) = ini_path {
+        if let Some(p) = derive_prefix_from_ini_path(ip) {
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+/// Insert any derived legacy prefixes ahead of `"NZBRUSH_"` in `cfg.script_env_prefixes`
+/// (deduplicated, always preserving `"NZBRUSH_"`). Returns `true` if the list changed.
+pub fn apply_legacy_script_env_prefixes(cfg: &mut Config, derived: &[String]) -> bool {
+    let mut merged: Vec<String> = Vec::new();
+    for raw in derived {
+        if let Some(norm) = normalize_script_env_prefix(raw) {
+            if norm != "NZBRUSH_" && !merged.contains(&norm) {
+                merged.push(norm);
+            }
+        }
+    }
+    for raw in &cfg.script_env_prefixes {
+        if let Some(norm) = normalize_script_env_prefix(raw) {
+            if norm != "NZBRUSH_" && !merged.contains(&norm) {
+                merged.push(norm);
+            }
+        }
+    }
+    merged.push("NZBRUSH_".to_string());
+    if merged != cfg.script_env_prefixes {
+        cfg.script_env_prefixes = merged;
+        true
+    } else {
+        false
+    }
 }
 
 /// Import exported history JSON records into a `StateStore`.
@@ -1664,6 +1883,7 @@ struct LegacyArticleProgress {
 struct LegacyFileProgress {
     filename: String,
     file_size: Option<u64>,
+    bytes: Option<u64>,
     decodetable: Vec<LegacyArticleProgress>,
     articles: Vec<LegacyArticleProgress>,
 }
@@ -1752,6 +1972,7 @@ fn extract_file_progress(arena: &PickleArena, id: NodeId) -> Option<LegacyFilePr
         .unwrap_or("")
         .to_string();
     let file_size = arena.field(id, "file_size").and_then(|v| arena.as_u64(v));
+    let bytes = arena.field(id, "bytes").and_then(|v| arena.as_u64(v));
     let decodetable: Vec<LegacyArticleProgress> = arena
         .field(id, "decodetable")
         .map(|cid| {
@@ -1780,6 +2001,7 @@ fn extract_file_progress(arena: &PickleArena, id: NodeId) -> Option<LegacyFilePr
     Some(LegacyFileProgress {
         filename,
         file_size,
+        bytes,
         decodetable,
         articles,
     })
@@ -1889,62 +2111,85 @@ fn mark_finished_file_from_disk(
     nzb_file: &crate::nzb::NzbFile,
     disk_path: &Path,
     disk_len: u64,
-    legacy_meta: Option<&LegacyFileProgress>,
+    lf: &LegacyFileProgress,
 ) -> Result<bool> {
     if disk_len == 0 || nzb_file.segments.is_empty() {
         return Ok(false);
+    }
+    // If `file_size` is explicitly recorded on the finished entry, on-disk length must match.
+    if let Some(expected_fs) = lf.file_size.filter(|&s| s > 0) {
+        if disk_len != expected_fs {
+            return Ok(false);
+        }
     }
     let Ok(mut disk_file) = std::fs::File::open(disk_path) else {
         return Ok(false);
     };
 
-    // Prefer exact decodetable offsets if every segment is covered on disk
-    if let Some(lf) = legacy_meta {
-        if !lf.decodetable.is_empty() {
-            let dt_map: HashMap<&str, &LegacyArticleProgress> = lf
-                .decodetable
-                .iter()
-                .map(|a| (a.message_id.as_str(), a))
-                .collect();
-            let mut exact_records = Vec::with_capacity(nzb_file.segments.len());
-            let mut all_valid = true;
-            for seg in &nzb_file.segments {
-                let mid = normalize_mid(&seg.message_id);
-                match dt_map.get(mid) {
-                    Some(art)
-                        if !art.failed
-                            && art.data_begin.is_some()
-                            && art.data_size.is_some() =>
-                    {
-                        let off = art.data_begin.unwrap();
-                        let len = art.data_size.unwrap();
-                        if off.saturating_add(len) > disk_len {
-                            all_valid = false;
-                            break;
-                        }
-                        let crc = match art.crc32.or_else(|| read_disk_chunk_crc32(&mut disk_file, off, len)) {
-                            Some(c) => c,
-                            None => {
-                                all_valid = false;
-                                break;
-                            }
-                        };
-                        exact_records.push((seg.number, off, len, crc));
-                    }
-                    _ => {
+    // When `decodetable` is present, verify every segment against recorded offsets and on-disk CRC32s.
+    // Never fall back to fabricating offsets if decodetable verification fails.
+    if !lf.decodetable.is_empty() {
+        let dt_map: HashMap<&str, &LegacyArticleProgress> = lf
+            .decodetable
+            .iter()
+            .map(|a| (a.message_id.as_str(), a))
+            .collect();
+        let mut exact_records = Vec::with_capacity(nzb_file.segments.len());
+        let mut all_valid = true;
+        for seg in &nzb_file.segments {
+            let mid = normalize_mid(&seg.message_id);
+            match dt_map.get(mid) {
+                Some(art)
+                    if !art.failed
+                        && (art.on_disk || art.decoded)
+                        && art.data_begin.is_some()
+                        && art.data_size.is_some() =>
+                {
+                    let off = art.data_begin.unwrap();
+                    let len = art.data_size.unwrap();
+                    if off.saturating_add(len) > disk_len {
                         all_valid = false;
                         break;
                     }
+                    let Some(actual_crc) = read_disk_chunk_crc32(&mut disk_file, off, len) else {
+                        all_valid = false;
+                        break;
+                    };
+                    if let Some(expected_crc) = art.crc32 {
+                        if actual_crc != expected_crc {
+                            all_valid = false;
+                            break;
+                        }
+                    } else if !art.on_disk {
+                        all_valid = false;
+                        break;
+                    }
+                    exact_records.push((seg.number, off, len, actual_crc));
                 }
-            }
-            if all_valid && exact_records.len() == nzb_file.segments.len() {
-                for (seg_num, off, len, crc) in exact_records {
-                    store.mark_segment_verified(nzo_id, file_index, seg_num, off, len, crc)?;
+                _ => {
+                    all_valid = false;
+                    break;
                 }
-                store.update_job_file_meta(nzo_id, file_index, Some(disk_len), None, true)?;
-                return Ok(true);
             }
         }
+        if all_valid && exact_records.len() == nzb_file.segments.len() {
+            for (seg_num, off, len, crc) in exact_records {
+                store.mark_segment_verified(nzo_id, file_index, seg_num, off, len, crc)?;
+            }
+            store.update_job_file_meta(nzo_id, file_index, Some(disk_len), None, true)?;
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+
+    // Finished entry has no `decodetable`: require an explicit matching size (`file_size` or `bytes`)
+    // before trusting the on-disk file.
+    let expected_size = lf
+        .file_size
+        .filter(|&s| s > 0)
+        .or_else(|| lf.bytes.filter(|&b| b > 0));
+    if expected_size != Some(disk_len) {
+        return Ok(false);
     }
 
     // Partition [0, disk_len) contiguously across the NZB segments and compute real on-disk CRC32s
@@ -2007,32 +2252,36 @@ fn reconcile_migrated_job_progress(
             .map(|m| m.len())
             .unwrap_or(0);
 
-        // Case A: File is NOT in active `files` (already finished before shutdown) and exists on disk
+        // Case A: File is NOT in active `files`. Only trust on-disk bytes if explicitly confirmed
+        // in `finished_files` with matching size and (when present) verified decodetable CRCs.
         if matched_active.is_none() {
-            if disk_len > 0
-                && mark_finished_file_from_disk(
-                    store,
-                    nzo_id,
-                    fidx,
-                    nzb_file,
-                    &disk_path,
-                    disk_len,
-                    matched_finished,
-                )?
-            {
-                total_verified_bytes += nzb_file.declared_bytes();
+            if let Some(lf_finished) = matched_finished {
+                if disk_len > 0
+                    && mark_finished_file_from_disk(
+                        store,
+                        nzo_id,
+                        fidx,
+                        nzb_file,
+                        &disk_path,
+                        disk_len,
+                        lf_finished,
+                    )?
+                {
+                    total_verified_bytes += nzb_file.declared_bytes();
+                }
             }
             continue;
         }
 
-        // Case B: File IS in active `files`
+        // Case B: File IS in active `files`. Only verify segments backed by explicit `decodetable`
+        // offsets and matching on-disk bytes; leave untracked or corrupted segments `Pending`.
         let lfile = matched_active.unwrap();
         let first_seg_unstarted = nzb_file
             .segments
             .first()
             .map(|s| progress.first_articles.contains(normalize_mid(&s.message_id)))
             .unwrap_or(false);
-        if first_seg_unstarted || disk_len == 0 {
+        if first_seg_unstarted || disk_len == 0 || lfile.decodetable.is_empty() {
             continue;
         }
 
@@ -2040,71 +2289,42 @@ fn reconcile_migrated_job_progress(
         for art in &lfile.decodetable {
             dt_by_mid.insert(art.message_id.as_str(), art);
         }
-        let mut articles_by_mid: HashMap<&str, &LegacyArticleProgress> = HashMap::new();
-        let mut pending_mids: HashSet<&str> = HashSet::new();
-        for art in &lfile.articles {
-            articles_by_mid.insert(art.message_id.as_str(), art);
-            if !(art.decoded || art.on_disk) {
-                pending_mids.insert(art.message_id.as_str());
-            }
-        }
 
-        let mut disk_file = std::fs::File::open(&disk_path).ok();
+        let Ok(mut disk_file) = std::fs::File::open(&disk_path) else {
+            continue;
+        };
         let mut verified_segs = 0usize;
         let mut file_verified_bytes = 0u64;
 
         for seg in &nzb_file.segments {
             let mid = normalize_mid(&seg.message_id);
-            let completed_art = if !dt_by_mid.is_empty() {
-                dt_by_mid
-                    .get(mid)
-                    .copied()
-                    .filter(|a| (a.on_disk || a.decoded) && !a.failed)
-            } else if !pending_mids.contains(mid) {
-                articles_by_mid.get(mid).copied()
-            } else {
-                None
+            let Some(art) = dt_by_mid
+                .get(mid)
+                .copied()
+                .filter(|a| (a.on_disk || a.decoded) && !a.failed)
+            else {
+                continue;
             };
-
-            let is_completed_without_dt = dt_by_mid.is_empty() && !pending_mids.contains(mid);
-
-            if let Some(art) = completed_art {
-                if let (Some(begin), Some(size)) = (art.data_begin, art.data_size) {
-                    if begin.saturating_add(size) <= disk_len {
-                        let crc = art.crc32.or_else(|| {
-                            disk_file
-                                .as_mut()
-                                .and_then(|f| read_disk_chunk_crc32(f, begin, size))
-                        });
-                        if let Some(crc32) = crc {
-                            store.mark_segment_verified(
-                                nzo_id,
-                                fidx,
-                                seg.number,
-                                begin,
-                                size,
-                                crc32,
-                            )?;
-                            verified_segs += 1;
-                            file_verified_bytes += seg.bytes;
-                        }
-                    }
-                } else {
-                    store.mark_segment_state(
-                        nzo_id,
-                        fidx,
-                        seg.number,
-                        SegmentState::Verified,
-                        0,
-                    )?;
-                    verified_segs += 1;
-                    file_verified_bytes += seg.bytes;
-                }
-            } else if is_completed_without_dt {
-                store.mark_segment_state(nzo_id, fidx, seg.number, SegmentState::Verified, 0)?;
-                verified_segs += 1;
-                file_verified_bytes += seg.bytes;
+            let (Some(begin), Some(size)) = (art.data_begin, art.data_size) else {
+                continue;
+            };
+            if begin.saturating_add(size) > disk_len {
+                continue;
             }
+            let Some(actual_crc) = read_disk_chunk_crc32(&mut disk_file, begin, size) else {
+                continue;
+            };
+            if let Some(expected_crc) = art.crc32 {
+                if actual_crc != expected_crc {
+                    continue;
+                }
+            } else if !art.on_disk {
+                continue;
+            }
+
+            store.mark_segment_verified(nzo_id, fidx, seg.number, begin, size, actual_crc)?;
+            verified_segs += 1;
+            file_verified_bytes += seg.bytes;
         }
 
         if verified_segs > 0 {
@@ -2121,6 +2341,7 @@ fn reconcile_migrated_job_progress(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::SegmentState;
     use crate::storage::{FileAssembler, StorageMetrics};
     use std::sync::Arc;
     use tempfile::tempdir;
@@ -2327,7 +2548,22 @@ mod tests {
         encode_article(&mut pkl, "unst.1@test", false, false, None, None, None);
         pkl.push(0x65); // APPENDS
 
-        // files: [partial.bin, unstarted.bin] (done.bin already removed from `files`)
+        // finished_files: [done.bin] explicitly recorded with verified size
+        p_str(&mut pkl, "finished_files");
+        pkl.push(0x5d); // EMPTY_LIST
+        pkl.push(0x28); // MARK
+        p_newobj(&mut pkl, "legacy.queue", "FileObj");
+        pkl.push(0x7d);
+        pkl.push(0x28);
+        p_str(&mut pkl, "filename");
+        p_str(&mut pkl, "done.bin");
+        p_str(&mut pkl, "file_size");
+        p_int(&mut pkl, 2000);
+        pkl.push(0x75);
+        pkl.push(0x62);
+        pkl.push(0x65); // APPENDS (finished_files)
+
+        // files: [partial.bin, unstarted.bin] (done.bin already moved to `finished_files`)
         p_str(&mut pkl, "files");
         pkl.push(0x5d); // EMPTY_LIST
         pkl.push(0x28); // MARK
@@ -2455,6 +2691,274 @@ mod tests {
         // unstarted.bin: all segments remain Pending
         let unst_segs = store.get_file_segments("nzo_partial_1", 2).unwrap();
         assert!(unst_segs.iter().all(|s| s.state == SegmentState::Pending));
+    }
+
+    #[test]
+    fn test_dynamic_legacy_script_env_prefix_derivation_and_nscript_params() {
+        let dir = tempdir().unwrap();
+
+        // 1) Derive from --ini stem: `abcnzbd.ini` -> ["ABC_", "NZBRUSH_"]
+        let ini_abc = dir.path().join("abcnzbd.ini");
+        let (cfg_abc, rep_abc) = import_legacy_ini_with_context(
+            "[misc]\nport = 8081\n[nscript]\nnscript_enable = 1\nnscript_script = hook.sh\nnscript_parameters = --verbose --tag=alpha\n",
+            dir.path().join("out_abc"),
+            Some(&ini_abc),
+            None,
+        )
+        .unwrap();
+        assert_eq!(cfg_abc.script_env_prefixes, vec!["ABC_", "NZBRUSH_"]);
+        assert_eq!(cfg_abc.nscript_parameters, "--verbose --tag=alpha");
+        assert!(rep_abc.imported_keys.iter().any(|k| k == "script_env_prefixes"));
+        assert!(rep_abc.imported_keys.iter().any(|k| k == "nscript_parameters"));
+
+        // 2) Longer stem: `legacynzbd.ini` -> ["LEGACY_", "NZBRUSH_"]
+        let ini_leg = dir.path().join("legacynzbd.ini");
+        let (cfg_leg, _) = import_legacy_ini_with_context(
+            "[misc]\nport = 8082\n",
+            dir.path().join("out_leg"),
+            Some(&ini_leg),
+            None,
+        )
+        .unwrap();
+        assert_eq!(cfg_leg.script_env_prefixes, vec!["LEGACY_", "NZBRUSH_"]);
+
+        // 3) Derive from `<legacy_download_dir>/<job>/__ADMIN__/XYZapp_nzo_data` -> ["XYZ_", "NZBRUSH_"]
+        let leg_dl = dir.path().join("legacy_dl");
+        let admin_dir = leg_dl.join("job_one").join("__ADMIN__");
+        std::fs::create_dir_all(&admin_dir).unwrap();
+        std::fs::write(admin_dir.join("XYZapp_nzo_data"), b"").unwrap();
+
+        let (cfg_xyz, _) = import_legacy_ini_with_context(
+            "[misc]\nport = 8083\n",
+            dir.path().join("out_xyz"),
+            Some(&dir.path().join("nzbrush.ini")),
+            Some(&leg_dl),
+        )
+        .unwrap();
+        assert_eq!(cfg_xyz.script_env_prefixes, vec!["XYZ_", "NZBRUSH_"]);
+
+        // 4) Derive from `*_attrib` and deduplicate when both admin file and INI stem yield the same prefix
+        let leg_dl2 = dir.path().join("legacy_dl2");
+        let admin_dir2 = leg_dl2.join("job_two").join("__ADMIN__");
+        std::fs::create_dir_all(&admin_dir2).unwrap();
+        std::fs::write(admin_dir2.join("FOObar_attrib"), b"").unwrap();
+        let ini_foo = dir.path().join("foonzbd.ini");
+        let (cfg_foo, _) = import_legacy_ini_with_context(
+            "[misc]\nscript_env_prefixes = custom, NZBRUSH_\n",
+            dir.path().join("out_foo"),
+            Some(&ini_foo),
+            Some(&leg_dl2),
+        )
+        .unwrap();
+        assert_eq!(
+            cfg_foo.script_env_prefixes,
+            vec!["FOO_", "CUSTOM_", "NZBRUSH_"]
+        );
+
+        // 5) Plain `nzbrush.ini` without legacy artifacts keeps only ["NZBRUSH_"]
+        let (cfg_plain, _) = import_legacy_ini_with_context(
+            "[misc]\nport = 8084\n",
+            dir.path().join("out_plain"),
+            Some(&dir.path().join("nzbrush.ini")),
+            None,
+        )
+        .unwrap();
+        assert_eq!(cfg_plain.script_env_prefixes, vec!["NZBRUSH_"]);
+    }
+
+    #[test]
+    fn test_migration_rejects_unverified_and_corrupted_disk_files() {
+        let dir = tempdir().unwrap();
+        let legacy_root = dir.path().join("legacy_inc");
+        let job_dir = legacy_root.join("job_unverified");
+        let admin_dir = job_dir.join("__ADMIN__");
+        std::fs::create_dir_all(&admin_dir).unwrap();
+
+        // 1) untracked.bin: exists on disk, NOT in `files` AND NOT in `finished_files` -> MUST stay Pending
+        std::fs::write(job_dir.join("untracked.bin"), vec![0x11u8; 2000]).unwrap();
+        // 2) truncated_fin.bin: in `finished_files` with file_size=2000, but disk only has 1200 bytes -> MUST stay Pending
+        std::fs::write(job_dir.join("truncated_fin.bin"), vec![0x22u8; 1200]).unwrap();
+        // 3) corrupt_fin.bin: in `finished_files` with decodetable, but disk bytes fail CRC32 -> MUST stay Pending
+        let corrupt_fin_bytes = vec![0x33u8; 2000];
+        let good_crc_a = crc32fast::hash(&corrupt_fin_bytes[0..1000]);
+        let wrong_crc_b = crc32fast::hash(&corrupt_fin_bytes[1000..2000]) ^ 0xFFFF_FFFF;
+        std::fs::write(job_dir.join("corrupt_fin.bin"), &corrupt_fin_bytes).unwrap();
+        // 4) active_no_dt.bin: in `files` with NO decodetable -> MUST stay Pending
+        std::fs::write(job_dir.join("active_no_dt.bin"), vec![0x44u8; 2000]).unwrap();
+        // 5) active_mixed.bin: in `files` with decodetable:
+        //    seg 1: matching CRC32 -> Verified
+        //    seg 2: mismatched CRC32 on disk -> Pending
+        //    seg 3: crc32=None, on_disk=true -> Verified
+        //    seg 4: crc32=None, on_disk=false (decoded=true only) -> Pending
+        let mut mixed_bytes = vec![0u8; 4000];
+        for (i, b) in mixed_bytes.iter_mut().enumerate() {
+            *b = ((i * 13 + 5) & 0xFF) as u8;
+        }
+        let crc_m1 = crc32fast::hash(&mixed_bytes[0..1000]);
+        let bad_crc_m2 = crc32fast::hash(&mixed_bytes[1000..2000]) ^ 0xDEAD_BEEF;
+        std::fs::write(job_dir.join("active_mixed.bin"), &mixed_bytes).unwrap();
+
+        let nzb_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+  <file poster="p" date="1700000000" subject='"untracked.bin" yEnc (1/2)'>
+    <groups><group>alt.test</group></groups>
+    <segments>
+      <segment bytes="1050" number="1">untr.1@test</segment>
+      <segment bytes="1050" number="2">untr.2@test</segment>
+    </segments>
+  </file>
+  <file poster="p" date="1700000000" subject='"truncated_fin.bin" yEnc (1/2)'>
+    <groups><group>alt.test</group></groups>
+    <segments>
+      <segment bytes="1050" number="1">trunc.1@test</segment>
+      <segment bytes="1050" number="2">trunc.2@test</segment>
+    </segments>
+  </file>
+  <file poster="p" date="1700000000" subject='"corrupt_fin.bin" yEnc (1/2)'>
+    <groups><group>alt.test</group></groups>
+    <segments>
+      <segment bytes="1050" number="1">cfin.1@test</segment>
+      <segment bytes="1050" number="2">cfin.2@test</segment>
+    </segments>
+  </file>
+  <file poster="p" date="1700000000" subject='"active_no_dt.bin" yEnc (1/2)'>
+    <groups><group>alt.test</group></groups>
+    <segments>
+      <segment bytes="1050" number="1">nodt.1@test</segment>
+      <segment bytes="1050" number="2">nodt.2@test</segment>
+    </segments>
+  </file>
+  <file poster="p" date="1700000000" subject='"active_mixed.bin" yEnc (1/4)'>
+    <groups><group>alt.test</group></groups>
+    <segments>
+      <segment bytes="1050" number="1">mix.1@test</segment>
+      <segment bytes="1050" number="2">mix.2@test</segment>
+      <segment bytes="1050" number="3">mix.3@test</segment>
+      <segment bytes="1050" number="4">mix.4@test</segment>
+    </segments>
+  </file>
+</nzb>"#;
+        std::fs::write(admin_dir.join("job_unverified.nzb"), nzb_xml).unwrap();
+
+        let mut pkl = vec![0x80, 4];
+        p_newobj(&mut pkl, "legacy.queue", "JobObj");
+        pkl.push(0x7d);
+        pkl.push(0x28);
+        p_str(&mut pkl, "status");
+        p_str(&mut pkl, "Paused");
+
+        // finished_files: [truncated_fin.bin, corrupt_fin.bin]
+        p_str(&mut pkl, "finished_files");
+        pkl.push(0x5d);
+        pkl.push(0x28);
+        // truncated_fin.bin (size mismatch)
+        p_newobj(&mut pkl, "legacy.queue", "FileObj");
+        pkl.push(0x7d);
+        pkl.push(0x28);
+        p_str(&mut pkl, "filename");
+        p_str(&mut pkl, "truncated_fin.bin");
+        p_str(&mut pkl, "file_size");
+        p_int(&mut pkl, 2000);
+        pkl.push(0x75);
+        pkl.push(0x62);
+        // corrupt_fin.bin (decodetable CRC mismatch)
+        p_newobj(&mut pkl, "legacy.queue", "FileObj");
+        pkl.push(0x7d);
+        pkl.push(0x28);
+        p_str(&mut pkl, "filename");
+        p_str(&mut pkl, "corrupt_fin.bin");
+        p_str(&mut pkl, "file_size");
+        p_int(&mut pkl, 2000);
+        p_str(&mut pkl, "decodetable");
+        pkl.push(0x5d);
+        pkl.push(0x28);
+        encode_article(&mut pkl, "cfin.1@test", true, true, Some(0), Some(1000), Some(good_crc_a));
+        encode_article(&mut pkl, "cfin.2@test", true, true, Some(1000), Some(1000), Some(wrong_crc_b));
+        pkl.push(0x65);
+        pkl.push(0x75);
+        pkl.push(0x62);
+        pkl.push(0x65); // APPENDS finished_files
+
+        // files: [active_no_dt.bin, active_mixed.bin]
+        p_str(&mut pkl, "files");
+        pkl.push(0x5d);
+        pkl.push(0x28);
+        // active_no_dt.bin
+        p_newobj(&mut pkl, "legacy.queue", "FileObj");
+        pkl.push(0x7d);
+        pkl.push(0x28);
+        p_str(&mut pkl, "filename");
+        p_str(&mut pkl, "active_no_dt.bin");
+        p_str(&mut pkl, "file_size");
+        p_int(&mut pkl, 2000);
+        pkl.push(0x75);
+        pkl.push(0x62);
+        // active_mixed.bin
+        p_newobj(&mut pkl, "legacy.queue", "FileObj");
+        pkl.push(0x7d);
+        pkl.push(0x28);
+        p_str(&mut pkl, "filename");
+        p_str(&mut pkl, "active_mixed.bin");
+        p_str(&mut pkl, "file_size");
+        p_int(&mut pkl, 4000);
+        p_str(&mut pkl, "decodetable");
+        pkl.push(0x5d);
+        pkl.push(0x28);
+        encode_article(&mut pkl, "mix.1@test", true, true, Some(0), Some(1000), Some(crc_m1));
+        encode_article(&mut pkl, "mix.2@test", true, true, Some(1000), Some(1000), Some(bad_crc_m2));
+        encode_article(&mut pkl, "mix.3@test", true, false, Some(2000), Some(1000), None);
+        encode_article(&mut pkl, "mix.4@test", false, true, Some(3000), Some(1000), None);
+        pkl.push(0x65);
+        pkl.push(0x75);
+        pkl.push(0x62);
+        pkl.push(0x65); // APPENDS files
+
+        pkl.push(0x75);
+        pkl.push(0x62);
+        pkl.push(0x2e);
+        std::fs::write(admin_dir.join("legacy_nzo_data"), &pkl).unwrap();
+
+        let queue_json = serde_json::json!({
+            "queue": {
+                "slots": [{
+                    "nzo_id": "nzo_unv_1",
+                    "filename": "job_unverified",
+                    "status": "Paused"
+                }]
+            }
+        })
+        .to_string();
+
+        let store = StateStore::open(dir.path().join("state.sqlite")).unwrap();
+        let dl_dir = dir.path().join("nzbrush_inc");
+        let (jobs, files, warns) =
+            import_legacy_queue_json_detailed(&store, &dl_dir, &queue_json, Some(&legacy_root))
+                .unwrap();
+        assert_eq!(jobs, 1);
+        assert_eq!(files, 5);
+        assert!(warns.is_empty());
+
+        let job_files = store.get_job_files("nzo_unv_1").unwrap();
+        for (fidx, jf) in job_files.iter().enumerate().take(4) {
+            assert!(
+                !jf.completed,
+                "file index {fidx} must NOT be marked completed"
+            );
+            let segs = store.get_file_segments("nzo_unv_1", fidx).unwrap();
+            assert!(
+                segs.iter().all(|s| s.state == SegmentState::Pending),
+                "file index {fidx} segments must remain Pending"
+            );
+        }
+
+        // active_mixed.bin: seg 1 (valid CRC) and seg 3 (on_disk=true, crc=None) Verified;
+        // seg 2 (bad CRC) and seg 4 (on_disk=false, crc=None) Pending.
+        assert!(!job_files[4].completed);
+        let mix_segs = store.get_file_segments("nzo_unv_1", 4).unwrap();
+        assert_eq!(mix_segs[0].state, SegmentState::Verified);
+        assert_eq!(mix_segs[1].state, SegmentState::Pending);
+        assert_eq!(mix_segs[2].state, SegmentState::Verified);
+        assert_eq!(mix_segs[3].state, SegmentState::Pending);
     }
 
     #[test]
