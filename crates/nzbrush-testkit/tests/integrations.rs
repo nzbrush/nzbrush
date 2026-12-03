@@ -1,5 +1,5 @@
 use axum::http::StatusCode;
-use jiff::tz::Offset;
+use nzbrush_core::schedule::local_timezone;
 use nzbrush_api::spawn_http_server;
 use nzbrush_core::config::{
     CategoryConfig, Config, DupAction, IndexerConfig, InetExposure, NotificationChannel,
@@ -944,9 +944,10 @@ async fn api_contract_auth_backup_schedule_migration_and_client_flow() {
     assert_eq!(r_resp["status"], true);
     assert_eq!(engine.store.list_history(false, false, None, None).unwrap().len(), 1);
 
-    // Schedule boundary test at 00:00 UTC
-    let midnight = Offset::UTC
-        .to_timestamp(jiff::civil::date(2026, 12, 3).at(0, 0, 0, 0))
+    // Schedule boundary test at local 00:00
+    let midnight = local_timezone()
+        .to_ambiguous_timestamp(jiff::civil::date(2026, 12, 3).at(0, 0, 0, 0))
+        .compatible()
         .unwrap();
     assert_eq!(engine.run_schedules_at(midnight).await.unwrap(), 1);
     assert_eq!(engine.diagnostics().bandwidth_limit_bps, 512_000);

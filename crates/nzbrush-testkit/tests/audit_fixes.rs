@@ -785,7 +785,11 @@ async fn test_runtime_config_persists_across_restart() {
     assert_eq!(reloaded_cfg.bandwidth_limit_bps, 0);
 
     let restarted = NzbEngine::new(reloaded_cfg).unwrap();
-    assert_eq!(restarted.diagnostics().bandwidth_limit_bps, 0);
+    assert_eq!(
+        restarted.diagnostics().bandwidth_limit_bps,
+        10 * 1024 * 1024,
+        "Restarted engine must enforce 100% of persisted bandwidth_max_bps"
+    );
     assert!(restarted
         .pool
         .all_stats()
