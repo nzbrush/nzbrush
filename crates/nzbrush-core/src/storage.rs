@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
-const ARTICLE_BUF_POOL_MAX_COUNT: usize = 24;
+const ARTICLE_BUF_POOL_MAX_COUNT: usize = 36;
 const ARTICLE_BUF_MIN_CAP: usize = 64 * 1024;
 const ARTICLE_BUF_MAX_CAP: usize = 2 * 1024 * 1024;
 
@@ -75,6 +75,16 @@ pub fn release_article_buf(mut buf: Vec<u8>) {
         drop(pool);
     }
     drop(buf);
+}
+
+/// Drain all cached article buffers from the global pool (e.g. when a download phase ends)
+/// so memory is returned to the allocator before post-processing or idle periods.
+pub fn clear_article_buf_pool() {
+    let drained = {
+        let mut pool = ARTICLE_BUF_POOL.lock();
+        std::mem::take(&mut *pool)
+    };
+    drop(drained);
 }
 
 /// Half-open byte range `[start, end)` representing verified data written or cached.
@@ -552,6 +562,60 @@ impl FileAssembler {
         self.flush_keys(keys_to_flush)
     }
 
+    /// In `direct_write` mode, prefer flushing only the contiguous prefix starting at `seq_cursor`
+    /// once at least `min_seq_bytes` are ready so disk writes land sequentially without creating
+    /// sparse holes on copy-on-write filesystems (e.g. APFS). Only spill non-contiguous ranges past
+    /// a gap if total cached bytes still reach `spill_bytes`.
+    pub fn flush_direct_write_prefer_sequential(
+        &mut self,
+        min_seq_bytes: usize,
+        spill_bytes: usize,
+    ) -> Result<()> {
+        if self.pending_cache.is_empty() {
+            return Ok(());
+        }
+        if !self.direct_write {
+            return self.flush_available();
+        }
+
+        self.seq_cursor = self.written_ranges.contiguous_prefix();
+        let mut seq_keys = Vec::new();
+        let mut seq_bytes = 0usize;
+        let mut cursor = self.written_ranges.advance_over_covered(self.seq_cursor);
+        for (&off, buf) in &self.pending_cache {
+            if off < cursor {
+                seq_keys.push(off);
+                seq_bytes += buf.len();
+                let end = off + buf.len() as u64;
+                if end > cursor {
+                    cursor = self.written_ranges.advance_over_covered(end);
+                }
+            } else if off == cursor {
+                seq_keys.push(off);
+                seq_bytes += buf.len();
+                cursor = self.written_ranges.advance_over_covered(off + buf.len() as u64);
+            } else {
+                break;
+            }
+        }
+
+        let spill_limit = spill_bytes.min(self.cache_limit_bytes).max(4096);
+        let remaining_after_seq = self.cached_bytes.saturating_sub(seq_bytes);
+
+        if remaining_after_seq >= spill_limit {
+            // Genuine large out-of-order arrival: spill all cached segments to their final offsets.
+            let all_keys: Vec<u64> = self.pending_cache.keys().copied().collect();
+            return self.flush_keys(all_keys);
+        }
+
+        if !seq_keys.is_empty() && (seq_bytes >= min_seq_bytes || self.cached_bytes >= spill_limit)
+        {
+            return self.flush_keys(seq_keys);
+        }
+
+        Ok(())
+    }
+
     /// Flush every entry remaining in `pending_cache` to disk regardless of `direct_write`
     /// or `seq_cursor`, updating `written_ranges` and `seq_cursor` and draining the cache.
     pub fn flush_all(&mut self) -> Result<()> {
@@ -827,43 +891,7 @@ impl FileAssembler {
 
 /// Mathematical GF(2) CRC32-combine (IEEE 802.3 polynomial 0xEDB88320):
 /// Given `crc1 = crc32(A)` and `crc2 = crc32(B)` with `len2 = B.len()`, returns `crc32(A || B)`.
-pub fn crc32_combine(mut crc1: u32, crc2: u32, mut len2: u64) -> u32 {
-    if len2 == 0 {
-        return crc1;
-    }
-    let mut odd = [0u32; 32];
-    let mut even = [0u32; 32];
-    odd[0] = 0xEDB8_8320;
-    let mut row = 1u32;
-    for item in odd.iter_mut().skip(1) {
-        *item = row;
-        row <<= 1;
-    }
-    gf2_matrix_square(&mut even, &odd);
-    gf2_matrix_square(&mut odd, &even);
-
-    loop {
-        gf2_matrix_square(&mut even, &odd);
-        if (len2 & 1) != 0 {
-            crc1 = gf2_matrix_times(&even, crc1);
-        }
-        len2 >>= 1;
-        if len2 == 0 {
-            break;
-        }
-        gf2_matrix_square(&mut odd, &even);
-        if (len2 & 1) != 0 {
-            crc1 = gf2_matrix_times(&odd, crc1);
-        }
-        len2 >>= 1;
-        if len2 == 0 {
-            break;
-        }
-    }
-    crc1 ^ crc2
-}
-
-fn gf2_matrix_times(mat: &[u32; 32], mut vec: u32) -> u32 {
+const fn gf2_matrix_times_const(mat: &[u32; 32], mut vec: u32) -> u32 {
     let mut sum = 0u32;
     let mut idx = 0usize;
     while vec != 0 {
@@ -876,10 +904,67 @@ fn gf2_matrix_times(mat: &[u32; 32], mut vec: u32) -> u32 {
     sum
 }
 
-fn gf2_matrix_square(square: &mut [u32; 32], mat: &[u32; 32]) {
-    for n in 0..32 {
-        square[n] = gf2_matrix_times(mat, mat[n]);
+const fn gf2_matrix_square_const(mat: &[u32; 32]) -> [u32; 32] {
+    let mut square = [0u32; 32];
+    let mut n = 0usize;
+    while n < 32 {
+        square[n] = gf2_matrix_times_const(mat, mat[n]);
+        n += 1;
     }
+    square
+}
+
+/// Precomputed GF(2) CRC32 zero-extension operator matrices:
+/// `CRC32_ZERO_MATS[k]` advances a CRC32 state by `2^k` zero bytes.
+const CRC32_ZERO_MATS: [[u32; 32]; 64] = {
+    let mut odd = [0u32; 32];
+    odd[0] = 0xEDB8_8320;
+    let mut row = 1u32;
+    let mut i = 1usize;
+    while i < 32 {
+        odd[i] = row;
+        row <<= 1;
+        i += 1;
+    }
+    let m2 = gf2_matrix_square_const(&odd); // 2 bits
+    let m4 = gf2_matrix_square_const(&m2); // 4 bits
+    let mut mats = [[0u32; 32]; 64];
+    mats[0] = gf2_matrix_square_const(&m4); // 8 bits = 1 byte
+    let mut k = 1usize;
+    while k < 64 {
+        mats[k] = gf2_matrix_square_const(&mats[k - 1]);
+        k += 1;
+    }
+    mats
+};
+
+pub fn crc32_combine(mut crc1: u32, crc2: u32, mut len2: u64) -> u32 {
+    if len2 == 0 {
+        return crc1;
+    }
+    let mut bit = 0usize;
+    while len2 != 0 {
+        if (len2 & 1) != 0 {
+            crc1 = gf2_matrix_times(&CRC32_ZERO_MATS[bit], crc1);
+        }
+        len2 >>= 1;
+        bit += 1;
+    }
+    crc1 ^ crc2
+}
+
+#[inline(always)]
+fn gf2_matrix_times(mat: &[u32; 32], mut vec: u32) -> u32 {
+    let mut sum = 0u32;
+    let mut idx = 0usize;
+    while vec != 0 {
+        if (vec & 1) != 0 {
+            sum ^= mat[idx];
+        }
+        vec >>= 1;
+        idx += 1;
+    }
+    sum
 }
 
 impl Drop for FileAssembler {
