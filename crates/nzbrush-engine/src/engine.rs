@@ -28,7 +28,7 @@ use nzbrush_core::error::{NzbError, Result};
 use nzbrush_core::nzb::{
     extract_braced_password, extract_nzbs_from_container, parse_nzb, strip_braced_password,
 };
-use nzbrush_core::par2::{load_par2_files, verify_par2_range, StreamingPar2Verifier};
+use nzbrush_core::par2::{load_par2_files, verify_par2_range_fast, StreamingPar2Verifier};
 use nzbrush_core::schedule::{due_schedules_at, startup_effective_actions};
 use nzbrush_core::state::{
     HistoryRecord, JobFileRecord, JobRecord, JobSegmentRecord, JobSource, JobStatus,
@@ -51,7 +51,7 @@ use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::{mpsc, Semaphore};
 
 /// Options supplied when submitting an NZB via API/UI/Watch/RSS/Indexer.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AddJobOptions {
     pub name: Option<String>,
     pub category: Option<String>,
@@ -608,6 +608,9 @@ impl NzbEngine {
     /// 4. Periodic RSS poller (honors `rss_rate_secs` or `rss_rate_mins`)
     /// 5. Periodic schedule ticker (fires due schedules promptly when crossing minute boundaries)
     pub fn spawn_background_loops(self: &Arc<Self>) -> BackgroundLoops {
+        // Resume or finalize any URL fetch placeholders left in `Fetching` state across restarts.
+        self.recover_pending_fetches();
+
         let mut handles = Vec::new();
 
         // 1. Download worker loop (event-driven idle wait with 1s safety fallback)
@@ -1553,11 +1556,73 @@ impl NzbEngine {
             stage_log: Vec::new(),
         };
 
-        self.store.insert_placeholder_job(&placeholder)?;
+        let opts_json = serde_json::to_string(&opts).unwrap_or_else(|_| "{}".into());
+        self.store
+            .insert_placeholder_job_with_fetch(&placeholder, &url, &opts_json)?;
 
+        self.spawn_url_fetch_task(nzo_id.clone(), url, opts);
+
+        Ok(nzo_id)
+    }
+
+    /// Scan for any `Fetching` placeholder jobs persisted before a restart/crash and either
+    /// re-spawn their background URL fetch (preserving `nzo_id`, metadata, and pause state) or
+    /// transition legacy placeholders without a stored raw URL into a `Failed` history entry.
+    pub fn recover_pending_fetches(self: &Arc<Self>) {
+        let Ok(fetching_jobs) = self.store.list_fetching_jobs_with_urls() else {
+            return;
+        };
+        for (job, pending) in fetching_jobs {
+            if let Some(pf) = pending {
+                let mut opts: AddJobOptions =
+                    serde_json::from_str(&pf.opts_json).unwrap_or_default();
+                if opts.name.is_none()
+                    && !job.name.is_empty()
+                    && !job.name.starts_with("Trying to fetch NZB from ")
+                {
+                    opts.name = Some(job.name.clone());
+                }
+                if !job.category.is_empty() && job.category != "*" {
+                    opts.category = Some(job.category.clone());
+                }
+                opts.priority = Some(job.priority);
+                opts.pp = Some(job.pp_level);
+                if !job.script.is_empty() {
+                    opts.script = Some(job.script.clone());
+                }
+                if opts.password.is_none() && job.password.is_some() {
+                    opts.password = job.password.clone();
+                }
+                if opts.failure_url.is_none() && job.failure_url.is_some() {
+                    opts.failure_url = job.failure_url.clone();
+                }
+                self.spawn_url_fetch_task(job.nzo_id, pf.raw_url, opts);
+            } else {
+                let eng = Arc::clone(self);
+                let nzo_id = job.nzo_id;
+                let safe_url = job.source.origin;
+                tokio::spawn(async move {
+                    eng.fail_url_placeholder(
+                        &nzo_id,
+                        &safe_url,
+                        &safe_url,
+                        "interrupted by restart",
+                        None,
+                    )
+                    .await;
+                });
+            }
+        }
+    }
+
+    fn spawn_url_fetch_task(
+        self: &Arc<Self>,
+        bg_nzo_id: String,
+        url: String,
+        mut bg_opts: AddJobOptions,
+    ) {
         let eng = Arc::clone(self);
-        let bg_nzo_id = nzo_id.clone();
-        let mut bg_opts = opts;
+        let safe_url = redact_url_secrets(&url);
         tokio::spawn(async move {
             let proxy = eng.config.lock().proxy.clone();
             let fetch_res = {
@@ -1698,8 +1763,6 @@ impl NzbEngine {
                 }
             }
         });
-
-        Ok(nzo_id)
     }
 
     async fn fail_url_placeholder(
@@ -3595,7 +3658,8 @@ impl NzbEngine {
                             } else {
                                 None
                             };
-                            if par2_spec.is_some() || pre_decoded.is_none() {
+                            let full_md5 = cfg.par2_full_md5_verify;
+                            if pre_decoded.is_none() || (par2_spec.is_some() && full_md5) {
                                 decode_tasks.push(tokio::task::spawn_blocking(move || {
                                     let decoded = match pre_decoded {
                                         Some(d) => d,
@@ -3606,18 +3670,34 @@ impl NzbEngine {
                                         }
                                     };
                                     let par2_hits = match (&decoded, &par2_spec) {
-                                        (Ok(frame), Some(spec)) => verify_par2_range(
+                                        (Ok(frame), Some(spec)) => verify_par2_range_fast(
                                             spec,
                                             frame.offset,
                                             &frame.data,
                                             frame.total_size,
+                                            Some(frame.actual_crc32),
+                                            full_md5,
                                         ),
                                         _ => Vec::new(),
                                     };
                                     (id, provider_id, decoded, par2_hits)
                                 }));
                             } else if let Some(decoded) = pre_decoded {
-                                ready_decoded = Some((id, provider_id, decoded, Vec::new()));
+                                // Fast CRC32-first quick verification reuses yEnc's already-verified
+                                // segment CRC32 on aligned slices (nanoseconds) and hardware CRC32
+                                // otherwise, avoiding blocking-pool wakeups and per-slice MD5.
+                                let par2_hits = match (&decoded, &par2_spec) {
+                                    (Ok(frame), Some(spec)) => verify_par2_range_fast(
+                                        spec,
+                                        frame.offset,
+                                        &frame.data,
+                                        frame.total_size,
+                                        Some(frame.actual_crc32),
+                                        false,
+                                    ),
+                                    _ => Vec::new(),
+                                };
+                                ready_decoded = Some((id, provider_id, decoded, par2_hits));
                             }
                         }
                         Err(err) => {
@@ -3740,15 +3820,18 @@ impl NzbEngine {
                                 match fb.results.into_iter().next() {
                                     Some(Ok((backup_srv, backup_raw))) => {
                                         let spec_clone = failover_spec.clone();
+                                        let full_md5 = cfg.par2_full_md5_verify;
                                         let (dec, hits) = tokio::task::spawn_blocking(move || {
                                             let r = decode_yenc(&backup_raw);
                                             nzbrush_core::storage::release_article_buf(backup_raw);
                                             let hits = match (&r, &spec_clone) {
-                                                (Ok(frame), Some(spec)) => verify_par2_range(
+                                                (Ok(frame), Some(spec)) => verify_par2_range_fast(
                                                     spec,
                                                     frame.offset,
                                                     &frame.data,
                                                     frame.total_size,
+                                                    Some(frame.actual_crc32),
+                                                    full_md5,
                                                 ),
                                                 _ => Vec::new(),
                                             };
@@ -6074,6 +6157,167 @@ mod tests {
         );
 
         engine.request_shutdown();
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_recover_pending_fetches_resumes_and_cleans_legacy_placeholders() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let nzb_body = br#"<?xml version="1.0" encoding="UTF-8"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+  <file poster="a@b.c" date="1700000000" subject="recovered.bin (1/1)">
+    <groups><group>alt.binaries.test</group></groups>
+    <segments>
+      <segment bytes="512" number="1">rec-seg1@test</segment>
+    </segments>
+  </file>
+</nzb>"#
+            .to_vec();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen_secret = Arc::new(AtomicBool::new(false));
+        let seen_secret_srv = Arc::clone(&seen_secret);
+        let body_clone = nzb_body.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let body = body_clone.clone();
+                let flag = Arc::clone(&seen_secret_srv);
+                tokio::spawn(async move {
+                    let mut req = [0u8; 4096];
+                    let n = sock.read(&mut req).await.unwrap_or(0);
+                    let req_str = String::from_utf8_lossy(&req[..n]);
+                    if req_str.contains("apikey=RestartSecret99") {
+                        flag.store(true, Ordering::SeqCst);
+                    }
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\n\
+                         Content-Type: application/x-nzb\r\n\
+                         Content-Disposition: attachment; filename=\"recovered.nzb\"\r\n\
+                         Content-Length: {}\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                    let _ = sock.flush().await;
+                });
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let make_cfg = || {
+            let mut cfg = Config::with_base_dir(data_dir.clone());
+            cfg.proxy.no_proxy = vec!["127.0.0.1".into()];
+            cfg
+        };
+
+        // Pre-populate SQLite with:
+        // 1) A Fetching placeholder WITH pending_fetches raw URL (simulating restart/SIGKILL mid-fetch)
+        // 2) A legacy Fetching placeholder WITHOUT pending_fetches row
+        let raw_url = format!("http://127.0.0.1:{port}/dl?id=7&apikey=RestartSecret99");
+        let safe_url = redact_url_secrets(&raw_url);
+        let nzo_recoverable = "NZBrush_nzo_recover_test_1".to_string();
+        let nzo_legacy = "NZBrush_nzo_legacy_test_2".to_string();
+        {
+            let eng1 = NzbEngine::new(make_cfg()).unwrap();
+            let make_ph = |id: &str, name: &str, paused: bool| JobRecord {
+                nzo_id: id.into(),
+                name: name.into(),
+                source: JobSource {
+                    kind: "url".into(),
+                    origin: safe_url.clone(),
+                    original_filename: None,
+                },
+                category: "*".into(),
+                priority: Priority::High,
+                pp_level: PostProcessLevel::default(),
+                script: String::new(),
+                password: None,
+                status: JobStatus::Fetching,
+                paused,
+                fail_message: String::new(),
+                recovered_incomplete: false,
+                recovered_files: 0,
+                recovered_segments: 0,
+                warnings: Vec::new(),
+                content_hash: String::new(),
+                failure_url: None,
+                work_dir: data_dir.join("incomplete").join(id),
+                final_dir: None,
+                queue_order: 1,
+                created_at: Timestamp::now().as_second(),
+                completed_at: None,
+                bytes_total: 0,
+                bytes_downloaded: 0,
+                post_date: None,
+                retry_count: 0,
+                pre_check_done: false,
+                duplicate_of: None,
+                published: false,
+                stage_log: Vec::new(),
+            };
+            let ph1 = make_ph(&nzo_recoverable, "CustomRestartJob", true);
+            let opts_json = serde_json::to_string(&AddJobOptions {
+                name: Some("CustomRestartJob".into()),
+                priority: Some(Priority::High),
+                ..Default::default()
+            })
+            .unwrap();
+            eng1.store
+                .insert_placeholder_job_with_fetch(&ph1, &raw_url, &opts_json)
+                .unwrap();
+
+            let ph2 = make_ph(&nzo_legacy, "LegacyStuckFetch", false);
+            eng1.store.insert_placeholder_job(&ph2).unwrap();
+        }
+
+        // Restart fresh engine and run startup recovery
+        let eng2 = NzbEngine::new(make_cfg()).unwrap();
+        eng2.recover_pending_fetches();
+
+        // Wait for recoverable job to become Paused (preserving paused=true) and legacy job to enter Failed history
+        let mut recovered_job = None;
+        let mut legacy_failed = false;
+        for _ in 0..100 {
+            if recovered_job.is_none() {
+                if let Some(j) = eng2.store.get_job(&nzo_recoverable).unwrap() {
+                    if j.status != JobStatus::Fetching {
+                        recovered_job = Some(j);
+                    }
+                }
+            }
+            if !legacy_failed {
+                let hist = eng2.store.list_history(false, true, None, None).unwrap();
+                if hist.iter().any(|h| h.nzo_id == nzo_legacy && h.status == "Failed") {
+                    legacy_failed = true;
+                }
+            }
+            if recovered_job.is_some() && legacy_failed {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        let job = recovered_job.expect("Fetching placeholder with stored URL must resume on restart");
+        assert!(seen_secret.load(Ordering::SeqCst), "indexer must receive unredacted raw URL");
+        assert_eq!(job.name, "CustomRestartJob");
+        assert_eq!(job.priority, Priority::High);
+        assert_eq!(job.status, JobStatus::Paused);
+        assert!(job.paused);
+        assert!(!job.source.origin.contains("RestartSecret99"));
+        assert!(
+            eng2.store.list_fetching_jobs_with_urls().unwrap().is_empty(),
+            "no Fetching jobs or pending_fetches may remain after recovery"
+        );
+        assert!(legacy_failed, "legacy Fetching job without raw URL must transition to Failed history");
+
+        eng2.request_shutdown();
         srv.abort();
     }
 }

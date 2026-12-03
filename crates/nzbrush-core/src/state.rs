@@ -260,6 +260,13 @@ pub struct WarningEntry {
 }
 
 /// SQLite-backed durable state store.
+/// Persisted raw URL and serialized add options for a `Fetching` placeholder job.
+#[derive(Debug, Clone)]
+pub struct PendingFetch {
+    pub raw_url: String,
+    pub opts_json: String,
+}
+
 pub struct StateStore {
     db_path: PathBuf,
     conn: Mutex<Connection>,
@@ -430,6 +437,12 @@ impl StateStore {
                 kind TEXT NOT NULL,
                 text TEXT NOT NULL,
                 created_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS pending_fetches (
+                nzo_id TEXT PRIMARY KEY REFERENCES jobs(nzo_id) ON DELETE CASCADE,
+                raw_url TEXT NOT NULL,
+                opts_json TEXT NOT NULL
             );
             "#,
         )
@@ -615,6 +628,133 @@ impl StateStore {
         Ok(())
     }
 
+    /// Insert a `Fetching` placeholder job along with its raw fetch URL and serialized options
+    /// in a single transaction so interrupted URL fetches can be resumed across restarts.
+    pub fn insert_placeholder_job_with_fetch(
+        &self,
+        job: &JobRecord,
+        raw_url: &str,
+        opts_json: &str,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction()
+            .map_err(|e| NzbError::Database(e.to_string()))?;
+
+        let source_json = serde_json::to_string(&job.source).unwrap_or_default();
+        let warnings_json = serde_json::to_string(&job.warnings).unwrap_or_else(|_| "[]".into());
+        let stage_log_json = serde_json::to_string(&job.stage_log).unwrap_or_else(|_| "[]".into());
+
+        tx.execute(
+            r#"
+            INSERT INTO jobs (
+                nzo_id, name, source_json, category, priority, pp_level, script, password,
+                status, paused, fail_message, recovered_incomplete, recovered_files,
+                recovered_segments, warnings_json, content_hash, failure_url, work_dir,
+                final_dir, queue_order, created_at, completed_at, bytes_total,
+                bytes_downloaded, post_date, retry_count, pre_check_done, duplicate_of,
+                published, stage_log_json, nzb_xml
+            ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+                ?9, ?10, ?11, ?12, ?13,
+                ?14, ?15, ?16, ?17, ?18,
+                ?19, ?20, ?21, ?22, ?23,
+                ?24, ?25, ?26, ?27, ?28,
+                ?29, ?30, ''
+            )
+            "#,
+            params![
+                job.nzo_id,
+                job.name,
+                source_json,
+                job.category,
+                job.priority.as_i32(),
+                job.pp_level.as_i32(),
+                job.script,
+                job.password,
+                job.status.as_str(),
+                job.paused as i32,
+                job.fail_message,
+                job.recovered_incomplete as i32,
+                job.recovered_files as i64,
+                job.recovered_segments as i64,
+                warnings_json,
+                job.content_hash,
+                job.failure_url,
+                job.work_dir.to_string_lossy().to_string(),
+                job.final_dir
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().to_string()),
+                job.queue_order,
+                job.created_at,
+                job.completed_at,
+                job.bytes_total as i64,
+                job.bytes_downloaded as i64,
+                job.post_date,
+                job.retry_count as i64,
+                job.pre_check_done as i32,
+                job.duplicate_of,
+                job.published as i32,
+                stage_log_json,
+            ],
+        )
+        .map_err(|e| NzbError::Database(e.to_string()))?;
+
+        tx.execute(
+            "INSERT OR REPLACE INTO pending_fetches (nzo_id, raw_url, opts_json) VALUES (?1, ?2, ?3)",
+            params![job.nzo_id, raw_url, opts_json],
+        )
+        .map_err(|e| NzbError::Database(e.to_string()))?;
+
+        tx.commit().map_err(|e| NzbError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    /// List all `Fetching` placeholder jobs along with their persisted [`PendingFetch`], if any.
+    pub fn list_fetching_jobs_with_urls(&self) -> Result<Vec<(JobRecord, Option<PendingFetch>)>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT j.nzo_id, j.name, j.source_json, j.category, j.priority, j.pp_level, j.script, j.password,
+                        j.status, j.paused, j.fail_message, j.recovered_incomplete, j.recovered_files,
+                        j.recovered_segments, j.warnings_json, j.content_hash, j.failure_url, j.work_dir,
+                        j.final_dir, j.queue_order, j.created_at, j.completed_at, j.bytes_total,
+                        j.bytes_downloaded, j.post_date, j.retry_count, j.pre_check_done, j.duplicate_of,
+                        j.published, j.stage_log_json, pf.raw_url, pf.opts_json
+                 FROM jobs j
+                 LEFT JOIN pending_fetches pf ON pf.nzo_id = j.nzo_id
+                 WHERE j.status = 'Fetching'
+                 ORDER BY j.queue_order ASC, j.created_at ASC",
+            )
+            .map_err(|e| NzbError::Database(e.to_string()))?;
+
+        let rows = stmt
+            .query_map([], |r| {
+                let job = row_to_job(r)?;
+                let raw_url: Option<String> = r.get(30)?;
+                let opts_json: Option<String> = r.get(31)?;
+                let fetch = match (raw_url, opts_json) {
+                    (Some(u), Some(o)) if !u.is_empty() => Some(PendingFetch {
+                        raw_url: u,
+                        opts_json: o,
+                    }),
+                    (Some(u), None) if !u.is_empty() => Some(PendingFetch {
+                        raw_url: u,
+                        opts_json: "{}".into(),
+                    }),
+                    _ => None,
+                };
+                Ok((job, fetch))
+            })
+            .map_err(|e| NzbError::Database(e.to_string()))?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| NzbError::Database(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
     /// Atomically replace an existing `Fetching` placeholder job with a parsed NZB under the same `nzo_id`.
     /// Returns `Ok(false)` if the placeholder was deleted or is no longer in `Fetching` state.
     pub fn replace_placeholder_job_with_nzb(
@@ -715,6 +855,12 @@ impl StateStore {
                 stage_log_json,
                 nzb_xml,
             ],
+        )
+        .map_err(|e| NzbError::Database(e.to_string()))?;
+
+        tx.execute(
+            "DELETE FROM pending_fetches WHERE nzo_id = ?1",
+            params![job.nzo_id],
         )
         .map_err(|e| NzbError::Database(e.to_string()))?;
 
