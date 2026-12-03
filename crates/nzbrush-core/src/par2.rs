@@ -82,7 +82,11 @@ fn input_slice_constants(count: usize) -> Vec<u16> {
     let mut out = Vec::with_capacity(count);
     let mut n: u32 = 1;
     while out.len() < count {
-        if n % 3 != 0 && n % 5 != 0 && n % 17 != 0 && n % 257 != 0 {
+        if !n.is_multiple_of(3)
+            && !n.is_multiple_of(5)
+            && !n.is_multiple_of(17)
+            && !n.is_multiple_of(257)
+        {
             out.push(t.antilog[(n % 65535) as usize]);
         }
         n += 1;
@@ -326,11 +330,13 @@ fn compute_slice_checksum(data: &[u8], slice_size: usize) -> Par2SliceChecksum {
     }
 }
 
+type Par2FileSpec = ([u8; 16], [u8; 16], u64, Vec<Par2SliceChecksum>);
+
 /// Streaming PAR2 verifier used during download to avoid post-download whole-file re-reads.
 #[derive(Debug, Default)]
 pub struct StreamingPar2Verifier {
     /// Map lowercase filename -> (set_id, file_id, slice_size, expected checksums)
-    file_specs: HashMap<String, ([u8; 16], [u8; 16], u64, Vec<Par2SliceChecksum>)>,
+    file_specs: HashMap<String, Par2FileSpec>,
     /// Verified slices per filename: slice_index -> valid (bool)
     verified: HashMap<String, BTreeMap<usize, bool>>,
     /// Count of slices verified directly from in-memory download stream (0 disk rereads).
@@ -702,8 +708,8 @@ pub fn repair_par2_set_with_limits(
             mat.swap(col, pivot_row);
         }
         let inv_pivot = gf_div(1, mat[col][col]);
-        for j in 0..2 * m {
-            mat[col][j] = gf_mul(mat[col][j], inv_pivot);
+        for cell in mat[col].iter_mut().take(2 * m) {
+            *cell = gf_mul(*cell, inv_pivot);
         }
         for r in 0..m {
             if r != col && mat[r][col] != 0 {
@@ -828,6 +834,7 @@ pub fn repair_par2_set_with_limits(
                     } else {
                         OpenOptions::new()
                             .create(true)
+                            .truncate(false)
                             .read(true)
                             .write(true)
                             .open(&fpath)?
@@ -904,7 +911,7 @@ pub fn create_par2_set(
     recovery_volumes: &[(u32, u32)], // Vec of (start_exponent, slice_count)
 ) -> Result<Vec<PathBuf>> {
     // PAR2 requires slice_size to be a multiple of 4
-    let slice_size = ((slice_size.max(4) + 3) / 4) * 4;
+    let slice_size = slice_size.max(4).div_ceil(4) * 4;
     std::fs::create_dir_all(output_dir)?;
 
     struct FileMeta {

@@ -81,9 +81,9 @@ impl CanonHuff {
 
     pub fn decode(&self, br: &mut MsbBitReader<'_>) -> Result<u16> {
         let mut code = 0u32;
-        for len in 1..=self.max_len {
+        for map in self.by_len.iter().take(self.max_len + 1).skip(1) {
             code = (code << 1) | br.read_bits(1)?;
-            if let Some(&sym) = self.by_len[len].get(&code) {
+            if let Some(&sym) = map.get(&code) {
                 return Ok(sym);
             }
         }
@@ -201,10 +201,9 @@ fn init_rar29_dist_tables() -> ([usize; 60], [usize; 60]) {
     let mut ddecode = [0usize; 60];
     let mut dbits = [0usize; 60];
     let mut dist = 0usize;
-    let mut bit_len = 0usize;
     let mut slot = 0usize;
     let dist_counts = [4, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 14, 0, 12];
-    for &cnt in &dist_counts {
+    for (bit_len, &cnt) in dist_counts.iter().enumerate() {
         for _ in 0..cnt {
             if slot >= 60 {
                 break;
@@ -214,7 +213,6 @@ fn init_rar29_dist_tables() -> ([usize; 60], [usize; 60]) {
             dist += 1usize << bit_len;
             slot += 1;
         }
-        bit_len += 1;
     }
     (ddecode, dbits)
 }

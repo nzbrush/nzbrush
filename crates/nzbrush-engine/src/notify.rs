@@ -82,29 +82,26 @@ impl Notifier {
                 continue;
             }
 
-            match &ch.kind {
-                NotificationChannelKind::Apprise { urls } => {
-                    // Dispatch each Apprise target URL independently with isolated error tracking
-                    for (idx, raw_url) in urls.iter().enumerate() {
-                        let res = send_apprise_url(cfg, raw_url, event, title, message, cat, nzo_id)
-                            .await;
-                        let rec = NotificationDeliveryRecord {
-                            event,
-                            channel: format!("{}[{}]", ch.name, idx),
-                            category: cat.to_string(),
-                            nzo_id: nzo_id.map(String::from),
-                            title: title.to_string(),
-                            message: message.to_string(),
-                            success: res.is_ok(),
-                            error: res.err(),
-                            timestamp: Timestamp::now().as_second(),
-                        };
-                        self.deliveries.lock().push(rec.clone());
-                        results.push(rec);
-                    }
-                    continue;
+            if let NotificationChannelKind::Apprise { urls } = &ch.kind {
+                // Dispatch each Apprise target URL independently with isolated error tracking
+                for (idx, raw_url) in urls.iter().enumerate() {
+                    let res = send_apprise_url(cfg, raw_url, event, title, message, cat, nzo_id)
+                        .await;
+                    let rec = NotificationDeliveryRecord {
+                        event,
+                        channel: format!("{}[{}]", ch.name, idx),
+                        category: cat.to_string(),
+                        nzo_id: nzo_id.map(String::from),
+                        title: title.to_string(),
+                        message: message.to_string(),
+                        success: res.is_ok(),
+                        error: res.err(),
+                        timestamp: Timestamp::now().as_second(),
+                    };
+                    self.deliveries.lock().push(rec.clone());
+                    results.push(rec);
                 }
-                _ => {}
+                continue;
             }
 
             let res: Result<(), String> = match &ch.kind {
@@ -507,6 +504,7 @@ async fn send_desktop_notification(title: &str, message: &str) -> Result<(), Str
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_webhook(
     cfg: &Config,
     url: &str,

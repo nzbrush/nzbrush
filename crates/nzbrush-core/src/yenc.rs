@@ -267,7 +267,10 @@ fn split_lines(raw: &[u8]) -> impl Iterator<Item = &[u8]> {
         .map(|l| l.strip_suffix(b"\r").unwrap_or(l))
 }
 
-fn parse_ybegin(line: &[u8]) -> Result<(Option<u32>, Option<u32>, u64, Vec<u8>)> {
+type YBeginFields = (Option<u32>, Option<u32>, u64, Vec<u8>);
+type YEndFields = (u64, Option<u32>, Option<u32>, Option<u32>);
+
+fn parse_ybegin(line: &[u8]) -> Result<YBeginFields> {
     let rest = line
         .strip_prefix(b"=ybegin ")
         .ok_or_else(|| NzbError::Integrity("Malformed =ybegin".into()))?;
@@ -322,7 +325,7 @@ fn parse_ypart(line: &[u8]) -> Result<(u64, u64)> {
     }
 }
 
-fn parse_yend(line: &[u8]) -> Result<(u64, Option<u32>, Option<u32>, Option<u32>)> {
+fn parse_yend(line: &[u8]) -> Result<YEndFields> {
     let rest = line
         .strip_prefix(b"=yend ")
         .ok_or_else(|| NzbError::Integrity("Malformed =yend".into()))?;

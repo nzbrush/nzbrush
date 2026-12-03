@@ -123,7 +123,7 @@ impl AesKeySchedule {
         for i in 0..16 {
             s[i] ^= self.round_keys[0][i];
         }
-        for r in 1..self.rounds {
+        for rk in &self.round_keys[1..self.rounds] {
             for b in &mut s {
                 *b = AES_SBOX[*b as usize];
             }
@@ -142,7 +142,7 @@ impl AesKeySchedule {
                 s[i + 3] = gmul(a0, 3) ^ a1 ^ a2 ^ gmul(a3, 2);
             }
             for i in 0..16 {
-                s[i] ^= self.round_keys[r][i];
+                s[i] ^= rk[i];
             }
         }
         for b in &mut s {
@@ -206,7 +206,7 @@ pub fn aes_cbc_encrypt(key: &[u8], iv: &[u8; 16], plain: &[u8]) -> Vec<u8> {
     padded.resize(padded_len.max(16), 0);
     let mut out = Vec::with_capacity(padded.len());
     let mut prev = *iv;
-    for chunk in padded.chunks_exact(16) {
+    for chunk in padded.as_chunks::<16>().0 {
         let mut blk = [0u8; 16];
         for i in 0..16 {
             blk[i] = chunk[i] ^ prev[i];
@@ -222,13 +222,12 @@ pub fn aes_cbc_decrypt(key: &[u8], iv: &[u8; 16], cipher: &[u8]) -> Vec<u8> {
     let sched = AesKeySchedule::new(key);
     let mut out = Vec::with_capacity(cipher.len());
     let mut prev = *iv;
-    for chunk in cipher.chunks_exact(16) {
-        let ct: [u8; 16] = chunk.try_into().unwrap();
-        let pt = sched.decrypt_block(&ct);
+    for chunk in cipher.as_chunks::<16>().0 {
+        let pt = sched.decrypt_block(chunk);
         for i in 0..16 {
             out.push(pt[i] ^ prev[i]);
         }
-        prev = ct;
+        prev = *chunk;
     }
     out
 }
@@ -545,9 +544,9 @@ impl HuffTable {
 
     fn decode(&self, br: &mut BitReader<'_>) -> Result<u16> {
         let mut code = 0u32;
-        for len in 1..=self.max_len {
+        for map in self.by_len.iter().take(self.max_len + 1).skip(1) {
             code = (code << 1) | br.read_bits(1)?;
-            if let Some(&sym) = self.by_len[len].get(&code) {
+            if let Some(&sym) = map.get(&code) {
                 return Ok(sym);
             }
         }
@@ -1670,16 +1669,17 @@ pub fn create_rar5_volumes(
         out
     };
 
-    let mut per_vol: Vec<Vec<(&EncodedFile, usize, usize, bool, bool)>> = vec![Vec::new(); num_vols];
+    type VolSlice<'a> = (&'a EncodedFile, usize, usize, bool, bool);
+    let mut per_vol: Vec<Vec<VolSlice<'_>>> = vec![Vec::new(); num_vols];
     for ef in &prepared {
         let chunk_sz = ef.payload.len().div_ceil(num_vols).max(1);
-        for v in 0..num_vols {
+        for (v, vol) in per_vol.iter_mut().enumerate().take(num_vols) {
             let start = v * chunk_sz;
             if start >= ef.payload.len() && !ef.payload.is_empty() {
                 continue;
             }
             let end = ((v + 1) * chunk_sz).min(ef.payload.len());
-            per_vol[v].push((ef, start, end, v > 0, end < ef.payload.len()));
+            vol.push((ef, start, end, v > 0, end < ef.payload.len()));
         }
     }
 
@@ -2031,8 +2031,8 @@ pub fn create_rar4_volumes_real(
         };
         let (salt, payload) = if let Some(pw) = password {
             let mut s = [0u8; 8];
-            for i in 0..8 {
-                s[i] = ((idx * 17 + i * 29 + 5) & 0xFF) as u8;
+            for (i, b) in s.iter_mut().enumerate() {
+                *b = ((idx * 17 + i * 29 + 5) & 0xFF) as u8;
             }
             let (key, iv) = rar4_derive_aes128_key_iv(pw, Some(&s));
             (Some(s), aes_cbc_encrypt(&key, &iv, &encoded))
@@ -2041,14 +2041,14 @@ pub fn create_rar4_volumes_real(
         };
 
         let chunk_sz = payload.len().div_ceil(num_vols).max(1);
-        for v in 0..num_vols {
+        for (v, vol) in per_vol.iter_mut().enumerate().take(num_vols) {
             let start = v * chunk_sz;
             if start >= payload.len() && !payload.is_empty() {
                 continue;
             }
             let end = ((v + 1) * chunk_sz).min(payload.len());
             let split_after = end < payload.len();
-            per_vol[v].push(UnifiedRarChunk {
+            vol.push(UnifiedRarChunk {
                 is_rar5: false,
                 filename: fname.to_string(),
                 unpacked_size: raw.len() as u64,

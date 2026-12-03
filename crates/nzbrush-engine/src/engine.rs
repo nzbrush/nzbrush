@@ -1643,7 +1643,7 @@ impl NzbEngine {
             DownloadPhaseOutcome::Cancelled => {
                 drop(_guard);
                 self.check_idle_and_end_of_queue().await?;
-                return Ok(true);
+                Ok(true)
             }
             DownloadPhaseOutcome::PausedByRequiredServer(req_fail) => {
                 job.status = JobStatus::Queued;
@@ -1653,7 +1653,7 @@ impl NzbEngine {
                     req_fail.server_name, req_fail.reason
                 )))
                 .await;
-                return Ok(true);
+                Ok(true)
             }
             DownloadPhaseOutcome::PausedByQuota(reason) => {
                 job.status = JobStatus::Queued;
@@ -1670,7 +1670,7 @@ impl NzbEngine {
                         Some(&job.nzo_id),
                     )
                     .await;
-                return Ok(true);
+                Ok(true)
             }
             DownloadPhaseOutcome::PausedByDiskFull(msg) => {
                 job.status = JobStatus::Paused;
@@ -1687,21 +1687,21 @@ impl NzbEngine {
                         Some(&job.nzo_id),
                     )
                     .await;
-                return Ok(true);
+                Ok(true)
             }
             DownloadPhaseOutcome::InterruptedForRecovery(msg) => {
                 job.status = JobStatus::Paused;
                 job.paused = true;
                 job.fail_message = msg;
                 self.store.update_job(&job)?;
-                return Ok(true);
+                Ok(true)
             }
             DownloadPhaseOutcome::Failed(reason) => {
                 self.finalize_failed_job(&mut job, reason, download_time, 0)
                     .await?;
                 drop(_guard);
                 self.check_idle_and_end_of_queue().await?;
-                return Ok(true);
+                Ok(true)
             }
             DownloadPhaseOutcome::ReadyForPostProc {
                 streaming_par2,
@@ -1719,7 +1719,7 @@ impl NzbEngine {
                 self.store.update_job(&job)?;
                 // Release download claim so concurrent PP worker can immediately pick up this job
                 // while the download worker starts downloading the next job in the queue!
-                return Ok(true);
+                Ok(true)
             }
         }
     }
@@ -2118,7 +2118,7 @@ impl NzbEngine {
                             .await;
                     }
 
-                    for (seg, res) in seg_batch.into_iter().zip(outcome.results.into_iter()) {
+                    for (seg, res) in seg_batch.into_iter().zip(outcome.results) {
                         match res {
                             Ok((_srv, raw_body)) => match decode_yenc(&raw_body) {
                                 Ok(frame) => {
@@ -2483,7 +2483,7 @@ impl<'a> Par2VolumeFetcher for EnginePar2Fetcher<'a> {
                 self.engine.limiter.metrics.clone(),
             );
 
-            for (seg, res) in segs.into_iter().zip(outcome.results.into_iter()) {
+            for (seg, res) in segs.into_iter().zip(outcome.results) {
                 if let Ok((_, raw)) = res {
                     if let Ok(frame) = decode_yenc(&raw) {
                         let _ = asm.write_segment(

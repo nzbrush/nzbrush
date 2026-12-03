@@ -571,8 +571,12 @@ async fn handle_queue(
         p.to_string()
     } else if diag.bandwidth_limit_bps == 0 {
         "0".to_string()
-    } else if cfg_snap.bandwidth_max_bps > 0 {
-        ((diag.bandwidth_limit_bps.saturating_mul(100)) / cfg_snap.bandwidth_max_bps).to_string()
+    } else if let Some(pct) = diag
+        .bandwidth_limit_bps
+        .saturating_mul(100)
+        .checked_div(cfg_snap.bandwidth_max_bps)
+    {
+        pct.to_string()
     } else {
         diag.bandwidth_limit_bps.to_string()
     };
@@ -620,11 +624,9 @@ async fn handle_queue(
 
 fn job_to_queue_slot(index: usize, j: &JobRecord, engine: &NzbEngine) -> Value {
     let left = j.bytes_total.saturating_sub(j.bytes_downloaded);
-    let pct = if j.bytes_total == 0 {
-        0
-    } else {
-        ((j.bytes_downloaded * 100) / j.bytes_total).min(100)
-    };
+    let pct = (j.bytes_downloaded * 100)
+        .checked_div(j.bytes_total)
+        .map_or(0, |v| v.min(100));
     json!({
         "index": index,
         "nzo_id": j.nzo_id,

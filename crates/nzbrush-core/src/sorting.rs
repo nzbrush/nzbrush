@@ -35,7 +35,7 @@ pub fn detect_extension_by_magic(path: &Path) -> Option<&'static str> {
     let mut f = File::open(path).ok()?;
     let mut buf = [0u8; 16];
     let n = f.read(&mut buf).ok()?;
-    if n >= 4 && &buf[..4] == &[0x1A, 0x45, 0xDF, 0xA3] {
+    if n >= 4 && buf[..4] == [0x1A, 0x45, 0xDF, 0xA3] {
         return Some("mkv");
     }
     if n >= 8 && &buf[4..8] == b"ftyp" {
@@ -44,10 +44,10 @@ pub fn detect_extension_by_magic(path: &Path) -> Option<&'static str> {
     if n >= 12 && &buf[..4] == b"RIFF" && &buf[8..12] == b"AVI " {
         return Some("avi");
     }
-    if n >= 8 && &buf[..8] == &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
+    if n >= 8 && buf[..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
         return Some("png");
     }
-    if n >= 3 && &buf[..3] == &[0xFF, 0xD8, 0xFF] {
+    if n >= 3 && buf[..3] == [0xFF, 0xD8, 0xFF] {
         return Some("jpg");
     }
     if n >= 4 && &buf[..4] == b"%PDF" {
@@ -425,14 +425,12 @@ pub fn run_cleanup_and_checks(root_dir: &Path, cfg: &Config) -> Result<CleanupRe
 
     for file in files {
         // Refuse to follow symlinks escaping allowed root
-        if file.is_symlink() {
-            if assert_within_allowed_roots(&file, &allowed).is_err() {
-                report.errors.push(format!(
-                    "Skipped symlink escaping root boundary: {}",
-                    file.display()
-                ));
-                continue;
-            }
+        if file.is_symlink() && assert_within_allowed_roots(&file, &allowed).is_err() {
+            report.errors.push(format!(
+                "Skipped symlink escaping root boundary: {}",
+                file.display()
+            ));
+            continue;
         }
 
         let rel = file

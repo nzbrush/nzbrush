@@ -408,7 +408,8 @@ impl ProviderPool {
         post_date: Option<i64>,
     ) -> BatchFetchOutcome {
         let n = bracketed_ids.len();
-        let mut results: Vec<Option<NntpResult<(String, Vec<u8>)>>> = (0..n).map(|_| None).collect();
+        type SlotResult = Option<NntpResult<(String, Vec<u8>)>>;
+        let mut results: Vec<SlotResult> = (0..n).map(|_| None).collect();
         let mut required_failure: Option<RequiredServerFailure> = None;
         let mut quota_alerts: Vec<String> = Vec::new();
         let max_tries = self.max_art_tries.load(Ordering::Relaxed);
@@ -511,7 +512,7 @@ impl ProviderPool {
                         let mut next_retry_indices = Vec::new();
                         let mut fatal_server_err: Option<NntpError> = None;
 
-                        for (slot_idx, res) in slice_indices.iter().copied().zip(batch_res.into_iter()) {
+                        for (slot_idx, res) in slice_indices.iter().copied().zip(batch_res) {
                             provider.articles_tried.fetch_add(1, Ordering::Relaxed);
                             match res {
                                 Ok(body) => {

@@ -462,7 +462,7 @@ async fn test_rss_schedule_gating_apprise_and_queue_partial_migration() {
     );
     let http_srv = MockHttpServer::start(http_state.clone()).await;
 
-    let other_hour = ((Offset::UTC.to_datetime(Timestamp::now()).hour() as u8 + 6) % 24) as u8;
+    let other_hour = (Offset::UTC.to_datetime(Timestamp::now()).hour() as u8 + 6) % 24;
     let mut cfg = Config::with_base_dir(tmp.path().join("data"));
     cfg.rss_rate_secs = Some(1);
     cfg.rss_feeds.push(RssFeedConfig {

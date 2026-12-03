@@ -100,6 +100,7 @@ fn build_prefixed_env(cfg: &Config, pairs: &[(&str, String)]) -> HashMap<String,
 }
 
 /// Execute a Pre-Queue script using `NZBRUSH_*` (and any configured `script_env_prefixes`) env vars.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_pre_queue_script(
     cfg: &Config,
     script_name: &str,
@@ -194,6 +195,7 @@ pub async fn run_pre_queue_script(
 
 /// Execute a Post-Processing script using `NZBRUSH_*` environment variables.
 /// Receives NO positional arguments — purely `NZBRUSH_*` environment variables.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_post_proc_script(
     cfg: &Config,
     script_name: &str,
@@ -268,6 +270,7 @@ pub async fn run_post_proc_script(
 }
 
 /// Execute a Notification script using `NZBRUSH_*` environment variables.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_notification_script(
     cfg: &Config,
     script_name: &str,

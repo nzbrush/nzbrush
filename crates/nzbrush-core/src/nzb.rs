@@ -630,7 +630,7 @@ pub fn extract_filename_from_subject(subject: &str) -> Option<String> {
 pub fn sanitize_filename(name: &str) -> String {
     // Strip path components to prevent traversal
     let base = name
-        .rsplit(|c| c == '/' || c == '\\')
+        .rsplit(['/', '\\'])
         .next()
         .unwrap_or(name);
     let sanitized: String = base

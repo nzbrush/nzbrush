@@ -55,7 +55,9 @@ async fn streaming_par2_verify_on_demand_fetch_inplace_repair_multiset_and_unico
         &[(0, 2), (2, 2)],
     )
     .unwrap();
-    let par2_set2 = create_par2_set(&[fc.clone()], src_dir.path(), "set2", 512, &[(0, 2)]).unwrap();
+    let par2_set2 =
+        create_par2_set(std::slice::from_ref(&fc), src_dir.path(), "set2", 512, &[(0, 2)])
+            .unwrap();
 
     // 1. Clean run: recovery volumes MUST NOT be requested over NNTP!
     let mut file_entries: Vec<(String, Vec<u8>)> = vec![

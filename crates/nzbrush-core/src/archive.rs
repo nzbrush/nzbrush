@@ -93,7 +93,7 @@ pub fn detect_archive_format(path: &Path) -> Option<ArchiveFormat> {
         if n >= 4 && &header[..4] == b"PK\x03\x04" {
             return Some(ArchiveFormat::Zip);
         }
-        if n >= 6 && &header[..6] == &[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C] {
+        if n >= 6 && header[..6] == [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C] {
             return Some(ArchiveFormat::SevenZ);
         }
         let lower = path

@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 /// Post-processing level for job options.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PostProcessLevel {
     /// 0: Download only
@@ -13,13 +13,8 @@ pub enum PostProcessLevel {
     /// 2: +Unpack (keep archives)
     Unpack = 2,
     /// 3: +Delete (unpack and delete archives)
+    #[default]
     Delete = 3,
-}
-
-impl Default for PostProcessLevel {
-    fn default() -> Self {
-        Self::Delete
-    }
 }
 
 impl PostProcessLevel {
@@ -39,21 +34,16 @@ impl PostProcessLevel {
 }
 
 /// Job scheduling priority.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Priority {
     Paused = -2,
     Low = -1,
+    #[default]
     Normal = 0,
     High = 1,
     Force = 2,
     Duplicate = -3,
     Stop = -4,
-}
-
-impl Default for Priority {
-    fn default() -> Self {
-        Self::Normal
-    }
 }
 
 impl Priority {
@@ -87,37 +77,27 @@ impl Priority {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IpVersion {
+    #[default]
     Auto,
     V4Only,
     V6Only,
 }
 
-impl Default for IpVersion {
-    fn default() -> Self {
-        Self::Auto
-    }
-}
-
 /// TLS certificate verification level.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TlsVerifyLevel {
     /// 0: Disable certificate verification
     Disabled = 0,
     /// 1: Minimal (verify chain if possible, ignore hostname mismatch)
     Minimal = 1,
     /// 2: Medium (verify chain and hostname)
+    #[default]
     Medium = 2,
     /// 3: Strict (verify chain, hostname, strict TLS 1.2+)
     Strict = 3,
-}
-
-impl Default for TlsVerifyLevel {
-    fn default() -> Self {
-        Self::Medium
-    }
 }
 
 /// NNTP server configuration.
@@ -266,7 +246,7 @@ pub enum SortType {
 }
 
 /// External access exposure level.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InetExposure {
     /// 0: Local network only
     LocalOnly = 0,
@@ -279,19 +259,15 @@ pub enum InetExposure {
     /// 4: Full Web UI (no config)
     FullWebNoConfig = 4,
     /// 5: Full Web UI (including config)
+    #[default]
     FullWeb = 5,
 }
 
-impl Default for InetExposure {
-    fn default() -> Self {
-        Self::FullWeb
-    }
-}
-
 /// Password-protected RAR handling policy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EncryptedArchivePolicy {
     /// 0: Ignore / try anyway
+    #[default]
     Ignore = 0,
     /// 1: Pause job
     Pause = 1,
@@ -299,40 +275,24 @@ pub enum EncryptedArchivePolicy {
     Abort = 2,
 }
 
-impl Default for EncryptedArchivePolicy {
-    fn default() -> Self {
-        Self::Ignore
-    }
-}
-
 /// Unwanted extensions action.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UnwantedExtAction {
+    #[default]
     Off = 0,
     Pause = 1,
     Fail = 2,
 }
 
-impl Default for UnwantedExtAction {
-    fn default() -> Self {
-        Self::Off
-    }
-}
-
 /// Duplicate detection action.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DupAction {
+    #[default]
     Off = 0,
     Ignore = 1,
     Pause = 2,
     Fail = 3,
     Tag = 4,
-}
-
-impl Default for DupAction {
-    fn default() -> Self {
-        Self::Off
-    }
 }
 
 /// RSS filter rule.
@@ -444,18 +404,13 @@ impl NotifyEvent {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SmtpTlsMode {
+    #[default]
     Plain,
     StartTls,
     ImplicitTls,
-}
-
-impl Default for SmtpTlsMode {
-    fn default() -> Self {
-        Self::Plain
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -538,19 +493,14 @@ pub struct ScheduleItem {
     pub action: ScheduleAction,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QuotaPeriod {
+    #[default]
     None,
     Day,
     Week,
     Month,
-}
-
-impl Default for QuotaPeriod {
-    fn default() -> Self {
-        Self::None
-    }
 }
 
 /// Proxy settings.

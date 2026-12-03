@@ -21,6 +21,7 @@ struct BenchResult {
     retries: u64,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_bench_scenario(
     scenario: &'static str,
     payload: &[u8],

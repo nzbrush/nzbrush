@@ -45,7 +45,7 @@ impl JobStatus {
         }
     }
 
-    pub fn from_str(s: &str) -> Self {
+    pub fn parse(s: &str) -> Self {
         match s {
             "Fetching" => Self::Fetching,
             "Queued" => Self::Queued,
@@ -94,7 +94,7 @@ impl SegmentState {
         }
     }
 
-    pub fn from_str(s: &str) -> Self {
+    pub fn parse(s: &str) -> Self {
         match s {
             "verified" => Self::Verified,
             "missing" => Self::Missing,
@@ -895,7 +895,7 @@ impl StateStore {
                     seg_number: r.get::<_, i64>(2)? as u32,
                     message_id: r.get(3)?,
                     declared_bytes: r.get::<_, i64>(4)? as u64,
-                    state: SegmentState::from_str(&st),
+                    state: SegmentState::parse(&st),
                     offset: off.map(|v| v as u64),
                     decoded_len: dlen.map(|v| v as u64),
                     crc32: crc.map(|v| v as u32),
@@ -1670,7 +1670,7 @@ fn row_to_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<JobRecord> {
         pp_level: PostProcessLevel::from_i32(r.get(5)?).unwrap_or(PostProcessLevel::Delete),
         script: r.get(6)?,
         password: r.get(7)?,
-        status: JobStatus::from_str(&status_s),
+        status: JobStatus::parse(&status_s),
         paused: r.get::<_, i32>(9)? != 0,
         fail_message: r.get(10)?,
         recovered_incomplete: r.get::<_, i32>(11)? != 0,

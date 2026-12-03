@@ -554,9 +554,8 @@ async fn nzb_tolerance_containers_watch_url_failure_and_missing_only_retry() {
 
     // 4. URL fetch with gzip + transient 503 retry + X-DNZB-Failure replacement
     let http_state = Arc::new(MockHttpState::default());
-    let alt_url_placeholder;
     let http_srv = MockHttpServer::start(http_state.clone()).await;
-    alt_url_placeholder = http_srv.url("/nzb/good");
+    let alt_url_placeholder = http_srv.url("/nzb/good");
 
     // First attempt returns 503, second returns gzipped broken NZB with X-DNZB-Failure pointing to /nzb/good
     http_state.push_once(

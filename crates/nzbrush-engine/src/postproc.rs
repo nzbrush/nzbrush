@@ -18,7 +18,7 @@ use nzbrush_core::sorting::{
     assert_within_allowed_roots, collect_files_recursive, plan_file_sort, run_cleanup_and_checks,
 };
 use nzbrush_core::state::{JobRecord, ScriptLogRecord, StageLogEntry};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
@@ -612,10 +612,8 @@ fn resolve_job_target_dir(cfg: &Config, category: &str) -> (PathBuf, bool) {
 
 /// Publish directory atomically on same FS, or copy-to-temp-then-rename across filesystems.
 fn publish_directory(src_dir: &Path, dest_dir: &Path, force_cross_fs: bool) -> Result<()> {
-    if !force_cross_fs {
-        if std::fs::rename(src_dir, dest_dir).is_ok() {
-            return Ok(());
-        }
+    if !force_cross_fs && std::fs::rename(src_dir, dest_dir).is_ok() {
+        return Ok(());
     }
     // Cross-volume fallback: copy into sibling temp dir, then atomic rename into final dest_dir
     let parent = dest_dir.parent().unwrap_or_else(|| Path::new("."));
@@ -812,7 +810,7 @@ fn list_non_meta_files(dir: &Path) -> Result<Vec<PathBuf>> {
 /// Find archive entrypoints (skipping non-first RAR volumes so each multi-volume set is unpacked once).
 fn find_archive_entrypoints(files: &[PathBuf]) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    let mut seen_rar_sets: HashMap<String, bool> = HashMap::new();
+    let mut seen_rar_sets: HashSet<String> = HashSet::new();
     for f in files {
         let Some(fmt) = detect_archive_format(f) else {
             continue;
@@ -821,8 +819,7 @@ fn find_archive_entrypoints(files: &[PathBuf]) -> Vec<PathBuf> {
             ArchiveFormat::Rar4 | ArchiveFormat::Rar5 => {
                 if is_first_rar_volume(f) {
                     let key = f.to_string_lossy().into_owned();
-                    if !seen_rar_sets.contains_key(&key) {
-                        seen_rar_sets.insert(key, true);
+                    if seen_rar_sets.insert(key) {
                         out.push(f.clone());
                     }
                 }
