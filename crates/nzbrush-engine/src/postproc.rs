@@ -11,8 +11,8 @@ use nzbrush_core::config::{
 use nzbrush_core::error::{NzbError, Result};
 use nzbrush_core::nzb::extract_braced_password;
 use nzbrush_core::par2::{
-    load_par2_files, repair_par2_set, verify_par2_set, Par2RepairReport, Par2VerifyReport,
-    StreamingPar2Verifier,
+    load_par2_files, repair_par2_set_with_limits, verify_par2_set, Par2RepairReport,
+    Par2VerifyReport, StreamingPar2Verifier,
 };
 use nzbrush_core::sorting::{
     assert_within_allowed_roots, collect_files_recursive, plan_file_sort, run_cleanup_and_checks,
@@ -134,7 +134,14 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                         });
                     }
 
-                    let rrep = repair_par2_set(&set, &job.work_dir, &vrep, cfg.par2_inplace)?;
+                    let rrep = repair_par2_set_with_limits(
+                        &set,
+                        &job.work_dir,
+                        &vrep,
+                        cfg.par2_inplace,
+                        cfg.par2_threads,
+                        cfg.par2_memory_mb,
+                    )?;
                     verify_actions.push(format!(
                         "Repaired {} slice(s) in-place={} across {:?}",
                         rrep.repaired_slices, rrep.in_place, rrep.repaired_files
