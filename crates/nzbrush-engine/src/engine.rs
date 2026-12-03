@@ -3,7 +3,7 @@ use crate::http_client::fetch_nzb_url;
 use crate::indexer::{search_indexers, IndexerSearchResponse};
 use crate::notify::{NotificationDeliveryRecord, Notifier};
 use crate::postproc::{
-    run_post_processing, sanitize_error_paths, Par2VolumeFetcher, PostProcResult,
+    run_post_processing, sanitize_error_paths_for_config, Par2VolumeFetcher, PostProcResult,
 };
 use crate::rss::{
     evaluate_rss_rules, fetch_rss_feed, reevaluate_stored_feed_items, RssPollReport,
@@ -37,12 +37,13 @@ use nzbrush_core::state::{
 use nzbrush_core::storage::{FileAssembler, ResourceLimiter};
 use nzbrush_core::yenc::{decode_yenc, YencFrame};
 use nzbrush_nntp::pool::{
-    FetchStreamOptions, FetchWorkItem, FetchWorkResult, ProviderPool, RequiredServerFailure,
+    DynamicWorkItem, FetchStreamOptions, FetchWorkItem, FetchWorkResult, ProviderPool,
+    RequiredServerFailure, StreamControl,
 };
 use nzbrush_nntp::protocol::NntpError;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -103,7 +104,18 @@ struct PendingPostProcData {
     streaming_par2: StreamingPar2Verifier,
     direct_unpack_report: Option<ExtractReport>,
     download_time: u64,
+    download_duration_ms: u64,
     bytes_tried: u64,
+}
+
+/// Active streaming download control entry registered on `NzbEngine` so pause/cancel/shutdown
+/// flip `StreamControl` synchronously before returning.
+struct ActiveStreamEntry {
+    id: u64,
+    nzo_id: String,
+    category_lower: String,
+    is_force: bool,
+    control: StreamControl,
 }
 
 /// Handles to the 5 background daemon loops spawned by `NzbEngine::spawn_background_loops`.
@@ -164,7 +176,10 @@ pub struct NzbEngine {
     shutdown_requested: AtomicBool,
     shutdown_notify: Arc<tokio::sync::Notify>,
     active_download_workers: AtomicUsize,
+    active_postproc_workers: AtomicUsize,
     flush_done_notify: Arc<tokio::sync::Notify>,
+    active_streams: Mutex<Vec<ActiveStreamEntry>>,
+    next_stream_id: AtomicU64,
 }
 
 impl NzbEngine {
@@ -219,7 +234,10 @@ impl NzbEngine {
             shutdown_requested: AtomicBool::new(false),
             shutdown_notify: Arc::new(tokio::sync::Notify::new()),
             active_download_workers: AtomicUsize::new(0),
+            active_postproc_workers: AtomicUsize::new(0),
             flush_done_notify: Arc::new(tokio::sync::Notify::new()),
+            active_streams: Mutex::new(Vec::new()),
+            next_stream_id: AtomicU64::new(1),
         });
 
         // Apply startup schedule recomputation
@@ -240,11 +258,15 @@ impl NzbEngine {
     }
 
     /// Persist the current in-memory configuration to `config_path` if configured.
+    /// Runtime-only speedlimit percentage and active limit are excluded so they reset on restart,
+    /// while `bandwidth_max_bps` persists in TOML.
     pub fn persist_config(&self) -> Result<()> {
         let Some(path) = self.config_path.lock().clone() else {
             return Ok(());
         };
-        let cfg = self.config.lock().clone();
+        let mut cfg = self.config.lock().clone();
+        cfg.speedlimit_percent = None;
+        cfg.bandwidth_limit_bps = 0;
         cfg.save_toml(&path)
     }
 
@@ -554,8 +576,60 @@ impl NzbEngine {
     // Queue & Control Operations
     // =========================================================================
 
+    fn stop_active_streams_global(&self) {
+        let streams = self.active_streams.lock();
+        for entry in streams.iter() {
+            if !entry.is_force {
+                entry.control.request_stop_sending();
+            }
+        }
+    }
+
+    fn stop_active_streams_for_category(&self, cat: &str) {
+        let cat_lower = cat.to_ascii_lowercase();
+        let streams = self.active_streams.lock();
+        for entry in streams.iter() {
+            if !entry.is_force && entry.category_lower == cat_lower {
+                entry.control.request_stop_sending();
+            }
+        }
+    }
+
+    fn stop_active_streams_for_job(&self, nzo_id: &str) {
+        let streams = self.active_streams.lock();
+        for entry in streams.iter() {
+            if entry.nzo_id == nzo_id {
+                entry.control.request_stop_sending();
+            }
+        }
+    }
+
+    fn abort_active_streams_for_job(&self, nzo_id: &str) {
+        let streams = self.active_streams.lock();
+        for entry in streams.iter() {
+            if entry.nzo_id == nzo_id {
+                entry.control.request_abort();
+            }
+        }
+    }
+
+    fn stop_all_active_streams(&self) {
+        let streams = self.active_streams.lock();
+        for entry in streams.iter() {
+            entry.control.request_stop_sending();
+        }
+    }
+
+    fn abort_all_active_streams(&self) {
+        let streams = self.active_streams.lock();
+        for entry in streams.iter() {
+            entry.control.request_abort();
+        }
+    }
+
     pub async fn pause_global(&self, reason: Option<String>) {
         self.global_paused.store(true, Ordering::SeqCst);
+        self.stop_active_streams_global();
         *self.last_pause_reason.lock() = reason.clone();
         self.pool.disconnect_idle().await;
         let cfg = self.config_snapshot();
@@ -608,6 +682,7 @@ impl NzbEngine {
         self.paused_categories
             .lock()
             .insert(cat.to_ascii_lowercase());
+        self.stop_active_streams_for_category(cat);
     }
 
     pub fn resume_category(&self, cat: &str) {
@@ -616,25 +691,20 @@ impl NzbEngine {
             .remove(&cat.to_ascii_lowercase());
     }
 
+    /// Update active download speed limit in memory only (runtime-only; resets on restart).
     pub fn set_speed_limit(&self, bps: u64) {
-        {
-            let mut cfg = self.config.lock();
-            cfg.bandwidth_limit_bps = bps;
-            cfg.speedlimit_percent = None;
-            self.pool.limiter.set_limit(bps);
-        }
-        let _ = self.persist_config();
+        let mut cfg = self.config.lock();
+        cfg.bandwidth_limit_bps = bps;
+        cfg.speedlimit_percent = None;
+        self.pool.limiter.set_limit(bps);
     }
 
-    /// Update speed limit with optional percentage metadata (for `speedlimit` 0..=100% API semantics).
+    /// Update runtime speed limit with optional percentage metadata (runtime-only; resets on restart).
     pub fn set_speed_limit_spec(&self, bps: u64, percent: Option<u8>) {
-        {
-            let mut cfg = self.config.lock();
-            cfg.bandwidth_limit_bps = bps;
-            cfg.speedlimit_percent = percent;
-            self.pool.limiter.set_limit(bps);
-        }
-        let _ = self.persist_config();
+        let mut cfg = self.config.lock();
+        cfg.bandwidth_limit_bps = bps;
+        cfg.speedlimit_percent = percent;
+        self.pool.limiter.set_limit(bps);
     }
 
     /// Update configured max line bandwidth and recompute active limit if a percentage cap is active.
@@ -666,6 +736,7 @@ impl NzbEngine {
 
     pub fn pause_job(&self, nzo_id: &str) -> Result<bool> {
         self.paused_jobs.lock().insert(nzo_id.to_string());
+        self.stop_active_streams_for_job(nzo_id);
         let Some(mut job) = self.store.get_job(nzo_id)? else {
             return Ok(false);
         };
@@ -739,6 +810,8 @@ impl NzbEngine {
         job.priority = priority;
         if priority == Priority::Paused {
             job.paused = true;
+            self.paused_jobs.lock().insert(nzo_id.to_string());
+            self.stop_active_streams_for_job(nzo_id);
             if job.status == JobStatus::Queued {
                 job.status = JobStatus::Paused;
             }
@@ -781,6 +854,7 @@ impl NzbEngine {
 
     pub fn delete_job(&self, nzo_id: &str, del_files: bool) -> Result<bool> {
         self.cancelled_jobs.lock().insert(nzo_id.to_string());
+        self.abort_active_streams_for_job(nzo_id);
         self.pending_postproc.lock().remove(nzo_id);
         let Some(job) = self.store.get_job(nzo_id)? else {
             return Ok(false);
@@ -909,10 +983,11 @@ impl NzbEngine {
         self.restart_notify.notified().await;
     }
 
-    /// Signal all active download workers to stop fetching new articles, flush their
-    /// in-memory article cache to disk, commit pending SQLite updates, and exit cleanly.
+    /// Signal all active download and post-processing workers to stop starting new work,
+    /// flush their in-memory article cache to disk, commit pending SQLite updates, and exit cleanly.
     pub fn request_shutdown(&self) {
         self.shutdown_requested.store(true, Ordering::SeqCst);
+        self.stop_all_active_streams();
         self.shutdown_notify.notify_waiters();
     }
 
@@ -920,17 +995,35 @@ impl NzbEngine {
         self.shutdown_requested.load(Ordering::SeqCst)
     }
 
-    /// Wait up to `timeout` for all active download workers to finish flushing article cache
-    /// and committing SQLite state after `request_shutdown()`.
+    fn has_active_workers(&self) -> bool {
+        self.active_download_workers.load(Ordering::SeqCst) > 0
+            || self.active_postproc_workers.load(Ordering::SeqCst) > 0
+    }
+
+    /// Wait up to `timeout` for all active download AND post-processing workers to finish
+    /// flushing article cache, completing in-flight post-processing, and committing SQLite state
+    /// after `request_shutdown()`.
     pub async fn wait_for_active_flush(&self, timeout: Duration) {
-        let deadline = Instant::now() + timeout;
-        while self.active_download_workers.load(Ordering::SeqCst) > 0 {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
+        let start = Instant::now();
+        let deadline = start + timeout;
+        let abort_after = (timeout / 2).max(Duration::from_millis(250));
+        let mut escalated_abort = false;
+
+        while self.has_active_workers() {
+            let now = Instant::now();
+            if now >= deadline {
                 break;
             }
+            if !escalated_abort
+                && self.active_download_workers.load(Ordering::SeqCst) > 0
+                && now.duration_since(start) >= abort_after
+            {
+                escalated_abort = true;
+                self.abort_all_active_streams();
+            }
+            let remaining = deadline.saturating_duration_since(now);
             let notified = self.flush_done_notify.notified();
-            if self.active_download_workers.load(Ordering::SeqCst) == 0 {
+            if !self.has_active_workers() {
                 break;
             }
             let _ = tokio::time::timeout(remaining.min(Duration::from_millis(50)), notified).await;
@@ -952,15 +1045,30 @@ impl NzbEngine {
             .await;
     }
 
-    /// Dispatch a daemon shutdown notification across configured channels.
+    /// Dispatch the initial daemon shutdown notification (before flushing active workers).
+    pub async fn notify_shutting_down(&self) {
+        let cfg = self.config_snapshot();
+        self.notifier
+            .dispatch(
+                &cfg,
+                NotifyEvent::Shutdown,
+                "NZBrush: Startup/Shutdown",
+                "Shutting down",
+                None,
+                None,
+            )
+            .await;
+    }
+
+    /// Dispatch the final daemon shutdown notification (after active workers flush cleanly).
     pub async fn notify_shutdown(&self) {
         let cfg = self.config_snapshot();
         self.notifier
             .dispatch(
                 &cfg,
                 NotifyEvent::Shutdown,
-                "NZBrush Shutting Down",
-                "NZBrush daemon shutting down",
+                "NZBrush: Startup/Shutdown",
+                "NZBrush shutdown finished",
                 None,
                 None,
             )
@@ -1738,7 +1846,7 @@ impl NzbEngine {
 
     /// Pick the next job awaiting post-processing (`JobStatus::Verifying`) when PP is not paused.
     fn select_next_postproc_job(&self) -> Result<Option<JobRecord>> {
-        if self.pp_paused.load(Ordering::SeqCst) {
+        if self.pp_paused.load(Ordering::SeqCst) || self.is_shutdown_requested() {
             return Ok(None);
         }
         let jobs = self.store.list_active_jobs()?;
@@ -1780,7 +1888,7 @@ impl NzbEngine {
             set: &self.active_download_ids,
             nzo_id: job.nzo_id.clone(),
         };
-        let _worker_guard = ActiveDownloadWorkerGuard::enter(
+        let _worker_guard = ActiveWorkerGuard::enter(
             &self.active_download_workers,
             &self.flush_done_notify,
         );
@@ -1808,7 +1916,10 @@ impl NzbEngine {
         self.store.update_job(&job)?;
 
         let dl_outcome = self.download_job_files(&mut job).await?;
-        let download_time = dl_start.elapsed().as_secs();
+        let dl_elapsed = dl_start.elapsed();
+        let download_time = dl_elapsed.as_secs();
+        let download_duration_ms = (dl_elapsed.as_millis() as u64)
+            .max(if dl_elapsed.is_zero() { 0 } else { 1 });
 
         // Sync live provider stats into SQLite
         for st in self.pool.all_stats() {
@@ -1911,6 +2022,7 @@ impl NzbEngine {
                         streaming_par2,
                         direct_unpack_report,
                         download_time,
+                        download_duration_ms,
                         bytes_tried,
                     },
                 );
@@ -1942,17 +2054,23 @@ impl NzbEngine {
             set: &self.active_postproc_ids,
             nzo_id: job.nzo_id.clone(),
         };
+        let _pp_worker_guard = ActiveWorkerGuard::enter(
+            &self.active_postproc_workers,
+            &self.flush_done_notify,
+        );
 
         let handoff = self.pending_postproc.lock().remove(&job.nzo_id);
-        let (streaming_par2, direct_unpack_report, download_time, bytes_tried) = match handoff {
-            Some(d) => (
-                Some(d.streaming_par2),
-                d.direct_unpack_report,
-                d.download_time,
-                d.bytes_tried,
-            ),
-            None => (None, None, 0, job.bytes_downloaded.max(job.bytes_total)),
-        };
+        let (streaming_par2, direct_unpack_report, download_time, download_duration_ms, bytes_tried) =
+            match handoff {
+                Some(d) => (
+                    Some(d.streaming_par2),
+                    d.direct_unpack_report,
+                    d.download_time,
+                    d.download_duration_ms,
+                    d.bytes_tried,
+                ),
+                None => (None, None, 0, 0, job.bytes_downloaded.max(job.bytes_total)),
+            };
 
         let pp_start = Instant::now();
         let cfg = self.config_snapshot();
@@ -1992,6 +2110,7 @@ impl NzbEngine {
             &mut job,
             &primary_group,
             download_time,
+            download_duration_ms,
             bytes_tried,
             streaming_par2.as_ref(),
             direct_unpack_report,
@@ -2035,7 +2154,7 @@ impl NzbEngine {
             Ok(PostProcResult::Paused { reason, stages }) => {
                 job.status = JobStatus::Paused;
                 job.paused = true;
-                job.fail_message = sanitize_error_paths(&reason);
+                job.fail_message = sanitize_error_paths_for_config(&reason, &pp_cfg);
                 job.stage_log.extend(stages);
                 self.store.update_job(&job)?;
             }
@@ -2053,7 +2172,7 @@ impl NzbEngine {
                     .await?;
             }
             Err(NzbError::DiskFull(msg)) => {
-                let clean = sanitize_error_paths(&msg);
+                let clean = sanitize_error_paths_for_config(&msg, &pp_cfg);
                 job.status = JobStatus::Paused;
                 job.paused = true;
                 job.fail_message = clean.clone();
@@ -2073,7 +2192,7 @@ impl NzbEngine {
                 // Recoverable fault (e.g., publish boundary fault): preserve job state!
                 job.status = JobStatus::Paused;
                 job.paused = true;
-                job.fail_message = sanitize_error_paths(&e.to_string());
+                job.fail_message = sanitize_error_paths_for_config(&e.to_string(), &pp_cfg);
                 self.store.update_job(&job)?;
             }
         }
@@ -2181,6 +2300,8 @@ impl NzbEngine {
     async fn download_job_files(&self, job: &mut JobRecord) -> Result<DownloadPhaseOutcome> {
         const DB_BATCH_SIZE: usize = 64;
         const DB_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
+        const INFLIGHT_BYTE_BUDGET: usize = 32 * 1024 * 1024; // 32 MiB byte budget (R5)
+        const DIRECT_WRITE_FLUSH_THRESHOLD: usize = 2 * 1024 * 1024; // 2 MiB eager flush (R5)
 
         let cfg = self.config_snapshot();
         std::fs::create_dir_all(&job.work_dir)?;
@@ -2228,40 +2349,15 @@ impl NzbEngine {
             None
         };
 
-        let mut missing_data_segments = 0usize;
-        let mut total_bytes_tried: u64 = 0;
-        let has_par2_recovery = all_files.iter().any(|f| !f.deleted && f.is_par2_recovery);
-        let max_conns_concurrency: usize = cfg
-            .servers
-            .iter()
-            .filter(|s| s.enabled)
-            .map(|s| s.connections)
-            .sum::<usize>()
-            .max(1);
-        let cpu_decode_cap = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .clamp(2, 16)
-            * 2;
+        // Ordered Direct Unpack completion buffer so multi-file concurrency still feeds
+        // Volume 1 -> Volume 2 -> ... strictly in ascending file order.
+        let mut next_du_order: usize = 0;
+        let mut completed_for_du: BTreeMap<usize, Option<PathBuf>> = BTreeMap::new();
 
-        for file in ordered_files {
-            if self.cancelled_jobs.lock().contains(&job.nzo_id) {
-                return Ok(DownloadPhaseOutcome::Cancelled);
-            }
-            if self.is_shutdown_requested() {
-                self.store.update_job(job)?;
-                return Ok(DownloadPhaseOutcome::PausedByShutdown);
-            }
-            if self.should_pause_download(job) {
-                self.store.update_job(job)?;
-                return Ok(DownloadPhaseOutcome::PausedByUser);
-            }
-
+        // Pre-filter already completed on-disk files (fast-path for resumed/migrated jobs)
+        let mut pending_files: VecDeque<(usize, JobFileRecord)> = VecDeque::new();
+        for (order_idx, file) in ordered_files.into_iter().enumerate() {
             let fpath = job.work_dir.join(&file.filename);
-
-            // Fast-path for already completed (e.g., resumed or migrated) files whose on-disk
-            // payload already exists with the expected size: skip re-downloading and reconciliation,
-            // while still registering PAR2 sets and feeding completed RAR volumes to Direct Unpack.
             if file.completed && fpath.is_file() {
                 let on_disk_ok = std::fs::metadata(&fpath)
                     .map(|m| {
@@ -2278,584 +2374,874 @@ impl NzbEngine {
                             }
                         }
                     }
-                    if let Some(ref mut du) = direct_unpacker {
-                        let is_rar = nzbrush_core::archive::detect_archive_format(&fpath)
-                            .map(|f| {
-                                matches!(
-                                    f,
-                                    nzbrush_core::archive::ArchiveFormat::Rar4
-                                        | nzbrush_core::archive::ArchiveFormat::Rar5
-                                )
-                            })
-                            .unwrap_or(false);
-                        if is_rar && (du.is_started() || is_first_rar_volume(&fpath)) {
-                            let _ = du.feed_volume(&fpath);
-                        }
-                    }
+                    completed_for_du.insert(order_idx, Some(fpath));
+                    drain_direct_unpack_ordered(
+                        &mut direct_unpacker,
+                        &mut completed_for_du,
+                        &mut next_du_order,
+                    );
                     continue;
                 }
             }
+            pending_files.push_back((order_idx, file));
+        }
 
-            // Enforce `max_open_file_handles` with a real async semaphore permit
-            let _handle_permit = self
-                .open_handles_sem
-                .clone()
-                .acquire_owned()
+        if pending_files.is_empty() {
+            let du_report = direct_unpacker.and_then(|du| du.finish());
+            return Ok(DownloadPhaseOutcome::ReadyForPostProc {
+                streaming_par2,
+                direct_unpack_report: du_report,
+                bytes_tried: job.bytes_downloaded,
+            });
+        }
+
+        let control = StreamControl::new();
+        let stream_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
+        {
+            self.active_streams.lock().push(ActiveStreamEntry {
+                id: stream_id,
+                nzo_id: job.nzo_id.clone(),
+                category_lower: job.category.to_ascii_lowercase(),
+                is_force: job.priority == Priority::Force,
+                control: control.clone(),
+            });
+        }
+        let _stream_guard = ActiveStreamGuard {
+            streams: &self.active_streams,
+            id: stream_id,
+        };
+
+        // Race-free check after registering `ActiveStreamEntry`
+        if self.cancelled_jobs.lock().contains(&job.nzo_id) {
+            control.request_abort();
+            return Ok(DownloadPhaseOutcome::Cancelled);
+        }
+        if self.is_shutdown_requested() {
+            control.request_stop_sending();
+            self.store.update_job(job)?;
+            return Ok(DownloadPhaseOutcome::PausedByShutdown);
+        }
+        if self.should_pause_download(job) {
+            control.request_stop_sending();
+            self.store.update_job(job)?;
+            return Ok(DownloadPhaseOutcome::PausedByUser);
+        }
+
+        let mut missing_data_segments = 0usize;
+        let mut total_bytes_tried: u64 = 0;
+        let has_par2_recovery = all_files.iter().any(|f| !f.deleted && f.is_par2_recovery);
+        let max_conns_concurrency: usize = cfg
+            .servers
+            .iter()
+            .filter(|s| s.enabled)
+            .map(|s| s.connections)
+            .sum::<usize>()
+            .max(1);
+        let max_inflight = cfg.max_inflight_articles.max(1);
+        let effective_max_conns = if max_inflight == 1 {
+            1
+        } else {
+            max_conns_concurrency.min(max_inflight).max(1)
+        };
+        let effective_depth = cfg.articles_per_request.max(1);
+        let result_cap = (effective_max_conns * effective_depth).clamp(4, 32);
+        let work_cap = (effective_max_conns * effective_depth).clamp(4, 64);
+        let decode_limit = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(2, 8)
+            .min(max_inflight)
+            .max(1);
+        let max_active_files = cfg.max_open_file_handles.clamp(4, 32);
+        let direct_write_flush_bytes = cfg
+            .article_cache_limit_bytes
+            .clamp(64 * 1024, DIRECT_WRITE_FLUSH_THRESHOLD);
+
+        let mut par2_pending_files: usize = if cfg.par2_streaming_verify {
+            pending_files.iter().filter(|(_, f)| f.is_par2).count()
+        } else {
+            0
+        };
+
+        let (work_tx_inner, work_rx) = mpsc::channel::<DynamicWorkItem>(work_cap);
+        let mut work_tx: Option<mpsc::Sender<DynamicWorkItem>> = Some(work_tx_inner);
+        let (res_tx, mut rx) = mpsc::channel::<FetchWorkResult>(result_cap);
+
+        let stream_opts = FetchStreamOptions {
+            group: None,
+            post_date: job.post_date,
+            excluded_servers: HashSet::new(),
+            max_connections: effective_max_conns,
+        };
+        let pool_clone = self.pool.clone();
+        let control_for_stream = control.clone();
+        let stream_handle = tokio::spawn(async move {
+            pool_clone
+                .fetch_stream_dynamic(work_rx, stream_opts, res_tx, control_for_stream)
                 .await
-                .map_err(|_| NzbError::Storage("Open file handle limiter closed".into()))?;
+        });
 
-            let mut assembler = FileAssembler::new(
-                fpath.clone(),
-                cfg.direct_write,
-                cfg.article_cache_limit_bytes,
-                self.limiter.metrics.clone(),
-            );
-            assembler.set_fault(self.faults.current_storage_fault());
+        let mut active_files: HashMap<usize, ActiveFileState> = HashMap::new();
+        let mut dispatch_meta: Vec<SegmentDispatchMeta> = Vec::new();
+        let mut ready_to_send: VecDeque<(DynamicWorkItem, usize)> = VecDeque::new();
+        let mut in_flight_budget_bytes: usize = 0;
+        let mut in_flight_segments: usize = 0;
 
-            // Guard against edge-case migrated/resumed rows marked Verified without offset/len:
-            // reset them to Pending so FileAssembler::finalize() never sees untracked ranges.
-            let raw_segments = self.store.get_file_segments(&job.nzo_id, file.file_index)?;
-            let untracked_verified: Vec<(u32, SegmentState, u32)> = raw_segments
-                .iter()
-                .filter(|s| {
-                    s.state == SegmentState::Verified
-                        && (s.offset.is_none() || s.decoded_len.is_none())
-                })
-                .map(|s| (s.seg_number, SegmentState::Pending, s.attempts))
-                .collect();
-            if !untracked_verified.is_empty() {
-                self.store.mark_segments_state_batch(
-                    &job.nzo_id,
-                    file.file_index,
-                    &untracked_verified,
-                )?;
+        let mut decode_tasks: FuturesUnordered<
+            tokio::task::JoinHandle<(usize, String, Result<YencFrame>)>,
+        > = FuturesUnordered::new();
+        let mut rx_closed = false;
+        let mut last_db_flush = Instant::now();
+        let mut stats_dirty_segs = 0usize;
+        let mut early_outcome: Option<DownloadPhaseOutcome> = None;
+        let mut poll_tick = tokio::time::interval(Duration::from_millis(15));
+        poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        loop {
+            // 1. Check stop / cancel / pause signals
+            if self.cancelled_jobs.lock().contains(&job.nzo_id) {
+                control.request_abort();
+                work_tx.take();
+                ready_to_send.clear();
+                early_outcome = Some(DownloadPhaseOutcome::Cancelled);
+                break;
             }
+            if !control.is_stop_sending()
+                && (self.is_shutdown_requested() || self.should_pause_download(job))
+            {
+                control.request_stop_sending();
+            }
+            if control.is_stop_sending() {
+                work_tx.take();
+                ready_to_send.clear();
+            } else {
+                // 2. Admit next files lazily while keeping `active_files` bounded by `max_active_files`
+                while active_files.len() < max_active_files
+                    && ready_to_send.len() < work_cap * 2
+                    && !pending_files.is_empty()
+                {
+                    if par2_pending_files > 0
+                        && !pending_files.front().map(|(_, f)| f.is_par2).unwrap_or(false)
+                    {
+                        break;
+                    }
+                    let (order_idx, file) = pending_files.pop_front().unwrap();
+                    let handle_permit = self
+                        .open_handles_sem
+                        .clone()
+                        .acquire_owned()
+                        .await
+                        .map_err(|_| NzbError::Storage("Open file handle limiter closed".into()))?;
 
-            // Reconcile any previously persisted verified segments against disk
-            let persisted_verified = self
-                .store
-                .get_verified_segments_for_file(&job.nzo_id, file.file_index)?;
-            if !persisted_verified.is_empty() {
-                let rep = assembler.reconcile_from_disk(
-                    file.actual_total_size,
-                    file.declared_crc32,
-                    persisted_verified,
-                )?;
-                if !rep.invalidated_segments.is_empty() {
-                    let reset_batch: Vec<(u32, SegmentState, u32)> = rep
-                        .invalidated_segments
-                        .into_iter()
-                        .map(|bad_seg| (bad_seg, SegmentState::Pending, 0))
+                    let fpath = job.work_dir.join(&file.filename);
+                    let mut assembler = FileAssembler::new(
+                        fpath.clone(),
+                        cfg.direct_write,
+                        cfg.article_cache_limit_bytes,
+                        self.limiter.metrics.clone(),
+                    );
+                    assembler.set_fault(self.faults.current_storage_fault());
+
+                    // Guard against edge-case migrated/resumed rows marked Verified without offset/len
+                    let raw_segments = self.store.get_file_segments(&job.nzo_id, file.file_index)?;
+                    let untracked_verified: Vec<(u32, SegmentState, u32)> = raw_segments
+                        .iter()
+                        .filter(|s| {
+                            s.state == SegmentState::Verified
+                                && (s.offset.is_none() || s.decoded_len.is_none())
+                        })
+                        .map(|s| (s.seg_number, SegmentState::Pending, s.attempts))
                         .collect();
-                    self.store.mark_segments_state_batch(
-                        &job.nzo_id,
-                        file.file_index,
-                        &reset_batch,
-                    )?;
+                    if !untracked_verified.is_empty() {
+                        self.store.mark_segments_state_batch(
+                            &job.nzo_id,
+                            file.file_index,
+                            &untracked_verified,
+                        )?;
+                    }
+
+                    // Reconcile previously persisted verified segments against disk
+                    let persisted_verified = self
+                        .store
+                        .get_verified_segments_for_file(&job.nzo_id, file.file_index)?;
+                    if !persisted_verified.is_empty() {
+                        let rep = assembler.reconcile_from_disk(
+                            file.actual_total_size,
+                            file.declared_crc32,
+                            persisted_verified,
+                        )?;
+                        if !rep.invalidated_segments.is_empty() {
+                            let reset_batch: Vec<(u32, SegmentState, u32)> = rep
+                                .invalidated_segments
+                                .into_iter()
+                                .map(|bad_seg| (bad_seg, SegmentState::Pending, 0))
+                                .collect();
+                            self.store.mark_segments_state_batch(
+                                &job.nzo_id,
+                                file.file_index,
+                                &reset_batch,
+                            )?;
+                        }
+                    }
+
+                    let segments = self.store.get_file_segments(&job.nzo_id, file.file_index)?;
+                    let pending: Vec<JobSegmentRecord> = segments
+                        .into_iter()
+                        .filter(|s| s.state != SegmentState::Verified)
+                        .collect();
+
+                    if pending.is_empty() {
+                        let mut af = ActiveFileState {
+                            order_idx,
+                            last_total_size: file.actual_total_size,
+                            last_declared_crc32: file.declared_crc32,
+                            file,
+                            fpath,
+                            assembler,
+                            _handle_permit: handle_permit,
+                            remaining_segments: 0,
+                            pending_db_verified: Vec::new(),
+                            pending_db_states: Vec::new(),
+                            pending_delta_bytes: 0,
+                            file_meta_dirty: false,
+                        };
+                        if let Some(fail_out) = finalize_active_file(
+                            &self.store,
+                            &self.faults,
+                            &cfg,
+                            &job.nzo_id,
+                            &mut af,
+                            &mut streaming_par2,
+                            &mut direct_unpacker,
+                            &mut completed_for_du,
+                            &mut next_du_order,
+                            has_par2_recovery,
+                        )? {
+                            control.request_abort();
+                            early_outcome = Some(fail_out);
+                            break;
+                        }
+                        if af.file.is_par2 && cfg.par2_streaming_verify {
+                            par2_pending_files = par2_pending_files.saturating_sub(1);
+                        }
+                        continue;
+                    }
+
+                    let group = file.groups.first().cloned();
+                    let remaining_segments = pending.len();
+                    for seg in pending {
+                        let work_id = dispatch_meta.len();
+                        let budget_bytes =
+                            (seg.declared_bytes as usize).clamp(64 * 1024, 4 * 1024 * 1024);
+                        let bid = format!(
+                            "<{}>",
+                            seg.message_id.trim_matches(|c| c == '<' || c == '>')
+                        );
+                        dispatch_meta.push(SegmentDispatchMeta {
+                            file_index: file.file_index,
+                            seg_number: seg.seg_number,
+                            message_id: seg.message_id,
+                            declared_bytes: seg.declared_bytes,
+                            attempts: seg.attempts,
+                            group: group.clone(),
+                            budget_bytes,
+                        });
+                        ready_to_send.push_back((
+                            DynamicWorkItem {
+                                item: FetchWorkItem {
+                                    id: work_id,
+                                    message_id: bid,
+                                    expected_bytes: seg.declared_bytes.min(4 * 1024 * 1024) as usize,
+                                },
+                                group: group.clone(),
+                            },
+                            budget_bytes,
+                        ));
+                    }
+
+                    let file_index = file.file_index;
+                    let last_total_size = file.actual_total_size;
+                    let last_declared_crc32 = file.declared_crc32;
+                    active_files.insert(
+                        file_index,
+                        ActiveFileState {
+                            order_idx,
+                            file,
+                            fpath,
+                            assembler,
+                            _handle_permit: handle_permit,
+                            remaining_segments,
+                            pending_db_verified: Vec::with_capacity(DB_BATCH_SIZE),
+                            pending_db_states: Vec::new(),
+                            pending_delta_bytes: 0,
+                            last_total_size,
+                            last_declared_crc32,
+                            file_meta_dirty: false,
+                        },
+                    );
+                }
+
+                if early_outcome.is_some() {
+                    break;
+                }
+
+                // 3. Pump ready segments into the single job-level stream within the 32 MiB byte budget
+                if let Some(ref tx) = work_tx {
+                    while let Some(&(_, next_budget)) = ready_to_send.front() {
+                        let within_budget = in_flight_segments == 0
+                            || (in_flight_budget_bytes.saturating_add(next_budget)
+                                <= INFLIGHT_BYTE_BUDGET
+                                && in_flight_segments < max_inflight);
+                        if !within_budget {
+                            break;
+                        }
+                        let (work, budget) = ready_to_send.pop_front().unwrap();
+                        match tx.try_send(work) {
+                            Ok(()) => {
+                                in_flight_budget_bytes =
+                                    in_flight_budget_bytes.saturating_add(budget);
+                                in_flight_segments += 1;
+                            }
+                            Err(mpsc::error::TrySendError::Full(work)) => {
+                                ready_to_send.push_front((work, budget));
+                                break;
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => {
+                                work_tx.take();
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if pending_files.is_empty() && ready_to_send.is_empty() {
+                    work_tx.take();
                 }
             }
 
-            let segments = self.store.get_file_segments(&job.nzo_id, file.file_index)?;
-            let pending: Vec<JobSegmentRecord> = segments
-                .into_iter()
-                .filter(|s| s.state != SegmentState::Verified)
-                .collect();
+            if rx_closed && decode_tasks.is_empty() {
+                break;
+            }
 
-            if !pending.is_empty() {
-                let group = file.groups.first().cloned();
-                let max_inflight = cfg.max_inflight_articles.max(1);
-                let effective_max_conns = if max_inflight == 1 {
-                    1
-                } else {
-                    max_conns_concurrency.min(max_inflight).max(1)
-                };
-                let channel_cap = if max_inflight < 16 {
-                    max_inflight.max(1)
-                } else {
-                    max_inflight.clamp(16, 64)
-                };
-                let decode_limit = cpu_decode_cap.min(max_inflight).max(1);
+            enum StepEvent {
+                Received(Option<FetchWorkResult>),
+                Decoded(
+                    std::result::Result<(usize, String, Result<YencFrame>), tokio::task::JoinError>,
+                ),
+                CanFeed,
+                Tick,
+            }
 
-                let work_items: Vec<FetchWorkItem> = pending
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, seg)| FetchWorkItem {
-                        id: idx,
-                        message_id: format!(
-                            "<{}>",
-                            seg.message_id.trim_matches(|c| c == '<' || c == '>')
-                        ),
-                        expected_bytes: seg.declared_bytes.min(4 * 1024 * 1024) as usize,
-                    })
-                    .collect();
-
-                let stream_opts = FetchStreamOptions {
-                    group: group.clone(),
-                    post_date: job.post_date,
-                    excluded_servers: HashSet::new(),
-                    max_connections: effective_max_conns,
-                };
-
-                let (tx, mut rx) = mpsc::channel::<FetchWorkResult>(channel_cap);
-                let cancel = Arc::new(AtomicBool::new(false));
-                let pool_clone = self.pool.clone();
-                let cancel_for_stream = cancel.clone();
-                let stream_handle = tokio::spawn(async move {
-                    pool_clone
-                        .fetch_stream(work_items, stream_opts, tx, cancel_for_stream)
-                        .await
+            let can_recv = !rx_closed && decode_tasks.len() < decode_limit;
+            let has_decodes = !decode_tasks.is_empty();
+            let can_feed_wait = !control.is_stop_sending()
+                && work_tx.is_some()
+                && ready_to_send.front().is_some_and(|&(_, b)| {
+                    in_flight_segments == 0
+                        || (in_flight_budget_bytes.saturating_add(b) <= INFLIGHT_BYTE_BUDGET
+                            && in_flight_segments < max_inflight)
                 });
 
-                let mut decode_tasks: FuturesUnordered<
-                    tokio::task::JoinHandle<(usize, String, Result<YencFrame>)>,
-                > = FuturesUnordered::new();
-                let mut rx_closed = false;
-
-                let mut pending_db_verified: Vec<(u32, u64, u64, u32)> =
-                    Vec::with_capacity(DB_BATCH_SIZE);
-                let mut pending_db_states: Vec<(u32, SegmentState, u32)> = Vec::new();
-                let mut pending_delta_bytes: u64 = 0;
-                let mut last_total_size: Option<u64> = file.actual_total_size;
-                let mut last_declared_crc32: Option<u32> = file.declared_crc32;
-                let mut file_meta_dirty = false;
-                let mut last_db_flush = Instant::now();
-                let mut stats_dirty_segs = 0usize;
-
-                let mut early_outcome: Option<DownloadPhaseOutcome> = None;
-                let mut poll_tick = tokio::time::interval(Duration::from_millis(15));
-                poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
-                let pending_len = pending.len();
-
-                while !rx_closed || !decode_tasks.is_empty() {
-                    if !cancel.load(Ordering::Acquire)
-                        && (self.is_shutdown_requested()
-                            || self.cancelled_jobs.lock().contains(&job.nzo_id)
-                            || (pending_len > 1 && self.should_pause_download(job)))
-                    {
-                        cancel.store(true, Ordering::Release);
+            let event = tokio::select! {
+                biased;
+                decoded = decode_tasks.next(), if has_decodes => {
+                    match decoded {
+                        Some(res) => StepEvent::Decoded(res),
+                        None => StepEvent::Tick,
                     }
-
-                    enum StepEvent {
-                        Received(Option<FetchWorkResult>),
-                        Decoded(std::result::Result<(usize, String, Result<YencFrame>), tokio::task::JoinError>),
-                        Tick,
+                }
+                recv = rx.recv(), if can_recv => StepEvent::Received(recv),
+                res = async {
+                    match work_tx.as_ref() {
+                        Some(tx) => tx.reserve().await.is_ok(),
+                        None => false,
                     }
+                }, if can_feed_wait => {
+                    if !res {
+                        work_tx.take();
+                    }
+                    StepEvent::CanFeed
+                }
+                _ = self.shutdown_notify.notified(), if !control.is_stop_sending() => {
+                    control.request_stop_sending();
+                    StepEvent::Tick
+                }
+                _ = poll_tick.tick() => StepEvent::Tick,
+            };
 
-                    let can_recv = !rx_closed && decode_tasks.len() < decode_limit;
-                    let has_decodes = !decode_tasks.is_empty();
-
-                    let event = tokio::select! {
-                        biased;
-                        decoded = decode_tasks.next(), if has_decodes => {
-                            match decoded {
-                                Some(res) => StepEvent::Decoded(res),
-                                None => StepEvent::Tick,
-                            }
-                        }
-                        recv = rx.recv(), if can_recv => StepEvent::Received(recv),
-                        _ = self.shutdown_notify.notified(), if !cancel.load(Ordering::Acquire) => {
-                            cancel.store(true, Ordering::Release);
-                            StepEvent::Tick
-                        }
-                        _ = poll_tick.tick() => StepEvent::Tick,
-                    };
-
-                    match event {
-                        StepEvent::Tick => {
-                            if (!pending_db_verified.is_empty() || !pending_db_states.is_empty())
-                                && last_db_flush.elapsed() >= DB_FLUSH_INTERVAL
+            match event {
+                StepEvent::CanFeed => {
+                    // Loop top will immediately try_send the front of `ready_to_send`.
+                }
+                StepEvent::Tick => {
+                    if last_db_flush.elapsed() >= DB_FLUSH_INTERVAL {
+                        for af in active_files.values_mut() {
+                            if !af.pending_db_verified.is_empty()
+                                || !af.pending_db_states.is_empty()
+                                || af.file_meta_dirty
                             {
                                 flush_segment_db_batches(
                                     &self.store,
                                     &job.nzo_id,
-                                    file.file_index,
-                                    &mut pending_db_verified,
-                                    &mut pending_delta_bytes,
-                                    &mut pending_db_states,
-                                    &mut file_meta_dirty,
-                                    last_total_size,
-                                    last_declared_crc32,
+                                    af.file.file_index,
+                                    &mut af.pending_db_verified,
+                                    &mut af.pending_delta_bytes,
+                                    &mut af.pending_db_states,
+                                    &mut af.file_meta_dirty,
+                                    af.last_total_size,
+                                    af.last_declared_crc32,
                                 )?;
-                                last_db_flush = Instant::now();
                             }
                         }
-                        StepEvent::Received(None) => {
-                            rx_closed = true;
+                        last_db_flush = Instant::now();
+                    }
+                }
+                StepEvent::Received(None) => {
+                    rx_closed = true;
+                }
+                StepEvent::Received(Some(work_res)) => {
+                    let meta = &dispatch_meta[work_res.id];
+                    total_bytes_tried = total_bytes_tried
+                        .saturating_add(work_res.wire_bytes.max(meta.declared_bytes));
+                    match work_res.outcome {
+                        Ok(raw_body) => {
+                            let id = work_res.id;
+                            let provider_id = work_res.provider_id;
+                            decode_tasks.push(tokio::task::spawn_blocking(move || {
+                                let decoded = decode_yenc(&raw_body);
+                                drop(raw_body);
+                                (id, provider_id, decoded)
+                            }));
                         }
-                        StepEvent::Received(Some(work_res)) => {
-                            let seg = &pending[work_res.id];
-                            total_bytes_tried = total_bytes_tried
-                                .saturating_add(work_res.wire_bytes.max(seg.declared_bytes));
-                            match work_res.outcome {
-                                Ok(raw_body) => {
-                                    let id = work_res.id;
-                                    let provider_id = work_res.provider_id;
-                                    // Parallel multi-core yEnc decode on Tokio blocking pool;
-                                    // `raw_body` is dropped immediately once decoded so we never hold
-                                    // both raw and decoded buffers in RAM simultaneously.
-                                    decode_tasks.push(tokio::task::spawn_blocking(move || {
-                                        let decoded = decode_yenc(&raw_body);
-                                        drop(raw_body);
-                                        (id, provider_id, decoded)
-                                    }));
+                        Err(err) => {
+                            in_flight_budget_bytes =
+                                in_flight_budget_bytes.saturating_sub(meta.budget_bytes);
+                            in_flight_segments = in_flight_segments.saturating_sub(1);
+                            missing_data_segments += 1;
+
+                            let file_idx = meta.file_index;
+                            let seg_number = meta.seg_number;
+                            let attempts = meta.attempts + 1;
+                            let mut finished_file = false;
+                            if let Some(af) = active_files.get_mut(&file_idx) {
+                                match err {
+                                    NntpError::ArticleNotFound => {
+                                        af.pending_db_states.push((
+                                            seg_number,
+                                            SegmentState::Missing,
+                                            attempts,
+                                        ));
+                                    }
+                                    other => {
+                                        af.pending_db_states.push((
+                                            seg_number,
+                                            SegmentState::Failed,
+                                            attempts,
+                                        ));
+                                        job.warnings.push(format!(
+                                            "Segment {} of '{}' download error: {other}",
+                                            seg_number, af.file.filename
+                                        ));
+                                    }
                                 }
-                                Err(NntpError::ArticleNotFound) => {
-                                    pending_db_states.push((
-                                        seg.seg_number,
-                                        SegmentState::Missing,
-                                        seg.attempts + 1,
-                                    ));
-                                    missing_data_segments += 1;
-                                }
-                                Err(e) => {
-                                    pending_db_states.push((
-                                        seg.seg_number,
-                                        SegmentState::Failed,
-                                        seg.attempts + 1,
-                                    ));
-                                    job.warnings.push(format!(
-                                        "Segment {} of '{}' download error: {e}",
-                                        seg.seg_number, file.filename
-                                    ));
-                                    missing_data_segments += 1;
-                                }
+                                af.remaining_segments = af.remaining_segments.saturating_sub(1);
+                                finished_file = af.remaining_segments == 0;
                             }
-                        }
-                        StepEvent::Decoded(Err(join_err)) => {
-                            return Err(NzbError::Storage(format!(
-                                "yEnc decode worker panicked: {join_err}"
-                            )));
-                        }
-                        StepEvent::Decoded(Ok((idx, first_srv, decoded_res))) => {
-                            let seg = &pending[idx];
-                            // On corrupt yEnc / CRC mismatch, fail over ONLY this segment to remaining
-                            // providers (excluding servers that returned corrupt payloads).
-                            let final_decoded = match decoded_res {
-                                Ok(frame) => Ok(frame),
-                                Err(first_err) => {
-                                    let mut excluded_srvs = HashSet::new();
-                                    if !first_srv.is_empty() {
-                                        excluded_srvs.insert(first_srv);
-                                    }
-                                    let mut last_err = first_err;
-                                    let mut recovered = None;
-                                    let bid = format!(
-                                        "<{}>",
-                                        seg.message_id.trim_matches(|c| c == '<' || c == '>')
-                                    );
-                                    let mut req_fail_hit = None;
-                                    loop {
-                                        let fb = self
-                                            .pool
-                                            .fetch_batch_excluding(
-                                                std::slice::from_ref(&bid),
-                                                group.as_deref(),
-                                                job.post_date,
-                                                &excluded_srvs,
-                                            )
-                                            .await;
-                                        if let Some(rf) = fb.required_failure {
-                                            req_fail_hit = Some(rf);
-                                            break;
-                                        }
-                                        match fb.results.into_iter().next() {
-                                            Some(Ok((backup_srv, backup_raw))) => {
-                                                let dec = tokio::task::spawn_blocking(move || {
-                                                    let r = decode_yenc(&backup_raw);
-                                                    drop(backup_raw);
-                                                    r
-                                                })
-                                                .await
-                                                .map_err(|je| {
-                                                    NzbError::Storage(format!(
-                                                        "yEnc failover decode panicked: {je}"
-                                                    ))
-                                                })?;
-                                                match dec {
-                                                    Ok(frame) => {
-                                                        recovered = Some(frame);
-                                                        break;
-                                                    }
-                                                    Err(e2) => {
-                                                        last_err = e2;
-                                                        if !excluded_srvs.insert(backup_srv) {
-                                                            break;
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                            _ => break,
-                                        }
-                                    }
-                                    if let Some(rf) = req_fail_hit {
-                                        cancel.store(true, Ordering::Release);
-                                        early_outcome =
-                                            Some(DownloadPhaseOutcome::PausedByRequiredServer(rf));
+                            if finished_file {
+                                if let Some(mut af) = active_files.remove(&file_idx) {
+                                    if let Some(fail_out) = finalize_active_file(
+                                        &self.store,
+                                        &self.faults,
+                                        &cfg,
+                                        &job.nzo_id,
+                                        &mut af,
+                                        &mut streaming_par2,
+                                        &mut direct_unpacker,
+                                        &mut completed_for_du,
+                                        &mut next_du_order,
+                                        has_par2_recovery,
+                                    )? {
+                                        control.request_abort();
+                                        early_outcome = Some(fail_out);
                                         break;
                                     }
-                                    match recovered {
-                                        Some(frame) => Ok(frame),
-                                        None => Err(last_err),
+                                    if af.file.is_par2 && cfg.par2_streaming_verify {
+                                        par2_pending_files = par2_pending_files.saturating_sub(1);
                                     }
                                 }
-                            };
+                            }
+                        }
+                    }
+                }
+                StepEvent::Decoded(Err(join_err)) => {
+                    control.request_abort();
+                    return Err(NzbError::Storage(format!(
+                        "yEnc decode worker panicked: {join_err}"
+                    )));
+                }
+                StepEvent::Decoded(Ok((work_id, first_srv, decoded_res))) => {
+                    let meta = dispatch_meta[work_id].clone();
+                    in_flight_budget_bytes =
+                        in_flight_budget_bytes.saturating_sub(meta.budget_bytes);
+                    in_flight_segments = in_flight_segments.saturating_sub(1);
 
-                            match final_decoded {
-                                Ok(frame) => {
-                                    let decoded_len = frame.data.len() as u64;
-                                    // Stream-verify PAR2 slices directly from memory BEFORE moving
-                                    // `frame.data` into `FileAssembler` (zero extra buffer clone!).
-                                    if cfg.par2_streaming_verify && !file.is_par2 {
-                                        streaming_par2.feed_contiguous_range(
-                                            &file.filename,
-                                            frame.offset,
-                                            &frame.data,
-                                            frame.total_size,
-                                        );
-                                    }
-                                    assembler.set_fault(self.faults.current_storage_fault());
-                                    match assembler.write_segment(
-                                        seg.seg_number,
-                                        frame.offset,
-                                        frame.data,
-                                        frame.actual_crc32,
-                                        frame.total_size,
-                                        frame.declared_file_crc32,
-                                    ) {
-                                        Ok(accepted_new) => {
-                                            if last_total_size != Some(frame.total_size)
-                                                || (frame.declared_file_crc32.is_some()
-                                                    && last_declared_crc32
-                                                        != frame.declared_file_crc32)
-                                            {
-                                                last_total_size = Some(frame.total_size);
-                                                if frame.declared_file_crc32.is_some() {
-                                                    last_declared_crc32 = frame.declared_file_crc32;
-                                                }
-                                                file_meta_dirty = true;
+                    // On corrupt yEnc / CRC mismatch, fail over ONLY this segment to remaining providers
+                    let final_decoded = match decoded_res {
+                        Ok(frame) => Ok(frame),
+                        Err(first_err) => {
+                            let mut excluded_srvs = HashSet::new();
+                            if !first_srv.is_empty() {
+                                excluded_srvs.insert(first_srv);
+                            }
+                            let mut last_err = first_err;
+                            let mut recovered = None;
+                            let bid = format!(
+                                "<{}>",
+                                meta.message_id.trim_matches(|c| c == '<' || c == '>')
+                            );
+                            let mut req_fail_hit = None;
+                            loop {
+                                if control.is_stop_sending() {
+                                    break;
+                                }
+                                let fb = self
+                                    .pool
+                                    .fetch_batch_excluding(
+                                        std::slice::from_ref(&bid),
+                                        meta.group.as_deref(),
+                                        job.post_date,
+                                        &excluded_srvs,
+                                    )
+                                    .await;
+                                if let Some(rf) = fb.required_failure {
+                                    req_fail_hit = Some(rf);
+                                    break;
+                                }
+                                match fb.results.into_iter().next() {
+                                    Some(Ok((backup_srv, backup_raw))) => {
+                                        let dec = tokio::task::spawn_blocking(move || {
+                                            let r = decode_yenc(&backup_raw);
+                                            drop(backup_raw);
+                                            r
+                                        })
+                                        .await
+                                        .map_err(|je| {
+                                            NzbError::Storage(format!(
+                                                "yEnc failover decode panicked: {je}"
+                                            ))
+                                        })?;
+                                        match dec {
+                                            Ok(frame) => {
+                                                recovered = Some(frame);
+                                                break;
                                             }
-                                            pending_db_verified.push((
-                                                seg.seg_number,
-                                                frame.offset,
-                                                decoded_len,
-                                                frame.actual_crc32,
-                                            ));
-                                            stats_dirty_segs += 1;
-
-                                            if accepted_new {
-                                                job.bytes_downloaded += decoded_len;
-                                                pending_delta_bytes += decoded_len;
-                                                let used = self
-                                                    .quota_bytes_used
-                                                    .fetch_add(decoded_len, Ordering::SeqCst)
-                                                    + decoded_len;
-                                                if cfg.quota_size_bytes > 0
-                                                    && used >= cfg.quota_size_bytes
-                                                {
-                                                    cancel.store(true, Ordering::Release);
-                                                    early_outcome = Some(
-                                                        DownloadPhaseOutcome::PausedByQuota(format!(
-                                                            "Global download quota ({} bytes) reached",
-                                                            cfg.quota_size_bytes
-                                                        )),
-                                                    );
+                                            Err(e2) => {
+                                                last_err = e2;
+                                                if !excluded_srvs.insert(backup_srv) {
                                                     break;
                                                 }
                                             }
                                         }
-                                        Err(NzbError::DiskFull(msg)) => {
-                                            cancel.store(true, Ordering::Release);
-                                            early_outcome =
-                                                Some(DownloadPhaseOutcome::PausedByDiskFull(msg));
-                                            break;
+                                    }
+                                    _ => break,
+                                }
+                            }
+                            if let Some(rf) = req_fail_hit {
+                                control.request_abort();
+                                early_outcome =
+                                    Some(DownloadPhaseOutcome::PausedByRequiredServer(rf));
+                                break;
+                            }
+                            match recovered {
+                                Some(frame) => Ok(frame),
+                                None => Err(last_err),
+                            }
+                        }
+                    };
+
+                    let file_idx = meta.file_index;
+                    let mut finished_file = false;
+                    let mut should_flush_db = false;
+
+                    if let Some(af) = active_files.get_mut(&file_idx) {
+                        match final_decoded {
+                            Ok(frame) => {
+                                let decoded_len = frame.data.len() as u64;
+                                if cfg.par2_streaming_verify && !af.file.is_par2 {
+                                    streaming_par2.feed_contiguous_range(
+                                        &af.file.filename,
+                                        frame.offset,
+                                        &frame.data,
+                                        frame.total_size,
+                                    );
+                                }
+                                af.assembler.set_fault(self.faults.current_storage_fault());
+                                match af.assembler.write_segment(
+                                    meta.seg_number,
+                                    frame.offset,
+                                    frame.data,
+                                    frame.actual_crc32,
+                                    frame.total_size,
+                                    frame.declared_file_crc32,
+                                ) {
+                                    Ok(accepted_new) => {
+                                        // R5: in direct_write mode, flush eagerly at 2 MiB so
+                                        // pending_cache never accumulates 64 MiB per file.
+                                        if cfg.direct_write
+                                            && af.assembler.cached_bytes() >= direct_write_flush_bytes
+                                        {
+                                            if let Err(e) = af.assembler.flush_available() {
+                                                control.request_abort();
+                                                early_outcome = Some(match e {
+                                                    NzbError::DiskFull(msg) => {
+                                                        DownloadPhaseOutcome::PausedByDiskFull(msg)
+                                                    }
+                                                    other => {
+                                                        DownloadPhaseOutcome::InterruptedForRecovery(
+                                                            other.to_string(),
+                                                        )
+                                                    }
+                                                });
+                                                break;
+                                            }
                                         }
-                                        Err(e) => {
-                                            cancel.store(true, Ordering::Release);
-                                            early_outcome = Some(
-                                                DownloadPhaseOutcome::InterruptedForRecovery(
-                                                    e.to_string(),
-                                                ),
-                                            );
-                                            break;
+
+                                        if af.last_total_size != Some(frame.total_size)
+                                            || (frame.declared_file_crc32.is_some()
+                                                && af.last_declared_crc32
+                                                    != frame.declared_file_crc32)
+                                        {
+                                            af.last_total_size = Some(frame.total_size);
+                                            if frame.declared_file_crc32.is_some() {
+                                                af.last_declared_crc32 = frame.declared_file_crc32;
+                                            }
+                                            af.file_meta_dirty = true;
+                                        }
+                                        af.pending_db_verified.push((
+                                            meta.seg_number,
+                                            frame.offset,
+                                            decoded_len,
+                                            frame.actual_crc32,
+                                        ));
+                                        stats_dirty_segs += 1;
+
+                                        if accepted_new {
+                                            job.bytes_downloaded += decoded_len;
+                                            af.pending_delta_bytes += decoded_len;
+                                            let used = self
+                                                .quota_bytes_used
+                                                .fetch_add(decoded_len, Ordering::SeqCst)
+                                                + decoded_len;
+                                            if cfg.quota_size_bytes > 0
+                                                && used >= cfg.quota_size_bytes
+                                            {
+                                                control.request_abort();
+                                                early_outcome = Some(
+                                                    DownloadPhaseOutcome::PausedByQuota(format!(
+                                                        "Global download quota ({} bytes) reached",
+                                                        cfg.quota_size_bytes
+                                                    )),
+                                                );
+                                                break;
+                                            }
                                         }
                                     }
-                                }
-                                Err(e) => {
-                                    // Corrupt yEnc / bad pcrc32 / truncated article across all tried providers
-                                    pending_db_states.push((
-                                        seg.seg_number,
-                                        SegmentState::Failed,
-                                        seg.attempts + 1,
-                                    ));
-                                    job.warnings.push(format!(
-                                        "Segment {} of '{}' failed integrity check: {e}",
-                                        seg.seg_number, file.filename
-                                    ));
-                                    missing_data_segments += 1;
-                                }
-                            }
-
-                            if pending_db_verified.len() >= DB_BATCH_SIZE
-                                || pending_db_states.len() >= DB_BATCH_SIZE
-                                || last_db_flush.elapsed() >= DB_FLUSH_INTERVAL
-                            {
-                                flush_segment_db_batches(
-                                    &self.store,
-                                    &job.nzo_id,
-                                    file.file_index,
-                                    &mut pending_db_verified,
-                                    &mut pending_delta_bytes,
-                                    &mut pending_db_states,
-                                    &mut file_meta_dirty,
-                                    last_total_size,
-                                    last_declared_crc32,
-                                )?;
-                                last_db_flush = Instant::now();
-                                if stats_dirty_segs >= DB_BATCH_SIZE {
-                                    stats_dirty_segs = 0;
-                                    for st in self.pool.all_stats() {
-                                        let _ = self.store.upsert_server_stats(&st);
+                                    Err(NzbError::DiskFull(msg)) => {
+                                        control.request_abort();
+                                        early_outcome =
+                                            Some(DownloadPhaseOutcome::PausedByDiskFull(msg));
+                                        break;
+                                    }
+                                    Err(e) => {
+                                        control.request_abort();
+                                        early_outcome = Some(
+                                            DownloadPhaseOutcome::InterruptedForRecovery(
+                                                e.to_string(),
+                                            ),
+                                        );
+                                        break;
                                     }
                                 }
                             }
-                        }
-                    }
-                }
-
-                // Close receiver so stream workers unblock immediately if we broke out early.
-                drop(rx);
-                drop(decode_tasks);
-                let summary = stream_handle.await.unwrap_or_default();
-
-                if !summary.quota_alerts.is_empty() {
-                    let msg = format!(
-                        "Provider quota exceeded: {}",
-                        summary.quota_alerts.join(", ")
-                    );
-                    self.notifier
-                        .dispatch(
-                            &cfg,
-                            NotifyEvent::QuotaReached,
-                            "Provider Quota Exceeded",
-                            &msg,
-                            Some(&job.category),
-                            Some(&job.nzo_id),
-                        )
-                        .await;
-                }
-
-                // Always commit any remaining batched SQLite writes & server stats before returning.
-                flush_segment_db_batches(
-                    &self.store,
-                    &job.nzo_id,
-                    file.file_index,
-                    &mut pending_db_verified,
-                    &mut pending_delta_bytes,
-                    &mut pending_db_states,
-                    &mut file_meta_dirty,
-                    last_total_size,
-                    last_declared_crc32,
-                )?;
-                if stats_dirty_segs > 0 {
-                    for st in self.pool.all_stats() {
-                        let _ = self.store.upsert_server_stats(&st);
-                    }
-                }
-
-                if let Some(outcome) = early_outcome {
-                    let _ = assembler.flush_available();
-                    self.store.update_job(job)?;
-                    return Ok(outcome);
-                }
-
-                if let Some(req_fail) = summary.required_failure {
-                    let _ = assembler.flush_all();
-                    self.store.update_job(job)?;
-                    return Ok(DownloadPhaseOutcome::PausedByRequiredServer(req_fail));
-                }
-
-                if self.cancelled_jobs.lock().contains(&job.nzo_id) {
-                    let _ = assembler.flush_available();
-                    return Ok(DownloadPhaseOutcome::Cancelled);
-                }
-
-                if self.is_shutdown_requested() {
-                    let _ = assembler.flush_all();
-                    self.store.update_job(job)?;
-                    return Ok(DownloadPhaseOutcome::PausedByShutdown);
-                }
-
-                // If paused mid-file (with unfetched segments left), flush all cached data to disk
-                // and pause immediately without attempting to finalize the incomplete file.
-                if self.should_pause_download(job) && !summary.cancelled_items.is_empty() {
-                    let _ = assembler.flush_all();
-                    self.store.update_job(job)?;
-                    return Ok(DownloadPhaseOutcome::PausedByUser);
-                }
-
-                self.store.update_job(job)?;
-            }
-
-            // Flush & finalize file
-            assembler.set_fault(self.faults.current_storage_fault());
-            match assembler.finalize() {
-                Ok(_fin) => {
-                    self.store.update_job_file_meta(
-                        &job.nzo_id,
-                        file.file_index,
-                        assembler.total_size(),
-                        assembler.declared_file_crc32(),
-                        true,
-                    )?;
-                    // Register base PAR2 index immediately for streaming verification of subsequent files!
-                    if file.is_par2 && cfg.par2_streaming_verify {
-                        if let Ok(sets) = load_par2_files(std::slice::from_ref(&fpath)) {
-                            for set in sets.values() {
-                                streaming_par2.register_set(set);
+                            Err(e) => {
+                                af.pending_db_states.push((
+                                    meta.seg_number,
+                                    SegmentState::Failed,
+                                    meta.attempts + 1,
+                                ));
+                                job.warnings.push(format!(
+                                    "Segment {} of '{}' failed integrity check: {e}",
+                                    meta.seg_number, af.file.filename
+                                ));
+                                missing_data_segments += 1;
                             }
                         }
+
+                        af.remaining_segments = af.remaining_segments.saturating_sub(1);
+                        finished_file = af.remaining_segments == 0;
+                        should_flush_db = !finished_file
+                            && (af.pending_db_verified.len() >= DB_BATCH_SIZE
+                                || af.pending_db_states.len() >= DB_BATCH_SIZE
+                                || last_db_flush.elapsed() >= DB_FLUSH_INTERVAL);
                     }
-                    // Feed RAR4 & RAR5 volumes incrementally to Direct Unpack as each completes!
-                    if let Some(ref mut du) = direct_unpacker {
-                        let is_rar = nzbrush_core::archive::detect_archive_format(&fpath)
-                            .map(|f| {
-                                matches!(
-                                    f,
-                                    nzbrush_core::archive::ArchiveFormat::Rar4
-                                        | nzbrush_core::archive::ArchiveFormat::Rar5
-                                )
-                            })
-                            .unwrap_or(false);
-                        if is_rar && (du.is_started() || is_first_rar_volume(&fpath)) {
-                            let _ = du.feed_volume(&fpath);
-                        }
-                    }
-                }
-                Err(NzbError::DiskFull(msg)) => {
-                    return Ok(DownloadPhaseOutcome::PausedByDiskFull(msg));
-                }
-                Err(_e) => {
-                    // Flush whatever partial ranges were received so PAR2 repair can repair missing slices!
-                    let _ = assembler.flush_available();
-                    if let Some(total) = assembler.total_size() {
-                        if fpath.exists() {
-                            if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&fpath) {
-                                let _ = f.set_len(total);
+
+                    if finished_file {
+                        if let Some(mut af) = active_files.remove(&file_idx) {
+                            if let Some(fail_out) = finalize_active_file(
+                                &self.store,
+                                &self.faults,
+                                &cfg,
+                                &job.nzo_id,
+                                &mut af,
+                                &mut streaming_par2,
+                                &mut direct_unpacker,
+                                &mut completed_for_du,
+                                &mut next_du_order,
+                                has_par2_recovery,
+                            )? {
+                                control.request_abort();
+                                early_outcome = Some(fail_out);
+                                break;
+                            }
+                            if af.file.is_par2 && cfg.par2_streaming_verify {
+                                par2_pending_files = par2_pending_files.saturating_sub(1);
                             }
                         }
-                    }
-                    if let Some(ref mut du) = direct_unpacker {
-                        du.abort("Incomplete/corrupt volume requires PAR2 repair");
-                    }
-                    if !has_par2_recovery {
-                        return Ok(DownloadPhaseOutcome::Failed(
-                            "Download failed - Not on your server(s)".to_string(),
-                        ));
+                    } else if should_flush_db {
+                        if let Some(af) = active_files.get_mut(&file_idx) {
+                            flush_segment_db_batches(
+                                &self.store,
+                                &job.nzo_id,
+                                af.file.file_index,
+                                &mut af.pending_db_verified,
+                                &mut af.pending_delta_bytes,
+                                &mut af.pending_db_states,
+                                &mut af.file_meta_dirty,
+                                af.last_total_size,
+                                af.last_declared_crc32,
+                            )?;
+                        }
+                        last_db_flush = Instant::now();
+                        if stats_dirty_segs >= DB_BATCH_SIZE {
+                            stats_dirty_segs = 0;
+                            for st in self.pool.all_stats() {
+                                let _ = self.store.upsert_server_stats(&st);
+                            }
+                        }
                     }
                 }
             }
         }
+
+        // Clean shutdown of stream & decode tasks
+        work_tx.take();
+        drop(rx);
+        drop(decode_tasks);
+        let summary = stream_handle.await.unwrap_or_default();
+
+        if !summary.quota_alerts.is_empty() {
+            let msg = format!(
+                "Provider quota exceeded: {}",
+                summary.quota_alerts.join(", ")
+            );
+            self.notifier
+                .dispatch(
+                    &cfg,
+                    NotifyEvent::QuotaReached,
+                    "Provider Quota Exceeded",
+                    &msg,
+                    Some(&job.category),
+                    Some(&job.nzo_id),
+                )
+                .await;
+        }
+
+        // Flush batched SQLite updates for every remaining active file
+        for af in active_files.values_mut() {
+            flush_segment_db_batches(
+                &self.store,
+                &job.nzo_id,
+                af.file.file_index,
+                &mut af.pending_db_verified,
+                &mut af.pending_delta_bytes,
+                &mut af.pending_db_states,
+                &mut af.file_meta_dirty,
+                af.last_total_size,
+                af.last_declared_crc32,
+            )?;
+        }
+        if stats_dirty_segs > 0 {
+            for st in self.pool.all_stats() {
+                let _ = self.store.upsert_server_stats(&st);
+            }
+        }
+
+        if let Some(outcome) = early_outcome {
+            for af in active_files.values_mut() {
+                let _ = af.assembler.flush_available();
+            }
+            self.store.update_job(job)?;
+            return Ok(outcome);
+        }
+
+        if let Some(req_fail) = summary.required_failure {
+            for af in active_files.values_mut() {
+                let _ = af.assembler.flush_all();
+            }
+            self.store.update_job(job)?;
+            return Ok(DownloadPhaseOutcome::PausedByRequiredServer(req_fail));
+        }
+
+        if self.cancelled_jobs.lock().contains(&job.nzo_id) {
+            for af in active_files.values_mut() {
+                let _ = af.assembler.flush_available();
+            }
+            return Ok(DownloadPhaseOutcome::Cancelled);
+        }
+
+        if self.is_shutdown_requested() {
+            for af in active_files.values_mut() {
+                let _ = af.assembler.flush_all();
+            }
+            self.store.update_job(job)?;
+            return Ok(DownloadPhaseOutcome::PausedByShutdown);
+        }
+
+        let has_unfinished_work = !summary.cancelled_items.is_empty()
+            || !pending_files.is_empty()
+            || !active_files.is_empty()
+            || !ready_to_send.is_empty();
+        if self.should_pause_download(job) && has_unfinished_work {
+            for af in active_files.values_mut() {
+                let _ = af.assembler.flush_all();
+            }
+            self.store.update_job(job)?;
+            return Ok(DownloadPhaseOutcome::PausedByUser);
+        }
+
+        // Finalize any leftover active files (defensive fallback if all segments finished)
+        let remaining_keys: Vec<usize> = active_files.keys().copied().collect();
+        for file_idx in remaining_keys {
+            if let Some(mut af) = active_files.remove(&file_idx) {
+                if let Some(fail_out) = finalize_active_file(
+                    &self.store,
+                    &self.faults,
+                    &cfg,
+                    &job.nzo_id,
+                    &mut af,
+                    &mut streaming_par2,
+                    &mut direct_unpacker,
+                    &mut completed_for_du,
+                    &mut next_du_order,
+                    has_par2_recovery,
+                )? {
+                    self.store.update_job(job)?;
+                    return Ok(fail_out);
+                }
+            }
+        }
+
+        self.store.update_job(job)?;
 
         if missing_data_segments > 0 && !has_par2_recovery {
             return Ok(DownloadPhaseOutcome::Failed(
@@ -2879,7 +3265,7 @@ impl NzbEngine {
         postproc_time: u64,
     ) -> Result<()> {
         let cfg = self.config_snapshot();
-        let clean_reason = sanitize_error_paths(&reason);
+        let clean_reason = sanitize_error_paths_for_config(&reason, &cfg);
         job.status = JobStatus::Failed;
         job.fail_message = clean_reason.clone();
         job.completed_at = Some(Timestamp::now().as_second());
@@ -2970,7 +3356,7 @@ impl NzbEngine {
             },
             script: job.script.clone(),
             status: job.status.as_str().to_string(),
-            fail_message: sanitize_error_paths(&job.fail_message),
+            fail_message: sanitize_error_paths_for_config(&job.fail_message, &self.config_snapshot()),
             bytes: total_bytes,
             storage: storage_str,
             path: path_str,
@@ -3190,23 +3576,158 @@ impl<'a> Drop for ActiveJobGuard<'a> {
     }
 }
 
-struct ActiveDownloadWorkerGuard<'a> {
+struct ActiveFileState {
+    order_idx: usize,
+    file: JobFileRecord,
+    fpath: PathBuf,
+    assembler: FileAssembler,
+    _handle_permit: tokio::sync::OwnedSemaphorePermit,
+    remaining_segments: usize,
+    pending_db_verified: Vec<(u32, u64, u64, u32)>,
+    pending_db_states: Vec<(u32, SegmentState, u32)>,
+    pending_delta_bytes: u64,
+    last_total_size: Option<u64>,
+    last_declared_crc32: Option<u32>,
+    file_meta_dirty: bool,
+}
+
+#[derive(Clone)]
+struct SegmentDispatchMeta {
+    file_index: usize,
+    seg_number: u32,
+    message_id: String,
+    declared_bytes: u64,
+    attempts: u32,
+    group: Option<String>,
+    budget_bytes: usize,
+}
+
+fn drain_direct_unpack_ordered(
+    direct_unpacker: &mut Option<DirectUnpacker>,
+    completed_for_du: &mut BTreeMap<usize, Option<PathBuf>>,
+    next_du_order: &mut usize,
+) {
+    while let Some(entry) = completed_for_du.remove(next_du_order) {
+        *next_du_order += 1;
+        if let (Some(fpath), Some(du)) = (entry, direct_unpacker.as_mut()) {
+            let is_rar = nzbrush_core::archive::detect_archive_format(&fpath)
+                .map(|f| {
+                    matches!(
+                        f,
+                        nzbrush_core::archive::ArchiveFormat::Rar4
+                            | nzbrush_core::archive::ArchiveFormat::Rar5
+                    )
+                })
+                .unwrap_or(false);
+            if is_rar && (du.is_started() || is_first_rar_volume(&fpath)) {
+                let _ = du.feed_volume(&fpath);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_active_file(
+    store: &StateStore,
+    faults: &FaultInjector,
+    cfg: &Config,
+    nzo_id: &str,
+    af: &mut ActiveFileState,
+    streaming_par2: &mut StreamingPar2Verifier,
+    direct_unpacker: &mut Option<DirectUnpacker>,
+    completed_for_du: &mut BTreeMap<usize, Option<PathBuf>>,
+    next_du_order: &mut usize,
+    has_par2_recovery: bool,
+) -> Result<Option<DownloadPhaseOutcome>> {
+    flush_segment_db_batches(
+        store,
+        nzo_id,
+        af.file.file_index,
+        &mut af.pending_db_verified,
+        &mut af.pending_delta_bytes,
+        &mut af.pending_db_states,
+        &mut af.file_meta_dirty,
+        af.last_total_size,
+        af.last_declared_crc32,
+    )?;
+
+    af.assembler.set_fault(faults.current_storage_fault());
+    match af.assembler.finalize() {
+        Ok(_fin) => {
+            store.update_job_file_meta(
+                nzo_id,
+                af.file.file_index,
+                af.assembler.total_size(),
+                af.assembler.declared_file_crc32(),
+                true,
+            )?;
+            // Register base PAR2 index immediately for streaming verification of subsequent files
+            if af.file.is_par2 && cfg.par2_streaming_verify {
+                if let Ok(sets) = load_par2_files(std::slice::from_ref(&af.fpath)) {
+                    for set in sets.values() {
+                        streaming_par2.register_set(set);
+                    }
+                }
+            }
+            completed_for_du.insert(af.order_idx, Some(af.fpath.clone()));
+            drain_direct_unpack_ordered(direct_unpacker, completed_for_du, next_du_order);
+            Ok(None)
+        }
+        Err(NzbError::DiskFull(msg)) => Ok(Some(DownloadPhaseOutcome::PausedByDiskFull(msg))),
+        Err(_e) => {
+            // Flush whatever partial ranges were received so PAR2 repair can repair missing slices!
+            let _ = af.assembler.flush_available();
+            if let Some(total) = af.assembler.total_size() {
+                if af.fpath.exists() {
+                    if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&af.fpath) {
+                        let _ = f.set_len(total);
+                    }
+                }
+            }
+            if let Some(ref mut du) = direct_unpacker {
+                du.abort("Incomplete/corrupt volume requires PAR2 repair");
+            }
+            completed_for_du.insert(af.order_idx, None);
+            drain_direct_unpack_ordered(direct_unpacker, completed_for_du, next_du_order);
+            if !has_par2_recovery {
+                Ok(Some(DownloadPhaseOutcome::Failed(
+                    "Download failed - Not on your server(s)".to_string(),
+                )))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+}
+
+struct ActiveWorkerGuard<'a> {
     counter: &'a AtomicUsize,
     notify: &'a tokio::sync::Notify,
 }
 
-impl<'a> ActiveDownloadWorkerGuard<'a> {
+impl<'a> ActiveWorkerGuard<'a> {
     fn enter(counter: &'a AtomicUsize, notify: &'a tokio::sync::Notify) -> Self {
         counter.fetch_add(1, Ordering::SeqCst);
         Self { counter, notify }
     }
 }
 
-impl<'a> Drop for ActiveDownloadWorkerGuard<'a> {
+impl<'a> Drop for ActiveWorkerGuard<'a> {
     fn drop(&mut self) {
         if self.counter.fetch_sub(1, Ordering::SeqCst) == 1 {
             self.notify.notify_waiters();
         }
+    }
+}
+
+struct ActiveStreamGuard<'a> {
+    streams: &'a Mutex<Vec<ActiveStreamEntry>>,
+    id: u64,
+}
+
+impl<'a> Drop for ActiveStreamGuard<'a> {
+    fn drop(&mut self) {
+        self.streams.lock().retain(|e| e.id != self.id);
     }
 }
 
@@ -3307,5 +3828,442 @@ mod tests {
             "QueueDone must fire even when all jobs failed; got {events:?}"
         );
         assert!(events.contains(&NotifyEvent::Shutdown));
+    }
+
+    #[tokio::test]
+    async fn speedlimit_is_runtime_only_while_bandwidth_max_persists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = tmp.path().join("nzbrush.toml");
+        let cfg = Config::with_base_dir(tmp.path().join("data"));
+        let engine = NzbEngine::new(cfg).unwrap();
+        engine.set_config_path(cfg_path.clone());
+
+        engine.set_bandwidth_max(50 * 1024 * 1024);
+        engine.set_speed_limit_spec(20 * 1024 * 1024, Some(40));
+
+        // Live runtime state reflects the active 40% cap
+        let live = engine.config_snapshot();
+        assert_eq!(live.bandwidth_max_bps, 50 * 1024 * 1024);
+        assert_eq!(live.speedlimit_percent, Some(40));
+        assert_eq!(live.bandwidth_limit_bps, 20 * 1024 * 1024);
+        assert_eq!(engine.diagnostics().bandwidth_limit_bps, 20 * 1024 * 1024);
+
+        // Saving another config change (like adding a server) must NOT leak runtime speedlimit to TOML
+        engine.upsert_server(ServerConfig {
+            name: "s1".into(),
+            host: "127.0.0.1".into(),
+            port: 1190,
+            ..Default::default()
+        });
+
+        let reloaded = Config::load_toml(&cfg_path).unwrap();
+        assert_eq!(reloaded.bandwidth_max_bps, 50 * 1024 * 1024);
+        assert_eq!(reloaded.speedlimit_percent, None);
+        assert_eq!(reloaded.bandwidth_limit_bps, 0);
+        assert!(reloaded.servers.iter().any(|s| s.name == "s1"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn two_step_shutdown_notifications_use_startup_category_and_titles() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let script_dir = tmp.path().join("scripts");
+        std::fs::create_dir_all(&script_dir).unwrap();
+        let log_path = tmp.path().join("events.log");
+        let script_path = script_dir.join("capture.sh");
+        std::fs::write(
+            &script_path,
+            format!(
+                "#!/bin/sh\nprintf '%s|%s|%s\\n' \"$NZBRUSH_NOTIFICATION_TYPE\" \"$NZBRUSH_NOTIFICATION_TITLE\" \"$NZBRUSH_NOTIFICATION_MSG\" >> \"{}\"\n",
+                log_path.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+        cfg.script_dir = Some(script_dir);
+        // Channel subscribed ONLY to NotifyEvent::Startup must receive both shutdown events!
+        cfg.notifications = vec![NotificationChannel {
+            name: "nscript".into(),
+            enabled: true,
+            kind: NotificationChannelKind::Script {
+                script_name: "capture.sh".into(),
+            },
+            events: vec![NotifyEvent::Startup],
+            categories: vec![],
+        }];
+
+        let engine = NzbEngine::new(cfg).unwrap();
+        engine.notify_shutting_down().await;
+        engine.request_shutdown();
+        engine.wait_for_active_flush(Duration::from_secs(1)).await;
+        engine.notify_shutdown().await;
+
+        let lines: Vec<String> = std::fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect();
+        assert_eq!(
+            lines,
+            vec![
+                "startup|NZBrush: Startup/Shutdown|Shutting down",
+                "startup|NZBrush: Startup/Shutdown|NZBrush shutdown finished",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_for_active_flush_waits_for_postproc_workers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = Config::with_base_dir(tmp.path().join("data"));
+        let engine = NzbEngine::new(cfg).unwrap();
+
+        // Simulate an active post-processing worker running for 80ms
+        let eng_bg = Arc::clone(&engine);
+        let pp_task = tokio::spawn(async move {
+            let _g = ActiveWorkerGuard::enter(
+                &eng_bg.active_postproc_workers,
+                &eng_bg.flush_done_notify,
+            );
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        });
+        tokio::time::sleep(Duration::from_millis(15)).await;
+
+        let t0 = Instant::now();
+        engine.request_shutdown();
+        engine.wait_for_active_flush(Duration::from_secs(2)).await;
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(50),
+            "wait_for_active_flush must wait for active postproc worker; elapsed={elapsed:?}"
+        );
+        pp_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pause_global_stops_new_body_commands_immediately_and_resumes_cleanly() {
+        use nzbrush_core::yenc::encode_yenc;
+        use nzbrush_nntp::protocol::dot_stuff_body;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let part_len = 2048usize;
+        let num_parts = 6usize;
+        let full_data: Vec<u8> = (0..(part_len * num_parts))
+            .map(|i| ((i * 37 + 13) & 0xFF) as u8)
+            .collect();
+        let file_crc = crc32fast::hash(&full_data);
+
+        let mut bodies: HashMap<String, Vec<u8>> = HashMap::new();
+        let mut seg_xml = String::new();
+        for p in 0..num_parts {
+            let start = p * part_len;
+            let end = start + part_len;
+            let mid = format!("pseg{p}@engine.test");
+            let yenc = encode_yenc(
+                &full_data[start..end],
+                "paused.bin",
+                128,
+                Some((
+                    (p + 1) as u32,
+                    num_parts as u32,
+                    (start + 1) as u64,
+                    end as u64,
+                    full_data.len() as u64,
+                    if p + 1 == num_parts { Some(file_crc) } else { None },
+                )),
+            );
+            bodies.insert(format!("<{mid}>"), yenc);
+            seg_xml.push_str(&format!(
+                "      <segment bytes=\"{part_len}\" number=\"{}\">{mid}</segment>\n",
+                p + 1
+            ));
+        }
+
+        let arrived = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let hold_once = Arc::new(AtomicBool::new(true));
+        let paused_flag = Arc::new(AtomicBool::new(false));
+        let new_during_pause = Arc::new(AtomicUsize::new(0));
+        let req_counts: Arc<Mutex<HashMap<String, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv_bodies = Arc::new(bodies);
+        let srv = tokio::spawn({
+            let arrived = Arc::clone(&arrived);
+            let release = Arc::clone(&release);
+            let hold_once = Arc::clone(&hold_once);
+            let paused_flag = Arc::clone(&paused_flag);
+            let new_during_pause = Arc::clone(&new_during_pause);
+            let req_counts = Arc::clone(&req_counts);
+            let srv_bodies = Arc::clone(&srv_bodies);
+            async move {
+                loop {
+                    let Ok((socket, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let arrived = Arc::clone(&arrived);
+                    let release = Arc::clone(&release);
+                    let hold_once = Arc::clone(&hold_once);
+                    let paused_flag = Arc::clone(&paused_flag);
+                    let new_during_pause = Arc::clone(&new_during_pause);
+                    let req_counts = Arc::clone(&req_counts);
+                    let srv_bodies = Arc::clone(&srv_bodies);
+                    tokio::spawn(async move {
+                        let (r, mut w) = socket.into_split();
+                        let _ = w.write_all(b"200 Ready\r\n").await;
+                        let mut br = BufReader::new(r);
+                        let mut line = String::new();
+                        loop {
+                            line.clear();
+                            let Ok(n) = br.read_line(&mut line).await else {
+                                break;
+                            };
+                            if n == 0 {
+                                break;
+                            }
+                            let cmd = line.trim();
+                            if cmd.starts_with("QUIT") {
+                                let _ = w.write_all(b"205 Bye\r\n").await;
+                                break;
+                            } else if let Some(mid) = cmd.strip_prefix("BODY ") {
+                                let mid = mid.trim().to_string();
+                                if paused_flag.load(Ordering::SeqCst) {
+                                    new_during_pause.fetch_add(1, Ordering::SeqCst);
+                                }
+                                *req_counts.lock().entry(mid.clone()).or_insert(0) += 1;
+                                if mid == "<pseg0@engine.test>"
+                                    && hold_once.swap(false, Ordering::SeqCst)
+                                {
+                                    arrived.notify_waiters();
+                                    release.notified().await;
+                                }
+                                if let Some(body) = srv_bodies.get(&mid) {
+                                    let mut resp = format!("222 0 {mid}\r\n").into_bytes();
+                                    resp.extend_from_slice(&dot_stuff_body(body));
+                                    if w.write_all(&resp).await.is_err() {
+                                        break;
+                                    }
+                                    let _ = w.flush().await;
+                                } else {
+                                    let _ = w.write_all(b"430 Missing\r\n").await;
+                                    let _ = w.flush().await;
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+        cfg.articles_per_request = 1;
+        cfg.servers = vec![ServerConfig {
+            name: "s_pause".into(),
+            host: "127.0.0.1".into(),
+            port,
+            connections: 1,
+            articles_per_request: Some(1),
+            ..Default::default()
+        }];
+        let engine = NzbEngine::new(cfg).unwrap();
+
+        let nzb_xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n\
+               <file poster=\"t\" date=\"1700000000\" subject=\"Pause [1/1] - &quot;paused.bin&quot; yEnc (1/{num_parts})\">\n\
+                 <groups><group>alt.binaries.test</group></groups>\n\
+                 <segments>\n{seg_xml}    </segments>\n\
+               </file>\n\
+             </nzb>"
+        );
+        let add = engine
+            .add_nzb_bytes(
+                "pause.nzb",
+                nzb_xml.as_bytes(),
+                AddJobOptions {
+                    name: Some("PauseJob".into()),
+                    pp: Some(PostProcessLevel::Download),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let nzo_id = add.nzo_ids[0].clone();
+
+        let eng_dl = Arc::clone(&engine);
+        let dl_task = tokio::spawn(async move { eng_dl.download_next_job().await });
+
+        tokio::time::timeout(Duration::from_secs(2), arrived.notified())
+            .await
+            .expect("first BODY command must arrive");
+
+        engine.pause_global(Some("test pause".into())).await;
+        paused_flag.store(true, Ordering::SeqCst);
+
+        // Release the held first reply AFTER global pause is active
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        release.notify_waiters();
+
+        assert!(tokio::time::timeout(Duration::from_secs(2), dl_task)
+            .await
+            .expect("download must pause cleanly")
+            .unwrap()
+            .unwrap());
+
+        assert_eq!(
+            new_during_pause.load(Ordering::SeqCst),
+            0,
+            "zero new BODY commands may be sent after pause_global()"
+        );
+        // Resume and finish the remaining segments; pseg0 must NOT be re-requested!
+        paused_flag.store(false, Ordering::SeqCst);
+        engine.resume_global().await;
+        engine.run_until_idle().await.unwrap();
+
+        let counts = req_counts.lock().clone();
+        for p in 0..num_parts {
+            let mid = format!("<pseg{p}@engine.test>");
+            assert_eq!(
+                counts.get(&mid).copied().unwrap_or(0),
+                1,
+                "segment {mid} must be fetched exactly once across pause/resume; counts={counts:?}"
+            );
+        }
+        let hist = engine.store.get_history_item(&nzo_id).unwrap().unwrap();
+        assert_eq!(hist.status, "Completed");
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn multifile_job_streams_concurrently_across_connections_in_one_stream() {
+        use nzbrush_core::yenc::encode_yenc;
+        use nzbrush_nntp::protocol::dot_stuff_body;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let num_files = 16usize;
+        let mut bodies: HashMap<String, Vec<u8>> = HashMap::new();
+        let mut files_xml = String::new();
+        for i in 0..num_files {
+            let fname = format!("small_{i:02}.bin");
+            let data = vec![(i as u8).wrapping_add(1); 1024];
+            let mid = format!("mf_{i}@engine.test");
+            let yenc = encode_yenc(&data, &fname, 128, None);
+            bodies.insert(format!("<{mid}>"), yenc);
+            files_xml.push_str(&format!(
+                "  <file poster=\"t\" date=\"1700000000\" subject=\"MF [{}/{}] - &quot;{fname}&quot; yEnc (1/1)\">\n\
+                 \x20   <groups><group>alt.binaries.test</group></groups>\n\
+                 \x20   <segments><segment bytes=\"1024\" number=\"1\">{mid}</segment></segments>\n\
+                 \x20 </file>\n",
+                i + 1,
+                num_files
+            ));
+        }
+
+        let conns_accepted = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv_bodies = Arc::new(bodies);
+        let srv = tokio::spawn({
+            let conns_accepted = Arc::clone(&conns_accepted);
+            let srv_bodies = Arc::clone(&srv_bodies);
+            async move {
+                loop {
+                    let Ok((socket, _)) = listener.accept().await else {
+                        break;
+                    };
+                    conns_accepted.fetch_add(1, Ordering::SeqCst);
+                    let srv_bodies = Arc::clone(&srv_bodies);
+                    tokio::spawn(async move {
+                        let (r, mut w) = socket.into_split();
+                        let _ = w.write_all(b"200 Ready\r\n").await;
+                        let mut br = BufReader::new(r);
+                        let mut line = String::new();
+                        loop {
+                            line.clear();
+                            let Ok(n) = br.read_line(&mut line).await else {
+                                break;
+                            };
+                            if n == 0 {
+                                break;
+                            }
+                            let cmd = line.trim();
+                            if cmd.starts_with("QUIT") {
+                                let _ = w.write_all(b"205 Bye\r\n").await;
+                                break;
+                            } else if let Some(mid) = cmd.strip_prefix("BODY ") {
+                                let mid = mid.trim().to_string();
+                                tokio::time::sleep(Duration::from_millis(20)).await;
+                                if let Some(body) = srv_bodies.get(&mid) {
+                                    let mut resp = format!("222 0 {mid}\r\n").into_bytes();
+                                    resp.extend_from_slice(&dot_stuff_body(body));
+                                    if w.write_all(&resp).await.is_err() {
+                                        break;
+                                    }
+                                    let _ = w.flush().await;
+                                } else {
+                                    let _ = w.write_all(b"430 Missing\r\n").await;
+                                    let _ = w.flush().await;
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+        cfg.articles_per_request = 2;
+        cfg.servers = vec![ServerConfig {
+            name: "s_mf".into(),
+            host: "127.0.0.1".into(),
+            port,
+            connections: 4,
+            articles_per_request: Some(2),
+            ..Default::default()
+        }];
+        let engine = NzbEngine::new(cfg).unwrap();
+
+        let nzb_xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n{files_xml}</nzb>"
+        );
+        let add = engine
+            .add_nzb_bytes(
+                "mf16.nzb",
+                nzb_xml.as_bytes(),
+                AddJobOptions {
+                    name: Some("MultiFile16".into()),
+                    pp: Some(PostProcessLevel::Download),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let nzo_id = add.nzo_ids[0].clone();
+
+        engine.run_until_idle().await.unwrap();
+
+        let hist = engine.store.get_history_item(&nzo_id).unwrap().unwrap();
+        assert_eq!(hist.status, "Completed");
+        let out_dir = PathBuf::from(&hist.path);
+        for i in 0..num_files {
+            let p = out_dir.join(format!("small_{i:02}.bin"));
+            assert_eq!(std::fs::read(&p).unwrap(), vec![(i as u8).wrapping_add(1); 1024]);
+        }
+        assert!(
+            conns_accepted.load(Ordering::SeqCst) >= 2,
+            "16 single-segment files must stream concurrently across multiple connections, got {}",
+            conns_accepted.load(Ordering::SeqCst)
+        );
+        srv.abort();
     }
 }
