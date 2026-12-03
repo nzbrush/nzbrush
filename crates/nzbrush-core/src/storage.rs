@@ -8,6 +8,75 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
+const ARTICLE_BUF_POOL_MAX_COUNT: usize = 24;
+const ARTICLE_BUF_MIN_CAP: usize = 64 * 1024;
+const ARTICLE_BUF_MAX_CAP: usize = 2 * 1024 * 1024;
+
+static ARTICLE_BUF_POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+
+/// Acquire a cleared reusable article buffer with capacity at least `min_cap`.
+///
+/// Buffers sized in `64 KiB ..= 2 MiB` are served from a bounded global pool (up to 24 buffers)
+/// to avoid repeated large-allocation page faults across article fetches and yEnc decodes.
+pub fn acquire_article_buf(min_cap: usize) -> Vec<u8> {
+    if !(ARTICLE_BUF_MIN_CAP..=ARTICLE_BUF_MAX_CAP).contains(&min_cap) {
+        return Vec::with_capacity(min_cap);
+    }
+
+    let popped = {
+        let mut pool = ARTICLE_BUF_POOL.lock();
+        let mut best_fit: Option<(usize, usize)> = None;
+        let mut largest_within_2x: Option<(usize, usize)> = None;
+
+        // Scan in reverse so equal-capacity ties prefer the most recently released (cache-warm) buffer.
+        for (idx, buf) in pool.iter().enumerate().rev() {
+            let cap = buf.capacity();
+            if cap >= min_cap {
+                if best_fit.is_none_or(|(_, best_cap)| cap < best_cap) {
+                    best_fit = Some((idx, cap));
+                    if cap == min_cap {
+                        break;
+                    }
+                }
+            } else if cap.saturating_mul(2) >= min_cap
+                && largest_within_2x.is_none_or(|(_, max_cap)| cap > max_cap)
+            {
+                largest_within_2x = Some((idx, cap));
+            }
+        }
+
+        best_fit
+            .or(largest_within_2x)
+            .map(|(idx, _)| pool.swap_remove(idx))
+    };
+
+    if let Some(mut buf) = popped {
+        buf.clear();
+        if buf.capacity() < min_cap {
+            buf.reserve_exact(min_cap);
+        }
+        buf
+    } else {
+        Vec::with_capacity(min_cap)
+    }
+}
+
+/// Return a finished article buffer to the bounded global pool if its capacity is within
+/// `64 KiB ..= 2 MiB` and the pool has fewer than 24 buffers; otherwise drop it outside the lock.
+pub fn release_article_buf(mut buf: Vec<u8>) {
+    let cap = buf.capacity();
+    if (ARTICLE_BUF_MIN_CAP..=ARTICLE_BUF_MAX_CAP).contains(&cap) {
+        buf.clear();
+        let mut pool = ARTICLE_BUF_POOL.lock();
+        if pool.len() < ARTICLE_BUF_POOL_MAX_COUNT {
+            pool.push(buf);
+            return;
+        }
+        drop(pool);
+    }
+    drop(buf);
+}
+
 /// Half-open byte range `[start, end)` representing verified data written or cached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ByteRange {
@@ -377,6 +446,7 @@ impl FileAssembler {
     ) -> Result<bool> {
         if let Some(prev_total) = self.total_size {
             if prev_total != total_size {
+                release_article_buf(data);
                 return Err(NzbError::Integrity(format!(
                     "Conflicting total file size across segments: {prev_total} vs {total_size}"
                 )));
@@ -390,10 +460,12 @@ impl FileAssembler {
         }
 
         let len = data.len() as u64;
-        let end = offset
-            .checked_add(len)
-            .ok_or_else(|| NzbError::Integrity("Segment offset overflow".into()))?;
+        let Some(end) = offset.checked_add(len) else {
+            release_article_buf(data);
+            return Err(NzbError::Integrity("Segment offset overflow".into()));
+        };
         if end > total_size {
+            release_article_buf(data);
             return Err(NzbError::Integrity(format!(
                 "Segment range [{offset}, {end}) exceeds total file size {total_size}"
             )));
@@ -403,6 +475,7 @@ impl FileAssembler {
         if self.verified_segments.contains_key(&seg_number)
             || self.verified_ranges.contains_range(offset, end)
         {
+            release_article_buf(data);
             return Ok(false);
         }
 
@@ -579,8 +652,10 @@ impl FileAssembler {
             self.written_ranges.insert(run_start, run_end);
             self.metrics.record_write(run_bytes as u64);
             flushed_bytes += run_bytes;
-            // Drop each individual segment buffer immediately after writing.
-            drop(run_segs);
+            // Return each written segment buffer to the reusable article buffer pool.
+            for (_, seg_buf) in run_segs {
+                release_article_buf(seg_buf);
+            }
         }
 
         self.seq_cursor = self.written_ranges.contiguous_prefix();
@@ -809,6 +884,9 @@ fn gf2_matrix_square(square: &mut [u32; 32], mat: &[u32; 32]) {
 
 impl Drop for FileAssembler {
     fn drop(&mut self) {
+        for (_, seg_buf) in std::mem::take(&mut self.pending_cache) {
+            release_article_buf(seg_buf);
+        }
         if self.cached_bytes > 0 {
             self.metrics.record_cache_sub(self.cached_bytes);
             self.cached_bytes = 0;
@@ -1114,5 +1192,54 @@ mod tests {
         assert_eq!(fin.total_size, 4096);
         assert_eq!(fin.computed_crc32, Some(whole_crc));
         assert_eq!(std::fs::read(&path).unwrap(), payload);
+    }
+
+    #[test]
+    fn test_article_buf_pool_reuse_and_bounds() {
+        // Clear any pre-existing pooled buffers from concurrent tests in this process,
+        // using a test-only mutex so parallel pool tests cannot interleave.
+        static POOL_TEST_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = POOL_TEST_LOCK.lock();
+        ARTICLE_BUF_POOL.lock().clear();
+
+        // Out-of-range buffers (< 64 KiB or > 2 MiB) are never pooled.
+        release_article_buf(Vec::with_capacity(16 * 1024));
+        release_article_buf(Vec::with_capacity(3 * 1024 * 1024));
+        assert_eq!(ARTICLE_BUF_POOL.lock().len(), 0);
+
+        // Exact reuse returns the same backing allocation, cleared.
+        let mut buf = Vec::with_capacity(256 * 1024);
+        buf.extend_from_slice(&[0xAB; 1024]);
+        let ptr_before = buf.as_ptr();
+        release_article_buf(buf);
+        assert_eq!(ARTICLE_BUF_POOL.lock().len(), 1);
+
+        let reused = acquire_article_buf(256 * 1024);
+        assert!(reused.is_empty());
+        assert!(reused.capacity() >= 256 * 1024);
+        assert_eq!(reused.as_ptr(), ptr_before);
+        assert_eq!(ARTICLE_BUF_POOL.lock().len(), 0);
+
+        // Within-2x reuse grows and pops the largest qualifying buffer.
+        release_article_buf(reused);
+        let grown = acquire_article_buf(384 * 1024);
+        assert!(grown.is_empty());
+        assert!(grown.capacity() >= 384 * 1024);
+        assert_eq!(ARTICLE_BUF_POOL.lock().len(), 0);
+        drop(grown);
+
+        // Pool capacity is strictly capped at ARTICLE_BUF_POOL_MAX_COUNT (24).
+        for _ in 0..40 {
+            release_article_buf(Vec::with_capacity(128 * 1024));
+        }
+        assert_eq!(ARTICLE_BUF_POOL.lock().len(), ARTICLE_BUF_POOL_MAX_COUNT);
+
+        // Requests outside [64 KiB, 2 MiB] bypass the pool without draining it.
+        let tiny = acquire_article_buf(1024);
+        assert!(tiny.capacity() >= 1024 && tiny.capacity() < ARTICLE_BUF_MIN_CAP);
+        assert_eq!(ARTICLE_BUF_POOL.lock().len(), ARTICLE_BUF_POOL_MAX_COUNT);
+
+        // Clean up after test
+        ARTICLE_BUF_POOL.lock().clear();
     }
 }

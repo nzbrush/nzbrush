@@ -82,14 +82,15 @@ pub fn decode_yenc(raw: &[u8]) -> Result<YencFrame> {
     }
 
     let expected_len = ypart_len.unwrap_or(total_size);
-    // Decoded payload cannot exceed raw input length; reserve +16 bytes of slack for SIMD stores.
+    // Decoded payload cannot exceed raw input length; reserve +32 bytes of slack for 2x NEON stores.
     let initial_cap = expected_len
         .min(raw.len() as u64)
         .min(32 * 1024 * 1024) as usize;
-    let mut data = Vec::with_capacity(initial_cap.saturating_add(16));
+    let mut data = crate::storage::acquire_article_buf(initial_cap.saturating_add(32));
 
     let body = &raw[pos..];
-    let end_line = decode_yenc_body_fast(body, &mut data)?.ok_or_else(|| {
+    let (end_line, actual_crc32) = decode_yenc_body_fast(body, &mut data)?;
+    let end_line = end_line.ok_or_else(|| {
         NzbError::Integrity("Truncated yEnc article: missing =yend trailer".into())
     })?;
 
@@ -121,8 +122,6 @@ pub fn decode_yenc(raw: &[u8]) -> Result<YencFrame> {
             "Single-part yEnc decoded length ({actual_len}) != =ybegin size ({total_size})"
         )));
     }
-
-    let actual_crc32 = crc32fast::hash(&data);
 
     let declared_part_crc32 = if part.is_some() { pcrc32 } else { crc32.or(pcrc32) };
     if let Some(expected_crc) = declared_part_crc32 {
@@ -182,32 +181,36 @@ fn extract_line_at(body: &[u8], start: usize) -> &[u8] {
     }
 }
 
+/// Hash newly decoded output incrementally in 32 KiB chunks so CRC32 reads stay L1-cache-hot.
+const FUSED_CRC_CHUNK_BYTES: usize = 32 * 1024;
+
 #[inline]
-fn decode_yenc_body_fast<'a>(body: &'a [u8], out: &mut Vec<u8>) -> Result<Option<&'a [u8]>> {
-    #[cfg(target_arch = "aarch64")]
+fn decode_yenc_body_fast<'a>(body: &'a [u8], out: &mut Vec<u8>) -> Result<(Option<&'a [u8]>, u32)> {
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     {
         // SAFETY: NEON is a mandatory baseline architectural feature on aarch64.
         unsafe { decode_yenc_body_neon(body, out) }
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
     {
         decode_yenc_body_swar(body, out)
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 #[target_feature(enable = "neon")]
 unsafe fn decode_yenc_body_neon<'a>(
     body: &'a [u8],
     out: &mut Vec<u8>,
-) -> Result<Option<&'a [u8]>> {
+) -> Result<(Option<&'a [u8]>, u32)> {
     use std::arch::aarch64::*;
 
     let body_len = body.len();
     let mut i = 0usize;
+    let mut hasher = crc32fast::Hasher::new();
 
     if body.starts_with(b"=yend ") {
-        return Ok(Some(extract_line_at(body, 0)));
+        return Ok((Some(extract_line_at(body, 0)), hasher.finalize()));
     }
 
     let v42 = vdupq_n_u8(42);
@@ -216,29 +219,86 @@ unsafe fn decode_yenc_body_neon<'a>(
     let v_lf = vdupq_n_u8(b'\n');
 
     let mut out_len = out.len();
+    let mut hashed_up_to = out_len;
     let mut out_cap = out.capacity();
     let src_ptr = body.as_ptr();
     let mut dst_ptr = out.as_mut_ptr();
 
     while i + 16 <= body_len {
-        if out_cap - out_len < 16 {
+        let need = if i + 32 <= body_len { 32 } else { 16 };
+        if out_cap - out_len < need {
             // SAFETY: out[..out_len] is fully initialized.
             unsafe {
                 out.set_len(out_len);
             }
-            out.reserve((body_len - i).max(16));
+            out.reserve((body_len - i).max(32));
             out_cap = out.capacity();
             dst_ptr = out.as_mut_ptr();
         }
 
-        // SAFETY: i + 16 <= body_len and out_len + 16 <= out_cap.
+        // SAFETY: i + need <= body_len and out_len + need <= out_cap.
         unsafe {
-            let v = vld1q_u8(src_ptr.add(i));
+            let mut hit: Option<(uint8x16_t, uint8x16_t)> = None;
+
+            // 32-byte (2x NEON) unrolled fast path for clean spans without vshrn/vget_lane.
+            while i + 32 <= body_len && out_cap - out_len >= 32 {
+                let v0 = vld1q_u8(src_ptr.add(i));
+                let v1 = vld1q_u8(src_ptr.add(i + 16));
+                let any0 = vorrq_u8(
+                    vceqq_u8(v0, v_eq),
+                    vorrq_u8(vceqq_u8(v0, v_cr), vceqq_u8(v0, v_lf)),
+                );
+                let any1 = vorrq_u8(
+                    vceqq_u8(v1, v_eq),
+                    vorrq_u8(vceqq_u8(v1, v_cr), vceqq_u8(v1, v_lf)),
+                );
+
+                if vmaxvq_u8(vorrq_u8(any0, any1)) == 0 {
+                    vst1q_u8(dst_ptr.add(out_len), vsubq_u8(v0, v42));
+                    vst1q_u8(dst_ptr.add(out_len + 16), vsubq_u8(v1, v42));
+                    i += 32;
+                    out_len += 32;
+                    if out_len - hashed_up_to >= FUSED_CRC_CHUNK_BYTES {
+                        hasher.update(std::slice::from_raw_parts(
+                            dst_ptr.add(hashed_up_to),
+                            out_len - hashed_up_to,
+                        ));
+                        hashed_up_to = out_len;
+                    }
+                    continue;
+                }
+
+                // Special byte hit in either v0 or v1. Commit v0 immediately if clean.
+                if vmaxvq_u8(any0) == 0 {
+                    vst1q_u8(dst_ptr.add(out_len), vsubq_u8(v0, v42));
+                    i += 16;
+                    out_len += 16;
+                    hit = Some((v1, any1));
+                } else {
+                    hit = Some((v0, any0));
+                }
+                break;
+            }
+
+            let (v, m_any) = match hit {
+                Some(pair) => pair,
+                None => {
+                    if i + 16 > body_len {
+                        break;
+                    }
+                    if out_cap - out_len < 16 {
+                        continue;
+                    }
+                    let v = vld1q_u8(src_ptr.add(i));
+                    let m_any = vorrq_u8(
+                        vceqq_u8(v, v_eq),
+                        vorrq_u8(vceqq_u8(v, v_cr), vceqq_u8(v, v_lf)),
+                    );
+                    (v, m_any)
+                }
+            };
+
             let decoded = vsubq_u8(v, v42);
-            let m_eq = vceqq_u8(v, v_eq);
-            let m_cr = vceqq_u8(v, v_cr);
-            let m_lf = vceqq_u8(v, v_lf);
-            let m_any = vorrq_u8(m_eq, vorrq_u8(m_cr, m_lf));
             let narrowed = vshrn_n_u16(vreinterpretq_u16_u8(m_any), 4);
             let mask: u64 = vget_lane_u64(vreinterpret_u64_u8(narrowed), 0);
 
@@ -247,6 +307,13 @@ unsafe fn decode_yenc_body_neon<'a>(
             if mask == 0 {
                 i += 16;
                 out_len += 16;
+                if out_len - hashed_up_to >= FUSED_CRC_CHUNK_BYTES {
+                    hasher.update(std::slice::from_raw_parts(
+                        dst_ptr.add(hashed_up_to),
+                        out_len - hashed_up_to,
+                    ));
+                    hashed_up_to = out_len;
+                }
                 continue;
             }
 
@@ -281,7 +348,10 @@ unsafe fn decode_yenc_body_neon<'a>(
                         i += 2;
                         if body[i..].starts_with(b"=yend ") {
                             out.set_len(out_len);
-                            return Ok(Some(extract_line_at(body, i)));
+                            if out_len > hashed_up_to {
+                                hasher.update(&out[hashed_up_to..out_len]);
+                            }
+                            return Ok((Some(extract_line_at(body, i)), hasher.finalize()));
                         }
                     } else if i + 1 >= body_len {
                         i += 1;
@@ -295,10 +365,21 @@ unsafe fn decode_yenc_body_neon<'a>(
                     i += 1;
                     if body[i..].starts_with(b"=yend ") {
                         out.set_len(out_len);
-                        return Ok(Some(extract_line_at(body, i)));
+                        if out_len > hashed_up_to {
+                            hasher.update(&out[hashed_up_to..out_len]);
+                        }
+                        return Ok((Some(extract_line_at(body, i)), hasher.finalize()));
                     }
                 }
                 _ => unreachable!(),
+            }
+
+            if out_len - hashed_up_to >= FUSED_CRC_CHUNK_BYTES {
+                hasher.update(std::slice::from_raw_parts(
+                    dst_ptr.add(hashed_up_to),
+                    out_len - hashed_up_to,
+                ));
+                hashed_up_to = out_len;
             }
         }
     }
@@ -308,7 +389,11 @@ unsafe fn decode_yenc_body_neon<'a>(
         out.set_len(out_len);
     }
 
-    decode_yenc_body_scalar_tail(body, i, out)
+    let end_line = decode_yenc_body_scalar_tail(body, i, out)?;
+    if out.len() > hashed_up_to {
+        hasher.update(&out[hashed_up_to..]);
+    }
+    Ok((end_line, hasher.finalize()))
 }
 
 #[inline(always)]
@@ -325,12 +410,14 @@ fn sub42_le(word: u64) -> u64 {
 }
 
 #[allow(dead_code)]
-fn decode_yenc_body_swar<'a>(body: &'a [u8], out: &mut Vec<u8>) -> Result<Option<&'a [u8]>> {
+fn decode_yenc_body_swar<'a>(body: &'a [u8], out: &mut Vec<u8>) -> Result<(Option<&'a [u8]>, u32)> {
     let body_len = body.len();
     let mut i = 0usize;
+    let mut hasher = crc32fast::Hasher::new();
+    let mut hashed_up_to = out.len();
 
     if body.starts_with(b"=yend ") {
-        return Ok(Some(extract_line_at(body, 0)));
+        return Ok((Some(extract_line_at(body, 0)), hasher.finalize()));
     }
 
     while i + 8 <= body_len {
@@ -341,6 +428,10 @@ fn decode_yenc_body_swar<'a>(body: &'a [u8], out: &mut Vec<u8>) -> Result<Option
         if mask == 0 {
             out.extend_from_slice(&decoded);
             i += 8;
+            if out.len() - hashed_up_to >= FUSED_CRC_CHUNK_BYTES {
+                hasher.update(&out[hashed_up_to..]);
+                hashed_up_to = out.len();
+            }
             continue;
         }
 
@@ -370,7 +461,10 @@ fn decode_yenc_body_swar<'a>(body: &'a [u8], out: &mut Vec<u8>) -> Result<Option
                 if i + 1 < body_len && body[i + 1] == b'\n' {
                     i += 2;
                     if body[i..].starts_with(b"=yend ") {
-                        return Ok(Some(extract_line_at(body, i)));
+                        if out.len() > hashed_up_to {
+                            hasher.update(&out[hashed_up_to..]);
+                        }
+                        return Ok((Some(extract_line_at(body, i)), hasher.finalize()));
                     }
                 } else if i + 1 >= body_len {
                     i += 1;
@@ -382,14 +476,26 @@ fn decode_yenc_body_swar<'a>(body: &'a [u8], out: &mut Vec<u8>) -> Result<Option
             b'\n' => {
                 i += 1;
                 if body[i..].starts_with(b"=yend ") {
-                    return Ok(Some(extract_line_at(body, i)));
+                    if out.len() > hashed_up_to {
+                        hasher.update(&out[hashed_up_to..]);
+                    }
+                    return Ok((Some(extract_line_at(body, i)), hasher.finalize()));
                 }
             }
             _ => unreachable!(),
         }
+
+        if out.len() - hashed_up_to >= FUSED_CRC_CHUNK_BYTES {
+            hasher.update(&out[hashed_up_to..]);
+            hashed_up_to = out.len();
+        }
     }
 
-    decode_yenc_body_scalar_tail(body, i, out)
+    let end_line = decode_yenc_body_scalar_tail(body, i, out)?;
+    if out.len() > hashed_up_to {
+        hasher.update(&out[hashed_up_to..]);
+    }
+    Ok((end_line, hasher.finalize()))
 }
 
 fn decode_yenc_body_scalar_tail<'a>(
@@ -750,23 +856,28 @@ mod tests {
             let body = &enc[pos..];
 
             let (ref_data, ref_end) = reference_decode_body_scalar(body).unwrap();
-            let mut swar_out = Vec::with_capacity(payload.len() + 16);
-            let swar_end = decode_yenc_body_swar(body, &mut swar_out).unwrap();
+            let ref_crc = crc32fast::hash(&ref_data);
+            let mut swar_out = Vec::with_capacity(payload.len() + 32);
+            let (swar_end, swar_crc) = decode_yenc_body_swar(body, &mut swar_out).unwrap();
             assert_eq!(swar_out, ref_data);
             assert_eq!(swar_end.map(|s| s.to_vec()), ref_end);
+            assert_eq!(swar_crc, ref_crc);
 
-            let mut fast_out = Vec::with_capacity(payload.len() + 16);
-            let fast_end = decode_yenc_body_fast(body, &mut fast_out).unwrap();
+            let mut fast_out = Vec::with_capacity(payload.len() + 32);
+            let (fast_end, fast_crc) = decode_yenc_body_fast(body, &mut fast_out).unwrap();
             assert_eq!(fast_out, ref_data);
             assert_eq!(fast_end.map(|s| s.to_vec()), ref_end);
+            assert_eq!(fast_crc, ref_crc);
         }
 
-        // Empty body (0 bytes), LF-only line endings, bare CR inside line, escapes at 15/16 boundaries
+        // Empty body (0 bytes), LF-only line endings, bare CR inside line, escapes at 15/16/31/32 boundaries
         let special_bodies: &[&[u8]] = &[
             b"=yend size=0\r\n",
             b"=yend size=0\n",
             b"0123456789abcde=J0123456789abcdef\n=yend size=32\n",
             b"0123456789abcdef=J0123456789abcde\r\n=yend size=32\r\n",
+            b"0123456789abcdef0123456789abcde=J0123456789abcdef\r\n=yend size=48\r\n",
+            b"0123456789abcdef0123456789abcdef=J0123456789abcdef\r\n=yend size=49\r\n",
             b"abc\rdef\r\n=yend size=7\r\n",
             b"0123456789abcd=\r\n=yend size=14\r\n",
             b"0123456789abcdef=\n=yend size=16\n",
@@ -776,21 +887,66 @@ mod tests {
             let ref_res = reference_decode_body_scalar(b);
             let mut swar_out = Vec::new();
             let swar_res = decode_yenc_body_swar(b, &mut swar_out)
-                .map(|e| (swar_out, e.map(|s| s.to_vec())));
+                .map(|(e, crc)| (swar_out, e.map(|s| s.to_vec()), crc));
             let mut fast_out = Vec::new();
             let fast_res = decode_yenc_body_fast(b, &mut fast_out)
-                .map(|e| (fast_out, e.map(|s| s.to_vec())));
+                .map(|(e, crc)| (fast_out, e.map(|s| s.to_vec()), crc));
 
             match ref_res {
-                Ok(expected) => {
-                    assert_eq!(swar_res.unwrap(), expected);
-                    assert_eq!(fast_res.unwrap(), expected);
+                Ok((exp_data, exp_end)) => {
+                    let exp_crc = crc32fast::hash(&exp_data);
+                    assert_eq!(swar_res.unwrap(), (exp_data.clone(), exp_end.clone(), exp_crc));
+                    assert_eq!(fast_res.unwrap(), (exp_data, exp_end, exp_crc));
                 }
                 Err(_) => {
                     assert!(swar_res.is_err());
                     assert!(fast_res.is_err());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn test_fused_l1_crc32_and_32byte_neon_large_payload() {
+        // 140 KiB payload crosses >4 FUSED_CRC_CHUNK_BYTES (32 KiB) boundaries,
+        // includes long clean runs (>64 bytes) and every byte value 0..=255.
+        let mut payload = Vec::with_capacity(140 * 1024 + 19);
+        let mut state = 0x1234_5678_9abc_def0u64;
+        for i in 0..(140 * 1024 + 19) {
+            if i % 512 < 256 {
+                // Clean printable run (triggers 32-byte unrolled NEON fast path heavily)
+                payload.push(b'A' + (i % 26) as u8);
+            } else {
+                // Pseudo-random full binary range (triggers escapes and special bytes at all mod-32 offsets)
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                payload.push((state >> 32) as u8);
+            }
+        }
+
+        let expected_crc = crc32fast::hash(&payload);
+        for &line_len in &[128usize, 256] {
+            let enc = encode_yenc(&payload, "large_fused.bin", line_len, None);
+            let frame = decode_yenc(&enc).unwrap();
+            assert_eq!(frame.data, payload);
+            assert_eq!(frame.actual_crc32, expected_crc);
+
+            // Also verify SWAR and fast paths starting from a tiny initial capacity (forces reserve mid-stream)
+            let mut pos = 0;
+            let _ = next_line(&enc, &mut pos).unwrap();
+            let body = &enc[pos..];
+            let (ref_data, ref_end) = reference_decode_body_scalar(body).unwrap();
+
+            let mut fast_out = Vec::with_capacity(64);
+            let (fast_end, fast_crc) = decode_yenc_body_fast(body, &mut fast_out).unwrap();
+            assert_eq!(fast_out, ref_data);
+            assert_eq!(fast_end.map(|s| s.to_vec()), ref_end);
+            assert_eq!(fast_crc, expected_crc);
+
+            let mut swar_out = Vec::with_capacity(64);
+            let (swar_end, swar_crc) = decode_yenc_body_swar(body, &mut swar_out).unwrap();
+            assert_eq!(swar_out, ref_data);
+            assert_eq!(swar_end.map(|s| s.to_vec()), ref_end);
+            assert_eq!(swar_crc, expected_crc);
         }
     }
 }
