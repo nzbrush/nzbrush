@@ -1,0 +1,378 @@
+use crate::protocol::{NntpError, NntpResult};
+use base64::Engine;
+use nzbrush_core::config::{IpVersion, ProxyConfig};
+use std::net::{IpAddr, SocketAddr};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{lookup_host, TcpStream};
+use url::Url;
+
+/// Check whether `host` matches any entry in `no_proxy`.
+pub fn is_no_proxy(host: &str, no_proxy: &[String]) -> bool {
+    let h = host.to_ascii_lowercase();
+    for entry in no_proxy {
+        let p = entry.trim().to_ascii_lowercase();
+        if p.is_empty() {
+            continue;
+        }
+        if p == "*" || h == p {
+            return true;
+        }
+        if let Some(suffix) = p.strip_prefix('.') {
+            if h == suffix || h.ends_with(&format!(".{suffix}")) {
+                return true;
+            }
+        } else if h.ends_with(&format!(".{p}")) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Establish a TCP connection to `target_host:target_port`, routing strictly through
+/// SOCKS5 or HTTP CONNECT when configured. NEVER silently falls back to direct
+/// connection if a configured proxy fails.
+pub async fn connect_tcp_with_proxy(
+    target_host: &str,
+    target_port: u16,
+    ip_version: IpVersion,
+    proxy: &ProxyConfig,
+    timeout: Duration,
+) -> NntpResult<TcpStream> {
+    let bypassed = is_no_proxy(target_host, &proxy.no_proxy);
+
+    if !bypassed {
+        if let Some(ref socks_url) = proxy.socks5_url {
+            if !socks_url.trim().is_empty() {
+                return tokio::time::timeout(
+                    timeout,
+                    connect_via_socks5(socks_url, target_host, target_port),
+                )
+                .await
+                .map_err(|_| NntpError::Timeout)?;
+            }
+        }
+
+        if proxy.nntp_over_http_connect {
+            let http_proxy = proxy
+                .https_proxy
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| proxy.http_proxy.as_deref().filter(|s| !s.trim().is_empty()));
+            if let Some(proxy_url) = http_proxy {
+                return tokio::time::timeout(
+                    timeout,
+                    connect_via_http_connect(proxy_url, target_host, target_port),
+                )
+                .await
+                .map_err(|_| NntpError::Timeout)?;
+            }
+        }
+    }
+
+    // Direct TCP connect with optional IPv4/IPv6 filtering
+    tokio::time::timeout(
+        timeout,
+        connect_direct(target_host, target_port, ip_version),
+    )
+    .await
+    .map_err(|_| NntpError::Timeout)?
+}
+
+async fn connect_direct(host: &str, port: u16, ip_version: IpVersion) -> NntpResult<TcpStream> {
+    let addrs: Vec<SocketAddr> = lookup_host((host, port))
+        .await
+        .map_err(|e| NntpError::ConnectFailed(format!("DNS resolve failed for {host}:{port}: {e}")))?
+        .filter(|addr| match ip_version {
+            IpVersion::Auto => true,
+            IpVersion::V4Only => addr.is_ipv4(),
+            IpVersion::V6Only => addr.is_ipv6(),
+        })
+        .collect();
+
+    if addrs.is_empty() {
+        return Err(NntpError::ConnectFailed(format!(
+            "No matching IP addresses for {host}:{port} ({ip_version:?})"
+        )));
+    }
+
+    let mut last_err = None;
+    for addr in addrs {
+        match TcpStream::connect(addr).await {
+            Ok(stream) => {
+                let _ = stream.set_nodelay(true);
+                return Ok(stream);
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(NntpError::ConnectFailed(format!(
+        "Failed connecting to {host}:{port}: {}",
+        last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "unknown".into())
+    )))
+}
+
+/// RFC 1928 + RFC 1929 SOCKS5 client with remote DNS resolution (ATYP=0x03 for hostnames).
+async fn connect_via_socks5(
+    proxy_url: &str,
+    target_host: &str,
+    target_port: u16,
+) -> NntpResult<TcpStream> {
+    let parsed = Url::parse(proxy_url)
+        .map_err(|e| NntpError::Proxy(format!("Invalid SOCKS5 URL '{proxy_url}': {e}")))?;
+    let proxy_host = parsed
+        .host_str()
+        .ok_or_else(|| NntpError::Proxy("SOCKS5 URL missing host".into()))?;
+    let proxy_port = parsed.port().unwrap_or(1080);
+
+    let mut stream = TcpStream::connect((proxy_host, proxy_port))
+        .await
+        .map_err(|e| {
+            NntpError::Proxy(format!(
+                "Cannot connect to SOCKS5 proxy {proxy_host}:{proxy_port}: {e}"
+            ))
+        })?;
+    let _ = stream.set_nodelay(true);
+
+    let has_auth = !parsed.username().is_empty() || parsed.password().is_some();
+    if has_auth {
+        // Offer no-auth (0x00) and username/password (0x02)
+        stream
+            .write_all(&[0x05, 0x02, 0x00, 0x02])
+            .await
+            .map_err(|e| NntpError::Proxy(format!("SOCKS5 greeting write failed: {e}")))?;
+    } else {
+        stream
+            .write_all(&[0x05, 0x01, 0x00])
+            .await
+            .map_err(|e| NntpError::Proxy(format!("SOCKS5 greeting write failed: {e}")))?;
+    }
+
+    let mut method_resp = [0u8; 2];
+    stream
+        .read_exact(&mut method_resp)
+        .await
+        .map_err(|e| NntpError::Proxy(format!("SOCKS5 method response failed: {e}")))?;
+    if method_resp[0] != 0x05 {
+        return Err(NntpError::Proxy("Invalid SOCKS5 version from proxy".into()));
+    }
+    match method_resp[1] {
+        0x00 => {} // No authentication required
+        0x02 => {
+            // RFC 1929 username/password subnegotiation
+            let user = percent_decode(parsed.username());
+            let pass = percent_decode(parsed.password().unwrap_or(""));
+            if user.len() > 255 || pass.len() > 255 {
+                return Err(NntpError::Proxy(
+                    "SOCKS5 username/password exceeds 255 bytes".into(),
+                ));
+            }
+            let mut auth_req = Vec::with_capacity(3 + user.len() + pass.len());
+            auth_req.push(0x01);
+            auth_req.push(user.len() as u8);
+            auth_req.extend_from_slice(user.as_bytes());
+            auth_req.push(pass.len() as u8);
+            auth_req.extend_from_slice(pass.as_bytes());
+            stream
+                .write_all(&auth_req)
+                .await
+                .map_err(|e| NntpError::Proxy(format!("SOCKS5 auth write failed: {e}")))?;
+            let mut auth_resp = [0u8; 2];
+            stream
+                .read_exact(&mut auth_resp)
+                .await
+                .map_err(|e| NntpError::Proxy(format!("SOCKS5 auth read failed: {e}")))?;
+            if auth_resp[1] != 0x00 {
+                return Err(NntpError::Proxy(format!(
+                    "SOCKS5 authentication rejected (status {})",
+                    auth_resp[1]
+                )));
+            }
+        }
+        0xFF => {
+            return Err(NntpError::Proxy(
+                "SOCKS5 proxy rejected all offered authentication methods".into(),
+            ));
+        }
+        other => {
+            return Err(NntpError::Proxy(format!(
+                "Unsupported SOCKS5 auth method: 0x{other:02x}"
+            )));
+        }
+    }
+
+    // Build CONNECT request: always send domain names as ATYP=0x03 so proxy resolves DNS remotely!
+    let mut req = Vec::with_capacity(7 + target_host.len());
+    req.extend_from_slice(&[0x05, 0x01, 0x00]); // VER=5, CMD=CONNECT, RSV=0
+    if let Ok(ip) = target_host.parse::<IpAddr>() {
+        match ip {
+            IpAddr::V4(v4) => {
+                req.push(0x01);
+                req.extend_from_slice(&v4.octets());
+            }
+            IpAddr::V6(v6) => {
+                req.push(0x04);
+                req.extend_from_slice(&v6.octets());
+            }
+        }
+    } else {
+        if target_host.len() > 255 {
+            return Err(NntpError::Proxy("Target hostname exceeds 255 bytes".into()));
+        }
+        req.push(0x03); // Domain name (remote DNS resolution)
+        req.push(target_host.len() as u8);
+        req.extend_from_slice(target_host.as_bytes());
+    }
+    req.extend_from_slice(&target_port.to_be_bytes());
+
+    stream
+        .write_all(&req)
+        .await
+        .map_err(|e| NntpError::Proxy(format!("SOCKS5 CONNECT write failed: {e}")))?;
+
+    let mut hdr = [0u8; 4];
+    stream
+        .read_exact(&mut hdr)
+        .await
+        .map_err(|e| NntpError::Proxy(format!("SOCKS5 CONNECT response read failed: {e}")))?;
+    if hdr[0] != 0x05 {
+        return Err(NntpError::Proxy("Invalid SOCKS5 reply version".into()));
+    }
+    if hdr[1] != 0x00 {
+        return Err(NntpError::Proxy(format!(
+            "SOCKS5 CONNECT failed with reply code 0x{:02x}",
+            hdr[1]
+        )));
+    }
+
+    // Consume BND.ADDR + BND.PORT
+    match hdr[3] {
+        0x01 => {
+            let mut skip = [0u8; 6];
+            stream
+                .read_exact(&mut skip)
+                .await
+                .map_err(|e| NntpError::Proxy(format!("SOCKS5 reply read error: {e}")))?;
+        }
+        0x03 => {
+            let mut len = [0u8; 1];
+            stream
+                .read_exact(&mut len)
+                .await
+                .map_err(|e| NntpError::Proxy(format!("SOCKS5 reply read error: {e}")))?;
+            let mut skip = vec![0u8; len[0] as usize + 2];
+            stream
+                .read_exact(&mut skip)
+                .await
+                .map_err(|e| NntpError::Proxy(format!("SOCKS5 reply read error: {e}")))?;
+        }
+        0x04 => {
+            let mut skip = [0u8; 18];
+            stream
+                .read_exact(&mut skip)
+                .await
+                .map_err(|e| NntpError::Proxy(format!("SOCKS5 reply read error: {e}")))?;
+        }
+        other => {
+            return Err(NntpError::Proxy(format!(
+                "Invalid SOCKS5 reply ATYP 0x{other:02x}"
+            )));
+        }
+    }
+
+    Ok(stream)
+}
+
+/// HTTP CONNECT forward proxy tunnel.
+async fn connect_via_http_connect(
+    proxy_url: &str,
+    target_host: &str,
+    target_port: u16,
+) -> NntpResult<TcpStream> {
+    let parsed = Url::parse(proxy_url)
+        .map_err(|e| NntpError::Proxy(format!("Invalid HTTP proxy URL '{proxy_url}': {e}")))?;
+    let proxy_host = parsed
+        .host_str()
+        .ok_or_else(|| NntpError::Proxy("HTTP proxy URL missing host".into()))?;
+    let proxy_port = parsed.port().unwrap_or(8080);
+
+    let mut stream = TcpStream::connect((proxy_host, proxy_port))
+        .await
+        .map_err(|e| {
+            NntpError::Proxy(format!(
+                "Cannot connect to HTTP proxy {proxy_host}:{proxy_port}: {e}"
+            ))
+        })?;
+    let _ = stream.set_nodelay(true);
+
+    let authority = format!("{target_host}:{target_port}");
+    let mut req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        let user = percent_decode(parsed.username());
+        let pass = percent_decode(parsed.password().unwrap_or(""));
+        let token = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
+        req.push_str(&format!("Proxy-Authorization: Basic {token}\r\n"));
+    }
+    req.push_str("\r\n");
+
+    stream
+        .write_all(req.as_bytes())
+        .await
+        .map_err(|e| NntpError::Proxy(format!("HTTP CONNECT write failed: {e}")))?;
+
+    // Read response headers until `\r\n\r\n`
+    let mut resp = Vec::with_capacity(512);
+    let mut byte = [0u8; 1];
+    while resp.len() < 16384 {
+        let n = stream
+            .read(&mut byte)
+            .await
+            .map_err(|e| NntpError::Proxy(format!("HTTP CONNECT read failed: {e}")))?;
+        if n == 0 {
+            return Err(NntpError::Proxy(
+                "HTTP proxy closed connection during CONNECT".into(),
+            ));
+        }
+        resp.push(byte[0]);
+        if resp.ends_with(b"\r\n\r\n") {
+            break;
+        }
+    }
+
+    let resp_str = String::from_utf8_lossy(&resp);
+    let status_line = resp_str.lines().next().unwrap_or("");
+    let code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    if code != 200 {
+        return Err(NntpError::Proxy(format!(
+            "HTTP CONNECT rejected: {status_line}"
+        )));
+    }
+
+    Ok(stream)
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(b) = u8::from_str_radix(hex_str, 16) {
+                    out.push(b);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
