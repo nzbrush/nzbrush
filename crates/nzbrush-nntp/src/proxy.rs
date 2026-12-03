@@ -29,9 +29,25 @@ pub fn is_no_proxy(host: &str, no_proxy: &[String]) -> bool {
     false
 }
 
+/// Returns `true` if `proxy_url` uses a supported SOCKS scheme (`socks4`, `socks4a`, `socks5`, `socks5h`).
+pub fn is_socks_proxy_url(proxy_url: &str) -> bool {
+    Url::parse(proxy_url.trim())
+        .map(|u| {
+            matches!(
+                u.scheme().to_ascii_lowercase().as_str(),
+                "socks4" | "socks4a" | "socks5" | "socks5h"
+            )
+        })
+        .unwrap_or(false)
+}
+
 /// Establish a TCP connection to `target_host:target_port`, routing strictly through
 /// SOCKS5 or HTTP CONNECT when configured. NEVER silently falls back to direct
 /// connection if a configured proxy fails.
+///
+/// `socks5_url` only routes NNTP when its scheme is `socks4`, `socks4a`, `socks5`, or `socks5h`
+/// (never `http://` or `https://`). `http_proxy`/`https_proxy` only route NNTP when
+/// `proxy.nntp_over_http_connect` is explicitly enabled (`false` by default).
 pub async fn connect_tcp_with_proxy(
     target_host: &str,
     target_port: u16,
@@ -43,10 +59,11 @@ pub async fn connect_tcp_with_proxy(
 
     if !bypassed {
         if let Some(ref socks_url) = proxy.socks5_url {
-            if !socks_url.trim().is_empty() {
+            let trimmed = socks_url.trim();
+            if !trimmed.is_empty() && is_socks_proxy_url(trimmed) {
                 return tokio::time::timeout(
                     timeout,
-                    connect_via_socks5(socks_url, target_host, target_port),
+                    connect_via_socks5(trimmed, target_host, target_port),
                 )
                 .await
                 .map_err(|_| NntpError::Timeout)?;
@@ -122,6 +139,12 @@ async fn connect_via_socks5(
 ) -> NntpResult<TcpStream> {
     let parsed = Url::parse(proxy_url)
         .map_err(|e| NntpError::Proxy(format!("Invalid SOCKS5 URL '{proxy_url}': {e}")))?;
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    if !matches!(scheme.as_str(), "socks4" | "socks4a" | "socks5" | "socks5h") {
+        return Err(NntpError::Proxy(format!(
+            "Unsupported SOCKS proxy scheme '{scheme}' for NNTP"
+        )));
+    }
     let proxy_host = parsed
         .host_str()
         .ok_or_else(|| NntpError::Proxy("SOCKS5 URL missing host".into()))?;
@@ -375,4 +398,49 @@ fn percent_decode(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn socks_scheme_guard_accepts_only_socks_schemes() {
+        assert!(is_socks_proxy_url("socks5://127.0.0.1:1080"));
+        assert!(is_socks_proxy_url("socks5h://user:pass@127.0.0.1:1080"));
+        assert!(is_socks_proxy_url("socks4://127.0.0.1:1080"));
+        assert!(is_socks_proxy_url("socks4a://127.0.0.1:1080"));
+        assert!(is_socks_proxy_url("SOCKS5://127.0.0.1:1080"));
+        assert!(!is_socks_proxy_url("http://127.0.0.1:8080"));
+        assert!(!is_socks_proxy_url("https://127.0.0.1:8443"));
+        assert!(!is_socks_proxy_url("not-a-url"));
+    }
+
+    #[tokio::test]
+    async fn nntp_ignores_http_scheme_in_socks5_url_and_http_proxy_by_default() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_port = listener.local_addr().unwrap().port();
+        let accept_task = tokio::spawn(async move { listener.accept().await.is_ok() });
+
+        let proxy = ProxyConfig {
+            socks5_url: Some("http://127.0.0.1:1".into()),
+            http_proxy: Some("http://127.0.0.1:1".into()),
+            https_proxy: Some("https://127.0.0.1:1".into()),
+            no_proxy: Vec::new(),
+            nntp_over_http_connect: false,
+        };
+
+        let stream = connect_tcp_with_proxy(
+            "127.0.0.1",
+            target_port,
+            IpVersion::V4Only,
+            &proxy,
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("NNTP must connect directly when only HTTP proxy schemes are configured");
+        drop(stream);
+        assert!(accept_task.await.unwrap());
+    }
 }

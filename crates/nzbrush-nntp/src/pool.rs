@@ -27,6 +27,67 @@ pub struct FetchWorkItem {
     pub expected_bytes: usize,
 }
 
+/// A dynamically fed article fetch request for [`ProviderPool::fetch_stream_dynamic`],
+/// allowing a single job-level stream to span multiple files and optional per-file newsgroups.
+#[derive(Debug, Clone)]
+pub struct DynamicWorkItem {
+    pub item: FetchWorkItem,
+    pub group: Option<String>,
+}
+
+/// Fine-grained stop controls for streaming article fetches.
+///
+/// - `stop_sending`: immediately prevents workers from dequeuing or writing any new `BODY`
+///   commands, while allowing commands already in flight on a socket to finish reading and emit
+///   their results cleanly (so zero articles are lost or re-requested on resume).
+/// - `abort_reads`: immediately aborts even in-flight socket reads (used for hard cancellation,
+///   job deletion, or shutdown timeout escalation).
+#[derive(Debug, Clone)]
+pub struct StreamControl {
+    pub stop_sending: Arc<AtomicBool>,
+    pub abort_reads: Arc<AtomicBool>,
+    pub notify: Arc<Notify>,
+}
+
+impl Default for StreamControl {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StreamControl {
+    pub fn new() -> Self {
+        Self {
+            stop_sending: Arc::new(AtomicBool::new(false)),
+            abort_reads: Arc::new(AtomicBool::new(false)),
+            notify: Arc::new(Notify::new()),
+        }
+    }
+
+    /// Immediately stop issuing new `BODY` commands while letting already-sent commands drain.
+    pub fn request_stop_sending(&self) {
+        self.stop_sending.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    /// Immediately abort both sending and in-flight reads.
+    pub fn request_abort(&self) {
+        self.stop_sending.store(true, Ordering::SeqCst);
+        self.abort_reads.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    #[inline]
+    pub fn is_stop_sending(&self) -> bool {
+        self.stop_sending.load(Ordering::SeqCst) || self.abort_reads.load(Ordering::SeqCst)
+    }
+
+    #[inline]
+    pub fn is_abort_reads(&self) -> bool {
+        self.abort_reads.load(Ordering::SeqCst)
+    }
+}
+
 /// Outcome emitted for a single article from [`ProviderPool::fetch_stream`].
 #[derive(Debug)]
 pub struct FetchWorkResult {
@@ -576,7 +637,7 @@ impl ProviderPool {
         let mut results: Vec<SlotResult> = (0..n).map(|_| None).collect();
         let mut required_failure: Option<RequiredServerFailure> = None;
         let mut quota_alerts: Vec<String> = Vec::new();
-        let max_tries = self.max_art_tries.load(Ordering::Relaxed);
+        let max_tries = self.max_art_tries.load(Ordering::Relaxed).max(1);
 
         let prio_groups = self.priority_groups(post_date);
         if prio_groups.is_empty() {
@@ -1015,6 +1076,952 @@ impl ProviderPool {
         }
 
         summary
+    }
+
+    /// Dynamically stream articles from `work_rx` across priority-grouped providers using
+    /// per-connection sliding-window pipelining and fine-grained [`StreamControl`].
+    ///
+    /// Unlike [`Self::fetch_stream`], this API supports job-level multi-file streaming:
+    /// - New articles can be fed continuously across file boundaries without draining connections.
+    /// - Failed articles (e.g., `430`) fail over immediately to lower-priority fill groups
+    ///   without waiting for the entire stream to drain.
+    /// - When `control.request_stop_sending()` is triggered, workers IMMEDIATELY stop dequeuing
+    ///   or writing any new `BODY` commands while cleanly draining replies for commands already
+    ///   in flight on each socket so zero articles are lost or re-requested on resume.
+    pub async fn fetch_stream_dynamic(
+        self: &Arc<Self>,
+        mut work_rx: mpsc::Receiver<DynamicWorkItem>,
+        options: FetchStreamOptions,
+        result_tx: mpsc::Sender<FetchWorkResult>,
+        control: StreamControl,
+    ) -> FetchStreamSummary {
+        let mut summary = FetchStreamSummary::default();
+        if control.is_stop_sending() {
+            while let Ok(w) = work_rx.try_recv() {
+                summary.cancelled_items.push(w.item);
+            }
+            return summary;
+        }
+
+        let prio_groups: Vec<Vec<Arc<ProviderRuntime>>> = self
+            .priority_groups(options.post_date)
+            .into_iter()
+            .map(|grp| {
+                grp.into_iter()
+                    .filter(|p| !options.excluded_servers.contains(&p.config.lock().name))
+                    .collect::<Vec<_>>()
+            })
+            .filter(|grp| !grp.is_empty())
+            .collect();
+
+        if prio_groups.is_empty() {
+            let err = NntpError::ConnectFailed("No enabled/available NNTP servers".into());
+            while let Some(w) = work_rx.recv().await {
+                if control.is_stop_sending() {
+                    summary.cancelled_items.push(w.item);
+                    continue;
+                }
+                let _ = result_tx
+                    .send(FetchWorkResult {
+                        id: w.item.id,
+                        message_id: w.item.message_id,
+                        provider_id: String::new(),
+                        outcome: Err(err.clone()),
+                        wire_bytes: 0,
+                    })
+                    .await;
+            }
+            return summary;
+        }
+
+        let max_tries = self.max_art_tries.load(Ordering::Relaxed).max(1);
+        let internal_stop = Arc::new(AtomicBool::new(false));
+        let num_groups = prio_groups.len();
+        let group_sizes: Vec<usize> = prio_groups.iter().map(|g| g.len()).collect();
+
+        let group_states: Vec<Arc<Mutex<DynamicGroupState>>> = group_sizes
+            .iter()
+            .map(|&n_prov| {
+                Arc::new(Mutex::new(DynamicGroupState {
+                    queue: VecDeque::new(),
+                    in_flight_total: 0,
+                    input_closed: false,
+                    alive_providers: vec![true; n_prov],
+                    cancelled_out: Vec::new(),
+                    required_failure: None,
+                    quota_alerts: Vec::new(),
+                }))
+            })
+            .collect();
+        let group_notifies: Vec<Arc<Notify>> =
+            (0..num_groups).map(|_| Arc::new(Notify::new())).collect();
+
+        // Feeder forwards dynamically pushed items into priority group 0.
+        let feeder_handle = tokio::spawn({
+            let g0_state = Arc::clone(&group_states[0]);
+            let g0_notify = Arc::clone(&group_notifies[0]);
+            let g0_provs = group_sizes[0];
+            let default_group = options.group.clone();
+            let control = control.clone();
+            let internal_stop = Arc::clone(&internal_stop);
+            async move {
+                loop {
+                    let next_item = tokio::select! {
+                        biased;
+                        _ = wait_dynamic_stop_sending(&control, &internal_stop) => None,
+                        w = work_rx.recv() => w,
+                    };
+                    let Some(w) = next_item else {
+                        break;
+                    };
+                    if is_dynamic_stop_sending(&control, &internal_stop) {
+                        g0_state.lock().cancelled_out.push(w.item);
+                        break;
+                    }
+                    let q = DynamicQueuedItem {
+                        item: w.item,
+                        group: w.group.or_else(|| default_group.clone()),
+                        attempts_by_provider: vec![0; g0_provs],
+                        done_providers: vec![false; g0_provs],
+                        last_error: None,
+                    };
+                    g0_state.lock().queue.push_back(q);
+                    g0_notify.notify_waiters();
+                }
+                {
+                    let mut st = g0_state.lock();
+                    while let Ok(w) = work_rx.try_recv() {
+                        st.cancelled_out.push(w.item);
+                    }
+                    st.input_closed = true;
+                }
+                g0_notify.notify_waiters();
+            }
+        });
+
+        let mut group_handles = Vec::with_capacity(num_groups);
+        for (g_idx, prio_group) in prio_groups.into_iter().enumerate() {
+            let pool = Arc::clone(self);
+            let shared = Arc::clone(&group_states[g_idx]);
+            let work_notify = Arc::clone(&group_notifies[g_idx]);
+            let next_group = if g_idx + 1 < num_groups {
+                Some((
+                    Arc::clone(&group_states[g_idx + 1]),
+                    Arc::clone(&group_notifies[g_idx + 1]),
+                    group_sizes[g_idx + 1],
+                ))
+            } else {
+                None
+            };
+            let result_tx = result_tx.clone();
+            let control = control.clone();
+            let internal_stop = Arc::clone(&internal_stop);
+            let max_connections = options.max_connections;
+
+            group_handles.push(tokio::spawn(async move {
+                // For fill groups (g_idx > 0), wait lazily until at least one item actually
+                // fails over before spawning any worker tasks.
+                if g_idx > 0 {
+                    loop {
+                        let notified = work_notify.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        {
+                            let st = shared.lock();
+                            if !st.queue.is_empty() {
+                                break;
+                            }
+                            if st.input_closed || is_dynamic_stop_sending(&control, &internal_stop) {
+                                if let Some((ref next_st, ref next_notify, _)) = next_group {
+                                    next_st.lock().input_closed = true;
+                                    next_notify.notify_waiters();
+                                }
+                                return;
+                            }
+                        }
+                        tokio::select! {
+                            biased;
+                            _ = wait_dynamic_stop_sending(&control, &internal_stop) => {
+                                if let Some((ref next_st, ref next_notify, _)) = next_group {
+                                    next_st.lock().input_closed = true;
+                                    next_notify.notify_waiters();
+                                }
+                                return;
+                            }
+                            _ = notified => {}
+                        }
+                    }
+                }
+
+                let mut worker_handles = Vec::new();
+                let mut spawned_total = 0usize;
+                for (p_idx, provider) in prio_group.into_iter().enumerate() {
+                    let mut conns = provider.config.lock().connections.max(1);
+                    if max_connections > 0 {
+                        let budget = max_connections.saturating_sub(spawned_total);
+                        if budget == 0 {
+                            break;
+                        }
+                        conns = conns.min(budget);
+                    }
+                    spawned_total += conns;
+
+                    for _ in 0..conns {
+                        let pool = Arc::clone(&pool);
+                        let provider = Arc::clone(&provider);
+                        let shared = Arc::clone(&shared);
+                        let work_notify = Arc::clone(&work_notify);
+                        let next_group = next_group.clone();
+                        let result_tx = result_tx.clone();
+                        let control = control.clone();
+                        let internal_stop = Arc::clone(&internal_stop);
+                        worker_handles.push(tokio::spawn(async move {
+                            pool.run_dynamic_stream_worker(
+                                provider,
+                                p_idx,
+                                max_tries,
+                                shared,
+                                work_notify,
+                                next_group,
+                                result_tx,
+                                control,
+                                internal_stop,
+                            )
+                            .await;
+                        }));
+                    }
+                }
+
+                for h in worker_handles {
+                    let _ = h.await;
+                }
+
+                if let Some((ref next_st, ref next_notify, _)) = next_group {
+                    next_st.lock().input_closed = true;
+                    next_notify.notify_waiters();
+                }
+            }));
+        }
+
+        let _ = feeder_handle.await;
+        for h in group_handles {
+            let _ = h.await;
+        }
+
+        for g_state in group_states {
+            let mut st = g_state.lock();
+            for qa in st.quota_alerts.drain(..) {
+                if !summary.quota_alerts.contains(&qa) {
+                    summary.quota_alerts.push(qa);
+                }
+            }
+            if summary.required_failure.is_none() {
+                summary.required_failure = st.required_failure.take();
+            }
+            summary.cancelled_items.append(&mut st.cancelled_out);
+            summary
+                .cancelled_items
+                .extend(st.queue.drain(..).map(|q| q.item));
+        }
+
+        summary
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_dynamic_stream_worker(
+        &self,
+        provider: Arc<ProviderRuntime>,
+        p_idx: usize,
+        max_tries: usize,
+        shared: Arc<Mutex<DynamicGroupState>>,
+        work_notify: Arc<Notify>,
+        next_group: Option<NextDynamicGroup>,
+        result_tx: mpsc::Sender<FetchWorkResult>,
+        control: StreamControl,
+        internal_stop: Arc<AtomicBool>,
+    ) {
+        let (srv_name, is_required, is_optional, send_group) = {
+            let c = provider.config.lock();
+            (c.name.clone(), c.required, c.optional, c.send_group)
+        };
+        let depth = self.pipeline_depth_for(&provider).max(1);
+
+        let mut permit: Option<tokio::sync::OwnedSemaphorePermit> = None;
+        let mut conn: Option<NntpConnection> = None;
+        let mut active_group: Option<String> = None;
+        let mut local_in_flight: VecDeque<DynamicQueuedItem> = VecDeque::with_capacity(depth);
+        let mut to_send: Vec<DynamicQueuedItem> = Vec::with_capacity(depth);
+        let mut terminal_errors: Vec<TerminalErrorEntry> = Vec::new();
+
+        loop {
+            if is_dynamic_abort_reads(&control, &internal_stop) {
+                break;
+            }
+
+            // Step 1: Fill the sliding window ONLY when `stop_sending` is NOT set.
+            if !is_dynamic_stop_sending(&control, &internal_stop) {
+                while local_in_flight.len() + to_send.len() < depth {
+                    if is_dynamic_stop_sending(&control, &internal_stop) {
+                        break;
+                    }
+                    if local_in_flight.is_empty() && to_send.is_empty() {
+                        match pop_or_wait_dynamic_work(
+                            &shared,
+                            p_idx,
+                            &work_notify,
+                            &control,
+                            &internal_stop,
+                        )
+                        .await
+                        {
+                            Some(mut q) => {
+                                q.attempts_by_provider[p_idx] += 1;
+                                if q.attempts_by_provider[p_idx] > 1 {
+                                    self.total_retries.fetch_add(1, Ordering::Relaxed);
+                                }
+                                to_send.push(q);
+                            }
+                            None => break,
+                        }
+                    } else {
+                        let req_group = if send_group {
+                            active_group
+                                .as_deref()
+                                .or_else(|| to_send.first().and_then(|q| q.group.as_deref()))
+                        } else {
+                            None
+                        };
+                        match try_pop_dynamic_work(&shared, p_idx, req_group) {
+                            Some(mut q) => {
+                                q.attempts_by_provider[p_idx] += 1;
+                                if q.attempts_by_provider[p_idx] > 1 {
+                                    self.total_retries.fetch_add(1, Ordering::Relaxed);
+                                }
+                                to_send.push(q);
+                            }
+                            None => break,
+                        }
+                    }
+                }
+            }
+
+            // If `stop_sending` flipped while popping, NEVER send `to_send`: return them immediately!
+            if is_dynamic_stop_sending(&control, &internal_stop) && !to_send.is_empty() {
+                let mut st = shared.lock();
+                st.in_flight_total = st.in_flight_total.saturating_sub(to_send.len());
+                for q in to_send.drain(..) {
+                    st.cancelled_out.push(q.item);
+                }
+                work_notify.notify_waiters();
+            }
+
+            if local_in_flight.is_empty() && to_send.is_empty() {
+                break;
+            }
+
+            // Step 2: Acquire permit lazily, connect lazily, and send `to_send` ONLY if not stopped.
+            if !to_send.is_empty() {
+                if permit.is_none() {
+                    let acq = tokio::select! {
+                        biased;
+                        _ = wait_dynamic_stop_sending(&control, &internal_stop) => None,
+                        p = provider.permits.clone().acquire_owned() => p.ok(),
+                    };
+                    match acq {
+                        Some(p) => permit = Some(p),
+                        None => {
+                            let mut st = shared.lock();
+                            st.in_flight_total = st.in_flight_total.saturating_sub(to_send.len());
+                            for q in to_send.drain(..) {
+                                st.cancelled_out.push(q.item);
+                            }
+                            work_notify.notify_waiters();
+                            if local_in_flight.is_empty() {
+                                break;
+                            }
+                            continue;
+                        }
+                    }
+                }
+
+                if is_dynamic_stop_sending(&control, &internal_stop) {
+                    let mut st = shared.lock();
+                    st.in_flight_total = st.in_flight_total.saturating_sub(to_send.len());
+                    for q in to_send.drain(..) {
+                        st.cancelled_out.push(q.item);
+                    }
+                    work_notify.notify_waiters();
+                    if local_in_flight.is_empty() {
+                        break;
+                    }
+                    continue;
+                }
+
+                if conn.is_none() {
+                    let connect_res = tokio::select! {
+                        biased;
+                        _ = wait_dynamic_stop_sending(&control, &internal_stop) => None,
+                        res = self.checkout_conn(&provider) => Some(res),
+                    };
+                    match connect_res {
+                        None => {
+                            let mut st = shared.lock();
+                            st.in_flight_total = st.in_flight_total.saturating_sub(to_send.len());
+                            for q in to_send.drain(..) {
+                                st.cancelled_out.push(q.item);
+                            }
+                            work_notify.notify_waiters();
+                            break;
+                        }
+                        Some(Ok(c)) => {
+                            active_group = None;
+                            conn = Some(c);
+                        }
+                        Some(Err(e)) => {
+                            if is_dynamic_stop_sending(&control, &internal_stop) {
+                                break;
+                            }
+                            let need_backoff = e.is_transient_reconnectable();
+                            let should_exit = self.handle_dynamic_conn_error(
+                                &shared,
+                                &next_group,
+                                &provider,
+                                p_idx,
+                                &srv_name,
+                                is_required,
+                                is_optional,
+                                max_tries,
+                                e,
+                                None,
+                                &mut local_in_flight,
+                                &mut to_send,
+                                &work_notify,
+                                &control,
+                                &internal_stop,
+                                &mut terminal_errors,
+                            );
+                            if !emit_terminal_errors(
+                                &mut terminal_errors,
+                                &result_tx,
+                                &control,
+                                &internal_stop,
+                            )
+                            .await
+                            {
+                                break;
+                            }
+                            if should_exit {
+                                break;
+                            }
+                            if need_backoff {
+                                tokio::select! {
+                                    biased;
+                                    _ = wait_dynamic_stop_sending(&control, &internal_stop) => break,
+                                    _ = tokio::time::sleep(TRANSIENT_RETRY_BACKOFF) => {}
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                }
+
+                // Switch newsgroup when `send_group` is enabled and no pipelined replies are pending.
+                if send_group && local_in_flight.is_empty() {
+                    if let Some(target_g) = to_send[0].group.clone() {
+                        if active_group.as_deref() != Some(target_g.as_str()) {
+                            let group_err = if let Some(ref mut c) = conn {
+                                match c.ensure_group(&target_g).await {
+                                    Ok(()) => {
+                                        active_group = Some(target_g);
+                                        None
+                                    }
+                                    Err(e) if e.breaks_connection() => Some(e),
+                                    Err(_) => {
+                                        active_group = Some(target_g);
+                                        None
+                                    }
+                                }
+                            } else {
+                                None
+                            };
+                            if let Some(e) = group_err {
+                                conn = None;
+                                active_group = None;
+                                provider.active_conns.fetch_sub(1, Ordering::Relaxed);
+                                if is_dynamic_stop_sending(&control, &internal_stop) {
+                                    break;
+                                }
+                                let need_backoff = e.is_transient_reconnectable();
+                                let should_exit = self.handle_dynamic_conn_error(
+                                    &shared,
+                                    &next_group,
+                                    &provider,
+                                    p_idx,
+                                    &srv_name,
+                                    is_required,
+                                    is_optional,
+                                    max_tries,
+                                    e,
+                                    None,
+                                    &mut local_in_flight,
+                                    &mut to_send,
+                                    &work_notify,
+                                    &control,
+                                    &internal_stop,
+                                    &mut terminal_errors,
+                                );
+                                if !emit_terminal_errors(
+                                    &mut terminal_errors,
+                                    &result_tx,
+                                    &control,
+                                    &internal_stop,
+                                )
+                                .await
+                                {
+                                    break;
+                                }
+                                if should_exit {
+                                    break;
+                                }
+                                if need_backoff {
+                                    tokio::select! {
+                                        biased;
+                                        _ = wait_dynamic_stop_sending(&control, &internal_stop) => break,
+                                        _ = tokio::time::sleep(TRANSIENT_RETRY_BACKOFF) => {}
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                }
+
+                // Final race-free gate IMMEDIATELY before writing any `BODY` command to the wire.
+                if is_dynamic_stop_sending(&control, &internal_stop) {
+                    let mut st = shared.lock();
+                    st.in_flight_total = st.in_flight_total.saturating_sub(to_send.len());
+                    for q in to_send.drain(..) {
+                        st.cancelled_out.push(q.item);
+                    }
+                    work_notify.notify_waiters();
+                    if local_in_flight.is_empty() {
+                        break;
+                    }
+                    continue;
+                }
+
+                if let Some(ref mut c) = conn {
+                    c.clear_queued_commands();
+                    for q in &to_send {
+                        c.queue_body_command(&q.item.message_id);
+                    }
+                    let flush_res = tokio::select! {
+                        biased;
+                        _ = wait_dynamic_abort_reads(&control, &internal_stop) => None,
+                        res = c.flush_commands() => Some(res),
+                    };
+                    match flush_res {
+                        None => {
+                            conn = None;
+                            provider.active_conns.fetch_sub(1, Ordering::Relaxed);
+                            break;
+                        }
+                        Some(Ok(())) => {
+                            local_in_flight.extend(to_send.drain(..));
+                        }
+                        Some(Err(e)) => {
+                            conn = None;
+                            active_group = None;
+                            provider.active_conns.fetch_sub(1, Ordering::Relaxed);
+                            if is_dynamic_stop_sending(&control, &internal_stop) {
+                                break;
+                            }
+                            let need_backoff = e.is_transient_reconnectable();
+                            let should_exit = self.handle_dynamic_conn_error(
+                                &shared,
+                                &next_group,
+                                &provider,
+                                p_idx,
+                                &srv_name,
+                                is_required,
+                                is_optional,
+                                max_tries,
+                                e,
+                                None,
+                                &mut local_in_flight,
+                                &mut to_send,
+                                &work_notify,
+                                &control,
+                                &internal_stop,
+                                &mut terminal_errors,
+                            );
+                            if !emit_terminal_errors(
+                                &mut terminal_errors,
+                                &result_tx,
+                                &control,
+                                &internal_stop,
+                            )
+                            .await
+                            {
+                                break;
+                            }
+                            if should_exit {
+                                break;
+                            }
+                            if need_backoff {
+                                tokio::select! {
+                                    biased;
+                                    _ = wait_dynamic_stop_sending(&control, &internal_stop) => break,
+                                    _ = tokio::time::sleep(TRANSIENT_RETRY_BACKOFF) => {}
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            if local_in_flight.is_empty() {
+                continue;
+            }
+
+            // Step 3: Read ONE reply from the head of `local_in_flight`.
+            // Note: races ONLY against `abort_reads` (NOT `stop_sending`), so commands already
+            // written to the socket drain cleanly on pause without losing or re-requesting articles!
+            let expected_bytes = local_in_flight.front().unwrap().item.expected_bytes;
+            let c = conn
+                .as_mut()
+                .expect("connection must be active while commands are in flight");
+            let read_res = tokio::select! {
+                biased;
+                _ = wait_dynamic_abort_reads(&control, &internal_stop) => None,
+                res = c.read_body_response(expected_bytes) => Some(res),
+            };
+
+            let Some((outcome, wire_bytes, healthy)) = read_res else {
+                conn = None;
+                provider.active_conns.fetch_sub(1, Ordering::Relaxed);
+                break;
+            };
+
+            let mut current = local_in_flight.pop_front().unwrap();
+            provider.articles_tried.fetch_add(1, Ordering::Relaxed);
+
+            match outcome {
+                Ok(body) => {
+                    let blen = body.len() as u64;
+                    provider.articles_success.fetch_add(1, Ordering::Relaxed);
+                    provider.record_bytes_at(blen, Timestamp::now());
+                    provider.consecutive_failures.store(0, Ordering::Relaxed);
+                    self.total_bytes_downloaded
+                        .fetch_add(blen, Ordering::Relaxed);
+                    self.speed_meter.lock().record(blen);
+
+                    if !is_dynamic_stop_sending(&control, &internal_stop) {
+                        tokio::select! {
+                            biased;
+                            _ = wait_dynamic_stop_sending(&control, &internal_stop) => {}
+                            _ = self.limiter.consume(blen) => {}
+                        }
+                    }
+
+                    {
+                        let mut st = shared.lock();
+                        st.in_flight_total = st.in_flight_total.saturating_sub(1);
+                        if st.input_closed && st.queue.is_empty() && st.in_flight_total == 0 {
+                            work_notify.notify_waiters();
+                        }
+                    }
+
+                    let work_res = FetchWorkResult {
+                        id: current.item.id,
+                        message_id: current.item.message_id,
+                        provider_id: srv_name.clone(),
+                        outcome: Ok(body),
+                        wire_bytes,
+                    };
+                    match result_tx.try_send(work_res) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(work_res)) => {
+                            let sent = tokio::select! {
+                                biased;
+                                _ = wait_dynamic_abort_reads(&control, &internal_stop) => false,
+                                r = result_tx.send(work_res) => r.is_ok(),
+                            };
+                            if !sent {
+                                internal_stop.store(true, Ordering::SeqCst);
+                                control.notify.notify_waiters();
+                                break;
+                            }
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            internal_stop.store(true, Ordering::SeqCst);
+                            control.notify.notify_waiters();
+                            break;
+                        }
+                    }
+                }
+                Err(NntpError::ArticleNotFound) => {
+                    provider.articles_failed.fetch_add(1, Ordering::Relaxed);
+                    provider.consecutive_failures.store(0, Ordering::Relaxed);
+                    {
+                        let mut st = shared.lock();
+                        st.in_flight_total = st.in_flight_total.saturating_sub(1);
+                        if is_dynamic_stop_sending(&control, &internal_stop) {
+                            // Never route to a fill server while paused.
+                            st.cancelled_out.push(current.item);
+                        } else {
+                            current.done_providers[p_idx] = true;
+                            current.last_error =
+                                Some((srv_name.clone(), NntpError::ArticleNotFound));
+                            route_dynamic_after_provider_done(
+                                &mut st,
+                                current,
+                                &next_group,
+                                &mut terminal_errors,
+                            );
+                        }
+                        work_notify.notify_waiters();
+                    }
+                    if !emit_terminal_errors(
+                        &mut terminal_errors,
+                        &result_tx,
+                        &control,
+                        &internal_stop,
+                    )
+                    .await
+                    {
+                        break;
+                    }
+                }
+                Err(e) if healthy => {
+                    provider.articles_failed.fetch_add(1, Ordering::Relaxed);
+                    {
+                        let mut st = shared.lock();
+                        st.in_flight_total = st.in_flight_total.saturating_sub(1);
+                        if is_dynamic_stop_sending(&control, &internal_stop) {
+                            st.cancelled_out.push(current.item);
+                        } else {
+                            current.done_providers[p_idx] = true;
+                            current.last_error = Some((srv_name.clone(), e));
+                            route_dynamic_after_provider_done(
+                                &mut st,
+                                current,
+                                &next_group,
+                                &mut terminal_errors,
+                            );
+                        }
+                        work_notify.notify_waiters();
+                    }
+                    if !emit_terminal_errors(
+                        &mut terminal_errors,
+                        &result_tx,
+                        &control,
+                        &internal_stop,
+                    )
+                    .await
+                    {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    conn = None;
+                    active_group = None;
+                    provider.active_conns.fetch_sub(1, Ordering::Relaxed);
+                    provider.articles_failed.fetch_add(1, Ordering::Relaxed);
+                    if is_dynamic_stop_sending(&control, &internal_stop) {
+                        let mut st = shared.lock();
+                        let count = 1 + local_in_flight.len() + to_send.len();
+                        st.in_flight_total = st.in_flight_total.saturating_sub(count);
+                        st.cancelled_out.push(current.item);
+                        for q in local_in_flight.drain(..) {
+                            st.cancelled_out.push(q.item);
+                        }
+                        for q in to_send.drain(..) {
+                            st.cancelled_out.push(q.item);
+                        }
+                        work_notify.notify_waiters();
+                        break;
+                    }
+                    let need_backoff = matches!(e, NntpError::ServiceUnavailable(_));
+                    let should_exit = self.handle_dynamic_conn_error(
+                        &shared,
+                        &next_group,
+                        &provider,
+                        p_idx,
+                        &srv_name,
+                        is_required,
+                        is_optional,
+                        max_tries,
+                        e,
+                        Some(current),
+                        &mut local_in_flight,
+                        &mut to_send,
+                        &work_notify,
+                        &control,
+                        &internal_stop,
+                        &mut terminal_errors,
+                    );
+                    if !emit_terminal_errors(
+                        &mut terminal_errors,
+                        &result_tx,
+                        &control,
+                        &internal_stop,
+                    )
+                    .await
+                    {
+                        break;
+                    }
+                    if should_exit {
+                        break;
+                    }
+                    if need_backoff {
+                        tokio::select! {
+                            biased;
+                            _ = wait_dynamic_stop_sending(&control, &internal_stop) => break,
+                            _ = tokio::time::sleep(TRANSIENT_RETRY_BACKOFF) => {}
+                        }
+                    }
+                }
+            }
+        }
+
+        // Cleanup: return any unconfirmed items as cancelled and check in healthy idle connections.
+        if !local_in_flight.is_empty() || !to_send.is_empty() {
+            let mut st = shared.lock();
+            let count = local_in_flight.len() + to_send.len();
+            st.in_flight_total = st.in_flight_total.saturating_sub(count);
+            for q in local_in_flight.drain(..) {
+                st.cancelled_out.push(q.item);
+            }
+            for q in to_send.drain(..) {
+                st.cancelled_out.push(q.item);
+            }
+            work_notify.notify_waiters();
+            if conn.is_some() {
+                conn = None;
+                provider.active_conns.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+
+        if let Some(c) = conn {
+            self.checkin_conn(&provider, c);
+        }
+        drop(permit);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_dynamic_conn_error(
+        &self,
+        shared: &Mutex<DynamicGroupState>,
+        next_group: &Option<NextDynamicGroup>,
+        provider: &ProviderRuntime,
+        p_idx: usize,
+        srv_name: &str,
+        is_required: bool,
+        is_optional: bool,
+        max_tries: usize,
+        err: NntpError,
+        failing_head: Option<DynamicQueuedItem>,
+        local_in_flight: &mut VecDeque<DynamicQueuedItem>,
+        to_send: &mut Vec<DynamicQueuedItem>,
+        work_notify: &Notify,
+        control: &StreamControl,
+        internal_stop: &AtomicBool,
+        terminal_errors: &mut Vec<TerminalErrorEntry>,
+    ) -> bool {
+        let mut head = failing_head;
+        if head.is_none() {
+            head = local_in_flight.pop_front();
+        }
+        if head.is_none() && !to_send.is_empty() {
+            head = Some(to_send.remove(0));
+        }
+
+        let mut collateral: Vec<DynamicQueuedItem> =
+            Vec::with_capacity(local_in_flight.len() + to_send.len());
+        collateral.extend(local_in_flight.drain(..));
+        collateral.append(to_send);
+
+        let total_accounted = usize::from(head.is_some()) + collateral.len();
+        let mut st = shared.lock();
+        st.in_flight_total = st.in_flight_total.saturating_sub(total_accounted);
+
+        if err.is_transient_reconnectable() {
+            for mut item in collateral.into_iter().rev() {
+                item.attempts_by_provider[p_idx] =
+                    item.attempts_by_provider[p_idx].saturating_sub(1);
+                st.queue.push_front(item);
+            }
+
+            let mut should_exit = false;
+            if let Some(mut h) = head {
+                if h.attempts_by_provider[p_idx] >= max_tries {
+                    h.done_providers[p_idx] = true;
+                    h.last_error = Some((srv_name.to_string(), err.clone()));
+                    self.record_provider_error(provider, &err, is_optional, &mut st.quota_alerts);
+                    if is_required {
+                        st.required_failure = Some(RequiredServerFailure {
+                            server_name: srv_name.to_string(),
+                            reason: err.to_string(),
+                        });
+                        st.cancelled_out.push(h.item);
+                        internal_stop.store(true, Ordering::SeqCst);
+                        control.notify.notify_waiters();
+                        should_exit = true;
+                    } else {
+                        route_dynamic_after_provider_done(&mut st, h, next_group, terminal_errors);
+                    }
+                } else {
+                    h.last_error = Some((srv_name.to_string(), err));
+                    st.queue.push_front(h);
+                }
+            }
+            work_notify.notify_waiters();
+            return should_exit;
+        }
+
+        self.record_provider_error(provider, &err, is_optional, &mut st.quota_alerts);
+        if is_required {
+            st.required_failure = Some(RequiredServerFailure {
+                server_name: srv_name.to_string(),
+                reason: err.to_string(),
+            });
+            if let Some(h) = head {
+                st.cancelled_out.push(h.item);
+            }
+            for item in collateral {
+                st.cancelled_out.push(item.item);
+            }
+            internal_stop.store(true, Ordering::SeqCst);
+            control.notify.notify_waiters();
+            work_notify.notify_waiters();
+            return true;
+        }
+
+        st.alive_providers[p_idx] = false;
+        if let Some(mut h) = head {
+            h.done_providers[p_idx] = true;
+            h.last_error = Some((srv_name.to_string(), err.clone()));
+            route_dynamic_after_provider_done(&mut st, h, next_group, terminal_errors);
+        }
+        for mut item in collateral {
+            item.done_providers[p_idx] = true;
+            item.last_error = Some((srv_name.to_string(), err.clone()));
+            route_dynamic_after_provider_done(&mut st, item, next_group, terminal_errors);
+        }
+        // Sweep orphaned items in this group's queue whose remaining providers are dead.
+        let mut keep = VecDeque::with_capacity(st.queue.len());
+        while let Some(item) = st.queue.pop_front() {
+            if st.has_untried_alive_provider(&item) {
+                keep.push_back(item);
+            } else {
+                route_dynamic_after_provider_done(&mut st, item, next_group, terminal_errors);
+            }
+        }
+        st.queue = keep;
+        work_notify.notify_waiters();
+        true
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1659,6 +2666,189 @@ async fn pop_or_wait_work(
     }
 }
 
+type NextDynamicGroup = (Arc<Mutex<DynamicGroupState>>, Arc<Notify>, usize);
+type TerminalErrorEntry = (FetchWorkItem, Option<(String, NntpError)>);
+
+struct DynamicQueuedItem {
+    item: FetchWorkItem,
+    group: Option<String>,
+    attempts_by_provider: Vec<usize>,
+    done_providers: Vec<bool>,
+    last_error: Option<(String, NntpError)>,
+}
+
+struct DynamicGroupState {
+    queue: VecDeque<DynamicQueuedItem>,
+    in_flight_total: usize,
+    input_closed: bool,
+    alive_providers: Vec<bool>,
+    cancelled_out: Vec<FetchWorkItem>,
+    required_failure: Option<RequiredServerFailure>,
+    quota_alerts: Vec<String>,
+}
+
+impl DynamicGroupState {
+    fn has_untried_alive_provider(&self, item: &DynamicQueuedItem) -> bool {
+        self.alive_providers
+            .iter()
+            .zip(item.done_providers.iter())
+            .any(|(&alive, &done)| alive && !done)
+    }
+
+    fn pop_for_provider(
+        &mut self,
+        p_idx: usize,
+        required_group: Option<&str>,
+    ) -> Option<DynamicQueuedItem> {
+        if !self.alive_providers[p_idx] || self.required_failure.is_some() {
+            return None;
+        }
+        if let Some(pos) = self.queue.iter().position(|q| {
+            !q.done_providers[p_idx]
+                && required_group
+                    .map(|rg| q.group.as_deref() == Some(rg))
+                    .unwrap_or(true)
+        }) {
+            let item = self.queue.remove(pos)?;
+            self.in_flight_total += 1;
+            Some(item)
+        } else {
+            None
+        }
+    }
+}
+
+#[inline]
+fn is_dynamic_stop_sending(control: &StreamControl, internal_stop: &AtomicBool) -> bool {
+    control.is_stop_sending() || internal_stop.load(Ordering::SeqCst)
+}
+
+#[inline]
+fn is_dynamic_abort_reads(control: &StreamControl, internal_stop: &AtomicBool) -> bool {
+    control.is_abort_reads() || internal_stop.load(Ordering::SeqCst)
+}
+
+async fn wait_dynamic_stop_sending(control: &StreamControl, internal_stop: &AtomicBool) {
+    loop {
+        let notified = control.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if is_dynamic_stop_sending(control, internal_stop) {
+            return;
+        }
+        notified.await;
+    }
+}
+
+async fn wait_dynamic_abort_reads(control: &StreamControl, internal_stop: &AtomicBool) {
+    loop {
+        let notified = control.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if is_dynamic_abort_reads(control, internal_stop) {
+            return;
+        }
+        notified.await;
+    }
+}
+
+fn try_pop_dynamic_work(
+    shared: &Mutex<DynamicGroupState>,
+    p_idx: usize,
+    required_group: Option<&str>,
+) -> Option<DynamicQueuedItem> {
+    shared.lock().pop_for_provider(p_idx, required_group)
+}
+
+async fn pop_or_wait_dynamic_work(
+    shared: &Mutex<DynamicGroupState>,
+    p_idx: usize,
+    work_notify: &Notify,
+    control: &StreamControl,
+    internal_stop: &AtomicBool,
+) -> Option<DynamicQueuedItem> {
+    loop {
+        let notified = work_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        {
+            let mut st = shared.lock();
+            if is_dynamic_stop_sending(control, internal_stop)
+                || st.required_failure.is_some()
+                || !st.alive_providers[p_idx]
+            {
+                return None;
+            }
+            if let Some(item) = st.pop_for_provider(p_idx, None) {
+                return Some(item);
+            }
+            if st.input_closed && st.in_flight_total == 0 {
+                return None;
+            }
+        }
+
+        tokio::select! {
+            biased;
+            _ = wait_dynamic_stop_sending(control, internal_stop) => return None,
+            _ = notified => {}
+        }
+    }
+}
+
+fn route_dynamic_after_provider_done(
+    st: &mut DynamicGroupState,
+    item: DynamicQueuedItem,
+    next_group: &Option<NextDynamicGroup>,
+    terminal_errors: &mut Vec<TerminalErrorEntry>,
+) {
+    if st.has_untried_alive_provider(&item) {
+        st.queue.push_back(item);
+    } else if let Some((ref next_st, ref next_notify, next_len)) = next_group {
+        let forwarded = DynamicQueuedItem {
+            item: item.item,
+            group: item.group,
+            attempts_by_provider: vec![0; *next_len],
+            done_providers: vec![false; *next_len],
+            last_error: item.last_error,
+        };
+        next_st.lock().queue.push_back(forwarded);
+        next_notify.notify_waiters();
+    } else {
+        terminal_errors.push((item.item, item.last_error));
+    }
+}
+
+async fn emit_terminal_errors(
+    terminal_errors: &mut Vec<TerminalErrorEntry>,
+    result_tx: &mpsc::Sender<FetchWorkResult>,
+    control: &StreamControl,
+    internal_stop: &AtomicBool,
+) -> bool {
+    for (item, last_err) in terminal_errors.drain(..) {
+        let (provider_id, err) =
+            last_err.unwrap_or_else(|| (String::new(), NntpError::ArticleNotFound));
+        let work_res = FetchWorkResult {
+            id: item.id,
+            message_id: item.message_id,
+            provider_id,
+            outcome: Err(err),
+            wire_bytes: 0,
+        };
+        let sent = tokio::select! {
+            biased;
+            _ = wait_dynamic_abort_reads(control, internal_stop) => false,
+            r = result_tx.send(work_res) => r.is_ok(),
+        };
+        if !sent {
+            internal_stop.store(true, Ordering::SeqCst);
+            control.notify.notify_waiters();
+            return false;
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1672,6 +2862,7 @@ mod tests {
         StatusOnce { code: u16, msg: String, remaining: Arc<AtomicUsize> },
         StatusAlways { code: u16, msg: String },
         HoldForever,
+        HoldUntil { arrived: Arc<Notify>, release: Arc<Notify> },
     }
 
     struct MockServerState {
@@ -1783,6 +2974,23 @@ mod tests {
                                     // Hold without responding until peer closes socket
                                     tokio::time::sleep(Duration::from_secs(30)).await;
                                     break;
+                                }
+                                MockAction::HoldUntil { arrived, release } => {
+                                    arrived.notify_waiters();
+                                    release.notified().await;
+                                    if let Some(body) = st.bodies.get(&mid) {
+                                        let mut resp = format!("222 0 {mid}\r\n").into_bytes();
+                                        resp.extend_from_slice(&dot_stuff_body(body));
+                                        if write_half.write_all(&resp).await.is_err() {
+                                            break;
+                                        }
+                                        let _ = write_half.flush().await;
+                                    } else {
+                                        let _ = write_half
+                                            .write_all(b"430 No such article\r\n")
+                                            .await;
+                                        let _ = write_half.flush().await;
+                                    }
                                 }
                                 MockAction::StatusOnce {
                                     code,
@@ -2410,6 +3618,180 @@ mod tests {
         assert!(
             total_sent <= 4,
             "cancellation must stop issuing new BODY commands immediately; total_sent={total_sent}"
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_fetch_stream_dynamic_stop_sending_drains_inflight_with_zero_new_commands() {
+        let mut bodies = HashMap::new();
+        let ids: Vec<String> = (0..12).map(|i| format!("<pause{i}@test>")).collect();
+        for (i, mid) in ids.iter().enumerate() {
+            bodies.insert(mid.clone(), format!("pause-body-{i}\r\n").into_bytes());
+        }
+
+        let arrived = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+
+        let mut st = Arc::try_unwrap(MockServerState::new(bodies.clone())).ok().unwrap();
+        st.actions.insert(
+            ids[0].clone(),
+            MockAction::HoldUntil {
+                arrived: Arc::clone(&arrived),
+                release: Arc::clone(&release),
+            },
+        );
+        let st = Arc::new(st);
+        let (port, srv) = spawn_mock_nntp(Arc::clone(&st)).await;
+
+        // 1 connection, pipeline depth 1 -> only ids[0] is in flight when held.
+        let pool = Arc::new(ProviderPool::new(
+            vec![make_server_cfg("pause_srv", port, 0, 1, 1)],
+            ProxyConfig::default(),
+            1,
+            3,
+            0,
+            &[],
+        ));
+
+        let (work_tx, work_rx) = mpsc::channel::<DynamicWorkItem>(16);
+        let (res_tx, mut res_rx) = mpsc::channel::<FetchWorkResult>(16);
+        let control = StreamControl::new();
+
+        for (i, mid) in ids.iter().enumerate() {
+            work_tx
+                .send(DynamicWorkItem {
+                    item: FetchWorkItem {
+                        id: i,
+                        message_id: mid.clone(),
+                        expected_bytes: 0,
+                    },
+                    group: None,
+                })
+                .await
+                .unwrap();
+        }
+        drop(work_tx);
+
+        let stream_task = tokio::spawn({
+            let pool = Arc::clone(&pool);
+            let control = control.clone();
+            async move {
+                pool.fetch_stream_dynamic(
+                    work_rx,
+                    FetchStreamOptions::default(),
+                    res_tx,
+                    control,
+                )
+                .await
+            }
+        });
+
+        // Wait until BODY <pause0@test> has arrived at server and is held in flight.
+        tokio::time::timeout(Duration::from_secs(2), arrived.notified())
+            .await
+            .expect("first BODY command must arrive");
+
+        // Trigger stop_sending (simulating pause_global / pause_job).
+        let sent_before_pause: usize = st.requests_per_id.lock().values().sum();
+        assert_eq!(sent_before_pause, 1);
+        control.request_stop_sending();
+
+        // Release the held reply AFTER stop_sending is active.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        release.notify_waiters();
+
+        let mut received = Vec::new();
+        while let Some(r) = res_rx.recv().await {
+            received.push((r.id, r.outcome.unwrap()));
+        }
+
+        let summary = tokio::time::timeout(Duration::from_secs(2), stream_task)
+            .await
+            .expect("stream must finish cleanly after draining in-flight reply")
+            .unwrap();
+
+        // ZERO new BODY commands issued during pause!
+        let sent_after_pause: usize = st.requests_per_id.lock().values().sum();
+        assert_eq!(
+            sent_after_pause, sent_before_pause,
+            "zero new BODY commands may be sent after request_stop_sending()"
+        );
+        // The already-in-flight reply must have drained cleanly (0 lost replies).
+        assert_eq!(received.len(), 1);
+        assert_eq!(received[0].0, 0);
+        assert_eq!(received[0].1, bodies[&ids[0]]);
+        assert_eq!(received.len() + summary.cancelled_items.len(), 12);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_fetch_stream_dynamic_multifile_saturates_multiple_connections() {
+        let mut bodies = HashMap::new();
+        let ids: Vec<String> = (0..16).map(|i| format!("<mf{i}@test>")).collect();
+        for (i, mid) in ids.iter().enumerate() {
+            bodies.insert(mid.clone(), format!("mf-body-{i}\r\n").into_bytes());
+        }
+
+        let mut st = Arc::try_unwrap(MockServerState::new(bodies.clone())).ok().unwrap();
+        st.proc_delay = Duration::from_millis(25);
+        let st = Arc::new(st);
+        let (port, srv) = spawn_mock_nntp(Arc::clone(&st)).await;
+
+        let pool = Arc::new(ProviderPool::new(
+            vec![make_server_cfg("mf_srv", port, 0, 4, 2)],
+            ProxyConfig::default(),
+            2,
+            3,
+            0,
+            &[],
+        ));
+
+        let (work_tx, work_rx) = mpsc::channel::<DynamicWorkItem>(32);
+        let (res_tx, mut res_rx) = mpsc::channel::<FetchWorkResult>(32);
+        let control = StreamControl::new();
+
+        let stream_task = tokio::spawn({
+            let pool = Arc::clone(&pool);
+            async move {
+                pool.fetch_stream_dynamic(
+                    work_rx,
+                    FetchStreamOptions::default(),
+                    res_tx,
+                    control,
+                )
+                .await
+            }
+        });
+
+        for (i, mid) in ids.iter().enumerate() {
+            work_tx
+                .send(DynamicWorkItem {
+                    item: FetchWorkItem {
+                        id: i,
+                        message_id: mid.clone(),
+                        expected_bytes: 128,
+                    },
+                    group: None,
+                })
+                .await
+                .unwrap();
+        }
+        drop(work_tx);
+
+        let mut got = HashSet::new();
+        while let Some(r) = res_rx.recv().await {
+            assert_eq!(r.outcome.unwrap(), bodies[&ids[r.id]]);
+            got.insert(r.id);
+        }
+
+        let summary = stream_task.await.unwrap();
+        assert!(summary.cancelled_items.is_empty());
+        assert_eq!(got.len(), 16);
+        assert!(
+            st.connections_accepted.load(Ordering::SeqCst) >= 2,
+            "job-level dynamic stream must open multiple concurrent connections across small files, got {}",
+            st.connections_accepted.load(Ordering::SeqCst)
         );
         srv.abort();
     }
