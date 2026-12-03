@@ -1794,10 +1794,16 @@ impl NzbEngine {
                             }
                         }
                     }
-                    // Feed RAR volumes incrementally to Direct Unpack as each completes!
+                    // Feed RAR4 & RAR5 volumes incrementally to Direct Unpack as each completes!
                     if let Some(ref mut du) = direct_unpacker {
                         let is_rar = nzbrush_core::archive::detect_archive_format(&fpath)
-                            .map(|f| matches!(f, nzbrush_core::archive::ArchiveFormat::Rar4))
+                            .map(|f| {
+                                matches!(
+                                    f,
+                                    nzbrush_core::archive::ArchiveFormat::Rar4
+                                        | nzbrush_core::archive::ArchiveFormat::Rar5
+                                )
+                            })
                             .unwrap_or(false);
                         if is_rar && (du.is_started() || is_first_rar_volume(&fpath)) {
                             let _ = du.feed_volume(&fpath);
