@@ -284,6 +284,15 @@ impl NntpConnection {
     }
 }
 
+fn normalize_cipher_token(s: &str) -> String {
+    let up = s.trim().to_ascii_uppercase().replace('-', "_");
+    up.strip_prefix("TLS13_")
+        .or_else(|| up.strip_prefix("TLS12_"))
+        .or_else(|| up.strip_prefix("TLS_"))
+        .unwrap_or(&up)
+        .to_string()
+}
+
 fn build_tls_config(server: &ServerConfig) -> NntpResult<ClientConfig> {
     let mut provider = rustls::crypto::ring::default_provider();
 
@@ -292,7 +301,7 @@ fn build_tls_config(server: &ServerConfig) -> NntpResult<ClientConfig> {
         let wanted: Vec<String> = server
             .ssl_ciphers
             .split([':', ',', ';'])
-            .map(|s| s.trim().to_ascii_uppercase())
+            .map(normalize_cipher_token)
             .filter(|s| !s.is_empty())
             .collect();
         let filtered: Vec<_> = provider
@@ -300,7 +309,7 @@ fn build_tls_config(server: &ServerConfig) -> NntpResult<ClientConfig> {
             .iter()
             .copied()
             .filter(|cs| {
-                let name = format!("{:?}", cs.suite()).to_ascii_uppercase();
+                let name = normalize_cipher_token(&format!("{:?}", cs.suite()));
                 wanted.iter().any(|w| name == *w || name.contains(w))
             })
             .collect();
