@@ -812,9 +812,6 @@ impl Rar20Decoder {
         solid: bool,
         out: &mut W,
     ) -> Result<u64> {
-        if unpacked_size == 0 {
-            return Ok(0);
-        }
         self.window.ensure_allocated();
         if !solid {
             self.window.reset();
@@ -825,11 +822,17 @@ impl Rar20Decoder {
             self.last_dist = 0;
             self.last_length = 0;
         }
+        if unpacked_size == 0 {
+            return Ok(0);
+        }
 
         let mut br = StreamingBitReader::new(reader);
         let mut produced = 0u64;
 
-        if !self.tables_ready {
+        // RAR 2.0 `Unpack20(solid)`: non-solid files always read fresh Huffman tables;
+        // solid files continue using the previous file's tables until symbol 269 reloads them
+        // (with a `!self.tables_ready` guard in case the first file has the solid flag set).
+        if !solid || !self.tables_ready {
             self.read_tables20(&mut br)?;
         }
 
@@ -929,6 +932,7 @@ impl Rar20Decoder {
         const TOTAL20: usize = NC20 + DC20 + RC20; // 374
 
         // Note: RAR 2.0 ReadTables20 does NOT byte-align mid-stream (at start of file bit_pos is 0).
+        self.tables_ready = false;
         let is_audio = br.read_bits(1)? != 0;
         if is_audio {
             return Err(NzbError::Archive("RAR 2.0 audio block not supported".into()));
@@ -1265,6 +1269,154 @@ mod tests {
         let decoded = decompress_rar20_stream(&payload, 102_400).unwrap();
         assert_eq!(decoded.len(), 102_400);
         assert!(decoded.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn test_rar20_solid_multifile_history_and_midstream_table_reload() {
+        // Helper to pack MSB-first bits into bytes.
+        let pack_bits = |bits: &[bool]| -> Vec<u8> {
+            let mut out = Vec::new();
+            for chunk in bits.chunks(8) {
+                let mut b = 0u8;
+                for (i, &bit) in chunk.iter().enumerate() {
+                    if bit {
+                        b |= 1 << (7 - i);
+                    }
+                }
+                out.push(b);
+            }
+            out
+        };
+        let push_bits = |bits: &mut Vec<bool>, val: u32, n: usize| {
+            for i in (0..n).rev() {
+                bits.push(((val >> i) & 1) != 0);
+            }
+        };
+        // Write a RAR 2.0 table block where pre-table uses 4 symbols (1, 3, 17, 18) of len 2:
+        // canonical codes: 1 -> 00, 3 -> 01, 17 -> 10, 18 -> 11.
+        // `lit_a` and `lit_b` get main_tbl len 3 along with 257, 269, 270 (and 256 gets len 1):
+        // Kraft sum = 1/2 + 4*(1/8) = 1.0 (if 4 syms at len 3) -> let's use 8 syms at len 3 (Kraft = 8/8 = 1.0)!
+        let write_table_block = |bits: &mut Vec<bool>, keep_old: bool, main_syms_len3: &[usize]| {
+            assert_eq!(main_syms_len3.len(), 8);
+            push_bits(bits, 0, 1); // is_audio = 0
+            push_bits(bits, u32::from(keep_old), 1);
+
+            let mut bc = [0u8; 19];
+            bc[1] = 2; // code 00 -> len/delta 1
+            bc[3] = 2; // code 01 -> len/delta 3
+            bc[17] = 2; // code 10 -> zero run 3..10
+            bc[18] = 2; // code 11 -> zero run 11..138
+            for &l in &bc {
+                push_bits(bits, l as u32, 4);
+            }
+
+            let write_zeros = |b: &mut Vec<bool>, mut cnt: usize| {
+                while cnt >= 11 {
+                    let c = cnt.min(138);
+                    push_bits(b, 3, 2); // sym 18
+                    push_bits(b, (c - 11) as u32, 7);
+                    cnt -= c;
+                }
+                while cnt >= 3 {
+                    let c = cnt.min(10);
+                    push_bits(b, 2, 2); // sym 17
+                    push_bits(b, (c - 3) as u32, 3);
+                    cnt -= c;
+                }
+                assert_eq!(cnt, 0, "helper expects zero runs >= 3");
+            };
+
+            // Emit 298 main_tbl entries
+            let mut pos = 0usize;
+            for &sym in main_syms_len3 {
+                assert!(sym >= pos);
+                let gap = sym - pos;
+                if gap > 0 {
+                    write_zeros(bits, gap);
+                }
+                push_bits(bits, 1, 2); // pre-sym 3 -> len 3
+                pos = sym + 1;
+            }
+            if pos < 298 {
+                write_zeros(bits, 298 - pos);
+            }
+
+            // Dist table (48): 0 -> len 1 (dist 1), 6 -> len 1 (dist 9..12, 2 extra bits), rest 0
+            push_bits(bits, 0, 2); // idx 0: len 1
+            write_zeros(bits, 5); // idx 1..6
+            push_bits(bits, 0, 2); // idx 6: len 1
+            write_zeros(bits, 41); // idx 7..48
+
+            // Rep table (28): 0 -> len 1 (len 2), 4 -> len 1 (len 6), rest 0
+            push_bits(bits, 0, 2); // idx 0: len 1
+            write_zeros(bits, 3); // idx 1..4
+            push_bits(bits, 0, 2); // idx 4: len 1
+            write_zeros(bits, 23); // idx 5..28
+        };
+
+        // Table 1 (8 symbols of len 3, canonical codes 000..111 in sorted symbol order):
+        //   000: b'A' (65)
+        //   001: b'E' (69)
+        //   010: b'I' (73)
+        //   011: b'O' (79)
+        //   100: sym 256 (repeat last match)
+        //   101: sym 257 (most recent old_dist + rep_tbl len)
+        //   110: sym 269 (reload tables mid-stream)
+        //   111: sym 270 (match len 3 + dist_tbl)
+        let tbl1_syms = [65, 69, 73, 79, 256, 257, 269, 270];
+        let mut f1_bits = Vec::new();
+        write_table_block(&mut f1_bits, false, &tbl1_syms);
+        // File 1 emits: "AEIO" + match(dist=1, len=3 => "OOO") + "AE" -> "AEIOOOOAE" (9 bytes)
+        push_bits(&mut f1_bits, 0b000, 3); // 'A'
+        push_bits(&mut f1_bits, 0b001, 3); // 'E'
+        push_bits(&mut f1_bits, 0b010, 3); // 'I'
+        push_bits(&mut f1_bits, 0b011, 3); // 'O'
+        push_bits(&mut f1_bits, 0b111, 3); // sym 270 -> len 3
+        push_bits(&mut f1_bits, 0, 1); // dist_slot 0 -> dist = 1 ('O' repeated 3x); old_dist[0]=1, last=(1,3)
+        push_bits(&mut f1_bits, 0b000, 3); // 'A'
+        push_bits(&mut f1_bits, 0b001, 3); // 'E'
+        let f1_packed = pack_bits(&f1_bits);
+
+        // File 2 (SOLID = true):
+        // Starts WITHOUT a table header! Immediately reuses File 1's Huffman tables and window history:
+        // 1) sym 270 (len 3) + dist_slot 6 (base 8+1=9, extra2=0 => dist=9) copies "AEI" from start of File 1!
+        //    (Now last_dist = 9, last_length = 3, most recent old_dist = 9)
+        // 2) sym 257 (most recent old_dist = 9) + rep_tbl slot 4 (len = 4+2 = 6) copies "OOOOAE" from File 1!
+        // 3) sym 256 (repeat last match: dist=9, len=6) copies "AEIOOO"!
+        // 4) sym 269 (mid-stream table reload with keep_old = false) switches literals to X, Y, Z, W:
+        //    8 symbols of len 3: b'W'(87), b'X'(88), b'Y'(89), b'Z'(90), 256, 257, 269, 270 -> Wait: gap between 87,88,89,90 is 0!
+        //    Use spaced literals (gap >= 3) so helper works cleanly: b'P'(80), b'T'(84), b'X'(88), b'\\'(92)
+        // 5) Emit "PTX\\" using the reloaded table!
+        let tbl2_syms = [80, 84, 88, 92, 256, 257, 269, 270];
+        let mut f2_bits = Vec::new();
+        push_bits(&mut f2_bits, 0b111, 3); // sym 270 (len 3)
+        push_bits(&mut f2_bits, 1, 1); // dist_slot 6 -> DDECODE20[6]+1 = 9, 2 extra bits
+        push_bits(&mut f2_bits, 0, 2); // extra = 0 -> dist = 9 -> copies "AEI"
+        push_bits(&mut f2_bits, 0b101, 3); // sym 257 -> most recent old_dist (9)
+        push_bits(&mut f2_bits, 1, 1); // rep_tbl slot 4 -> len = LDECODE[4]+2 = 6 -> copies "OOOOAE"
+        push_bits(&mut f2_bits, 0b100, 3); // sym 256 -> repeat (dist=9, len=6) -> copies "AEIOOO"
+        push_bits(&mut f2_bits, 0b110, 3); // sym 269 -> mid-stream ReadTables20()!
+        write_table_block(&mut f2_bits, false, &tbl2_syms);
+        push_bits(&mut f2_bits, 0b000, 3); // 'P'
+        push_bits(&mut f2_bits, 0b001, 3); // 'T'
+        push_bits(&mut f2_bits, 0b010, 3); // 'X'
+        push_bits(&mut f2_bits, 0b011, 3); // '\\'
+        let f2_packed = pack_bits(&f2_bits);
+
+        let mut dec = Rar20Decoder::new();
+        let out1 = dec.decode_file(&f1_packed, 9, false).unwrap();
+        assert_eq!(out1, b"AEIOOOOAE");
+
+        let out2 = dec.decode_file(&f2_packed, 3 + 6 + 6 + 4, true).unwrap();
+        assert_eq!(out2, b"AEIOOOOAEAEIOOOPT X\\".iter().copied().filter(|&b| b != b' ').collect::<Vec<u8>>());
+
+        // Verify a 0-byte non-solid file resets decoder state cleanly, and a subsequent
+        // first solid file still loads initial tables safely via `!self.tables_ready`.
+        let empty = dec.decode_file(&[], 0, false).unwrap();
+        assert!(empty.is_empty());
+        assert!(!dec.tables_ready);
+        let out_first_solid = dec.decode_file(&f1_packed, 9, true).unwrap();
+        assert_eq!(out_first_solid, b"AEIOOOOAE");
     }
 
     #[test]
