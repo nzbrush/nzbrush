@@ -82,15 +82,13 @@ pub fn import_legacy_ini_with_context(
         }
         if let Some((k, v)) = line.split_once('=') {
             let key = k.trim().to_ascii_lowercase();
-            let val = v.trim().trim_matches('"').to_string();
+            let raw_val = v.trim();
+            let val = raw_val.trim_matches('"').to_string();
             match section.as_str() {
                 "misc" => {
-                    if key == "schedules" && !val.is_empty() {
-                        for item in val.split(',') {
-                            let t = item.trim().trim_matches('"').trim_matches('\'');
-                            if !t.is_empty() {
-                                schedule_lines.push(t.to_string());
-                            }
+                    if matches!(key.as_str(), "schedules" | "schedlines") {
+                        for item in split_ini_list(raw_val) {
+                            schedule_lines.push(item);
                         }
                     } else {
                         misc.insert(key, val);
@@ -491,9 +489,9 @@ pub fn import_legacy_ini_with_context(
         report.imported_rss_feeds.push(fname);
     }
 
-    // Apply schedules (`minute hour days action [arg]`)
+    // Apply schedules (`<enabled> <minute> <hour> <days> <action> [arg...]` or `<minute> <hour> <days> <action> [arg...]`)
     for (idx, sline) in schedule_lines.iter().enumerate() {
-        if let Some(item) = parse_legacy_schedule(idx, sline) {
+        if let Some(item) = parse_legacy_schedule(idx, sline, cfg.bandwidth_max_bps) {
             cfg.schedules.push(item);
             report.imported_schedules += 1;
         } else {
@@ -1109,13 +1107,11 @@ fn find_and_parse_nzb_in_flat_dir(dir: &Path) -> Option<NzbDocument> {
             Err(_) => continue,
         };
         let xml_bytes = if lower.ends_with(".nzb.gz") {
-            use std::io::Read;
-            let mut gz = flate2::read::GzDecoder::new(raw.as_slice());
-            let mut out = Vec::new();
-            if gz.read_to_end(&mut out).is_err() {
-                continue;
+            let gz = flate2::read::GzDecoder::new(raw.as_slice());
+            match crate::nzb::read_bounded_nzb_stream(gz, crate::nzb::MAX_NZB_DECOMPRESSED_BYTES) {
+                Ok(out) => out,
+                Err(_) => continue,
             }
-            out
         } else {
             raw
         };
@@ -1179,12 +1175,53 @@ fn parse_legacy_rss_filter(line: &str) -> Option<RssFilterRule> {
     None
 }
 
+fn split_ini_list(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+
+    for ch in raw.chars() {
+        match quote {
+            Some(q) => {
+                if ch == q {
+                    quote = None;
+                } else {
+                    cur.push(ch);
+                }
+            }
+            None => match ch {
+                '"' | '\'' if cur.trim().is_empty() => {
+                    cur.clear();
+                    quote = Some(ch);
+                }
+                ',' => {
+                    let trimmed = cur.trim().trim_matches('"').trim_matches('\'').trim();
+                    if !trimmed.is_empty() {
+                        out.push(trimmed.to_string());
+                    }
+                    cur.clear();
+                }
+                _ => cur.push(ch),
+            },
+        }
+    }
+    let trimmed = cur.trim().trim_matches('"').trim_matches('\'').trim();
+    if !trimmed.is_empty() {
+        out.push(trimmed.to_string());
+    }
+    out
+}
+
 fn parse_size_or_bps(s: &str) -> u64 {
     let t = s.trim().to_ascii_uppercase();
     for (suf, mult) in [
+        ("GB", 1024u64 * 1024 * 1024),
+        ("MB", 1024u64 * 1024),
+        ("KB", 1024u64),
         ("G", 1024u64 * 1024 * 1024),
         ("M", 1024u64 * 1024),
         ("K", 1024u64),
+        ("B", 1u64),
     ] {
         if let Some(n) = t.strip_suffix(suf) {
             if let Ok(v) = n.trim().parse::<f64>() {
@@ -1195,45 +1232,133 @@ fn parse_size_or_bps(s: &str) -> u64 {
     t.parse::<u64>().unwrap_or(0)
 }
 
-fn parse_legacy_schedule(idx: usize, line: &str) -> Option<ScheduleItem> {
-    // Format: `minute hour days action [arg]` e.g. `0 23 * speedlimit 500K` or `30 8 12345 pause`
+fn parse_schedule_speedlimit(arg: &str, bandwidth_max_bps: u64) -> u64 {
+    let trimmed = arg.trim();
+    if trimmed.is_empty() {
+        return 0;
+    }
+    if let Some(pct_str) = trimmed.strip_suffix('%') {
+        if let Ok(pct) = pct_str.trim().parse::<f64>() {
+            let clamped = pct.clamp(0.0, 100.0);
+            if bandwidth_max_bps > 0 {
+                return ((bandwidth_max_bps as f64) * clamped / 100.0).round() as u64;
+            }
+        }
+        return 0;
+    }
+    if bandwidth_max_bps > 0 && trimmed.chars().all(|c| c.is_ascii_digit()) {
+        if let Ok(pct) = trimmed.parse::<u64>() {
+            if (1..=100).contains(&pct) {
+                return ((bandwidth_max_bps as u128 * pct as u128) / 100) as u64;
+            }
+        }
+    }
+    parse_size_or_bps(trimmed)
+}
+
+fn parse_schedule_days(tok: &str) -> Option<Vec<u8>> {
+    if tok == "*" {
+        return Some(Vec::new());
+    }
+    let mut days = Vec::new();
+    for c in tok.chars() {
+        if c == ',' {
+            continue;
+        }
+        let d = c.to_digit(10)? as u8;
+        if !(1..=7).contains(&d) {
+            return None;
+        }
+        if !days.contains(&d) {
+            days.push(d);
+        }
+    }
+    if days.is_empty() {
+        None
+    } else {
+        Some(days)
+    }
+}
+
+fn parse_legacy_schedule_action(
+    action_tok: &str,
+    arg: &str,
+    bandwidth_max_bps: u64,
+) -> Option<ScheduleAction> {
+    match action_tok.to_ascii_lowercase().as_str() {
+        "pause" | "pause_all" => Some(ScheduleAction::PauseDownload),
+        "resume" | "resume_all" => Some(ScheduleAction::ResumeDownload),
+        "pause_post" => Some(ScheduleAction::PausePostProc),
+        "resume_post" => Some(ScheduleAction::ResumePostProc),
+        "speedlimit" | "speedlimit_abs" => Some(ScheduleAction::SpeedLimit {
+            bps: parse_schedule_speedlimit(arg, bandwidth_max_bps),
+        }),
+        "enable_server" => Some(ScheduleAction::EnableServer {
+            server: arg.to_string(),
+        }),
+        "disable_server" => Some(ScheduleAction::DisableServer {
+            server: arg.to_string(),
+        }),
+        "scan_folder" => Some(ScheduleAction::ScanWatchDir),
+        "rss_scan" | "read_rss" | "enable_rss" => Some(ScheduleAction::ReadRss),
+        "backup" => Some(ScheduleAction::Backup),
+        "purge_history" => Some(ScheduleAction::PurgeHistory),
+        "reset_quota" => Some(ScheduleAction::ResetQuota),
+        _ => None,
+    }
+}
+
+fn parse_legacy_schedule(
+    idx: usize,
+    line: &str,
+    bandwidth_max_bps: u64,
+) -> Option<ScheduleItem> {
     let parts: Vec<&str> = line.split_whitespace().collect();
     if parts.len() < 4 {
         return None;
     }
+
+    // Format A (5+ tokens): `<enabled> <minute> <hour> <days> <action> [arg...]`
+    // e.g. `1 33 3 1234567 pause` or `0 15 22 12345 speedlimit 2M`
+    if parts.len() >= 5 && (parts[0] == "0" || parts[0] == "1") {
+        let arg = if parts.len() > 5 {
+            parts[5..].join(" ")
+        } else {
+            String::new()
+        };
+        if let Some(action) = parse_legacy_schedule_action(parts[4], &arg, bandwidth_max_bps) {
+            if let (Ok(minute), Ok(hour)) = (parts[1].parse::<u8>(), parts[2].parse::<u8>()) {
+                if minute <= 59 && hour <= 23 {
+                    if let Some(days) = parse_schedule_days(parts[3]) {
+                        return Some(ScheduleItem {
+                            id: format!("migrated_{idx}"),
+                            enabled: parts[0] != "0",
+                            days,
+                            hour,
+                            minute,
+                            priority: idx as i32,
+                            action,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // Format B (4+ tokens): `<minute> <hour> <days> <action> [arg...]`
+    // e.g. `0 23 * speedlimit 500K` or `30 8 12345 pause`
     let minute: u8 = parts[0].parse().ok()?;
     let hour: u8 = parts[1].parse().ok()?;
-    let days: Vec<u8> = if parts[2] == "*" {
-        Vec::new()
+    if minute > 59 || hour > 23 {
+        return None;
+    }
+    let days = parse_schedule_days(parts[2])?;
+    let arg = if parts.len() > 4 {
+        parts[4..].join(" ")
     } else {
-        parts[2]
-            .chars()
-            .filter_map(|c| c.to_digit(10).map(|d| d as u8))
-            .filter(|&d| (1..=7).contains(&d))
-            .collect()
+        String::new()
     };
-    let arg = parts.get(4).copied().unwrap_or("");
-    let action = match parts[3].to_ascii_lowercase().as_str() {
-        "pause" => ScheduleAction::PauseDownload,
-        "resume" => ScheduleAction::ResumeDownload,
-        "pause_post" => ScheduleAction::PausePostProc,
-        "resume_post" => ScheduleAction::ResumePostProc,
-        "speedlimit" => ScheduleAction::SpeedLimit {
-            bps: parse_size_or_bps(arg),
-        },
-        "enable_server" => ScheduleAction::EnableServer {
-            server: arg.to_string(),
-        },
-        "disable_server" => ScheduleAction::DisableServer {
-            server: arg.to_string(),
-        },
-        "scan_folder" => ScheduleAction::ScanWatchDir,
-        "rss_scan" => ScheduleAction::ReadRss,
-        "backup" => ScheduleAction::Backup,
-        "purge_history" => ScheduleAction::PurgeHistory,
-        "reset_quota" => ScheduleAction::ResetQuota,
-        _ => return None,
-    };
+    let action = parse_legacy_schedule_action(parts[3], &arg, bandwidth_max_bps)?;
     Some(ScheduleItem {
         id: format!("migrated_{idx}"),
         enabled: true,
@@ -2959,6 +3084,94 @@ mod tests {
         assert_eq!(mix_segs[1].state, SegmentState::Pending);
         assert_eq!(mix_segs[2].state, SegmentState::Verified);
         assert_eq!(mix_segs[3].state, SegmentState::Pending);
+    }
+
+    #[test]
+    fn test_legacy_schedlines_quoted_and_multi_entry_migration() {
+        let dir = tempdir().unwrap();
+
+        // Single quoted entry with trailing space and trailing comma
+        let ini_single = r#"
+[misc]
+schedlines = "1 33 3 1234567 pause ",
+"#;
+        let (cfg1, rep1) = import_legacy_ini(ini_single, dir.path().join("s1")).unwrap();
+        assert!(rep1.warnings.is_empty(), "unexpected warnings: {:?}", rep1.warnings);
+        assert_eq!(rep1.imported_schedules, 1);
+        assert_eq!(cfg1.schedules.len(), 1);
+        let s = &cfg1.schedules[0];
+        assert!(s.enabled);
+        assert_eq!(s.hour, 3);
+        assert_eq!(s.minute, 33);
+        assert_eq!(s.days, vec![1, 2, 3, 4, 5, 6, 7]);
+        assert!(matches!(s.action, ScheduleAction::PauseDownload));
+
+        // Multiple quoted entries (enabled + disabled, pause + speedlimit 2M, plus pause_all/resume_all/percentage)
+        let ini_multi = r#"
+[misc]
+bandwidth_max = 10M
+schedlines = "1 33 3 1234567 pause ", "0 15 22 12345 speedlimit 2M", "1 0 6 * resume_all", "1 30 12 * speedlimit 50%", "0 45 23 67 pause_all",
+"#;
+        let (cfg2, rep2) = import_legacy_ini(ini_multi, dir.path().join("s2")).unwrap();
+        assert!(rep2.warnings.is_empty(), "unexpected warnings: {:?}", rep2.warnings);
+        assert_eq!(rep2.imported_schedules, 5);
+        assert_eq!(cfg2.schedules.len(), 5);
+
+        assert!(cfg2.schedules[0].enabled);
+        assert_eq!(cfg2.schedules[0].hour, 3);
+        assert_eq!(cfg2.schedules[0].minute, 33);
+        assert_eq!(cfg2.schedules[0].days, vec![1, 2, 3, 4, 5, 6, 7]);
+        assert!(matches!(cfg2.schedules[0].action, ScheduleAction::PauseDownload));
+
+        assert!(!cfg2.schedules[1].enabled);
+        assert_eq!(cfg2.schedules[1].hour, 22);
+        assert_eq!(cfg2.schedules[1].minute, 15);
+        assert_eq!(cfg2.schedules[1].days, vec![1, 2, 3, 4, 5]);
+        assert!(matches!(
+            cfg2.schedules[1].action,
+            ScheduleAction::SpeedLimit { bps } if bps == 2 * 1024 * 1024
+        ));
+
+        assert!(cfg2.schedules[2].enabled);
+        assert_eq!(cfg2.schedules[2].hour, 6);
+        assert_eq!(cfg2.schedules[2].minute, 0);
+        assert!(cfg2.schedules[2].days.is_empty());
+        assert!(matches!(cfg2.schedules[2].action, ScheduleAction::ResumeDownload));
+
+        assert!(cfg2.schedules[3].enabled);
+        assert_eq!(cfg2.schedules[3].hour, 12);
+        assert_eq!(cfg2.schedules[3].minute, 30);
+        assert!(matches!(
+            cfg2.schedules[3].action,
+            ScheduleAction::SpeedLimit { bps } if bps == 5 * 1024 * 1024
+        ));
+
+        assert!(!cfg2.schedules[4].enabled);
+        assert_eq!(cfg2.schedules[4].hour, 23);
+        assert_eq!(cfg2.schedules[4].minute, 45);
+        assert_eq!(cfg2.schedules[4].days, vec![6, 7]);
+        assert!(matches!(cfg2.schedules[4].action, ScheduleAction::PauseDownload));
+
+        // Existing 4-token `schedules =` format remains supported
+        let ini_legacy4 = r#"
+[misc]
+schedules = 0 22 * speedlimit 500K, 30 7 12345 resume
+"#;
+        let (cfg3, rep3) = import_legacy_ini(ini_legacy4, dir.path().join("s3")).unwrap();
+        assert!(rep3.warnings.is_empty(), "unexpected warnings: {:?}", rep3.warnings);
+        assert_eq!(rep3.imported_schedules, 2);
+        assert!(cfg3.schedules[0].enabled);
+        assert_eq!(cfg3.schedules[0].hour, 22);
+        assert_eq!(cfg3.schedules[0].minute, 0);
+        assert!(matches!(
+            cfg3.schedules[0].action,
+            ScheduleAction::SpeedLimit { bps } if bps == 500 * 1024
+        ));
+        assert!(cfg3.schedules[1].enabled);
+        assert_eq!(cfg3.schedules[1].hour, 7);
+        assert_eq!(cfg3.schedules[1].minute, 30);
+        assert_eq!(cfg3.schedules[1].days, vec![1, 2, 3, 4, 5]);
+        assert!(matches!(cfg3.schedules[1].action, ScheduleAction::ResumeDownload));
     }
 
     #[test]
