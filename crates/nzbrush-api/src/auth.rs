@@ -128,6 +128,7 @@ pub fn authorize_api_call(
             mode,
             "set_config"
                 | "del_config"
+                | "config"
                 | "set_server"
                 | "del_server"
                 | "set_category"

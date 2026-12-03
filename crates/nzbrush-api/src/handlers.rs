@@ -4,21 +4,42 @@ use axum::extract::{ConnectInfo, Multipart, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use nzbrush_core::config::{
-    CategoryConfig, Config, NotificationChannelKind, PostProcessLevel, Priority, ServerConfig,
-    TlsVerifyLevel,
+    mask_secret, redact_url_secrets, CategoryConfig, Config, IndexerConfig, NotificationChannel,
+    NotificationChannelKind, PostProcessLevel, Priority, ServerConfig, TlsVerifyLevel, SECRET_MASK,
 };
-use nzbrush_core::state::{HistoryRecord, JobRecord};
+use nzbrush_core::error::NzbError;
+use nzbrush_core::state::{HistoryRecord, JobRecord, StageLogEntry};
 use nzbrush_engine::engine::{AddJobOptions, NzbEngine};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 pub const API_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 static PROCESS_START: OnceLock<Instant> = OnceLock::new();
+static FAILED_URL_NZO_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn fresh_nzo_id() -> String {
+    let ts = jiff::Timestamp::now().as_nanosecond() as u128;
+    let pid = std::process::id();
+    let seq = FAILED_URL_NZO_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("NZBrush_nzo_{ts:016x}{pid:08x}{seq:08x}")
+}
+
+fn filename_from_url(url: &str) -> String {
+    let without_frag = url.split('#').next().unwrap_or(url);
+    let without_query = without_frag.split('?').next().unwrap_or(without_frag);
+    without_query
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty() && !s.contains("://"))
+        .unwrap_or("download.nzb")
+        .to_string()
+}
 
 fn process_uptime() -> String {
     let start = PROCESS_START.get_or_init(Instant::now);
@@ -205,7 +226,18 @@ async fn dispatch_api(
         "del_server" => handle_del_server(&engine, &params),
         "set_category" => handle_set_category(&engine, &params),
         "del_category" => handle_del_category(&engine, &params),
-        "get_rss" => (StatusCode::OK, json!({ "status": true, "feeds": cfg.rss_feeds })),
+        "get_rss" => {
+            let feeds: Vec<_> = cfg
+                .rss_feeds
+                .iter()
+                .map(|f| {
+                    let mut safe = f.clone();
+                    safe.uri = redact_url_secrets(&f.uri);
+                    safe
+                })
+                .collect();
+            (StatusCode::OK, json!({ "status": true, "feeds": feeds }))
+        }
         "get_schedules" => (StatusCode::OK, json!({ "status": true, "schedules": cfg.schedules })),
         "queue_repair" => match engine.queue_repair() {
             Ok(rep) => (StatusCode::OK, json!({ "status": true, "report": rep })),
@@ -368,19 +400,96 @@ async fn handle_addurl(
     };
     let opts = parse_add_opts(params, "url", url);
     match engine.add_nzb_url(url, opts).await {
-        Ok(out) => (
-            StatusCode::OK,
-            json!({
-                "status": out.accepted,
-                "nzo_ids": out.nzo_ids,
-                "warnings": out.warnings,
-                "error": out.rejected_reason,
-            }),
-        ),
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            json!({ "status": false, "nzo_ids": [], "error": e.to_string() }),
-        ),
+        Ok(out) => {
+            if !out.accepted {
+                let msg = out
+                    .rejected_reason
+                    .clone()
+                    .unwrap_or_else(|| format!("Invalid NZB URL '{}'", redact_url_secrets(url)));
+                let _ = engine.store.record_warning("WARNING", &msg);
+            } else if out.warnings.iter().any(|w| {
+                w.contains("salvaged") || w.contains("Truncated") || w.contains("trailing")
+            }) {
+                let detail = out.warnings.join("; ");
+                let fname = filename_from_url(url);
+                let _ = engine.store.record_warning(
+                    "WARNING",
+                    &format!("Incomplete NZB file '{fname}' salvaged: {detail}"),
+                );
+            }
+            (
+                StatusCode::OK,
+                json!({
+                    "status": out.accepted,
+                    "nzo_ids": out.nzo_ids,
+                    "warnings": out.warnings,
+                    "error": out.rejected_reason,
+                }),
+            )
+        }
+        Err(e) => {
+            let fname = filename_from_url(url);
+            let job_label = params
+                .get("nzbname")
+                .filter(|s| !s.trim().is_empty())
+                .cloned()
+                .unwrap_or_else(|| redact_url_secrets(url));
+            let fail_msg = match &e {
+                NzbError::Parse(_) | NzbError::Archive(_) => {
+                    format!("URL Fetching failed; Empty NZB file {fname}")
+                }
+                _ => format!("URL Fetching failed; {e}"),
+            };
+            let nzo_id = fresh_nzo_id();
+            let category = params
+                .get("cat")
+                .filter(|s| !s.trim().is_empty())
+                .cloned()
+                .unwrap_or_else(|| "*".to_string());
+            let script = params
+                .get("script")
+                .filter(|s| !s.trim().is_empty())
+                .cloned()
+                .unwrap_or_default();
+            let password = params
+                .get("password")
+                .filter(|s| !s.is_empty())
+                .cloned();
+            let rec = HistoryRecord {
+                nzo_id: nzo_id.clone(),
+                name: job_label,
+                nzb_name: fname,
+                category,
+                pp: "D".to_string(),
+                script,
+                status: "Failed".to_string(),
+                fail_message: fail_msg.clone(),
+                bytes: 0,
+                storage: String::new(),
+                path: String::new(),
+                completed: jiff::Timestamp::now().as_second(),
+                download_time: 0,
+                postproc_time: 0,
+                archived: false,
+                stage_log: vec![StageLogEntry {
+                    name: "Source".to_string(),
+                    actions: vec![fail_msg.clone()],
+                }],
+                retry_count: 0,
+                password,
+                failure_url: None,
+                content_hash: String::new(),
+            };
+            let _ = engine.store.upsert_history(&rec);
+            let _ = engine.store.record_warning("WARNING", &fail_msg);
+            (
+                StatusCode::OK,
+                json!({
+                    "status": true,
+                    "nzo_ids": [nzo_id],
+                }),
+            )
+        }
     }
 }
 
@@ -394,21 +503,47 @@ async fn handle_addlocalfile(
             json!({ "status": false, "error": "Missing 'name' local file path" }),
         );
     };
+    let path = std::path::Path::new(path_str);
+    let fname = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path_str.to_string());
     let opts = parse_add_opts(params, "local", path_str);
-    match engine.add_local_file(std::path::Path::new(path_str), opts).await {
-        Ok(out) => (
-            StatusCode::OK,
-            json!({
-                "status": out.accepted,
-                "nzo_ids": out.nzo_ids,
-                "warnings": out.warnings,
-                "error": out.rejected_reason,
-            }),
-        ),
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            json!({ "status": false, "nzo_ids": [], "error": e.to_string() }),
-        ),
+    match engine.add_local_file(path, opts).await {
+        Ok(out) => {
+            if !out.accepted {
+                let msg = out
+                    .rejected_reason
+                    .clone()
+                    .unwrap_or_else(|| format!("Invalid NZB file {fname}"));
+                let _ = engine.store.record_warning("WARNING", &msg);
+            } else if out.warnings.iter().any(|w| {
+                w.contains("salvaged") || w.contains("Truncated") || w.contains("trailing")
+            }) {
+                let detail = out.warnings.join("; ");
+                let _ = engine.store.record_warning(
+                    "WARNING",
+                    &format!("Incomplete NZB file '{fname}' salvaged: {detail}"),
+                );
+            }
+            (
+                StatusCode::OK,
+                json!({
+                    "status": out.accepted,
+                    "nzo_ids": out.nzo_ids,
+                    "warnings": out.warnings,
+                    "error": out.rejected_reason,
+                }),
+            )
+        }
+        Err(e) => {
+            let msg = format!("Invalid NZB file {fname}, skipping ({e})");
+            let _ = engine.store.record_warning("WARNING", &msg);
+            (
+                StatusCode::OK,
+                json!({ "status": false, "nzo_ids": [], "error": msg }),
+            )
+        }
     }
 }
 
@@ -1218,8 +1353,8 @@ fn handle_status(engine: &NzbEngine, full: bool) -> (StatusCode, Value) {
     obj.insert("macos".into(), json!(cfg!(target_os = "macos")));
     obj.insert("power_options".into(), json!(true));
     obj.insert("pp_pause_event".into(), json!(diag.pp_paused));
-    obj.insert("new_release".into(), json!(""));
-    obj.insert("new_rel_url".into(), json!(""));
+    obj.insert("new_release".into(), Value::Null);
+    obj.insert("new_rel_url".into(), Value::Null);
     obj.insert("cache_buster".into(), json!(API_VERSION));
     obj.insert("version".into(), json!(API_VERSION));
     obj.insert("paused".into(), json!(diag.global_paused));
@@ -1282,7 +1417,10 @@ fn handle_status(engine: &NzbEngine, full: bool) -> (StatusCode, Value) {
     );
     obj.insert("completedirspeed".into(), json!(0));
     obj.insert("internetbandwidth".into(), json!(0));
-    obj.insert("active_socks5_proxy".into(), json!(cfg.proxy.socks5_url));
+    obj.insert(
+        "active_socks5_proxy".into(),
+        json!(cfg.proxy.socks5_url.as_deref().map(redact_url_secrets)),
+    );
     obj.insert("localipv4".into(), json!(cfg.host));
     obj.insert("publicipv4".into(), Value::Null);
     obj.insert("ipv6".into(), Value::Null);
@@ -1336,6 +1474,10 @@ fn handle_server_stats(engine: &NzbEngine) -> (StatusCode, Value) {
         };
         let mut daily = Map::new();
         daily.insert(today.clone(), json!(s.bytes_day));
+        let mut articles_tried = Map::new();
+        articles_tried.insert(today.clone(), json!(s.articles_tried));
+        let mut articles_failed = Map::new();
+        articles_failed.insert(today.clone(), json!(s.articles_failed));
         servers_map.insert(
             s.server_name.clone(),
             json!({
@@ -1344,9 +1486,9 @@ fn handle_server_stats(engine: &NzbEngine) -> (StatusCode, Value) {
                 "week": s.bytes_week,
                 "month": s.bytes_month,
                 "daily": daily,
-                "articles_tried": s.articles_tried,
+                "articles_tried": articles_tried,
                 "articles_success": s.articles_success,
-                "articles_failed": s.articles_failed,
+                "articles_failed": articles_failed,
                 "availability": (avail_pct * 100.0).round() / 100.0,
                 "last_error": s.last_error,
             }),
@@ -1372,7 +1514,7 @@ fn server_to_config_json(s: &ServerConfig, cfg: &Config) -> Value {
         "port": s.port,
         "timeout": s.timeout_secs,
         "username": s.username,
-        "password": s.password,
+        "password": mask_secret(&s.password),
         "connections": s.connections,
         "ssl": if s.ssl { 1 } else { 0 },
         "ssl_verify": match s.ssl_verify {
@@ -1492,7 +1634,30 @@ fn build_misc_config_map(cfg: &Config) -> Map<String, Value> {
     m.insert("quota_resume".into(), json!(cfg.quota_resume));
     m.insert(
         "socks5_proxy_url".into(),
-        json!(cfg.proxy.socks5_url.as_deref().unwrap_or("")),
+        json!(cfg
+            .proxy
+            .socks5_url
+            .as_deref()
+            .map(redact_url_secrets)
+            .unwrap_or_default()),
+    );
+    m.insert(
+        "http_proxy".into(),
+        json!(cfg
+            .proxy
+            .http_proxy
+            .as_deref()
+            .map(redact_url_secrets)
+            .unwrap_or_default()),
+    );
+    m.insert(
+        "https_proxy".into(),
+        json!(cfg
+            .proxy
+            .https_proxy
+            .as_deref()
+            .map(redact_url_secrets)
+            .unwrap_or_default()),
     );
     m.insert(
         "pre_script".into(),
@@ -1512,7 +1677,7 @@ fn build_rss_config(cfg: &Config) -> Vec<Value> {
         .map(|f| {
             json!({
                 "name": f.name,
-                "uri": [f.uri],
+                "uri": [redact_url_secrets(&f.uri)],
                 "cat": f.category.as_deref().unwrap_or(""),
                 "pp": f.pp.map(|p| p.as_i32().to_string()).unwrap_or_default(),
                 "script": f.script.as_deref().unwrap_or(""),
@@ -1525,15 +1690,111 @@ fn build_rss_config(cfg: &Config) -> Vec<Value> {
         .collect()
 }
 
+fn is_sensitive_header_name(key: &str) -> bool {
+    let kl = key.to_ascii_lowercase();
+    kl.contains("auth")
+        || kl.contains("token")
+        || kl.contains("key")
+        || kl.contains("secret")
+        || kl.contains("pass")
+        || kl.contains("cookie")
+        || kl.contains("bearer")
+        || kl.contains("sign")
+}
+
+/// Explicit allowlist serializer for `NotificationChannel` so credentials, tokens,
+/// sensitive webhook headers, PEM material, and Apprise URLs are never exposed.
+fn notification_channel_to_config_json(ch: &NotificationChannel) -> Value {
+    let kind = match &ch.kind {
+        NotificationChannelKind::Smtp {
+            host,
+            port,
+            username,
+            password,
+            from,
+            to,
+            template,
+            tls_mode,
+            custom_ca_pem,
+        } => json!({
+            "type": "smtp",
+            "host": host,
+            "port": port,
+            "username": username,
+            "password": mask_secret(password),
+            "from": from,
+            "to": to,
+            "template": template,
+            "tls_mode": tls_mode,
+            "custom_ca_pem": custom_ca_pem.as_deref().map(mask_secret),
+        }),
+        NotificationChannelKind::Webhook { url, headers } => {
+            let masked_headers: Map<String, Value> = headers
+                .iter()
+                .map(|(k, v)| {
+                    let safe_val = if is_sensitive_header_name(k) {
+                        SECRET_MASK.to_string()
+                    } else {
+                        v.clone()
+                    };
+                    (k.clone(), Value::String(safe_val))
+                })
+                .collect();
+            json!({
+                "type": "webhook",
+                "url": redact_url_secrets(url),
+                "headers": masked_headers,
+            })
+        }
+        NotificationChannelKind::Apprise { urls } => {
+            let masked_urls: Vec<&str> = urls.iter().map(|_| SECRET_MASK).collect();
+            json!({
+                "type": "apprise",
+                "urls": masked_urls,
+            })
+        }
+        NotificationChannelKind::Script { script_name } => json!({
+            "type": "script",
+            "script_name": script_name,
+        }),
+        NotificationChannelKind::Desktop => json!({
+            "type": "desktop",
+        }),
+    };
+    json!({
+        "name": ch.name,
+        "enabled": ch.enabled,
+        "kind": kind,
+        "events": ch.events,
+        "categories": ch.categories,
+    })
+}
+
+fn indexer_to_config_json(idx: &IndexerConfig) -> Value {
+    json!({
+        "name": idx.name,
+        "url": redact_url_secrets(&idx.url),
+        "api_key": mask_secret(&idx.api_key),
+        "enabled": idx.enabled,
+        "categories": idx.categories,
+    })
+}
+
 fn build_ncenter_config(cfg: &Config) -> Value {
     let desktop_enabled = cfg
         .notifications
         .iter()
         .any(|n| n.enabled && matches!(n.kind, NotificationChannelKind::Desktop));
+    let channels: Vec<Value> = cfg
+        .notifications
+        .iter()
+        .map(notification_channel_to_config_json)
+        .collect();
     json!({
         "ncenter_enable": if desktop_enabled { 1 } else { 0 },
         "ncenter_cats": ["*"],
-        "channels": cfg.notifications,
+        "nscript_parameters": cfg.nscript_parameters,
+        "channels": channels,
     })
 }
 
@@ -1552,14 +1813,14 @@ fn build_nscript_config(cfg: &Config) -> Value {
             "nscript_enable": chan.enabled,
             "nscript_cats": cats,
             "nscript_script": script_name,
-            "nscript_parameters": "",
+            "nscript_parameters": cfg.nscript_parameters,
         })
     } else {
         json!({
             "nscript_enable": false,
             "nscript_cats": ["*"],
             "nscript_script": "",
-            "nscript_parameters": "",
+            "nscript_parameters": cfg.nscript_parameters,
         })
     }
 }
@@ -1640,10 +1901,53 @@ fn handle_get_config(cfg: &Config, params: &HashMap<String, String>) -> (StatusC
             );
         }
         Some("ncenter") => {
-            root.insert("ncenter".into(), build_ncenter_config(cfg));
+            let mut obj = build_ncenter_config(cfg);
+            if let Some(kw) = keyword {
+                if let Some(map) = obj.as_object_mut() {
+                    let mut filtered = Map::new();
+                    let kl = kw.to_ascii_lowercase();
+                    if let Some(v) = map.remove(&kl) {
+                        filtered.insert(kl, v);
+                    }
+                    obj = Value::Object(filtered);
+                }
+            }
+            root.insert("ncenter".into(), obj);
         }
         Some("nscript") => {
-            root.insert("nscript".into(), build_nscript_config(cfg));
+            let mut obj = build_nscript_config(cfg);
+            if let Some(kw) = keyword {
+                if let Some(map) = obj.as_object_mut() {
+                    let mut filtered = Map::new();
+                    let kl = kw.to_ascii_lowercase();
+                    if let Some(v) = map.remove(&kl) {
+                        filtered.insert(kl, v);
+                    }
+                    obj = Value::Object(filtered);
+                }
+            }
+            root.insert("nscript".into(), obj);
+        }
+        Some("proxy") => {
+            root.insert(
+                "proxy".into(),
+                json!({
+                    "socks5_url": cfg.proxy.socks5_url.as_deref().map(redact_url_secrets),
+                    "http_proxy": cfg.proxy.http_proxy.as_deref().map(redact_url_secrets),
+                    "https_proxy": cfg.proxy.https_proxy.as_deref().map(redact_url_secrets),
+                    "no_proxy": cfg.proxy.no_proxy,
+                    "nntp_over_http_connect": cfg.proxy.nntp_over_http_connect,
+                }),
+            );
+        }
+        Some("indexers") => {
+            let idxs: Vec<Value> = cfg
+                .indexers
+                .iter()
+                .filter(|i| keyword.map(|kw| i.name.eq_ignore_ascii_case(kw)).unwrap_or(true))
+                .map(indexer_to_config_json)
+                .collect();
+            root.insert("indexers".into(), Value::Array(idxs));
         }
         Some(other) => {
             root.insert(other.to_string(), json!({}));
@@ -1991,16 +2295,40 @@ fn handle_set_config(engine: &NzbEngine, params: &HashMap<String, String>) -> (S
         }
         "socks5_proxy_url" => {
             let v = value.trim();
-            engine.update_config(|c| {
-                c.proxy.socks5_url = if v.is_empty() {
-                    None
-                } else {
-                    Some(v.to_string())
-                };
-            });
+            if v != SECRET_MASK {
+                engine.update_config(|c| {
+                    c.proxy.socks5_url = if v.is_empty() {
+                        None
+                    } else {
+                        Some(v.to_string())
+                    };
+                });
+            }
+            let effective = engine
+                .config_snapshot()
+                .proxy
+                .socks5_url
+                .as_deref()
+                .map(redact_url_secrets)
+                .unwrap_or_default();
             return (
                 StatusCode::OK,
-                json!({ "status": true, "config": { "misc": { "socks5_proxy_url": v } } }),
+                json!({ "status": true, "config": { "misc": { "socks5_proxy_url": effective } } }),
+            );
+        }
+        "nscript_parameters" => {
+            let v = value.to_string();
+            engine.update_config(|c| c.nscript_parameters = v.clone());
+            let sec_key = if section == "ncenter" {
+                "ncenter"
+            } else if section == "misc" {
+                "misc"
+            } else {
+                "nscript"
+            };
+            return (
+                StatusCode::OK,
+                json!({ "status": true, "config": { sec_key: { "nscript_parameters": v } } }),
             );
         }
         "quota_size" => {
@@ -2102,7 +2430,9 @@ fn handle_set_config_server(
         srv.username = u.clone();
     }
     if let Some(pw) = params.get("password") {
-        srv.password = pw.clone();
+        if pw != SECRET_MASK {
+            srv.password = pw.clone();
+        }
     }
     if let Some(c) = params
         .get("connections")
@@ -2376,13 +2706,22 @@ fn handle_set_server(engine: &NzbEngine, params: &HashMap<String, String>) -> (S
         .and_then(|s| s.parse::<usize>().ok())
         .map(|v| v.max(1));
 
+    let cfg_snap = engine.config_snapshot();
+    let existing_srv = cfg_snap.servers.iter().find(|s| s.name == name.trim());
+    let password = match params.get("password") {
+        Some(pw) if pw == SECRET_MASK => existing_srv.map(|s| s.password.clone()).unwrap_or_default(),
+        Some(pw) => pw.clone(),
+        None => existing_srv.map(|s| s.password.clone()).unwrap_or_default(),
+    };
+    let custom_ca_pem = existing_srv.and_then(|s| s.custom_ca_pem.clone());
+
     let srv = ServerConfig {
         name: name.trim().to_string(),
         display_name: name.trim().to_string(),
         host,
         port,
         username: params.get("username").cloned().unwrap_or_default(),
-        password: params.get("password").cloned().unwrap_or_default(),
+        password,
         connections: connections.max(1),
         priority,
         enabled,
@@ -2391,7 +2730,7 @@ fn handle_set_server(engine: &NzbEngine, params: &HashMap<String, String>) -> (S
         ssl,
         ssl_verify,
         ssl_ciphers,
-        custom_ca_pem: None,
+        custom_ca_pem,
         retention_days,
         quota_bytes: params
             .get("quota_bytes")
@@ -3169,6 +3508,8 @@ mod tests {
             .unwrap();
         let st = &st_resp["status"];
         assert_eq!(st["confighelpuri"], "");
+        assert!(st["new_release"].is_null());
+        assert!(st["new_rel_url"].is_null());
         assert!(st["pid"].as_u64().is_some());
         assert!(st["servers"].as_array().is_some());
         assert!(st["warnings"].as_array().is_some());
@@ -3181,10 +3522,393 @@ mod tests {
             .json()
             .await
             .unwrap();
+        let today = jiff::Timestamp::now().strftime("%Y-%m-%d").to_string();
         let sim1 = &ss_resp["servers"]["sim1"];
         assert!(sim1["daily"].as_object().is_some());
-        assert!(sim1["articles_tried"].as_u64().is_some());
-        assert!(sim1["articles_failed"].as_u64().is_some());
+        let tried_map = sim1["articles_tried"].as_object().unwrap();
+        let failed_map = sim1["articles_failed"].as_object().unwrap();
+        assert!(tried_map.get(&today).and_then(Value::as_u64).is_some());
+        assert!(failed_map.get(&today).and_then(Value::as_u64).is_some());
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_get_config_masks_all_secrets_and_preserves_password_on_masked_write() {
+        use nzbrush_core::config::{
+            IndexerConfig, NotificationChannel, NotificationChannelKind, SmtpTlsMode, SECRET_MASK,
+        };
+        use std::collections::HashMap;
+
+        let (_tmp, engine, base, handle) = setup_test_api(false).await;
+        engine.update_config(|c| {
+            c.servers[0].password = "AuditSecret123".into();
+            c.servers.push(ServerConfig {
+                name: "nopass".into(),
+                display_name: "nopass".into(),
+                host: "127.0.0.1".into(),
+                port: 1199,
+                password: String::new(),
+                ..Default::default()
+            });
+            c.proxy.socks5_url = Some("socks5://pxuser:PxSecret111@127.0.0.1:1080".into());
+            c.proxy.http_proxy = Some("http://hpuser:HttpProxySecret222@127.0.0.1:8080".into());
+            c.proxy.https_proxy = Some("https://hpsuser:HttpsProxySecret333@127.0.0.1:8443".into());
+            c.indexers.push(IndexerConfig {
+                name: "idx1".into(),
+                url: "https://idxuser:IdxUrlSecret@indexer.invalid/api?apikey=IdxQuerySecret".into(),
+                api_key: "IndexerSecret444".into(),
+                enabled: true,
+                categories: vec![],
+            });
+            let mut wh_headers = HashMap::new();
+            wh_headers.insert("Authorization".into(), "Bearer HeaderSecret999".into());
+            wh_headers.insert("X-Custom-Tag".into(), "safe-tag".into());
+            c.notifications = vec![
+                NotificationChannel {
+                    name: "smtp1".into(),
+                    enabled: true,
+                    kind: NotificationChannelKind::Smtp {
+                        host: "smtp.invalid".into(),
+                        port: 587,
+                        username: "mailer".into(),
+                        password: "SmtpSecret456".into(),
+                        from: "a@example.invalid".into(),
+                        to: vec!["b@example.invalid".into()],
+                        template: None,
+                        tls_mode: SmtpTlsMode::StartTls,
+                        custom_ca_pem: Some("-----BEGIN CERTIFICATE-----\nCaSecretCert\n-----END CERTIFICATE-----".into()),
+                    },
+                    events: vec![],
+                    categories: vec![],
+                },
+                NotificationChannel {
+                    name: "wh1".into(),
+                    enabled: true,
+                    kind: NotificationChannelKind::Webhook {
+                        url: "https://user:whpass@hooks.invalid/cb?token=WhTok789".into(),
+                        headers: wh_headers,
+                    },
+                    events: vec![],
+                    categories: vec![],
+                },
+                NotificationChannel {
+                    name: "ap1".into(),
+                    enabled: true,
+                    kind: NotificationChannelKind::Apprise {
+                        urls: vec!["tgram://123456:AppriseSecret000/98765".into()],
+                    },
+                    events: vec![],
+                    categories: vec![],
+                },
+            ];
+        });
+
+        let client = reqwest::Client::new();
+        let forbidden = [
+            "AuditSecret123",
+            "SmtpSecret456",
+            "CaSecretCert",
+            "whpass",
+            "WhTok789",
+            "HeaderSecret999",
+            "AppriseSecret000",
+            "PxSecret111",
+            "HttpProxySecret222",
+            "HttpsProxySecret333",
+            "IndexerSecret444",
+            "IdxUrlSecret",
+            "IdxQuerySecret",
+        ];
+
+        for query in [
+            "mode=get_config",
+            "mode=get_config&section=servers",
+            "mode=get_config&section=ncenter",
+            "mode=get_config&section=misc",
+            "mode=get_config&section=proxy",
+            "mode=get_config&section=indexers",
+            "mode=fullstatus",
+        ] {
+            let body: Value = client
+                .get(format!("{base}?{query}&apikey=test-api-key"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let serialized = serde_json::to_string(&body).unwrap();
+            for secret in forbidden {
+                assert!(
+                    !serialized.contains(secret),
+                    "secret '{secret}' leaked in {query}: {serialized}"
+                );
+            }
+        }
+
+        // Verify masked vs empty password formatting and non-sensitive webhook header preservation
+        let full_cfg: Value = client
+            .get(format!("{base}?mode=get_config&apikey=test-api-key"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let servers = full_cfg["config"]["servers"].as_array().unwrap();
+        let sim1 = servers.iter().find(|s| s["name"] == "sim1").unwrap();
+        let nopass = servers.iter().find(|s| s["name"] == "nopass").unwrap();
+        assert_eq!(sim1["password"], SECRET_MASK);
+        assert_eq!(nopass["password"], "");
+
+        let channels = full_cfg["config"]["ncenter"]["channels"].as_array().unwrap();
+        let wh = channels.iter().find(|c| c["name"] == "wh1").unwrap();
+        assert_eq!(wh["kind"]["headers"]["Authorization"], SECRET_MASK);
+        assert_eq!(wh["kind"]["headers"]["X-Custom-Tag"], "safe-tag");
+        let ap = channels.iter().find(|c| c["name"] == "ap1").unwrap();
+        assert_eq!(ap["kind"]["urls"][0], SECRET_MASK);
+
+        // Sending SECRET_MASK back via set_config&section=servers preserves stored password
+        let upd_cfg: Value = client
+            .get(format!(
+                "{base}?mode=set_config&section=servers&keyword=sim1&password={SECRET_MASK}&connections=9&apikey=test-api-key"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(upd_cfg["status"], true);
+        assert_eq!(upd_cfg["config"]["servers"][0]["password"], SECRET_MASK);
+        assert_eq!(engine.config_snapshot().servers[0].password, "AuditSecret123");
+        assert_eq!(engine.config_snapshot().servers[0].connections, 9);
+
+        // Sending SECRET_MASK back via set_server also preserves stored password
+        let upd_srv: Value = client
+            .get(format!(
+                "{base}?mode=set_server&name=sim1&host=127.0.0.1&port=1190&password={SECRET_MASK}&connections=5&apikey=test-api-key"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(upd_srv["status"], true);
+        assert_eq!(engine.config_snapshot().servers[0].password, "AuditSecret123");
+        assert_eq!(engine.config_snapshot().servers[0].connections, 5);
+
+        // Brand-new server created with password=SECRET_MASK stores empty password
+        let new_cfg: Value = client
+            .get(format!(
+                "{base}?mode=set_config&section=servers&keyword=brandnew1&host=127.0.0.1&port=1192&password={SECRET_MASK}&apikey=test-api-key"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(new_cfg["status"], true);
+        let bn1 = engine
+            .config_snapshot()
+            .servers
+            .into_iter()
+            .find(|s| s.name == "brandnew1")
+            .unwrap();
+        assert_eq!(bn1.password, "");
+
+        let new_srv: Value = client
+            .get(format!(
+                "{base}?mode=set_server&name=brandnew2&host=127.0.0.1&port=1193&password={SECRET_MASK}&apikey=test-api-key"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(new_srv["status"], true);
+        let bn2 = engine
+            .config_snapshot()
+            .servers
+            .into_iter()
+            .find(|s| s.name == "brandnew2")
+            .unwrap();
+        assert_eq!(bn2.password, "");
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_addlocalfile_and_addurl_malformed_nzb_handling() {
+        use axum::routing::get;
+        use axum::Router;
+
+        let (tmp, engine, base, handle) = setup_test_api(false).await;
+        engine.pause_global(None).await;
+        let client = reqwest::Client::new();
+
+        let nzb_dir = tmp.path().join("nzbs");
+        std::fs::create_dir_all(&nzb_dir).unwrap();
+
+        let valid = sample_nzb();
+        let trunc = valid[..valid.len() / 2].to_string();
+        let no_files = r#"<?xml version="1.0" encoding="UTF-8"?><nzb xmlns="http://www.newzbin.com/DTD/2003/nzb"></nzb>"#.to_string();
+        let variants: Vec<(&str, Vec<u8>)> = vec![
+            ("cz_not_xml.nzb", b"not xml at all".to_vec()),
+            ("cz_truncated.nzb", trunc.into_bytes()),
+            ("cz_empty_file.nzb", Vec::new()),
+            ("cz_no_files.nzb", no_files.into_bytes()),
+        ];
+
+        for (fname, data) in &variants {
+            std::fs::write(nzb_dir.join(fname), data).unwrap();
+        }
+        std::fs::write(nzb_dir.join("valid.nzb"), valid.as_bytes()).unwrap();
+
+        // Serve files over local HTTP for addurl testing
+        let serve_dir = nzb_dir.clone();
+        let file_router = Router::new().route(
+            "/:fname",
+            get(move |axum::extract::Path(fname): axum::extract::Path<String>| {
+                let dir = serve_dir.clone();
+                async move {
+                    match std::fs::read(dir.join(&fname)) {
+                        Ok(bytes) => (axum::http::StatusCode::OK, bytes),
+                        Err(_) => (axum::http::StatusCode::NOT_FOUND, Vec::new()),
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let file_addr = listener.local_addr().unwrap();
+        let file_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, file_router).await;
+        });
+
+        // 1. addlocalfile on each malformed variant -> HTTP 200, status=false, nzo_ids=[], warning recorded, no queue/history
+        for (fname, _) in &variants {
+            let path = nzb_dir.join(fname);
+            let resp = client
+                .get(format!("{base}?mode=addlocalfile&apikey=test-api-key"))
+                .query(&[("name", path.to_string_lossy().as_ref())])
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 200, "addlocalfile {fname} must return HTTP 200");
+            let body: Value = resp.json().await.unwrap();
+            assert_eq!(body["status"], false);
+            assert_eq!(body["nzo_ids"], serde_json::json!([]));
+            assert!(body["error"].as_str().is_some());
+        }
+        assert!(engine.store.list_active_jobs().unwrap().is_empty());
+        assert!(engine.store.list_history(false, false, None, None).unwrap().is_empty());
+        assert_eq!(engine.store.list_warnings().unwrap().len(), 4);
+
+        // 2. addurl on each malformed variant -> HTTP 200, status=true, nzo_ids=[id], Failed history entry
+        for (fname, _) in &variants {
+            let url = format!("http://{file_addr}/{fname}");
+            let resp = client
+                .get(format!("{base}?mode=addurl&apikey=test-api-key"))
+                .query(&[("name", url.as_str())])
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 200, "addurl {fname} must return HTTP 200");
+            let body: Value = resp.json().await.unwrap();
+            assert_eq!(body["status"], true);
+            let ids = body["nzo_ids"].as_array().unwrap();
+            assert_eq!(ids.len(), 1);
+            let id = ids[0].as_str().unwrap();
+
+            let hist = engine.store.list_history(false, false, None, None).unwrap();
+            let entry = hist.iter().find(|h| h.nzo_id == id).expect("failed history entry missing");
+            assert_eq!(entry.status, "Failed");
+            assert_eq!(
+                entry.fail_message,
+                format!("URL Fetching failed; Empty NZB file {fname}")
+            );
+        }
+        assert!(engine.store.list_active_jobs().unwrap().is_empty());
+        assert_eq!(engine.store.list_warnings().unwrap().len(), 8);
+
+        // 3. addurl on valid NZB -> HTTP 200, status=true, enqueued
+        let ok_url = format!("http://{file_addr}/valid.nzb");
+        let ok_resp = client
+            .get(format!("{base}?mode=addurl&apikey=test-api-key"))
+            .query(&[("name", ok_url.as_str())])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), 200);
+        let ok_body: Value = ok_resp.json().await.unwrap();
+        assert_eq!(ok_body["status"], true);
+        assert_eq!(ok_body["nzo_ids"].as_array().unwrap().len(), 1);
+        assert_eq!(engine.store.list_active_jobs().unwrap().len(), 1);
+
+        file_handle.abort();
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_nscript_parameters_config_roundtrip() {
+        let (tmp, _engine, base, handle) = setup_test_api(false).await;
+        let client = reqwest::Client::new();
+
+        // Set via section=nscript
+        let set_resp: Value = client
+            .get(format!("{base}?mode=set_config&section=nscript&keyword=nscript_parameters&apikey=test-api-key"))
+            .query(&[("value", "--tag alpha --verbose")])
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(set_resp["status"], true);
+        assert_eq!(set_resp["config"]["nscript"]["nscript_parameters"], "--tag alpha --verbose");
+
+        // Verify via get_config (nscript, ncenter, and full)
+        let ns_get: Value = client
+            .get(format!("{base}?mode=get_config&section=nscript&apikey=test-api-key"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(ns_get["config"]["nscript"]["nscript_parameters"], "--tag alpha --verbose");
+
+        let nc_get: Value = client
+            .get(format!("{base}?mode=get_config&section=ncenter&apikey=test-api-key"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(nc_get["config"]["ncenter"]["nscript_parameters"], "--tag alpha --verbose");
+
+        // Verify persisted to TOML on disk
+        let reloaded = Config::load_toml(&tmp.path().join("nzbrush.toml")).unwrap();
+        assert_eq!(reloaded.nscript_parameters, "--tag alpha --verbose");
+
+        // Also update via section=misc
+        let set_misc: Value = client
+            .get(format!("{base}?mode=set_config&section=misc&keyword=nscript_parameters&apikey=test-api-key"))
+            .query(&[("value", "--mode beta")])
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(set_misc["status"], true);
+        let reloaded2 = Config::load_toml(&tmp.path().join("nzbrush.toml")).unwrap();
+        assert_eq!(reloaded2.nscript_parameters, "--mode beta");
 
         handle.abort();
     }
