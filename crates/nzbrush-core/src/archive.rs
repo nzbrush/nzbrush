@@ -344,6 +344,10 @@ fn extract_zip(
                 encrypted: is_encrypted,
             }));
         }
+        // Clean up any partial files written before a later entry failed password check
+        for p in extracted {
+            let _ = std::fs::remove_file(p);
+        }
     }
 
     Ok(ExtractOutcome::WrongPassword { encrypted: true })
@@ -353,45 +357,87 @@ fn extract_7z(
     path: &Path,
     dest_dir: &Path,
     flat: bool,
-    _passwords: &[PasswordCandidate],
+    passwords: &[PasswordCandidate],
 ) -> Result<ExtractOutcome> {
     let data = std::fs::read(path)?;
-    let mut extracted = Vec::new();
-    let res = sevenz_rust::decompress_with_extract_fn(
-        Cursor::new(&data),
-        dest_dir,
-        |entry, reader, _| {
-            if entry.is_directory() {
-                return Ok(true);
+
+    let run_extract = |pw: sevenz_rust::Password| -> std::result::Result<Vec<PathBuf>, (String, Vec<PathBuf>)> {
+        let mut extracted = Vec::new();
+        let res = sevenz_rust::decompress_with_extract_fn_and_password(
+            Cursor::new(&data),
+            dest_dir,
+            pw,
+            |entry, reader, _| {
+                if entry.is_directory() {
+                    return Ok(true);
+                }
+                let target = safe_join_extract_path(dest_dir, entry.name(), flat)
+                    .map_err(|e| sevenz_rust::Error::other(e.to_string()))?;
+                if let Some(p) = target.parent() {
+                    std::fs::create_dir_all(p)?;
+                }
+                let mut out = File::create(&target)?;
+                std::io::copy(reader, &mut out)?;
+                extracted.push(target);
+                Ok(true)
+            },
+        );
+        match res {
+            Ok(()) => Ok(extracted),
+            Err(e) => Err((e.to_string(), extracted)),
+        }
+    };
+
+    // 1. Try without password first
+    let first_err = match run_extract(sevenz_rust::Password::empty()) {
+        Ok(extracted) => {
+            return Ok(ExtractOutcome::Success(ExtractReport {
+                format: ArchiveFormat::SevenZ,
+                extracted_files: extracted,
+                source_volumes: vec![path.to_path_buf()],
+                used_password_source: None,
+                encrypted: false,
+            }));
+        }
+        Err((msg, partial)) => {
+            for p in partial {
+                let _ = std::fs::remove_file(p);
             }
-            let target = safe_join_extract_path(dest_dir, entry.name(), flat)
-                .map_err(|e| sevenz_rust::Error::other(e.to_string()))?;
-            if let Some(p) = target.parent() {
-                std::fs::create_dir_all(p)?;
+            msg
+        }
+    };
+
+    let lower_err = first_err.to_ascii_lowercase();
+    let looks_encrypted = lower_err.contains("password")
+        || lower_err.contains("encrypt")
+        || lower_err.contains("aes")
+        || lower_err.contains("decrypt")
+        || lower_err.contains("maybe");
+
+    // 2. Try candidate passwords via AES256SHA256 decryption
+    for cand in passwords {
+        match run_extract(sevenz_rust::Password::from(cand.value.as_str())) {
+            Ok(extracted) => {
+                return Ok(ExtractOutcome::Success(ExtractReport {
+                    format: ArchiveFormat::SevenZ,
+                    extracted_files: extracted,
+                    source_volumes: vec![path.to_path_buf()],
+                    used_password_source: Some(cand.source.clone()),
+                    encrypted: true,
+                }));
             }
-            let mut out = File::create(&target)?;
-            std::io::copy(reader, &mut out)?;
-            extracted.push(target);
-            Ok(true)
-        },
-    );
-    if res.is_ok() {
-        return Ok(ExtractOutcome::Success(ExtractReport {
-            format: ArchiveFormat::SevenZ,
-            extracted_files: extracted,
-            source_volumes: vec![path.to_path_buf()],
-            used_password_source: None,
-            encrypted: false,
-        }));
+            Err((_msg, partial)) => {
+                for p in partial {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
     }
 
-    let err_str = res.unwrap_err().to_string();
-    if err_str.to_ascii_lowercase().contains("password")
-        || err_str.to_ascii_lowercase().contains("encrypt")
-    {
+    if looks_encrypted || !passwords.is_empty() {
         Ok(ExtractOutcome::WrongPassword { encrypted: true })
     } else {
-        Ok(ExtractOutcome::Corrupt(format!("7z error: {err_str}")))
+        Ok(ExtractOutcome::Corrupt(format!("7z error: {first_err}")))
     }
 }
 
@@ -623,7 +669,11 @@ fn extract_rar_volumes(
             let mut ok = true;
             for raw in &raw_vols {
                 match parse_any_rar_volume_with_password(raw, Some(&cand.value)) {
-                    Ok(info) if !info.chunks.is_empty() || !info.header_encrypted => {
+                    Ok(info)
+                        if info.header_decrypted_ok
+                            || !info.chunks.is_empty()
+                            || !info.header_encrypted =>
+                    {
                         attempt_vols.push(info);
                     }
                     _ => {

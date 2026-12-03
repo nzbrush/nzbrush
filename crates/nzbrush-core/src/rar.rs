@@ -337,6 +337,78 @@ impl Sha1 {
         }
     }
 
+    fn update_rar29(&mut self, data: &mut [u8], rar350_mode: bool) {
+        let j = (self.total_len as usize) & 63;
+        let len = data.len();
+        self.total_len += len as u64;
+        if j + len > 63 {
+            let first = 64 - j;
+            self.buf.extend_from_slice(&data[..first]);
+            let blk: [u8; 64] = self.buf[..64].try_into().unwrap();
+            self.compress(&blk);
+            self.buf.clear();
+            let mut i = first;
+            while i + 63 < len {
+                let mut chunk: [u8; 64] = data[i..i + 64].try_into().unwrap();
+                if rar350_mode {
+                    self.compress_rar29_inplace(&mut chunk);
+                    data[i..i + 64].copy_from_slice(&chunk);
+                } else {
+                    self.compress(&chunk);
+                }
+                i += 64;
+            }
+            self.buf.extend_from_slice(&data[i..]);
+        } else {
+            self.buf.extend_from_slice(data);
+        }
+    }
+
+    /// RAR 2.9 / 3.x / 4.x `sha1_process_rar29` block transform: mirrors UnRAR's in-place
+    /// message-schedule transformation (`RawPut4` writeback of the 16 workspace words into `block`).
+    fn compress_rar29_inplace(&mut self, block: &mut [u8; 64]) {
+        let mut w = [0u32; 16];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes(block[4 * i..4 * i + 4].try_into().unwrap());
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = self.h;
+        for i in 0..80 {
+            let wi = if i < 16 {
+                w[i]
+            } else {
+                let v = (w[(i + 13) & 15] ^ w[(i + 8) & 15] ^ w[(i + 2) & 15] ^ w[i & 15])
+                    .rotate_left(1);
+                w[i & 15] = v;
+                v
+            };
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A827999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDCu32),
+                _ => (b ^ c ^ d, 0xCA62C1D6u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        self.h[0] = self.h[0].wrapping_add(a);
+        self.h[1] = self.h[1].wrapping_add(b);
+        self.h[2] = self.h[2].wrapping_add(c);
+        self.h[3] = self.h[3].wrapping_add(d);
+        self.h[4] = self.h[4].wrapping_add(e);
+        for i in 0..16 {
+            block[4 * i..4 * i + 4].copy_from_slice(&w[i].to_le_bytes());
+        }
+    }
+
     fn compress(&mut self, block: &[u8; 64]) {
         let mut w = [0u32; 80];
         for i in 0..16 {
@@ -393,9 +465,20 @@ impl Sha1 {
 }
 
 /// Real RAR3/RAR4 AES-128 key & IV derivation via 0x40000 rounds of SHA-1 over UTF-16LE password + salt.
+/// Uses UnRAR's `sha1_process_rar29` (`rar350_mode = true`) by default and caps password at 127 UTF-16 units.
 pub fn rar4_derive_aes128_key_iv(password: &str, salt: Option<&[u8; 8]>) -> ([u8; 16], [u8; 16]) {
+    rar4_derive_aes128_key_iv_ex(password, salt, true)
+}
+
+/// Configurable RAR3/RAR4 AES-128 key & IV derivation (`rar350_mode = true` replicates UnRAR's
+/// `sha1_process_rar29` in-place `RawPsw` transform for passwords > 28 chars; `false` uses clean SHA-1).
+pub fn rar4_derive_aes128_key_iv_ex(
+    password: &str,
+    salt: Option<&[u8; 8]>,
+    rar350_mode: bool,
+) -> ([u8; 16], [u8; 16]) {
     let mut raw = Vec::new();
-    for unit in password.encode_utf16() {
+    for unit in password.encode_utf16().take(127) {
         raw.extend_from_slice(&unit.to_le_bytes());
     }
     if let Some(s) = salt {
@@ -407,7 +490,7 @@ pub fn rar4_derive_aes128_key_iv(password: &str, salt: Option<&[u8; 8]>) -> ([u8
     let mut iv = [0u8; 16];
 
     for i in 0..ROUNDS {
-        sha.update(&raw);
+        sha.update_rar29(&mut raw, rar350_mode);
         let p = [i as u8, (i >> 8) as u8, (i >> 16) as u8];
         sha.update(&p);
         if i % (ROUNDS / 16) == 0 {
@@ -644,11 +727,13 @@ fn apply_rar5_filter(buf: &mut [u8], f: &Rar5Filter, file_offset: usize) {
 pub struct Rar5StreamDecoder {
     in_buf: Vec<u8>,
     in_byte_pos: usize,
-    /// Sliding dictionary window (accumulates unpacked bytes for back-references)
+    /// Sliding dictionary window (retains only the trailing dictionary window once emitted)
     window: Vec<u8>,
+    /// Number of bytes already discarded from the front of `window` for the current file
+    window_discarded: usize,
     /// Start offset in `window` for the current file
     file_start: usize,
-    /// Number of bytes already emitted to caller for the current file
+    /// Number of bytes already emitted to caller for the current file (total logical file offset)
     emitted_in_file: usize,
     /// Expected unpacked size of current file (`None` when `FHFL_UNPUNKNOWN` is set)
     expected_unpacked: Option<usize>,
@@ -670,6 +755,7 @@ impl Rar5StreamDecoder {
             in_buf: Vec::new(),
             in_byte_pos: 0,
             window: Vec::with_capacity(unpacked_size.unwrap_or(0).min(4 * 1024 * 1024)),
+            window_discarded: 0,
             file_start: 0,
             emitted_in_file: 0,
             expected_unpacked: unpacked_size,
@@ -695,10 +781,12 @@ impl Rar5StreamDecoder {
         self.finished = false;
         if !solid {
             self.window.clear();
+            self.window_discarded = 0;
             self.file_start = 0;
             self.old_dist = [1usize; 4];
             self.last_length = 0;
         } else {
+            self.window_discarded = 0;
             self.file_start = self.window.len();
         }
         self.emitted_in_file = 0;
@@ -719,7 +807,7 @@ impl Rar5StreamDecoder {
 
         let target_win_len = self
             .expected_unpacked
-            .map(|sz| self.file_start + sz)
+            .map(|sz| self.file_start + sz.saturating_sub(self.window_discarded))
             .unwrap_or(usize::MAX);
 
         while !self.finished && self.window.len() < target_win_len {
@@ -847,7 +935,8 @@ impl Rar5StreamDecoder {
                     } else {
                         1
                     };
-                    let cur_file_pos = self.window.len().saturating_sub(self.file_start);
+                    let cur_file_pos =
+                        self.window_discarded + self.window.len().saturating_sub(self.file_start);
                     self.filters.push(Rar5Filter {
                         block_start: cur_file_pos + rel_start,
                         block_length,
@@ -928,7 +1017,8 @@ impl Rar5StreamDecoder {
         }
 
         // Apply any ready filters and emit safe decoded bytes immediately
-        let produced_in_file = self.window.len().saturating_sub(self.file_start);
+        let produced_in_file =
+            self.window_discarded + self.window.len().saturating_sub(self.file_start);
         // Apply completed filters whose range is fully decoded
         let mut safe_limit = produced_in_file;
         let mut idx = 0;
@@ -936,8 +1026,9 @@ impl Rar5StreamDecoder {
             let f = self.filters[idx].clone();
             let f_end = f.block_start.saturating_add(f.block_length);
             if f_end <= produced_in_file {
-                let abs_start = self.file_start + f.block_start;
-                let abs_end = self.file_start + f_end;
+                let abs_start =
+                    self.file_start + f.block_start.saturating_sub(self.window_discarded);
+                let abs_end = self.file_start + f_end.saturating_sub(self.window_discarded);
                 apply_rar5_filter(&mut self.window[abs_start..abs_end], &f, f.block_start);
                 self.filters.remove(idx);
             } else {
@@ -946,34 +1037,55 @@ impl Rar5StreamDecoder {
             }
         }
 
-        if safe_limit > self.emitted_in_file {
-            let slice =
-                self.window[self.file_start + self.emitted_in_file..self.file_start + safe_limit]
-                    .to_vec();
+        let out = if safe_limit > self.emitted_in_file {
+            let rel_start =
+                self.file_start + self.emitted_in_file.saturating_sub(self.window_discarded);
+            let rel_end = self.file_start + safe_limit.saturating_sub(self.window_discarded);
+            let slice = self.window[rel_start..rel_end].to_vec();
             self.emitted_in_file = safe_limit;
-            Ok(slice)
+            slice
         } else {
-            Ok(Vec::new())
+            Vec::new()
+        };
+
+        // Bound peak memory for large streaming RAR5 files by trimming already-emitted bytes
+        // older than a 4 MiB sliding dictionary tail whenever no pending filters reference them.
+        const STREAM_DICT_RETAIN: usize = 4 * 1024 * 1024;
+        if self.filters.is_empty() && self.file_start == 0 {
+            let in_win_emitted = self.emitted_in_file.saturating_sub(self.window_discarded);
+            if in_win_emitted > STREAM_DICT_RETAIN * 2 {
+                let drop_bytes = in_win_emitted - STREAM_DICT_RETAIN;
+                self.window.drain(..drop_bytes);
+                self.window_discarded += drop_bytes;
+            }
         }
+
+        Ok(out)
     }
 
     /// Finalize stream after final volume has been fed; returns remaining plaintext bytes.
     pub fn finish(&mut self) -> Result<Vec<u8>> {
         let mut tail = self.decode_available()?;
-        let produced_in_file = self.window.len().saturating_sub(self.file_start);
+        let produced_in_file =
+            self.window_discarded + self.window.len().saturating_sub(self.file_start);
         // Apply any remaining filters clipped to EOF
         for f in self.filters.drain(..) {
             if f.block_start < produced_in_file {
-                let abs_start = self.file_start + f.block_start;
-                let abs_end = self.file_start + (f.block_start + f.block_length).min(produced_in_file);
+                let abs_start =
+                    self.file_start + f.block_start.saturating_sub(self.window_discarded);
+                let abs_end = self.file_start
+                    + (f.block_start + f.block_length)
+                        .min(produced_in_file)
+                        .saturating_sub(self.window_discarded);
                 apply_rar5_filter(&mut self.window[abs_start..abs_end], &f, f.block_start);
             }
         }
         if produced_in_file > self.emitted_in_file {
-            tail.extend_from_slice(
-                &self.window
-                    [self.file_start + self.emitted_in_file..self.file_start + produced_in_file],
-            );
+            let rel_start =
+                self.file_start + self.emitted_in_file.saturating_sub(self.window_discarded);
+            let rel_end =
+                self.file_start + produced_in_file.saturating_sub(self.window_discarded);
+            tail.extend_from_slice(&self.window[rel_start..rel_end]);
             self.emitted_in_file = produced_in_file;
         }
         if let Some(exp) = self.expected_unpacked {
@@ -1289,6 +1401,7 @@ pub struct UnifiedRarVolume {
     pub is_first_volume: bool,
     pub volume_number: Option<u64>,
     pub header_encrypted: bool,
+    pub header_decrypted_ok: bool,
     pub chunks: Vec<UnifiedRarChunk>,
 }
 
@@ -1342,6 +1455,7 @@ pub fn parse_rar5_volume_with_password(
     let mut is_first_volume = true;
     let mut volume_number: Option<u64> = None;
     let mut header_encrypted = false;
+    let mut header_decrypted_ok = false;
     let mut hdr_aes_key: Option<[u8; 32]> = None;
     let mut chunks = Vec::new();
 
@@ -1390,6 +1504,7 @@ pub fn parse_rar5_volume_with_password(
                     is_first_volume,
                     volume_number,
                     header_encrypted: true,
+                    header_decrypted_ok: false,
                     chunks: Vec::new(),
                 });
             }
@@ -1448,11 +1563,13 @@ pub fn parse_rar5_volume_with_password(
                                 is_first_volume,
                                 volume_number,
                                 header_encrypted: true,
+                                header_decrypted_ok: false,
                                 chunks: Vec::new(),
                             });
                         }
                     }
                     hdr_aes_key = Some(aes_key);
+                    header_decrypted_ok = true;
                 } else {
                     break;
                 }
@@ -1580,6 +1697,7 @@ pub fn parse_rar5_volume_with_password(
         is_first_volume,
         volume_number,
         header_encrypted,
+        header_decrypted_ok,
         chunks,
     })
 }
@@ -1811,6 +1929,8 @@ const RAR4_HEAD_ENDARC: u8 = 0x7B;
 const RAR4_MHD_VOLUME: u16 = 0x0001;
 const RAR4_MHD_PASSWORD: u16 = 0x0080;
 const RAR4_MHD_FIRSTVOLUME: u16 = 0x0100;
+const RAR4_MHD_ENCRYPTVER: u16 = 0x0200;
+const RAR4_HEAD_SUB: u8 = 0x7A;
 const RAR4_LHD_SPLIT_BEFORE: u16 = 0x0001;
 const RAR4_LHD_SPLIT_AFTER: u16 = 0x0002;
 const RAR4_LHD_PASSWORD: u16 = 0x0004;
@@ -1836,7 +1956,10 @@ pub fn parse_rar4_unified_with_password(
     let mut is_multivolume = false;
     let mut is_first_volume = false;
     let mut header_encrypted = false;
+    let mut header_decrypted_ok = false;
     let mut decrypt_headers = false;
+    let mut main_encrypt_ver: u8 = 29;
+    let mut confirmed_rar350_mode: Option<bool> = None;
     let mut chunks = Vec::new();
 
     while pos + 7 <= data.len() {
@@ -1849,32 +1972,64 @@ pub fn parse_rar4_unified_with_password(
                 break;
             }
             let salt: [u8; 8] = data[pos..pos + 8].try_into().unwrap();
-            let (aes_key, iv) = rar4_derive_aes128_key_iv(pw, Some(&salt));
-            let first16 = aes_cbc_decrypt(&aes_key, &iv, &data[pos + 8..pos + 24]);
-            let head_size = u16::from_le_bytes([first16[5], first16[6]]) as usize;
-            if head_size < 7 {
-                return Ok(UnifiedRarVolume {
-                    is_rar5: false,
-                    is_multivolume,
-                    is_first_volume,
-                    volume_number: None,
-                    header_encrypted: true,
-                    chunks: Vec::new(),
-                });
+            let pw_long = pw.encode_utf16().count() >= 28;
+            let primary_mode = confirmed_rar350_mode.unwrap_or(main_encrypt_ver < 36);
+            let modes_to_try: &[bool] = if pw_long && confirmed_rar350_mode.is_none() {
+                if primary_mode {
+                    &[true, false]
+                } else {
+                    &[false, true]
+                }
+            } else if primary_mode {
+                &[true]
+            } else {
+                &[false]
+            };
+
+            let mut decrypted_hdr: Option<(Vec<u8>, usize, bool)> = None;
+            for &mode in modes_to_try {
+                let (aes_key, iv) = rar4_derive_aes128_key_iv_ex(pw, Some(&salt), mode);
+                let first16 = aes_cbc_decrypt(&aes_key, &iv, &data[pos + 8..pos + 24]);
+                let head_size = u16::from_le_bytes([first16[5], first16[6]]) as usize;
+                if head_size < 7 {
+                    continue;
+                }
+                let enc_len = head_size.div_ceil(16) * 16;
+                if pos + 8 + enc_len > data.len() {
+                    continue;
+                }
+                let full_pt = aes_cbc_decrypt(&aes_key, &iv, &data[pos + 8..pos + 8 + enc_len]);
+                let candidate = &full_pt[..head_size];
+                let head_crc = u16::from_le_bytes([candidate[0], candidate[1]]);
+                let calc_crc = (crc32fast::hash(&candidate[2..head_size]) & 0xFFFF) as u16;
+                if calc_crc == head_crc {
+                    decrypted_hdr = Some((candidate.to_vec(), pos + 8 + enc_len, mode));
+                    break;
+                }
             }
-            let enc_len = head_size.div_ceil(16) * 16;
-            if pos + 8 + enc_len > data.len() {
-                return Ok(UnifiedRarVolume {
-                    is_rar5: false,
-                    is_multivolume,
-                    is_first_volume,
-                    volume_number: None,
-                    header_encrypted: true,
-                    chunks: Vec::new(),
-                });
+
+            match decrypted_hdr {
+                Some((buf, next_off, used_mode)) => {
+                    header_decrypted_ok = true;
+                    confirmed_rar350_mode = Some(used_mode);
+                    (buf, next_off)
+                }
+                None => {
+                    if header_decrypted_ok || !chunks.is_empty() {
+                        // Trailing padding / unencrypted ENDARC after already-decrypted headers
+                        break;
+                    }
+                    return Ok(UnifiedRarVolume {
+                        is_rar5: false,
+                        is_multivolume,
+                        is_first_volume,
+                        volume_number: None,
+                        header_encrypted: true,
+                        header_decrypted_ok: false,
+                        chunks: Vec::new(),
+                    });
+                }
             }
-            let full_pt = aes_cbc_decrypt(&aes_key, &iv, &data[pos + 8..pos + 8 + enc_len]);
-            (full_pt[..head_size].to_vec(), pos + 8 + enc_len)
         } else {
             let head_size = u16::from_le_bytes([data[pos + 5], data[pos + 6]]) as usize;
             if head_size < 7 || pos + head_size > data.len() {
@@ -1891,12 +2046,16 @@ pub fn parse_rar4_unified_with_password(
         let calc_crc = (crc32fast::hash(&hdr_buf[2..head_size]) & 0xFFFF) as u16;
         if calc_crc != head_crc {
             if decrypt_headers {
+                if header_decrypted_ok || !chunks.is_empty() {
+                    break;
+                }
                 return Ok(UnifiedRarVolume {
                     is_rar5: false,
                     is_multivolume,
                     is_first_volume,
                     volume_number: None,
                     header_encrypted: true,
+                    header_decrypted_ok: false,
                     chunks: Vec::new(),
                 });
             }
@@ -1910,7 +2069,16 @@ pub fn parse_rar4_unified_with_password(
                 if head_size < 11 {
                     return Err(NzbError::Archive("Truncated RAR4 ADD_SIZE".into()));
                 }
-                u32::from_le_bytes(hdr_buf[7..11].try_into().unwrap()) as u64
+                let lo = u32::from_le_bytes(hdr_buf[7..11].try_into().unwrap()) as u64;
+                if head_type == RAR4_HEAD_SUB
+                    && (head_flags & RAR4_LHD_LARGE) != 0
+                    && head_size >= 36
+                {
+                    let hi = u32::from_le_bytes(hdr_buf[32..36].try_into().unwrap()) as u64;
+                    (hi << 32) | lo
+                } else {
+                    lo
+                }
             } else {
                 0
             };
@@ -1919,6 +2087,9 @@ pub fn parse_rar4_unified_with_password(
             is_multivolume = (head_flags & RAR4_MHD_VOLUME) != 0;
             is_first_volume = (head_flags & RAR4_MHD_FIRSTVOLUME) != 0;
             header_encrypted = (head_flags & RAR4_MHD_PASSWORD) != 0;
+            if (head_flags & RAR4_MHD_ENCRYPTVER) != 0 && head_size >= 14 {
+                main_encrypt_ver = hdr_buf[13];
+            }
             if header_encrypted {
                 if password.is_none() {
                     break;
@@ -2004,6 +2175,7 @@ pub fn parse_rar4_unified_with_password(
         is_first_volume,
         volume_number: None,
         header_encrypted,
+        header_decrypted_ok,
         chunks,
     })
 }
@@ -2190,28 +2362,67 @@ pub fn decode_rar_file_payload_ex(
     password: Option<&str>,
     state: &mut RarArchiveDecoderState,
 ) -> std::result::Result<Vec<u8>, RarDecodeFailure> {
+    if !is_rar5 && encrypted {
+        let pw = password.ok_or(RarDecodeFailure::WrongPassword)?;
+        let pw_long = pw.encode_utf16().count() >= 28;
+        let modes: &[bool] = if pw_long { &[true, false] } else { &[true] };
+        let mut last_err = RarDecodeFailure::WrongPassword;
+        for &mode in modes {
+            let (aes_key, iv) = rar4_derive_aes128_key_iv_ex(pw, rar4_salt.as_ref(), mode);
+            let decrypted = aes_cbc_decrypt(&aes_key, &iv, raw_packed);
+            let plain_res = if method == 0x30 {
+                if decrypted.len() < unpacked_size as usize {
+                    Err(RarDecodeFailure::WrongPassword)
+                } else {
+                    Ok(decrypted[..unpacked_size as usize].to_vec())
+                }
+            } else {
+                decompress_rar4_stream_with_state(
+                    &decrypted,
+                    unpacked_size as usize,
+                    unp_ver,
+                    is_solid,
+                    &mut state.rar29,
+                )
+                .map_err(|_| RarDecodeFailure::WrongPassword)
+            };
+            match plain_res {
+                Ok(plain) => {
+                    if !unp_unknown && plain.len() as u64 != unpacked_size {
+                        last_err = RarDecodeFailure::WrongPassword;
+                        continue;
+                    }
+                    if has_crc32 && crc32fast::hash(&plain) != expected_crc32 {
+                        last_err = RarDecodeFailure::WrongPassword;
+                        continue;
+                    }
+                    return Ok(plain);
+                }
+                Err(e) => {
+                    last_err = e;
+                }
+            }
+        }
+        return Err(last_err);
+    }
+
     let mut rar5_hash_key: Option<[u8; 32]> = None;
     let decrypted = if encrypted {
         let pw = password.ok_or(RarDecodeFailure::WrongPassword)?;
-        if is_rar5 {
-            let ci = rar5_crypt.ok_or_else(|| {
-                RarDecodeFailure::Corrupt("Encrypted RAR5 entry missing crypto extra record".into())
-            })?;
-            let (aes_key, hash_key, pw_check, pw_check_csum) =
-                rar5_derive_keys(pw, &ci.salt, ci.lg2_count);
-            if let Some((exp_chk, exp_csum)) = ci.pw_check {
-                if pw_check != exp_chk || pw_check_csum != exp_csum {
-                    return Err(RarDecodeFailure::WrongPassword);
-                }
+        let ci = rar5_crypt.ok_or_else(|| {
+            RarDecodeFailure::Corrupt("Encrypted RAR5 entry missing crypto extra record".into())
+        })?;
+        let (aes_key, hash_key, pw_check, pw_check_csum) =
+            rar5_derive_keys(pw, &ci.salt, ci.lg2_count);
+        if let Some((exp_chk, exp_csum)) = ci.pw_check {
+            if pw_check != exp_chk || pw_check_csum != exp_csum {
+                return Err(RarDecodeFailure::WrongPassword);
             }
-            if ci.use_hash_key {
-                rar5_hash_key = Some(hash_key);
-            }
-            aes_cbc_decrypt(&aes_key, &ci.iv, raw_packed)
-        } else {
-            let (aes_key, iv) = rar4_derive_aes128_key_iv(pw, rar4_salt.as_ref());
-            aes_cbc_decrypt(&aes_key, &iv, raw_packed)
         }
+        if ci.use_hash_key {
+            rar5_hash_key = Some(hash_key);
+        }
+        aes_cbc_decrypt(&aes_key, &ci.iv, raw_packed)
     } else {
         raw_packed.to_vec()
     };

@@ -238,7 +238,6 @@ pub struct Rar29Decoder {
     rep_len_tbl: CanonHuff,
     tables_ready: bool,
     old_dist: [usize; 4],
-    old_dist_ptr: usize,
     last_dist: usize,
     last_length: usize,
     low_dist_rep_count: usize,
@@ -262,7 +261,6 @@ impl Rar29Decoder {
             rep_len_tbl: CanonHuff::default(),
             tables_ready: false,
             old_dist: [0; 4],
-            old_dist_ptr: 0,
             last_dist: 0,
             last_length: 0,
             low_dist_rep_count: 0,
@@ -276,12 +274,14 @@ impl Rar29Decoder {
         unpacked_size: usize,
         solid: bool,
     ) -> Result<Vec<u8>> {
+        if unpacked_size == 0 {
+            return Ok(Vec::new());
+        }
         if !solid {
             self.window.clear();
             self.old_table = [0u8; 404];
             self.tables_ready = false;
             self.old_dist = [0; 4];
-            self.old_dist_ptr = 0;
             self.last_dist = 0;
             self.last_length = 0;
             self.low_dist_rep_count = 0;
@@ -328,16 +328,12 @@ impl Rar29Decoder {
                     )?;
                 }
             } else if (259..263).contains(&sym) {
-                let idx = (self.old_dist_ptr.wrapping_sub(sym - 258)) & 3;
+                let idx = sym - 259; // 0 = most recent, 1 = 2nd, 2 = 3rd, 3 = 4th
                 let dist = self.old_dist[idx];
-                // Move selected distance to most-recent position
-                let mut cur = idx;
-                while cur != self.old_dist_ptr {
-                    let prev = (cur.wrapping_sub(1)) & 3;
-                    self.old_dist[cur] = self.old_dist[prev];
-                    cur = prev;
+                for k in (1..=idx).rev() {
+                    self.old_dist[k] = self.old_dist[k - 1];
                 }
-                self.old_dist[self.old_dist_ptr] = dist;
+                self.old_dist[0] = dist;
 
                 let len_slot = self.rep_len_tbl.decode(&mut br)? as usize;
                 let mut length = LDECODE[len_slot] + 2;
@@ -418,8 +414,10 @@ impl Rar29Decoder {
     }
 
     fn insert_old_dist(&mut self, dist: usize) {
-        self.old_dist_ptr = (self.old_dist_ptr + 1) & 3;
-        self.old_dist[self.old_dist_ptr] = dist;
+        self.old_dist[3] = self.old_dist[2];
+        self.old_dist[2] = self.old_dist[1];
+        self.old_dist[1] = self.old_dist[0];
+        self.old_dist[0] = dist;
     }
 
     fn read_tables29(&mut self, br: &mut MsbBitReader<'_>) -> Result<()> {
@@ -521,11 +519,13 @@ pub fn decompress_rar20_stream(compressed: &[u8], unpacked_size: usize) -> Resul
     const BC20: usize = 19;
     const TOTAL20: usize = NC20 + DC20 + RC20; // 374
 
+    if unpacked_size == 0 {
+        return Ok(Vec::new());
+    }
     let mut br = MsbBitReader::new(compressed);
     let mut old_table = [0u8; TOTAL20];
     let mut out = Vec::with_capacity(unpacked_size);
     let mut old_dist = [0usize; 4];
-    let mut old_dist_ptr = 0usize;
     let mut last_dist = 0usize;
     let mut last_length = 0usize;
 
@@ -597,15 +597,12 @@ pub fn decompress_rar20_stream(compressed: &[u8], unpacked_size: usize) -> Resul
                 copy_lz_window(&mut out, last_dist, last_length, unpacked_size)?;
             }
         } else if (257..261).contains(&sym) {
-            let idx = (old_dist_ptr.wrapping_sub(sym - 256)) & 3;
+            let idx = sym - 257; // 0 = most recent .. 3 = 4th most recent
             let dist = old_dist[idx];
-            let mut cur = idx;
-            while cur != old_dist_ptr {
-                let prev = (cur.wrapping_sub(1)) & 3;
-                old_dist[cur] = old_dist[prev];
-                cur = prev;
+            for k in (1..=idx).rev() {
+                old_dist[k] = old_dist[k - 1];
             }
-            old_dist[old_dist_ptr] = dist;
+            old_dist[0] = dist;
             let len_slot = rep_tbl.decode(&mut br)? as usize;
             let mut length = LDECODE[len_slot] + 2;
             if LBITS[len_slot] > 0 {
@@ -629,8 +626,10 @@ pub fn decompress_rar20_stream(compressed: &[u8], unpacked_size: usize) -> Resul
             if SDBITS[sd_idx] > 0 {
                 dist += br.read_bits(SDBITS[sd_idx])? as usize;
             }
-            old_dist_ptr = (old_dist_ptr + 1) & 3;
-            old_dist[old_dist_ptr] = dist;
+            old_dist[3] = old_dist[2];
+            old_dist[2] = old_dist[1];
+            old_dist[1] = old_dist[0];
+            old_dist[0] = dist;
             last_dist = dist;
             last_length = 2;
             copy_lz_window(&mut out, dist, 2, unpacked_size)?;
@@ -651,8 +650,10 @@ pub fn decompress_rar20_stream(compressed: &[u8], unpacked_size: usize) -> Resul
                     length += 1;
                 }
             }
-            old_dist_ptr = (old_dist_ptr + 1) & 3;
-            old_dist[old_dist_ptr] = dist;
+            old_dist[3] = old_dist[2];
+            old_dist[2] = old_dist[1];
+            old_dist[1] = old_dist[0];
+            old_dist[0] = dist;
             last_dist = dist;
             last_length = length;
             copy_lz_window(&mut out, dist, length, unpacked_size)?;
