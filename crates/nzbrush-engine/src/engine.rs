@@ -122,6 +122,7 @@ impl Drop for BackgroundLoops {
 /// PAR2, Direct Unpack, watch folder, RSS, indexers, schedules, scripts, and notifications.
 pub struct NzbEngine {
     pub config: Mutex<Config>,
+    config_path: Mutex<Option<PathBuf>>,
     pub store: Arc<StateStore>,
     pub pool: Arc<ProviderPool>,
     pub limiter: Arc<ResourceLimiter>,
@@ -142,6 +143,7 @@ pub struct NzbEngine {
     pp_paused: AtomicBool,
     quota_paused: AtomicBool,
     paused_categories: Mutex<HashSet<String>>,
+    paused_jobs: Mutex<HashSet<String>>,
     cancelled_jobs: Mutex<HashSet<String>>,
     last_pause_reason: Mutex<Option<String>>,
     /// Maps nzo_id -> indexer header password (not persisted in plain logs)
@@ -179,6 +181,7 @@ impl NzbEngine {
 
         let engine = Arc::new(Self {
             config: Mutex::new(cfg),
+            config_path: Mutex::new(None),
             store,
             pool,
             limiter,
@@ -194,6 +197,7 @@ impl NzbEngine {
             pp_paused: AtomicBool::new(false),
             quota_paused: AtomicBool::new(false),
             paused_categories: Mutex::new(HashSet::new()),
+            paused_jobs: Mutex::new(HashSet::new()),
             cancelled_jobs: Mutex::new(HashSet::new()),
             last_pause_reason: Mutex::new(None),
             indexer_passwords: Mutex::new(HashMap::new()),
@@ -216,15 +220,32 @@ impl NzbEngine {
         Ok(engine)
     }
 
+    /// Bind a TOML configuration path so runtime config mutations persist across restarts.
+    pub fn set_config_path(&self, path: PathBuf) {
+        *self.config_path.lock() = Some(path);
+    }
+
+    /// Persist the current in-memory configuration to `config_path` if configured.
+    pub fn persist_config(&self) -> Result<()> {
+        let Some(path) = self.config_path.lock().clone() else {
+            return Ok(());
+        };
+        let cfg = self.config.lock().clone();
+        cfg.save_toml(&path)
+    }
+
     pub fn config_snapshot(&self) -> Config {
         self.config.lock().clone()
     }
 
     pub fn update_config<F: FnOnce(&mut Config)>(&self, f: F) {
-        let mut cfg = self.config.lock();
-        f(&mut cfg);
-        self.pool.update_proxy(cfg.proxy.clone());
-        self.pool.limiter.set_limit(cfg.bandwidth_limit_bps);
+        {
+            let mut cfg = self.config.lock();
+            f(&mut cfg);
+            self.pool.update_proxy(cfg.proxy.clone());
+            self.pool.limiter.set_limit(cfg.bandwidth_limit_bps);
+        }
+        let _ = self.persist_config();
     }
 
     pub fn diagnostics(&self) -> EngineDiagnostics {
@@ -294,7 +315,7 @@ impl NzbEngine {
         msgs
     }
 
-    /// Live server add/update (updates both `Config` and active `ProviderPool`).
+    /// Live server add/update (updates both `Config` and active `ProviderPool`, and persists config).
     pub fn upsert_server(&self, server: ServerConfig) {
         {
             let mut cfg = self.config.lock();
@@ -305,6 +326,7 @@ impl NzbEngine {
             }
         }
         self.pool.upsert_server(server);
+        let _ = self.persist_config();
     }
 
     /// Live server removal.
@@ -314,21 +336,28 @@ impl NzbEngine {
         cfg.servers.retain(|s| s.name != name);
         let removed = cfg.servers.len() != before;
         drop(cfg);
-        self.pool.remove_server(name) || removed
+        let out = self.pool.remove_server(name) || removed;
+        if out {
+            let _ = self.persist_config();
+        }
+        out
     }
 
     /// Live category add/update.
     pub fn upsert_category(&self, cat: CategoryConfig) {
-        let mut cfg = self.config.lock();
-        if let Some(pos) = cfg
-            .categories
-            .iter()
-            .position(|c| c.name.eq_ignore_ascii_case(&cat.name))
         {
-            cfg.categories[pos] = cat;
-        } else {
-            cfg.categories.push(cat);
+            let mut cfg = self.config.lock();
+            if let Some(pos) = cfg
+                .categories
+                .iter()
+                .position(|c| c.name.eq_ignore_ascii_case(&cat.name))
+            {
+                cfg.categories[pos] = cat;
+            } else {
+                cfg.categories.push(cat);
+            }
         }
+        let _ = self.persist_config();
     }
 
     /// Live category removal (cannot remove default `*`).
@@ -336,11 +365,17 @@ impl NzbEngine {
         if name == "*" {
             return false;
         }
-        let mut cfg = self.config.lock();
-        let before = cfg.categories.len();
-        cfg.categories
-            .retain(|c| !c.name.eq_ignore_ascii_case(name));
-        cfg.categories.len() != before
+        let removed = {
+            let mut cfg = self.config.lock();
+            let before = cfg.categories.len();
+            cfg.categories
+                .retain(|c| !c.name.eq_ignore_ascii_case(name));
+            cfg.categories.len() != before
+        };
+        if removed {
+            let _ = self.persist_config();
+        }
+        removed
     }
 
     /// Parse an `nzf_id` (either `"<nzo_id>_<idx>"` or raw numeric `"<idx>"`) into `file_index`.
@@ -562,33 +597,42 @@ impl NzbEngine {
     }
 
     pub fn set_speed_limit(&self, bps: u64) {
-        let mut cfg = self.config.lock();
-        cfg.bandwidth_limit_bps = bps;
-        cfg.speedlimit_percent = None;
-        self.pool.limiter.set_limit(bps);
+        {
+            let mut cfg = self.config.lock();
+            cfg.bandwidth_limit_bps = bps;
+            cfg.speedlimit_percent = None;
+            self.pool.limiter.set_limit(bps);
+        }
+        let _ = self.persist_config();
     }
 
     /// Update speed limit with optional percentage metadata (for `speedlimit` 0..=100% API semantics).
     pub fn set_speed_limit_spec(&self, bps: u64, percent: Option<u8>) {
-        let mut cfg = self.config.lock();
-        cfg.bandwidth_limit_bps = bps;
-        cfg.speedlimit_percent = percent;
-        self.pool.limiter.set_limit(bps);
+        {
+            let mut cfg = self.config.lock();
+            cfg.bandwidth_limit_bps = bps;
+            cfg.speedlimit_percent = percent;
+            self.pool.limiter.set_limit(bps);
+        }
+        let _ = self.persist_config();
     }
 
     /// Update configured max line bandwidth and recompute active limit if a percentage cap is active.
     pub fn set_bandwidth_max(&self, max_bps: u64) {
-        let mut cfg = self.config.lock();
-        cfg.bandwidth_max_bps = max_bps;
-        if let Some(pct) = cfg.speedlimit_percent {
-            let eff = if pct == 0 || max_bps == 0 {
-                0
-            } else {
-                ((max_bps as u128 * pct as u128) / 100) as u64
-            };
-            cfg.bandwidth_limit_bps = eff;
-            self.pool.limiter.set_limit(eff);
+        {
+            let mut cfg = self.config.lock();
+            cfg.bandwidth_max_bps = max_bps;
+            if let Some(pct) = cfg.speedlimit_percent {
+                let eff = if pct == 0 || max_bps == 0 {
+                    0
+                } else {
+                    ((max_bps as u128 * pct as u128) / 100) as u64
+                };
+                cfg.bandwidth_limit_bps = eff;
+                self.pool.limiter.set_limit(eff);
+            }
         }
+        let _ = self.persist_config();
     }
 
     pub fn reset_quota(&self) {
@@ -601,6 +645,7 @@ impl NzbEngine {
     }
 
     pub fn pause_job(&self, nzo_id: &str) -> Result<bool> {
+        self.paused_jobs.lock().insert(nzo_id.to_string());
         let Some(mut job) = self.store.get_job(nzo_id)? else {
             return Ok(false);
         };
@@ -613,6 +658,7 @@ impl NzbEngine {
     }
 
     pub fn resume_job(&self, nzo_id: &str) -> Result<bool> {
+        self.paused_jobs.lock().remove(nzo_id);
         let Some(mut job) = self.store.get_job(nzo_id)? else {
             return Ok(false);
         };
@@ -622,6 +668,25 @@ impl NzbEngine {
         }
         self.store.update_job(&job)?;
         Ok(true)
+    }
+
+    fn should_pause_download(&self, job: &JobRecord) -> bool {
+        if self.paused_jobs.lock().contains(&job.nzo_id) {
+            return true;
+        }
+        if job.priority != Priority::Force {
+            if self.global_paused.load(Ordering::SeqCst) {
+                return true;
+            }
+            if self
+                .paused_categories
+                .lock()
+                .contains(&job.category.to_ascii_lowercase())
+            {
+                return true;
+            }
+        }
+        false
     }
 
     pub fn change_job_category(&self, nzo_id: &str, new_cat: &str) -> Result<bool> {
@@ -1645,6 +1710,17 @@ impl NzbEngine {
                 self.check_idle_and_end_of_queue().await?;
                 Ok(true)
             }
+            DownloadPhaseOutcome::PausedByUser => {
+                let job_explicitly_paused = self.paused_jobs.lock().contains(&job.nzo_id);
+                if job_explicitly_paused {
+                    job.paused = true;
+                    job.status = JobStatus::Paused;
+                } else {
+                    job.status = JobStatus::Queued;
+                }
+                self.store.update_job(&job)?;
+                Ok(true)
+            }
             DownloadPhaseOutcome::PausedByRequiredServer(req_fail) => {
                 job.status = JobStatus::Queued;
                 self.store.update_job(&job)?;
@@ -2002,6 +2078,10 @@ impl NzbEngine {
             if self.cancelled_jobs.lock().contains(&job.nzo_id) {
                 return Ok(DownloadPhaseOutcome::Cancelled);
             }
+            if self.should_pause_download(job) {
+                self.store.update_job(job)?;
+                return Ok(DownloadPhaseOutcome::PausedByUser);
+            }
 
             // Enforce `max_open_file_handles` with a real async semaphore permit
             let _handle_permit = self
@@ -2067,6 +2147,7 @@ impl NzbEngine {
                 // because `FuturesUnordered` only polls futures (and releases their permits) during `.next().await`.
                 loop {
                     while !self.cancelled_jobs.lock().contains(&job.nzo_id)
+                        && !self.should_pause_download(job)
                         && inflight.len() < max_conns_concurrency
                     {
                         let Some(next_len) = chunk_iter.peek().map(|b| b.len()) else {
@@ -2302,6 +2383,20 @@ impl NzbEngine {
                         }
                     }
                     self.store.update_job(job)?;
+                    if self.cancelled_jobs.lock().contains(&job.nzo_id) {
+                        let _ = assembler.flush_available();
+                        return Ok(DownloadPhaseOutcome::Cancelled);
+                    }
+                    if self.should_pause_download(job) && inflight.is_empty() {
+                        let _ = assembler.flush_available();
+                        self.store.update_job(job)?;
+                        return Ok(DownloadPhaseOutcome::PausedByUser);
+                    }
+                }
+                if self.should_pause_download(job) {
+                    let _ = assembler.flush_available();
+                    self.store.update_job(job)?;
+                    return Ok(DownloadPhaseOutcome::PausedByUser);
                 }
             }
 
@@ -2488,6 +2583,7 @@ impl NzbEngine {
 
 enum DownloadPhaseOutcome {
     Cancelled,
+    PausedByUser,
     PausedByRequiredServer(RequiredServerFailure),
     PausedByQuota(String),
     PausedByDiskFull(String),

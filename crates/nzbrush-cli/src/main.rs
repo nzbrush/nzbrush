@@ -159,8 +159,12 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Commands::Serve { host, port } => {
+            let config_path = cli
+                .config
+                .clone()
+                .unwrap_or_else(|| cli.data_dir.join("nzbrush.toml"));
             loop {
-                let mut cfg = load_or_default_config(cli.config.as_deref(), &cli.data_dir)?;
+                let mut cfg = load_or_default_config(Some(&config_path), &cli.data_dir)?;
                 if let Some(ref h) = host {
                     cfg.host = h.clone();
                 }
@@ -169,6 +173,7 @@ async fn main() -> Result<()> {
                 }
                 let bind_addr = format!("{}:{}", cfg.host, cfg.port);
                 let engine = NzbEngine::new(cfg.clone())?;
+                engine.set_config_path(config_path.clone());
                 let _ = engine.queue_repair();
 
                 let (local_addr, server_handle) =
@@ -195,7 +200,8 @@ async fn main() -> Result<()> {
                         false
                     }
                     _ = engine.wait_for_restart() => {
-                        tracing::info!("API restart requested — reloading configuration and restarting services...");
+                        tracing::info!("API restart requested — persisting & reloading configuration and restarting services...");
+                        let _ = engine.persist_config();
                         // Allow the HTTP `{"status": true}` response to flush before tearing down listener
                         tokio::time::sleep(std::time::Duration::from_millis(120)).await;
                         true

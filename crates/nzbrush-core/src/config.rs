@@ -795,7 +795,16 @@ impl Config {
         }
         let content =
             toml::to_string_pretty(self).map_err(|e| crate::error::NzbError::Config(e.to_string()))?;
-        std::fs::write(path, content)?;
+        let tmp_name = format!(
+            ".{}.tmp.{}",
+            path.file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "nzbrush.toml".to_string()),
+            std::process::id()
+        );
+        let tmp_path = path.with_file_name(tmp_name);
+        std::fs::write(&tmp_path, content)?;
+        std::fs::rename(&tmp_path, path)?;
         Ok(())
     }
 
