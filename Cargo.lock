@@ -1299,6 +1299,7 @@ name = "nzbrush-api"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "chrono",
  "nzbrush-core",
  "nzbrush-engine",
  "reqwest",
@@ -1366,12 +1367,16 @@ dependencies = [
  "quick-xml",
  "regex",
  "reqwest",
+ "rustls",
+ "rustls-pemfile",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "url",
  "uuid",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]
