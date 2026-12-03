@@ -2,7 +2,7 @@ use crate::client::NntpConnection;
 use crate::protocol::{NntpError, NntpResult};
 use crate::throttle::BandwidthLimiter;
 use jiff::civil::Date;
-use jiff::tz::Offset;
+use jiff::tz::TimeZone;
 use jiff::Timestamp;
 use nzbrush_core::config::{ProxyConfig, ServerConfig};
 use nzbrush_core::state::ServerStatsRecord;
@@ -136,7 +136,7 @@ struct PeriodKeys {
     month: (i16, i8),
 }
 
-/// Rolling UTC day / ISO-week / month byte counters for accurate provider traffic stats.
+/// Rolling local-time day / ISO-week / month byte counters for accurate provider traffic stats.
 struct PeriodBytesTracker {
     keys: PeriodKeys,
     bytes_day: u64,
@@ -155,7 +155,12 @@ impl PeriodBytesTracker {
     }
 
     fn keys_for(ts: Timestamp) -> PeriodKeys {
-        let dt = Offset::UTC.to_datetime(ts).date();
+        let tz = nzbrush_core::schedule::local_timezone();
+        Self::keys_for_in_tz(ts, &tz)
+    }
+
+    fn keys_for_in_tz(ts: Timestamp, tz: &TimeZone) -> PeriodKeys {
+        let dt = tz.to_datetime(ts).date();
         let iso = dt.iso_week_date();
         PeriodKeys {
             day: (dt.year(), dt.month(), dt.day()),
@@ -164,8 +169,8 @@ impl PeriodBytesTracker {
         }
     }
 
-    fn rollover(&mut self, ts: Timestamp) {
-        let cur = Self::keys_for(ts);
+    fn rollover_in_tz(&mut self, ts: Timestamp, tz: &TimeZone) {
+        let cur = Self::keys_for_in_tz(ts, tz);
         if self.keys.day != cur.day {
             self.keys.day = cur.day;
             self.bytes_day = 0;
@@ -178,6 +183,11 @@ impl PeriodBytesTracker {
             self.keys.month = cur.month;
             self.bytes_month = 0;
         }
+    }
+
+    fn rollover(&mut self, ts: Timestamp) {
+        let tz = nzbrush_core::schedule::local_timezone();
+        self.rollover_in_tz(ts, &tz);
     }
 
     fn record(&mut self, bytes: u64, ts: Timestamp) {
@@ -236,7 +246,7 @@ impl ProviderRuntime {
         }
     }
 
-    /// Record downloaded bytes against cumulative total and rolling UTC day/week/month buckets.
+    /// Record downloaded bytes against cumulative total and rolling local-time day/week/month buckets.
     pub fn record_bytes_at(&self, bytes: u64, ts: Timestamp) {
         self.bytes_total.fetch_add(bytes, Ordering::Relaxed);
         self.period_bytes.lock().record(bytes, ts);
@@ -394,7 +404,7 @@ impl ProviderPool {
         self.speed_meter.lock().bytes_per_sec()
     }
 
-    /// Record bytes for a named server at an explicit UTC timestamp (useful for period rollover tests).
+    /// Record bytes for a named server at an explicit timestamp (evaluated in local time).
     pub fn record_server_bytes_at(&self, name: &str, bytes: u64, ts: Timestamp) {
         for p in self.providers.lock().iter() {
             if p.config.lock().name == name {
@@ -404,7 +414,7 @@ impl ProviderPool {
         }
     }
 
-    /// Snapshot all server stats evaluated at an explicit UTC timestamp.
+    /// Snapshot all server stats evaluated at an explicit timestamp (in local time).
     pub fn all_stats_at(&self, ts: Timestamp) -> Vec<ServerStatsRecord> {
         self.providers
             .lock()
@@ -415,7 +425,9 @@ impl ProviderPool {
 
     /// Check all enabled servers for expired or soon-expiring `expire_date` (YYYY-MM-DD, within 7 days).
     pub fn check_expiry_alerts(&self) -> Vec<(String, String)> {
-        let today = Offset::UTC.to_datetime(Timestamp::now()).date();
+        let today = nzbrush_core::schedule::local_timezone()
+            .to_datetime(Timestamp::now())
+            .date();
         let mut alerts = Vec::new();
         for p in self.providers.lock().iter() {
             let cfg = p.config.lock();
@@ -3794,5 +3806,58 @@ mod tests {
             st.connections_accepted.load(Ordering::SeqCst)
         );
         srv.abort();
+    }
+
+    #[test]
+    fn test_period_bytes_tracker_uses_local_timezone_date_rollover() {
+        let tz_plus8 = TimeZone::fixed(jiff::tz::offset(8));
+        // 2026-03-02T15:30:00Z is 2026-03-02 23:30:00+08:00 (Monday)
+        let before_local_midnight: Timestamp = "2026-03-02T15:30:00Z".parse().unwrap();
+        // 2026-03-02T16:30:00Z is 2026-03-03 00:30:00+08:00 (Tuesday) — same UTC day, next local day!
+        let after_local_midnight: Timestamp = "2026-03-02T16:30:00Z".parse().unwrap();
+
+        let mut tracker = PeriodBytesTracker {
+            keys: PeriodBytesTracker::keys_for_in_tz(before_local_midnight, &tz_plus8),
+            bytes_day: 1000,
+            bytes_week: 1000,
+            bytes_month: 1000,
+        };
+        tracker.rollover_in_tz(after_local_midnight, &tz_plus8);
+        assert_eq!(
+            (tracker.bytes_day, tracker.bytes_week, tracker.bytes_month),
+            (0, 1000, 1000),
+            "daily bucket must roll over at local midnight even when UTC date is unchanged"
+        );
+
+        let tz_minus5 = TimeZone::fixed(jiff::tz::offset(-5));
+        // 2026-03-02T23:30:00Z is 2026-03-02 18:30:00-05:00
+        let before_utc_midnight: Timestamp = "2026-03-02T23:30:00Z".parse().unwrap();
+        // 2026-03-03T00:30:00Z is 2026-03-02 19:30:00-05:00 — next UTC day, same local day!
+        let after_utc_midnight: Timestamp = "2026-03-03T00:30:00Z".parse().unwrap();
+
+        let mut tracker_west = PeriodBytesTracker {
+            keys: PeriodBytesTracker::keys_for_in_tz(before_utc_midnight, &tz_minus5),
+            bytes_day: 2048,
+            bytes_week: 2048,
+            bytes_month: 2048,
+        };
+        tracker_west.rollover_in_tz(after_utc_midnight, &tz_minus5);
+        assert_eq!(
+            (
+                tracker_west.bytes_day,
+                tracker_west.bytes_week,
+                tracker_west.bytes_month
+            ),
+            (2048, 2048, 2048),
+            "daily bucket must NOT roll over at UTC midnight when local date has not changed"
+        );
+
+        // Verify default keys_for matches nzbrush_core::schedule::local_timezone()
+        let now = Timestamp::now();
+        let local_tz = nzbrush_core::schedule::local_timezone();
+        assert_eq!(
+            PeriodBytesTracker::keys_for(now),
+            PeriodBytesTracker::keys_for_in_tz(now, &local_tz)
+        );
     }
 }

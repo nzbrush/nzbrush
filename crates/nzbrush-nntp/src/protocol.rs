@@ -341,7 +341,7 @@ impl NntpStreamReader {
         } else {
             DEFAULT_BODY_CAPACITY
         };
-        let mut out = Vec::with_capacity(initial_cap);
+        let mut out = nzbrush_core::storage::acquire_article_buf(initial_cap);
         let mut state = BodyScanState::LineStart;
 
         loop {
@@ -409,25 +409,10 @@ impl NntpStreamReader {
                     }
                 }
                 BodyScanState::InLine => {
-                    // Scan for `\n.` using word-at-a-time search for `b'.'`.
+                    // Scan directly for `\n.` (SIMD-accelerated on aarch64) to avoid restarting on
+                    // every interior `.` byte in binary yEnc payloads.
                     // Because `state == InLine`, the byte before `avail[0]` was not `\n`.
-                    let mut search_from = 1usize;
-                    let mut found_line_start_dot = None;
-
-                    while search_from < avail.len() {
-                        if let Some(rel) = find_byte(&avail[search_from..], b'.') {
-                            let dot_idx = search_from + rel;
-                            if avail[dot_idx - 1] == b'\n' {
-                                found_line_start_dot = Some(dot_idx);
-                                break;
-                            }
-                            search_from = dot_idx + 1;
-                        } else {
-                            break;
-                        }
-                    }
-
-                    if let Some(dot_idx) = found_line_start_dot {
+                    if let Some(dot_idx) = find_lf_dot(avail) {
                         if out.len() + dot_idx > MAX_BODY_BYTES {
                             return Err(NntpError::Protocol(format!(
                                 "NNTP multiline body exceeded {MAX_BODY_BYTES} bytes"
@@ -473,6 +458,119 @@ pub fn dot_stuff_body(raw: &[u8]) -> Vec<u8> {
     }
     out.extend_from_slice(b".\r\n");
     out
+}
+
+/// Find the earliest `dot_idx >= 1` such that `avail[dot_idx - 1] == b'\n'` and
+/// `avail[dot_idx] == b'.'`.
+#[inline]
+fn find_lf_dot(avail: &[u8]) -> Option<usize> {
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    {
+        // SAFETY: NEON is a mandatory baseline architectural feature on aarch64.
+        unsafe { find_lf_dot_neon(avail) }
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+    {
+        find_lf_dot_scalar(avail)
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[target_feature(enable = "neon")]
+unsafe fn find_lf_dot_neon(avail: &[u8]) -> Option<usize> {
+    use std::arch::aarch64::*;
+
+    let len = avail.len();
+    if len < 2 {
+        return None;
+    }
+
+    let ptr = avail.as_ptr();
+    let v_lf = vdupq_n_u8(b'\n');
+    let v_dot = vdupq_n_u8(b'.');
+
+    // SAFETY: len >= 2 so ptr[0] is valid; all SIMD loads below stay within `len`.
+    unsafe {
+        // Keep `last_cur` so `last_cur[15] == avail[i - 1]` across vector iterations.
+        let mut last_cur = vdupq_n_u8(*ptr);
+        let mut i = 1usize;
+
+        // 32-byte (2x NEON) unrolled scan.
+        while i + 32 <= len {
+            let cur0 = vld1q_u8(ptr.add(i));
+            let prev0 = vextq_u8::<15>(last_cur, cur0);
+            let cur1 = vld1q_u8(ptr.add(i + 16));
+            let prev1 = vextq_u8::<15>(cur0, cur1);
+
+            let hit0 = vandq_u8(vceqq_u8(cur0, v_dot), vceqq_u8(prev0, v_lf));
+            let hit1 = vandq_u8(vceqq_u8(cur1, v_dot), vceqq_u8(prev1, v_lf));
+
+            if vmaxvq_u8(vorrq_u8(hit0, hit1)) != 0 {
+                let mask0: u64 = vget_lane_u64(
+                    vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hit0), 4)),
+                    0,
+                );
+                if mask0 != 0 {
+                    return Some(i + (mask0.trailing_zeros() / 4) as usize);
+                }
+                let mask1: u64 = vget_lane_u64(
+                    vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hit1), 4)),
+                    0,
+                );
+                return Some(i + 16 + (mask1.trailing_zeros() / 4) as usize);
+            }
+
+            last_cur = cur1;
+            i += 32;
+        }
+
+        // 16-byte NEON tail.
+        if i + 16 <= len {
+            let cur0 = vld1q_u8(ptr.add(i));
+            let prev0 = vextq_u8::<15>(last_cur, cur0);
+            let hit0 = vandq_u8(vceqq_u8(cur0, v_dot), vceqq_u8(prev0, v_lf));
+            if vmaxvq_u8(hit0) != 0 {
+                let mask0: u64 = vget_lane_u64(
+                    vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hit0), 4)),
+                    0,
+                );
+                return Some(i + (mask0.trailing_zeros() / 4) as usize);
+            }
+            i += 16;
+        }
+
+        // Scalar tail.
+        while i < len {
+            if *ptr.add(i) == b'.' && *ptr.add(i - 1) == b'\n' {
+                return Some(i);
+            }
+            i += 1;
+        }
+    }
+
+    None
+}
+
+#[cfg_attr(
+    all(target_arch = "aarch64", target_endian = "little"),
+    allow(dead_code)
+)]
+#[inline]
+fn find_lf_dot_scalar(avail: &[u8]) -> Option<usize> {
+    let len = avail.len();
+    if len < 2 {
+        return None;
+    }
+    let mut search_from = 0usize;
+    while search_from + 1 < len {
+        let rel = find_byte(&avail[search_from..len - 1], b'\n')?;
+        let lf_idx = search_from + rel;
+        if avail[lf_idx + 1] == b'.' {
+            return Some(lf_idx + 1);
+        }
+        search_from = lf_idx + 1;
+    }
+    None
 }
 
 /// Word-at-a-time (SWAR) byte search without unsafe code.
@@ -715,6 +813,70 @@ mod tests {
             let b2 = sr.read_multiline_body(&mut r).await.unwrap();
             assert_eq!(b2, small_raw);
             assert_eq!(sr.bytes_consumed() as usize, wire.len());
+        }
+    }
+
+    #[test]
+    fn test_find_lf_dot_matches_scalar_all_offsets_and_patterns() {
+        // Empty and 1-byte buffers
+        assert_eq!(find_lf_dot(b""), None);
+        assert_eq!(find_lf_dot(b"."), None);
+        assert_eq!(find_lf_dot(b"\n"), None);
+        assert_eq!(find_lf_dot(b"\n."), Some(1));
+        assert_eq!(find_lf_dot(b".\n"), None);
+
+        // Single `\n.` placed at every possible index across 0..160 bytes (covers scalar,
+        // 16-byte tail, 32-byte unrolled, and every unaligned subslice offset).
+        for total_len in 2..=130 {
+            let mut base = vec![b'X'; total_len];
+            // Sprinkle decoys: dots not preceded by LF and LFs not followed by dot.
+            for idx in (0..total_len).step_by(7) {
+                base[idx] = b'.';
+            }
+            for idx in (3..total_len).step_by(11) {
+                if idx + 1 < total_len && base[idx + 1] != b'.' {
+                    base[idx] = b'\n';
+                }
+            }
+            assert_eq!(
+                find_lf_dot(&base),
+                find_lf_dot_scalar(&base),
+                "decoy mismatch len={total_len}"
+            );
+
+            for target in 1..total_len {
+                let mut buf = vec![b'A'; total_len];
+                // Fill with dense dots before target (no LF before them)
+                for b in buf[..target - 1].iter_mut().step_by(3) {
+                    *b = b'.';
+                }
+                buf[target - 1] = b'\n';
+                buf[target] = b'.';
+                // Also place a second `\n.` later if room, to ensure earliest match wins
+                if target + 19 < total_len {
+                    buf[target + 18] = b'\n';
+                    buf[target + 19] = b'.';
+                }
+                assert_eq!(find_lf_dot(&buf), Some(target), "len={total_len} target={target}");
+                assert_eq!(find_lf_dot(&buf), find_lf_dot_scalar(&buf));
+            }
+        }
+
+        // Unaligned subslice views into a larger buffer (tests every pointer alignment mod 32)
+        let mut big = vec![b'.'; 256];
+        big[127] = b'\n';
+        big[128] = b'.';
+        big[200] = b'\n';
+        big[201] = b'.';
+        for start in 0..=130 {
+            for end in (start..=256).step_by(13) {
+                let slice = &big[start..end];
+                assert_eq!(
+                    find_lf_dot(slice),
+                    find_lf_dot_scalar(slice),
+                    "subslice [{start}..{end}]"
+                );
+            }
         }
     }
 }
