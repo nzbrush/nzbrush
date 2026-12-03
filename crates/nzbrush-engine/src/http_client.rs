@@ -1,4 +1,4 @@
-use nzbrush_core::config::ProxyConfig;
+use nzbrush_core::config::{redact_url_secrets, ProxyConfig};
 use nzbrush_core::error::{NzbError, Result};
 use nzbrush_nntp::proxy::is_no_proxy;
 use std::time::Duration;
@@ -70,8 +70,11 @@ pub fn build_http_client(proxy: &ProxyConfig, target_url: &str, timeout_secs: u6
                 if !socks.trim().is_empty() {
                     // Force remote DNS resolution by using socks5h:// when socks5:// is given
                     let normalized = normalize_socks5_url(socks);
-                    let p = reqwest::Proxy::all(&normalized)
-                        .map_err(|e| NzbError::Config(format!("Invalid SOCKS5 proxy URL: {e}")))?;
+                    let safe_proxy = redact_url_secrets(&normalized);
+                    let p = reqwest::Proxy::all(&normalized).map_err(|e| {
+                        let clean = sanitize_reqwest_error(e, &normalized, &safe_proxy);
+                        NzbError::Config(format!("Invalid SOCKS5 proxy URL {safe_proxy}: {clean}"))
+                    })?;
                     builder = builder.proxy(p);
                 }
             } else {
@@ -87,22 +90,30 @@ pub fn build_http_client(proxy: &ProxyConfig, target_url: &str, timeout_secs: u6
                 };
                 if let Some(pu) = selected {
                     let normalized = normalize_socks5_url(pu);
-                    let p = reqwest::Proxy::all(&normalized)
-                        .map_err(|e| NzbError::Config(format!("Invalid HTTP proxy URL: {e}")))?;
+                    let safe_proxy = redact_url_secrets(&normalized);
+                    let p = reqwest::Proxy::all(&normalized).map_err(|e| {
+                        let clean = sanitize_reqwest_error(e, &normalized, &safe_proxy);
+                        NzbError::Config(format!("Invalid HTTP proxy URL {safe_proxy}: {clean}"))
+                    })?;
                     builder = builder.proxy(p);
                 }
             }
         } else if let Some(env_proxy) = resolve_env_proxy(target_url) {
             let normalized = normalize_socks5_url(&env_proxy);
-            let p = reqwest::Proxy::all(&normalized)
-                .map_err(|e| NzbError::Config(format!("Invalid environment proxy URL: {e}")))?;
+            let safe_proxy = redact_url_secrets(&normalized);
+            let p = reqwest::Proxy::all(&normalized).map_err(|e| {
+                let clean = sanitize_reqwest_error(e, &normalized, &safe_proxy);
+                NzbError::Config(format!(
+                    "Invalid environment proxy URL {safe_proxy}: {clean}"
+                ))
+            })?;
             builder = builder.proxy(p);
         }
     }
 
     builder
         .build()
-        .map_err(|e| NzbError::Config(format!("Failed creating HTTP client: {e}")))
+        .map_err(|e| NzbError::Config(format!("Failed creating HTTP client: {}", e.without_url())))
 }
 
 fn normalize_socks5_url(raw: &str) -> String {
@@ -204,6 +215,7 @@ pub async fn fetch_nzb_url(
     max_attempts: usize,
     base_backoff_ms: u64,
 ) -> Result<FetchedNzb> {
+    let safe_url = redact_url_secrets(url);
     let client = build_http_client(proxy, url, 30)?;
     let max_attempts = max_attempts.max(1);
     let mut last_err = String::new();
@@ -227,7 +239,12 @@ pub async fn fetch_nzb_url(
                     let bytes = resp
                         .bytes()
                         .await
-                        .map_err(|e| NzbError::Storage(format!("Failed reading NZB body: {e}")))?
+                        .map_err(|e| {
+                            let clean = sanitize_reqwest_error(e, url, &safe_url);
+                            NzbError::Storage(format!(
+                                "Failed reading NZB body from {safe_url}: {clean}"
+                            ))
+                        })?
                         .to_vec();
                     return Ok(FetchedNzb {
                         bytes,
@@ -239,15 +256,16 @@ pub async fn fetch_nzb_url(
                         attempts: attempt,
                     });
                 } else if status.is_server_error() || status.as_u16() == 429 {
-                    last_err = format!("HTTP {status} from {url}");
+                    last_err = format!("HTTP {status} from {safe_url}");
                 } else {
                     return Err(NzbError::Storage(format!(
-                        "URL fetch rejected with HTTP {status} from {url}"
+                        "URL fetch rejected with HTTP {status} from {safe_url}"
                     )));
                 }
             }
             Err(e) => {
-                last_err = format!("HTTP request failed for {url}: {e}");
+                let clean = sanitize_reqwest_error(e, url, &safe_url);
+                last_err = format!("HTTP request failed for {safe_url}: {clean}");
             }
         }
 
@@ -260,6 +278,20 @@ pub async fn fetch_nzb_url(
     Err(NzbError::Storage(format!(
         "URL fetch failed after {max_attempts} attempts: {last_err}"
     )))
+}
+
+fn sanitize_reqwest_error(e: reqwest::Error, raw_url: &str, safe_url: &str) -> String {
+    let mut msg = e.without_url().to_string();
+    if !raw_url.is_empty() {
+        msg = msg.replace(raw_url, safe_url);
+        if let Ok(parsed) = Url::parse(raw_url) {
+            let norm = parsed.as_str();
+            if norm != raw_url {
+                msg = msg.replace(norm, safe_url);
+            }
+        }
+    }
+    msg
 }
 
 fn header_str(headers: &reqwest::header::HeaderMap, name: &str) -> Option<String> {
@@ -341,5 +373,46 @@ mod tests {
                 std::env::remove_var(k);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn fetch_nzb_url_redacts_secrets_in_errors() {
+        let proxy = ProxyConfig::default();
+
+        let err1 = fetch_nzb_url(
+            "http://127.0.0.1:9/getnzb?id=1&apikey=TopSecretKey987",
+            &proxy,
+            1,
+            1,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            !err1.contains("TopSecretKey987"),
+            "apikey must not leak in fetch_nzb_url error: {err1}"
+        );
+        assert!(
+            err1.contains("apikey=**********"),
+            "apikey should be masked in error: {err1}"
+        );
+
+        let err2 = fetch_nzb_url(
+            "http://alice:SuperSecretPass@127.0.0.1:9/getnzb?token=TokSecret456",
+            &proxy,
+            1,
+            1,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            !err2.contains("SuperSecretPass"),
+            "userinfo password must not leak in fetch_nzb_url error: {err2}"
+        );
+        assert!(
+            !err2.contains("TokSecret456"),
+            "token query param must not leak in fetch_nzb_url error: {err2}"
+        );
     }
 }
