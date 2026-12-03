@@ -739,8 +739,9 @@ async fn send_smtp_email(
     }
 
     let to_hdr = to.join(", ");
+    let date_hdr = format_rfc5322_utc(Timestamp::now());
     let mut payload = format!(
-        "From: {from}\r\nTo: {to_hdr}\r\nSubject: {subject}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n"
+        "Date: {date_hdr}\r\nFrom: {from}\r\nTo: {to_hdr}\r\nSubject: {subject}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n"
     );
     for line in body.lines() {
         if line.starts_with('.') {
@@ -787,4 +788,126 @@ async fn read_smtp_reply(r: &mut BufReader<SmtpStream>) -> Result<(u16, String),
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(0);
     Ok((code, last))
+}
+
+fn format_rfc5322_utc(ts: Timestamp) -> String {
+    let dt = jiff::tz::Offset::UTC.to_datetime(ts);
+    let dow = match dt.weekday() {
+        jiff::civil::Weekday::Monday => "Mon",
+        jiff::civil::Weekday::Tuesday => "Tue",
+        jiff::civil::Weekday::Wednesday => "Wed",
+        jiff::civil::Weekday::Thursday => "Thu",
+        jiff::civil::Weekday::Friday => "Fri",
+        jiff::civil::Weekday::Saturday => "Sat",
+        jiff::civil::Weekday::Sunday => "Sun",
+    };
+    let mon = match dt.month() {
+        1 => "Jan",
+        2 => "Feb",
+        3 => "Mar",
+        4 => "Apr",
+        5 => "May",
+        6 => "Jun",
+        7 => "Jul",
+        8 => "Aug",
+        9 => "Sep",
+        10 => "Oct",
+        11 => "Nov",
+        12 => "Dec",
+        _ => "Jan",
+    };
+    format!(
+        "{dow}, {:02} {mon} {:04} {:02}:{:02}:{:02} +0000",
+        dt.day(),
+        dt.year(),
+        dt.hour(),
+        dt.minute(),
+        dt.second()
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn rfc5322_utc_date_formatting() {
+        // 2026-12-03T16:00:00Z -> Thu, 03 Dec 2026 16:00:00 +0000
+        let ts = "2026-12-03T16:00:00Z".parse::<Timestamp>().unwrap();
+        assert_eq!(format_rfc5322_utc(ts), "Thu, 03 Dec 2026 16:00:00 +0000");
+    }
+
+    #[tokio::test]
+    async fn smtp_email_contains_rfc5322_headers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            reader
+                .get_mut()
+                .write_all(b"220 local.test ESMTP\r\n")
+                .await
+                .unwrap();
+            let mut captured_data = String::new();
+            let mut in_data = false;
+            loop {
+                let mut line = String::new();
+                let n = reader.read_line(&mut line).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                if in_data {
+                    if line == ".\r\n" {
+                        in_data = false;
+                        reader.get_mut().write_all(b"250 OK\r\n").await.unwrap();
+                    } else {
+                        captured_data.push_str(&line);
+                    }
+                    continue;
+                }
+                let upper = line.trim().to_ascii_uppercase();
+                if upper.starts_with("EHLO") || upper.starts_with("MAIL FROM") || upper.starts_with("RCPT TO") {
+                    reader.get_mut().write_all(b"250 OK\r\n").await.unwrap();
+                } else if upper == "DATA" {
+                    in_data = true;
+                    reader.get_mut().write_all(b"354 Go ahead\r\n").await.unwrap();
+                } else if upper == "QUIT" {
+                    reader.get_mut().write_all(b"221 Bye\r\n").await.unwrap();
+                    break;
+                }
+            }
+            captured_data
+        });
+
+        send_smtp_email(
+            "127.0.0.1",
+            addr.port(),
+            "",
+            "",
+            "sender@local",
+            &["rcpt@local".to_string()],
+            "Test Subject",
+            "Hello body",
+            SmtpTlsMode::Plain,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let raw = server.await.unwrap();
+        assert!(raw.contains("Date: "), "Missing Date header: {raw}");
+        assert!(raw.contains(" +0000\r\n"), "Missing UTC offset: {raw}");
+        assert!(raw.contains("MIME-Version: 1.0\r\n"), "Missing MIME-Version: {raw}");
+        assert!(
+            raw.contains("Content-Type: text/plain; charset=UTF-8\r\n"),
+            "Missing Content-Type: {raw}"
+        );
+        assert!(
+            raw.contains("Content-Transfer-Encoding: 8bit\r\n"),
+            "Missing Content-Transfer-Encoding: {raw}"
+        );
+    }
 }

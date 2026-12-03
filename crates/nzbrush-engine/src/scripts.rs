@@ -1,5 +1,6 @@
 use jiff::Timestamp;
 use nzbrush_core::config::{Config, PostProcessLevel, Priority};
+use nzbrush_core::dedup::smart_dedup_key;
 use nzbrush_core::error::{NzbError, Result};
 use nzbrush_core::sorting::assert_within_allowed_roots;
 use nzbrush_core::state::{JobRecord, ScriptLogRecord};
@@ -7,6 +8,16 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::process::Command;
+
+/// Extra runtime context supplied to post-processing scripts.
+#[derive(Debug, Clone, Default)]
+pub struct PostProcScriptContext {
+    pub download_time: u64,
+    pub bytes_tried: u64,
+    pub encrypted: bool,
+    pub correct_password: Option<String>,
+    pub unwanted_ext: bool,
+}
 
 /// Result of running a Pre-Queue script.
 #[derive(Debug, Clone)]
@@ -70,6 +81,45 @@ pub fn redact_secrets(text: &str, secrets: &[&str]) -> String {
         }
     }
     out
+}
+
+fn format_api_url(cfg: &Config) -> String {
+    let raw_host = cfg.host.trim();
+    let host = if raw_host.is_empty()
+        || raw_host == "0.0.0.0"
+        || raw_host == "::"
+        || raw_host == "[::]"
+    {
+        "127.0.0.1"
+    } else {
+        raw_host
+    };
+    format!("http://{host}:{}/api", cfg.port)
+}
+
+fn program_dir_string() -> String {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_string_lossy().into_owned()))
+        .unwrap_or_default()
+}
+
+fn resolve_orig_nzb_backup(cfg: &Config, job: &JobRecord) -> String {
+    if let Some(ref bdir) = cfg.nzb_backup_dir {
+        let gz = bdir.join(format!("{}.nzb.gz", job.nzo_id));
+        if gz.exists() {
+            return gz.to_string_lossy().into_owned();
+        }
+        let plain = bdir.join(format!("{}.nzb", job.nzo_id));
+        if plain.exists() {
+            return plain.to_string_lossy().into_owned();
+        }
+    }
+    let work_nzb = job.work_dir.join("__nzbrush_job.nzb");
+    if work_nzb.exists() {
+        return work_nzb.to_string_lossy().into_owned();
+    }
+    String::new()
 }
 
 /// Expand `(suffix, value)` pairs across `"NZBRUSH_"` and any additional user-configured
@@ -205,6 +255,7 @@ pub async fn run_post_proc_script(
     job_status_ok: bool,
     final_files: &[PathBuf],
     primary_group: &str,
+    ctx: &PostProcScriptContext,
     secrets_to_redact: &[&str],
 ) -> Result<ScriptRunResult> {
     let path = resolve_script_path(cfg, script_name)?;
@@ -239,6 +290,25 @@ pub async fn run_post_proc_script(
         .original_filename
         .clone()
         .unwrap_or_else(|| format!("{}.nzb", job.name));
+    let age_secs = job
+        .post_date
+        .map(|pd| started_at.saturating_sub(pd).max(0))
+        .unwrap_or(0);
+    let avg_bps = job.bytes_downloaded / ctx.download_time.max(1);
+    let bytes_tried = ctx.bytes_tried.max(job.bytes_downloaded);
+    let duplicate_flag = if job.duplicate_of.is_some() { "1" } else { "0" };
+    let duplicate_key = smart_dedup_key(&job.name).unwrap_or_default();
+    let encrypted_flag = if ctx.encrypted { "1" } else { "0" };
+    let unwanted_ext_flag = if ctx.unwanted_ext { "1" } else { "0" };
+    let source_url = if job.source.kind == "url"
+        || job.source.origin.starts_with("http://")
+        || job.source.origin.starts_with("https://")
+    {
+        job.source.origin.clone()
+    } else {
+        String::new()
+    };
+
     let env_vars = build_prefixed_env(
         cfg,
         &[
@@ -257,6 +327,28 @@ pub async fn run_post_proc_script(
             ("FILES", files_json),
             ("BYTES", job.bytes_total.to_string()),
             ("BYTES_DOWNLOADED", job.bytes_downloaded.to_string()),
+            ("BYTES_TRIED", bytes_tried.to_string()),
+            ("AVG_BPS", avg_bps.to_string()),
+            ("DOWNLOAD_TIME", ctx.download_time.to_string()),
+            ("AGE", age_secs.to_string()),
+            ("API_KEY", cfg.api_key.clone()),
+            ("API_URL", format_api_url(cfg)),
+            ("PROGRAM_DIR", program_dir_string()),
+            ("RAR_COMMAND", String::new()),
+            ("7ZIP_COMMAND", String::new()),
+            ("PASSWORD", job.password.clone().unwrap_or_default()),
+            (
+                "CORRECT_PASSWORD",
+                ctx.correct_password.clone().unwrap_or_default(),
+            ),
+            ("ENCRYPTED", encrypted_flag.to_string()),
+            ("DUPLICATE", duplicate_flag.to_string()),
+            ("DUPLICATE_KEY", duplicate_key),
+            ("FAILURE_URL", job.failure_url.clone().unwrap_or_default()),
+            ("ORIG_NZB_GZ", resolve_orig_nzb_backup(cfg, job)),
+            ("OVERSIZED", "0".to_string()),
+            ("UNWANTED_EXT", unwanted_ext_flag.to_string()),
+            ("URL", source_url),
             ("SCRIPT", script_name.to_string()),
             ("PRIORITY", job.priority.as_i32().to_string()),
             ("ORIG_NZB_NAME", orig_nzb.clone()),
@@ -313,6 +405,15 @@ pub async fn run_notification_script(
             ("NOTIFICATION_TYPE", event_type.to_string()),
             ("NOTIFICATION_TITLE", title.to_string()),
             ("NOTIFICATION_MSG", message.to_string()),
+            ("NOTIFICATION_MESSAGE", message.to_string()),
+            ("MSG", message.to_string()),
+            ("MESSAGE", message.to_string()),
+            ("PARAMETERS", String::new()),
+            ("API_KEY", cfg.api_key.clone()),
+            ("API_URL", format_api_url(cfg)),
+            ("PROGRAM_DIR", program_dir_string()),
+            ("RAR_COMMAND", String::new()),
+            ("7ZIP_COMMAND", String::new()),
             ("CAT", category.to_string()),
             ("NZO_ID", nzo_id.unwrap_or("").to_string()),
             ("VERSION", env!("CARGO_PKG_VERSION").to_string()),
@@ -446,4 +547,177 @@ fn format_output(stdout: &str, stderr: &str, timed_out: bool) -> String {
         s.push_str("[timeout]");
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nzbrush_core::state::{JobSource, JobStatus};
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn post_proc_and_notification_scripts_export_complete_env_vars() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let script_dir = tmp.path().join("scripts");
+        let work_dir = tmp.path().join("work");
+        let complete_dir = tmp.path().join("complete");
+        let backup_dir = tmp.path().join("backup");
+        std::fs::create_dir_all(&script_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+        std::fs::create_dir_all(&complete_dir).unwrap();
+        std::fs::create_dir_all(&backup_dir).unwrap();
+
+        let pp_dump = tmp.path().join("pp_env.txt");
+        let pp_script = script_dir.join("dump_pp.sh");
+        std::fs::write(
+            &pp_script,
+            format!("#!/bin/sh\nenv | sort > \"{}\"\n", pp_dump.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&pp_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let notif_dump = tmp.path().join("notif_env.txt");
+        let notif_script = script_dir.join("dump_notif.sh");
+        std::fs::write(
+            &notif_script,
+            format!("#!/bin/sh\nenv | sort > \"{}\"\n", notif_dump.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&notif_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+        cfg.host = "0.0.0.0".into();
+        cfg.port = 8123;
+        cfg.api_key = "test-api-key-123".into();
+        cfg.script_dir = Some(script_dir);
+        cfg.nzb_backup_dir = Some(backup_dir.clone());
+        cfg.script_env_prefixes = vec!["NZBRUSH_".into(), "CUSTOM_".into()];
+
+        let nzo_id = "NZBrush_nzo_envtest".to_string();
+        std::fs::write(backup_dir.join(format!("{nzo_id}.nzb")), "<nzb/>").unwrap();
+
+        let job = JobRecord {
+            nzo_id: nzo_id.clone(),
+            name: "Example.Show.S01E02.1080p".into(),
+            source: JobSource {
+                kind: "url".into(),
+                origin: "https://indexer.local/dl/42.nzb".into(),
+                original_filename: Some("Example.Show.S01E02.1080p.nzb".into()),
+            },
+            category: "tv".into(),
+            priority: Priority::Normal,
+            pp_level: PostProcessLevel::Delete,
+            script: "dump_pp.sh".into(),
+            password: Some("jobpw".into()),
+            status: JobStatus::Completed,
+            paused: false,
+            fail_message: String::new(),
+            recovered_incomplete: false,
+            recovered_files: 0,
+            recovered_segments: 0,
+            warnings: Vec::new(),
+            content_hash: "abc".into(),
+            failure_url: Some("https://indexer.local/fail/42".into()),
+            work_dir,
+            final_dir: Some(complete_dir.clone()),
+            queue_order: 1,
+            created_at: Timestamp::now().as_second(),
+            completed_at: None,
+            bytes_total: 2048,
+            bytes_downloaded: 1000,
+            post_date: Some(Timestamp::now().as_second() - 3600),
+            retry_count: 0,
+            pre_check_done: false,
+            duplicate_of: Some("prior_nzo".into()),
+            published: true,
+            stage_log: Vec::new(),
+        };
+
+        let ctx = PostProcScriptContext {
+            download_time: 10,
+            bytes_tried: 1200,
+            encrypted: true,
+            correct_password: Some("realpw".into()),
+            unwanted_ext: false,
+        };
+
+        let res = run_post_proc_script(
+            &cfg,
+            "dump_pp.sh",
+            &job,
+            &complete_dir,
+            0,
+            true,
+            &[],
+            "alt.binaries.test",
+            &ctx,
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.exit_code, 0);
+
+        let pp_env = std::fs::read_to_string(&pp_dump).unwrap();
+        for prefix in ["NZBRUSH_", "CUSTOM_"] {
+            for key in [
+                "7ZIP_COMMAND=",
+                "AGE=",
+                "API_KEY=test-api-key-123",
+                "API_URL=http://127.0.0.1:8123/api",
+                "AVG_BPS=100",
+                "BYTES_DOWNLOADED=1000",
+                "BYTES_TRIED=1200",
+                "CORRECT_PASSWORD=realpw",
+                "DOWNLOAD_TIME=10",
+                "DUPLICATE=1",
+                "DUPLICATE_KEY=tv:example show:s01e02",
+                "ENCRYPTED=1",
+                "FAILURE_URL=https://indexer.local/fail/42",
+                "ORIG_NZB_GZ=",
+                "OVERSIZED=0",
+                "PASSWORD=jobpw",
+                "PROGRAM_DIR=",
+                "RAR_COMMAND=",
+                "UNWANTED_EXT=0",
+                "URL=https://indexer.local/dl/42.nzb",
+            ] {
+                let needle = format!("{prefix}{key}");
+                assert!(pp_env.contains(&needle), "Missing {needle} in post-proc env");
+            }
+        }
+
+        let nres = run_notification_script(
+            &cfg,
+            "dump_notif.sh",
+            "queue_done",
+            "Done",
+            "All jobs done",
+            "*",
+            None,
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(nres.exit_code, 0);
+        let notif_env = std::fs::read_to_string(&notif_dump).unwrap();
+        for prefix in ["NZBRUSH_", "CUSTOM_"] {
+            for key in [
+                "NOTIFICATION_MSG=All jobs done",
+                "NOTIFICATION_MESSAGE=All jobs done",
+                "MSG=All jobs done",
+                "MESSAGE=All jobs done",
+                "PARAMETERS=",
+                "API_KEY=test-api-key-123",
+                "API_URL=http://127.0.0.1:8123/api",
+                "PROGRAM_DIR=",
+                "RAR_COMMAND=",
+                "7ZIP_COMMAND=",
+            ] {
+                let needle = format!("{prefix}{key}");
+                assert!(notif_env.contains(&needle), "Missing {needle} in notif env");
+            }
+        }
+    }
 }

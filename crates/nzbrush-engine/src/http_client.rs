@@ -16,55 +16,184 @@ pub struct FetchedNzb {
     pub attempts: usize,
 }
 
-/// Build a `reqwest::Client` honoring `ProxyConfig` (SOCKS5/HTTP/HTTPS/NO_PROXY) with
-/// NO silent direct fallback when proxy is configured.
+/// Build a `reqwest::Client` honoring explicit `ProxyConfig` (SOCKS5/HTTP/HTTPS/NO_PROXY)
+/// with NO silent direct fallback when an explicit proxy is configured.
+/// When no explicit proxy is set in `ProxyConfig`, falls back to standard environment variables
+/// (`HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` and `NO_PROXY`, case-insensitive).
 pub fn build_http_client(proxy: &ProxyConfig, target_url: &str, timeout_secs: u64) -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(timeout_secs.max(1)))
         .gzip(true)
-        .no_proxy(); // Disable ambient env auto-proxy so our explicit config is authoritative
+        // Always disable implicit OS GUI proxy auto-discovery so proxy routing is 100% deterministic
+        // from `ProxyConfig` and standard proxy environment variables.
+        .no_proxy();
 
-    let target_host = Url::parse(target_url)
-        .ok()
+    let parsed_target = Url::parse(target_url).ok();
+    let target_host = parsed_target
+        .as_ref()
         .and_then(|u| u.host_str().map(String::from))
         .unwrap_or_default();
-    let bypassed = !target_host.is_empty() && is_no_proxy(&target_host, &proxy.no_proxy);
+    let target_port = parsed_target
+        .as_ref()
+        .and_then(|u| u.port_or_known_default());
+
+    let has_explicit_socks = proxy
+        .socks5_url
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    let has_explicit_http = proxy
+        .http_proxy
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    let has_explicit_https = proxy
+        .https_proxy
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    let has_explicit_proxy = has_explicit_socks || has_explicit_http || has_explicit_https;
+
+    let env_no_proxy = if has_explicit_proxy {
+        Vec::new()
+    } else {
+        parse_env_no_proxy()
+    };
+
+    let bypassed = !target_host.is_empty()
+        && (is_no_proxy(&target_host, &proxy.no_proxy)
+            || is_env_no_proxy(&target_host, target_port, &env_no_proxy));
 
     if !bypassed {
-        if let Some(ref socks) = proxy.socks5_url {
-            if !socks.trim().is_empty() {
-                // Force remote DNS resolution by using socks5h:// when socks5:// is given
-                let normalized = if socks.starts_with("socks5://") {
-                    socks.replacen("socks5://", "socks5h://", 1)
-                } else {
-                    socks.clone()
-                };
-                let p = reqwest::Proxy::all(&normalized)
-                    .map_err(|e| NzbError::Config(format!("Invalid SOCKS5 proxy URL: {e}")))?;
-                builder = builder.proxy(p);
-            }
-        } else {
-            let is_https = target_url.starts_with("https://");
-            let selected = if is_https {
-                proxy
-                    .https_proxy
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .or_else(|| proxy.http_proxy.as_deref().filter(|s| !s.trim().is_empty()))
+        if has_explicit_proxy {
+            if let Some(ref socks) = proxy.socks5_url {
+                if !socks.trim().is_empty() {
+                    // Force remote DNS resolution by using socks5h:// when socks5:// is given
+                    let normalized = normalize_socks5_url(socks);
+                    let p = reqwest::Proxy::all(&normalized)
+                        .map_err(|e| NzbError::Config(format!("Invalid SOCKS5 proxy URL: {e}")))?;
+                    builder = builder.proxy(p);
+                }
             } else {
-                proxy.http_proxy.as_deref().filter(|s| !s.trim().is_empty())
-            };
-            if let Some(pu) = selected {
-                let p = reqwest::Proxy::all(pu)
-                    .map_err(|e| NzbError::Config(format!("Invalid HTTP proxy URL: {e}")))?;
-                builder = builder.proxy(p);
+                let is_https = target_url.starts_with("https://");
+                let selected = if is_https {
+                    proxy
+                        .https_proxy
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| proxy.http_proxy.as_deref().filter(|s| !s.trim().is_empty()))
+                } else {
+                    proxy.http_proxy.as_deref().filter(|s| !s.trim().is_empty())
+                };
+                if let Some(pu) = selected {
+                    let normalized = normalize_socks5_url(pu);
+                    let p = reqwest::Proxy::all(&normalized)
+                        .map_err(|e| NzbError::Config(format!("Invalid HTTP proxy URL: {e}")))?;
+                    builder = builder.proxy(p);
+                }
             }
+        } else if let Some(env_proxy) = resolve_env_proxy(target_url) {
+            let normalized = normalize_socks5_url(&env_proxy);
+            let p = reqwest::Proxy::all(&normalized)
+                .map_err(|e| NzbError::Config(format!("Invalid environment proxy URL: {e}")))?;
+            builder = builder.proxy(p);
         }
     }
 
     builder
         .build()
         .map_err(|e| NzbError::Config(format!("Failed creating HTTP client: {e}")))
+}
+
+fn normalize_socks5_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("socks5://") {
+        trimmed.replacen("socks5://", "socks5h://", 1)
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn env_var_nonempty(names: &[&str]) -> Option<String> {
+    for name in names {
+        if let Ok(val) = std::env::var(name) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn resolve_env_proxy(target_url: &str) -> Option<String> {
+    let is_https = target_url.starts_with("https://");
+    if is_https {
+        env_var_nonempty(&["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"])
+    } else {
+        env_var_nonempty(&["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"])
+    }
+}
+
+fn parse_env_no_proxy() -> Vec<String> {
+    let Some(raw) = env_var_nonempty(&["NO_PROXY", "no_proxy"]) else {
+        return Vec::new();
+    };
+    raw.split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn is_env_no_proxy(target_host: &str, target_port: Option<u16>, entries: &[String]) -> bool {
+    if entries.is_empty() {
+        return false;
+    }
+    let host_lower = target_host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    for raw in entries {
+        let entry = raw.trim().to_ascii_lowercase();
+        if entry.is_empty() {
+            continue;
+        }
+        if entry == "*" {
+            return true;
+        }
+        // Handle `host:port` entries while preserving bracketed IPv6 like `[::1]:8080`
+        let (entry_host, entry_port) = if let Some(rest) = entry.strip_prefix('[') {
+            if let Some((h, after)) = rest.split_once(']') {
+                let p = after.strip_prefix(':').and_then(|s| s.parse::<u16>().ok());
+                (h, p)
+            } else {
+                (entry.as_str(), None)
+            }
+        } else if entry.matches(':').count() == 1 {
+            if let Some((h, p_str)) = entry.split_once(':') {
+                if let Ok(p) = p_str.parse::<u16>() {
+                    (h, Some(p))
+                } else {
+                    (entry.as_str(), None)
+                }
+            } else {
+                (entry.as_str(), None)
+            }
+        } else {
+            (entry.as_str(), None)
+        };
+
+        if let Some(req_port) = entry_port {
+            if target_port != Some(req_port) {
+                continue;
+            }
+        }
+
+        if is_no_proxy(&host_lower, &[entry_host.to_string()]) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Fetch an NZB from a URL with incremental backoff retries, gzip decoding,
@@ -153,4 +282,64 @@ fn extract_content_disposition_filename(headers: &reqwest::header::HeaderMap) ->
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn env_proxy_resolution_and_no_proxy_matching() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let keys = [
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+            "NO_PROXY",
+            "no_proxy",
+        ];
+        let saved: Vec<(&str, Option<String>)> =
+            keys.iter().map(|&k| (k, std::env::var(k).ok())).collect();
+        for &k in &keys {
+            std::env::remove_var(k);
+        }
+
+        std::env::set_var("HTTP_PROXY", "http://127.0.0.1:8888");
+        std::env::set_var("HTTPS_PROXY", "http://127.0.0.1:9999");
+        std::env::set_var("NO_PROXY", "localhost, .internal.local, 127.0.0.1:8080");
+
+        assert_eq!(
+            resolve_env_proxy("http://example.com/a.nzb").as_deref(),
+            Some("http://127.0.0.1:8888")
+        );
+        assert_eq!(
+            resolve_env_proxy("https://example.com/a.nzb").as_deref(),
+            Some("http://127.0.0.1:9999")
+        );
+
+        let no_proxy = parse_env_no_proxy();
+        assert!(is_env_no_proxy("localhost", Some(80), &no_proxy));
+        assert!(is_env_no_proxy("api.internal.local", Some(443), &no_proxy));
+        assert!(is_env_no_proxy("127.0.0.1", Some(8080), &no_proxy));
+        assert!(!is_env_no_proxy("127.0.0.1", Some(9090), &no_proxy));
+        assert!(!is_env_no_proxy("example.com", Some(80), &no_proxy));
+
+        // Client builds cleanly with ambient env proxy when ProxyConfig is empty
+        let empty_cfg = ProxyConfig::default();
+        assert!(build_http_client(&empty_cfg, "http://example.com/test.nzb", 5).is_ok());
+
+        for (k, v) in saved {
+            if let Some(val) = v {
+                std::env::set_var(k, val);
+            } else {
+                std::env::remove_var(k);
+            }
+        }
+    }
 }
