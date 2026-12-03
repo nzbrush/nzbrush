@@ -252,6 +252,15 @@ pub struct RssItemRecord {
 }
 
 /// SQLite-backed durable state store.
+/// Application warning entry stored for API inspection.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WarningEntry {
+    pub r#type: String,
+    pub text: String,
+    pub time: i64,
+}
+
+/// Persistent SQLite state store.
 pub struct StateStore {
     db_path: PathBuf,
     conn: Mutex<Connection>,
@@ -267,6 +276,8 @@ impl StateStore {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
+             PRAGMA cache_size = -16000;
+             PRAGMA temp_store = MEMORY;
              PRAGMA foreign_keys = ON;",
         )
         .map_err(|e| NzbError::Database(e.to_string()))?;
@@ -413,6 +424,13 @@ impl StateStore {
                 status TEXT NOT NULL,
                 nzo_id TEXT,
                 PRIMARY KEY (feed_name, guid)
+            );
+
+            CREATE TABLE IF NOT EXISTS app_warnings (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                kind TEXT NOT NULL,
+                text TEXT NOT NULL,
+                created_at INTEGER NOT NULL
             );
             "#,
         )
@@ -957,6 +975,88 @@ impl StateStore {
         Ok(())
     }
 
+    /// Batch-commit verified segments and increment `jobs.bytes_downloaded` in one SQLite transaction.
+    pub fn mark_segments_verified_batch(
+        &self,
+        nzo_id: &str,
+        file_index: usize,
+        updates: &[(u32, u64, u64, u32)],
+        delta_job_bytes: u64,
+    ) -> Result<()> {
+        if updates.is_empty() && delta_job_bytes == 0 {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction()
+            .map_err(|e| NzbError::Database(e.to_string()))?;
+        if !updates.is_empty() {
+            let mut stmt = tx
+                .prepare_cached(
+                    "UPDATE job_segments
+                     SET state = 'verified', offset = ?4, decoded_len = ?5, crc32 = ?6
+                     WHERE nzo_id = ?1 AND file_index = ?2 AND seg_number = ?3",
+                )
+                .map_err(|e| NzbError::Database(e.to_string()))?;
+            for &(seg_number, offset, decoded_len, crc32) in updates {
+                stmt.execute(params![
+                    nzo_id,
+                    file_index as i64,
+                    seg_number as i64,
+                    offset as i64,
+                    decoded_len as i64,
+                    crc32 as i64,
+                ])
+                .map_err(|e| NzbError::Database(e.to_string()))?;
+            }
+        }
+        if delta_job_bytes > 0 {
+            tx.execute(
+                "UPDATE jobs SET bytes_downloaded = MIN(bytes_total, bytes_downloaded + ?2) WHERE nzo_id = ?1",
+                params![nzo_id, delta_job_bytes as i64],
+            )
+            .map_err(|e| NzbError::Database(e.to_string()))?;
+        }
+        tx.commit().map_err(|e| NzbError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Batch-update non-verified segment states in one SQLite transaction.
+    pub fn mark_segments_state_batch(
+        &self,
+        nzo_id: &str,
+        file_index: usize,
+        updates: &[(u32, SegmentState, u32)],
+    ) -> Result<()> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction()
+            .map_err(|e| NzbError::Database(e.to_string()))?;
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "UPDATE job_segments SET state = ?4, attempts = ?5
+                     WHERE nzo_id = ?1 AND file_index = ?2 AND seg_number = ?3",
+                )
+                .map_err(|e| NzbError::Database(e.to_string()))?;
+            for &(seg_number, state, attempts) in updates {
+                stmt.execute(params![
+                    nzo_id,
+                    file_index as i64,
+                    seg_number as i64,
+                    state.as_str(),
+                    attempts as i64,
+                ])
+                .map_err(|e| NzbError::Database(e.to_string()))?;
+            }
+        }
+        tx.commit().map_err(|e| NzbError::Database(e.to_string()))?;
+        Ok(())
+    }
+
     pub fn mark_segment_state(
         &self,
         nzo_id: &str,
@@ -1339,6 +1439,66 @@ impl StateStore {
             out.push(r.map_err(|e| NzbError::Database(e.to_string()))?);
         }
         Ok(out)
+    }
+
+    pub fn get_last_script_line(&self, nzo_id: &str) -> Result<String> {
+        let logs = self.get_script_logs(nzo_id)?;
+        for log in logs.iter().rev() {
+            if let Some(line) = log
+                .output
+                .lines()
+                .rev()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+            {
+                return Ok(line.to_string());
+            }
+        }
+        Ok(String::new())
+    }
+
+    pub fn record_warning(&self, kind: &str, text: &str) -> Result<()> {
+        let conn = self.conn.lock();
+        let now = Timestamp::now().as_second();
+        conn.execute(
+            "INSERT INTO app_warnings (kind, text, created_at) VALUES (?1, ?2, ?3)",
+            params![kind, text, now],
+        )
+        .map_err(|e| NzbError::Database(e.to_string()))?;
+        // Keep bounded history of the most recent 200 warnings.
+        let _ = conn.execute(
+            "DELETE FROM app_warnings WHERE id NOT IN (SELECT id FROM app_warnings ORDER BY id DESC LIMIT 200)",
+            [],
+        );
+        Ok(())
+    }
+
+    pub fn list_warnings(&self) -> Result<Vec<WarningEntry>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn
+            .prepare("SELECT kind, text, created_at FROM app_warnings ORDER BY id DESC LIMIT 200")
+            .map_err(|e| NzbError::Database(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(WarningEntry {
+                    r#type: r.get(0)?,
+                    text: r.get(1)?,
+                    time: r.get(2)?,
+                })
+            })
+            .map_err(|e| NzbError::Database(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| NzbError::Database(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn clear_warnings(&self) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute("DELETE FROM app_warnings", [])
+            .map_err(|e| NzbError::Database(e.to_string()))?;
+        Ok(())
     }
 
     pub fn upsert_server_stats(&self, stats: &ServerStatsRecord) -> Result<()> {

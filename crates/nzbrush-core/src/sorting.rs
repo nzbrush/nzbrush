@@ -17,6 +17,9 @@ pub struct SortPlan {
     pub recovered_extension: Option<String>,
 }
 
+/// Minimum payload size (64 KiB) for single-file generic/meaningless filename deobfuscation.
+const SINGLE_FILE_DEOBF_MIN_BYTES: u64 = 64 * 1024;
+
 /// Check if a filename looks obfuscated (random hex/alphanumeric gibberish without spaces/dots).
 pub fn is_obfuscated_filename(stem: &str) -> bool {
     if stem.len() < 12 {
@@ -28,6 +31,106 @@ pub fn is_obfuscated_filename(stem: &str) -> bool {
     let letters = stem.chars().filter(|c| c.is_ascii_alphabetic()).count();
     let mixed_random = has_no_sep && stem.len() >= 16 && digits >= 3 && letters >= 3;
     is_hex || mixed_random
+}
+
+fn is_archive_or_aux_extension(ext: &str) -> bool {
+    let lower = ext.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "par2" | "nzb" | "nfo" | "sfv" | "srr" | "txt" | "rar" | "zip" | "7z" | "gz" | "bz2"
+    ) {
+        return true;
+    }
+    // Legacy split RAR extensions `.r00`..`.r99`
+    lower.len() == 3
+        && lower.starts_with('r')
+        && lower[1..].chars().all(|c| c.is_ascii_digit())
+}
+
+/// Returns true if `stem` is a generic single-token filename without word separators
+/// that does not already match the job name (or a word within it).
+pub fn is_meaningless_single_word(stem: &str, job_name: &str) -> bool {
+    let trimmed_job = job_name.trim();
+    if stem.is_empty() || trimmed_job.is_empty() {
+        return false;
+    }
+    if stem.eq_ignore_ascii_case(trimmed_job) {
+        return false;
+    }
+    if is_obfuscated_filename(trimmed_job) {
+        return false;
+    }
+    // Structured multi-word names (spaces, dots, hyphens, underscores) are meaningful.
+    if stem.contains([' ', '.', '-', '_']) {
+        return false;
+    }
+    if parse_media_name(stem).is_some() {
+        return false;
+    }
+    // Preserve if the stem already appears as a whole word in the job name (e.g. `bench` in `bench-job`).
+    if trimmed_job
+        .split([' ', '.', '-', '_'])
+        .any(|tok| !tok.is_empty() && tok.eq_ignore_ascii_case(stem))
+    {
+        return false;
+    }
+    true
+}
+
+/// Returns true if `file_path` is the sole non-auxiliary payload file in its parent directory.
+fn is_sole_payload_file(file_path: &Path) -> bool {
+    let Some(parent) = file_path.parent() else {
+        return true;
+    };
+    if parent.as_os_str().is_empty() || !parent.is_dir() {
+        return true;
+    }
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return true;
+    };
+    let mut payload_count = 0usize;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let fname = entry.file_name().to_string_lossy().into_owned();
+        if fname.starts_with('.') || fname.starts_with("__") {
+            continue;
+        }
+        let lower = fname.to_ascii_lowercase();
+        if lower.ends_with(".nzb.gz") {
+            continue;
+        }
+        let ext = p
+            .extension()
+            .map(|e| e.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if is_archive_or_aux_extension(&ext) {
+            continue;
+        }
+        payload_count += 1;
+        if payload_count > 1 {
+            return false;
+        }
+    }
+    true
+}
+
+fn should_deobfuscate_single_file(
+    job_name: &str,
+    stem: &str,
+    ext: &str,
+    file_path: &Path,
+    file_size: u64,
+) -> bool {
+    if file_size < SINGLE_FILE_DEOBF_MIN_BYTES {
+        return false;
+    }
+    if !ext.is_empty() && is_archive_or_aux_extension(ext) {
+        return false;
+    }
+    is_meaningless_single_word(stem, job_name) && is_sole_payload_file(file_path)
 }
 
 /// Detect file extension from magic bytes when missing or obfuscated.
@@ -215,8 +318,11 @@ pub fn plan_file_sort(
     }
 
     let mut deobfuscated = false;
-    if cfg.deobfuscate_final_filenames && is_obfuscated_filename(&stem) {
-        stem = job_name.to_string();
+    if cfg.deobfuscate_final_filenames
+        && (is_obfuscated_filename(&stem)
+            || should_deobfuscate_single_file(job_name, &stem, &ext, file_path, file_size))
+    {
+        stem = job_name.trim().to_string();
         deobfuscated = true;
     }
 
@@ -552,4 +658,94 @@ pub fn collect_files_recursive(dir: &Path) -> Result<Vec<PathBuf>> {
     }
     out.sort();
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn test_single_file_deobfuscation_renaming_and_guards() {
+        let dir = tempdir().unwrap();
+        let cfg = Config::with_base_dir(dir.path());
+        assert!(cfg.deobfuscate_final_filenames);
+
+        // Single large payload with generic single-word stem -> renamed to <job_name>.<ext>
+        let single_dir = dir.path().join("single_job");
+        std::fs::create_dir_all(&single_dir).unwrap();
+        let p1 = single_dir.join("payload1g.bin");
+        std::fs::write(&p1, b"stub").unwrap();
+        std::fs::write(single_dir.join("info.nfo"), b"nfo").unwrap();
+        std::fs::write(single_dir.join("set.par2"), b"par2").unwrap();
+
+        let plan = plan_file_sort("drar", "*", &p1, 1_000_000, &cfg);
+        assert!(plan.deobfuscated);
+        assert_eq!(plan.relative_output_path, PathBuf::from("drar.bin"));
+
+        let refetch = single_dir.join("refetch.bin");
+        let _ = std::fs::remove_file(&p1);
+        std::fs::write(&refetch, b"stub").unwrap();
+        let plan2 = plan_file_sort("r2", "*", &refetch, 3_000_000, &cfg);
+        assert!(plan2.deobfuscated);
+        assert_eq!(plan2.relative_output_path, PathBuf::from("r2.bin"));
+
+        // Disabled config flag -> keep original name
+        let mut cfg_off = cfg.clone();
+        cfg_off.deobfuscate_final_filenames = false;
+        let plan_off = plan_file_sort("r2", "*", &refetch, 3_000_000, &cfg_off);
+        assert!(!plan_off.deobfuscated);
+        assert_eq!(plan_off.relative_output_path, PathBuf::from("refetch.bin"));
+
+        // Multi-file directory -> MUST NOT rename sibling payloads
+        let multi_dir = dir.path().join("multi_job");
+        std::fs::create_dir_all(&multi_dir).unwrap();
+        let fa = multi_dir.join("A.bin");
+        let fb = multi_dir.join("B.bin");
+        std::fs::write(&fa, b"a").unwrap();
+        std::fs::write(&fb, b"b").unwrap();
+        let plan_a = plan_file_sort("dpar", "*", &fa, 384 * 1024 * 1024, &cfg);
+        assert!(!plan_a.deobfuscated);
+        assert_eq!(plan_a.relative_output_path, PathBuf::from("A.bin"));
+
+        // Structured multi-word name -> preserved even as single file
+        let structured_dir = dir.path().join("structured_job");
+        std::fs::create_dir_all(&structured_dir).unwrap();
+        let fs_path = structured_dir.join("My_Test_Download.bin");
+        std::fs::write(&fs_path, b"x").unwrap();
+        let plan_struct = plan_file_sort("otherjob", "*", &fs_path, 5_000_000, &cfg);
+        assert!(!plan_struct.deobfuscated);
+        assert_eq!(
+            plan_struct.relative_output_path,
+            PathBuf::from("My_Test_Download.bin")
+        );
+
+        // Stem already matches a word in job_name -> preserved
+        let bench_dir = dir.path().join("bench_job");
+        std::fs::create_dir_all(&bench_dir).unwrap();
+        let bench_path = bench_dir.join("bench.bin");
+        std::fs::write(&bench_path, b"x").unwrap();
+        let plan_bench = plan_file_sort("bench-job", "*", &bench_path, 2 * 1024 * 1024, &cfg);
+        assert!(!plan_bench.deobfuscated);
+        assert_eq!(plan_bench.relative_output_path, PathBuf::from("bench.bin"));
+
+        // Small non-obfuscated file (< 64 KiB) -> preserved; obfuscated hex (< 64 KiB) -> renamed
+        let tiny_dir = dir.path().join("tiny_job");
+        std::fs::create_dir_all(&tiny_dir).unwrap();
+        let tiny_plain = tiny_dir.join("payload.bin");
+        std::fs::write(&tiny_plain, b"x").unwrap();
+        let plan_tiny = plan_file_sort("three-part-v1", "*", &tiny_plain, 2048, &cfg);
+        assert!(!plan_tiny.deobfuscated);
+        assert_eq!(plan_tiny.relative_output_path, PathBuf::from("payload.bin"));
+
+        let _ = std::fs::remove_file(&tiny_plain);
+        let tiny_hex = tiny_dir.join("a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4.bin");
+        std::fs::write(&tiny_hex, b"x").unwrap();
+        let plan_hex = plan_file_sort("My.Show.S01E01", "*", &tiny_hex, 512, &cfg);
+        assert!(plan_hex.deobfuscated);
+        assert_eq!(
+            plan_hex.relative_output_path,
+            PathBuf::from("My.Show.S01E01.bin")
+        );
+    }
 }

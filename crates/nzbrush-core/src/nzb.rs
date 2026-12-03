@@ -181,36 +181,82 @@ pub struct NzbParseReport {
     pub warnings: Vec<String>,
     /// True if the input had syntax/structural errors and was salvaged under `allow_incomplete_nzb`.
     pub recovered_incomplete: bool,
+    /// True if the NZB is structurally incomplete (salvaged XML errors, dropped invalid segments,
+    /// dropped empty files, or missing segment-number gaps).
+    #[serde(default)]
+    pub incomplete: bool,
     pub recovered_files: usize,
     pub recovered_segments: usize,
     /// Password extracted from `{{password}}` in source filename/title if present.
     pub filename_password: Option<String>,
 }
 
-/// Decode raw bytes to UTF-8 text, tolerating Latin-1/Windows-1252 or encoding mismatches when allowed.
-fn decode_xml_bytes(raw: &[u8], allow_incomplete: bool, warnings: &mut Vec<String>) -> Result<String> {
+/// Extract declared `encoding="..."` attribute from a leading `<?xml ... ?>` declaration.
+fn declared_xml_encoding(data: &[u8]) -> Option<String> {
+    let start = data.iter().position(|&b| !b.is_ascii_whitespace())?;
+    let rest = &data[start..];
+    if !rest.starts_with(b"<?xml") {
+        return None;
+    }
+    let end = rest.windows(2).position(|w| w == b"?>")?;
+    let decl = String::from_utf8_lossy(&rest[..end + 2]).to_ascii_lowercase();
+    let idx = decl.find("encoding")?;
+    let after = decl[idx + "encoding".len()..].trim_start();
+    let after = after.strip_prefix('=')?.trim_start();
+    let quote = after.chars().next()?;
+    if quote != '"' && quote != '\'' {
+        return None;
+    }
+    let inner = &after[1..];
+    let close = inner.find(quote)?;
+    Some(inner[..close].trim().to_string())
+}
+
+fn decode_windows_1252(data: &[u8]) -> String {
+    const CP1252_EXTRA: [char; 32] = [
+        '\u{20AC}', '\u{0081}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}',
+        '\u{2021}', '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{008D}',
+        '\u{017D}', '\u{008F}', '\u{0090}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}',
+        '\u{2022}', '\u{2013}', '\u{2014}', '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}',
+        '\u{0153}', '\u{009D}', '\u{017E}', '\u{0178}',
+    ];
+    data.iter()
+        .map(|&b| {
+            if (0x80..=0x9F).contains(&b) {
+                CP1252_EXTRA[(b - 0x80) as usize]
+            } else {
+                b as char
+            }
+        })
+        .collect()
+}
+
+/// Decode raw XML bytes strictly as UTF-8 unless an explicit single-byte legacy encoding
+/// (`ISO-8859-1` / `Windows-1252`) is declared in the `<?xml... ?>` header.
+fn decode_xml_bytes(raw: &[u8]) -> Result<String> {
     // Strip UTF-8 BOM if present
     let data = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw);
-    // Check for declared encoding mismatch
-    let header_preview = String::from_utf8_lossy(&data[..data.len().min(200)]);
-    let declared_utf8 = header_preview.to_ascii_lowercase().contains("encoding=\"utf-8\"")
-        || header_preview.to_ascii_lowercase().contains("encoding='utf-8'");
-
-    match std::str::from_utf8(data) {
-        Ok(s) => Ok(s.to_string()),
-        Err(e) => {
-            if !allow_incomplete && declared_utf8 {
-                return Err(NzbError::Parse(format!(
-                    "Invalid UTF-8 bytes despite declared UTF-8 encoding: {e}"
-                )));
+    if let Some(enc) = declared_xml_encoding(data) {
+        match enc.as_str() {
+            "iso-8859-1" | "iso_8859-1" | "latin1" | "latin-1" => {
+                return match std::str::from_utf8(data) {
+                    Ok(s) => Ok(s.to_string()),
+                    Err(_) => Ok(data.iter().map(|&b| b as char).collect()),
+                };
             }
-            // Fallback byte-for-byte Latin-1 mapping (ISO-8859-1)
-            warnings.push(format!(
-                "Non-UTF-8 byte sequence encountered ({e}); decoded via ISO-8859-1 fallback"
-            ));
-            Ok(data.iter().map(|&b| b as char).collect())
+            "windows-1252" | "cp1252" => {
+                return match std::str::from_utf8(data) {
+                    Ok(s) => Ok(s.to_string()),
+                    Err(_) => Ok(decode_windows_1252(data)),
+                };
+            }
+            _ => {}
         }
     }
+
+    std::str::from_utf8(data)
+        .map(|s| s.to_string())
+        .map_err(|e| NzbError::Parse(format!("Invalid UTF-8 byte sequence in NZB: {e}")))
 }
 
 /// Parse an NZB from raw bytes, supporting strict mode and `allow_incomplete_nzb` tolerant mode.
@@ -227,9 +273,11 @@ pub fn parse_nzb(raw: &[u8], allow_incomplete: bool) -> Result<NzbParseReport> {
     }
 
     let mut warnings = Vec::new();
-    let text = decode_xml_bytes(raw, allow_incomplete, &mut warnings)?;
+    let text = decode_xml_bytes(raw)?;
 
-    let mut had_syntax_error = !warnings.is_empty();
+    let mut had_syntax_error = false;
+    let mut dropped_invalid_segment = false;
+    let mut dropped_empty_file = false;
     let mut saw_nzb_open = false;
     let mut saw_nzb_close = false;
     let mut trailing_after_close = false;
@@ -249,7 +297,6 @@ pub fn parse_nzb(raw: &[u8], allow_incomplete: bool) -> Result<NzbParseReport> {
         groups: Vec<String>,
         segments: BTreeMap<u32, NzbSegment>,
         seen_numbers: HashSet<u32>,
-        next_auto_number: u32,
     }
 
     let mut cur_file: Option<CurrentFile> = None;
@@ -258,8 +305,12 @@ pub fn parse_nzb(raw: &[u8], allow_incomplete: bool) -> Result<NzbParseReport> {
     let mut cur_segment: Option<(u32, u64)> = None;
     let mut text_buf = String::new();
 
-    let flush_file = |cf: CurrentFile, files: &mut Vec<NzbFile>, warnings: &mut Vec<String>| {
+    let flush_file = |cf: CurrentFile,
+                      files: &mut Vec<NzbFile>,
+                      warnings: &mut Vec<String>,
+                      dropped_empty: &mut bool| {
         if cf.segments.is_empty() {
+            *dropped_empty = true;
             warnings.push(format!(
                 "Skipping empty file entry with no valid segments: {}",
                 cf.subject
@@ -311,7 +362,7 @@ pub fn parse_nzb(raw: &[u8], allow_incomplete: bool) -> Result<NzbParseReport> {
                         if let Some(prev) = cur_file.take() {
                             had_syntax_error = true;
                             warnings.push("Unclosed <file> tag salvaged".into());
-                            flush_file(prev, &mut files, &mut warnings);
+                            flush_file(prev, &mut files, &mut warnings, &mut dropped_empty_file);
                         }
                         let mut poster = String::new();
                         let mut date: i64 = 0;
@@ -350,7 +401,6 @@ pub fn parse_nzb(raw: &[u8], allow_incomplete: bool) -> Result<NzbParseReport> {
                             groups: Vec::new(),
                             segments: BTreeMap::new(),
                             seen_numbers: HashSet::new(),
-                            next_auto_number: 1,
                         });
                     }
                     "group" => {
@@ -359,55 +409,51 @@ pub fn parse_nzb(raw: &[u8], allow_incomplete: bool) -> Result<NzbParseReport> {
                             text_buf.clear();
                         }
                     }
-                    "segment" => {
-                        if let Some(ref mut cf) = cur_file {
-                            let mut bytes_val: Option<u64> = None;
-                            let mut number_val: Option<u32> = None;
-                            for attr in e.attributes().flatten() {
-                                let k =
-                                    String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
-                                let v = attr
-                                    .unescape_value()
-                                    .map(|s| s.into_owned())
-                                    .unwrap_or_default();
-                                match k.as_str() {
-                                    "bytes" => bytes_val = v.parse::<u64>().ok(),
-                                    "number" => number_val = v.parse::<u32>().ok(),
-                                    _ => {}
-                                }
+                    "segment" if cur_file.is_some() => {
+                        let mut bytes_val: Option<u64> = None;
+                        let mut number_val: Option<u32> = None;
+                        for attr in e.attributes().flatten() {
+                            let k =
+                                String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
+                            let v = attr
+                                .unescape_value()
+                                .map(|s| s.into_owned())
+                                .unwrap_or_default();
+                            match k.as_str() {
+                                "bytes" => bytes_val = v.parse::<u64>().ok(),
+                                "number" => number_val = v.parse::<u32>().ok(),
+                                _ => {}
                             }
-                            let seg_bytes = match bytes_val {
-                                Some(b) => b,
-                                None => {
-                                    had_syntax_error = true;
-                                    if !allow_incomplete {
-                                        return Err(NzbError::Parse(
-                                            "Missing or invalid 'bytes' attribute on <segment>".into(),
-                                        ));
-                                    }
-                                    warnings.push("Missing 'bytes' on <segment>; defaulting to 0".into());
-                                    0
-                                }
-                            };
-                            let seg_num = match number_val {
-                                Some(n) if n > 0 => n,
-                                _ => {
-                                    had_syntax_error = true;
-                                    if !allow_incomplete {
-                                        return Err(NzbError::Parse(
-                                            "Missing or invalid 'number' attribute on <segment>".into(),
-                                        ));
-                                    }
-                                    let assigned = cf.next_auto_number;
-                                    warnings.push(format!(
-                                        "Missing/invalid 'number' on <segment>; assigned {assigned}"
+                        }
+                        let seg_bytes = match bytes_val {
+                            Some(b) => b,
+                            None => {
+                                had_syntax_error = true;
+                                if !allow_incomplete {
+                                    return Err(NzbError::Parse(
+                                        "Missing or invalid 'bytes' attribute on <segment>".into(),
                                     ));
-                                    assigned
                                 }
-                            };
-                            cf.next_auto_number = cf.next_auto_number.max(seg_num.saturating_add(1));
-                            cur_segment = Some((seg_num, seg_bytes));
-                            text_buf.clear();
+                                warnings.push("Missing 'bytes' on <segment>; defaulting to 0".into());
+                                0
+                            }
+                        };
+                        match number_val {
+                            Some(n) if n > 0 => {
+                                cur_segment = Some((n, seg_bytes));
+                                text_buf.clear();
+                            }
+                            _ => {
+                                // Drop segments without a valid positive `number` attribute
+                                // rather than synthesizing a guessed sequence number.
+                                dropped_invalid_segment = true;
+                                warnings.push(
+                                    "Dropped <segment> with missing or invalid 'number' attribute"
+                                        .into(),
+                                );
+                                cur_segment = None;
+                                text_buf.clear();
+                            }
                         }
                     }
                     _ => {}
@@ -476,7 +522,7 @@ pub fn parse_nzb(raw: &[u8], allow_incomplete: bool) -> Result<NzbParseReport> {
                                 .trim_matches(|c| c == '<' || c == '>')
                                 .to_string();
                             if mid.is_empty() {
-                                had_syntax_error = true;
+                                dropped_invalid_segment = true;
                                 warnings.push(format!("Empty message-id for segment {num}"));
                             } else if let Some(ref mut cf) = cur_file {
                                 if cf.seen_numbers.contains(&num) {
@@ -501,14 +547,14 @@ pub fn parse_nzb(raw: &[u8], allow_incomplete: bool) -> Result<NzbParseReport> {
                     }
                     "file" => {
                         if let Some(cf) = cur_file.take() {
-                            flush_file(cf, &mut files, &mut warnings);
+                            flush_file(cf, &mut files, &mut warnings, &mut dropped_empty_file);
                         }
                     }
                     "nzb" => {
                         if let Some(cf) = cur_file.take() {
                             had_syntax_error = true;
                             warnings.push("Unclosed <file> before </nzb> salvaged".into());
-                            flush_file(cf, &mut files, &mut warnings);
+                            flush_file(cf, &mut files, &mut warnings, &mut dropped_empty_file);
                         }
                         saw_nzb_close = true;
                     }
@@ -535,7 +581,7 @@ pub fn parse_nzb(raw: &[u8], allow_incomplete: bool) -> Result<NzbParseReport> {
             return Err(NzbError::Parse("Truncated NZB: unclosed <file> tag".into()));
         }
         warnings.push("Truncated NZB: salvaged open <file> at EOF".into());
-        flush_file(cf, &mut files, &mut warnings);
+        flush_file(cf, &mut files, &mut warnings, &mut dropped_empty_file);
     }
 
     if !saw_nzb_open {
@@ -560,6 +606,15 @@ pub fn parse_nzb(raw: &[u8], allow_incomplete: bool) -> Result<NzbParseReport> {
 
     let recovered_files = files.len();
     let recovered_segments: usize = files.iter().map(|f| f.segments.len()).sum();
+    let has_segment_gap = files.iter().any(|f| {
+        f.segments
+            .last()
+            .map(|s| s.number as usize != f.segments.len())
+            .unwrap_or(false)
+    });
+    let recovered_incomplete = allow_incomplete && had_syntax_error;
+    let incomplete =
+        recovered_incomplete || dropped_invalid_segment || dropped_empty_file || has_segment_gap;
     let content_hash = NzbDocument::compute_content_hash(&files);
     let filename_password = meta
         .title
@@ -573,7 +628,8 @@ pub fn parse_nzb(raw: &[u8], allow_incomplete: bool) -> Result<NzbParseReport> {
             content_hash,
         },
         warnings,
-        recovered_incomplete: allow_incomplete && had_syntax_error,
+        recovered_incomplete,
+        incomplete,
         recovered_files,
         recovered_segments,
         filename_password,
@@ -809,4 +865,99 @@ fn xml_escape(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_bad_utf8_rejected_in_both_strict_and_tolerant_modes() {
+        let with_utf8_decl = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+            <nzb><file poster=\"p\" date=\"1\" subject=\"bad \xff name\">\
+            <groups><group>alt.test</group></groups>\
+            <segments><segment bytes=\"100\" number=\"1\">a@b</segment></segments>\
+            </file></nzb>";
+        assert!(parse_nzb(with_utf8_decl, false).is_err());
+        assert!(parse_nzb(with_utf8_decl, true).is_err());
+
+        // No explicit encoding declaration defaults to UTF-8 per XML 1.0
+        let without_decl = b"<nzb><file poster=\"p\" date=\"1\" subject=\"bad \xfe\xff name\">\
+            <groups><group>alt.test</group></groups>\
+            <segments><segment bytes=\"100\" number=\"1\">a@b</segment></segments>\
+            </file></nzb>";
+        assert!(parse_nzb(without_decl, false).is_err());
+        assert!(parse_nzb(without_decl, true).is_err());
+
+        // Explicit ISO-8859-1 declaration is decoded cleanly
+        let latin1_decl = b"<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?>\
+            <nzb><file poster=\"p\" date=\"1\" subject='\"caf\xe9.bin\" yEnc (1/1)'>\
+            <groups><group>alt.test</group></groups>\
+            <segments><segment bytes=\"100\" number=\"1\">a@b</segment></segments>\
+            </file></nzb>";
+        let ok = parse_nzb(latin1_decl, false).unwrap();
+        assert_eq!(ok.document.files.len(), 1);
+        assert_eq!(ok.document.files[0].filename, "caf\u{00E9}.bin");
+        assert!(!ok.incomplete);
+    }
+
+    #[test]
+    fn test_seg_without_number_dropped_and_marked_incomplete() {
+        let xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+  <file poster="p" date="1700000000" subject='"part1.dat" yEnc (1/1)'>
+    <groups><group>alt.test</group></groups>
+    <segments>
+      <segment bytes="500000">no-num@test</segment>
+    </segments>
+  </file>
+  <file poster="p" date="1700000000" subject='"part2.dat" yEnc (1/2)'>
+    <groups><group>alt.test</group></groups>
+    <segments>
+      <segment bytes="500000" number="1">p2-1@test</segment>
+      <segment bytes="500000" number="0">zero-num@test</segment>
+      <segment bytes="500000" number="2">p2-2@test</segment>
+    </segments>
+  </file>
+</nzb>"#;
+
+        for allow in [false, true] {
+            let rep = parse_nzb(xml, allow).unwrap();
+            assert!(rep.incomplete, "missing/zero segment number must set incomplete=true");
+            assert!(
+                !rep.recovered_incomplete,
+                "well-formed XML with skipped segment should not set recovered_incomplete"
+            );
+            assert!(!rep.warnings.is_empty());
+            // part1.dat had 0 valid segments and was dropped; part2.dat kept only segments 1 and 2
+            assert_eq!(rep.document.files.len(), 1);
+            assert_eq!(rep.document.files[0].filename, "part2.dat");
+            assert_eq!(rep.document.files[0].segments.len(), 2);
+            assert_eq!(rep.document.files[0].segments[0].number, 1);
+            assert_eq!(rep.document.files[0].segments[1].number, 2);
+        }
+
+        // If every segment lacks a valid number, the NZB has 0 valid files and must error
+        let all_missing_num = br#"<?xml version="1.0" encoding="UTF-8"?>
+<nzb><file poster="p" date="1" subject='"only.bin"'>
+  <segments><segment bytes="100">m1@test</segment></segments>
+</file></nzb>"#;
+        assert!(parse_nzb(all_missing_num, false).is_err());
+        assert!(parse_nzb(all_missing_num, true).is_err());
+    }
+
+    #[test]
+    fn test_segment_gap_sets_incomplete() {
+        let gap_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<nzb><file poster="p" date="1" subject='"gap.bin" yEnc (1/3)'>
+  <groups><group>alt.test</group></groups>
+  <segments>
+    <segment bytes="100" number="1">s1@test</segment>
+    <segment bytes="100" number="3">s3@test</segment>
+  </segments>
+</file></nzb>"#;
+        let rep = parse_nzb(gap_xml, false).unwrap();
+        assert!(rep.incomplete);
+        assert!(!rep.recovered_incomplete);
+    }
 }
