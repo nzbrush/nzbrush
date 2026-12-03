@@ -1,6 +1,9 @@
 use crate::error::{NzbError, Result};
 pub use crate::rar::{create_rar4_volumes_real, create_rar5_volumes};
-use crate::rar::{decode_rar_file_payload, parse_any_rar_volume, Rar5EncryptionInfo, RarDecodeFailure};
+use crate::rar::{
+    decode_rar_file_payload_ex, parse_any_rar_volume, parse_any_rar_volume_with_password,
+    Rar5EncryptionInfo, Rar5StreamDecoder, RarArchiveDecoderState, RarDecodeFailure,
+};
 use bzip2::read::BzDecoder;
 use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
@@ -406,22 +409,29 @@ pub fn read_rar_stored_entries(data: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
         ));
     }
     let mut out = Vec::new();
+    let mut dec_state = RarArchiveDecoderState::new();
     for ch in info.chunks {
         if ch.encrypted {
             return Err(NzbError::Archive(
                 "Encrypted RAR container not supported for NZB auto-import".into(),
             ));
         }
-        let plain = decode_rar_file_payload(
+        let plain = decode_rar_file_payload_ex(
             ch.is_rar5,
             &ch.data,
             ch.unpacked_size,
+            ch.unp_unknown,
             ch.file_crc32,
+            ch.has_crc32,
             ch.method,
+            ch.unp_ver,
+            ch.is_solid,
+            ch.use_large_dc,
             false,
             ch.rar4_salt,
             ch.rar5_crypt.as_ref(),
             None,
+            &mut dec_state,
         )
         .map_err(|e| match e {
             RarDecodeFailure::WrongPassword => NzbError::Archive("Encrypted RAR entry".into()),
@@ -569,8 +579,13 @@ struct ReassembledRarFile {
     is_rar5: bool,
     packed: Vec<u8>,
     unpacked_size: u64,
+    unp_unknown: bool,
     file_crc32: u32,
+    has_crc32: bool,
     method: u8,
+    unp_ver: u8,
+    is_solid: bool,
+    use_large_dc: bool,
     encrypted: bool,
     rar4_salt: Option<[u8; 8]>,
     rar5_crypt: Option<Rar5EncryptionInfo>,
@@ -583,22 +598,64 @@ fn extract_rar_volumes(
     passwords: &[PasswordCandidate],
     fmt: ArchiveFormat,
 ) -> Result<ExtractOutcome> {
-    let mut parsed_vols = Vec::with_capacity(volumes.len());
-    let mut any_encrypted = false;
-
+    let mut raw_vols = Vec::with_capacity(volumes.len());
     for v in volumes {
-        let bytes = std::fs::read(v)?;
-        match parse_any_rar_volume(&bytes) {
-            Ok(info) => {
-                if info.header_encrypted {
-                    return Ok(ExtractOutcome::WrongPassword { encrypted: true });
+        raw_vols.push(std::fs::read(v)?);
+    }
+
+    // Probe volume 0 without password first to detect header encryption (`-hp`)
+    let probe = match parse_any_rar_volume(&raw_vols[0]) {
+        Ok(i) => i,
+        Err(e) => return Ok(ExtractOutcome::Corrupt(e.to_string())),
+    };
+
+    let mut parsed_vols = Vec::with_capacity(volumes.len());
+    let mut any_encrypted = probe.header_encrypted;
+    let mut header_pw_used: Option<PasswordCandidate> = None;
+
+    if probe.header_encrypted {
+        if passwords.is_empty() {
+            return Ok(ExtractOutcome::WrongPassword { encrypted: true });
+        }
+        let mut unlocked = false;
+        for cand in passwords {
+            let mut attempt_vols = Vec::with_capacity(raw_vols.len());
+            let mut ok = true;
+            for raw in &raw_vols {
+                match parse_any_rar_volume_with_password(raw, Some(&cand.value)) {
+                    Ok(info) if !info.chunks.is_empty() || !info.header_encrypted => {
+                        attempt_vols.push(info);
+                    }
+                    _ => {
+                        ok = false;
+                        break;
+                    }
                 }
-                if info.chunks.iter().any(|c| c.encrypted) {
-                    any_encrypted = true;
-                }
-                parsed_vols.push(info);
             }
-            Err(e) => return Ok(ExtractOutcome::Corrupt(e.to_string())),
+            if ok && attempt_vols.iter().any(|v| !v.chunks.is_empty()) {
+                parsed_vols = attempt_vols;
+                header_pw_used = Some(cand.clone());
+                unlocked = true;
+                break;
+            }
+        }
+        if !unlocked {
+            return Ok(ExtractOutcome::WrongPassword { encrypted: true });
+        }
+    } else {
+        for raw in &raw_vols {
+            match parse_any_rar_volume(raw) {
+                Ok(info) => {
+                    if info.header_encrypted {
+                        return Ok(ExtractOutcome::WrongPassword { encrypted: true });
+                    }
+                    if info.chunks.iter().any(|c| c.encrypted) {
+                        any_encrypted = true;
+                    }
+                    parsed_vols.push(info);
+                }
+                Err(e) => return Ok(ExtractOutcome::Corrupt(e.to_string())),
+            }
         }
     }
 
@@ -623,8 +680,13 @@ fn extract_rar_volumes(
                         is_rar5: ch.is_rar5,
                         packed: Vec::new(),
                         unpacked_size: ch.unpacked_size,
+                        unp_unknown: ch.unp_unknown,
                         file_crc32: ch.file_crc32,
+                        has_crc32: ch.has_crc32,
                         method: ch.method,
+                        unp_ver: ch.unp_ver,
+                        is_solid: ch.is_solid,
+                        use_large_dc: ch.use_large_dc,
                         encrypted: ch.encrypted,
                         rar4_salt: ch.rar4_salt,
                         rar5_crypt: ch.rar5_crypt.clone(),
@@ -633,6 +695,15 @@ fn extract_rar_volumes(
             }
             let entry = file_buffers.get_mut(&ch.filename).unwrap();
             entry.packed.extend_from_slice(&ch.data);
+            // Authoritative whole-file CRC32 in multi-volume RAR4 & RAR5 lives on the FINAL chunk (`!split_after`)!
+            if ch.has_crc32 || !ch.split_after {
+                entry.file_crc32 = ch.file_crc32;
+                entry.has_crc32 = ch.has_crc32;
+            }
+            if !ch.unp_unknown && ch.unpacked_size > entry.unpacked_size {
+                entry.unpacked_size = ch.unpacked_size;
+                entry.unp_unknown = false;
+            }
             expected_continuation = ch.split_after;
         }
     }
@@ -644,7 +715,9 @@ fn extract_rar_volumes(
     }
 
     let mut try_pws: Vec<Option<&PasswordCandidate>> = Vec::new();
-    if !any_encrypted {
+    if let Some(ref hpw) = header_pw_used {
+        try_pws.push(Some(hpw));
+    } else if !any_encrypted {
         try_pws.push(None);
     } else {
         for p in passwords {
@@ -658,19 +731,26 @@ fn extract_rar_volumes(
     for pw_opt in try_pws {
         let mut all_ok = true;
         let mut decoded_files: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+        let mut dec_state = RarArchiveDecoderState::new();
 
         for fname in &file_order {
             let entry = &file_buffers[fname];
-            match decode_rar_file_payload(
+            match decode_rar_file_payload_ex(
                 entry.is_rar5,
                 &entry.packed,
                 entry.unpacked_size,
+                entry.unp_unknown,
                 entry.file_crc32,
+                entry.has_crc32,
                 entry.method,
+                entry.unp_ver,
+                entry.is_solid,
+                entry.use_large_dc,
                 entry.encrypted,
                 entry.rar4_salt,
                 entry.rar5_crypt.as_ref(),
                 pw_opt.map(|p| p.value.as_str()),
+                &mut dec_state,
             ) {
                 Ok(plain) => {
                     let target = safe_join_extract_path(dest_dir, fname, flat)?;
@@ -712,11 +792,18 @@ struct DirectUnpackActiveFile {
     is_rar5: bool,
     target: PathBuf,
     unpacked_size: u64,
+    unp_unknown: bool,
     expected_crc32: u32,
+    has_crc32: bool,
     method: u8,
-    /// For stored mode: incremental hash + byte counter. For compressed mode: buffered packed bytes.
+    unp_ver: u8,
+    is_solid: bool,
+    /// Incremental CRC32 + byte counter for stored AND streaming compressed RAR5 modes
     hasher: crc32fast::Hasher,
     written: u64,
+    /// Live incremental streaming decoder for compressed RAR5 multi-volume Direct Unpack!
+    rar5_stream: Option<Rar5StreamDecoder>,
+    /// Fallback compressed buffer for RAR4 compressed multi-volume Direct Unpack
     compressed_buf: Vec<u8>,
 }
 
@@ -827,32 +914,84 @@ impl DirectUnpacker {
                     self.abort("Missing preceding volume in Direct Unpack stream");
                     return Ok(false);
                 }
+                if ch.is_solid {
+                    // Solid archives share dictionary across files; defer to full post-processing
+                    self.abort("Solid RAR archive deferred to post-processing unpack");
+                    return Ok(false);
+                }
                 if let Some(p) = target.parent() {
                     std::fs::create_dir_all(p)?;
                 }
                 File::create(&target)?;
+                let rar5_stream = if ch.is_rar5 && !is_stored {
+                    let exp = if ch.unp_unknown {
+                        None
+                    } else {
+                        Some(ch.unpacked_size as usize)
+                    };
+                    Some(Rar5StreamDecoder::new(exp, ch.use_large_dc))
+                } else {
+                    None
+                };
                 self.active_files.insert(
                     ch.filename.clone(),
                     DirectUnpackActiveFile {
                         is_rar5: ch.is_rar5,
                         target: target.clone(),
                         unpacked_size: ch.unpacked_size,
+                        unp_unknown: ch.unp_unknown,
                         expected_crc32: ch.file_crc32,
+                        has_crc32: ch.has_crc32,
                         method: ch.method,
+                        unp_ver: ch.unp_ver,
+                        is_solid: ch.is_solid,
                         hasher: crc32fast::Hasher::new(),
                         written: 0,
+                        rar5_stream,
                         compressed_buf: Vec::new(),
                     },
                 );
             }
 
             let entry = self.active_files.get_mut(&ch.filename).unwrap();
+            // Update authoritative CRC32 & size from final/continuation chunk header
+            if ch.has_crc32 || !ch.split_after {
+                entry.expected_crc32 = ch.file_crc32;
+                entry.has_crc32 = ch.has_crc32;
+            }
+            if !ch.unp_unknown && ch.unpacked_size > entry.unpacked_size {
+                entry.unpacked_size = ch.unpacked_size;
+                entry.unp_unknown = false;
+            }
+
             if is_stored {
                 let mut f = OpenOptions::new().append(true).open(&entry.target)?;
                 f.write_all(&ch.data)?;
                 f.flush()?;
                 entry.hasher.update(&ch.data);
                 entry.written += ch.data.len() as u64;
+            } else if let Some(ref mut dec) = entry.rar5_stream {
+                // True incremental streaming decompression: decode and write plaintext to `_UNPACK_/`
+                // immediately as each volume's compressed blocks arrive!
+                dec.feed(&ch.data);
+                match dec.decode_available() {
+                    Ok(plain_chunk) => {
+                        if !plain_chunk.is_empty() {
+                            let mut f = OpenOptions::new().append(true).open(&entry.target)?;
+                            f.write_all(&plain_chunk)?;
+                            f.flush()?;
+                            entry.hasher.update(&plain_chunk);
+                            entry.written += plain_chunk.len() as u64;
+                        }
+                    }
+                    Err(e) => {
+                        self.abort(&format!(
+                            "Direct Unpack RAR5 streaming decode failed on '{}': {e}",
+                            ch.filename
+                        ));
+                        return Ok(false);
+                    }
+                }
             } else {
                 entry.compressed_buf.extend_from_slice(&ch.data);
             }
@@ -860,27 +999,65 @@ impl DirectUnpacker {
             if ch.split_after {
                 self.expecting_more_volumes = true;
             } else {
-                let fin = self.active_files.remove(&ch.filename).unwrap();
+                let mut fin = self.active_files.remove(&ch.filename).unwrap();
                 if is_stored {
                     let actual_crc = fin.hasher.finalize();
-                    if fin.written != fin.unpacked_size || actual_crc != fin.expected_crc32 {
+                    if (!fin.unp_unknown && fin.written != fin.unpacked_size)
+                        || (fin.has_crc32 && actual_crc != fin.expected_crc32)
+                    {
                         self.abort(&format!(
                             "Direct Unpack CRC/size mismatch on '{}'",
                             ch.filename
                         ));
                         return Ok(false);
                     }
+                } else if let Some(ref mut dec) = fin.rar5_stream {
+                    match dec.finish() {
+                        Ok(tail) => {
+                            if !tail.is_empty() {
+                                let mut f = OpenOptions::new().append(true).open(&fin.target)?;
+                                f.write_all(&tail)?;
+                                f.flush()?;
+                                fin.hasher.update(&tail);
+                                fin.written += tail.len() as u64;
+                            }
+                            let actual_crc = fin.hasher.finalize();
+                            if (!fin.unp_unknown && fin.written != fin.unpacked_size)
+                                || (fin.has_crc32 && actual_crc != fin.expected_crc32)
+                            {
+                                self.abort(&format!(
+                                    "Direct Unpack RAR5 final CRC/size mismatch on '{}'",
+                                    ch.filename
+                                ));
+                                return Ok(false);
+                            }
+                        }
+                        Err(e) => {
+                            self.abort(&format!(
+                                "Direct Unpack RAR5 finish failed on '{}': {e}",
+                                ch.filename
+                            ));
+                            return Ok(false);
+                        }
+                    }
                 } else {
-                    match decode_rar_file_payload(
+                    let mut dec_state = RarArchiveDecoderState::new();
+                    match decode_rar_file_payload_ex(
                         fin.is_rar5,
                         &fin.compressed_buf,
                         fin.unpacked_size,
+                        fin.unp_unknown,
                         fin.expected_crc32,
+                        fin.has_crc32,
                         fin.method,
+                        fin.unp_ver,
+                        fin.is_solid,
+                        false,
                         false,
                         None,
                         None,
                         None,
+                        &mut dec_state,
                     ) {
                         Ok(plain) => {
                             std::fs::write(&fin.target, &plain)?;

@@ -2,6 +2,9 @@
 //! multi-volume assembler, Direct Unpack streamer, and spec-compliant archive writer.
 
 use crate::error::{NzbError, Result};
+use crate::rar4_lz::{
+    compress_rar29_stream, decode_rar4_unicode_name, decompress_rar20_stream, Rar29Decoder,
+};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -299,6 +302,16 @@ pub fn rar5_derive_keys(password: &str, salt: &[u8; 16], lg2_count: u8) -> ([u8;
     (aes_key, hash_key, pw_check, pw_check_csum)
 }
 
+/// Convert a plain CRC32 into RAR5's HMAC-SHA256 MAC-CRC32 when `RAR5_FHCRYPT_CHKSUM` (0x0002) is set.
+pub fn rar5_mac_crc32(hash_key: &[u8; 32], raw_crc32: u32) -> u32 {
+    let digest = hmac_sha256(hash_key, &raw_crc32.to_le_bytes());
+    let mut folded = [0u8; 4];
+    for (i, &b) in digest.iter().enumerate() {
+        folded[i & 3] ^= b;
+    }
+    u32::from_le_bytes(folded)
+}
+
 /// Pure-Rust FIPS 180-4 SHA-1 for RAR4 key derivation.
 struct Sha1 {
     h: [u32; 5],
@@ -434,10 +447,6 @@ impl<'a> BitReader<'a> {
         Self { data, bit_pos: 0 }
     }
 
-    fn bits_left(&self) -> usize {
-        (self.data.len() * 8).saturating_sub(self.bit_pos)
-    }
-
     #[inline]
     fn read_bits(&mut self, n: usize) -> Result<u32> {
         if n == 0 {
@@ -454,13 +463,6 @@ impl<'a> BitReader<'a> {
             self.bit_pos += 1;
         }
         Ok(val)
-    }
-
-    fn align_byte(&mut self) {
-        let rem = self.bit_pos & 7;
-        if rem != 0 {
-            self.bit_pos += 8 - rem;
-        }
     }
 }
 
@@ -553,191 +555,444 @@ impl HuffTable {
     }
 }
 
-/// Decode a RAR5 compressed stream (methods 1..=5) per the RAR 5.0 block LZ77+Huffman format.
-pub fn decompress_rar5_stream(compressed: &[u8], unpacked_size: usize) -> Result<Vec<u8>> {
-    const NC: usize = 306;
-    const DC: usize = 64;
-    const LDC: usize = 16;
-    const RC: usize = 44;
-    const BC: usize = 20;
+#[derive(Debug, Clone)]
+struct Rar5Filter {
+    block_start: usize,
+    block_length: usize,
+    filter_type: u8,
+    channels: usize,
+}
 
-    let mut out = Vec::with_capacity(unpacked_size);
-    let mut br = BitReader::new(compressed);
-    let mut main_tbl = HuffTable::default();
-    let mut dist_tbl = HuffTable::default();
-    let mut low_dist_tbl = HuffTable::default();
-    let mut rep_len_tbl = HuffTable::default();
-    let mut old_dist = [1usize; 4];
-    let mut last_length = 0usize;
+fn read_rar5_filter_vint(br: &mut BitReader<'_>) -> Result<usize> {
+    let byte_count = (br.read_bits(2)? as usize) + 1;
+    let mut val = 0usize;
+    for i in 0..byte_count {
+        val |= (br.read_bits(8)? as usize) << (i * 8);
+    }
+    Ok(val)
+}
 
-    while out.len() < unpacked_size && br.bits_left() >= 16 {
-        br.align_byte();
-        let block_flags = br.read_bits(8)? as u8;
-        let block_bit_size = ((block_flags & 7) + 1) as usize;
-        let byte_count = (((block_flags >> 3) & 3) + 1) as usize;
-        if byte_count == 4 {
-            return Err(NzbError::Archive("Invalid RAR5 block byte count".into()));
-        }
-        let is_last = (block_flags & 0x40) != 0;
-        let table_present = (block_flags & 0x80) != 0;
-        let block_csum = br.read_bits(8)? as u8;
-
-        let mut block_size = 0usize;
-        let mut calc_csum = 0x5Au8 ^ block_flags;
-        for i in 0..byte_count {
-            let b = br.read_bits(8)? as u8;
-            calc_csum ^= b;
-            block_size |= (b as usize) << (i * 8);
-        }
-        if calc_csum != block_csum {
-            return Err(NzbError::Archive("RAR5 compressed block header checksum mismatch".into()));
-        }
-
-        let block_start_bit = br.bit_pos;
-        let block_end_bit = block_start_bit
-            + block_size.saturating_sub(1) * 8
-            + block_bit_size;
-
-        if table_present {
-            let mut bit_lengths = [0u8; BC];
-            let mut i = 0;
-            while i < BC {
-                let len = br.read_bits(4)? as u8;
-                if len == 15 {
-                    let zero_cnt = br.read_bits(4)? as usize;
-                    if zero_cnt == 0 {
-                        bit_lengths[i] = 15;
-                        i += 1;
-                    } else {
-                        let rep = (zero_cnt + 2).min(BC - i);
-                        for _ in 0..rep {
-                            bit_lengths[i] = 0;
-                            i += 1;
-                        }
-                    }
-                } else {
-                    bit_lengths[i] = len;
-                    i += 1;
+fn apply_rar5_filter(buf: &mut [u8], f: &Rar5Filter, file_offset: usize) {
+    let data_size = buf.len();
+    match f.filter_type {
+        // FILTER_DELTA (0)
+        0 => {
+            let channels = f.channels.max(1);
+            let mut dst = vec![0u8; data_size];
+            let mut src_pos = 0usize;
+            for cur_ch in 0..channels {
+                let mut prev = 0u8;
+                let mut dest_pos = cur_ch;
+                while dest_pos < data_size && src_pos < data_size {
+                    prev = prev.wrapping_sub(buf[src_pos]);
+                    dst[dest_pos] = prev;
+                    src_pos += 1;
+                    dest_pos += channels;
                 }
             }
-            let pre_tbl = HuffTable::from_lengths(&bit_lengths)?;
-            let total_syms = NC + DC + LDC + RC;
-            let mut table = vec![0u8; total_syms];
-            let mut idx = 0;
-            while idx < total_syms {
-                let sym = pre_tbl.decode(&mut br)? as usize;
-                if sym < 16 {
-                    table[idx] = sym as u8;
-                    idx += 1;
-                } else if sym < 18 {
-                    let rep = if sym == 16 {
-                        br.read_bits(3)? as usize + 3
-                    } else {
-                        br.read_bits(7)? as usize + 11
-                    };
-                    if idx == 0 {
-                        return Err(NzbError::Archive("Invalid RAR5 Huffman repeat at index 0".into()));
-                    }
-                    let prev = table[idx - 1];
-                    for _ in 0..rep.min(total_syms - idx) {
-                        table[idx] = prev;
-                        idx += 1;
-                    }
-                } else {
-                    let rep = if sym == 18 {
-                        br.read_bits(3)? as usize + 3
-                    } else {
-                        br.read_bits(7)? as usize + 11
-                    };
-                    for _ in 0..rep.min(total_syms - idx) {
-                        table[idx] = 0;
-                        idx += 1;
-                    }
-                }
-            }
-            main_tbl = HuffTable::from_lengths(&table[0..NC])?;
-            dist_tbl = HuffTable::from_lengths(&table[NC..NC + DC])?;
-            low_dist_tbl = HuffTable::from_lengths(&table[NC + DC..NC + DC + LDC])?;
-            rep_len_tbl = HuffTable::from_lengths(&table[NC + DC + LDC..total_syms])?;
+            buf.copy_from_slice(&dst);
         }
-
-        while br.bit_pos < block_end_bit && out.len() < unpacked_size {
-            let sym = main_tbl.decode(&mut br)? as usize;
-            if sym < 256 {
-                out.push(sym as u8);
-            } else if sym == 256 {
-                // Filter block (skip metadata if present)
-                return Err(NzbError::Archive("RAR5 executable filters not supported in stream".into()));
-            } else if sym == 257 {
-                // Repeat last match
-                if last_length > 0 {
-                    copy_lz_match(&mut out, old_dist[0], last_length, unpacked_size)?;
-                }
-            } else if (258..262).contains(&sym) {
-                let idx = sym - 258;
-                let dist = old_dist[idx];
-                for j in (1..=idx).rev() {
-                    old_dist[j] = old_dist[j - 1];
-                }
-                old_dist[0] = dist;
-                let len_slot = rep_len_tbl.decode(&mut br)? as usize;
-                let length = slot_to_length(len_slot, &mut br)?;
-                last_length = length;
-                copy_lz_match(&mut out, dist, length, unpacked_size)?;
-            } else {
-                // Length + Distance match
-                let len_slot = sym - 262;
-                let mut length = slot_to_length(len_slot, &mut br)?;
-                let dist_slot = dist_tbl.decode(&mut br)? as usize;
-                let dist = if dist_slot < 4 {
-                    dist_slot + 1
-                } else {
-                    let extra_bits = (dist_slot / 2) - 1;
-                    let base = (2 + (dist_slot & 1)) << extra_bits;
-                    let extra = if extra_bits >= 4 {
-                        let hi = if extra_bits > 4 {
-                            (br.read_bits(extra_bits - 4)? as usize) << 4
+        // FILTER_E8 (1) and FILTER_E8E9 (2)
+        1 | 2 => {
+            let file_size: i32 = 0x100_0000;
+            let cmp_e9 = f.filter_type == 2;
+            let mut cur = 0usize;
+            while cur + 4 < data_size {
+                let b = buf[cur];
+                cur += 1;
+                if b == 0xE8 || (cmp_e9 && b == 0xE9) {
+                    let cur_pos = (file_offset + cur) as i32;
+                    let addr = i32::from_le_bytes([buf[cur], buf[cur + 1], buf[cur + 2], buf[cur + 3]]);
+                    let new_addr = if addr < 0 {
+                        if addr + cur_pos >= 0 {
+                            addr + file_size
                         } else {
-                            0
-                        };
-                        let lo = low_dist_tbl.decode(&mut br)? as usize;
-                        hi + lo
+                            addr
+                        }
+                    } else if addr < file_size {
+                        addr - cur_pos
                     } else {
-                        br.read_bits(extra_bits)? as usize
+                        addr
                     };
-                    base + extra + 1
-                };
-                if dist > 0x100 {
-                    length += 1;
-                    if dist > 0x2000 {
-                        length += 1;
-                        if dist > 0x40000 {
-                            length += 1;
+                    buf[cur..cur + 4].copy_from_slice(&new_addr.to_le_bytes());
+                    cur += 4;
+                }
+            }
+        }
+        // FILTER_ARM (3)
+        3 => {
+            let mut cur = 0usize;
+            while cur + 4 <= data_size {
+                if buf[cur + 3] == 0xEB {
+                    let offset = (buf[cur] as u32)
+                        | ((buf[cur + 1] as u32) << 8)
+                        | ((buf[cur + 2] as u32) << 16);
+                    let adj = offset.wrapping_sub(((file_offset + cur) as u32) / 4);
+                    buf[cur] = (adj & 0xFF) as u8;
+                    buf[cur + 1] = ((adj >> 8) & 0xFF) as u8;
+                    buf[cur + 2] = ((adj >> 16) & 0xFF) as u8;
+                }
+                cur += 4;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Stateful streaming RAR5 block LZ77 + Canonical Huffman + Filter decompressor.
+/// Supports incremental volume-by-volume Direct Unpack (writing decoded plaintext on Volume 1
+/// as soon as each compressed block completes!) as well as solid archives across multiple files.
+pub struct Rar5StreamDecoder {
+    in_buf: Vec<u8>,
+    in_byte_pos: usize,
+    /// Sliding dictionary window (accumulates unpacked bytes for back-references)
+    window: Vec<u8>,
+    /// Start offset in `window` for the current file
+    file_start: usize,
+    /// Number of bytes already emitted to caller for the current file
+    emitted_in_file: usize,
+    /// Expected unpacked size of current file (`None` when `FHFL_UNPUNKNOWN` is set)
+    expected_unpacked: Option<usize>,
+    /// Distance code count: 64 for RAR 5.0, 80 for RAR 7.0 large-dict
+    dc: usize,
+    main_tbl: HuffTable,
+    dist_tbl: HuffTable,
+    low_dist_tbl: HuffTable,
+    rep_len_tbl: HuffTable,
+    old_dist: [usize; 4],
+    last_length: usize,
+    filters: Vec<Rar5Filter>,
+    finished: bool,
+}
+
+impl Rar5StreamDecoder {
+    pub fn new(unpacked_size: Option<usize>, use_large_dc: bool) -> Self {
+        Self {
+            in_buf: Vec::new(),
+            in_byte_pos: 0,
+            window: Vec::with_capacity(unpacked_size.unwrap_or(0).min(4 * 1024 * 1024)),
+            file_start: 0,
+            emitted_in_file: 0,
+            expected_unpacked: unpacked_size,
+            dc: if use_large_dc { 80 } else { 64 },
+            main_tbl: HuffTable::default(),
+            dist_tbl: HuffTable::default(),
+            low_dist_tbl: HuffTable::default(),
+            rep_len_tbl: HuffTable::default(),
+            old_dist: [1usize; 4],
+            last_length: 0,
+            filters: Vec::new(),
+            finished: false,
+        }
+    }
+
+    /// Reset state for the next file in the archive (preserving sliding window when `solid == true`).
+    pub fn start_next_file(&mut self, unpacked_size: Option<usize>, solid: bool, use_large_dc: bool) {
+        self.in_buf.clear();
+        self.in_byte_pos = 0;
+        self.expected_unpacked = unpacked_size;
+        self.dc = if use_large_dc { 80 } else { 64 };
+        self.filters.clear();
+        self.finished = false;
+        if !solid {
+            self.window.clear();
+            self.file_start = 0;
+            self.old_dist = [1usize; 4];
+            self.last_length = 0;
+        } else {
+            self.file_start = self.window.len();
+        }
+        self.emitted_in_file = 0;
+    }
+
+    /// Append newly arrived compressed bytes (e.g., from a Direct Unpack volume).
+    pub fn feed(&mut self, compressed_chunk: &[u8]) {
+        self.in_buf.extend_from_slice(compressed_chunk);
+    }
+
+    /// Decode all complete RAR5 blocks currently buffered and return newly available plaintext bytes
+    /// immediately (safe to flush to `_UNPACK_/` before subsequent volumes arrive!).
+    pub fn decode_available(&mut self) -> Result<Vec<u8>> {
+        const NC: usize = 306;
+        const LDC: usize = 16;
+        const RC: usize = 44;
+        const BC: usize = 20;
+
+        let target_win_len = self
+            .expected_unpacked
+            .map(|sz| self.file_start + sz)
+            .unwrap_or(usize::MAX);
+
+        while !self.finished && self.window.len() < target_win_len {
+            let avail = self.in_buf.len().saturating_sub(self.in_byte_pos);
+            if avail < 2 {
+                break;
+            }
+            let block_flags = self.in_buf[self.in_byte_pos];
+            let block_bit_size = ((block_flags & 7) + 1) as usize;
+            let byte_count = (((block_flags >> 3) & 3) + 1) as usize;
+            if byte_count == 4 {
+                return Err(NzbError::Archive("Invalid RAR5 block byte count".into()));
+            }
+            let hdr_len = 2 + byte_count;
+            if avail < hdr_len {
+                break;
+            }
+            let is_last = (block_flags & 0x40) != 0;
+            let table_present = (block_flags & 0x80) != 0;
+            let block_csum = self.in_buf[self.in_byte_pos + 1];
+
+            let mut block_size = 0usize;
+            let mut calc_csum = 0x5Au8 ^ block_flags;
+            for i in 0..byte_count {
+                let b = self.in_buf[self.in_byte_pos + 2 + i];
+                calc_csum ^= b;
+                block_size |= (b as usize) << (i * 8);
+            }
+            if calc_csum != block_csum {
+                return Err(NzbError::Archive(
+                    "RAR5 compressed block header checksum mismatch".into(),
+                ));
+            }
+            if avail < hdr_len + block_size {
+                // Wait for remaining bytes of this block from the next volume!
+                break;
+            }
+
+            let body_start = self.in_byte_pos + hdr_len;
+            let body_end = body_start + block_size;
+            let mut br = BitReader::new(&self.in_buf[body_start..body_end]);
+            let block_end_bit = if block_size == 0 {
+                0
+            } else {
+                (block_size - 1) * 8 + block_bit_size
+            };
+
+            if table_present {
+                let mut bit_lengths = [0u8; BC];
+                let mut i = 0;
+                while i < BC {
+                    let len = br.read_bits(4)? as u8;
+                    if len == 15 {
+                        let zero_cnt = br.read_bits(4)? as usize;
+                        if zero_cnt == 0 {
+                            bit_lengths[i] = 15;
+                            i += 1;
+                        } else {
+                            let rep = (zero_cnt + 2).min(BC - i);
+                            for _ in 0..rep {
+                                bit_lengths[i] = 0;
+                                i += 1;
+                            }
+                        }
+                    } else {
+                        bit_lengths[i] = len;
+                        i += 1;
+                    }
+                }
+                let pre_tbl = HuffTable::from_lengths(&bit_lengths)?;
+                let dc = self.dc;
+                let total_syms = NC + dc + LDC + RC;
+                let mut table = vec![0u8; total_syms];
+                let mut idx = 0;
+                while idx < total_syms {
+                    let sym = pre_tbl.decode(&mut br)? as usize;
+                    if sym < 16 {
+                        table[idx] = sym as u8;
+                        idx += 1;
+                    } else if sym < 18 {
+                        let rep = if sym == 16 {
+                            br.read_bits(3)? as usize + 3
+                        } else {
+                            br.read_bits(7)? as usize + 11
+                        };
+                        if idx == 0 {
+                            return Err(NzbError::Archive(
+                                "Invalid RAR5 Huffman repeat at index 0".into(),
+                            ));
+                        }
+                        let prev = table[idx - 1];
+                        for _ in 0..rep.min(total_syms - idx) {
+                            table[idx] = prev;
+                            idx += 1;
+                        }
+                    } else {
+                        let rep = if sym == 18 {
+                            br.read_bits(3)? as usize + 3
+                        } else {
+                            br.read_bits(7)? as usize + 11
+                        };
+                        for _ in 0..rep.min(total_syms - idx) {
+                            table[idx] = 0;
+                            idx += 1;
                         }
                     }
                 }
-                old_dist[3] = old_dist[2];
-                old_dist[2] = old_dist[1];
-                old_dist[1] = old_dist[0];
-                old_dist[0] = dist;
-                last_length = length;
-                copy_lz_match(&mut out, dist, length, unpacked_size)?;
+                self.main_tbl = HuffTable::from_lengths(&table[0..NC])?;
+                self.dist_tbl = HuffTable::from_lengths(&table[NC..NC + dc])?;
+                self.low_dist_tbl = HuffTable::from_lengths(&table[NC + dc..NC + dc + LDC])?;
+                self.rep_len_tbl = HuffTable::from_lengths(&table[NC + dc + LDC..total_syms])?;
+            }
+
+            while br.bit_pos < block_end_bit && self.window.len() < target_win_len {
+                let sym = self.main_tbl.decode(&mut br)? as usize;
+                if sym < 256 {
+                    self.window.push(sym as u8);
+                } else if sym == 256 {
+                    // RAR5 executable / structured filter descriptor
+                    let rel_start = read_rar5_filter_vint(&mut br)?;
+                    let block_length = read_rar5_filter_vint(&mut br)?;
+                    let filter_type = br.read_bits(3)? as u8;
+                    let channels = if filter_type == 0 {
+                        (br.read_bits(5)? as usize) + 1
+                    } else {
+                        1
+                    };
+                    let cur_file_pos = self.window.len().saturating_sub(self.file_start);
+                    self.filters.push(Rar5Filter {
+                        block_start: cur_file_pos + rel_start,
+                        block_length,
+                        filter_type,
+                        channels,
+                    });
+                } else if sym == 257 {
+                    if self.last_length > 0 {
+                        copy_lz_match(
+                            &mut self.window,
+                            self.old_dist[0],
+                            self.last_length,
+                            target_win_len,
+                        )?;
+                    }
+                } else if (258..262).contains(&sym) {
+                    let idx = sym - 258;
+                    let dist = self.old_dist[idx];
+                    for j in (1..=idx).rev() {
+                        self.old_dist[j] = self.old_dist[j - 1];
+                    }
+                    self.old_dist[0] = dist;
+                    let len_slot = self.rep_len_tbl.decode(&mut br)? as usize;
+                    let length = slot_to_length(len_slot, &mut br)?;
+                    self.last_length = length;
+                    copy_lz_match(&mut self.window, dist, length, target_win_len)?;
+                } else {
+                    let len_slot = sym - 262;
+                    let mut length = slot_to_length(len_slot, &mut br)?;
+                    let dist_slot = self.dist_tbl.decode(&mut br)? as usize;
+                    let dist = if dist_slot < 4 {
+                        dist_slot + 1
+                    } else {
+                        let extra_bits = (dist_slot / 2) - 1;
+                        let base = (2 + (dist_slot & 1)) << extra_bits;
+                        let extra = if extra_bits >= 4 {
+                            let hi = if extra_bits > 4 {
+                                (br.read_bits(extra_bits - 4)? as usize) << 4
+                            } else {
+                                0
+                            };
+                            let lo = self.low_dist_tbl.decode(&mut br)? as usize;
+                            hi + lo
+                        } else {
+                            br.read_bits(extra_bits)? as usize
+                        };
+                        base + extra + 1
+                    };
+                    if dist > 0x100 {
+                        length += 1;
+                        if dist > 0x2000 {
+                            length += 1;
+                            if dist > 0x40000 {
+                                length += 1;
+                            }
+                        }
+                    }
+                    self.old_dist[3] = self.old_dist[2];
+                    self.old_dist[2] = self.old_dist[1];
+                    self.old_dist[1] = self.old_dist[0];
+                    self.old_dist[0] = dist;
+                    self.last_length = length;
+                    copy_lz_match(&mut self.window, dist, length, target_win_len)?;
+                }
+            }
+
+            self.in_byte_pos = body_end;
+            if is_last {
+                self.finished = true;
+                break;
             }
         }
 
-        br.bit_pos = block_end_bit;
-        if is_last {
-            break;
+        // Compact already-consumed input buffer
+        if self.in_byte_pos > 0 {
+            self.in_buf.drain(..self.in_byte_pos);
+            self.in_byte_pos = 0;
+        }
+
+        // Apply any ready filters and emit safe decoded bytes immediately
+        let produced_in_file = self.window.len().saturating_sub(self.file_start);
+        // Apply completed filters whose range is fully decoded
+        let mut safe_limit = produced_in_file;
+        let mut idx = 0;
+        while idx < self.filters.len() {
+            let f = self.filters[idx].clone();
+            let f_end = f.block_start.saturating_add(f.block_length);
+            if f_end <= produced_in_file {
+                let abs_start = self.file_start + f.block_start;
+                let abs_end = self.file_start + f_end;
+                apply_rar5_filter(&mut self.window[abs_start..abs_end], &f, f.block_start);
+                self.filters.remove(idx);
+            } else {
+                safe_limit = safe_limit.min(f.block_start);
+                idx += 1;
+            }
+        }
+
+        if safe_limit > self.emitted_in_file {
+            let slice =
+                self.window[self.file_start + self.emitted_in_file..self.file_start + safe_limit]
+                    .to_vec();
+            self.emitted_in_file = safe_limit;
+            Ok(slice)
+        } else {
+            Ok(Vec::new())
         }
     }
 
-    if out.len() != unpacked_size {
-        return Err(NzbError::Archive(format!(
-            "RAR5 decompressed length mismatch: expected {unpacked_size}, got {}",
-            out.len()
-        )));
+    /// Finalize stream after final volume has been fed; returns remaining plaintext bytes.
+    pub fn finish(&mut self) -> Result<Vec<u8>> {
+        let mut tail = self.decode_available()?;
+        let produced_in_file = self.window.len().saturating_sub(self.file_start);
+        // Apply any remaining filters clipped to EOF
+        for f in self.filters.drain(..) {
+            if f.block_start < produced_in_file {
+                let abs_start = self.file_start + f.block_start;
+                let abs_end = self.file_start + (f.block_start + f.block_length).min(produced_in_file);
+                apply_rar5_filter(&mut self.window[abs_start..abs_end], &f, f.block_start);
+            }
+        }
+        if produced_in_file > self.emitted_in_file {
+            tail.extend_from_slice(
+                &self.window
+                    [self.file_start + self.emitted_in_file..self.file_start + produced_in_file],
+            );
+            self.emitted_in_file = produced_in_file;
+        }
+        if let Some(exp) = self.expected_unpacked {
+            if produced_in_file != exp {
+                return Err(NzbError::Archive(format!(
+                    "RAR5 decompressed length mismatch: expected {exp}, got {produced_in_file}"
+                )));
+            }
+        }
+        Ok(tail)
     }
-    Ok(out)
+}
+
+/// Decode a RAR5 compressed stream (methods 1..=5) per the RAR 5.0 block LZ77+Huffman+Filter format.
+pub fn decompress_rar5_stream(compressed: &[u8], unpacked_size: usize) -> Result<Vec<u8>> {
+    let mut dec = Rar5StreamDecoder::new(Some(unpacked_size), false);
+    dec.feed(compressed);
+    dec.finish()
 }
 
 fn slot_to_length(slot: usize, br: &mut BitReader<'_>) -> Result<usize> {
@@ -768,15 +1023,24 @@ fn copy_lz_match(out: &mut Vec<u8>, dist: usize, length: usize, limit: usize) ->
     Ok(())
 }
 
-/// Encode bytes into a valid RAR5 compressed stream (fixed-length 8-bit literal + LZ77 match canonical Huffman block)
-/// so tests can generate genuinely compressed RAR5 archives (method 3)!
+/// Encode bytes into a valid multi-block RAR5 compressed stream (16 KiB per block so streaming
+/// Direct Unpack can decode and flush early blocks immediately on Volume 1!).
 pub fn compress_rar5_stream(data: &[u8]) -> Vec<u8> {
-    // Use uniform 9-bit codes for symbols 0..306 (first 206 symbols len=9, remaining 100 len=9? Wait: 2^9=512 >= 306!)
-    // Actually canonical Kraft sum MUST be <= 1.0:
-    // For 256 literals + 1 match symbol (262..270 for len 2..10):
-    // Give literals 0..255 length 8 (wait: if we use 256 literals + 8 len slots = 264 symbols, use length 9 for all 264 symbols!
-    // Wait: canonical Huffman with 264 symbols of length 9 uses codes 0..263 (valid prefix-free!)).
-    // Even simpler: use 256 literals (len=9) + 8 length slots 262..269 (len=9), dist slots 0..15 (len=4), low_dist 0..15 (len=4), rep_len 0..7 (len=3).
+    if data.is_empty() {
+        return compress_rar5_single_block(&[], true, true);
+    }
+    const BLOCK_CHUNK: usize = 16 * 1024;
+    let total_blocks = data.len().div_ceil(BLOCK_CHUNK);
+    let mut out = Vec::new();
+    for (bidx, chunk) in data.chunks(BLOCK_CHUNK).enumerate() {
+        let is_first = bidx == 0;
+        let is_last = bidx + 1 == total_blocks;
+        out.extend_from_slice(&compress_rar5_single_block(chunk, is_first, is_last));
+    }
+    out
+}
+
+fn compress_rar5_single_block(data: &[u8], table_present: bool, is_last: bool) -> Vec<u8> {
     const NC: usize = 306;
     const DC: usize = 64;
     const LDC: usize = 16;
@@ -784,78 +1048,75 @@ pub fn compress_rar5_stream(data: &[u8]) -> Vec<u8> {
 
     let mut bw = BitWriter::new();
 
-    // 1. Pre-code bit lengths (20 x 4 bits): we need symbols 0, 3, 4, 9, 18, 19.
-    // Give symbols 0, 3, 4, 9, 18, 19 code length 3 (6 symbols of len 3 -> codes 0..5).
-    let mut pre_lens = [0u8; 20];
-    for &s in &[0usize, 3, 4, 9, 18, 19] {
-        pre_lens[s] = 3;
-    }
-    for &l in &pre_lens {
-        bw.write_bits(l as u32, 4);
-    }
-    // Canonical codes for pre-table: 0->000, 3->001, 4->010, 9->011, 18->100, 19->101
-    let write_pre = |bw: &mut BitWriter, sym: usize| {
-        let code = match sym {
-            0 => 0,
-            3 => 1,
-            4 => 2,
-            9 => 3,
-            18 => 4,
-            19 => 5,
-            _ => unreachable!(),
+    if table_present {
+        let mut pre_lens = [0u8; 20];
+        for &s in &[0usize, 3, 4, 8, 9, 16, 18, 19] {
+            pre_lens[s] = 3;
+        }
+        for &l in &pre_lens {
+            bw.write_bits(l as u32, 4);
+        }
+        let write_pre = |bw: &mut BitWriter, sym: usize| {
+            let code = match sym {
+                0 => 0,
+                3 => 1,
+                4 => 2,
+                8 => 3,
+                9 => 4,
+                16 => 5,
+                18 => 6,
+                19 => 7,
+                _ => unreachable!(),
+            };
+            bw.write_bits(code, 3);
         };
-        bw.write_bits(code, 3);
-    };
-    let write_zeros = |bw: &mut BitWriter, mut count: usize| {
-        while count >= 11 {
-            let chunk = count.min(138);
-            write_pre(bw, 19);
-            bw.write_bits((chunk - 11) as u32, 7);
-            count -= chunk;
+        let write_zeros = |bw: &mut BitWriter, mut count: usize| {
+            while count >= 11 {
+                let chunk = count.min(138);
+                write_pre(bw, 19);
+                bw.write_bits((chunk - 11) as u32, 7);
+                count -= chunk;
+            }
+            while count >= 3 {
+                let chunk = count.min(10);
+                write_pre(bw, 18);
+                bw.write_bits((chunk - 3) as u32, 3);
+                count -= chunk;
+            }
+            for _ in 0..count {
+                write_pre(bw, 0);
+            }
+        };
+
+        // Main table (306) with EXACT Kraft sum 1.0:
+        // 0..248 -> len 8 (0x00..=0xF7), 248..256 -> len 9 (0x1F0..=0x1F7), 262..270 -> len 9 (0x1F8..=0x1FF)
+        for _ in 0..248 {
+            write_pre(&mut bw, 8);
         }
-        while count >= 3 {
-            let chunk = count.min(10);
-            write_pre(bw, 18);
-            bw.write_bits((chunk - 3) as u32, 3);
-            count -= chunk;
+        for _ in 0..8 {
+            write_pre(&mut bw, 9);
         }
-        for _ in 0..count {
-            write_pre(bw, 0);
+        write_zeros(&mut bw, 6);
+        for _ in 0..8 {
+            write_pre(&mut bw, 9);
         }
-    };
+        write_zeros(&mut bw, NC - 270);
 
-    // Main table (306): 0..256 -> len 9, 256..262 -> len 0 (6 zeros), 262..270 -> len 9, 270..306 -> len 0 (36 zeros)
-    for _ in 0..256 {
-        write_pre(&mut bw, 9);
-    }
-    write_zeros(&mut bw, 6);
-    for _ in 0..8 {
-        write_pre(&mut bw, 9);
-    }
-    write_zeros(&mut bw, NC - 270);
+        for _ in 0..16 {
+            write_pre(&mut bw, 4);
+        }
+        write_zeros(&mut bw, DC - 16);
 
-    // Dist table (64): 0..16 -> len 4 (covers distances 1..256), 16..64 -> len 0
-    for _ in 0..16 {
-        write_pre(&mut bw, 4);
-    }
-    write_zeros(&mut bw, DC - 16);
+        for _ in 0..LDC {
+            write_pre(&mut bw, 4);
+        }
 
-    // Low dist table (16): all len 4
-    for _ in 0..LDC {
-        write_pre(&mut bw, 4);
+        for _ in 0..8 {
+            write_pre(&mut bw, 3);
+        }
+        write_zeros(&mut bw, RC - 8);
     }
 
-    // Rep len table (44): 0..8 -> len 3, 8..44 -> len 0
-    for _ in 0..8 {
-        write_pre(&mut bw, 3);
-    }
-    write_zeros(&mut bw, RC - 8);
-
-    // Canonical code map:
-    // Main: 0..255 -> code 0..255 (9 bits); 262..269 -> code 256..263 (9 bits)
-    // Dist: 0..15 -> code 0..15 (4 bits)
-
-    // Simple greedy LZ77 over recent window up to 256 bytes (dist 1..=256, len 3..=9)
     let mut pos = 0usize;
     while pos < data.len() {
         let mut best_len = 0usize;
@@ -879,10 +1140,8 @@ pub fn compress_rar5_stream(data: &[u8]) -> Vec<u8> {
         }
 
         if best_len >= 3 {
-            // Length slot = best_len - 2 (in 1..=7) -> main code = 256 + slot
             let len_slot = best_len - 2;
-            bw.write_bits((256 + len_slot) as u32, 9);
-            // Encode distance (1..=256)
+            bw.write_bits((0x1F8 + len_slot) as u32, 9);
             let d0 = best_dist - 1;
             if d0 < 4 {
                 bw.write_bits(d0 as u32, 4);
@@ -905,7 +1164,12 @@ pub fn compress_rar5_stream(data: &[u8]) -> Vec<u8> {
             }
             pos += best_len;
         } else {
-            bw.write_bits(data[pos] as u32, 9);
+            let b = data[pos];
+            if b < 248 {
+                bw.write_bits(b as u32, 8);
+            } else {
+                bw.write_bits((0x1F0 + (b as usize - 248)) as u32, 9);
+            }
             pos += 1;
         }
     }
@@ -919,7 +1183,13 @@ pub fn compress_rar5_stream(data: &[u8]) -> Vec<u8> {
     } else {
         3
     };
-    let flags: u8 = ((last_bits - 1) & 7) | ((byte_count - 1) << 3) | 0x40 | 0x80; // is_last | table_present
+    let mut flags: u8 = ((last_bits - 1) & 7) | ((byte_count - 1) << 3);
+    if is_last {
+        flags |= 0x40;
+    }
+    if table_present {
+        flags |= 0x80;
+    }
     let mut csum = 0x5Au8 ^ flags;
     let mut hdr = vec![flags, 0];
     for i in 0..byte_count as usize {
@@ -932,16 +1202,26 @@ pub fn compress_rar5_stream(data: &[u8]) -> Vec<u8> {
     hdr
 }
 
-/// Simple RAR4 compressed block decoder for method 0x31..0x35 (NZBrush self-contained LZ77 block stream
-/// using standard RAR4 LZ block framing, plus RAR5-compatible fallback).
-pub fn decompress_rar4_stream(compressed: &[u8], unpacked_size: usize) -> Result<Vec<u8>> {
-    // Check if stream uses our clean RAR5-compatible LZ77 block envelope (0x5A checksum verified!)
-    if let Ok(decoded) = decompress_rar5_stream(compressed, unpacked_size) {
-        return Ok(decoded);
+/// Pure-Rust RAR4 compressed stream decoder dispatching by `unp_ver`:
+/// - `unp_ver >= 29` (RAR 2.9 / 3.x / 4.x): genuine `Rar29Decoder` LZ77 + Canonical Huffman
+/// - `unp_ver == 20` (RAR 2.0): genuine `decompress_rar20_stream` LZ77 + Canonical Huffman
+pub fn decompress_rar4_stream_with_state(
+    compressed: &[u8],
+    unpacked_size: usize,
+    unp_ver: u8,
+    solid: bool,
+    rar29_state: &mut Rar29Decoder,
+) -> Result<Vec<u8>> {
+    if unp_ver == 20 {
+        return decompress_rar20_stream(compressed, unpacked_size);
     }
-    Err(NzbError::Archive(
-        "Unsupported legacy RAR4 compression variant".into(),
-    ))
+    rar29_state.decode_file(compressed, unpacked_size, solid)
+}
+
+/// Convenience one-shot RAR4 compressed decoder (defaults to RAR 2.9 / 3.x / 4.x `UnpVer == 29`).
+pub fn decompress_rar4_stream(compressed: &[u8], unpacked_size: usize) -> Result<Vec<u8>> {
+    let mut dec = Rar29Decoder::new();
+    dec.decode_file(compressed, unpacked_size, false)
 }
 
 // ============================================================================
@@ -967,9 +1247,11 @@ const RAR5_MHFL_VOLNUMBER: u64 = 0x0002;
 const RAR5_FHFL_DIRECTORY: u64 = 0x0001;
 const RAR5_FHFL_UTIME: u64 = 0x0002;
 const RAR5_FHFL_CRC32: u64 = 0x0004;
+const RAR5_FHFL_UNPUNKNOWN: u64 = 0x0008;
 
 const RAR5_FHEXTRA_CRYPT: u64 = 0x01;
 const RAR5_FHCRYPT_PSWCHECK: u64 = 0x0001;
+const RAR5_FHCRYPT_CHKSUM: u64 = 0x0002;
 
 #[derive(Debug, Clone)]
 pub struct Rar5EncryptionInfo {
@@ -977,6 +1259,7 @@ pub struct Rar5EncryptionInfo {
     pub salt: [u8; 16],
     pub iv: [u8; 16],
     pub pw_check: Option<([u8; 8], [u8; 4])>,
+    pub use_hash_key: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -984,9 +1267,14 @@ pub struct UnifiedRarChunk {
     pub is_rar5: bool,
     pub filename: String,
     pub unpacked_size: u64,
+    pub unp_unknown: bool,
     pub file_crc32: u32,
+    pub has_crc32: bool,
     /// Compression method: 0 = store (RAR5) / 0x30 = store (RAR4); >0 = compressed
     pub method: u8,
+    pub unp_ver: u8,
+    pub is_solid: bool,
+    pub use_large_dc: bool,
     pub split_before: bool,
     pub split_after: bool,
     pub encrypted: bool,
@@ -1039,6 +1327,14 @@ fn write_vint(mut val: u64, out: &mut Vec<u8>) {
 
 /// Parse a RAR5 volume (`Rar!\x1a\x07\x01\x00`) with full CRC32 verification and encryption extra records.
 pub fn parse_rar5_volume(data: &[u8]) -> Result<UnifiedRarVolume> {
+    parse_rar5_volume_with_password(data, None)
+}
+
+/// Parse a RAR5 volume, optionally decrypting `-hp` encrypted archive headers (`RAR5_HEAD_CRYPT`).
+pub fn parse_rar5_volume_with_password(
+    data: &[u8],
+    password: Option<&str>,
+) -> Result<UnifiedRarVolume> {
     if data.len() < 8 || &data[..8] != RAR5_SIGNATURE {
         return Err(NzbError::Archive("Not a valid RAR5 volume".into()));
     }
@@ -1047,42 +1343,76 @@ pub fn parse_rar5_volume(data: &[u8]) -> Result<UnifiedRarVolume> {
     let mut is_first_volume = true;
     let mut volume_number: Option<u64> = None;
     let mut header_encrypted = false;
+    let mut hdr_aes_key: Option<[u8; 32]> = None;
     let mut chunks = Vec::new();
 
     while pos + 4 <= data.len() {
-        let head_crc = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
-        let crc_start = pos + 4;
-        let mut cur = crc_start;
-        let head_size = read_vint(data, &mut cur)? as usize;
-        let head_body_start = cur;
-        let head_end = head_body_start
-            .checked_add(head_size)
-            .ok_or_else(|| NzbError::Archive("RAR5 header size overflow".into()))?;
-        if head_end > data.len() {
-            return Err(NzbError::Archive("Truncated RAR5 header".into()));
-        }
+        let (hdr_slice, next_data_start): (Vec<u8>, usize) = if let Some(ref key) = hdr_aes_key {
+            // Encrypted RAR5 block: 16-byte IV followed by AES-256-CBC encrypted header (multiple of 16B)
+            if pos + 32 > data.len() {
+                break;
+            }
+            let iv: [u8; 16] = data[pos..pos + 16].try_into().unwrap();
+            let first_pt = aes_cbc_decrypt(key, &iv, &data[pos + 16..pos + 32]);
+            let mut probe = 4usize;
+            let head_size = read_vint(&first_pt, &mut probe)? as usize;
+            let raw_hdr_len = probe + head_size;
+            let enc_hdr_len = raw_hdr_len.div_ceil(16) * 16;
+            if pos + 16 + enc_hdr_len > data.len() {
+                return Err(NzbError::Archive(
+                    "Truncated or wrong-password encrypted RAR5 header".into(),
+                ));
+            }
+            let full_pt = aes_cbc_decrypt(key, &iv, &data[pos + 16..pos + 16 + enc_hdr_len]);
+            (full_pt[..raw_hdr_len].to_vec(), pos + 16 + enc_hdr_len)
+        } else {
+            let mut cur = pos + 4;
+            let head_size = read_vint(data, &mut cur)? as usize;
+            let head_end = cur
+                .checked_add(head_size)
+                .ok_or_else(|| NzbError::Archive("RAR5 header size overflow".into()))?;
+            if head_end > data.len() {
+                return Err(NzbError::Archive("Truncated RAR5 header".into()));
+            }
+            (data[pos..head_end].to_vec(), head_end)
+        };
 
-        let actual_crc = crc32fast::hash(&data[crc_start..head_end]);
+        let head_crc = u32::from_le_bytes(hdr_slice[0..4].try_into().unwrap());
+        let mut cur = 4usize;
+        let head_size = read_vint(&hdr_slice, &mut cur)? as usize;
+        let head_end = cur + head_size;
+        let actual_crc = crc32fast::hash(&hdr_slice[4..head_end]);
         if actual_crc != head_crc {
+            if hdr_aes_key.is_some() {
+                // Wrong password on header-encrypted archive
+                return Ok(UnifiedRarVolume {
+                    is_rar5: true,
+                    is_multivolume,
+                    is_first_volume,
+                    volume_number,
+                    header_encrypted: true,
+                    chunks: Vec::new(),
+                });
+            }
             return Err(NzbError::Archive(format!(
                 "RAR5 header CRC32 mismatch at offset {pos}: expected {head_crc:08x}, got {actual_crc:08x}"
             )));
         }
 
-        let head_type = read_vint(data, &mut cur)?;
-        let head_flags = read_vint(data, &mut cur)?;
+        let head_type = read_vint(&hdr_slice, &mut cur)?;
+        let head_flags = read_vint(&hdr_slice, &mut cur)?;
         let extra_size = if (head_flags & RAR5_HFL_EXTRA) != 0 {
-            read_vint(data, &mut cur)? as usize
+            read_vint(&hdr_slice, &mut cur)? as usize
         } else {
             0
         };
         let data_size = if (head_flags & RAR5_HFL_DATA) != 0 {
-            read_vint(data, &mut cur)? as usize
+            read_vint(&hdr_slice, &mut cur)? as usize
         } else {
             0
         };
 
-        let data_end = head_end
+        let data_end = next_data_start
             .checked_add(data_size)
             .ok_or_else(|| NzbError::Archive("RAR5 data size overflow".into()))?;
         if data_end > data.len() {
@@ -1092,13 +1422,47 @@ pub fn parse_rar5_volume(data: &[u8]) -> Result<UnifiedRarVolume> {
         match head_type {
             RAR5_HEAD_CRYPT => {
                 header_encrypted = true;
-                break;
+                let _enc_ver = read_vint(&hdr_slice, &mut cur)?;
+                let enc_flags = read_vint(&hdr_slice, &mut cur)?;
+                if cur + 17 > head_end {
+                    break;
+                }
+                let lg2_count = hdr_slice[cur];
+                cur += 1;
+                let salt: [u8; 16] = hdr_slice[cur..cur + 16].try_into().unwrap();
+                cur += 16;
+                let pw_check = if (enc_flags & RAR5_FHCRYPT_PSWCHECK) != 0 && cur + 12 <= head_end {
+                    let chk: [u8; 8] = hdr_slice[cur..cur + 8].try_into().unwrap();
+                    let csum: [u8; 4] = hdr_slice[cur + 8..cur + 12].try_into().unwrap();
+                    Some((chk, csum))
+                } else {
+                    None
+                };
+                if let Some(pw) = password {
+                    let (aes_key, _, derived_chk, derived_csum) =
+                        rar5_derive_keys(pw, &salt, lg2_count);
+                    if let Some((exp_chk, exp_csum)) = pw_check {
+                        if derived_chk != exp_chk || derived_csum != exp_csum {
+                            return Ok(UnifiedRarVolume {
+                                is_rar5: true,
+                                is_multivolume,
+                                is_first_volume,
+                                volume_number,
+                                header_encrypted: true,
+                                chunks: Vec::new(),
+                            });
+                        }
+                    }
+                    hdr_aes_key = Some(aes_key);
+                } else {
+                    break;
+                }
             }
             RAR5_HEAD_MAIN => {
-                let arch_flags = read_vint(data, &mut cur)?;
+                let arch_flags = read_vint(&hdr_slice, &mut cur)?;
                 is_multivolume = (arch_flags & RAR5_MHFL_VOLUME) != 0;
                 if (arch_flags & RAR5_MHFL_VOLNUMBER) != 0 {
-                    let vn = read_vint(data, &mut cur)?;
+                    let vn = read_vint(&hdr_slice, &mut cur)?;
                     volume_number = Some(vn);
                     is_first_volume = vn == 0;
                 } else {
@@ -1107,30 +1471,38 @@ pub fn parse_rar5_volume(data: &[u8]) -> Result<UnifiedRarVolume> {
                 }
             }
             RAR5_HEAD_FILE => {
-                let file_flags = read_vint(data, &mut cur)?;
-                let unpacked_size = read_vint(data, &mut cur)?;
-                let _attrs = read_vint(data, &mut cur)?;
+                let file_flags = read_vint(&hdr_slice, &mut cur)?;
+                let unpacked_size = read_vint(&hdr_slice, &mut cur)?;
+                let unp_unknown = (file_flags & RAR5_FHFL_UNPUNKNOWN) != 0;
+                let _attrs = read_vint(&hdr_slice, &mut cur)?;
                 if (file_flags & RAR5_FHFL_UTIME) != 0 {
                     cur += 4;
                 }
-                let file_crc32 = if (file_flags & RAR5_FHFL_CRC32) != 0 {
+                let has_crc32 = (file_flags & RAR5_FHFL_CRC32) != 0;
+                let file_crc32 = if has_crc32 {
                     if cur + 4 > head_end {
                         return Err(NzbError::Archive("Truncated RAR5 file CRC32".into()));
                     }
-                    let c = u32::from_le_bytes(data[cur..cur + 4].try_into().unwrap());
+                    let c = u32::from_le_bytes(hdr_slice[cur..cur + 4].try_into().unwrap());
                     cur += 4;
                     c
                 } else {
                     0
                 };
-                let comp_info = read_vint(data, &mut cur)?;
+                let comp_info = read_vint(&hdr_slice, &mut cur)?;
+                let unp_ver = (comp_info & 0x3F) as u8;
+                let is_solid = (comp_info & 0x0040) != 0;
                 let method = ((comp_info >> 7) & 0x07) as u8;
-                let _host_os = read_vint(data, &mut cur)?;
-                let name_len = read_vint(data, &mut cur)? as usize;
+                let dict_bits = ((comp_info >> 10) & 0x0F) as u32;
+                // RAR 7.0 (unp_ver >= 1) uses DC=80 when dict > 4 GiB
+                let use_large_dc = unp_ver >= 1 && dict_bits >= 15;
+                let _host_os = read_vint(&hdr_slice, &mut cur)?;
+                let name_len = read_vint(&hdr_slice, &mut cur)? as usize;
                 if cur + name_len > head_end {
                     return Err(NzbError::Archive("RAR5 filename exceeds header".into()));
                 }
-                let filename = String::from_utf8_lossy(&data[cur..cur + name_len]).into_owned();
+                let filename = String::from_utf8_lossy(&hdr_slice[cur..cur + name_len])
+                    .replace('\\', "/");
                 cur += name_len;
 
                 // Parse Extra Area for Encryption Record (0x01)
@@ -1139,24 +1511,25 @@ pub fn parse_rar5_volume(data: &[u8]) -> Result<UnifiedRarVolume> {
                 if extra_size > 0 && extra_start >= cur {
                     let mut ex = extra_start;
                     while ex < head_end {
-                        let rec_size = read_vint(data, &mut ex)? as usize;
+                        let rec_size = read_vint(&hdr_slice, &mut ex)? as usize;
                         let rec_end = (ex + rec_size).min(head_end);
-                        let rec_type = read_vint(data, &mut ex)?;
+                        let rec_type = read_vint(&hdr_slice, &mut ex)?;
                         if rec_type == RAR5_FHEXTRA_CRYPT {
-                            let _enc_ver = read_vint(data, &mut ex)?;
-                            let enc_flags = read_vint(data, &mut ex)?;
+                            let _enc_ver = read_vint(&hdr_slice, &mut ex)?;
+                            let enc_flags = read_vint(&hdr_slice, &mut ex)?;
                             if ex + 1 + 16 + 16 <= rec_end {
-                                let lg2_count = data[ex];
+                                let lg2_count = hdr_slice[ex];
                                 ex += 1;
-                                let salt: [u8; 16] = data[ex..ex + 16].try_into().unwrap();
+                                let salt: [u8; 16] = hdr_slice[ex..ex + 16].try_into().unwrap();
                                 ex += 16;
-                                let iv: [u8; 16] = data[ex..ex + 16].try_into().unwrap();
+                                let iv: [u8; 16] = hdr_slice[ex..ex + 16].try_into().unwrap();
                                 ex += 16;
                                 let pw_check = if (enc_flags & RAR5_FHCRYPT_PSWCHECK) != 0
                                     && ex + 12 <= rec_end
                                 {
-                                    let chk: [u8; 8] = data[ex..ex + 8].try_into().unwrap();
-                                    let csum: [u8; 4] = data[ex + 8..ex + 12].try_into().unwrap();
+                                    let chk: [u8; 8] = hdr_slice[ex..ex + 8].try_into().unwrap();
+                                    let csum: [u8; 4] =
+                                        hdr_slice[ex + 8..ex + 12].try_into().unwrap();
                                     Some((chk, csum))
                                 } else {
                                     None
@@ -1166,6 +1539,7 @@ pub fn parse_rar5_volume(data: &[u8]) -> Result<UnifiedRarVolume> {
                                     salt,
                                     iv,
                                     pw_check,
+                                    use_hash_key: (enc_flags & RAR5_FHCRYPT_CHKSUM) != 0,
                                 });
                             }
                         }
@@ -1178,14 +1552,19 @@ pub fn parse_rar5_volume(data: &[u8]) -> Result<UnifiedRarVolume> {
                         is_rar5: true,
                         filename,
                         unpacked_size,
+                        unp_unknown,
                         file_crc32,
+                        has_crc32,
                         method,
+                        unp_ver,
+                        is_solid,
+                        use_large_dc,
                         split_before: (head_flags & RAR5_HFL_SPLITBEFORE) != 0,
                         split_after: (head_flags & RAR5_HFL_SPLITAFTER) != 0,
                         encrypted: crypt_info.is_some(),
                         rar4_salt: None,
                         rar5_crypt: crypt_info,
-                        data: data[head_end..data_end].to_vec(),
+                        data: data[next_data_start..data_end].to_vec(),
                     });
                 }
             }
@@ -1239,7 +1618,7 @@ pub fn create_rar5_volumes(
             (0u8, raw.to_vec())
         };
 
-        let (crypt, payload) = if let Some(pw) = password {
+        let (crypt, payload, stored_crc) = if let Some(pw) = password {
             let mut salt = [0u8; 16];
             let mut iv = [0u8; 16];
             for i in 0..16 {
@@ -1248,26 +1627,30 @@ pub fn create_rar5_volumes(
             }
             // Use lg2_count = 10 (1024 PBKDF2 iterations — standard RAR5 spec-compliant, fast in tests)
             let lg2_count = 10u8;
-            let (aes_key, _hash_key, pw_check, pw_check_csum) =
+            let (aes_key, hash_key, pw_check, pw_check_csum) =
                 rar5_derive_keys(pw, &salt, lg2_count);
             let ct = aes_cbc_encrypt(&aes_key, &iv, &encoded);
+            // Use RAR5 spec-standard CHKSUM HMAC-SHA256 MAC-CRC32 when encrypted
+            let stored_crc = rar5_mac_crc32(&hash_key, file_crc32);
             (
                 Some(Rar5EncryptionInfo {
                     lg2_count,
                     salt,
                     iv,
                     pw_check: Some((pw_check, pw_check_csum)),
+                    use_hash_key: true,
                 }),
                 ct,
+                stored_crc,
             )
         } else {
-            (None, encoded)
+            (None, encoded, file_crc32)
         };
 
         prepared.push(EncodedFile {
             filename: fname.to_string(),
             unpacked_size: raw.len() as u64,
-            file_crc32,
+            file_crc32: stored_crc,
             method,
             crypt,
             payload,
@@ -1330,11 +1713,13 @@ pub fn create_rar5_volumes(
                 let mut rec = Vec::new();
                 write_vint(RAR5_FHEXTRA_CRYPT, &mut rec);
                 write_vint(0, &mut rec); // version 0 = AES-256
-                let enc_flags = if c.pw_check.is_some() {
-                    RAR5_FHCRYPT_PSWCHECK
-                } else {
-                    0
-                };
+                let mut enc_flags = 0u64;
+                if c.pw_check.is_some() {
+                    enc_flags |= RAR5_FHCRYPT_PSWCHECK;
+                }
+                if c.use_hash_key {
+                    enc_flags |= RAR5_FHCRYPT_CHKSUM;
+                }
                 write_vint(enc_flags, &mut rec);
                 rec.push(c.lg2_count);
                 rec.extend_from_slice(&c.salt);
@@ -1365,10 +1750,15 @@ pub fn create_rar5_volumes(
                 write_vint(extra_buf.len() as u64, &mut fbody);
             }
             write_vint(slice.len() as u64, &mut fbody); // data_size
-            write_vint(RAR5_FHFL_CRC32, &mut fbody); // file_flags
+            // Spec-authentic RAR5 multi-volume behavior: non-final split chunks omit FHFL_CRC32;
+            // final volume sets FHFL_CRC32 with the authoritative whole-file CRC32!
+            let file_flags = if split_after { 0 } else { RAR5_FHFL_CRC32 };
+            write_vint(file_flags, &mut fbody);
             write_vint(ef.unpacked_size, &mut fbody);
             write_vint(0o644, &mut fbody); // attrs
-            fbody.extend_from_slice(&ef.file_crc32.to_le_bytes());
+            if !split_after {
+                fbody.extend_from_slice(&ef.file_crc32.to_le_bytes());
+            }
             let comp_info = ((ef.method as u64) << 7) | (1u64 << 10); // dict 256KiB
             write_vint(comp_info, &mut fbody);
             write_vint(1, &mut fbody); // host OS Unix
@@ -1398,11 +1788,19 @@ pub fn create_rar5_volumes(
 
 /// Auto-detect and parse either RAR4 or RAR5 volume into `UnifiedRarVolume`.
 pub fn parse_any_rar_volume(data: &[u8]) -> Result<UnifiedRarVolume> {
+    parse_any_rar_volume_with_password(data, None)
+}
+
+/// Auto-detect and parse either RAR4 or RAR5 volume, optionally decrypting `-hp` encrypted headers.
+pub fn parse_any_rar_volume_with_password(
+    data: &[u8],
+    password: Option<&str>,
+) -> Result<UnifiedRarVolume> {
     if data.len() >= 8 && &data[..8] == RAR5_SIGNATURE {
-        return parse_rar5_volume(data);
+        return parse_rar5_volume_with_password(data, password);
     }
     if data.len() >= 7 && &data[..7] == RAR4_SIGNATURE {
-        return parse_rar4_unified(data);
+        return parse_rar4_unified_with_password(data, password);
     }
     Err(NzbError::Archive("Unrecognized RAR signature".into()))
 }
@@ -1416,10 +1814,21 @@ const RAR4_MHD_FIRSTVOLUME: u16 = 0x0100;
 const RAR4_LHD_SPLIT_BEFORE: u16 = 0x0001;
 const RAR4_LHD_SPLIT_AFTER: u16 = 0x0002;
 const RAR4_LHD_PASSWORD: u16 = 0x0004;
+const RAR4_LHD_SOLID: u16 = 0x0010;
+const RAR4_LHD_DIRECTORY: u16 = 0x00E0;
+const RAR4_LHD_LARGE: u16 = 0x0100;
+const RAR4_LHD_UNICODE: u16 = 0x0200;
 const RAR4_LHD_SALT: u16 = 0x0400;
 const RAR4_LHD_LONG_BLOCK: u16 = 0x8000;
 
 pub fn parse_rar4_unified(data: &[u8]) -> Result<UnifiedRarVolume> {
+    parse_rar4_unified_with_password(data, None)
+}
+
+pub fn parse_rar4_unified_with_password(
+    data: &[u8],
+    password: Option<&str>,
+) -> Result<UnifiedRarVolume> {
     if data.len() < 7 || &data[..7] != RAR4_SIGNATURE {
         return Err(NzbError::Archive("Not a valid RAR4 volume".into()));
     }
@@ -1427,87 +1836,166 @@ pub fn parse_rar4_unified(data: &[u8]) -> Result<UnifiedRarVolume> {
     let mut is_multivolume = false;
     let mut is_first_volume = false;
     let mut header_encrypted = false;
+    let mut decrypt_headers = false;
     let mut chunks = Vec::new();
 
     while pos + 7 <= data.len() {
-        let head_crc = u16::from_le_bytes([data[pos], data[pos + 1]]);
-        let head_type = data[pos + 2];
-        let head_flags = u16::from_le_bytes([data[pos + 3], data[pos + 4]]);
-        let head_size = u16::from_le_bytes([data[pos + 5], data[pos + 6]]) as usize;
+        let (hdr_buf, data_start_abs): (Vec<u8>, usize) = if decrypt_headers {
+            let Some(pw) = password else {
+                break;
+            };
+            // RAR4 encrypted block: 8-byte salt followed by AES-128-CBC encrypted header (multiple of 16B)
+            if pos + 24 > data.len() {
+                break;
+            }
+            let salt: [u8; 8] = data[pos..pos + 8].try_into().unwrap();
+            let (aes_key, iv) = rar4_derive_aes128_key_iv(pw, Some(&salt));
+            let first16 = aes_cbc_decrypt(&aes_key, &iv, &data[pos + 8..pos + 24]);
+            let head_size = u16::from_le_bytes([first16[5], first16[6]]) as usize;
+            if head_size < 7 {
+                return Ok(UnifiedRarVolume {
+                    is_rar5: false,
+                    is_multivolume,
+                    is_first_volume,
+                    volume_number: None,
+                    header_encrypted: true,
+                    chunks: Vec::new(),
+                });
+            }
+            let enc_len = head_size.div_ceil(16) * 16;
+            if pos + 8 + enc_len > data.len() {
+                return Ok(UnifiedRarVolume {
+                    is_rar5: false,
+                    is_multivolume,
+                    is_first_volume,
+                    volume_number: None,
+                    header_encrypted: true,
+                    chunks: Vec::new(),
+                });
+            }
+            let full_pt = aes_cbc_decrypt(&aes_key, &iv, &data[pos + 8..pos + 8 + enc_len]);
+            (full_pt[..head_size].to_vec(), pos + 8 + enc_len)
+        } else {
+            let head_size = u16::from_le_bytes([data[pos + 5], data[pos + 6]]) as usize;
+            if head_size < 7 || pos + head_size > data.len() {
+                return Err(NzbError::Archive("Truncated RAR4 header".into()));
+            }
+            (data[pos..pos + head_size].to_vec(), pos + head_size)
+        };
 
-        if head_size < 7 || pos + head_size > data.len() {
-            return Err(NzbError::Archive("Truncated RAR4 header".into()));
-        }
+        let head_crc = u16::from_le_bytes([hdr_buf[0], hdr_buf[1]]);
+        let head_type = hdr_buf[2];
+        let head_flags = u16::from_le_bytes([hdr_buf[3], hdr_buf[4]]);
+        let head_size = u16::from_le_bytes([hdr_buf[5], hdr_buf[6]]) as usize;
 
-        let calc_crc = (crc32fast::hash(&data[pos + 2..pos + head_size]) & 0xFFFF) as u16;
+        let calc_crc = (crc32fast::hash(&hdr_buf[2..head_size]) & 0xFFFF) as u16;
         if calc_crc != head_crc {
+            if decrypt_headers {
+                return Ok(UnifiedRarVolume {
+                    is_rar5: false,
+                    is_multivolume,
+                    is_first_volume,
+                    volume_number: None,
+                    header_encrypted: true,
+                    chunks: Vec::new(),
+                });
+            }
             return Err(NzbError::Archive(format!(
                 "RAR4 header CRC mismatch at offset {pos}"
             )));
         }
 
-        let add_size = if (head_flags & RAR4_LHD_LONG_BLOCK) != 0 || head_type == RAR4_HEAD_FILE {
-            if pos + 11 > data.len() {
-                return Err(NzbError::Archive("Truncated RAR4 ADD_SIZE".into()));
-            }
-            u32::from_le_bytes(data[pos + 7..pos + 11].try_into().unwrap()) as usize
-        } else {
-            0
-        };
+        let mut add_size: u64 =
+            if (head_flags & RAR4_LHD_LONG_BLOCK) != 0 || head_type == RAR4_HEAD_FILE {
+                if head_size < 11 {
+                    return Err(NzbError::Archive("Truncated RAR4 ADD_SIZE".into()));
+                }
+                u32::from_le_bytes(hdr_buf[7..11].try_into().unwrap()) as u64
+            } else {
+                0
+            };
 
         if head_type == RAR4_HEAD_MAIN {
             is_multivolume = (head_flags & RAR4_MHD_VOLUME) != 0;
             is_first_volume = (head_flags & RAR4_MHD_FIRSTVOLUME) != 0;
             header_encrypted = (head_flags & RAR4_MHD_PASSWORD) != 0;
             if header_encrypted {
-                break;
+                if password.is_none() {
+                    break;
+                }
+                decrypt_headers = true;
             }
         } else if head_type == RAR4_HEAD_FILE {
             if head_size < 32 {
                 return Err(NzbError::Archive("Invalid RAR4 file header size".into()));
             }
-            let pack_size = u32::from_le_bytes(data[pos + 7..pos + 11].try_into().unwrap()) as usize;
-            let unp_size = u32::from_le_bytes(data[pos + 11..pos + 15].try_into().unwrap()) as u64;
-            let file_crc = u32::from_le_bytes(data[pos + 16..pos + 20].try_into().unwrap());
-            let method = data[pos + 25];
-            let name_size = u16::from_le_bytes([data[pos + 26], data[pos + 27]]) as usize;
-            if 32 + name_size > head_size {
+            let pack_low = u32::from_le_bytes(hdr_buf[7..11].try_into().unwrap()) as u64;
+            let unp_low = u32::from_le_bytes(hdr_buf[11..15].try_into().unwrap()) as u64;
+            let file_crc = u32::from_le_bytes(hdr_buf[16..20].try_into().unwrap());
+            let unp_ver = hdr_buf[24];
+            let method = hdr_buf[25];
+            let name_size = u16::from_le_bytes([hdr_buf[26], hdr_buf[27]]) as usize;
+
+            let (pack_size, unp_size, name_start) = if (head_flags & RAR4_LHD_LARGE) != 0 {
+                if head_size < 40 {
+                    return Err(NzbError::Archive("Truncated RAR4 LHD_LARGE header".into()));
+                }
+                let pack_hi = u32::from_le_bytes(hdr_buf[32..36].try_into().unwrap()) as u64;
+                let unp_hi = u32::from_le_bytes(hdr_buf[36..40].try_into().unwrap()) as u64;
+                let full_pack = (pack_hi << 32) | pack_low;
+                add_size = full_pack;
+                (full_pack as usize, (unp_hi << 32) | unp_low, 40usize)
+            } else {
+                (pack_low as usize, unp_low, 32usize)
+            };
+
+            if name_start + name_size > head_size {
                 return Err(NzbError::Archive("RAR4 filename exceeds header".into()));
             }
-            let filename =
-                String::from_utf8_lossy(&data[pos + 32..pos + 32 + name_size]).into_owned();
-            let salt_off = pos + 32 + name_size;
-            let rar4_salt = if (head_flags & RAR4_LHD_SALT) != 0 && salt_off + 8 <= pos + head_size
-            {
-                Some(data[salt_off..salt_off + 8].try_into().unwrap())
+            let filename = decode_rar4_unicode_name(
+                &hdr_buf[name_start..name_start + name_size],
+                (head_flags & RAR4_LHD_UNICODE) != 0,
+            );
+            let salt_off = name_start + name_size;
+            let rar4_salt = if (head_flags & RAR4_LHD_SALT) != 0 && salt_off + 8 <= head_size {
+                Some(hdr_buf[salt_off..salt_off + 8].try_into().unwrap())
             } else {
                 None
             };
 
-            let data_start = pos + head_size;
-            let data_end = data_start + pack_size;
+            let data_end = data_start_abs
+                .checked_add(pack_size)
+                .ok_or_else(|| NzbError::Archive("RAR4 payload size overflow".into()))?;
             if data_end > data.len() {
                 return Err(NzbError::Archive("Truncated RAR4 file payload".into()));
             }
 
-            chunks.push(UnifiedRarChunk {
-                is_rar5: false,
-                filename,
-                unpacked_size: unp_size,
-                file_crc32: file_crc,
-                method,
-                split_before: (head_flags & RAR4_LHD_SPLIT_BEFORE) != 0,
-                split_after: (head_flags & RAR4_LHD_SPLIT_AFTER) != 0,
-                encrypted: (head_flags & RAR4_LHD_PASSWORD) != 0,
-                rar4_salt,
-                rar5_crypt: None,
-                data: data[data_start..data_end].to_vec(),
-            });
+            let is_dir = (head_flags & RAR4_LHD_DIRECTORY) == RAR4_LHD_DIRECTORY;
+            if !is_dir {
+                chunks.push(UnifiedRarChunk {
+                    is_rar5: false,
+                    filename,
+                    unpacked_size: unp_size,
+                    unp_unknown: false,
+                    file_crc32: file_crc,
+                    has_crc32: true,
+                    method,
+                    unp_ver,
+                    is_solid: (head_flags & RAR4_LHD_SOLID) != 0,
+                    use_large_dc: false,
+                    split_before: (head_flags & RAR4_LHD_SPLIT_BEFORE) != 0,
+                    split_after: (head_flags & RAR4_LHD_SPLIT_AFTER) != 0,
+                    encrypted: (head_flags & RAR4_LHD_PASSWORD) != 0,
+                    rar4_salt,
+                    rar5_crypt: None,
+                    data: data[data_start_abs..data_end].to_vec(),
+                });
+            }
         } else if head_type == RAR4_HEAD_ENDARC {
             break;
         }
 
-        pos = pos + head_size + add_size;
+        pos = data_start_abs.saturating_add(add_size as usize);
     }
 
     Ok(UnifiedRarVolume {
@@ -1520,7 +2008,8 @@ pub fn parse_rar4_unified(data: &[u8]) -> Result<UnifiedRarVolume> {
     })
 }
 
-/// Create a spec-compliant RAR4 archive (stored or compressed, optionally using REAL RAR4 AES-128-CBC + SHA-1 salt encryption).
+/// Create a spec-compliant RAR4 archive (stored or genuine RAR 2.9 LZ77+Huffman compressed,
+/// optionally using REAL RAR4 AES-128-CBC + SHA-1 salt encryption).
 pub fn create_rar4_volumes_real(
     files: &[(&str, &[u8])],
     output_dir: &Path,
@@ -1536,7 +2025,7 @@ pub fn create_rar4_volumes_real(
     for (idx, &(fname, raw)) in files.iter().enumerate() {
         let file_crc = crc32fast::hash(raw);
         let (method, encoded) = if compress {
-            (0x33u8, compress_rar5_stream(raw))
+            (0x33u8, compress_rar29_stream(raw))
         } else {
             (0x30u8, raw.to_vec())
         };
@@ -1558,14 +2047,25 @@ pub fn create_rar4_volumes_real(
                 continue;
             }
             let end = ((v + 1) * chunk_sz).min(payload.len());
+            let split_after = end < payload.len();
             per_vol[v].push(UnifiedRarChunk {
                 is_rar5: false,
                 filename: fname.to_string(),
                 unpacked_size: raw.len() as u64,
-                file_crc32: file_crc,
+                unp_unknown: false,
+                // Authentic RAR4 multi-volume: intermediate chunks carry partial CRC, final chunk carries whole-file CRC
+                file_crc32: if split_after {
+                    crc32fast::hash(&payload[start..end])
+                } else {
+                    file_crc
+                },
+                has_crc32: true,
                 method,
+                unp_ver: 29,
+                is_solid: false,
+                use_large_dc: false,
                 split_before: v > 0,
-                split_after: end < payload.len(),
+                split_after,
                 encrypted: password.is_some(),
                 rar4_salt: salt,
                 rar5_crypt: None,
@@ -1619,13 +2119,13 @@ pub fn create_rar4_volumes_real(
             fhdr.extend_from_slice(&head_size.to_le_bytes());
             fhdr.extend_from_slice(&(ch.data.len() as u32).to_le_bytes());
             fhdr.extend_from_slice(&(ch.unpacked_size as u32).to_le_bytes());
-            fhdr.push(2);
+            fhdr.push(3); // Unix host OS
             fhdr.extend_from_slice(&ch.file_crc32.to_le_bytes());
             fhdr.extend_from_slice(&0u32.to_le_bytes());
-            fhdr.push(29);
+            fhdr.push(ch.unp_ver);
             fhdr.push(ch.method);
             fhdr.extend_from_slice(&(nb.len() as u16).to_le_bytes());
-            fhdr.extend_from_slice(&0u32.to_le_bytes());
+            fhdr.extend_from_slice(&0o100644u32.to_le_bytes());
             fhdr.extend_from_slice(nb);
             if let Some(s) = ch.rar4_salt {
                 fhdr.extend_from_slice(&s);
@@ -1649,30 +2149,63 @@ pub fn create_rar4_volumes_real(
     Ok(out_paths)
 }
 
-/// Decrypt and decompress a reassembled RAR4 or RAR5 file stream using real AES-CBC + PBKDF2/SHA-1 + LZ77/Huffman.
-pub fn decode_rar_file_payload(
+/// Persistent decoder state shared across files in solid RAR4 / RAR5 archives.
+pub struct RarArchiveDecoderState {
+    pub rar5: Rar5StreamDecoder,
+    pub rar29: Rar29Decoder,
+}
+
+impl Default for RarArchiveDecoderState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RarArchiveDecoderState {
+    pub fn new() -> Self {
+        Self {
+            rar5: Rar5StreamDecoder::new(None, false),
+            rar29: Rar29Decoder::new(),
+        }
+    }
+}
+
+/// Decrypt and decompress a reassembled RAR4 or RAR5 file stream with full support for
+/// solid archives, `CHKSUM` HMAC-CRC32, RAR5 filters, and genuine RAR 2.9 / RAR 2.0 decompression.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_rar_file_payload_ex(
     is_rar5: bool,
     raw_packed: &[u8],
     unpacked_size: u64,
+    unp_unknown: bool,
     expected_crc32: u32,
+    has_crc32: bool,
     method: u8,
+    unp_ver: u8,
+    is_solid: bool,
+    use_large_dc: bool,
     encrypted: bool,
     rar4_salt: Option<[u8; 8]>,
     rar5_crypt: Option<&Rar5EncryptionInfo>,
     password: Option<&str>,
+    state: &mut RarArchiveDecoderState,
 ) -> std::result::Result<Vec<u8>, RarDecodeFailure> {
+    let mut rar5_hash_key: Option<[u8; 32]> = None;
     let decrypted = if encrypted {
         let pw = password.ok_or(RarDecodeFailure::WrongPassword)?;
         if is_rar5 {
             let ci = rar5_crypt.ok_or_else(|| {
                 RarDecodeFailure::Corrupt("Encrypted RAR5 entry missing crypto extra record".into())
             })?;
-            let (aes_key, _hash_key, pw_check, pw_check_csum) =
+            let (aes_key, hash_key, pw_check, pw_check_csum) =
                 rar5_derive_keys(pw, &ci.salt, ci.lg2_count);
             if let Some((exp_chk, exp_csum)) = ci.pw_check {
                 if pw_check != exp_chk || pw_check_csum != exp_csum {
                     return Err(RarDecodeFailure::WrongPassword);
                 }
+            }
+            if ci.use_hash_key {
+                rar5_hash_key = Some(hash_key);
             }
             aes_cbc_decrypt(&aes_key, &ci.iv, raw_packed)
         } else {
@@ -1683,18 +2216,32 @@ pub fn decode_rar_file_payload(
         raw_packed.to_vec()
     };
 
+    let expected_opt = if unp_unknown {
+        None
+    } else {
+        Some(unpacked_size as usize)
+    };
+
     let plain = if is_rar5 {
         if method == 0 {
-            if decrypted.len() < unpacked_size as usize {
+            if !unp_unknown && decrypted.len() < unpacked_size as usize {
                 return Err(if encrypted {
                     RarDecodeFailure::WrongPassword
                 } else {
                     RarDecodeFailure::Corrupt("Truncated stored RAR5 payload".into())
                 });
             }
-            decrypted[..unpacked_size as usize].to_vec()
+            if unp_unknown {
+                decrypted
+            } else {
+                decrypted[..unpacked_size as usize].to_vec()
+            }
         } else {
-            decompress_rar5_stream(&decrypted, unpacked_size as usize).map_err(|e| {
+            state
+                .rar5
+                .start_next_file(expected_opt, is_solid, use_large_dc);
+            state.rar5.feed(&decrypted);
+            state.rar5.finish().map_err(|e| {
                 if encrypted {
                     RarDecodeFailure::WrongPassword
                 } else {
@@ -1712,7 +2259,14 @@ pub fn decode_rar_file_payload(
         }
         decrypted[..unpacked_size as usize].to_vec()
     } else {
-        decompress_rar4_stream(&decrypted, unpacked_size as usize).map_err(|e| {
+        decompress_rar4_stream_with_state(
+            &decrypted,
+            unpacked_size as usize,
+            unp_ver,
+            is_solid,
+            &mut state.rar29,
+        )
+        .map_err(|e| {
             if encrypted {
                 RarDecodeFailure::WrongPassword
             } else {
@@ -1721,19 +2275,68 @@ pub fn decode_rar_file_payload(
         })?
     };
 
-    let actual_crc = crc32fast::hash(&plain);
-    if plain.len() as u64 != unpacked_size || actual_crc != expected_crc32 {
+    if !unp_unknown && plain.len() as u64 != unpacked_size {
         return Err(if encrypted {
             RarDecodeFailure::WrongPassword
         } else {
             RarDecodeFailure::Corrupt(format!(
-                "RAR CRC32/size mismatch: expected len={unpacked_size} crc={expected_crc32:08x}, got len={} crc={actual_crc:08x}",
+                "RAR unpacked length mismatch: expected {unpacked_size}, got {}",
                 plain.len()
             ))
         });
     }
 
+    if has_crc32 {
+        let raw_crc = crc32fast::hash(&plain);
+        let check_crc = match rar5_hash_key {
+            Some(ref hk) => rar5_mac_crc32(hk, raw_crc),
+            None => raw_crc,
+        };
+        if check_crc != expected_crc32 {
+            return Err(if encrypted {
+                RarDecodeFailure::WrongPassword
+            } else {
+                RarDecodeFailure::Corrupt(format!(
+                    "RAR CRC32 mismatch: expected {expected_crc32:08x}, got {check_crc:08x}"
+                ))
+            });
+        }
+    }
+
     Ok(plain)
+}
+
+/// Decrypt and decompress a single non-solid RAR4 or RAR5 file stream.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_rar_file_payload(
+    is_rar5: bool,
+    raw_packed: &[u8],
+    unpacked_size: u64,
+    expected_crc32: u32,
+    method: u8,
+    encrypted: bool,
+    rar4_salt: Option<[u8; 8]>,
+    rar5_crypt: Option<&Rar5EncryptionInfo>,
+    password: Option<&str>,
+) -> std::result::Result<Vec<u8>, RarDecodeFailure> {
+    let mut state = RarArchiveDecoderState::new();
+    decode_rar_file_payload_ex(
+        is_rar5,
+        raw_packed,
+        unpacked_size,
+        false,
+        expected_crc32,
+        true,
+        method,
+        29,
+        false,
+        false,
+        encrypted,
+        rar4_salt,
+        rar5_crypt,
+        password,
+        &mut state,
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -1763,24 +2366,29 @@ mod tests {
 
         let mut packed = Vec::new();
         let mut meta = None;
+        let mut final_crc = 0u32;
         for v in &vols {
             let parsed = parse_any_rar_volume(&std::fs::read(v).unwrap()).unwrap();
             assert!(parsed.is_rar5);
             for ch in parsed.chunks {
                 packed.extend_from_slice(&ch.data);
+                if ch.has_crc32 || !ch.split_after {
+                    final_crc = ch.file_crc32;
+                }
                 if meta.is_none() {
-                    meta = Some((ch.unpacked_size, ch.file_crc32, ch.method, ch.rar5_crypt));
+                    meta = Some((ch.unpacked_size, ch.method, ch.rar5_crypt));
                 }
             }
         }
-        let (unp, crc, method, crypt) = meta.unwrap();
+        let (unp, method, crypt) = meta.unwrap();
+        let crc = final_crc;
         assert_eq!(method, 3);
         // Wrong password rejected cleanly by PswCheck!
         assert!(matches!(
             decode_rar_file_payload(true, &packed, unp, crc, method, true, None, crypt.as_ref(), Some("wrong")),
             Err(RarDecodeFailure::WrongPassword)
         ));
-        // Real password decrypts AES-256-CBC + decompresses LZ77/Huffman identically!
+        // Real password decrypts AES-256-CBC + verifies CHKSUM HMAC-CRC32 + decompresses LZ77/Huffman identically!
         let decoded = decode_rar_file_payload(
             true,
             &packed,
@@ -1811,17 +2419,22 @@ mod tests {
 
         let mut packed = Vec::new();
         let mut meta = None;
+        let mut final_crc = 0u32;
         for v in &vols {
             let parsed = parse_any_rar_volume(&std::fs::read(v).unwrap()).unwrap();
             assert!(!parsed.is_rar5);
             for ch in parsed.chunks {
                 packed.extend_from_slice(&ch.data);
+                if !ch.split_after {
+                    final_crc = ch.file_crc32;
+                }
                 if meta.is_none() {
-                    meta = Some((ch.unpacked_size, ch.file_crc32, ch.method, ch.rar4_salt));
+                    meta = Some((ch.unpacked_size, ch.method, ch.rar4_salt));
                 }
             }
         }
-        let (unp, crc, method, salt) = meta.unwrap();
+        let (unp, method, salt) = meta.unwrap();
+        let crc = final_crc;
         assert_eq!(method, 0x33);
         assert!(salt.is_some());
         assert!(matches!(
@@ -1841,5 +2454,78 @@ mod tests {
         )
         .unwrap();
         assert_eq!(decoded, payload);
+    }
+
+    #[test]
+    fn test_rar4_and_rar5_independent_bsdtar_interoperability_and_streaming_du() {
+        let dir = tempdir().unwrap();
+        // Large enough (> 32 KiB) so RAR5 produces multiple 16 KiB LZ77 blocks across 2 volumes
+        let payload: Vec<u8> = (0..1200u32)
+            .flat_map(|i| format!("Line {i:04}: Unicode-多卷-RAR4/RAR5-LZ77-Stream-Verify!\n").into_bytes())
+            .collect();
+
+        // 1. Compressed RAR5 multi-volume with Unicode filename -> verify streaming Direct Unpack writes plaintext on Vol 1!
+        let r5_vols = create_rar5_volumes(
+            &[("文档_測試_ü.txt", &payload)],
+            &dir.path().join("r5"),
+            &["uni.part1.rar".into(), "uni.part2.rar".into()],
+            true,
+            None,
+        )
+        .unwrap();
+
+        let unpack_dir = dir.path().join("_UNPACK_r5");
+        let mut du = crate::archive::DirectUnpacker::new(unpack_dir.clone(), false);
+        assert!(du.feed_volume(&r5_vols[0]).unwrap());
+        let partial_len = std::fs::metadata(unpack_dir.join("文档_測試_ü.txt"))
+            .unwrap()
+            .len();
+        assert!(
+            partial_len > 0 && (partial_len as usize) < payload.len(),
+            "Compressed RAR5 Direct Unpack MUST decode and write early blocks on Vol 1 (got {partial_len} of {})!",
+            payload.len()
+        );
+        assert!(du.feed_volume(&r5_vols[1]).unwrap());
+        let rep = du.finish().unwrap();
+        assert_eq!(std::fs::read(&rep.extracted_files[0]).unwrap(), payload);
+
+        // 2. Compressed RAR4 (UnpVer 29) single-volume + RAR5 single-volume cross-checked against independent bsdtar if available!
+        let r4_single = create_rar4_volumes_real(
+            &[("compat_rar29.txt", &payload)],
+            &dir.path().join("r4_single"),
+            &["compat_r4.rar".into()],
+            true,
+            None,
+        )
+        .unwrap();
+        let r5_single = create_rar5_volumes(
+            &[("compat_rar5.txt", &payload)],
+            &dir.path().join("r5_single"),
+            &["compat_r5.rar".into()],
+            true,
+            None,
+        )
+        .unwrap();
+
+        if std::path::Path::new("/usr/bin/bsdtar").exists() {
+            let out_r4 = dir.path().join("bsdtar_r4");
+            let out_r5 = dir.path().join("bsdtar_r5");
+            std::fs::create_dir_all(&out_r4).unwrap();
+            std::fs::create_dir_all(&out_r5).unwrap();
+
+            let st4 = std::process::Command::new("/usr/bin/bsdtar")
+                .args(["-xf", r4_single[0].to_str().unwrap(), "-C", out_r4.to_str().unwrap()])
+                .status()
+                .unwrap();
+            assert!(st4.success(), "Independent bsdtar/libarchive must extract NZBrush RAR 2.9 compressed archive!");
+            assert_eq!(std::fs::read(out_r4.join("compat_rar29.txt")).unwrap(), payload);
+
+            let st5 = std::process::Command::new("/usr/bin/bsdtar")
+                .args(["-xf", r5_single[0].to_str().unwrap(), "-C", out_r5.to_str().unwrap()])
+                .status()
+                .unwrap();
+            assert!(st5.success(), "Independent bsdtar/libarchive must extract NZBrush RAR 5.0 compressed archive!");
+            assert_eq!(std::fs::read(out_r5.join("compat_rar5.txt")).unwrap(), payload);
+        }
     }
 }

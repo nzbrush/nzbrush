@@ -7,6 +7,7 @@ pub mod migrate;
 pub mod nzb;
 pub mod par2;
 pub mod rar;
+pub mod rar4_lz;
 pub mod schedule;
 pub mod sorting;
 pub mod state;
