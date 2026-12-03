@@ -843,15 +843,38 @@ fn ehlo_supports_8bitmime(lines: &[String]) -> bool {
     })
 }
 
-/// Encode non-ASCII email Subject headers as RFC 2047 UTF-8 Base64 (`=?UTF-8?B?...?=`).
+/// Encode non-ASCII email Subject headers as folded RFC 2047 UTF-8 Base64 encoded-words
+/// (`=?UTF-8?B?...?=`), splitting on UTF-8 character boundaries so every encoded-word is
+/// at most 75 bytes and every folded header line stays within 78 bytes.
 fn encode_rfc2047_subject(subject: &str) -> String {
+    const MAX_CHUNK_BYTES: usize = 42; // 42 raw bytes -> 56 b64 chars -> 68-byte encoded-word (<= 75; with "Subject: " = 77 <= 78)
     let clean = subject.replace(['\r', '\n'], " ");
     if clean.is_ascii() {
-        clean
-    } else {
-        let b64 = base64::engine::general_purpose::STANDARD.encode(clean.as_bytes());
-        format!("=?UTF-8?B?{b64}?=")
+        return clean;
     }
+
+    let mut words = Vec::new();
+    let mut chunk_start = 0usize;
+    let mut chunk_bytes = 0usize;
+
+    for (idx, ch) in clean.char_indices() {
+        let ch_len = ch.len_utf8();
+        if chunk_bytes > 0 && chunk_bytes + ch_len > MAX_CHUNK_BYTES {
+            let b64 = base64::engine::general_purpose::STANDARD
+                .encode(&clean.as_bytes()[chunk_start..idx]);
+            words.push(format!("=?UTF-8?B?{b64}?="));
+            chunk_start = idx;
+            chunk_bytes = 0;
+        }
+        chunk_bytes += ch_len;
+    }
+    if chunk_start < clean.len() {
+        let b64 = base64::engine::general_purpose::STANDARD
+            .encode(&clean.as_bytes()[chunk_start..]);
+        words.push(format!("=?UTF-8?B?{b64}?="));
+    }
+
+    words.join("\r\n ")
 }
 
 /// Encode UTF-8 text body into RFC 2045 `quoted-printable` (pure 7-bit ASCII, max 76 chars/line).
@@ -1037,6 +1060,46 @@ mod tests {
         assert!(qp.contains("=3D"), "must escape '=': {qp}");
         assert!(qp.contains("=C3=A9"), "must encode UTF-8 bytes: {qp}");
         assert!(qp.contains("=20\r\n"), "must encode trailing space: {qp}");
+    }
+
+    #[test]
+    fn rfc2047_long_cjk_subject_folds_within_75_bytes_per_word() {
+        let subject: String = "日本語テスト件名完成通知".repeat(9); // 108 CJK chars (324 UTF-8 bytes)
+        assert!(subject.chars().count() >= 100);
+        let encoded = encode_rfc2047_subject(&subject);
+        let words: Vec<&str> = encoded.split("\r\n ").collect();
+        assert!(
+            words.len() > 1,
+            "100+ char CJK subject must fold into multiple RFC 2047 encoded-words"
+        );
+
+        let mut reconstructed = String::new();
+        for (idx, word) in words.iter().enumerate() {
+            assert!(
+                word.len() <= 75,
+                "encoded-word #{idx} exceeds 75 bytes ({}): {word}",
+                word.len()
+            );
+            let line_len = if idx == 0 {
+                "Subject: ".len() + word.len()
+            } else {
+                1 + word.len()
+            };
+            assert!(
+                line_len <= 78,
+                "folded header line #{idx} exceeds 78 bytes ({line_len}): {word}"
+            );
+            assert!(word.starts_with("=?UTF-8?B?"));
+            assert!(word.ends_with("?="));
+            let b64 = &word["=?UTF-8?B?".len()..word.len() - 2];
+            let raw = base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .unwrap();
+            let piece = String::from_utf8(raw)
+                .expect("each encoded-word must split cleanly on UTF-8 char boundaries");
+            reconstructed.push_str(&piece);
+        }
+        assert_eq!(reconstructed, subject);
     }
 
     #[tokio::test]
