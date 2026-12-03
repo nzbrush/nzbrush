@@ -1,28 +1,46 @@
-//! Pure-Rust RAR 2.9 / RAR 3.x / RAR 4.x (`UnpVer == 29`) and RAR 2.0 (`UnpVer == 20`)
-//! LZ77 + Canonical Huffman decompressors, RAR4 `LHD_UNICODE` filename decoder, and RAR 2.9 encoder.
+//! Pure-Rust RAR 2.9 / RAR 3.x / RAR 4.x (`UnpVer == 29`) and RAR 2.0 / RAR 2.6 (`UnpVer == 20/26`)
+//! streaming LZ77 + Canonical Huffman decompressors, RAR4 `LHD_UNICODE` filename decoder, and RAR 2.9 encoder.
 
 use crate::error::{NzbError, Result};
-use std::collections::HashMap;
+use std::io::{Cursor, Read, Write};
 
-/// Bitstream reader (MSB-first, matching RAR 2.0 / RAR 2.9 / RAR 5.0 wire order).
+const STREAM_BUF_SIZE: usize = 64 * 1024;
+const WINDOW_FLUSH_THRESHOLD: usize = 64 * 1024;
+const RAR20_WINDOW_SIZE: usize = 1 << 20; // 1 MiB max RAR 2.0 dictionary
+const RAR29_WINDOW_SIZE: usize = 1 << 22; // 4 MiB max RAR 2.9 / 3.x / 4.x dictionary
+
+/// Common MSB-first bit source abstraction for slice and streaming readers.
+pub(crate) trait BitSource {
+    fn read_bits(&mut self, n: usize) -> Result<u32>;
+    fn align_byte(&mut self) -> Result<()>;
+}
+
+/// Bitstream reader over a borrowed slice (MSB-first, matching RAR 2.0 / RAR 2.9 / RAR 5.0 wire order).
+#[allow(dead_code)]
 pub(crate) struct MsbBitReader<'a> {
     data: &'a [u8],
     pub bit_pos: usize,
 }
 
+#[allow(dead_code)]
 impl<'a> MsbBitReader<'a> {
     pub fn new(data: &'a [u8]) -> Self {
         Self { data, bit_pos: 0 }
     }
+}
 
-    pub fn align_byte(&mut self) {
+impl BitSource for MsbBitReader<'_> {
+    #[inline]
+    fn align_byte(&mut self) -> Result<()> {
         let rem = self.bit_pos & 7;
         if rem != 0 {
             self.bit_pos += 8 - rem;
         }
+        Ok(())
     }
 
-    pub fn read_bits(&mut self, n: usize) -> Result<u32> {
+    #[inline]
+    fn read_bits(&mut self, n: usize) -> Result<u32> {
         if n == 0 {
             return Ok(0);
         }
@@ -43,11 +61,101 @@ impl<'a> MsbBitReader<'a> {
     }
 }
 
-/// Canonical Huffman table supporting up to 15-bit codes.
+/// Buffered streaming MSB-first bitstream reader over any `std::io::Read` with O(1) memory (64 KiB buffer).
+pub(crate) struct StreamingBitReader<R: Read> {
+    reader: R,
+    buf: Vec<u8>,
+    pos: usize,
+    len: usize,
+    bit_buf: u64,
+    bit_cnt: u32,
+    total_bits: u64,
+    eof: bool,
+}
+
+impl<R: Read> StreamingBitReader<R> {
+    pub fn new(reader: R) -> Self {
+        Self {
+            reader,
+            buf: vec![0u8; STREAM_BUF_SIZE],
+            pos: 0,
+            len: 0,
+            bit_buf: 0,
+            bit_cnt: 0,
+            total_bits: 0,
+            eof: false,
+        }
+    }
+
+    #[inline]
+    fn refill(&mut self) -> Result<()> {
+        while self.bit_cnt <= 56 {
+            if self.pos >= self.len {
+                if self.eof {
+                    break;
+                }
+                let n = self.reader.read(&mut self.buf)?;
+                if n == 0 {
+                    self.eof = true;
+                    break;
+                }
+                self.pos = 0;
+                self.len = n;
+            }
+            let b = self.buf[self.pos] as u64;
+            self.pos += 1;
+            self.bit_buf = (self.bit_buf << 8) | b;
+            self.bit_cnt += 8;
+        }
+        Ok(())
+    }
+}
+
+impl<R: Read> BitSource for StreamingBitReader<R> {
+    #[inline]
+    fn align_byte(&mut self) -> Result<()> {
+        let rem = (self.total_bits & 7) as usize;
+        if rem != 0 {
+            let _ = self.read_bits(8 - rem)?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn read_bits(&mut self, n: usize) -> Result<u32> {
+        if n == 0 {
+            return Ok(0);
+        }
+        if n > 32 {
+            return Err(NzbError::Archive("RAR bit read > 32".into()));
+        }
+        if (self.bit_cnt as usize) < n {
+            self.refill()?;
+        }
+        if (self.bit_cnt as usize) < n {
+            return Err(NzbError::Archive("Unexpected EOF in RAR bitstream".into()));
+        }
+        let shift = self.bit_cnt - n as u32;
+        let mask = if n == 32 {
+            u64::MAX
+        } else {
+            (1u64 << n) - 1
+        };
+        let val = ((self.bit_buf >> shift) & mask) as u32;
+        self.bit_cnt -= n as u32;
+        self.total_bits += n as u64;
+        Ok(val)
+    }
+}
+
+/// Fast flat canonical Huffman table supporting up to 15-bit codes.
 #[derive(Default, Clone)]
 pub(crate) struct CanonHuff {
     max_len: usize,
-    by_len: Vec<HashMap<u32, u16>>,
+    count: [u32; 16],
+    first_code: [u32; 16],
+    first_sym: [usize; 16],
+    symbols: Vec<u16>,
 }
 
 impl CanonHuff {
@@ -56,38 +164,154 @@ impl CanonHuff {
         if max_len > 15 {
             return Err(NzbError::Archive("RAR Huffman code length > 15".into()));
         }
-        let mut bl_count = [0u32; 16];
+        let mut count = [0u32; 16];
         for &l in lengths {
             if l > 0 {
-                bl_count[l as usize] += 1;
+                count[l as usize] += 1;
             }
         }
-        let mut next_code = [0u32; 16];
+        let mut first_code = [0u32; 16];
+        let mut first_sym = [0usize; 16];
         let mut code = 0u32;
+        let mut total = 0usize;
         for bits in 1..=max_len {
-            code = (code + bl_count[bits - 1]) << 1;
-            next_code[bits] = code;
+            code = (code + count[bits - 1]) << 1;
+            first_code[bits] = code;
+            first_sym[bits] = total;
+            total += count[bits] as usize;
         }
-        let mut by_len = vec![HashMap::new(); max_len + 1];
+        let mut symbols = vec![0u16; total];
+        let mut offsets = first_sym;
         for (sym, &l) in lengths.iter().enumerate() {
             if l > 0 {
-                let c = next_code[l as usize];
-                next_code[l as usize] += 1;
-                by_len[l as usize].insert(c, sym as u16);
+                let idx = offsets[l as usize];
+                offsets[l as usize] += 1;
+                symbols[idx] = sym as u16;
             }
         }
-        Ok(Self { max_len, by_len })
+        Ok(Self {
+            max_len,
+            count,
+            first_code,
+            first_sym,
+            symbols,
+        })
     }
 
-    pub fn decode(&self, br: &mut MsbBitReader<'_>) -> Result<u16> {
+    #[inline]
+    pub fn decode<B: BitSource>(&self, br: &mut B) -> Result<u16> {
         let mut code = 0u32;
-        for map in self.by_len.iter().take(self.max_len + 1).skip(1) {
+        for len in 1..=self.max_len {
             code = (code << 1) | br.read_bits(1)?;
-            if let Some(&sym) = map.get(&code) {
-                return Ok(sym);
+            let cnt = self.count[len];
+            if cnt > 0 {
+                let fc = self.first_code[len];
+                if code >= fc && code - fc < cnt {
+                    return Ok(self.symbols[self.first_sym[len] + (code - fc) as usize]);
+                }
             }
         }
-        Err(NzbError::Archive("Invalid canonical Huffman code in RAR4 stream".into()))
+        Err(NzbError::Archive(
+            "Invalid canonical Huffman code in RAR4 stream".into(),
+        ))
+    }
+}
+
+/// Bounded circular LZ77 sliding window that flushes decoded output directly to a `Write` sink
+/// while retaining the trailing dictionary for backreferences and solid archives.
+struct SlidingWindow {
+    size: usize,
+    mask: usize,
+    buf: Vec<u8>,
+    write_pos: usize,
+    pending: usize,
+    total_written: u64,
+}
+
+impl SlidingWindow {
+    fn new(size: usize) -> Self {
+        debug_assert!(size.is_power_of_two() && size >= WINDOW_FLUSH_THRESHOLD * 2);
+        Self {
+            size,
+            mask: size - 1,
+            buf: Vec::new(),
+            write_pos: 0,
+            pending: 0,
+            total_written: 0,
+        }
+    }
+
+    fn ensure_allocated(&mut self) {
+        if self.buf.is_empty() {
+            self.buf.resize(self.size, 0);
+        }
+    }
+
+    fn reset(&mut self) {
+        if !self.buf.is_empty() {
+            self.buf.fill(0);
+        }
+        self.write_pos = 0;
+        self.pending = 0;
+        self.total_written = 0;
+    }
+
+    #[inline]
+    fn flush_to<W: Write>(&mut self, out: &mut W) -> Result<()> {
+        if self.pending == 0 {
+            return Ok(());
+        }
+        let start = (self.write_pos + self.size - self.pending) & self.mask;
+        if start + self.pending <= self.size {
+            out.write_all(&self.buf[start..start + self.pending])?;
+        } else {
+            let first = self.size - start;
+            out.write_all(&self.buf[start..self.size])?;
+            out.write_all(&self.buf[..self.pending - first])?;
+        }
+        self.pending = 0;
+        Ok(())
+    }
+
+    #[inline]
+    fn push_byte<W: Write>(&mut self, b: u8, out: &mut W) -> Result<()> {
+        self.buf[self.write_pos] = b;
+        self.write_pos = (self.write_pos + 1) & self.mask;
+        self.pending += 1;
+        self.total_written += 1;
+        if self.pending >= WINDOW_FLUSH_THRESHOLD {
+            self.flush_to(out)?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn copy_match<W: Write>(
+        &mut self,
+        dist: usize,
+        length: usize,
+        remaining: u64,
+        out: &mut W,
+    ) -> Result<u64> {
+        if dist == 0 || dist > self.size || (dist as u64) > self.total_written {
+            return Err(NzbError::Archive(format!(
+                "Invalid RAR4 LZ distance {dist} at window pos {}",
+                self.total_written
+            )));
+        }
+        let count = (length as u64).min(remaining) as usize;
+        for _ in 0..count {
+            let src = (self.write_pos + self.size - dist) & self.mask;
+            let b = self.buf[src];
+            self.buf[self.write_pos] = b;
+            self.write_pos = (self.write_pos + 1) & self.mask;
+            self.pending += 1;
+            self.total_written += 1;
+            if self.pending >= WINDOW_FLUSH_THRESHOLD {
+                self.flush_to(out)?;
+            }
+        }
+        Ok(count as u64)
     }
 }
 
@@ -227,10 +451,10 @@ const DBITS20: [usize; 48] = [
     13, 14, 14, 15, 15, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
 ];
 
-/// Stateful RAR 2.9 / RAR 3.x / RAR 4.x (`UnpVer == 29`) LZ77 + Canonical Huffman decoder
-/// supporting solid archives across consecutive files.
+/// Stateful streaming RAR 2.9 / RAR 3.x / RAR 4.x (`UnpVer == 29`) LZ77 + Canonical Huffman decoder
+/// with a fixed 4 MiB circular sliding window supporting solid archives across consecutive files.
 pub struct Rar29Decoder {
-    window: Vec<u8>,
+    window: SlidingWindow,
     old_table: [u8; 404],
     main_tbl: CanonHuff,
     dist_tbl: CanonHuff,
@@ -253,7 +477,7 @@ impl Default for Rar29Decoder {
 impl Rar29Decoder {
     pub fn new() -> Self {
         Self {
-            window: Vec::new(),
+            window: SlidingWindow::new(RAR29_WINDOW_SIZE),
             old_table: [0u8; 404],
             main_tbl: CanonHuff::default(),
             dist_tbl: CanonHuff::default(),
@@ -274,11 +498,26 @@ impl Rar29Decoder {
         unpacked_size: usize,
         solid: bool,
     ) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(unpacked_size);
+        self.decode_to_writer(Cursor::new(compressed), unpacked_size as u64, solid, &mut out)?;
+        Ok(out)
+    }
+
+    /// Stream-decompress a RAR 2.9 / 3.x / 4.x entry from `reader` directly into `out`
+    /// with O(1) bounded memory (4 MiB sliding window + 64 KiB read buffer).
+    pub fn decode_to_writer<R: Read, W: Write>(
+        &mut self,
+        reader: R,
+        unpacked_size: u64,
+        solid: bool,
+        out: &mut W,
+    ) -> Result<u64> {
         if unpacked_size == 0 {
-            return Ok(Vec::new());
+            return Ok(0);
         }
+        self.window.ensure_allocated();
         if !solid {
-            self.window.clear();
+            self.window.reset();
             self.old_table = [0u8; 404];
             self.tables_ready = false;
             self.old_dist = [0; 4];
@@ -289,20 +528,20 @@ impl Rar29Decoder {
         }
 
         let (ddecode, dbits) = init_rar29_dist_tables();
-        let mut br = MsbBitReader::new(compressed);
-        let start_window_len = self.window.len();
-        let target_window_len = start_window_len + unpacked_size;
+        let mut br = StreamingBitReader::new(reader);
+        let mut produced = 0u64;
 
         if !self.tables_ready {
             self.read_tables29(&mut br)?;
         }
 
-        while self.window.len() < target_window_len {
+        while produced < unpacked_size {
             let sym = self.main_tbl.decode(&mut br)? as usize;
             if sym < 256 {
-                self.window.push(sym as u8);
+                self.window.push_byte(sym as u8, out)?;
+                produced += 1;
             } else if sym == 256 {
-                // End-of-block / table switch (UnRAR ReadEndOfBlock)
+                // End-of-block / table switch (ReadEndOfBlock)
                 let bit0 = br.read_bits(1)?;
                 if bit0 == 1 {
                     self.read_tables29(&mut br)?;
@@ -314,17 +553,16 @@ impl Rar29Decoder {
                     break;
                 }
             } else if sym == 257 {
-                // RAR3 VM filter block: parse and skip/reject gracefully
                 return Err(NzbError::Archive(
                     "RAR4 VM filter bytecode block encountered".into(),
                 ));
             } else if sym == 258 {
                 if self.last_length != 0 {
-                    copy_lz_window(
-                        &mut self.window,
+                    produced += self.window.copy_match(
                         self.last_dist,
                         self.last_length,
-                        target_window_len,
+                        unpacked_size - produced,
+                        out,
                     )?;
                 }
             } else if (259..263).contains(&sym) {
@@ -343,7 +581,9 @@ impl Rar29Decoder {
                 }
                 self.last_dist = dist;
                 self.last_length = length;
-                copy_lz_window(&mut self.window, dist, length, target_window_len)?;
+                produced += self
+                    .window
+                    .copy_match(dist, length, unpacked_size - produced, out)?;
             } else if (263..271).contains(&sym) {
                 let sd_idx = sym - 263;
                 let mut dist = SDDECODE[sd_idx] + 1;
@@ -354,7 +594,9 @@ impl Rar29Decoder {
                 self.insert_old_dist(dist);
                 self.last_dist = dist;
                 self.last_length = 2;
-                copy_lz_window(&mut self.window, dist, 2, target_window_len)?;
+                produced += self
+                    .window
+                    .copy_match(dist, 2, unpacked_size - produced, out)?;
             } else if (271..299).contains(&sym) {
                 let len_slot = sym - 271;
                 let mut length = LDECODE[len_slot] + 3;
@@ -396,7 +638,9 @@ impl Rar29Decoder {
                 self.insert_old_dist(dist);
                 self.last_dist = dist;
                 self.last_length = length;
-                copy_lz_window(&mut self.window, dist, length, target_window_len)?;
+                produced += self
+                    .window
+                    .copy_match(dist, length, unpacked_size - produced, out)?;
             } else {
                 return Err(NzbError::Archive(format!(
                     "Invalid RAR 2.9 main symbol {sym}"
@@ -404,13 +648,13 @@ impl Rar29Decoder {
             }
         }
 
-        let produced = self.window.len().saturating_sub(start_window_len);
+        self.window.flush_to(out)?;
         if produced != unpacked_size {
             return Err(NzbError::Archive(format!(
                 "RAR 2.9 decompressed length mismatch: expected {unpacked_size}, got {produced}"
             )));
         }
-        Ok(self.window[start_window_len..target_window_len].to_vec())
+        Ok(produced)
     }
 
     fn insert_old_dist(&mut self, dist: usize) {
@@ -420,7 +664,7 @@ impl Rar29Decoder {
         self.old_dist[0] = dist;
     }
 
-    fn read_tables29(&mut self, br: &mut MsbBitReader<'_>) -> Result<()> {
+    fn read_tables29<B: BitSource>(&mut self, br: &mut B) -> Result<()> {
         const NC: usize = 299;
         const DC: usize = 60;
         const LDC: usize = 17;
@@ -428,7 +672,7 @@ impl Rar29Decoder {
         const BC: usize = 20;
         const TOTAL: usize = NC + DC + LDC + RC; // 404
 
-        br.align_byte();
+        br.align_byte()?;
         let is_ppmd = br.read_bits(1)? != 0;
         if is_ppmd {
             return Err(NzbError::Archive(
@@ -511,33 +755,187 @@ impl Rar29Decoder {
     }
 }
 
-/// Pure-Rust RAR 2.0 (`UnpVer == 20`) LZ77 + Canonical Huffman decoder.
-pub fn decompress_rar20_stream(compressed: &[u8], unpacked_size: usize) -> Result<Vec<u8>> {
-    const NC20: usize = 298;
-    const DC20: usize = 48;
-    const RC20: usize = 28;
-    const BC20: usize = 19;
-    const TOTAL20: usize = NC20 + DC20 + RC20; // 374
+/// Stateful streaming RAR 2.0 / RAR 2.6 (`UnpVer == 20` or `26`) LZ77 + Canonical Huffman decoder
+/// with a fixed 1 MiB circular sliding window and spec-accurate circular `old_dist` ring buffer.
+pub struct Rar20Decoder {
+    window: SlidingWindow,
+    old_table: [u8; 374],
+    main_tbl: CanonHuff,
+    dist_tbl: CanonHuff,
+    rep_tbl: CanonHuff,
+    tables_ready: bool,
+    old_dist: [usize; 4],
+    old_dist_ptr: usize,
+    last_dist: usize,
+    last_length: usize,
+}
 
-    if unpacked_size == 0 {
-        return Ok(Vec::new());
+impl Default for Rar20Decoder {
+    fn default() -> Self {
+        Self::new()
     }
-    let mut br = MsbBitReader::new(compressed);
-    let mut old_table = [0u8; TOTAL20];
-    let mut out = Vec::with_capacity(unpacked_size);
-    let mut old_dist = [0usize; 4];
-    let mut last_dist = 0usize;
-    let mut last_length = 0usize;
+}
 
-    let read_tables20 = |br: &mut MsbBitReader<'_>, old_table: &mut [u8; TOTAL20]| -> Result<(CanonHuff, CanonHuff, CanonHuff)> {
-        br.align_byte();
+impl Rar20Decoder {
+    pub fn new() -> Self {
+        Self {
+            window: SlidingWindow::new(RAR20_WINDOW_SIZE),
+            old_table: [0u8; 374],
+            main_tbl: CanonHuff::default(),
+            dist_tbl: CanonHuff::default(),
+            rep_tbl: CanonHuff::default(),
+            tables_ready: false,
+            old_dist: [0; 4],
+            old_dist_ptr: 0,
+            last_dist: 0,
+            last_length: 0,
+        }
+    }
+
+    pub fn decode_file(
+        &mut self,
+        compressed: &[u8],
+        unpacked_size: usize,
+        solid: bool,
+    ) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(unpacked_size);
+        self.decode_to_writer(Cursor::new(compressed), unpacked_size as u64, solid, &mut out)?;
+        Ok(out)
+    }
+
+    /// Stream-decompress a RAR 2.0 / 2.6 entry from `reader` directly into `out`
+    /// with O(1) bounded memory (1 MiB sliding window + 64 KiB read buffer).
+    pub fn decode_to_writer<R: Read, W: Write>(
+        &mut self,
+        reader: R,
+        unpacked_size: u64,
+        solid: bool,
+        out: &mut W,
+    ) -> Result<u64> {
+        if unpacked_size == 0 {
+            return Ok(0);
+        }
+        self.window.ensure_allocated();
+        if !solid {
+            self.window.reset();
+            self.old_table = [0u8; 374];
+            self.tables_ready = false;
+            self.old_dist = [0; 4];
+            self.old_dist_ptr = 0;
+            self.last_dist = 0;
+            self.last_length = 0;
+        }
+
+        let mut br = StreamingBitReader::new(reader);
+        let mut produced = 0u64;
+
+        if !self.tables_ready {
+            self.read_tables20(&mut br)?;
+        }
+
+        while produced < unpacked_size {
+            let sym = self.main_tbl.decode(&mut br)? as usize;
+            if sym < 256 {
+                self.window.push_byte(sym as u8, out)?;
+                produced += 1;
+            } else if sym == 269 {
+                self.read_tables20(&mut br)?;
+            } else if sym == 256 {
+                // Repeat last match; RAR 2.0 CopyString20 records (last_dist, last_length)
+                // into the circular old_dist ring buffer on every copy, including sym 256.
+                if self.last_length > 0 {
+                    let dist = self.last_dist;
+                    let length = self.last_length;
+                    produced +=
+                        self.copy_string20(dist, length, unpacked_size - produced, out)?;
+                }
+            } else if (257..261).contains(&sym) {
+                // Circular ring-buffer lookup: (old_dist_ptr - (sym - 256)) & 3
+                let dist = self.old_dist[self.old_dist_ptr.wrapping_sub(sym - 256) & 3];
+                let len_slot = self.rep_tbl.decode(&mut br)? as usize;
+                let mut length = LDECODE[len_slot] + 2;
+                if LBITS[len_slot] > 0 {
+                    length += br.read_bits(LBITS[len_slot])? as usize;
+                }
+                if dist >= 0x101 {
+                    length += 1;
+                    if dist >= 0x2000 {
+                        length += 1;
+                        if dist >= 0x40000 {
+                            length += 1;
+                        }
+                    }
+                }
+                produced += self.copy_string20(dist, length, unpacked_size - produced, out)?;
+            } else if (261..269).contains(&sym) {
+                let sd_idx = sym - 261;
+                let mut dist = SDDECODE[sd_idx] + 1;
+                if SDBITS[sd_idx] > 0 {
+                    dist += br.read_bits(SDBITS[sd_idx])? as usize;
+                }
+                produced += self.copy_string20(dist, 2, unpacked_size - produced, out)?;
+            } else if (270..298).contains(&sym) {
+                let len_slot = sym - 270;
+                let mut length = LDECODE[len_slot] + 3;
+                if LBITS[len_slot] > 0 {
+                    length += br.read_bits(LBITS[len_slot])? as usize;
+                }
+                let dist_slot = self.dist_tbl.decode(&mut br)? as usize;
+                let mut dist = DDECODE20[dist_slot] + 1;
+                if DBITS20[dist_slot] > 0 {
+                    dist += br.read_bits(DBITS20[dist_slot])? as usize;
+                }
+                if dist >= 0x2000 {
+                    length += 1;
+                    if dist >= 0x40000 {
+                        length += 1;
+                    }
+                }
+                produced += self.copy_string20(dist, length, unpacked_size - produced, out)?;
+            } else {
+                return Err(NzbError::Archive(format!("Invalid RAR 2.0 symbol {sym}")));
+            }
+        }
+
+        self.window.flush_to(out)?;
+        if produced != unpacked_size {
+            return Err(NzbError::Archive(format!(
+                "RAR 2.0 decompressed length mismatch: expected {unpacked_size}, got {produced}"
+            )));
+        }
+        Ok(produced)
+    }
+
+    #[inline]
+    fn copy_string20<W: Write>(
+        &mut self,
+        dist: usize,
+        length: usize,
+        remaining: u64,
+        out: &mut W,
+    ) -> Result<u64> {
+        self.last_dist = dist;
+        self.old_dist[self.old_dist_ptr & 3] = dist;
+        self.old_dist_ptr = self.old_dist_ptr.wrapping_add(1);
+        self.last_length = length;
+        self.window.copy_match(dist, length, remaining, out)
+    }
+
+    fn read_tables20<B: BitSource>(&mut self, br: &mut B) -> Result<()> {
+        const NC20: usize = 298;
+        const DC20: usize = 48;
+        const RC20: usize = 28;
+        const BC20: usize = 19;
+        const TOTAL20: usize = NC20 + DC20 + RC20; // 374
+
+        // Note: RAR 2.0 ReadTables20 does NOT byte-align mid-stream (at start of file bit_pos is 0).
         let is_audio = br.read_bits(1)? != 0;
         if is_audio {
             return Err(NzbError::Archive("RAR 2.0 audio block not supported".into()));
         }
         let keep_old = br.read_bits(1)? != 0;
         if !keep_old {
-            *old_table = [0u8; TOTAL20];
+            self.old_table = [0u8; TOTAL20];
         }
         let mut bit_lengths = [0u8; BC20];
         for b in &mut bit_lengths {
@@ -545,11 +943,11 @@ pub fn decompress_rar20_stream(compressed: &[u8], unpacked_size: usize) -> Resul
         }
         let pre = CanonHuff::from_lengths(&bit_lengths)?;
         let mut table = [0u8; TOTAL20];
-        let mut idx = 0;
+        let mut idx = 0usize;
         while idx < TOTAL20 {
             let sym = pre.decode(br)? as usize;
             if sym < 16 {
-                table[idx] = (old_table[idx] + sym as u8) & 15;
+                table[idx] = (self.old_table[idx] + sym as u8) & 15;
                 idx += 1;
             } else if sym == 16 {
                 let rep = br.read_bits(2)? as usize + 3;
@@ -573,106 +971,23 @@ pub fn decompress_rar20_stream(compressed: &[u8], unpacked_size: usize) -> Resul
                 }
             }
         }
-        *old_table = table;
-        Ok((
-            CanonHuff::from_lengths(&table[0..NC20])?,
-            CanonHuff::from_lengths(&table[NC20..NC20 + DC20])?,
-            CanonHuff::from_lengths(&table[NC20 + DC20..TOTAL20])?,
-        ))
-    };
-
-    let (mut main_tbl, mut dist_tbl, mut rep_tbl) = read_tables20(&mut br, &mut old_table)?;
-
-    while out.len() < unpacked_size {
-        let sym = main_tbl.decode(&mut br)? as usize;
-        if sym < 256 {
-            out.push(sym as u8);
-        } else if sym == 269 {
-            let (m, d, r) = read_tables20(&mut br, &mut old_table)?;
-            main_tbl = m;
-            dist_tbl = d;
-            rep_tbl = r;
-        } else if sym == 256 {
-            if last_length > 0 {
-                copy_lz_window(&mut out, last_dist, last_length, unpacked_size)?;
-            }
-        } else if (257..261).contains(&sym) {
-            let idx = sym - 257; // 0 = most recent .. 3 = 4th most recent
-            let dist = old_dist[idx];
-            for k in (1..=idx).rev() {
-                old_dist[k] = old_dist[k - 1];
-            }
-            old_dist[0] = dist;
-            let len_slot = rep_tbl.decode(&mut br)? as usize;
-            let mut length = LDECODE[len_slot] + 2;
-            if LBITS[len_slot] > 0 {
-                length += br.read_bits(LBITS[len_slot])? as usize;
-            }
-            if dist >= 0x101 {
-                length += 1;
-                if dist >= 0x2000 {
-                    length += 1;
-                    if dist >= 0x40000 {
-                        length += 1;
-                    }
-                }
-            }
-            last_dist = dist;
-            last_length = length;
-            copy_lz_window(&mut out, dist, length, unpacked_size)?;
-        } else if (261..269).contains(&sym) {
-            let sd_idx = sym - 261;
-            let mut dist = SDDECODE[sd_idx] + 1;
-            if SDBITS[sd_idx] > 0 {
-                dist += br.read_bits(SDBITS[sd_idx])? as usize;
-            }
-            old_dist[3] = old_dist[2];
-            old_dist[2] = old_dist[1];
-            old_dist[1] = old_dist[0];
-            old_dist[0] = dist;
-            last_dist = dist;
-            last_length = 2;
-            copy_lz_window(&mut out, dist, 2, unpacked_size)?;
-        } else if (270..298).contains(&sym) {
-            let len_slot = sym - 270;
-            let mut length = LDECODE[len_slot] + 3;
-            if LBITS[len_slot] > 0 {
-                length += br.read_bits(LBITS[len_slot])? as usize;
-            }
-            let dist_slot = dist_tbl.decode(&mut br)? as usize;
-            let mut dist = DDECODE20[dist_slot] + 1;
-            if DBITS20[dist_slot] > 0 {
-                dist += br.read_bits(DBITS20[dist_slot])? as usize;
-            }
-            if dist >= 0x2000 {
-                length += 1;
-                if dist >= 0x40000 {
-                    length += 1;
-                }
-            }
-            old_dist[3] = old_dist[2];
-            old_dist[2] = old_dist[1];
-            old_dist[1] = old_dist[0];
-            old_dist[0] = dist;
-            last_dist = dist;
-            last_length = length;
-            copy_lz_window(&mut out, dist, length, unpacked_size)?;
-        } else {
-            return Err(NzbError::Archive(format!("Invalid RAR 2.0 symbol {sym}")));
-        }
+        self.old_table = table;
+        self.main_tbl = CanonHuff::from_lengths(&table[0..NC20])?;
+        self.dist_tbl = CanonHuff::from_lengths(&table[NC20..NC20 + DC20])?;
+        self.rep_tbl = CanonHuff::from_lengths(&table[NC20 + DC20..TOTAL20])?;
+        self.tables_ready = true;
+        Ok(())
     }
+}
 
-    if out.len() != unpacked_size {
-        return Err(NzbError::Archive(format!(
-            "RAR 2.0 decompressed length mismatch: expected {unpacked_size}, got {}",
-            out.len()
-        )));
-    }
-    Ok(out)
+/// Pure-Rust RAR 2.0 (`UnpVer == 20`) LZ77 + Canonical Huffman one-shot decoder.
+pub fn decompress_rar20_stream(compressed: &[u8], unpacked_size: usize) -> Result<Vec<u8>> {
+    let mut dec = Rar20Decoder::new();
+    dec.decode_file(compressed, unpacked_size, false)
 }
 
 /// Encode bytes into a 100% spec-compliant RAR 2.9 (`UnpVer == 29`) LZ77 + Canonical Huffman stream
-/// (verifiable by independent RAR4 unpackers such as `bsdtar`/`libarchive` and `unrar`!).
+/// (verifiable by independent RAR4 unpackers such as `bsdtar`/`libarchive` and `unrar`).
 pub fn compress_rar29_stream(data: &[u8]) -> Vec<u8> {
     const NC: usize = 299;
     const DC: usize = 60;
@@ -698,7 +1013,7 @@ pub fn compress_rar29_stream(data: &[u8]) -> Vec<u8> {
     write_bits(0, 1);
     write_bits(0, 1);
 
-    // Pre-code lengths (20 x 4 bits): 8 symbols (0, 3, 4, 8, 9, 16, 18, 19) get length 3 -> Kraft sum = 8/8 = 1.0!
+    // Pre-code lengths (20 x 4 bits): 8 symbols (0, 3, 4, 8, 9, 16, 18, 19) get length 3 -> Kraft sum = 8/8 = 1.0
     let mut pre_lens = [0u8; 20];
     for &s in &[0usize, 3, 4, 8, 9, 16, 18, 19] {
         pre_lens[s] = 3;
@@ -739,7 +1054,7 @@ pub fn compress_rar29_stream(data: &[u8]) -> Vec<u8> {
         }
     };
 
-    // Main table (299) with EXACT Kraft sum 1.0:
+    // Main table (299) with exact Kraft sum 1.0:
     // 0..248 -> len 8 (codes 0x00..=0xF7)
     // 248..256 -> len 9 (codes 0x1F0..=0x1F7)
     // 256 -> len 9 (code 0x1F8, end-of-block)
@@ -852,19 +1167,119 @@ pub fn compress_rar29_stream(data: &[u8]) -> Vec<u8> {
     out
 }
 
-fn copy_lz_window(window: &mut Vec<u8>, dist: usize, length: usize, limit: usize) -> Result<()> {
-    if dist == 0 || dist > window.len() {
-        return Err(NzbError::Archive(format!(
-            "Invalid RAR4 LZ distance {dist} at window pos {}",
-            window.len()
-        )));
-    }
-    for _ in 0..length {
-        if window.len() >= limit {
-            break;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_rar20_old_dist_ring_buffer_and_sym256_repeat() {
+        // Construct a synthetic RAR 2.0 bitstream that exercises:
+        // 1) literal bytes
+        // 2) sym 297 (max length 257, dist 1)
+        // 3) repeated sym 256 (repeat last match, populating all 4 slots of circular old_dist)
+        // 4) sym 260 (4th slot of circular old_dist with rep_tbl length 112)
+        // matching real-world RAR 2.0 -m3 output for 102,400 zero bytes.
+        let mut bits = Vec::<bool>::new();
+        let mut push_bits = |val: u32, n: usize| {
+            for i in (0..n).rev() {
+                bits.push(((val >> i) & 1) != 0);
+            }
+        };
+
+        // is_audio = 0, keep_old = 0
+        push_bits(0, 1);
+        push_bits(0, 1);
+
+        // BC19 bit lengths: syms 1, 3, 17, 18 get length 2 (canonical codes: 1->00, 3->01, 17->10, 18->11)
+        let mut bc = [0u8; 19];
+        bc[1] = 2;
+        bc[3] = 2;
+        bc[17] = 2;
+        bc[18] = 2;
+        for &l in &bc {
+            push_bits(l as u32, 4);
         }
-        let b = window[window.len() - dist];
-        window.push(b);
+
+        let write_zeros = |pb: &mut dyn FnMut(u32, usize), mut cnt: usize| {
+            while cnt >= 11 {
+                let c = cnt.min(138);
+                pb(3, 2); // sym 18
+                pb((c - 11) as u32, 7);
+                cnt -= c;
+            }
+            while cnt >= 3 {
+                let c = cnt.min(10);
+                pb(2, 2); // sym 17
+                pb((c - 3) as u32, 3);
+                cnt -= c;
+            }
+            assert_eq!(cnt, 0, "helper expects zero runs >= 3");
+        };
+
+        // Main table (298): 0->len 3, 256->len 1, 260->len 3, 269->len 3, 297->len 3
+        push_bits(1, 2); // idx 0: len 3
+        write_zeros(&mut push_bits, 255); // idx 1..256
+        push_bits(0, 2); // idx 256: len 1
+        write_zeros(&mut push_bits, 3); // idx 257..260
+        push_bits(1, 2); // idx 260: len 3
+        write_zeros(&mut push_bits, 8); // idx 261..269
+        push_bits(1, 2); // idx 269: len 3
+        write_zeros(&mut push_bits, 27); // idx 270..297
+        push_bits(1, 2); // idx 297: len 3
+
+        // Dist table (48): 0->len 1, 1->len 1, 2..48->0
+        push_bits(0, 2);
+        push_bits(0, 2);
+        write_zeros(&mut push_bits, 46);
+
+        // Rep table (28): 0->len 1, 1..22->0, 22->len 1, 23..28->0
+        push_bits(0, 2);
+        write_zeros(&mut push_bits, 21);
+        push_bits(0, 2);
+        write_zeros(&mut push_bits, 5);
+
+        // Canonical codes in main_tbl: 256->0(1b), 0->100(3b), 260->101(3b), 269->110(3b), 297->111(3b)
+        push_bits(0b100, 3); // literal 0x00
+        push_bits(0b100, 3); // literal 0x00
+        push_bits(0b111, 3); // sym 297 (len = 224 + 3 + extra5)
+        push_bits(30, 5); // len = 257
+        push_bits(0, 1); // dist_slot 0 -> dist = 1
+        for _ in 0..397 {
+            push_bits(0, 1); // sym 256 -> repeat (dist=1, len=257)
+        }
+        push_bits(0b101, 3); // sym 260 -> old_dist[(ptr - 4) & 3] == 1
+        push_bits(1, 1); // rep_tbl slot 22 -> base 96 + 2 = 98, 4 extra bits
+        push_bits(14, 4); // total len = 112 -> 2 + 398*257 + 112 = 102,400
+
+        let mut payload = Vec::new();
+        for chunk in bits.chunks(8) {
+            let mut b = 0u8;
+            for (i, &bit) in chunk.iter().enumerate() {
+                if bit {
+                    b |= 1 << (7 - i);
+                }
+            }
+            payload.push(b);
+        }
+
+        let decoded = decompress_rar20_stream(&payload, 102_400).unwrap();
+        assert_eq!(decoded.len(), 102_400);
+        assert!(decoded.iter().all(|&b| b == 0));
     }
-    Ok(())
+
+    #[test]
+    fn test_rar29_streaming_roundtrip_large_crossing_window_flush() {
+        // Larger than 2x 64 KiB flush threshold to exercise circular window streaming flush
+        let data: Vec<u8> = (0..5000u32)
+            .flat_map(|i| format!("Row {i:05}: Streaming RAR29 circular sliding window test!\n").into_bytes())
+            .collect();
+        let compressed = compress_rar29_stream(&data);
+        let mut dec = Rar29Decoder::new();
+        let mut out = Vec::new();
+        let produced = dec
+            .decode_to_writer(Cursor::new(&compressed), data.len() as u64, false, &mut out)
+            .unwrap();
+        assert_eq!(produced as usize, data.len());
+        assert_eq!(out, data);
+    }
 }
