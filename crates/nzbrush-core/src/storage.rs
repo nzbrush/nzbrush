@@ -3,7 +3,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{IoSlice, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -113,6 +113,17 @@ impl RangeSet {
         self.intervals.get(&0).copied().unwrap_or(0)
     }
 
+    /// If `pos` lies inside or at the start of a covered interval `[s, e)`, returns `e`;
+    /// otherwise returns `pos`.
+    pub fn advance_over_covered(&self, pos: u64) -> u64 {
+        if let Some((&s, &e)) = self.intervals.range(..=pos).next_back() {
+            if s <= pos && e > pos {
+                return e;
+            }
+        }
+        pos
+    }
+
     pub fn missing_ranges(&self, total_size: u64) -> Vec<ByteRange> {
         let mut missing = Vec::new();
         let mut cursor = 0u64;
@@ -211,7 +222,7 @@ impl StorageMetrics {
     }
 }
 
-/// File assembly writer supporting Direct Write (sparse positional writes with contiguous coalescing)
+/// File assembly writer supporting Direct Write (sparse positional writes with vectored I/O)
 /// and Article Cache with memory cap & backpressure.
 pub struct FileAssembler {
     path: PathBuf,
@@ -219,6 +230,8 @@ pub struct FileAssembler {
     cache_limit_bytes: usize,
     total_size: Option<u64>,
     declared_file_crc32: Option<u32>,
+    /// Persistent open file handle (opened lazily without truncating existing data).
+    open_file: Option<File>,
     /// Buffered chunks awaiting flush: offset -> data bytes.
     pending_cache: BTreeMap<u64, Vec<u8>>,
     cached_bytes: usize,
@@ -248,6 +261,7 @@ impl FileAssembler {
             cache_limit_bytes: cache_limit_bytes.max(4096),
             total_size: None,
             declared_file_crc32: None,
+            open_file: None,
             pending_cache: BTreeMap::new(),
             cached_bytes: 0,
             written_ranges: RangeSet::new(),
@@ -257,6 +271,65 @@ impl FileAssembler {
             fault: None,
             metrics,
         }
+    }
+
+    /// Open an existing partial file (preserving its contents) or create it lazily on first write.
+    pub fn open_or_create(
+        path: PathBuf,
+        direct_write: bool,
+        cache_limit_bytes: usize,
+        metrics: Arc<StorageMetrics>,
+    ) -> Self {
+        Self::new(path, direct_write, cache_limit_bytes, metrics)
+    }
+
+    /// Record a verified byte range `[offset, offset + len)` that already exists on disk.
+    pub fn record_existing_verified_range(&mut self, offset: u64, len: u64) {
+        if len == 0 {
+            return;
+        }
+        let end = offset.saturating_add(len);
+        self.written_ranges.insert(offset, end);
+        self.verified_ranges.insert(offset, end);
+        self.seq_cursor = self.written_ranges.contiguous_prefix();
+    }
+
+    /// Record multiple verified `(offset, len)` byte ranges that already exist on disk.
+    pub fn mark_preexisting_ranges(&mut self, ranges: &[(u64, u64)]) {
+        for &(offset, len) in ranges {
+            self.record_existing_verified_range(offset, len);
+        }
+    }
+
+    /// Set expected file metadata (useful when resuming pre-existing partial files on disk).
+    pub fn set_expected_meta(
+        &mut self,
+        total_size: Option<u64>,
+        declared_file_crc32: Option<u32>,
+    ) {
+        if let Some(sz) = total_size {
+            self.total_size = Some(sz);
+        }
+        if let Some(crc) = declared_file_crc32 {
+            self.declared_file_crc32 = Some(crc);
+        }
+    }
+
+    fn ensure_open_file(&mut self) -> Result<&mut File> {
+        if self.open_file.is_none() {
+            if let Some(parent) = self.path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let file = OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(&self.path)
+                .map_err(map_disk_err)?;
+            self.open_file = Some(file);
+        }
+        Ok(self.open_file.as_mut().unwrap())
     }
 
     pub fn set_fault(&mut self, fault: Option<StorageFault>) {
@@ -357,9 +430,67 @@ impl FileAssembler {
         Ok(true)
     }
 
-    /// Flush cached ranges to disk, coalescing contiguous chunks into single write syscalls.
+    /// Flush cached ranges to disk using vectored writes for contiguous runs without
+    /// allocating merged multi-megabyte buffers.
     pub fn flush_available(&mut self) -> Result<()> {
         if self.pending_cache.is_empty() {
+            return Ok(());
+        }
+
+        let keys_to_flush: Vec<u64> = if self.direct_write {
+            self.pending_cache.keys().copied().collect()
+        } else {
+            // In sequential mode, advance across already-written ranges so prior spills never
+            // stall sequential flushing. If cache pressure remains at or above the limit, spill all.
+            self.seq_cursor = self.written_ranges.contiguous_prefix();
+            let mut seq_keys = Vec::new();
+            let mut seq_bytes = 0usize;
+            let mut cursor = self.written_ranges.advance_over_covered(self.seq_cursor);
+            for (&off, buf) in &self.pending_cache {
+                if off < cursor {
+                    seq_keys.push(off);
+                    seq_bytes += buf.len();
+                    let end = off + buf.len() as u64;
+                    if end > cursor {
+                        cursor = self.written_ranges.advance_over_covered(end);
+                    }
+                } else if off == cursor {
+                    seq_keys.push(off);
+                    seq_bytes += buf.len();
+                    cursor = self.written_ranges.advance_over_covered(off + buf.len() as u64);
+                } else {
+                    break;
+                }
+            }
+            if self.cached_bytes >= self.cache_limit_bytes
+                && (seq_keys.is_empty()
+                    || self.cached_bytes.saturating_sub(seq_bytes) >= self.cache_limit_bytes)
+            {
+                self.pending_cache.keys().copied().collect()
+            } else {
+                seq_keys
+            }
+        };
+
+        if keys_to_flush.is_empty() {
+            return Ok(());
+        }
+
+        self.flush_keys(keys_to_flush)
+    }
+
+    /// Flush every entry remaining in `pending_cache` to disk regardless of `direct_write`
+    /// or `seq_cursor`, updating `written_ranges` and `seq_cursor` and draining the cache.
+    pub fn flush_all(&mut self) -> Result<()> {
+        if self.pending_cache.is_empty() {
+            return Ok(());
+        }
+        let keys_to_flush: Vec<u64> = self.pending_cache.keys().copied().collect();
+        self.flush_keys(keys_to_flush)
+    }
+
+    fn flush_keys(&mut self, keys_to_flush: Vec<u64>) -> Result<()> {
+        if keys_to_flush.is_empty() {
             return Ok(());
         }
 
@@ -377,81 +508,82 @@ impl FileAssembler {
             }
         }
 
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
+        // Ensure persistent file handle is open before draining pending_cache.
+        self.ensure_open_file()?;
+
+        // Group contiguous segments into vectored runs without copying or growing a large Vec.
+        struct FlushRun {
+            start: u64,
+            end: u64,
+            segs: Vec<(u64, Vec<u8>)>,
         }
-
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&self.path)
-            .map_err(map_disk_err)?;
-
-        // Coalesce contiguous runs from pending_cache
-        let mut runs: Vec<(u64, Vec<u8>)> = Vec::new();
-        let keys_to_flush: Vec<u64> = if self.direct_write {
-            self.pending_cache.keys().copied().collect()
-        } else {
-            // In sequential mode, flush contiguous chunks starting at seq_cursor;
-            // if cache is full, fall back to flushing all available chunks at offset.
-            let mut seq_keys = Vec::new();
-            let mut cursor = self.seq_cursor;
-            for (&off, buf) in &self.pending_cache {
-                if off == cursor {
-                    seq_keys.push(off);
-                    cursor += buf.len() as u64;
-                } else if off > cursor {
-                    break;
-                }
-            }
-            if seq_keys.is_empty() && self.cached_bytes >= self.cache_limit_bytes {
-                self.pending_cache.keys().copied().collect()
-            } else {
-                seq_keys
-            }
-        };
-
-        if keys_to_flush.is_empty() {
-            return Ok(());
-        }
-
-        let mut flushed_bytes = 0usize;
+        let mut runs: Vec<FlushRun> = Vec::new();
         for off in keys_to_flush {
             if let Some(buf) = self.pending_cache.remove(&off) {
-                flushed_bytes += buf.len();
-                if let Some((last_off, last_buf)) = runs.last_mut() {
-                    if *last_off + last_buf.len() as u64 == off {
-                        last_buf.extend_from_slice(&buf);
+                let end = off + buf.len() as u64;
+                if let Some(last) = runs.last_mut() {
+                    if last.end == off {
+                        last.end = end;
+                        last.segs.push((off, buf));
                         continue;
                     }
                 }
-                runs.push((off, buf));
+                runs.push(FlushRun {
+                    start: off,
+                    end,
+                    segs: vec![(off, buf)],
+                });
             }
         }
 
-        for (off, buf) in runs {
-            let write_res = (|| -> std::io::Result<()> {
-                file.seek(SeekFrom::Start(off))?;
-                file.write_all(&buf)?;
-                Ok(())
-            })();
+        let mut flushed_bytes = 0usize;
+        let mut run_iter = runs.into_iter();
+        while let Some(FlushRun {
+            start: run_start,
+            end: run_end,
+            segs: run_segs,
+        }) = run_iter.next()
+        {
+            let run_bytes = (run_end - run_start) as usize;
+            let write_res = {
+                let file = self.open_file.as_mut().unwrap();
+                (|| -> std::io::Result<()> {
+                    file.seek(SeekFrom::Start(run_start))?;
+                    if run_segs.len() == 1 {
+                        file.write_all(&run_segs[0].1)?;
+                    } else {
+                        write_all_vectored(file, &run_segs)?;
+                    }
+                    Ok(())
+                })()
+            };
 
             if let Err(e) = write_res {
-                // Restore unflushed data into cache so caller can retry after disk space returns
-                self.pending_cache.insert(off, buf);
+                // Restore this failed run and any remaining unattempted runs so callers can retry.
+                for (seg_off, buf) in run_segs {
+                    self.pending_cache.insert(seg_off, buf);
+                }
+                for rem in run_iter {
+                    for (seg_off, buf) in rem.segs {
+                        self.pending_cache.insert(seg_off, buf);
+                    }
+                }
+                if flushed_bytes > 0 {
+                    self.seq_cursor = self.written_ranges.contiguous_prefix();
+                    self.cached_bytes = self.cached_bytes.saturating_sub(flushed_bytes);
+                    self.metrics.record_cache_sub(flushed_bytes);
+                }
                 return Err(map_disk_err(e));
             }
 
-            let end = off + buf.len() as u64;
-            self.written_ranges.insert(off, end);
-            if !self.direct_write && off == self.seq_cursor {
-                self.seq_cursor = end;
-            }
-            self.metrics.record_write(buf.len() as u64);
+            self.written_ranges.insert(run_start, run_end);
+            self.metrics.record_write(run_bytes as u64);
+            flushed_bytes += run_bytes;
+            // Drop each individual segment buffer immediately after writing.
+            drop(run_segs);
         }
 
+        self.seq_cursor = self.written_ranges.contiguous_prefix();
         self.cached_bytes = self.cached_bytes.saturating_sub(flushed_bytes);
         self.metrics.record_cache_sub(flushed_bytes);
         self.metrics.cache_flushes.fetch_add(1, Ordering::Relaxed);
@@ -462,13 +594,15 @@ impl FileAssembler {
             ));
         }
 
-        file.flush().map_err(map_disk_err)?;
+        if let Some(file) = self.open_file.as_mut() {
+            file.flush().map_err(map_disk_err)?;
+        }
         Ok(())
     }
 
     /// Flush everything and verify complete coverage and optional whole-file CRC32.
     pub fn finalize(&mut self) -> Result<FileFinalizeReport> {
-        self.flush_available()?;
+        self.flush_all()?;
 
         let total_size = self
             .total_size
@@ -483,12 +617,16 @@ impl FileAssembler {
             )));
         }
 
-        // Ensure exact file length on disk
-        let file = OpenOptions::new().read(true).write(true).open(&self.path)?;
-        let actual_len = file.metadata()?.len();
-        if actual_len != total_size {
-            file.set_len(total_size)?;
+        // Ensure exact file length on disk and release persistent file handle cleanly
+        {
+            let file = self.ensure_open_file()?;
+            let actual_len = file.metadata()?.len();
+            if actual_len != total_size {
+                file.set_len(total_size)?;
+            }
+            file.flush()?;
         }
+        self.open_file = None;
 
         // Verify whole-file CRC32 if declared in yEnc — combine per-segment CRC32s mathematically
         // with ZERO disk re-read whenever verified segments partition [0, total_size) cleanly!
@@ -526,6 +664,7 @@ impl FileAssembler {
         declared_crc32: Option<u32>,
         persisted_segments: Vec<VerifiedSegmentRecord>,
     ) -> Result<ReconcileReport> {
+        self.open_file = None;
         self.total_size = total_size;
         self.declared_file_crc32 = declared_crc32;
         self.written_ranges = RangeSet::new();
@@ -547,6 +686,7 @@ impl FileAssembler {
 
         let mut file = File::open(&self.path)?;
         let file_len = file.metadata()?.len();
+        let mut buf = Vec::new();
 
         for seg in persisted_segments {
             let end = seg.offset.saturating_add(seg.len);
@@ -554,13 +694,18 @@ impl FileAssembler {
                 invalidated.push(seg.seg_number);
                 continue;
             }
-            let mut buf = vec![0u8; seg.len as usize];
-            if file.seek(SeekFrom::Start(seg.offset)).is_err() || file.read_exact(&mut buf).is_err() {
+            let seg_len = seg.len as usize;
+            if buf.len() < seg_len {
+                buf.resize(seg_len, 0);
+            }
+            if file.seek(SeekFrom::Start(seg.offset)).is_err()
+                || file.read_exact(&mut buf[..seg_len]).is_err()
+            {
                 invalidated.push(seg.seg_number);
                 continue;
             }
             self.metrics.record_read(seg.len);
-            let actual_crc = crc32fast::hash(&buf);
+            let actual_crc = crc32fast::hash(&buf[..seg_len]);
             if actual_crc != seg.crc32 {
                 invalidated.push(seg.seg_number);
                 continue;
@@ -700,6 +845,56 @@ pub fn compute_file_crc32(path: &Path, metrics: &StorageMetrics) -> Result<u32> 
     Ok(hasher.finalize())
 }
 
+fn write_all_vectored(file: &mut File, segs: &[(u64, Vec<u8>)]) -> std::io::Result<()> {
+    const MAX_IOV: usize = 64;
+    let mut idx = 0usize;
+    let mut seg_off = 0usize;
+
+    while idx < segs.len() {
+        let mut iovs = [IoSlice::new(&[]); MAX_IOV];
+        let mut count = 0usize;
+        let mut cur = idx;
+        while cur < segs.len() && count < MAX_IOV {
+            let data = segs[cur].1.as_slice();
+            let slice = if cur == idx { &data[seg_off..] } else { data };
+            if !slice.is_empty() {
+                iovs[count] = IoSlice::new(slice);
+                count += 1;
+            }
+            cur += 1;
+        }
+        if count == 0 {
+            break;
+        }
+
+        let mut written = match file.write_vectored(&iovs[..count]) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write whole vectored buffer",
+                ));
+            }
+            Ok(n) => n,
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+
+        while written > 0 && idx < segs.len() {
+            let rem = segs[idx].1.len() - seg_off;
+            if written >= rem {
+                written -= rem;
+                idx += 1;
+                seg_off = 0;
+            } else {
+                seg_off += written;
+                written = 0;
+            }
+        }
+    }
+
+    Ok(())
+}
+
 fn map_disk_err(e: std::io::Error) -> NzbError {
     // Check ENOSPC (28 on Linux/macOS) or StorageFull
     if e.kind() == std::io::ErrorKind::StorageFull || e.raw_os_error() == Some(28) {
@@ -796,6 +991,128 @@ mod tests {
 
         let fin = asm2.finalize().unwrap();
         assert_eq!(fin.total_size, 2048);
+        assert_eq!(std::fs::read(&path).unwrap(), payload);
+    }
+
+    #[test]
+    fn test_sequential_mode_out_of_order_spill_and_finalize() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("ooo_seq.bin");
+        let metrics = Arc::new(StorageMetrics::default());
+
+        // 120 segments of 1024 bytes = 120 KiB total, with a 16 KiB cache limit so multiple spills occur.
+        let seg_size = 1024usize;
+        let num_segs = 120usize;
+        let total = (seg_size * num_segs) as u64;
+        let payload: Vec<u8> = (0..(seg_size * num_segs))
+            .map(|i| ((i * 73 + 19) % 256) as u8)
+            .collect();
+        let whole_crc = crc32fast::hash(&payload);
+
+        let mut asm = FileAssembler::new(path.clone(), false, 16 * 1024, metrics.clone());
+
+        // Deliver segments 1..119 first while holding back segment 0, forcing multiple cache spills,
+        // then deliver segment 0, then deliver segments 100..120 out of order.
+        for idx in 1..100 {
+            let off = (idx * seg_size) as u64;
+            let chunk = payload[idx * seg_size..(idx + 1) * seg_size].to_vec();
+            let crc = crc32fast::hash(&chunk);
+            assert!(asm
+                .write_segment((idx + 1) as u32, off, chunk, crc, total, None)
+                .unwrap());
+        }
+
+        // Now deliver segment 0 (bridging the spilled range 1..100)
+        let seg0 = payload[0..seg_size].to_vec();
+        assert!(asm
+            .write_segment(1, 0, seg0.clone(), crc32fast::hash(&seg0), total, None)
+            .unwrap());
+
+        // Deliver remaining segments 100..120 in reverse order so tail sits in cache until finalize
+        for idx in (100..num_segs).rev() {
+            let off = (idx * seg_size) as u64;
+            let chunk = payload[idx * seg_size..(idx + 1) * seg_size].to_vec();
+            let crc = crc32fast::hash(&chunk);
+            let fcrc = if idx + 1 == num_segs {
+                Some(whole_crc)
+            } else {
+                None
+            };
+            assert!(asm
+                .write_segment((idx + 1) as u32, off, chunk, crc, total, fcrc)
+                .unwrap());
+        }
+
+        let fin = asm.finalize().unwrap();
+        assert_eq!(fin.total_size, total);
+        assert_eq!(fin.computed_crc32, Some(whole_crc));
+        assert_eq!(asm.cached_bytes(), 0);
+        assert_eq!(std::fs::read(&path).unwrap(), payload);
+    }
+
+    #[test]
+    fn test_vectored_flush_over_64_contiguous_segments() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("vectored.bin");
+        let metrics = Arc::new(StorageMetrics::default());
+
+        // 80 contiguous 1 KiB segments (exceeds MAX_IOV = 64) buffered in a 128 KiB cache
+        let seg_size = 1024usize;
+        let num_segs = 80usize;
+        let total = (seg_size * num_segs) as u64;
+        let payload: Vec<u8> = (0..(seg_size * num_segs))
+            .map(|i| ((i * 29 + 7) % 256) as u8)
+            .collect();
+        let whole_crc = crc32fast::hash(&payload);
+
+        let mut asm = FileAssembler::new(path.clone(), true, 128 * 1024, metrics.clone());
+        for idx in 0..num_segs {
+            let off = (idx * seg_size) as u64;
+            let chunk = payload[idx * seg_size..(idx + 1) * seg_size].to_vec();
+            let crc = crc32fast::hash(&chunk);
+            let fcrc = if idx + 1 == num_segs {
+                Some(whole_crc)
+            } else {
+                None
+            };
+            assert!(asm
+                .write_segment((idx + 1) as u32, off, chunk, crc, total, fcrc)
+                .unwrap());
+        }
+        assert_eq!(asm.cached_bytes(), seg_size * num_segs);
+
+        let fin = asm.finalize().unwrap();
+        assert_eq!(fin.total_size, total);
+        assert_eq!(fin.computed_crc32, Some(whole_crc));
+        assert_eq!(asm.cached_bytes(), 0);
+        assert_eq!(std::fs::read(&path).unwrap(), payload);
+    }
+
+    #[test]
+    fn test_preexisting_partial_file_preserved_and_resumed() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("partial.bin");
+        let metrics = Arc::new(StorageMetrics::default());
+
+        let payload: Vec<u8> = (0..4096).map(|i| ((i * 41 + 3) % 256) as u8).collect();
+        let whole_crc = crc32fast::hash(&payload);
+
+        // Pre-populate first 2048 bytes on disk as if from an earlier partial download
+        std::fs::write(&path, &payload[..2048]).unwrap();
+
+        let mut asm = FileAssembler::open_or_create(path.clone(), false, 4096, metrics.clone());
+        asm.set_expected_meta(Some(4096), Some(whole_crc));
+        asm.mark_preexisting_ranges(&[(0, 2048)]);
+
+        // Write the remaining second half
+        let tail = payload[2048..4096].to_vec();
+        assert!(asm
+            .write_segment(2, 2048, tail.clone(), crc32fast::hash(&tail), 4096, Some(whole_crc))
+            .unwrap());
+
+        let fin = asm.finalize().unwrap();
+        assert_eq!(fin.total_size, 4096);
+        assert_eq!(fin.computed_crc32, Some(whole_crc));
         assert_eq!(std::fs::read(&path).unwrap(), payload);
     }
 }

@@ -32,12 +32,12 @@ pub struct YencFrame {
 /// Decode a yEnc-encoded article body (already dot-unstuffed from NNTP).
 /// Operates strictly on bytes to remain safe for arbitrary binary data and non-UTF8 filenames.
 pub fn decode_yenc(raw: &[u8]) -> Result<YencFrame> {
-    let mut lines = split_lines(raw).peekable();
+    let mut pos = 0usize;
     let mut warnings = Vec::new();
 
     // Locate `=ybegin `
     let begin_line = loop {
-        match lines.next() {
+        match next_line(raw, &mut pos) {
             Some(line) if line.starts_with(b"=ybegin ") => break line,
             Some(_) => continue,
             None => return Err(NzbError::Integrity("Missing =ybegin header".into())),
@@ -50,48 +50,48 @@ pub fn decode_yenc(raw: &[u8]) -> Result<YencFrame> {
     let mut offset: u64 = 0;
     let mut ypart_len: Option<u64> = None;
     if part.is_some() {
-        if let Some(&next_line) = lines.peek() {
-            if next_line.starts_with(b"=ypart ") {
-                let p_line = lines.next().unwrap();
-                let (begin_1based, end_1based) = parse_ypart(p_line)?;
-                if begin_1based == 0 || end_1based < begin_1based {
-                    return Err(NzbError::Integrity(format!(
-                        "Invalid =ypart range begin={begin_1based} end={end_1based}"
-                    )));
-                }
-                if end_1based > total_size {
-                    return Err(NzbError::Integrity(format!(
-                        "=ypart end ({end_1based}) exceeds =ybegin size ({total_size})"
-                    )));
-                }
-                offset = begin_1based - 1;
-                ypart_len = Some(end_1based - begin_1based + 1);
-            } else {
-                return Err(NzbError::Integrity(
-                    "Multipart =ybegin missing =ypart header".into(),
-                ));
-            }
-        } else {
+        let Some(next) = next_line(raw, &mut pos) else {
             return Err(NzbError::Integrity(
                 "Truncated yEnc stream after =ybegin".into(),
             ));
+        };
+        if !next.starts_with(b"=ypart ") {
+            return Err(NzbError::Integrity(
+                "Multipart =ybegin missing =ypart header".into(),
+            ));
         }
+        let (begin_1based, end_1based) = parse_ypart(next)?;
+        if begin_1based == 0 || end_1based < begin_1based {
+            return Err(NzbError::Integrity(format!(
+                "Invalid =ypart range begin={begin_1based} end={end_1based}"
+            )));
+        }
+        if end_1based > total_size {
+            return Err(NzbError::Integrity(format!(
+                "=ypart end ({end_1based}) exceeds =ybegin size ({total_size})"
+            )));
+        }
+        offset = begin_1based - 1;
+        ypart_len = Some(end_1based - begin_1based + 1);
     }
 
-    let capacity = ypart_len.unwrap_or(total_size).min(32 * 1024 * 1024) as usize;
-    let mut data = Vec::with_capacity(capacity);
-    let mut end_line: Option<&[u8]> = None;
-
-    for line in lines {
-        if line.starts_with(b"=yend ") {
-            end_line = Some(line);
-            break;
-        }
-        decode_yenc_line(line, &mut data)?;
+    if pos > raw.len() {
+        return Err(NzbError::Integrity(
+            "Truncated yEnc article: missing =yend trailer".into(),
+        ));
     }
 
-    let end_line = end_line
-        .ok_or_else(|| NzbError::Integrity("Truncated yEnc article: missing =yend trailer".into()))?;
+    let expected_len = ypart_len.unwrap_or(total_size);
+    // Decoded payload cannot exceed raw input length; reserve +16 bytes of slack for SIMD stores.
+    let initial_cap = expected_len
+        .min(raw.len() as u64)
+        .min(32 * 1024 * 1024) as usize;
+    let mut data = Vec::with_capacity(initial_cap.saturating_add(16));
+
+    let body = &raw[pos..];
+    let end_line = decode_yenc_body_fast(body, &mut data)?.ok_or_else(|| {
+        NzbError::Integrity("Truncated yEnc article: missing =yend trailer".into())
+    })?;
 
     let (yend_size, yend_part, pcrc32, crc32) = parse_yend(end_line)?;
 
@@ -136,7 +136,6 @@ pub fn decode_yenc(raw: &[u8]) -> Result<YencFrame> {
     }
 
     let name = String::from_utf8_lossy(&raw_name).into_owned();
-    let expected_len = ypart_len.unwrap_or(total_size);
 
     Ok(YencFrame {
         name,
@@ -155,26 +154,295 @@ pub fn decode_yenc(raw: &[u8]) -> Result<YencFrame> {
 }
 
 #[inline]
-fn decode_yenc_line(line: &[u8], out: &mut Vec<u8>) -> Result<()> {
-    let mut i = 0;
-    let len = line.len();
-    while i < len {
-        let b = line[i];
-        if b == b'=' {
-            i += 1;
-            if i >= len {
-                return Err(NzbError::Integrity(
-                    "Dangling yEnc escape character '=' at end of line".into(),
-                ));
-            }
-            let escaped = line[i];
-            out.push(escaped.wrapping_sub(64).wrapping_sub(42));
-        } else {
-            out.push(b.wrapping_sub(42));
-        }
-        i += 1;
+fn next_line<'a>(raw: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
+    if *pos > raw.len() {
+        return None;
     }
-    Ok(())
+    let rem = &raw[*pos..];
+    match rem.iter().position(|&b| b == b'\n') {
+        Some(nl) => {
+            let line = rem[..nl].strip_suffix(b"\r").unwrap_or(&rem[..nl]);
+            *pos += nl + 1;
+            Some(line)
+        }
+        None => {
+            let line = rem.strip_suffix(b"\r").unwrap_or(rem);
+            *pos = raw.len() + 1;
+            Some(line)
+        }
+    }
+}
+
+#[inline]
+fn extract_line_at(body: &[u8], start: usize) -> &[u8] {
+    let rem = &body[start..];
+    match rem.iter().position(|&b| b == b'\n') {
+        Some(nl) => rem[..nl].strip_suffix(b"\r").unwrap_or(&rem[..nl]),
+        None => rem.strip_suffix(b"\r").unwrap_or(rem),
+    }
+}
+
+#[inline]
+fn decode_yenc_body_fast<'a>(body: &'a [u8], out: &mut Vec<u8>) -> Result<Option<&'a [u8]>> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is a mandatory baseline architectural feature on aarch64.
+        unsafe { decode_yenc_body_neon(body, out) }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        decode_yenc_body_swar(body, out)
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn decode_yenc_body_neon<'a>(
+    body: &'a [u8],
+    out: &mut Vec<u8>,
+) -> Result<Option<&'a [u8]>> {
+    use std::arch::aarch64::*;
+
+    let body_len = body.len();
+    let mut i = 0usize;
+
+    if body.starts_with(b"=yend ") {
+        return Ok(Some(extract_line_at(body, 0)));
+    }
+
+    let v42 = vdupq_n_u8(42);
+    let v_eq = vdupq_n_u8(b'=');
+    let v_cr = vdupq_n_u8(b'\r');
+    let v_lf = vdupq_n_u8(b'\n');
+
+    let mut out_len = out.len();
+    let mut out_cap = out.capacity();
+    let src_ptr = body.as_ptr();
+    let mut dst_ptr = out.as_mut_ptr();
+
+    while i + 16 <= body_len {
+        if out_cap - out_len < 16 {
+            // SAFETY: out[..out_len] is fully initialized.
+            unsafe {
+                out.set_len(out_len);
+            }
+            out.reserve((body_len - i).max(16));
+            out_cap = out.capacity();
+            dst_ptr = out.as_mut_ptr();
+        }
+
+        // SAFETY: i + 16 <= body_len and out_len + 16 <= out_cap.
+        unsafe {
+            let v = vld1q_u8(src_ptr.add(i));
+            let decoded = vsubq_u8(v, v42);
+            let m_eq = vceqq_u8(v, v_eq);
+            let m_cr = vceqq_u8(v, v_cr);
+            let m_lf = vceqq_u8(v, v_lf);
+            let m_any = vorrq_u8(m_eq, vorrq_u8(m_cr, m_lf));
+            let narrowed = vshrn_n_u16(vreinterpretq_u16_u8(m_any), 4);
+            let mask: u64 = vget_lane_u64(vreinterpret_u64_u8(narrowed), 0);
+
+            vst1q_u8(dst_ptr.add(out_len), decoded);
+
+            if mask == 0 {
+                i += 16;
+                out_len += 16;
+                continue;
+            }
+
+            let first = (mask.trailing_zeros() / 4) as usize;
+            i += first;
+            out_len += first;
+
+            // `first <= 15`, so `out_len < out_cap` still holds for writing 1 byte.
+            match *src_ptr.add(i) {
+                b'=' => {
+                    if i + 1 >= body_len {
+                        out.set_len(out_len);
+                        return Err(NzbError::Integrity(
+                            "Dangling yEnc escape character '=' at end of line".into(),
+                        ));
+                    }
+                    let next = *src_ptr.add(i + 1);
+                    if next == b'\n'
+                        || (next == b'\r' && (i + 2 >= body_len || *src_ptr.add(i + 2) == b'\n'))
+                    {
+                        out.set_len(out_len);
+                        return Err(NzbError::Integrity(
+                            "Dangling yEnc escape character '=' at end of line".into(),
+                        ));
+                    }
+                    *dst_ptr.add(out_len) = next.wrapping_sub(106);
+                    out_len += 1;
+                    i += 2;
+                }
+                b'\r' => {
+                    if i + 1 < body_len && *src_ptr.add(i + 1) == b'\n' {
+                        i += 2;
+                        if body[i..].starts_with(b"=yend ") {
+                            out.set_len(out_len);
+                            return Ok(Some(extract_line_at(body, i)));
+                        }
+                    } else if i + 1 >= body_len {
+                        i += 1;
+                    } else {
+                        *dst_ptr.add(out_len) = b'\r'.wrapping_sub(42);
+                        out_len += 1;
+                        i += 1;
+                    }
+                }
+                b'\n' => {
+                    i += 1;
+                    if body[i..].starts_with(b"=yend ") {
+                        out.set_len(out_len);
+                        return Ok(Some(extract_line_at(body, i)));
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    // SAFETY: out[..out_len] is fully initialized.
+    unsafe {
+        out.set_len(out_len);
+    }
+
+    decode_yenc_body_scalar_tail(body, i, out)
+}
+
+#[inline(always)]
+fn has_byte_le(word: u64, byte: u8) -> u64 {
+    let x = word ^ u64::from_le_bytes([byte; 8]);
+    x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080
+}
+
+#[inline(always)]
+fn sub42_le(word: u64) -> u64 {
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const C42: u64 = 0x2a2a_2a2a_2a2a_2a2a;
+    ((word | HI).wrapping_sub(C42)) ^ (!word & HI)
+}
+
+#[allow(dead_code)]
+fn decode_yenc_body_swar<'a>(body: &'a [u8], out: &mut Vec<u8>) -> Result<Option<&'a [u8]>> {
+    let body_len = body.len();
+    let mut i = 0usize;
+
+    if body.starts_with(b"=yend ") {
+        return Ok(Some(extract_line_at(body, 0)));
+    }
+
+    while i + 8 <= body_len {
+        let word = u64::from_le_bytes(body[i..i + 8].try_into().unwrap());
+        let mask = has_byte_le(word, b'=') | has_byte_le(word, b'\r') | has_byte_le(word, b'\n');
+        let decoded = sub42_le(word).to_le_bytes();
+
+        if mask == 0 {
+            out.extend_from_slice(&decoded);
+            i += 8;
+            continue;
+        }
+
+        let first = (mask.trailing_zeros() / 8) as usize;
+        out.extend_from_slice(&decoded[..first]);
+        i += first;
+
+        match body[i] {
+            b'=' => {
+                if i + 1 >= body_len {
+                    return Err(NzbError::Integrity(
+                        "Dangling yEnc escape character '=' at end of line".into(),
+                    ));
+                }
+                let next = body[i + 1];
+                if next == b'\n'
+                    || (next == b'\r' && (i + 2 >= body_len || body[i + 2] == b'\n'))
+                {
+                    return Err(NzbError::Integrity(
+                        "Dangling yEnc escape character '=' at end of line".into(),
+                    ));
+                }
+                out.push(next.wrapping_sub(106));
+                i += 2;
+            }
+            b'\r' => {
+                if i + 1 < body_len && body[i + 1] == b'\n' {
+                    i += 2;
+                    if body[i..].starts_with(b"=yend ") {
+                        return Ok(Some(extract_line_at(body, i)));
+                    }
+                } else if i + 1 >= body_len {
+                    i += 1;
+                } else {
+                    out.push(b'\r'.wrapping_sub(42));
+                    i += 1;
+                }
+            }
+            b'\n' => {
+                i += 1;
+                if body[i..].starts_with(b"=yend ") {
+                    return Ok(Some(extract_line_at(body, i)));
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    decode_yenc_body_scalar_tail(body, i, out)
+}
+
+fn decode_yenc_body_scalar_tail<'a>(
+    body: &'a [u8],
+    mut i: usize,
+    out: &mut Vec<u8>,
+) -> Result<Option<&'a [u8]>> {
+    let body_len = body.len();
+    while i < body_len {
+        match body[i] {
+            b'=' => {
+                if i + 1 >= body_len {
+                    return Err(NzbError::Integrity(
+                        "Dangling yEnc escape character '=' at end of line".into(),
+                    ));
+                }
+                let next = body[i + 1];
+                if next == b'\n'
+                    || (next == b'\r' && (i + 2 >= body_len || body[i + 2] == b'\n'))
+                {
+                    return Err(NzbError::Integrity(
+                        "Dangling yEnc escape character '=' at end of line".into(),
+                    ));
+                }
+                out.push(next.wrapping_sub(106));
+                i += 2;
+            }
+            b'\r' => {
+                if i + 1 < body_len && body[i + 1] == b'\n' {
+                    i += 2;
+                    if body[i..].starts_with(b"=yend ") {
+                        return Ok(Some(extract_line_at(body, i)));
+                    }
+                } else if i + 1 >= body_len {
+                    i += 1;
+                } else {
+                    out.push(b'\r'.wrapping_sub(42));
+                    i += 1;
+                }
+            }
+            b'\n' => {
+                i += 1;
+                if body[i..].starts_with(b"=yend ") {
+                    return Ok(Some(extract_line_at(body, i)));
+                }
+            }
+            b => {
+                out.push(b.wrapping_sub(42));
+                i += 1;
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Encode bytes into a yEnc article (without NNTP dot-stuffing).
@@ -260,11 +528,6 @@ fn encode_yenc_body(data: &[u8], line_len: usize, out: &mut Vec<u8>) {
     if col > 0 || data.is_empty() {
         out.extend_from_slice(b"\r\n");
     }
-}
-
-fn split_lines(raw: &[u8]) -> impl Iterator<Item = &[u8]> {
-    raw.split(|&b| b == b'\n')
-        .map(|l| l.strip_suffix(b"\r").unwrap_or(l))
 }
 
 type YBeginFields = (Option<u32>, Option<u32>, u64, Vec<u8>);
@@ -434,5 +697,100 @@ mod tests {
         let frame = decode_yenc(&raw).unwrap();
         assert_eq!(frame.data, body);
         assert_eq!(frame.raw_name, b"bad\xff\xfe.bin");
+    }
+
+    fn reference_decode_body_scalar(body: &[u8]) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+        let mut out = Vec::new();
+        for line in body
+            .split(|&b| b == b'\n')
+            .map(|l| l.strip_suffix(b"\r").unwrap_or(l))
+        {
+            if line.starts_with(b"=yend ") {
+                return Ok((out, Some(line.to_vec())));
+            }
+            let mut i = 0;
+            while i < line.len() {
+                let b = line[i];
+                if b == b'=' {
+                    i += 1;
+                    if i >= line.len() {
+                        return Err(NzbError::Integrity(
+                            "Dangling yEnc escape character '=' at end of line".into(),
+                        ));
+                    }
+                    out.push(line[i].wrapping_sub(64).wrapping_sub(42));
+                } else {
+                    out.push(b.wrapping_sub(42));
+                }
+                i += 1;
+            }
+        }
+        Ok((out, None))
+    }
+
+    #[test]
+    fn test_fast_neon_and_swar_match_scalar_edge_cases() {
+        // Test all 256 byte values across multiple line lengths and boundary alignments
+        let mut payload = Vec::with_capacity(4096);
+        for rep in 0..16u8 {
+            for b in 0u8..=255u8 {
+                payload.push(b.wrapping_add(rep));
+            }
+        }
+
+        for &line_len in &[16usize, 17, 31, 32, 33, 64, 128, 129] {
+            let enc = encode_yenc(&payload, "edge.bin", line_len, None);
+            let frame = decode_yenc(&enc).unwrap();
+            assert_eq!(frame.data, payload, "mismatch for line_len={line_len}");
+            assert_eq!(frame.actual_crc32, crc32fast::hash(&payload));
+
+            // Compare SWAR and fast paths directly against scalar reference on the raw body
+            let mut pos = 0;
+            let _ = next_line(&enc, &mut pos).unwrap();
+            let body = &enc[pos..];
+
+            let (ref_data, ref_end) = reference_decode_body_scalar(body).unwrap();
+            let mut swar_out = Vec::with_capacity(payload.len() + 16);
+            let swar_end = decode_yenc_body_swar(body, &mut swar_out).unwrap();
+            assert_eq!(swar_out, ref_data);
+            assert_eq!(swar_end.map(|s| s.to_vec()), ref_end);
+
+            let mut fast_out = Vec::with_capacity(payload.len() + 16);
+            let fast_end = decode_yenc_body_fast(body, &mut fast_out).unwrap();
+            assert_eq!(fast_out, ref_data);
+            assert_eq!(fast_end.map(|s| s.to_vec()), ref_end);
+        }
+
+        // Empty body (0 bytes), LF-only line endings, bare CR inside line, escapes at 15/16 boundaries
+        let special_bodies: &[&[u8]] = &[
+            b"=yend size=0\r\n",
+            b"=yend size=0\n",
+            b"0123456789abcde=J0123456789abcdef\n=yend size=32\n",
+            b"0123456789abcdef=J0123456789abcde\r\n=yend size=32\r\n",
+            b"abc\rdef\r\n=yend size=7\r\n",
+            b"0123456789abcd=\r\n=yend size=14\r\n",
+            b"0123456789abcdef=\n=yend size=16\n",
+        ];
+
+        for &b in special_bodies {
+            let ref_res = reference_decode_body_scalar(b);
+            let mut swar_out = Vec::new();
+            let swar_res = decode_yenc_body_swar(b, &mut swar_out)
+                .map(|e| (swar_out, e.map(|s| s.to_vec())));
+            let mut fast_out = Vec::new();
+            let fast_res = decode_yenc_body_fast(b, &mut fast_out)
+                .map(|e| (fast_out, e.map(|s| s.to_vec())));
+
+            match ref_res {
+                Ok(expected) => {
+                    assert_eq!(swar_res.unwrap(), expected);
+                    assert_eq!(fast_res.unwrap(), expected);
+                }
+                Err(_) => {
+                    assert!(swar_res.is_err());
+                    assert!(fast_res.is_err());
+                }
+            }
+        }
     }
 }
