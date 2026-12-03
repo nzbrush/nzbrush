@@ -1990,51 +1990,48 @@ impl NzbEngine {
                     .chunks(batch_size)
                     .map(|c| c.to_vec())
                     .collect::<Vec<_>>()
-                    .into_iter();
+                    .into_iter()
+                    .peekable();
 
                 let mut inflight = FuturesUnordered::new();
 
-                // Seed initial concurrent batches up to connection concurrency and inflight budget
-                while inflight.len() < max_conns_concurrency {
-                    let Some(seg_batch) = chunk_iter.next() else {
-                        break;
-                    };
-                    let permits = (seg_batch.len().max(1)).min(max_inflight) as u32;
-                    let inflight_permit = self
-                        .inflight_sem
-                        .clone()
-                        .acquire_many_owned(permits)
-                        .await
-                        .map_err(|_| NzbError::Storage("Inflight article limiter closed".into()))?;
-                    inflight.push(fetch_segment_batch(
-                        self.pool.clone(),
-                        seg_batch,
-                        group.clone(),
-                        job.post_date,
-                        inflight_permit,
-                    ));
-                }
-
-                while let Some((seg_batch, outcome)) = inflight.next().await {
-                    // Immediately replenish pipeline with next chunk if not cancelled
-                    if !self.cancelled_jobs.lock().contains(&job.nzo_id)
+                // Drive batches without ever blocking on `inflight_sem` while `inflight` is non-empty,
+                // because `FuturesUnordered` only polls futures (and releases their permits) during `.next().await`.
+                loop {
+                    while !self.cancelled_jobs.lock().contains(&job.nzo_id)
                         && inflight.len() < max_conns_concurrency
                     {
-                        if let Some(next_batch) = chunk_iter.next() {
-                            let permits = (next_batch.len().max(1)).min(max_inflight) as u32;
-                            if let Ok(inflight_permit) =
-                                self.inflight_sem.clone().acquire_many_owned(permits).await
-                            {
-                                inflight.push(fetch_segment_batch(
-                                    self.pool.clone(),
-                                    next_batch,
-                                    group.clone(),
-                                    job.post_date,
-                                    inflight_permit,
-                                ));
+                        let Some(next_len) = chunk_iter.peek().map(|b| b.len()) else {
+                            break;
+                        };
+                        let permits = (next_len.max(1)).min(max_inflight) as u32;
+                        let inflight_permit = if inflight.is_empty() {
+                            self.inflight_sem
+                                .clone()
+                                .acquire_many_owned(permits)
+                                .await
+                                .map_err(|_| {
+                                    NzbError::Storage("Inflight article limiter closed".into())
+                                })?
+                        } else {
+                            match self.inflight_sem.clone().try_acquire_many_owned(permits) {
+                                Ok(p) => p,
+                                Err(_) => break,
                             }
-                        }
+                        };
+                        let seg_batch = chunk_iter.next().unwrap();
+                        inflight.push(fetch_segment_batch(
+                            self.pool.clone(),
+                            seg_batch,
+                            group.clone(),
+                            job.post_date,
+                            inflight_permit,
+                        ));
                     }
+
+                    let Some((seg_batch, outcome)) = inflight.next().await else {
+                        break;
+                    };
 
                     if let Some(req_fail) = outcome.required_failure {
                         let _ = assembler.flush_available();
