@@ -8,7 +8,7 @@ use nzbrush_core::config::{
     NotificationChannelKind, PostProcessLevel, Priority, ServerConfig, TlsVerifyLevel, SECRET_MASK,
 };
 use nzbrush_core::error::NzbError;
-use nzbrush_core::state::{HistoryRecord, JobRecord, StageLogEntry};
+use nzbrush_core::state::{HistoryRecord, JobRecord, JobStatus, StageLogEntry};
 use nzbrush_engine::engine::{AddJobOptions, NzbEngine};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -127,6 +127,29 @@ pub async fn api_get_handler(
     .await
 }
 
+fn multipart_error_response(
+    engine: &NzbEngine,
+    params: &HashMap<String, String>,
+    err: impl std::fmt::Display,
+) -> Response {
+    let err_str = redact_urls_in_text(&err.to_string());
+    let msg = format!("Multipart upload error: {err_str}");
+    let _ = engine.store.record_warning("WARNING", &msg);
+    let output_fmt = params
+        .get("output")
+        .map(|s| s.as_str())
+        .unwrap_or("json");
+    format_api_response(
+        StatusCode::OK,
+        output_fmt,
+        json!({
+            "status": false,
+            "nzo_ids": [],
+            "error": msg,
+        }),
+    )
+}
+
 /// Unified POST `/api` handler supporting `multipart/form-data` uploads (`name` & `nzbfile`)
 /// and URL-encoded form submissions.
 pub async fn api_post_handler(
@@ -138,24 +161,39 @@ pub async fn api_post_handler(
 ) -> Response {
     let mut uploaded: Option<(String, Vec<u8>)> = None;
 
-    while let Ok(Some(field)) = multipart.next_field().await {
+    loop {
+        let field = match multipart.next_field().await {
+            Ok(Some(f)) => f,
+            Ok(None) => break,
+            Err(e) => return multipart_error_response(&engine, &params, e),
+        };
         let field_name = field.name().unwrap_or("").to_string();
         let file_name = field.file_name().map(String::from);
         let is_file_field = file_name.is_some()
             || field_name.eq_ignore_ascii_case("nzbfile")
             || (field_name.eq_ignore_ascii_case("name")
-                && params.get("mode").map(|m| m == "addfile" || m == "retry").unwrap_or(false));
+                && params
+                    .get("mode")
+                    .map(|m| m == "addfile" || m == "retry")
+                    .unwrap_or(false));
 
         if is_file_field {
-            if let Ok(bytes) = field.bytes().await {
-                if uploaded.is_none() || !bytes.is_empty() {
-                    let fname = file_name.unwrap_or_else(|| "upload.nzb".to_string());
-                    uploaded = Some((fname, bytes.to_vec()));
+            match field.bytes().await {
+                Ok(bytes) => {
+                    if uploaded.is_none() || !bytes.is_empty() {
+                        let fname = file_name.unwrap_or_else(|| "upload.nzb".to_string());
+                        uploaded = Some((fname, bytes.to_vec()));
+                    }
                 }
-                continue;
+                Err(e) => return multipart_error_response(&engine, &params, e),
             }
-        } else if let Ok(text) = field.text().await {
-            params.insert(field_name, text);
+        } else {
+            match field.text().await {
+                Ok(text) => {
+                    params.insert(field_name, text);
+                }
+                Err(e) => return multipart_error_response(&engine, &params, e),
+            }
         }
     }
 
@@ -819,15 +857,25 @@ async fn handle_queue(
     let limit: usize = params
         .get("limit")
         .and_then(|s| s.parse().ok())
-        .unwrap_or(usize::MAX);
+        .unwrap_or(0);
 
-    let paged: Vec<Value> = jobs
-        .iter()
-        .enumerate()
-        .skip(start)
-        .take(limit)
-        .map(|(idx, j)| job_to_queue_slot(idx, j, engine))
-        .collect();
+    let (effective_start, paged): (usize, Vec<Value>) = if limit > 0 {
+        let slice = jobs
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(limit)
+            .map(|(idx, j)| job_to_queue_slot(idx, j, engine))
+            .collect();
+        (start, slice)
+    } else {
+        let all = jobs
+            .iter()
+            .enumerate()
+            .map(|(idx, j)| job_to_queue_slot(idx, j, engine))
+            .collect();
+        (0, all)
+    };
 
     let cfg_snap = engine.config_snapshot();
     let diag = engine.diagnostics();
@@ -859,10 +907,10 @@ async fn handle_queue(
     } else {
         0
     };
-    let finish = if limit == usize::MAX {
+    let finish = if limit == 0 {
         0
     } else {
-        start + paged.len()
+        effective_start + paged.len()
     };
 
     (
@@ -901,8 +949,8 @@ async fn handle_queue(
                 "mbleft": format!("{:.2}", left_bytes as f64 / 1_048_576.0),
                 "noofslots": paged.len(),
                 "noofslots_total": total_slots,
-                "start": start,
-                "limit": if limit == usize::MAX { total_slots } else { limit },
+                "start": effective_start,
+                "limit": if limit == 0 { total_slots } else { limit },
                 "finish": finish,
                 "slots": paged,
             }
@@ -924,12 +972,16 @@ fn job_to_queue_slot(index: usize, j: &JobRecord, engine: &NzbEngine) -> Value {
     if j.duplicate_of.is_some() {
         labels.push("DUPLICATE".to_string());
     }
+    let status_label = match j.status {
+        JobStatus::Fetching => "Grabbing",
+        other => other.as_str(),
+    };
     json!({
         "index": index,
         "nzo_id": j.nzo_id,
         "unpackopts": j.pp_level.as_i32().to_string(),
         "filename": j.name,
-        "status": j.status.as_str(),
+        "status": status_label,
         "cat": j.category,
         "priority": j.priority.label(),
         "pp": j.pp_level.as_i32(),
@@ -1253,7 +1305,8 @@ fn handle_history(engine: &NzbEngine, params: &HashMap<String, String>) -> (Stat
         .unwrap_or(0);
     let limit: usize = params
         .get("limit")
-        .and_then(|s| s.parse().ok())
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&l| l > 0)
         .unwrap_or(usize::MAX);
 
     // explicitly omit deprecated fields `completeness`, `meta`, `series`, `id`, `script_log`
@@ -1561,10 +1614,22 @@ fn handle_status(engine: &NzbEngine, full: bool) -> (StatusCode, Value) {
     (StatusCode::OK, json!({ "status": Value::Object(obj) }))
 }
 
+fn format_date_key_in_tz(ts: jiff::Timestamp, tz: &jiff::tz::TimeZone) -> String {
+    let d = tz.to_datetime(ts).date();
+    format!("{:04}-{:02}-{:02}", d.year(), d.month(), d.day())
+}
+
+fn local_today_key() -> String {
+    format_date_key_in_tz(
+        jiff::Timestamp::now(),
+        &nzbrush_core::schedule::local_timezone(),
+    )
+}
+
 /// `server_stats` endpoint exposing per-server byte totals, daily breakdown, and `articles_failed` counters.
 fn handle_server_stats(engine: &NzbEngine) -> (StatusCode, Value) {
     let stats = engine.pool.all_stats();
-    let today = jiff::Timestamp::now().strftime("%Y-%m-%d").to_string();
+    let today = local_today_key();
     let mut servers_map = serde_json::Map::new();
     let mut grand_total = 0u64;
     let mut grand_day = 0u64;
@@ -3639,9 +3704,10 @@ mod tests {
             .json()
             .await
             .unwrap();
-        let today = jiff::Timestamp::now().strftime("%Y-%m-%d").to_string();
+        let today = super::local_today_key();
         let sim1 = &ss_resp["servers"]["sim1"];
-        assert!(sim1["daily"].as_object().is_some());
+        let daily_map = sim1["daily"].as_object().unwrap();
+        assert!(daily_map.get(&today).and_then(Value::as_u64).is_some());
         let tried_map = sim1["articles_tried"].as_object().unwrap();
         let failed_map = sim1["articles_failed"].as_object().unwrap();
         assert!(tried_map.get(&today).and_then(Value::as_u64).is_some());
@@ -4335,6 +4401,298 @@ mod tests {
         let body: Value = resp.json().await.unwrap();
         assert_eq!(body["status"], true);
         assert_eq!(body["nzo_ids"].as_array().unwrap().len(), 1);
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_multipart_body_limit_and_error_reporting() {
+        assert_eq!(crate::MAX_API_BODY_BYTES, (256 + 4) * 1024 * 1024);
+
+        let (_tmp, engine, base, handle) = setup_test_api(false).await;
+        engine.pause_global(None).await;
+        let client = reqwest::Client::new();
+
+        // Send a truncated/broken multipart body (missing closing boundary) so multipart reading errors out.
+        let broken_body = "--testboundary\r\n\
+            Content-Disposition: form-data; name=\"name\"; filename=\"broken.nzb\"\r\n\
+            Content-Type: application/octet-stream\r\n\r\n\
+            <nzb>partial-without-closing-boundary";
+        let resp = client
+            .post(format!("{base}?mode=addfile&apikey=test-api-key"))
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "multipart/form-data; boundary=testboundary",
+            )
+            .body(broken_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["status"], false);
+        assert_eq!(body["nzo_ids"], serde_json::json!([]));
+        let err = body["error"].as_str().unwrap_or("");
+        assert!(
+            err.starts_with("Multipart upload error:"),
+            "expected explicit multipart error, got: {err}"
+        );
+        assert!(
+            !err.contains("Missing multipart"),
+            "must not fall through to missing multipart error: {err}"
+        );
+
+        let warnings = engine.store.list_warnings().unwrap();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.text.starts_with("Multipart upload error:")),
+            "expected warning recorded for multipart upload error, got: {warnings:?}"
+        );
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_queue_and_history_limit_zero_and_start_semantics() {
+        let (_tmp, engine, base, handle) = setup_test_api(false).await;
+        engine.pause_global(None).await;
+        let client = reqwest::Client::new();
+
+        // Enqueue 3 active jobs
+        for i in 1..=3 {
+            let nzb = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+  <file poster="test@example.com" date="170000000{i}" subject="Job{i} &quot;file{i}.bin&quot; yEnc (1/1)">
+    <groups><group>alt.binaries.test</group></groups>
+    <segments><segment bytes="1024" number="1">job{i}-seg1@example.invalid</segment></segments>
+  </file>
+</nzb>"#
+            );
+            let form = multipart::Form::new().part(
+                "name",
+                multipart::Part::bytes(nzb.into_bytes()).file_name(format!("job{i}.nzb")),
+            );
+            let resp = client
+                .post(format!(
+                    "{base}?mode=addfile&nzbname=Job{i}&apikey=test-api-key"
+                ))
+                .multipart(form)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 200);
+            let body: Value = resp.json().await.unwrap();
+            assert_eq!(body["status"], true);
+        }
+
+        // Insert 1 history item
+        let hist_rec = HistoryRecord {
+            nzo_id: "NZBrush_nzo_hist_limit0_1".to_string(),
+            name: "CompletedJob1".to_string(),
+            nzb_name: "completed1.nzb".to_string(),
+            category: "*".to_string(),
+            pp: "D".to_string(),
+            script: String::new(),
+            status: "Completed".to_string(),
+            fail_message: String::new(),
+            bytes: 2048,
+            storage: String::new(),
+            path: String::new(),
+            completed: jiff::Timestamp::now().as_second(),
+            download_time: 1,
+            postproc_time: 0,
+            archived: false,
+            stage_log: Vec::new(),
+            retry_count: 0,
+            password: None,
+            failure_url: None,
+            content_hash: "hash1".to_string(),
+        };
+        engine.store.upsert_history(&hist_rec).unwrap();
+
+        // 1. queue (no params) -> 3 slots, noofslots=3, noofslots_total=3
+        let q_default: Value = client
+            .get(format!("{base}?mode=queue&apikey=test-api-key"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(q_default["queue"]["slots"].as_array().unwrap().len(), 3);
+        assert_eq!(q_default["queue"]["noofslots"], 3);
+        assert_eq!(q_default["queue"]["noofslots_total"], 3);
+
+        // 2. queue&limit=0 -> 3 slots, noofslots=3, noofslots_total=3
+        let q_lim0: Value = client
+            .get(format!("{base}?mode=queue&limit=0&apikey=test-api-key"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(q_lim0["queue"]["slots"].as_array().unwrap().len(), 3);
+        assert_eq!(q_lim0["queue"]["noofslots"], 3);
+        assert_eq!(q_lim0["queue"]["noofslots_total"], 3);
+
+        // 3. queue&start=1&limit=0 -> 3 slots (limit=0 is unlimited AND ignores start on queue)
+        let q_start1_lim0: Value = client
+            .get(format!(
+                "{base}?mode=queue&start=1&limit=0&apikey=test-api-key"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(q_start1_lim0["queue"]["slots"].as_array().unwrap().len(), 3);
+        assert_eq!(q_start1_lim0["queue"]["noofslots"], 3);
+        assert_eq!(q_start1_lim0["queue"]["noofslots_total"], 3);
+
+        // 4. queue&limit=2 -> 2 slots, noofslots=2, noofslots_total=3
+        let q_lim2: Value = client
+            .get(format!("{base}?mode=queue&limit=2&apikey=test-api-key"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(q_lim2["queue"]["slots"].as_array().unwrap().len(), 2);
+        assert_eq!(q_lim2["queue"]["noofslots"], 2);
+        assert_eq!(q_lim2["queue"]["noofslots_total"], 3);
+        assert_eq!(q_lim2["queue"]["slots"][0]["index"], 0);
+        assert_eq!(q_lim2["queue"]["slots"][1]["index"], 1);
+
+        // 5. queue&start=1&limit=2 -> 2 slots (skips 1, takes 2)
+        let q_start1_lim2: Value = client
+            .get(format!(
+                "{base}?mode=queue&start=1&limit=2&apikey=test-api-key"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(q_start1_lim2["queue"]["slots"].as_array().unwrap().len(), 2);
+        assert_eq!(q_start1_lim2["queue"]["noofslots"], 2);
+        assert_eq!(q_start1_lim2["queue"]["noofslots_total"], 3);
+        assert_eq!(q_start1_lim2["queue"]["slots"][0]["index"], 1);
+        assert_eq!(q_start1_lim2["queue"]["slots"][1]["index"], 2);
+
+        // 6. history (no params) -> 1 slot, noofslots=1
+        let h_default: Value = client
+            .get(format!("{base}?mode=history&apikey=test-api-key"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(h_default["history"]["slots"].as_array().unwrap().len(), 1);
+        assert_eq!(h_default["history"]["noofslots"], 1);
+
+        // 7. history&limit=0 -> 1 slot (limit=0 means unlimited)
+        let h_lim0: Value = client
+            .get(format!("{base}?mode=history&limit=0&apikey=test-api-key"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(h_lim0["history"]["slots"].as_array().unwrap().len(), 1);
+        assert_eq!(h_lim0["history"]["noofslots"], 1);
+
+        // 8. history&start=1&limit=0 -> 0 slots (history still applies start, then takes unlimited)
+        let h_start1_lim0: Value = client
+            .get(format!(
+                "{base}?mode=history&start=1&limit=0&apikey=test-api-key"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            h_start1_lim0["history"]["slots"].as_array().unwrap().len(),
+            0
+        );
+        assert_eq!(h_start1_lim0["history"]["noofslots"], 1);
+
+        // 9. history&limit=2 -> 1 slot
+        let h_lim2: Value = client
+            .get(format!("{base}?mode=history&limit=2&apikey=test-api-key"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(h_lim2["history"]["slots"].as_array().unwrap().len(), 1);
+        assert_eq!(h_lim2["history"]["noofslots"], 1);
+
+        handle.abort();
+    }
+
+    #[test]
+    fn test_server_stats_date_key_uses_given_timezone() {
+        use jiff::tz::{Offset, TimeZone};
+
+        // 2026-12-03 20:30:00 UTC is 2026-12-04 04:30:00 +08:00
+        let ts = Offset::UTC
+            .to_timestamp(jiff::civil::date(2026, 12, 3).at(20, 30, 0, 0))
+            .unwrap();
+        assert_eq!(super::format_date_key_in_tz(ts, &TimeZone::UTC), "2026-12-03");
+        let tz_plus8 = TimeZone::fixed(Offset::constant(8));
+        assert_eq!(super::format_date_key_in_tz(ts, &tz_plus8), "2026-12-04");
+        let tz_minus5 = TimeZone::fixed(Offset::constant(-5));
+        assert_eq!(super::format_date_key_in_tz(ts, &tz_minus5), "2026-12-03");
+    }
+
+    #[tokio::test]
+    async fn test_fetching_job_status_maps_to_grabbing_in_queue() {
+        let (_tmp, engine, base, handle) = setup_test_api(false).await;
+        engine.pause_global(None).await;
+        let client = reqwest::Client::new();
+
+        let form = multipart::Form::new().part(
+            "name",
+            multipart::Part::bytes(sample_nzb().into_bytes()).file_name("grab_test.nzb"),
+        );
+        let add_resp: Value = client
+            .post(format!("{base}?mode=addfile&apikey=test-api-key"))
+            .multipart(form)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let nzo_id = add_resp["nzo_ids"][0].as_str().unwrap().to_string();
+
+        let mut job = engine.store.get_job(&nzo_id).unwrap().unwrap();
+        job.status = nzbrush_core::state::JobStatus::Fetching;
+        engine.store.update_job(&job).unwrap();
+
+        let q: Value = client
+            .get(format!("{base}?mode=queue&apikey=test-api-key"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let slots = q["queue"]["slots"].as_array().unwrap();
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots[0]["nzo_id"], nzo_id);
+        assert_eq!(slots[0]["status"], "Grabbing");
 
         handle.abort();
     }

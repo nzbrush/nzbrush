@@ -14,8 +14,8 @@ use std::sync::Arc;
 use tokio::net::TcpListener;
 use tower_http::cors::CorsLayer;
 
-/// Maximum HTTP request body size accepted by the API (128 MiB) for large NZB uploads.
-pub const MAX_API_BODY_BYTES: usize = 128 * 1024 * 1024;
+/// Maximum HTTP request body size accepted by the API (260 MiB: 256 MiB max NZB + 4 MiB multipart overhead).
+pub const MAX_API_BODY_BYTES: usize = (256 + 4) * 1024 * 1024;
 
 /// Build the Axum router mounted at `cfg.url_base` (supporting non-root reverse proxy prefixes).
 pub fn build_router(engine: Arc<NzbEngine>) -> Router {
