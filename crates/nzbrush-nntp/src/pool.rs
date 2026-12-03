@@ -95,6 +95,8 @@ pub struct FetchWorkResult {
     pub message_id: String,
     pub provider_id: String,
     pub outcome: NntpResult<Vec<u8>>,
+    /// Pre-decoded yEnc frame when [`FetchStreamOptions::decode_yenc`] is enabled.
+    pub decoded: Option<nzbrush_core::error::Result<nzbrush_core::yenc::YencFrame>>,
     pub wire_bytes: u64,
 }
 
@@ -109,6 +111,9 @@ pub struct FetchStreamOptions {
     pub excluded_servers: HashSet<String>,
     /// Optional cap on total concurrent connections spawned per priority group (`0` = use provider configs).
     pub max_connections: usize,
+    /// When `true`, dynamic stream workers decode yEnc directly on the worker core while the
+    /// raw body is still L2-cache-hot and release the raw buffer immediately.
+    pub decode_yenc: bool,
 }
 
 /// Summary returned when [`ProviderPool::fetch_stream`] completes or is cancelled.
@@ -139,6 +144,7 @@ struct PeriodKeys {
 /// Rolling local-time day / ISO-week / month byte counters for accurate provider traffic stats.
 struct PeriodBytesTracker {
     keys: PeriodKeys,
+    last_rollover_sec: i64,
     bytes_day: u64,
     bytes_week: u64,
     bytes_month: u64,
@@ -148,6 +154,7 @@ impl PeriodBytesTracker {
     fn new(now: Timestamp, day: u64, week: u64, month: u64) -> Self {
         Self {
             keys: Self::keys_for(now),
+            last_rollover_sec: now.as_second(),
             bytes_day: day,
             bytes_week: week,
             bytes_month: month,
@@ -183,9 +190,14 @@ impl PeriodBytesTracker {
             self.keys.month = cur.month;
             self.bytes_month = 0;
         }
+        self.last_rollover_sec = ts.as_second();
     }
 
     fn rollover(&mut self, ts: Timestamp) {
+        let sec = ts.as_second();
+        if sec == self.last_rollover_sec {
+            return;
+        }
         let tz = nzbrush_core::schedule::local_timezone();
         self.rollover_in_tz(ts, &tz);
     }
@@ -929,6 +941,7 @@ impl ProviderPool {
                         message_id: item.message_id,
                         provider_id: String::new(),
                         outcome: Err(err.clone()),
+                        decoded: None,
                         wire_bytes: 0,
                     })
                     .await;
@@ -1082,6 +1095,7 @@ impl ProviderPool {
                     message_id: item.message_id,
                     provider_id,
                     outcome: Err(err),
+                    decoded: None,
                     wire_bytes: 0,
                 })
                 .await;
@@ -1139,6 +1153,7 @@ impl ProviderPool {
                         message_id: w.item.message_id,
                         provider_id: String::new(),
                         outcome: Err(err.clone()),
+                        decoded: None,
                         wire_bytes: 0,
                     })
                     .await;
@@ -1229,6 +1244,7 @@ impl ProviderPool {
             let control = control.clone();
             let internal_stop = Arc::clone(&internal_stop);
             let max_connections = options.max_connections;
+            let decode_yenc_inline = options.decode_yenc;
 
             group_handles.push(tokio::spawn(async move {
                 // For fill groups (g_idx > 0), wait lazily until at least one item actually
@@ -1298,6 +1314,7 @@ impl ProviderPool {
                                 result_tx,
                                 control,
                                 internal_stop,
+                                decode_yenc_inline,
                             )
                             .await;
                         }));
@@ -1351,6 +1368,7 @@ impl ProviderPool {
         result_tx: mpsc::Sender<FetchWorkResult>,
         control: StreamControl,
         internal_stop: Arc<AtomicBool>,
+        decode_yenc_inline: bool,
     ) {
         let (srv_name, is_required, is_optional, send_group) = {
             let c = provider.config.lock();
@@ -1745,11 +1763,82 @@ impl ProviderPool {
                         }
                     }
 
+                    let mut topup_conn_err: Option<NntpError> = None;
+                    if decode_yenc_inline
+                        && healthy
+                        && !is_dynamic_stop_sending(&control, &internal_stop)
+                        && local_in_flight.len() < depth
+                    {
+                        let req_group = if send_group {
+                            active_group.as_deref()
+                        } else {
+                            None
+                        };
+                        if !send_group || req_group.is_some() {
+                            if let Some(mut next_q) = try_pop_dynamic_work(&shared, p_idx, req_group)
+                            {
+                                if is_dynamic_stop_sending(&control, &internal_stop) {
+                                    let mut st = shared.lock();
+                                    st.in_flight_total = st.in_flight_total.saturating_sub(1);
+                                    st.cancelled_out.push(next_q.item);
+                                    work_notify.notify_waiters();
+                                } else {
+                                    next_q.attempts_by_provider[p_idx] += 1;
+                                    if next_q.attempts_by_provider[p_idx] > 1 {
+                                        self.total_retries.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    if let Some(ref mut c) = conn {
+                                        c.clear_queued_commands();
+                                        c.queue_body_command(&next_q.item.message_id);
+                                        let flush_res = tokio::select! {
+                                            biased;
+                                            _ = wait_dynamic_abort_reads(&control, &internal_stop) => None,
+                                            res = c.flush_commands() => Some(res),
+                                        };
+                                        match flush_res {
+                                            Some(Ok(())) => {
+                                                local_in_flight.push_back(next_q);
+                                            }
+                                            None => {
+                                                to_send.push(next_q);
+                                                conn = None;
+                                                active_group = None;
+                                                provider
+                                                    .active_conns
+                                                    .fetch_sub(1, Ordering::Relaxed);
+                                            }
+                                            Some(Err(e)) => {
+                                                to_send.push(next_q);
+                                                conn = None;
+                                                active_group = None;
+                                                provider
+                                                    .active_conns
+                                                    .fetch_sub(1, Ordering::Relaxed);
+                                                topup_conn_err = Some(e);
+                                            }
+                                        }
+                                    } else {
+                                        to_send.push(next_q);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let (outcome, decoded) = if decode_yenc_inline {
+                        let dec = nzbrush_core::yenc::decode_yenc(&body);
+                        nzbrush_core::storage::release_article_buf(body);
+                        (Ok(Vec::new()), Some(dec))
+                    } else {
+                        (Ok(body), None)
+                    };
+
                     let work_res = FetchWorkResult {
                         id: current.item.id,
                         message_id: current.item.message_id,
                         provider_id: srv_name.clone(),
-                        outcome: Ok(body),
+                        outcome,
+                        decoded,
                         wire_bytes,
                     };
                     match result_tx.try_send(work_res) {
@@ -1771,6 +1860,52 @@ impl ProviderPool {
                             control.notify.notify_waiters();
                             break;
                         }
+                    }
+
+                    if let Some(e) = topup_conn_err {
+                        if is_dynamic_stop_sending(&control, &internal_stop) {
+                            break;
+                        }
+                        let need_backoff = e.is_transient_reconnectable();
+                        let should_exit = self.handle_dynamic_conn_error(
+                            &shared,
+                            &next_group,
+                            &provider,
+                            p_idx,
+                            &srv_name,
+                            is_required,
+                            is_optional,
+                            max_tries,
+                            e,
+                            None,
+                            &mut local_in_flight,
+                            &mut to_send,
+                            &work_notify,
+                            &control,
+                            &internal_stop,
+                            &mut terminal_errors,
+                        );
+                        if !emit_terminal_errors(
+                            &mut terminal_errors,
+                            &result_tx,
+                            &control,
+                            &internal_stop,
+                        )
+                        .await
+                        {
+                            break;
+                        }
+                        if should_exit {
+                            break;
+                        }
+                        if need_backoff {
+                            tokio::select! {
+                                biased;
+                                _ = wait_dynamic_stop_sending(&control, &internal_stop) => break,
+                                _ = tokio::time::sleep(TRANSIENT_RETRY_BACKOFF) => {}
+                            }
+                        }
+                        continue;
                     }
                 }
                 Err(NntpError::ArticleNotFound) => {
@@ -2309,6 +2444,7 @@ impl ProviderPool {
                         message_id: current.item.message_id,
                         provider_id: srv_name.clone(),
                         outcome: Ok(body),
+                        decoded: None,
                         wire_bytes,
                     };
                     match result_tx.try_send(work_res) {
@@ -2845,6 +2981,7 @@ async fn emit_terminal_errors(
             message_id: item.message_id,
             provider_id,
             outcome: Err(err),
+            decoded: None,
             wire_bytes: 0,
         };
         let sent = tokio::select! {
@@ -3818,6 +3955,7 @@ mod tests {
 
         let mut tracker = PeriodBytesTracker {
             keys: PeriodBytesTracker::keys_for_in_tz(before_local_midnight, &tz_plus8),
+            last_rollover_sec: before_local_midnight.as_second(),
             bytes_day: 1000,
             bytes_week: 1000,
             bytes_month: 1000,
@@ -3837,6 +3975,7 @@ mod tests {
 
         let mut tracker_west = PeriodBytesTracker {
             keys: PeriodBytesTracker::keys_for_in_tz(before_utc_midnight, &tz_minus5),
+            last_rollover_sec: before_utc_midnight.as_second(),
             bytes_day: 2048,
             bytes_week: 2048,
             bytes_month: 2048,

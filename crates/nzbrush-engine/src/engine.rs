@@ -2985,10 +2985,11 @@ impl NzbEngine {
     }
 
     async fn download_job_files(&self, job: &mut JobRecord) -> Result<DownloadPhaseOutcome> {
-        const DB_BATCH_SIZE: usize = 64;
+        const DB_BATCH_SIZE: usize = 512;
         const DB_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
         const INFLIGHT_BYTE_BUDGET: usize = 32 * 1024 * 1024; // 32 MiB byte budget
-        const DIRECT_WRITE_FLUSH_THRESHOLD: usize = 4 * 1024 * 1024; // 4 MiB eager flush
+        const DIRECT_WRITE_FLUSH_THRESHOLD: usize = 4 * 1024 * 1024; // 4 MiB sequential flush
+        const DIRECT_WRITE_SPILL_THRESHOLD: usize = 24 * 1024 * 1024; // 24 MiB out-of-order spill
 
         let cfg = self.config_snapshot();
         std::fs::create_dir_all(&job.work_dir)?;
@@ -3154,6 +3155,9 @@ impl NzbEngine {
         let direct_write_flush_bytes = cfg
             .article_cache_limit_bytes
             .clamp(64 * 1024, DIRECT_WRITE_FLUSH_THRESHOLD);
+        let direct_write_spill_bytes = cfg
+            .article_cache_limit_bytes
+            .clamp(64 * 1024, DIRECT_WRITE_SPILL_THRESHOLD);
 
         let mut par2_pending_files: usize = if cfg.par2_streaming_verify {
             pending_files.iter().filter(|(_, f)| f.is_par2).count()
@@ -3170,6 +3174,7 @@ impl NzbEngine {
             post_date: job.post_date,
             excluded_servers: HashSet::new(),
             max_connections: effective_max_conns,
+            decode_yenc: effective_depth >= 2,
         };
         let pool_clone = self.pool.clone();
         let control_for_stream = control.clone();
@@ -3541,6 +3546,8 @@ impl NzbEngine {
                 _ = poll_tick.tick() => StepEvent::Tick,
             };
 
+            let mut ready_decoded = None;
+
             match event {
                 StepEvent::CanFeed => {
                     // Loop top will immediately try_send the front of `ready_to_send`.
@@ -3579,6 +3586,7 @@ impl NzbEngine {
                         Ok(raw_body) => {
                             let id = work_res.id;
                             let provider_id = work_res.provider_id;
+                            let pre_decoded = work_res.decoded;
                             let par2_spec = if cfg.par2_streaming_verify {
                                 active_files
                                     .get(&meta.file_index)
@@ -3587,16 +3595,16 @@ impl NzbEngine {
                             } else {
                                 None
                             };
-                            if par2_spec.is_none() {
-                                decode_tasks.push(tokio::spawn(async move {
-                                    let decoded = decode_yenc(&raw_body);
-                                    nzbrush_core::storage::release_article_buf(raw_body);
-                                    (id, provider_id, decoded, Vec::new())
-                                }));
-                            } else {
+                            if par2_spec.is_some() || pre_decoded.is_none() {
                                 decode_tasks.push(tokio::task::spawn_blocking(move || {
-                                    let decoded = decode_yenc(&raw_body);
-                                    nzbrush_core::storage::release_article_buf(raw_body);
+                                    let decoded = match pre_decoded {
+                                        Some(d) => d,
+                                        None => {
+                                            let d = decode_yenc(&raw_body);
+                                            nzbrush_core::storage::release_article_buf(raw_body);
+                                            d
+                                        }
+                                    };
                                     let par2_hits = match (&decoded, &par2_spec) {
                                         (Ok(frame), Some(spec)) => verify_par2_range(
                                             spec,
@@ -3608,6 +3616,8 @@ impl NzbEngine {
                                     };
                                     (id, provider_id, decoded, par2_hits)
                                 }));
+                            } else if let Some(decoded) = pre_decoded {
+                                ready_decoded = Some((id, provider_id, decoded, Vec::new()));
                             }
                         }
                         Err(err) => {
@@ -3676,7 +3686,12 @@ impl NzbEngine {
                         "yEnc decode worker panicked: {join_err}"
                     )));
                 }
-                StepEvent::Decoded(Ok((work_id, first_srv, decoded_res, mut par2_hits))) => {
+                StepEvent::Decoded(Ok(item)) => {
+                    ready_decoded = Some(item);
+                }
+            }
+
+            if let Some((work_id, first_srv, decoded_res, mut par2_hits)) = ready_decoded {
                     let meta = dispatch_meta[work_id].clone();
                     in_flight_budget_bytes =
                         in_flight_budget_bytes.saturating_sub(meta.budget_bytes);
@@ -3800,12 +3815,20 @@ impl NzbEngine {
                                     frame.declared_file_crc32,
                                 ) {
                                     Ok(accepted_new) => {
-                                        // In direct_write mode, flush eagerly at 4 MiB so
-                                        // pending_cache stays bounded while minimizing writev syscalls.
+                                        // In direct_write mode, flush contiguous prefix runs at 4 MiB
+                                        // so normal multi-connection downloads write sequentially without
+                                        // APFS sparse-extent fragmentation, while still spilling out-of-order
+                                        // gaps directly to final offsets once cached_bytes reaches 24 MiB.
                                         if cfg.direct_write
                                             && af.assembler.cached_bytes() >= direct_write_flush_bytes
                                         {
-                                            if let Err(e) = af.assembler.flush_available() {
+                                            if let Err(e) = af
+                                                .assembler
+                                                .flush_direct_write_prefer_sequential(
+                                                    direct_write_flush_bytes,
+                                                    direct_write_spill_bytes,
+                                                )
+                                            {
                                                 control.request_abort();
                                                 early_outcome = Some(match e {
                                                     NzbError::DiskFull(msg) => {
@@ -3947,13 +3970,13 @@ impl NzbEngine {
                     }
                 }
             }
-        }
 
-        // Clean shutdown of stream & decode tasks
+            // Clean shutdown of stream & decode tasks
         work_tx.take();
         drop(rx);
         drop(decode_tasks);
         let summary = stream_handle.await.unwrap_or_default();
+        nzbrush_core::storage::clear_article_buf_pool();
 
         if !summary.quota_alerts.is_empty() {
             let msg = format!(
