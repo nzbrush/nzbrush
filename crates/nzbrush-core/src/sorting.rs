@@ -37,7 +37,23 @@ fn is_archive_or_aux_extension(ext: &str) -> bool {
     let lower = ext.to_ascii_lowercase();
     if matches!(
         lower.as_str(),
-        "par2" | "nzb" | "nfo" | "sfv" | "srr" | "txt" | "rar" | "zip" | "7z" | "gz" | "bz2"
+        "par2"
+            | "nzb"
+            | "nfo"
+            | "sfv"
+            | "srr"
+            | "txt"
+            | "rar"
+            | "zip"
+            | "7z"
+            | "gz"
+            | "bz2"
+            | "srt"
+            | "sub"
+            | "idx"
+            | "ass"
+            | "ssa"
+            | "vtt"
     ) {
         return true;
     }
@@ -45,6 +61,66 @@ fn is_archive_or_aux_extension(ext: &str) -> bool {
     lower.len() == 3
         && lower.starts_with('r')
         && lower[1..].chars().all(|c| c.is_ascii_digit())
+}
+
+fn is_auxiliary_dir_name(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "sample" | "samples" | "subs" | "subtitles" | "proof" | "extras" | "featurettes"
+    )
+}
+
+fn is_in_auxiliary_dir(path: &Path) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    parent.components().any(|c| match c {
+        std::path::Component::Normal(s) => is_auxiliary_dir_name(&s.to_string_lossy()),
+        _ => false,
+    })
+}
+
+fn is_auxiliary_stem(stem: &str) -> bool {
+    let lower = stem.to_ascii_lowercase();
+    if lower.starts_with("sample")
+        || lower.ends_with("sample")
+        || lower.starts_with("proof")
+        || lower.ends_with("proof")
+    {
+        return true;
+    }
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| matches!(tok, "sample" | "samples" | "proof" | "proofs"))
+}
+
+fn is_auxiliary_file(path: &Path) -> bool {
+    if is_in_auxiliary_dir(path) {
+        return true;
+    }
+    let fname = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if fname.starts_with('.') || fname.starts_with("__") {
+        return true;
+    }
+    let lower = fname.to_ascii_lowercase();
+    if lower.ends_with(".nzb.gz") {
+        return true;
+    }
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if !ext.is_empty() && is_archive_or_aux_extension(&ext) {
+        return true;
+    }
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    is_auxiliary_stem(&stem)
 }
 
 /// Returns true if `stem` is a generic single-token filename without word separators
@@ -77,44 +153,52 @@ pub fn is_meaningless_single_word(stem: &str, job_name: &str) -> bool {
     true
 }
 
-/// Returns true if `file_path` is the sole non-auxiliary payload file in its parent directory.
-fn is_sole_payload_file(file_path: &Path) -> bool {
-    let Some(parent) = file_path.parent() else {
-        return true;
+fn count_payload_files_recursive(dir: &Path, payload_count: &mut usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
     };
-    if parent.as_os_str().is_empty() || !parent.is_dir() {
-        return true;
-    }
-    let Ok(entries) = std::fs::read_dir(parent) else {
-        return true;
-    };
-    let mut payload_count = 0usize;
     for entry in entries.flatten() {
+        if *payload_count > 1 {
+            return;
+        }
         let p = entry.path();
-        if !p.is_file() {
+        if p.is_symlink() {
             continue;
         }
         let fname = entry.file_name().to_string_lossy().into_owned();
         if fname.starts_with('.') || fname.starts_with("__") {
             continue;
         }
-        let lower = fname.to_ascii_lowercase();
-        if lower.ends_with(".nzb.gz") {
-            continue;
-        }
-        let ext = p
-            .extension()
-            .map(|e| e.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        if is_archive_or_aux_extension(&ext) {
-            continue;
-        }
-        payload_count += 1;
-        if payload_count > 1 {
-            return false;
+        if p.is_dir() {
+            if is_auxiliary_dir_name(&fname) {
+                continue;
+            }
+            count_payload_files_recursive(&p, payload_count);
+        } else if p.is_file() && !is_auxiliary_file(&p) {
+            *payload_count += 1;
         }
     }
-    true
+}
+
+/// Returns true if `file_path` is strictly the sole non-auxiliary payload file across
+/// its output directory tree (including non-auxiliary subdirectories).
+fn is_sole_payload_file(file_path: &Path) -> bool {
+    if is_auxiliary_file(file_path) {
+        return false;
+    }
+    let Some(parent) = file_path.parent() else {
+        return true;
+    };
+    if parent.as_os_str().is_empty() || !parent.is_dir() {
+        return true;
+    }
+    let mut payload_count = 0usize;
+    count_payload_files_recursive(parent, &mut payload_count);
+    if file_path.is_file() {
+        payload_count == 1
+    } else {
+        payload_count == 0
+    }
 }
 
 fn should_deobfuscate_single_file(
@@ -125,6 +209,9 @@ fn should_deobfuscate_single_file(
     file_size: u64,
 ) -> bool {
     if file_size < SINGLE_FILE_DEOBF_MIN_BYTES {
+        return false;
+    }
+    if is_in_auxiliary_dir(file_path) || is_auxiliary_stem(stem) {
         return false;
     }
     if !ext.is_empty() && is_archive_or_aux_extension(ext) {
@@ -318,12 +405,29 @@ pub fn plan_file_sort(
     }
 
     let mut deobfuscated = false;
+    let candidate_stem = job_name.trim();
     if cfg.deobfuscate_final_filenames
+        && !candidate_stem.is_empty()
+        && !is_in_auxiliary_dir(file_path)
         && (is_obfuscated_filename(&stem)
             || should_deobfuscate_single_file(job_name, &stem, &ext, file_path, file_size))
     {
-        stem = job_name.trim().to_string();
-        deobfuscated = true;
+        let candidate_name = if ext.is_empty() {
+            candidate_stem.to_string()
+        } else {
+            format!("{candidate_stem}.{ext}")
+        };
+        let dest_already_exists = file_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| {
+                !candidate_name.eq_ignore_ascii_case(&orig_name) && p.join(&candidate_name).exists()
+            })
+            .unwrap_or(false);
+        if !dest_already_exists {
+            stem = candidate_stem.to_string();
+            deobfuscated = true;
+        }
     }
 
     let effective_filename = if ext.is_empty() {
@@ -746,6 +850,100 @@ mod tests {
         assert_eq!(
             plan_hex.relative_output_path,
             PathBuf::from("My.Show.S01E01.bin")
+        );
+    }
+
+    #[test]
+    fn test_auxiliary_subdirs_sample_proof_and_collision_guards() {
+        let dir = tempdir().unwrap();
+        let cfg = Config::with_base_dir(dir.path());
+
+        // 1) Release.2026/main.mkv + Release.2026/Sample/sample.mkv:
+        //    sample.mkv MUST NOT be renamed (no collision with Release.2026.mkv).
+        let rel_dir = dir.path().join("Release.2026");
+        let sample_dir = rel_dir.join("Sample");
+        std::fs::create_dir_all(&sample_dir).unwrap();
+        let main_mkv = rel_dir.join("main.mkv");
+        let sample_mkv = sample_dir.join("sample.mkv");
+        std::fs::write(&main_mkv, b"main").unwrap();
+        std::fs::write(&sample_mkv, b"sample").unwrap();
+
+        let plan_sample = plan_file_sort("Release.2026", "*", &sample_mkv, 5 * 1024 * 1024, &cfg);
+        assert!(!plan_sample.deobfuscated);
+        assert_eq!(plan_sample.relative_output_path, PathBuf::from("sample.mkv"));
+
+        let plan_main = plan_file_sort("Release.2026", "*", &main_mkv, 500 * 1024 * 1024, &cfg);
+        assert!(plan_main.deobfuscated);
+        assert_eq!(
+            plan_main.relative_output_path,
+            PathBuf::from("Release.2026.mkv")
+        );
+        assert_ne!(
+            plan_main.relative_output_path,
+            plan_sample.relative_output_path
+        );
+
+        // 2) Auxiliary subdirectories (`Extras`, `Proof`, `Subtitles`, `Featurettes`) never rename
+        //    even if the file inside has a generic or hex-obfuscated stem.
+        for aux in ["Extras", "Proof", "Subtitles", "Featurettes", "samples", "subs"] {
+            let aux_dir = rel_dir.join(aux);
+            std::fs::create_dir_all(&aux_dir).unwrap();
+            let aux_clip = aux_dir.join("clip.mkv");
+            std::fs::write(&aux_clip, b"aux").unwrap();
+            let p_aux = plan_file_sort("Release.2026", "*", &aux_clip, 2 * 1024 * 1024, &cfg);
+            assert!(!p_aux.deobfuscated, "aux dir {aux} must not be renamed");
+            assert_eq!(p_aux.relative_output_path, PathBuf::from("clip.mkv"));
+
+            let aux_hex = aux_dir.join("deadbeef01234567deadbeef01234567.mkv");
+            std::fs::write(&aux_hex, b"aux").unwrap();
+            let p_hex = plan_file_sort("Release.2026", "*", &aux_hex, 2 * 1024 * 1024, &cfg);
+            assert!(!p_hex.deobfuscated, "hex file in aux dir {aux} must not collide");
+        }
+
+        // 3) Top-level files whose stem contains sample/proof (token or prefix/suffix) are never renamed.
+        let aux_stem_dir = dir.path().join("AuxStemJob");
+        std::fs::create_dir_all(&aux_stem_dir).unwrap();
+        for fname in ["sample01.mkv", "proof.mkv", "releaseproof.mkv", "mysample.mkv"] {
+            let fpath = aux_stem_dir.join(fname);
+            std::fs::write(&fpath, b"data").unwrap();
+            let p = plan_file_sort("Movie.2026", "*", &fpath, 2 * 1024 * 1024, &cfg);
+            assert!(!p.deobfuscated, "stem '{fname}' must not be renamed");
+            assert_eq!(p.relative_output_path, PathBuf::from(fname));
+            let _ = std::fs::remove_file(&fpath);
+        }
+
+        // 4) Non-auxiliary subdirectory payload prevents single-file renaming across the tree.
+        let tree_dir = dir.path().join("MultiSubdirJob");
+        let sub_dir = tree_dir.join("Disc2");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        let top_vid = tree_dir.join("movie.mkv");
+        let sub_vid = sub_dir.join("part2.mkv");
+        std::fs::write(&top_vid, b"v1").unwrap();
+        std::fs::write(&sub_vid, b"v2").unwrap();
+        let p_tree = plan_file_sort("Movie.2026", "*", &top_vid, 500 * 1024 * 1024, &cfg);
+        assert!(!p_tree.deobfuscated);
+        assert_eq!(p_tree.relative_output_path, PathBuf::from("movie.mkv"));
+
+        // 5) Truly obfuscated hex file still renames cleanly, UNLESS destination already exists.
+        let obf_dir = dir.path().join("Audit.Show.S01E02.1080p");
+        std::fs::create_dir_all(&obf_dir).unwrap();
+        let hex_bin = obf_dir.join("0123456789abcdef0123456789abcdef.bin");
+        std::fs::write(&hex_bin, b"payload").unwrap();
+        let p_obf = plan_file_sort("Audit.Show.S01E02.1080p", "*", &hex_bin, 2 * 1024 * 1024, &cfg);
+        assert!(p_obf.deobfuscated);
+        assert_eq!(
+            p_obf.relative_output_path,
+            PathBuf::from("Audit.Show.S01E02.1080p.bin")
+        );
+
+        // Now create the destination file so collision guard prevents renaming.
+        std::fs::write(obf_dir.join("Audit.Show.S01E02.1080p.bin"), b"existing").unwrap();
+        let p_collide =
+            plan_file_sort("Audit.Show.S01E02.1080p", "*", &hex_bin, 2 * 1024 * 1024, &cfg);
+        assert!(!p_collide.deobfuscated);
+        assert_eq!(
+            p_collide.relative_output_path,
+            PathBuf::from("0123456789abcdef0123456789abcdef.bin")
         );
     }
 }
