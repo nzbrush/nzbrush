@@ -2,10 +2,10 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use nzbrush_api::spawn_http_server;
 use nzbrush_core::config::Config;
-use nzbrush_core::migrate::import_legacy_ini;
+use nzbrush_core::migrate::{import_legacy_history_json, import_legacy_ini};
+use nzbrush_core::state::StateStore;
 use nzbrush_engine::engine::NzbEngine;
 use std::path::PathBuf;
-use std::time::Duration;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
@@ -43,12 +43,15 @@ enum Commands {
         #[arg(short, long, default_value = "./nzbrush.toml")]
         output: PathBuf,
     },
-    /// Import a legacy INI configuration into NZBrush TOML
+    /// Import a legacy INI configuration (and optional history JSON) into NZBrush
     Migrate {
         #[arg(long)]
         ini: PathBuf,
         #[arg(long)]
         output: PathBuf,
+        /// Optional path to legacy history JSON export to import into SQLite state store
+        #[arg(long)]
+        history: Option<PathBuf>,
     },
     /// Run directory, queue, and provider diagnostics
     Diagnose,
@@ -84,11 +87,26 @@ async fn main() -> Result<()> {
             println!("Initialized NZBrush configuration at {}", output.display());
             Ok(())
         }
-        Commands::Migrate { ini, output } => {
+        Commands::Migrate {
+            ini,
+            output,
+            history,
+        } => {
             let raw = std::fs::read_to_string(&ini)?;
             let (cfg, report) = import_legacy_ini(&raw, cli.data_dir)?;
+            cfg.ensure_dirs()?;
             cfg.save_toml(&output)?;
-            println!("{}", serde_json::to_string_pretty(&report)?);
+            let mut imported_history = 0usize;
+            if let Some(hist_path) = history {
+                let hist_raw = std::fs::read_to_string(&hist_path)?;
+                let store = StateStore::open(cfg.admin_dir.join("nzbrush_state.db"))?;
+                imported_history = import_legacy_history_json(&store, &hist_raw)?;
+            }
+            let out = serde_json::json!({
+                "report": report,
+                "imported_history": imported_history,
+            });
+            println!("{}", serde_json::to_string_pretty(&out)?);
             Ok(())
         }
         Commands::Diagnose => {
@@ -125,34 +143,24 @@ async fn main() -> Result<()> {
             let (local_addr, _server_handle) = spawn_http_server(engine.clone(), &bind_addr).await?;
             tracing::info!("NZBrush listening on http://{}", local_addr);
 
-            // Spawn background worker loop
-            let worker_engine = engine.clone();
-            tokio::spawn(async move {
-                loop {
-                    match worker_engine.process_next_job().await {
-                        Ok(true) => continue,
-                        Ok(false) => tokio::time::sleep(Duration::from_millis(250)).await,
-                        Err(e) => {
-                            tracing::error!("Worker error: {e}");
-                            tokio::time::sleep(Duration::from_secs(1)).await;
-                        }
-                    }
-                }
-            });
+            // Check provider account expiry warnings on startup
+            let expiry_warnings = engine.check_and_notify_server_expiries().await;
+            for w in expiry_warnings {
+                tracing::warn!("{w}");
+            }
 
-            // Spawn watch-folder scanner loop
-            let watch_engine = engine.clone();
-            tokio::spawn(async move {
-                loop {
-                    let secs = watch_engine.config_snapshot().watch_dir_scan_secs.max(1);
-                    let _ = watch_engine.scan_watch_dir(true).await;
-                    tokio::time::sleep(Duration::from_secs(secs)).await;
-                }
-            });
+            // Spawn all 5 background daemon loops:
+            // 1. Download worker
+            // 2. Concurrent Post-Processing worker
+            // 3. Watch-folder scanner
+            // 4. Periodic RSS poller
+            // 5. Periodic Schedule ticker
+            let _bg_loops = engine.spawn_background_loops();
 
             // Wait for Ctrl+C shutdown signal
             tokio::signal::ctrl_c().await?;
             tracing::info!("Shutting down NZBrush gracefully...");
+            _bg_loops.abort_all();
             engine.pool.disconnect_idle().await;
             Ok(())
         }
