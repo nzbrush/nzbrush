@@ -705,11 +705,69 @@ pub fn sanitize_filename(name: &str) -> String {
     }
 }
 
+/// Maximum allowed decompressed byte size for an NZB container entry (128 MiB).
+pub const MAX_NZB_DECOMPRESSED_BYTES: usize = 128 * 1024 * 1024;
+
 /// Extracted NZB entry from a raw file or compressed container.
 #[derive(Debug, Clone)]
 pub struct ExtractedNzbEntry {
     pub name: String,
     pub bytes: Vec<u8>,
+}
+
+/// Read a decompressed NZB byte stream with strict size and early binary/non-XML rejection bounds.
+///
+/// - Reads in 16 KiB chunks so decompression bombs never expand unboundedly into RAM.
+/// - Within the first 64 KiB of decompressed output:
+///   - Any NUL byte (`0x00`) immediately aborts decompression.
+///   - Reaching 64 KiB without encountering `<` immediately aborts decompression.
+/// - Exceeding `max_bytes` immediately aborts decompression.
+pub fn read_bounded_nzb_stream<R: Read>(mut reader: R, max_bytes: usize) -> Result<Vec<u8>> {
+    const CHUNK_SIZE: usize = 16 * 1024;
+    const HEADER_SCAN_LIMIT: usize = 64 * 1024;
+
+    let mut out = Vec::new();
+    let mut chunk = [0u8; CHUNK_SIZE];
+    let mut saw_angle_bracket = false;
+
+    loop {
+        let n = match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(NzbError::Archive(format!("{e}"))),
+        };
+        let slice = &chunk[..n];
+
+        if out.len() < HEADER_SCAN_LIMIT {
+            let scan_end = (HEADER_SCAN_LIMIT - out.len()).min(n);
+            let header_part = &slice[..scan_end];
+            if header_part.contains(&0u8) {
+                return Err(NzbError::Parse(
+                    "Compressed NZB contains invalid binary/NUL data".into(),
+                ));
+            }
+            if !saw_angle_bracket && header_part.contains(&b'<') {
+                saw_angle_bracket = true;
+            }
+        }
+
+        if out.len().saturating_add(n) > max_bytes {
+            return Err(NzbError::Parse(format!(
+                "Decompressed NZB exceeds maximum allowed size ({max_bytes} bytes)"
+            )));
+        }
+
+        out.extend_from_slice(slice);
+
+        if out.len() >= HEADER_SCAN_LIMIT && !saw_angle_bracket {
+            return Err(NzbError::Parse(
+                "Compressed NZB does not appear to contain XML".into(),
+            ));
+        }
+    }
+
+    Ok(out)
 }
 
 /// Extract one or more NZB payloads from raw `.nzb`, `.gz`, `.bz2`, `.zip`, `.7z`, or `.rar`.
@@ -719,11 +777,13 @@ pub fn extract_nzbs_from_container(filename: &str, data: &[u8]) -> Result<Vec<Ex
 
     // Detect by magic bytes first, then by extension
     if data.starts_with(&[0x1F, 0x8B]) || lower.ends_with(".gz") || lower.ends_with(".gzip") {
-        let mut decoder = GzDecoder::new(data);
-        let mut out = Vec::new();
-        decoder
-            .read_to_end(&mut out)
-            .map_err(|e| NzbError::Archive(format!("Corrupt gzip container '{filename}': {e}")))?;
+        let decoder = GzDecoder::new(data);
+        let out = read_bounded_nzb_stream(decoder, MAX_NZB_DECOMPRESSED_BYTES).map_err(|e| match e {
+            NzbError::Archive(msg) => {
+                NzbError::Archive(format!("Corrupt gzip container '{filename}': {msg}"))
+            }
+            other => other,
+        })?;
         let inner_name = filename
             .strip_suffix(".gz")
             .or_else(|| filename.strip_suffix(".GZ"))
@@ -736,11 +796,13 @@ pub fn extract_nzbs_from_container(filename: &str, data: &[u8]) -> Result<Vec<Ex
     }
 
     if data.starts_with(b"BZh") || lower.ends_with(".bz2") {
-        let mut decoder = BzDecoder::new(data);
-        let mut out = Vec::new();
-        decoder
-            .read_to_end(&mut out)
-            .map_err(|e| NzbError::Archive(format!("Corrupt bzip2 container '{filename}': {e}")))?;
+        let decoder = BzDecoder::new(data);
+        let out = read_bounded_nzb_stream(decoder, MAX_NZB_DECOMPRESSED_BYTES).map_err(|e| match e {
+            NzbError::Archive(msg) => {
+                NzbError::Archive(format!("Corrupt bzip2 container '{filename}': {msg}"))
+            }
+            other => other,
+        })?;
         let inner_name = filename
             .strip_suffix(".bz2")
             .or_else(|| filename.strip_suffix(".BZ2"))
@@ -757,8 +819,9 @@ pub fn extract_nzbs_from_container(filename: &str, data: &[u8]) -> Result<Vec<Ex
         let mut archive = zip::ZipArchive::new(cursor)
             .map_err(|e| NzbError::Archive(format!("Corrupt ZIP container '{filename}': {e}")))?;
         let mut results = Vec::new();
+        let mut remaining_budget = MAX_NZB_DECOMPRESSED_BYTES;
         for i in 0..archive.len() {
-            let mut entry = archive
+            let entry = archive
                 .by_index(i)
                 .map_err(|e| NzbError::Archive(format!("ZIP entry error: {e}")))?;
             if entry.is_dir() {
@@ -770,10 +833,18 @@ pub fn extract_nzbs_from_container(filename: &str, data: &[u8]) -> Result<Vec<Ex
                 continue;
             }
             if elower.ends_with(".nzb") {
-                let mut buf = Vec::new();
-                entry
-                    .read_to_end(&mut buf)
-                    .map_err(|e| NzbError::Archive(format!("ZIP read error on '{ename}': {e}")))?;
+                if entry.size() > remaining_budget as u64 {
+                    return Err(NzbError::Parse(format!(
+                        "Decompressed NZB exceeds maximum allowed size ({MAX_NZB_DECOMPRESSED_BYTES} bytes)"
+                    )));
+                }
+                let buf = read_bounded_nzb_stream(entry, remaining_budget).map_err(|e| match e {
+                    NzbError::Archive(msg) => {
+                        NzbError::Archive(format!("ZIP read error on '{ename}': {msg}"))
+                    }
+                    other => other,
+                })?;
+                remaining_budget = remaining_budget.saturating_sub(buf.len());
                 let base = ename.rsplit(['/', '\\']).next().unwrap_or(&ename).to_string();
                 results.push(ExtractedNzbEntry {
                     name: base,
@@ -791,28 +862,52 @@ pub fn extract_nzbs_from_container(filename: &str, data: &[u8]) -> Result<Vec<Ex
 
     if data.starts_with(&[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C]) || lower.ends_with(".7z") {
         let mut results = Vec::new();
+        let mut remaining_budget = MAX_NZB_DECOMPRESSED_BYTES;
+        let mut bound_err: Option<NzbError> = None;
         let cursor = std::io::Cursor::new(data);
-        sevenz_rust::decompress_with_extract_fn(cursor, std::path::Path::new("."), |entry, reader, _| {
-            if entry.is_directory() {
-                return Ok(true);
-            }
-            let ename = entry.name().to_string();
-            let elower = ename.to_ascii_lowercase();
-            if elower.ends_with(".nfo") {
-                return Ok(true);
-            }
-            if elower.ends_with(".nzb") {
-                let mut buf = Vec::new();
-                reader.read_to_end(&mut buf)?;
-                let base = ename.rsplit(['/', '\\']).next().unwrap_or(&ename).to_string();
-                results.push(ExtractedNzbEntry {
-                    name: base,
-                    bytes: buf,
-                });
-            }
-            Ok(true)
-        })
-        .map_err(|e| NzbError::Archive(format!("Corrupt 7z container '{filename}': {e}")))?;
+        let extract_res = sevenz_rust::decompress_with_extract_fn(
+            cursor,
+            std::path::Path::new("."),
+            |entry, reader, _| {
+                if entry.is_directory() {
+                    return Ok(true);
+                }
+                let ename = entry.name().to_string();
+                let elower = ename.to_ascii_lowercase();
+                if elower.ends_with(".nfo") {
+                    return Ok(true);
+                }
+                if elower.ends_with(".nzb") {
+                    if entry.size() > remaining_budget as u64 {
+                        bound_err = Some(NzbError::Parse(format!(
+                            "Decompressed NZB exceeds maximum allowed size ({MAX_NZB_DECOMPRESSED_BYTES} bytes)"
+                        )));
+                        return Err(sevenz_rust::Error::other("bounded decompression limit"));
+                    }
+                    match read_bounded_nzb_stream(reader, remaining_budget) {
+                        Ok(buf) => {
+                            remaining_budget = remaining_budget.saturating_sub(buf.len());
+                            let base =
+                                ename.rsplit(['/', '\\']).next().unwrap_or(&ename).to_string();
+                            results.push(ExtractedNzbEntry {
+                                name: base,
+                                bytes: buf,
+                            });
+                        }
+                        Err(e) => {
+                            bound_err = Some(e);
+                            return Err(sevenz_rust::Error::other("bounded decompression aborted"));
+                        }
+                    }
+                }
+                Ok(true)
+            },
+        );
+        if let Some(e) = bound_err {
+            return Err(e);
+        }
+        extract_res
+            .map_err(|e| NzbError::Archive(format!("Corrupt 7z container '{filename}': {e}")))?;
         if results.is_empty() {
             return Err(NzbError::Archive(format!(
                 "7z container '{filename}' contains no .nzb files"
@@ -959,5 +1054,184 @@ mod tests {
         let rep = parse_nzb(gap_xml, false).unwrap();
         assert!(rep.incomplete);
         assert!(!rep.recovered_incomplete);
+    }
+
+    struct CountingReader<R> {
+        inner: R,
+        bytes_read: usize,
+    }
+
+    impl<R: Read> Read for CountingReader<R> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.bytes_read += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn test_zero_byte_bzip2_bomb_rejected_immediately() {
+        use bzip2::write::BzEncoder;
+        use bzip2::Compression;
+        use std::io::Write;
+        use std::time::Instant;
+
+        // Build a 10 MiB all-zero bzip2 bomb
+        let mut enc = BzEncoder::new(Vec::new(), Compression::best());
+        let zeros = vec![0u8; 64 * 1024];
+        for _ in 0..(10 * 1024 * 1024 / zeros.len()) {
+            enc.write_all(&zeros).unwrap();
+        }
+        let bomb = enc.finish().unwrap();
+        assert!(bomb.len() < 4096, "bomb should compress tightly");
+
+        // Verify CountingReader stops before reading 64 KiB
+        let mut counting = CountingReader {
+            inner: BzDecoder::new(bomb.as_slice()),
+            bytes_read: 0,
+        };
+        let t0 = Instant::now();
+        let err = read_bounded_nzb_stream(&mut counting, MAX_NZB_DECOMPRESSED_BYTES).unwrap_err();
+        let elapsed = t0.elapsed();
+        assert!(
+            matches!(err, NzbError::Parse(ref m) if m.contains("NUL")),
+            "expected NUL rejection, got {err:?}"
+        );
+        assert!(
+            counting.bytes_read <= 64 * 1024,
+            "must abort within 64 KiB, read {} bytes",
+            counting.bytes_read
+        );
+        assert!(
+            elapsed.as_millis() < 100,
+            "bomb rejection took too long: {elapsed:?}"
+        );
+
+        // End-to-end through extract_nzbs_from_container
+        let t1 = Instant::now();
+        let err2 = extract_nzbs_from_container("bomb.nzb.bz2", &bomb).unwrap_err();
+        assert!(matches!(err2, NzbError::Parse(_)));
+        assert!(t1.elapsed().as_millis() < 100);
+    }
+
+    #[test]
+    fn test_non_xml_and_oversized_xml_bombs_rejected() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        // 1) Non-XML repeating spaces exceeding 64 KiB rejected early
+        let mut space_enc = GzEncoder::new(Vec::new(), Compression::fast());
+        let spaces = vec![b' '; 32 * 1024];
+        for _ in 0..8 {
+            space_enc.write_all(&spaces).unwrap();
+        }
+        let space_gz = space_enc.finish().unwrap();
+        let mut counting = CountingReader {
+            inner: GzDecoder::new(space_gz.as_slice()),
+            bytes_read: 0,
+        };
+        let err = read_bounded_nzb_stream(&mut counting, MAX_NZB_DECOMPRESSED_BYTES).unwrap_err();
+        assert!(
+            matches!(err, NzbError::Parse(ref m) if m.contains("XML")),
+            "expected non-XML rejection, got {err:?}"
+        );
+        assert!(counting.bytes_read <= 64 * 1024);
+
+        // 2) Valid-looking repeating XML exceeding custom cap rejected cleanly
+        let mut xml_enc = GzEncoder::new(Vec::new(), Compression::fast());
+        xml_enc
+            .write_all(b"<?xml version=\"1.0\"?><nzb><file poster=\"p\" date=\"1\" subject=\"a.bin\"><segments>")
+            .unwrap();
+        let seg_chunk = "<segment bytes=\"100\" number=\"1\">seg@test</segment>\n".repeat(1024);
+        for _ in 0..10 {
+            xml_enc.write_all(seg_chunk.as_bytes()).unwrap();
+        }
+        xml_enc.write_all(b"</segments></file></nzb>").unwrap();
+        let xml_gz = xml_enc.finish().unwrap();
+
+        let cap = 256 * 1024;
+        let err = read_bounded_nzb_stream(GzDecoder::new(xml_gz.as_slice()), cap).unwrap_err();
+        assert!(
+            matches!(err, NzbError::Parse(ref m) if m.contains("exceeds maximum allowed size")),
+            "expected size-cap rejection, got {err:?}"
+        );
+
+        // 3) Oversized valid-looking XML exceeding MAX_NZB_DECOMPRESSED_BYTES in gzip container
+        let mut big_gz_enc = GzEncoder::new(Vec::new(), Compression::fast());
+        big_gz_enc.write_all(b"<?xml version=\"1.0\"?><nzb>").unwrap();
+        let xml_pad = "<segment bytes=\"1\" number=\"1\">a@b</segment>\n".repeat(2048); // ~90 KiB
+        let needed = (MAX_NZB_DECOMPRESSED_BYTES / xml_pad.len()) + 2;
+        for _ in 0..needed {
+            big_gz_enc.write_all(xml_pad.as_bytes()).unwrap();
+        }
+        let big_gz = big_gz_enc.finish().unwrap();
+        let err = extract_nzbs_from_container("huge.nzb.gz", &big_gz).unwrap_err();
+        assert!(
+            matches!(err, NzbError::Parse(ref m) if m.contains("exceeds maximum allowed size")),
+            "expected MAX_NZB_DECOMPRESSED_BYTES rejection, got {err:?}"
+        );
+
+        // 4) ZIP bomb with zero-filled .nzb rejected immediately
+        let mut zip_buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut zip_buf);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zw.start_file("bomb.nzb", opts).unwrap();
+            let zeros = vec![0u8; 64 * 1024];
+            for _ in 0..16 {
+                zw.write_all(&zeros).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        let err = extract_nzbs_from_container("bomb.zip", zip_buf.get_ref()).unwrap_err();
+        assert!(matches!(err, NzbError::Parse(ref m) if m.contains("NUL")));
+    }
+
+    #[test]
+    fn test_legitimate_10mib_nzb_uncompressed_gzip_and_bzip2() {
+        use bzip2::write::BzEncoder;
+        use flate2::write::GzEncoder;
+        use std::io::Write;
+
+        let mut xml = String::with_capacity(11 * 1024 * 1024);
+        xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n");
+        xml.push_str("<file poster=\"p\" date=\"1700000000\" subject='\"big.bin\" yEnc (1/140000)'>\n");
+        xml.push_str("<groups><group>alt.binaries.test</group></groups>\n<segments>\n");
+        let mut seg_num = 1u32;
+        while xml.len() < 10 * 1024 * 1024 {
+            use std::fmt::Write as _;
+            let _ = writeln!(
+                xml,
+                "<segment bytes=\"750000\" number=\"{seg_num}\">seg{seg_num:07}@example.test</segment>"
+            );
+            seg_num += 1;
+        }
+        xml.push_str("</segments>\n</file>\n</nzb>\n");
+        let expected_segs = (seg_num - 1) as usize;
+        let raw = xml.as_bytes();
+        assert!(raw.len() >= 10 * 1024 * 1024);
+
+        // Uncompressed
+        let rep_raw = parse_nzb(raw, false).unwrap();
+        assert_eq!(rep_raw.document.files.len(), 1);
+        assert_eq!(rep_raw.document.files[0].segments.len(), expected_segs);
+
+        // Gzipped
+        let mut gz_enc = GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz_enc.write_all(raw).unwrap();
+        let gz_bytes = gz_enc.finish().unwrap();
+        let gz_entries = extract_nzbs_from_container("big.nzb.gz", &gz_bytes).unwrap();
+        assert_eq!(gz_entries.len(), 1);
+        assert_eq!(gz_entries[0].bytes.len(), raw.len());
+
+        // Bzip2
+        let mut bz_enc = BzEncoder::new(Vec::new(), bzip2::Compression::fast());
+        bz_enc.write_all(raw).unwrap();
+        let bz_bytes = bz_enc.finish().unwrap();
+        let bz_entries = extract_nzbs_from_container("big.nzb.bz2", &bz_bytes).unwrap();
+        assert_eq!(bz_entries.len(), 1);
+        assert_eq!(bz_entries[0].bytes.len(), raw.len());
     }
 }
