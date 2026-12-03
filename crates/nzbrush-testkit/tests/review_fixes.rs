@@ -403,7 +403,7 @@ async fn test_configurable_script_env_prefixes() {
     std::fs::write(
         &script_path,
         format!(
-            "#!/bin/sh\nprintf 'NZ=%s\\nCUSTOM_DIR=%s\\nCUSTOM_STATUS=%s\\nCUSTOM_FILES=%s\\n' \"$NZBRUSH_COMPLETE_DIR\" \"$LEGACY_COMPLETE_DIR\" \"$LEGACY_STATUS\" \"$LEGACY_FILES\" > \"{}\"\nexit 0\n",
+            "#!/bin/sh\nprintf 'NZ=%s\\nCUSTOM_DIR=%s\\nCUSTOM_STATUS=%s\\nCUSTOM_FILES=%s\\nCUSTOM_GROUP=%s\\nCUSTOM_REPAIR=%s\\nCUSTOM_UNPACK=%s\\n' \"$NZBRUSH_COMPLETE_DIR\" \"$LEGACY_COMPLETE_DIR\" \"$LEGACY_STATUS\" \"$LEGACY_FILES\" \"$LEGACY_GROUP\" \"$LEGACY_REPAIR\" \"$LEGACY_UNPACK\" > \"{}\"\nexit 0\n",
             out_file.display()
         ),
     )
@@ -443,8 +443,17 @@ async fn test_configurable_script_env_prefixes() {
     let dumped = std::fs::read_to_string(&out_file).unwrap();
     assert!(dumped.contains("CUSTOM_DIR="));
     assert!(dumped.contains("PrefixJob"));
-    assert!(dumped.contains("CUSTOM_STATUS=0"));
-    assert!(dumped.contains("payload.bin"));
+    assert!(dumped.contains("CUSTOM_STATUS=Running"), "got: {dumped}");
+    assert!(dumped.contains("CUSTOM_REPAIR=1"), "got: {dumped}");
+    assert!(dumped.contains("CUSTOM_UNPACK=1"), "got: {dumped}");
+    assert!(dumped.contains("CUSTOM_GROUP=alt.binaries.test"), "got: {dumped}");
+    let files_line = dumped
+        .lines()
+        .find_map(|l| l.strip_prefix("CUSTOM_FILES="))
+        .expect("CUSTOM_FILES missing");
+    let parsed_files: Vec<String> =
+        serde_json::from_str(files_line).expect("CUSTOM_FILES must be a valid JSON array");
+    assert_eq!(parsed_files, vec!["payload.bin".to_string()]);
 
     nntp.shutdown();
 }

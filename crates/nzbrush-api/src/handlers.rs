@@ -714,7 +714,31 @@ fn handle_move_nzf_bulk(engine: &NzbEngine, params: &HashMap<String, String>) ->
     let ok = engine
         .move_job_files_direction(nzo_id, nzf_ids, direction, size)
         .unwrap_or(false);
-    (StatusCode::OK, json!({ "status": ok }))
+    let current_nzf_ids: Vec<String> = engine
+        .store
+        .get_job_files(nzo_id)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|f| !f.deleted)
+        .map(|f| format!("{}_{}", f.nzo_id, f.file_index))
+        .collect();
+    (
+        StatusCode::OK,
+        json!({ "status": ok, "nzf_ids": current_nzf_ids }),
+    )
+}
+
+fn format_age_short(age_secs: i64) -> String {
+    let s = age_secs.max(0);
+    if s < 60 {
+        format!("{s}s")
+    } else if s < 3600 {
+        format!("{}m", s / 60)
+    } else if s < 86_400 {
+        format!("{}h", s / 3600)
+    } else {
+        format!("{}d", s / 86_400)
+    }
 }
 
 fn handle_get_files(engine: &NzbEngine, params: &HashMap<String, String>) -> (StatusCode, Value) {
@@ -724,18 +748,41 @@ fn handle_get_files(engine: &NzbEngine, params: &HashMap<String, String>) -> (St
             json!({ "status": false, "error": "Missing 'value' nzo_id" }),
         );
     };
+    let job = engine.store.get_job(nzo_id).ok().flatten();
+    let now_ts = jiff::Timestamp::now().as_second();
+    let job_age = job
+        .as_ref()
+        .map(|j| format_age_short(now_ts.saturating_sub(j.post_date.unwrap_or(j.created_at))))
+        .unwrap_or_else(|| "0s".to_string());
+
     let files = engine.store.get_job_files(nzo_id).unwrap_or_default();
     let list: Vec<Value> = files
         .into_iter()
         .filter(|f| !f.deleted)
         .map(|f| {
+            let bytes_left = if f.completed {
+                0u64
+            } else {
+                let verified_bytes: u64 = engine
+                    .store
+                    .get_file_segments(&f.nzo_id, f.file_index)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|s| s.state == nzbrush_core::state::SegmentState::Verified)
+                    .map(|s| s.decoded_len.unwrap_or(s.declared_bytes))
+                    .sum();
+                f.declared_bytes.saturating_sub(verified_bytes)
+            };
             json!({
                 "id": f.file_index,
                 "nzf_id": format!("{}_{}", f.nzo_id, f.file_index),
                 "filename": f.filename,
                 "status": if f.completed { "finished" } else { "active" },
                 "bytes": f.declared_bytes,
+                "bytes_left": bytes_left,
                 "mb": format!("{:.2}", f.declared_bytes as f64 / 1_048_576.0),
+                "mbleft": format!("{:.2}", bytes_left as f64 / 1_048_576.0),
+                "age": job_age,
                 "is_par2": f.is_par2,
             })
         })
@@ -744,23 +791,40 @@ fn handle_get_files(engine: &NzbEngine, params: &HashMap<String, String>) -> (St
 }
 
 fn handle_switch(engine: &NzbEngine, params: &HashMap<String, String>) -> (StatusCode, Value) {
-    let Some(nzo_id) = params.get("value") else {
+    let Some(nzo_id) = params.get("value").filter(|s| !s.trim().is_empty()) else {
         return (
             StatusCode::BAD_REQUEST,
             json!({ "status": false, "error": "Missing 'value' nzo_id" }),
         );
     };
-    let Some(pos) = params.get("value2").and_then(|s| s.parse::<usize>().ok()) else {
+    let Some(target) = params.get("value2").filter(|s| !s.trim().is_empty()) else {
         return (
             StatusCode::BAD_REQUEST,
-            json!({ "status": false, "error": "Missing or invalid 'value2' target index" }),
+            json!({ "status": false, "error": "Missing 'value2' target index or nzo_id" }),
         );
     };
-    let ok = engine.switch_job_position(nzo_id, pos).unwrap_or(false);
-    (
-        StatusCode::OK,
-        json!({ "status": ok, "result": { "position": pos } }),
-    )
+    match engine.switch_job_by_target(nzo_id, target) {
+        Ok(Some((pos, prio))) => (
+            StatusCode::OK,
+            json!({
+                "status": true,
+                "result": {
+                    "position": pos,
+                    "priority": prio,
+                }
+            }),
+        ),
+        _ => (
+            StatusCode::OK,
+            json!({
+                "status": false,
+                "result": {
+                    "position": -1,
+                    "priority": 0,
+                }
+            }),
+        ),
+    }
 }
 
 fn handle_history(engine: &NzbEngine, params: &HashMap<String, String>) -> (StatusCode, Value) {

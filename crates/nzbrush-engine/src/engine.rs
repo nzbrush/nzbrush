@@ -803,6 +803,31 @@ impl NzbEngine {
         Ok(true)
     }
 
+    /// Reorder job in queue accepting EITHER a numeric 0-based target index OR another `nzo_id`.
+    /// Returns `Ok(Some((new_position, priority_i32)))` when moved, or `Ok(None)` if not found.
+    pub fn switch_job_by_target(&self, nzo_id: &str, target: &str) -> Result<Option<(usize, i32)>> {
+        let mut jobs = self.store.list_active_jobs()?;
+        let Some(cur_pos) = jobs.iter().position(|j| j.nzo_id == nzo_id) else {
+            return Ok(None);
+        };
+        let target_index = if let Ok(idx) = target.trim().parse::<usize>() {
+            idx
+        } else if let Some(other_pos) = jobs.iter().position(|j| j.nzo_id == target.trim()) {
+            other_pos
+        } else {
+            return Ok(None);
+        };
+        let item = jobs.remove(cur_pos);
+        let prio = item.priority.as_i32();
+        let insert_at = target_index.min(jobs.len());
+        jobs.insert(insert_at, item);
+        for (idx, mut j) in jobs.into_iter().enumerate() {
+            j.queue_order = (idx + 1) as i64;
+            self.store.update_job(&j)?;
+        }
+        Ok(Some((insert_at, prio)))
+    }
+
     /// Retry a failed/incomplete job from history: re-fetches ONLY missing segments,
     /// optionally merging a supplemental NZB or updating password.
     pub fn retry_job(
@@ -1849,9 +1874,20 @@ impl NzbEngine {
 
         // Refresh config in case category or settings changed during download
         let pp_cfg = self.config_snapshot();
+        let primary_group = self
+            .store
+            .get_job_files(&job.nzo_id)
+            .ok()
+            .and_then(|files| {
+                files
+                    .into_iter()
+                    .find_map(|f| f.groups.into_iter().find(|g| !g.trim().is_empty()))
+            })
+            .unwrap_or_default();
         match run_post_processing(
             &pp_cfg,
             &mut job,
+            &primary_group,
             streaming_par2.as_ref(),
             direct_unpack_report,
             idx_pw.as_deref(),

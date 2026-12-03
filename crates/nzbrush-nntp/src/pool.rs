@@ -20,6 +20,70 @@ pub struct RequiredServerFailure {
     pub reason: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PeriodKeys {
+    day: (i16, i8, i8),
+    week: (i16, i8),
+    month: (i16, i8),
+}
+
+/// Rolling UTC day / ISO-week / month byte counters for accurate provider traffic stats.
+struct PeriodBytesTracker {
+    keys: PeriodKeys,
+    bytes_day: u64,
+    bytes_week: u64,
+    bytes_month: u64,
+}
+
+impl PeriodBytesTracker {
+    fn new(now: Timestamp, day: u64, week: u64, month: u64) -> Self {
+        Self {
+            keys: Self::keys_for(now),
+            bytes_day: day,
+            bytes_week: week,
+            bytes_month: month,
+        }
+    }
+
+    fn keys_for(ts: Timestamp) -> PeriodKeys {
+        let dt = Offset::UTC.to_datetime(ts).date();
+        let iso = dt.iso_week_date();
+        PeriodKeys {
+            day: (dt.year(), dt.month(), dt.day()),
+            week: (iso.year(), iso.week()),
+            month: (dt.year(), dt.month()),
+        }
+    }
+
+    fn rollover(&mut self, ts: Timestamp) {
+        let cur = Self::keys_for(ts);
+        if self.keys.day != cur.day {
+            self.keys.day = cur.day;
+            self.bytes_day = 0;
+        }
+        if self.keys.week != cur.week {
+            self.keys.week = cur.week;
+            self.bytes_week = 0;
+        }
+        if self.keys.month != cur.month {
+            self.keys.month = cur.month;
+            self.bytes_month = 0;
+        }
+    }
+
+    fn record(&mut self, bytes: u64, ts: Timestamp) {
+        self.rollover(ts);
+        self.bytes_day = self.bytes_day.saturating_add(bytes);
+        self.bytes_week = self.bytes_week.saturating_add(bytes);
+        self.bytes_month = self.bytes_month.saturating_add(bytes);
+    }
+
+    fn snapshot(&mut self, ts: Timestamp) -> (u64, u64, u64) {
+        self.rollover(ts);
+        (self.bytes_day, self.bytes_week, self.bytes_month)
+    }
+}
+
 /// Live runtime state for one configured NNTP provider.
 pub struct ProviderRuntime {
     pub config: Mutex<ServerConfig>,
@@ -27,6 +91,7 @@ pub struct ProviderRuntime {
     idle_conns: Mutex<VecDeque<NntpConnection>>,
     pub active_conns: AtomicUsize,
     pub bytes_total: AtomicU64,
+    period_bytes: Mutex<PeriodBytesTracker>,
     pub articles_tried: AtomicU64,
     pub articles_success: AtomicU64,
     pub articles_failed: AtomicU64,
@@ -39,12 +104,19 @@ pub struct ProviderRuntime {
 impl ProviderRuntime {
     fn new(cfg: ServerConfig, initial_stats: Option<&ServerStatsRecord>) -> Self {
         let max_conns = cfg.connections.max(1);
+        let now = Timestamp::now();
         Self {
             config: Mutex::new(cfg),
             permits: Arc::new(Semaphore::new(max_conns)),
             idle_conns: Mutex::new(VecDeque::new()),
             active_conns: AtomicUsize::new(0),
             bytes_total: AtomicU64::new(initial_stats.map(|s| s.bytes_total).unwrap_or(0)),
+            period_bytes: Mutex::new(PeriodBytesTracker::new(
+                now,
+                initial_stats.map(|s| s.bytes_day).unwrap_or(0),
+                initial_stats.map(|s| s.bytes_week).unwrap_or(0),
+                initial_stats.map(|s| s.bytes_month).unwrap_or(0),
+            )),
             articles_tried: AtomicU64::new(initial_stats.map(|s| s.articles_tried).unwrap_or(0)),
             articles_success: AtomicU64::new(initial_stats.map(|s| s.articles_success).unwrap_or(0)),
             articles_failed: AtomicU64::new(initial_stats.map(|s| s.articles_failed).unwrap_or(0)),
@@ -52,6 +124,33 @@ impl ProviderRuntime {
             backoff_until: Mutex::new(None),
             quota_exhausted: AtomicBool::new(false),
             last_error: Mutex::new(initial_stats.and_then(|s| s.last_error.clone())),
+        }
+    }
+
+    /// Record downloaded bytes against cumulative total and rolling UTC day/week/month buckets.
+    pub fn record_bytes_at(&self, bytes: u64, ts: Timestamp) {
+        self.bytes_total.fetch_add(bytes, Ordering::Relaxed);
+        self.period_bytes.lock().record(bytes, ts);
+    }
+
+    pub fn snapshot_stats(&self) -> ServerStatsRecord {
+        self.snapshot_stats_at(Timestamp::now())
+    }
+
+    pub fn snapshot_stats_at(&self, ts: Timestamp) -> ServerStatsRecord {
+        let cfg = self.config.lock();
+        let bytes = self.bytes_total.load(Ordering::Relaxed);
+        let (bytes_day, bytes_week, bytes_month) = self.period_bytes.lock().snapshot(ts);
+        ServerStatsRecord {
+            server_name: cfg.name.clone(),
+            bytes_total: bytes,
+            bytes_day,
+            bytes_week,
+            bytes_month,
+            articles_tried: self.articles_tried.load(Ordering::Relaxed),
+            articles_success: self.articles_success.load(Ordering::Relaxed),
+            articles_failed: self.articles_failed.load(Ordering::Relaxed),
+            last_error: self.last_error.lock().clone(),
         }
     }
 
@@ -83,22 +182,6 @@ impl ProviderRuntime {
             }
         }
         true
-    }
-
-    pub fn snapshot_stats(&self) -> ServerStatsRecord {
-        let cfg = self.config.lock();
-        let bytes = self.bytes_total.load(Ordering::Relaxed);
-        ServerStatsRecord {
-            server_name: cfg.name.clone(),
-            bytes_total: bytes,
-            bytes_day: bytes,
-            bytes_week: bytes,
-            bytes_month: bytes,
-            articles_tried: self.articles_tried.load(Ordering::Relaxed),
-            articles_success: self.articles_success.load(Ordering::Relaxed),
-            articles_failed: self.articles_failed.load(Ordering::Relaxed),
-            last_error: self.last_error.lock().clone(),
-        }
     }
 
     pub fn has_idle_capacity(&self) -> bool {
@@ -535,7 +618,7 @@ impl ProviderPool {
                                 Ok(body) => {
                                     let blen = body.len() as u64;
                                     provider.articles_success.fetch_add(1, Ordering::Relaxed);
-                                    provider.bytes_total.fetch_add(blen, Ordering::Relaxed);
+                                    provider.record_bytes_at(blen, Timestamp::now());
                                     provider.consecutive_failures.store(0, Ordering::Relaxed);
                                     self.total_bytes_downloaded.fetch_add(blen, Ordering::Relaxed);
                                     self.speed_meter.lock().record(blen);

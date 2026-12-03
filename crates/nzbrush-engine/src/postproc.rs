@@ -55,9 +55,11 @@ pub trait Par2VolumeFetcher {
 }
 
 /// Run the complete post-processing pipeline for a job.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_post_processing<F: Par2VolumeFetcher>(
     cfg: &Config,
     job: &mut JobRecord,
+    primary_group: &str,
     streaming_par2: Option<&StreamingPar2Verifier>,
     direct_unpack_report: Option<ExtractReport>,
     indexer_header_pw: Option<&str>,
@@ -125,7 +127,16 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                         });
                         par2_verify_reports.push(vrep);
                         let script_log =
-                            maybe_run_pp_script(cfg, job, &job.work_dir, 1, false, &[], faults)
+                            maybe_run_pp_script(
+                                cfg,
+                                job,
+                                &job.work_dir,
+                                1,
+                                false,
+                                &[],
+                                primary_group,
+                                faults,
+                            )
                                 .await;
                         return Ok(PostProcResult::Failed {
                             reason: msg,
@@ -177,7 +188,16 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                             actions: verify_actions,
                         });
                         let script_log =
-                            maybe_run_pp_script(cfg, job, &job.work_dir, 1, false, &[], faults)
+                            maybe_run_pp_script(
+                                cfg,
+                                job,
+                                &job.work_dir,
+                                1,
+                                false,
+                                &[],
+                                primary_group,
+                                faults,
+                            )
                                 .await;
                         return Ok(PostProcResult::Failed {
                             reason: format!("SFV verification failed: {e}"),
@@ -280,6 +300,7 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                                         2,
                                         false,
                                         &[],
+                                        primary_group,
                                         faults,
                                     )
                                     .await;
@@ -306,6 +327,7 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                                 2,
                                 false,
                                 &[],
+                                primary_group,
                                 faults,
                             )
                             .await;
@@ -446,7 +468,17 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
             UnwantedExtAction::Fail => {
                 let _ = std::fs::remove_dir_all(&publish_staging);
                 let script_log =
-                    maybe_run_pp_script(cfg, job, &job.work_dir, 3, false, &[], faults).await;
+                    maybe_run_pp_script(
+                        cfg,
+                        job,
+                        &job.work_dir,
+                        3,
+                        false,
+                        &[],
+                        primary_group,
+                        faults,
+                    )
+                    .await;
                 return Ok(PostProcResult::Failed {
                     reason: msg,
                     stages,
@@ -527,6 +559,7 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
         0,
         true,
         &final_files,
+        primary_group,
         faults,
     )
     .await;
@@ -562,6 +595,7 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn maybe_run_pp_script(
     cfg: &Config,
     job: &JobRecord,
@@ -569,6 +603,7 @@ async fn maybe_run_pp_script(
     pp_status: i32,
     job_ok: bool,
     final_files: &[PathBuf],
+    primary_group: &str,
     faults: &FaultInjector,
 ) -> Option<ScriptLogRecord> {
     let sname = job.script.trim();
@@ -580,7 +615,18 @@ async fn maybe_run_pp_script(
     if let Some(ref pw) = job.password {
         secrets.push(pw.as_str());
     }
-    match run_post_proc_script(cfg, sname, job, dir, pp_status, job_ok, final_files, &secrets).await
+    match run_post_proc_script(
+        cfg,
+        sname,
+        job,
+        dir,
+        pp_status,
+        job_ok,
+        final_files,
+        primary_group,
+        &secrets,
+    )
+    .await
     {
         Ok(res) => Some(res.log_record),
         Err(e) => Some(ScriptLogRecord {

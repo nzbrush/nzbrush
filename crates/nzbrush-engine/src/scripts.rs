@@ -193,8 +193,8 @@ pub async fn run_pre_queue_script(
     })
 }
 
-/// Execute a Post-Processing script using `NZBRUSH_*` environment variables.
-/// Receives NO positional arguments — purely `NZBRUSH_*` environment variables.
+/// Execute a Post-Processing script using `NZBRUSH_*` (and any configured `script_env_prefixes`)
+/// environment variables. Receives NO positional arguments.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_post_proc_script(
     cfg: &Config,
@@ -204,15 +204,35 @@ pub async fn run_post_proc_script(
     pp_status: i32,
     job_status_ok: bool,
     final_files: &[PathBuf],
+    primary_group: &str,
     secrets_to_redact: &[&str],
 ) -> Result<ScriptRunResult> {
     let path = resolve_script_path(cfg, script_name)?;
     let started_at = Timestamp::now().as_second();
 
-    let files_list: Vec<String> = final_files
+    let mut rel_files: Vec<String> = final_files
         .iter()
-        .map(|p| p.to_string_lossy().into_owned())
+        .map(|p| {
+            p.strip_prefix(complete_dir)
+                .unwrap_or(p.as_path())
+                .to_string_lossy()
+                .replace('\\', "/")
+        })
         .collect();
+    rel_files.sort();
+    let files_json = serde_json::to_string(&rel_files).unwrap_or_else(|_| "[]".to_string());
+
+    let repair_flag = if job.pp_level.as_i32() >= PostProcessLevel::Repair.as_i32() {
+        "1"
+    } else {
+        "0"
+    };
+    let unpack_flag = if job.pp_level.as_i32() >= PostProcessLevel::Unpack.as_i32() {
+        "1"
+    } else {
+        "0"
+    };
+    let status_label = if job_status_ok { "Running" } else { "Failed" };
 
     let orig_nzb = job
         .source
@@ -227,11 +247,14 @@ pub async fn run_post_proc_script(
             ("ORIG_NAME", job.name.clone()),
             ("COMPLETE_DIR", complete_dir.to_string_lossy().into_owned()),
             ("CAT", job.category.clone()),
+            ("GROUP", primary_group.to_string()),
             ("PP", job.pp_level.as_i32().to_string()),
+            ("REPAIR", repair_flag.to_string()),
+            ("UNPACK", unpack_flag.to_string()),
             ("PP_STATUS", pp_status.to_string()),
-            ("STATUS", if job_status_ok { "0" } else { "1" }.to_string()),
+            ("STATUS", status_label.to_string()),
             ("FAIL_MSG", job.fail_message.clone()),
-            ("FILES", files_list.join("\n")),
+            ("FILES", files_json),
             ("BYTES", job.bytes_total.to_string()),
             ("BYTES_DOWNLOADED", job.bytes_downloaded.to_string()),
             ("SCRIPT", script_name.to_string()),
