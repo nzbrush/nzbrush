@@ -16,7 +16,7 @@ static ARTICLE_BUF_POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
 /// Acquire a cleared reusable article buffer with capacity at least `min_cap`.
 ///
-/// Buffers sized in `64 KiB ..= 2 MiB` are served from a bounded global pool (up to 24 buffers)
+/// Buffers sized in `64 KiB ..= 2 MiB` are served from a bounded global pool (up to 36 buffers)
 /// to avoid repeated large-allocation page faults across article fetches and yEnc decodes.
 pub fn acquire_article_buf(min_cap: usize) -> Vec<u8> {
     if !(ARTICLE_BUF_MIN_CAP..=ARTICLE_BUF_MAX_CAP).contains(&min_cap) {
@@ -62,7 +62,7 @@ pub fn acquire_article_buf(min_cap: usize) -> Vec<u8> {
 }
 
 /// Return a finished article buffer to the bounded global pool if its capacity is within
-/// `64 KiB ..= 2 MiB` and the pool has fewer than 24 buffers; otherwise drop it outside the lock.
+/// `64 KiB ..= 2 MiB` and the pool has fewer than 36 buffers; otherwise drop it outside the lock.
 pub fn release_article_buf(mut buf: Vec<u8>) {
     let cap = buf.capacity();
     if (ARTICLE_BUF_MIN_CAP..=ARTICLE_BUF_MAX_CAP).contains(&cap) {

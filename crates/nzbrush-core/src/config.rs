@@ -706,6 +706,10 @@ pub struct Config {
     pub default_pp: PostProcessLevel,
     #[serde(default = "default_true")]
     pub par2_streaming_verify: bool,
+    /// When true, require full MD5 + CRC32 verification on every PAR2 slice instead of
+    /// CRC32-first quick verification for intact expected-size files.
+    #[serde(default)]
+    pub par2_full_md5_verify: bool,
     #[serde(default = "default_true")]
     pub par2_inplace: bool,
     #[serde(default = "default_par2_threads")]
@@ -828,6 +832,7 @@ impl Config {
             min_free_space_bytes: 0,
             default_pp: PostProcessLevel::Delete,
             par2_streaming_verify: true,
+            par2_full_md5_verify: false,
             par2_inplace: true,
             par2_threads: default_par2_threads(),
             par2_memory_mb: default_par2_mem(),

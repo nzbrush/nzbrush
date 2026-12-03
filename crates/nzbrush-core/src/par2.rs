@@ -532,20 +532,47 @@ fn find_magic(haystack: &[u8]) -> Option<usize> {
     haystack.windows(8).position(|w| w == PAR2_MAGIC)
 }
 
-/// Compute padded PAR2 slice checksum (zero-padded to `slice_size` for the final partial slice).
+const ZERO_PAD: [u8; 4096] = [0u8; 4096];
+
+/// Extend an IEEE 802.3 CRC32 over `pad_len` trailing zero bytes in O(log(pad_len)) with zero heap allocation.
+#[inline]
+fn crc32_pad_zeros(crc: u32, pad_len: u64) -> u32 {
+    if pad_len == 0 {
+        return crc;
+    }
+    // IEEE 802.3 CRC32 uses init = !0 and xorout = !0, so appending `pad_len` zero bytes
+    // advances the un-finalized state `!crc` by `pad_len` zero bytes and re-finalizes with `^ !0`.
+    crate::storage::crc32_combine(!crc, !0u32, pad_len)
+}
+
+/// Compute padded PAR2 slice CRC32 (zero-padded to `slice_size` for the final partial slice)
+/// with zero heap allocation.
+pub fn compute_slice_crc32(data: &[u8], slice_size: usize) -> u32 {
+    let crc = crc32fast::hash(data);
+    if data.len() < slice_size {
+        crc32_pad_zeros(crc, (slice_size - data.len()) as u64)
+    } else {
+        crc
+    }
+}
+
+/// Compute padded PAR2 slice checksum (zero-padded to `slice_size` for the final partial slice)
+/// with zero heap allocation.
 fn compute_slice_checksum(data: &[u8], slice_size: usize) -> Par2SliceChecksum {
-    let mut crc_hasher = crc32fast::Hasher::new();
+    let crc32 = compute_slice_crc32(data, slice_size);
     let mut md5_hasher = Md5::new();
-    crc_hasher.update(data);
     md5_hasher.update(data);
     if data.len() < slice_size {
-        let pad = vec![0u8; slice_size - data.len()];
-        crc_hasher.update(&pad);
-        md5_hasher.update(&pad);
+        let mut rem = slice_size - data.len();
+        while rem > 0 {
+            let n = rem.min(ZERO_PAD.len());
+            md5_hasher.update(&ZERO_PAD[..n]);
+            rem -= n;
+        }
     }
     Par2SliceChecksum {
         md5: md5_hasher.finalize().into(),
-        crc32: crc_hasher.finalize(),
+        crc32,
     }
 }
 
@@ -560,12 +587,23 @@ pub struct Par2FileSpec {
     pub checksums: Vec<Par2SliceChecksum>,
 }
 
-/// Lock-free computation of PAR2 slice checksums for every complete slice contained in `[offset, offset + data.len())`.
-pub fn verify_par2_range(
+/// Lock-free verification of every complete PAR2 slice contained in `[offset, offset + data.len())`.
+///
+/// When `full_md5_verify` is `false` (CRC32-first quick mode):
+/// - If a covered slice spans the entire `data` segment and `segment_crc32` is provided, its
+///   precomputed CRC32 is reused directly (zero extra hashing, zero heap allocation), zero-padded
+///   via GF(2) CRC32-combine for short final slices.
+/// - Otherwise, only the slice CRC32 is computed with zero heap allocation.
+/// - Slices matching `expected.crc32` are accepted without computing MD5; mismatches fail immediately.
+///
+/// When `full_md5_verify` is `true`, both MD5 and CRC32 are computed and must match.
+pub fn verify_par2_range_fast(
     spec: &Par2FileSpec,
     offset: u64,
     data: &[u8],
-    file_len: u64,
+    total_size: u64,
+    segment_crc32: Option<u32>,
+    full_md5_verify: bool,
 ) -> Vec<(usize, bool)> {
     let slice_size = spec.slice_size;
     if slice_size == 0 || data.is_empty() {
@@ -578,21 +616,55 @@ pub fn verify_par2_range(
     } else {
         ((end - 1) / slice_size) as usize
     };
+    let slice_size_usize = slice_size as usize;
     let mut out = Vec::new();
     for sidx in first_slice..=last_slice {
         if sidx >= spec.checksums.len() {
             break;
         }
         let s_start = (sidx as u64) * slice_size;
-        let s_end = ((sidx as u64 + 1) * slice_size).min(file_len);
+        let s_end = ((sidx as u64 + 1) * slice_size).min(total_size);
+        if s_start >= s_end {
+            break;
+        }
         if s_start >= offset && s_end <= end {
             let rel_start = (s_start - offset) as usize;
             let rel_end = (s_end - offset) as usize;
-            let actual = compute_slice_checksum(&data[rel_start..rel_end], slice_size as usize);
-            out.push((sidx, actual == spec.checksums[sidx]));
+            let slice_data = &data[rel_start..rel_end];
+            let expected = spec.checksums[sidx];
+            let ok = if !full_md5_verify {
+                let actual_crc = if slice_data.len() == data.len() {
+                    if let Some(pre_crc) = segment_crc32 {
+                        if slice_data.len() < slice_size_usize {
+                            crc32_pad_zeros(pre_crc, (slice_size_usize - slice_data.len()) as u64)
+                        } else {
+                            pre_crc
+                        }
+                    } else {
+                        compute_slice_crc32(slice_data, slice_size_usize)
+                    }
+                } else {
+                    compute_slice_crc32(slice_data, slice_size_usize)
+                };
+                actual_crc == expected.crc32
+            } else {
+                compute_slice_checksum(slice_data, slice_size_usize) == expected
+            };
+            out.push((sidx, ok));
         }
     }
     out
+}
+
+/// Lock-free computation of PAR2 slice checksums for every complete slice contained in `[offset, offset + data.len())`.
+/// Uses CRC32-first quick verification by default; see [`verify_par2_range_fast`] for full options.
+pub fn verify_par2_range(
+    spec: &Par2FileSpec,
+    offset: u64,
+    data: &[u8],
+    file_len: u64,
+) -> Vec<(usize, bool)> {
+    verify_par2_range_fast(spec, offset, data, file_len, None, false)
 }
 
 /// Streaming PAR2 verifier used during download to avoid post-download whole-file re-reads.
@@ -652,6 +724,20 @@ impl StreamingPar2Verifier {
     /// Feed a full contiguous file buffer or aligned slices from download memory.
     /// Any complete PAR2 slice within `[offset, offset + data.len())` is verified immediately!
     pub fn feed_contiguous_range(&mut self, filename: &str, offset: u64, data: &[u8], file_len: u64) {
+        self.feed_contiguous_range_with_mode(filename, offset, data, file_len, None, false);
+    }
+
+    /// Feed a contiguous range from download memory with explicit optional precomputed segment
+    /// CRC32 and full-MD5 toggle.
+    pub fn feed_contiguous_range_with_mode(
+        &mut self,
+        filename: &str,
+        offset: u64,
+        data: &[u8],
+        file_len: u64,
+        segment_crc32: Option<u32>,
+        full_md5_verify: bool,
+    ) {
         let Some(spec) = self.file_specs.get(filename) else {
             return;
         };
@@ -659,13 +745,14 @@ impl StreamingPar2Verifier {
         if slice_size == 0 || data.is_empty() {
             return;
         }
-        let end = offset + data.len() as u64;
+        let end = offset.saturating_add(data.len() as u64);
         let first_slice = (offset / slice_size) as usize;
         let last_slice = if end == 0 {
             0
         } else {
             ((end - 1) / slice_size) as usize
         };
+        let slice_size_usize = slice_size as usize;
 
         let entry = self.verified.entry(filename.to_string()).or_default();
         for sidx in first_slice..=last_slice {
@@ -674,11 +761,35 @@ impl StreamingPar2Verifier {
             }
             let s_start = (sidx as u64) * slice_size;
             let s_end = ((sidx as u64 + 1) * slice_size).min(file_len);
+            if s_start >= s_end {
+                break;
+            }
             if s_start >= offset && s_end <= end {
                 let rel_start = (s_start - offset) as usize;
                 let rel_end = (s_end - offset) as usize;
-                let actual = compute_slice_checksum(&data[rel_start..rel_end], slice_size as usize);
-                let ok = actual == spec.checksums[sidx];
+                let slice_data = &data[rel_start..rel_end];
+                let expected = spec.checksums[sidx];
+                let ok = if !full_md5_verify {
+                    let actual_crc = if slice_data.len() == data.len() {
+                        if let Some(pre_crc) = segment_crc32 {
+                            if slice_data.len() < slice_size_usize {
+                                crc32_pad_zeros(
+                                    pre_crc,
+                                    (slice_size_usize - slice_data.len()) as u64,
+                                )
+                            } else {
+                                pre_crc
+                            }
+                        } else {
+                            compute_slice_crc32(slice_data, slice_size_usize)
+                        }
+                    } else {
+                        compute_slice_crc32(slice_data, slice_size_usize)
+                    };
+                    actual_crc == expected.crc32
+                } else {
+                    compute_slice_checksum(slice_data, slice_size_usize) == expected
+                };
                 entry.insert(sidx, ok);
                 self.streaming_verified_slices += 1;
             }
@@ -753,10 +864,26 @@ fn verify_file_md5_streaming(
 
 /// Verify all recovery files in a PAR2 set, reusing per-slice streaming verification results
 /// even for partially damaged files.
+/// Defaults to CRC32-first quick verification for intact expected-size files; see
+/// [`verify_par2_set_with_mode`] to force full MD5+CRC32 verification.
 pub fn verify_par2_set(
     set: &Par2Set,
     work_dir: &Path,
     streaming: Option<&StreamingPar2Verifier>,
+) -> Result<Par2VerifyReport> {
+    verify_par2_set_with_mode(set, work_dir, streaming, false)
+}
+
+/// Verify all recovery files in a PAR2 set with explicit full-MD5 mode control.
+///
+/// When `full_md5_verify` is `false`, intact slices at the expected offset of an expected-size
+/// file are verified via CRC32 first (skipping MD5 on match). Unexpected-size files and files
+/// with detected damage always verify full MD5+CRC32 on unread slices.
+pub fn verify_par2_set_with_mode(
+    set: &Par2Set,
+    work_dir: &Path,
+    streaming: Option<&StreamingPar2Verifier>,
+    full_md5_verify: bool,
 ) -> Result<Par2VerifyReport> {
     if set.slice_size == 0 {
         return Err(NzbError::Par2("PAR2 set missing Main packet / slice_size".into()));
@@ -851,8 +978,14 @@ pub fn verify_par2_set(
 
             if let Some(csums) = expected {
                 if sidx < csums.len() {
-                    let actual = compute_slice_checksum(&buf[..want_len], slice_size);
-                    if actual == csums[sidx] {
+                    let use_crc_only =
+                        !full_md5_verify && file_len == desc.length && damaged.is_empty();
+                    let ok = if use_crc_only {
+                        compute_slice_crc32(&buf[..want_len], slice_size) == csums[sidx].crc32
+                    } else {
+                        compute_slice_checksum(&buf[..want_len], slice_size) == csums[sidx]
+                    };
+                    if ok {
                         ok_cnt += 1;
                     } else {
                         damaged.push(sidx);
@@ -1693,5 +1826,201 @@ mod tests {
         assert_eq!(rrep.repaired_slices, 1);
         assert!(rrep.verified_after_repair);
         assert_eq!(std::fs::read(&f1).unwrap(), data);
+    }
+
+    #[test]
+    fn test_compute_slice_crc32_zero_pad_matches_padded_hash() {
+        let slice_sizes = [512usize, 4096, 10_000, 16_384];
+        let data_lens = [0usize, 1, 3, 17, 255, 511, 512, 4095, 4096, 4097, 8193, 9999, 16_384];
+        for &slice_size in &slice_sizes {
+            for &len in &data_lens {
+                if len > slice_size {
+                    continue;
+                }
+                let data: Vec<u8> = (0..len).map(|i| ((i * 73 + 19) % 256) as u8).collect();
+                let mut padded = vec![0u8; slice_size];
+                padded[..len].copy_from_slice(&data);
+                let expected_crc = crc32fast::hash(&padded);
+                let actual_crc = compute_slice_crc32(&data, slice_size);
+                assert_eq!(
+                    actual_crc, expected_crc,
+                    "CRC32 zero-pad mismatch for len={len}, slice_size={slice_size}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_compute_slice_checksum_zero_pad_matches_heap_padded() {
+        let slice_size = 16_384usize;
+        for &len in &[0usize, 1, 13, 4095, 4096, 4097, 8192, 12_289, 16_383, 16_384] {
+            let data: Vec<u8> = (0..len).map(|i| ((i * 41 + 7) % 256) as u8).collect();
+            let mut padded = vec![0u8; slice_size];
+            padded[..len].copy_from_slice(&data);
+            let expected_md5: [u8; 16] = Md5::digest(&padded).into();
+            let expected_crc = crc32fast::hash(&padded);
+
+            let actual = compute_slice_checksum(&data, slice_size);
+            assert_eq!(
+                actual.md5, expected_md5,
+                "MD5 zero-pad mismatch for len={len}, slice_size={slice_size}"
+            );
+            assert_eq!(
+                actual.crc32, expected_crc,
+                "CRC32 zero-pad mismatch for len={len}, slice_size={slice_size}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_verify_par2_range_fast_matches_verify_par2_range() {
+        let dir = tempdir().unwrap();
+        let f1 = dir.path().join("sample.bin");
+        let slice_size = 1024u64;
+        // 3 full slices (3072) + 1 short final slice (333) = 3405 bytes
+        let data: Vec<u8> = (0..3405).map(|i| ((i * 23 + 11) % 256) as u8).collect();
+        std::fs::write(&f1, &data).unwrap();
+
+        let par2_paths = create_par2_set(
+            std::slice::from_ref(&f1),
+            dir.path(),
+            "range_fast",
+            slice_size,
+            &[(0, 1)],
+        )
+        .unwrap();
+        let sets = load_par2_files(&par2_paths).unwrap();
+        let set = sets.values().next().unwrap();
+
+        let mut sv = StreamingPar2Verifier::default();
+        sv.register_set(set);
+        let spec = sv.file_spec("sample.bin").unwrap();
+        let total = data.len() as u64;
+
+        // 1. Exact-aligned full slice (slice 1)
+        let s1 = &data[1024..2048];
+        let s1_crc = crc32fast::hash(s1);
+        assert_eq!(
+            verify_par2_range_fast(&spec, 1024, s1, total, Some(s1_crc), false),
+            vec![(1, true)]
+        );
+        assert_eq!(
+            verify_par2_range_fast(&spec, 1024, s1, total, Some(s1_crc), true),
+            verify_par2_range(&spec, 1024, s1, total)
+        );
+
+        // 2. Exact-aligned short final slice (slice 3: 333 bytes < 1024)
+        let s3 = &data[3072..3405];
+        let s3_crc = crc32fast::hash(s3);
+        assert_eq!(
+            verify_par2_range_fast(&spec, 3072, s3, total, Some(s3_crc), false),
+            vec![(3, true)]
+        );
+        assert_eq!(
+            verify_par2_range_fast(&spec, 3072, s3, total, Some(s3_crc), true),
+            verify_par2_range(&spec, 3072, s3, total)
+        );
+
+        // 3. Multi-slice unaligned segment covering slice 1 and slice 2 completely (with leading/trailing partial bytes)
+        let unaligned = &data[500..3200];
+        let unaligned_crc = crc32fast::hash(unaligned);
+        let fast_multi =
+            verify_par2_range_fast(&spec, 500, unaligned, total, Some(unaligned_crc), false);
+        let full_multi =
+            verify_par2_range_fast(&spec, 500, unaligned, total, Some(unaligned_crc), true);
+        let base_multi = verify_par2_range(&spec, 500, unaligned, total);
+        assert_eq!(fast_multi, vec![(1, true), (2, true)]);
+        assert_eq!(fast_multi, full_multi);
+        assert_eq!(fast_multi, base_multi);
+
+        // 4. Partial sub-slice segment covering no complete slice
+        let partial = &data[100..900];
+        assert!(verify_par2_range_fast(
+            &spec,
+            100,
+            partial,
+            total,
+            Some(crc32fast::hash(partial)),
+            false
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn test_verify_par2_range_fast_catches_corrupted_slice_with_valid_yenc_crc_and_repairs() {
+        let dir = tempdir().unwrap();
+        let f1 = dir.path().join("payload.bin");
+        let slice_size = 1024u64;
+        // 4 slices (3 full + 1 short final slice)
+        let orig_data: Vec<u8> = (0..3500).map(|i| ((i * 59 + 13) % 256) as u8).collect();
+        std::fs::write(&f1, &orig_data).unwrap();
+
+        let par2_paths = create_par2_set(
+            std::slice::from_ref(&f1),
+            dir.path(),
+            "corrupt_yenc",
+            slice_size,
+            &[(0, 2)],
+        )
+        .unwrap();
+        let sets = load_par2_files(&par2_paths).unwrap();
+        let set = sets.values().next().unwrap();
+
+        // Corrupt 1 byte inside slice 2 and write the corrupted file to disk
+        let mut bad_data = orig_data.clone();
+        bad_data[2048 + 77] ^= 0x01;
+        std::fs::write(&f1, &bad_data).unwrap();
+
+        let mut sv = StreamingPar2Verifier::default();
+        sv.register_set(set);
+        let spec = sv.file_spec("payload.bin").unwrap();
+        let total = bad_data.len() as u64;
+
+        // Pass the corrupted slice's own valid yEnc segment CRC32 (simulating a valid yEnc
+        // transfer whose payload disagrees with PAR2).
+        let bad_slice = &bad_data[2048..3072];
+        let valid_yenc_crc = crc32fast::hash(bad_slice);
+
+        let quick_res =
+            verify_par2_range_fast(&spec, 2048, bad_slice, total, Some(valid_yenc_crc), false);
+        assert_eq!(quick_res, vec![(2, false)]);
+
+        let full_res =
+            verify_par2_range_fast(&spec, 2048, bad_slice, total, Some(valid_yenc_crc), true);
+        assert_eq!(full_res, vec![(2, false)]);
+
+        // Feed all slices (good slices + the 1 corrupted slice) into StreamingPar2Verifier
+        for (sidx, (start, end)) in [(0usize, 1024usize), (1024, 2048), (2048, 3072), (3072, 3500)]
+            .into_iter()
+            .enumerate()
+        {
+            let seg = &bad_data[start..end];
+            let seg_crc = crc32fast::hash(seg);
+            let res = verify_par2_range_fast(&spec, start as u64, seg, total, Some(seg_crc), false);
+            assert_eq!(res, vec![(sidx, sidx != 2)]);
+            sv.record_verified_slices("payload.bin", &res);
+        }
+
+        // Streaming verification catches the damaged slice with 0 disk re-reads
+        let v_stream = verify_par2_set(set, dir.path(), Some(&sv)).unwrap();
+        assert!(v_stream.needs_repair);
+        assert!(v_stream.repairable);
+        assert_eq!(v_stream.missing_or_damaged_slices, 1);
+        assert_eq!(v_stream.disk_reread_bytes, 0);
+
+        // Disk verification catches it in both CRC32-first and full-MD5 modes
+        let v_quick = verify_par2_set(set, dir.path(), None).unwrap();
+        assert!(v_quick.needs_repair);
+        assert_eq!(v_quick.missing_or_damaged_slices, 1);
+
+        let v_full = verify_par2_set_with_mode(set, dir.path(), None, true).unwrap();
+        assert!(v_full.needs_repair);
+        assert_eq!(v_full.missing_or_damaged_slices, 1);
+
+        // Full PAR2 repair restores the exact original file and passes post-repair MD5 verification
+        let rrep = repair_par2_set(set, dir.path(), &v_full, true).unwrap();
+        assert_eq!(rrep.repaired_slices, 1);
+        assert!(rrep.verified_after_repair);
+        assert_eq!(std::fs::read(&f1).unwrap(), orig_data);
     }
 }

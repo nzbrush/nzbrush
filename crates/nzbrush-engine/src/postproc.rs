@@ -11,7 +11,7 @@ use nzbrush_core::config::{
 use nzbrush_core::error::{NzbError, Result};
 use nzbrush_core::nzb::extract_braced_password;
 use nzbrush_core::par2::{
-    load_par2_files, refresh_recovery_slices, repair_par2_set_with_limits, verify_par2_set,
+    load_par2_files, refresh_recovery_slices, repair_par2_set_with_limits, verify_par2_set_with_mode,
     Par2RepairReport, Par2VerifyReport, StreamingPar2Verifier,
 };
 use nzbrush_core::sorting::{
@@ -97,7 +97,12 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
             let mut all_sets_ok = true;
             for sid in set_ids {
                 let mut set = sets.remove(&sid).unwrap();
-                let mut vrep = verify_par2_set(&set, &job.work_dir, streaming_par2)?;
+                let mut vrep = verify_par2_set_with_mode(
+                    &set,
+                    &job.work_dir,
+                    streaming_par2,
+                    cfg.par2_full_md5_verify,
+                )?;
                 verify_actions.push(format!(
                     "PAR2 set {}: {}/{} slices valid (reread={}B)",
                     &vrep.set_id[..8],
