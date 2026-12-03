@@ -645,6 +645,15 @@ pub struct Config {
     pub top_only: bool,
     #[serde(default)]
     pub bandwidth_limit_bps: u64,
+    /// Configured maximum line speed in bytes/sec (100% reference for percentage `speedlimit`).
+    #[serde(default)]
+    pub bandwidth_max_bps: u64,
+    /// Active percentage speed limit (1..=100) when set via percentage `speedlimit`.
+    #[serde(default)]
+    pub speedlimit_percent: Option<u8>,
+    /// Environment variable prefixes exported to pre-queue, post-processing, and notification scripts.
+    #[serde(default = "default_script_env_prefixes")]
+    pub script_env_prefixes: Vec<String>,
     #[serde(default)]
     pub quota_size_bytes: u64,
     #[serde(default)]
@@ -775,6 +784,9 @@ impl Config {
             max_art_tries: default_art_tries(),
             top_only: false,
             bandwidth_limit_bps: 0,
+            bandwidth_max_bps: 0,
+            speedlimit_percent: None,
+            script_env_prefixes: default_script_env_prefixes(),
             quota_size_bytes: 0,
             quota_period: QuotaPeriod::None,
             quota_resume: false,
@@ -910,6 +922,9 @@ fn default_max_open_handles() -> usize {
 }
 fn default_art_tries() -> u32 {
     3
+}
+fn default_script_env_prefixes() -> Vec<String> {
+    vec!["NZBRUSH_".to_string()]
 }
 fn default_watch_interval() -> u64 {
     5

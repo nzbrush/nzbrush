@@ -504,12 +504,19 @@ async fn handle_queue(
                 );
             }
             "speedlimit" => {
-                let cur_limit = engine.config_snapshot().bandwidth_limit_bps;
-                if let Some(bps) = parse_speed_limit_value(value, cur_limit) {
-                    engine.set_speed_limit(bps);
+                let cfg_snap = engine.config_snapshot();
+                if let Some((bps, pct)) =
+                    parse_speed_limit_spec(value, cfg_snap.bandwidth_max_bps, true)
+                {
+                    engine.set_speed_limit_spec(bps, pct);
                     return (
                         StatusCode::OK,
-                        json!({ "status": true, "speedlimit": bps }),
+                        json!({
+                            "status": true,
+                            "speedlimit": bps,
+                            "speedlimit_abs": bps,
+                            "speedlimit_percent": pct,
+                        }),
                     );
                 }
                 return (
@@ -558,7 +565,17 @@ async fn handle_queue(
         .map(|(idx, j)| job_to_queue_slot(idx, j, engine))
         .collect();
 
+    let cfg_snap = engine.config_snapshot();
     let diag = engine.diagnostics();
+    let speedlimit_display = if let Some(p) = cfg_snap.speedlimit_percent {
+        p.to_string()
+    } else if diag.bandwidth_limit_bps == 0 {
+        "0".to_string()
+    } else if cfg_snap.bandwidth_max_bps > 0 {
+        ((diag.bandwidth_limit_bps.saturating_mul(100)) / cfg_snap.bandwidth_max_bps).to_string()
+    } else {
+        diag.bandwidth_limit_bps.to_string()
+    };
     let bps = diag.current_bytes_per_sec;
     let kbps = bps / 1024.0;
     let queue_timeleft = engine.format_timeleft(left_bytes);
@@ -580,8 +597,9 @@ async fn handle_queue(
                 "paused": diag.global_paused,
                 "paused_all": diag.global_paused,
                 "pp_paused": diag.pp_paused,
-                "speedlimit": diag.bandwidth_limit_bps.to_string(),
+                "speedlimit": speedlimit_display,
                 "speedlimit_abs": diag.bandwidth_limit_bps.to_string(),
+                "bandwidth_max": cfg_snap.bandwidth_max_bps,
                 "kbpersec": format!("{kbps:.2}"),
                 "speed": format_speed(bps),
                 "timeleft": queue_timeleft,
@@ -635,10 +653,26 @@ fn handle_move_nzf_bulk(engine: &NzbEngine, params: &HashMap<String, String>) ->
             json!({ "status": false, "error": "Missing 'value' nzo_id" }),
         );
     };
+
+    // Detect direction keyword (`top`, `bottom`, `up`, `down`) from `name` (when top-level mode=move_nzf_bulk),
+    // `dir`, `direction`, `pos`, `to`, `target`, or `value3`.
+    let name_param = params
+        .get("name")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("move_nzf_bulk"));
+    let name_is_dir = name_param
+        .map(|n| {
+            matches!(
+                n.to_ascii_lowercase().as_str(),
+                "top" | "bottom" | "up" | "down"
+            )
+        })
+        .unwrap_or(false);
+
     let nzf_ids = params
         .get("nzf_ids")
         .or_else(|| params.get("value2"))
-        .or_else(|| params.get("name"))
+        .or_else(|| if !name_is_dir { name_param.map(|_| params.get("name").unwrap()) } else { None })
         .map(|s| s.as_str())
         .unwrap_or("");
     if nzf_ids.trim().is_empty() {
@@ -647,30 +681,36 @@ fn handle_move_nzf_bulk(engine: &NzbEngine, params: &HashMap<String, String>) ->
             json!({ "status": false, "error": "Missing 'nzf_ids' or 'value2' file identifiers" }),
         );
     }
-    let pos_raw = params
-        .get("pos")
-        .or_else(|| params.get("to"))
-        .or_else(|| params.get("target"))
-        .or_else(|| params.get("value3"))
-        .or_else(|| {
-            // If `nzf_ids` was passed separately, `value2` may hold target position
-            if params.contains_key("nzf_ids") {
-                params.get("value2")
-            } else {
-                None
-            }
-        })
-        .map(|s| s.as_str())
-        .unwrap_or("0");
-    let target_pos: usize = if pos_raw.eq_ignore_ascii_case("top") {
-        0
-    } else if pos_raw.eq_ignore_ascii_case("bottom") {
-        usize::MAX
+
+    let direction = if name_is_dir {
+        name_param.unwrap()
     } else {
-        pos_raw.parse::<usize>().unwrap_or(0)
+        params
+            .get("dir")
+            .or_else(|| params.get("direction"))
+            .or_else(|| params.get("pos"))
+            .or_else(|| params.get("to"))
+            .or_else(|| params.get("target"))
+            .or_else(|| params.get("value3"))
+            .or_else(|| {
+                if params.contains_key("nzf_ids") {
+                    params.get("value2")
+                } else {
+                    None
+                }
+            })
+            .map(|s| s.as_str())
+            .unwrap_or("0")
     };
+
+    let size: usize = params
+        .get("size")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(1)
+        .max(1);
+
     let ok = engine
-        .move_job_files_bulk(nzo_id, nzf_ids, target_pos)
+        .move_job_files_direction(nzo_id, nzf_ids, direction, size)
         .unwrap_or(false);
     (StatusCode::OK, json!({ "status": ok }))
 }
@@ -999,11 +1039,39 @@ fn handle_set_config(engine: &NzbEngine, params: &HashMap<String, String>) -> (S
     let value = params.get("value").map(|s| s.as_str()).unwrap_or("");
 
     match keyword.as_str() {
-        "speedlimit" | "bandwidth_limit_bps" => {
-            let cur = engine.config_snapshot().bandwidth_limit_bps;
-            if let Some(bps) = parse_speed_limit_value(value, cur) {
-                engine.set_speed_limit(bps);
+        "speedlimit" => {
+            let cfg_snap = engine.config_snapshot();
+            if let Some((bps, pct)) =
+                parse_speed_limit_spec(value, cfg_snap.bandwidth_max_bps, true)
+            {
+                engine.set_speed_limit_spec(bps, pct);
+                return (
+                    StatusCode::OK,
+                    json!({
+                        "status": true,
+                        "speedlimit": bps,
+                        "speedlimit_abs": bps,
+                        "speedlimit_percent": pct,
+                    }),
+                );
+            }
+        }
+        "bandwidth_limit_bps" => {
+            let cfg_snap = engine.config_snapshot();
+            if let Some((bps, pct)) =
+                parse_speed_limit_spec(value, cfg_snap.bandwidth_max_bps, false)
+            {
+                engine.set_speed_limit_spec(bps, pct);
                 return (StatusCode::OK, json!({ "status": true, "speedlimit": bps }));
+            }
+        }
+        "bandwidth_max" | "bandwidth_max_bps" => {
+            if let Some((max_bps, _)) = parse_speed_limit_spec(value, 0, false) {
+                engine.set_bandwidth_max(max_bps);
+                return (
+                    StatusCode::OK,
+                    json!({ "status": true, "bandwidth_max": max_bps }),
+                );
             }
         }
         "allow_incomplete_nzb" => {
@@ -1201,19 +1269,32 @@ fn parse_bool_param(val: Option<&String>, default: bool) -> bool {
     }
 }
 
-fn parse_speed_limit_value(raw: &str, current_bps: u64) -> Option<u64> {
+/// Parse speedlimit value into `(effective_bps, optional_percent)`:
+/// - `"0"` or `"0%"` -> `(0, Some(0))` (unlimited)
+/// - `<N>%` or bare `1..=100` (when `allow_bare_percent`) -> percentage of `bandwidth_max_bps`
+/// - `<N>K/M/G` or bare `> 100` -> absolute bytes/sec
+fn parse_speed_limit_spec(
+    raw: &str,
+    bandwidth_max_bps: u64,
+    allow_bare_percent: bool,
+) -> Option<(u64, Option<u8>)> {
     let s = raw.trim();
     if s.is_empty() {
         return None;
     }
     let up = s.to_ascii_uppercase();
     if let Some(num) = up.strip_suffix('%') {
-        let pct: f64 = num.trim().parse().ok()?;
-        if pct <= 0.0 {
-            return Some(0);
+        let pct_f: f64 = num.trim().parse().ok()?;
+        let pct = pct_f.round().clamp(0.0, 100.0) as u8;
+        if pct == 0 {
+            return Some((0, Some(0)));
         }
-        let base = if current_bps > 0 { current_bps } else { 1_048_576 };
-        return Some(((base as f64) * (pct / 100.0)).round() as u64);
+        let eff = if bandwidth_max_bps > 0 {
+            ((bandwidth_max_bps as u128 * pct as u128) / 100) as u64
+        } else {
+            0
+        };
+        return Some((eff, Some(pct)));
     }
     for (suffix, mult) in [
         ("GIB", 1024u64 * 1024 * 1024),
@@ -1228,10 +1309,23 @@ fn parse_speed_limit_value(raw: &str, current_bps: u64) -> Option<u64> {
     ] {
         if let Some(num) = up.strip_suffix(suffix) {
             let v: f64 = num.trim().parse().ok()?;
-            return Some((v * mult as f64).round().max(0.0) as u64);
+            return Some(((v * mult as f64).round().max(0.0) as u64, None));
         }
     }
-    s.parse::<u64>().ok()
+    let n = s.parse::<u64>().ok()?;
+    if n == 0 {
+        return Some((0, Some(0)));
+    }
+    if allow_bare_percent && n <= 100 {
+        let pct = n as u8;
+        let eff = if bandwidth_max_bps > 0 {
+            ((bandwidth_max_bps as u128 * pct as u128) / 100) as u64
+        } else {
+            0
+        };
+        return Some((eff, Some(pct)));
+    }
+    Some((n, None))
 }
 
 fn format_speed(bps: f64) -> String {

@@ -150,6 +150,7 @@ pub struct NzbEngine {
     completed_since_idle: AtomicUsize,
     quota_bytes_used: AtomicU64,
     restart_requested: AtomicBool,
+    restart_notify: Arc<tokio::sync::Notify>,
 }
 
 impl NzbEngine {
@@ -199,6 +200,7 @@ impl NzbEngine {
             completed_since_idle: AtomicUsize::new(0),
             quota_bytes_used: AtomicU64::new(0),
             restart_requested: AtomicBool::new(false),
+            restart_notify: Arc::new(tokio::sync::Notify::new()),
         });
 
         // Apply startup schedule recomputation
@@ -381,6 +383,22 @@ impl NzbEngine {
         self.store.reorder_job_files(nzo_id, &indices, target_pos)
     }
 
+    /// Bulk-reorder files inside a job by direction (`top`, `bottom`, `up`, `down`, or 0-based index) and step `size`.
+    pub fn move_job_files_direction(
+        &self,
+        nzo_id: &str,
+        nzf_ids_csv: &str,
+        direction: &str,
+        size: usize,
+    ) -> Result<bool> {
+        let indices: Vec<usize> = nzf_ids_csv
+            .split(',')
+            .filter_map(|t| Self::parse_nzf_index(nzo_id, t))
+            .collect();
+        self.store
+            .move_job_files_direction(nzo_id, &indices, direction, size)
+    }
+
     /// Sort active queue jobs by field and direction.
     pub fn sort_queue(&self, sort_by: &str, ascending: bool) -> Result<bool> {
         self.store.sort_active_jobs(sort_by, ascending)
@@ -430,6 +448,8 @@ impl NzbEngine {
         }));
 
         // 4. Periodic RSS polling loop
+        // When an enabled schedule has `ScheduleAction::ReadRss`, scheduled execution owns
+        // automatic RSS reads and regular periodic polling is paused (manual `rss_now` still works).
         let rss_eng = self.clone();
         handles.push(tokio::spawn(async move {
             loop {
@@ -440,7 +460,15 @@ impl NzbEngine {
                         .max(1)
                 };
                 tokio::time::sleep(Duration::from_secs(interval_secs)).await;
-                if !rss_eng.config.lock().rss_feeds.is_empty() {
+                let should_poll = {
+                    let c = rss_eng.config.lock();
+                    let schedule_owns_rss = c
+                        .schedules
+                        .iter()
+                        .any(|s| s.enabled && matches!(s.action, ScheduleAction::ReadRss));
+                    !schedule_owns_rss && !c.rss_feeds.is_empty()
+                };
+                if should_poll {
                     let _ = rss_eng.poll_rss(false).await;
                 }
             }
@@ -532,8 +560,33 @@ impl NzbEngine {
     }
 
     pub fn set_speed_limit(&self, bps: u64) {
-        self.config.lock().bandwidth_limit_bps = bps;
+        let mut cfg = self.config.lock();
+        cfg.bandwidth_limit_bps = bps;
+        cfg.speedlimit_percent = None;
         self.pool.limiter.set_limit(bps);
+    }
+
+    /// Update speed limit with optional percentage metadata (for `speedlimit` 0..=100% API semantics).
+    pub fn set_speed_limit_spec(&self, bps: u64, percent: Option<u8>) {
+        let mut cfg = self.config.lock();
+        cfg.bandwidth_limit_bps = bps;
+        cfg.speedlimit_percent = percent;
+        self.pool.limiter.set_limit(bps);
+    }
+
+    /// Update configured max line bandwidth and recompute active limit if a percentage cap is active.
+    pub fn set_bandwidth_max(&self, max_bps: u64) {
+        let mut cfg = self.config.lock();
+        cfg.bandwidth_max_bps = max_bps;
+        if let Some(pct) = cfg.speedlimit_percent {
+            let eff = if pct == 0 || max_bps == 0 {
+                0
+            } else {
+                ((max_bps as u128 * pct as u128) / 100) as u64
+            };
+            cfg.bandwidth_limit_bps = eff;
+            self.pool.limiter.set_limit(eff);
+        }
     }
 
     pub fn reset_quota(&self) {
@@ -729,10 +782,18 @@ impl NzbEngine {
 
     pub fn request_restart(&self) {
         self.restart_requested.store(true, Ordering::SeqCst);
+        self.restart_notify.notify_waiters();
     }
 
     pub fn restart_requested(&self) -> bool {
         self.restart_requested.load(Ordering::SeqCst)
+    }
+
+    pub async fn wait_for_restart(&self) {
+        if self.restart_requested.load(Ordering::SeqCst) {
+            return;
+        }
+        self.restart_notify.notified().await;
     }
 
     // =========================================================================

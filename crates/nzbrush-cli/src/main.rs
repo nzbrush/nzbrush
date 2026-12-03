@@ -129,39 +129,59 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Commands::Serve { host, port } => {
-            let mut cfg = load_or_default_config(cli.config.as_deref(), &cli.data_dir)?;
-            if let Some(h) = host {
-                cfg.host = h;
+            loop {
+                let mut cfg = load_or_default_config(cli.config.as_deref(), &cli.data_dir)?;
+                if let Some(ref h) = host {
+                    cfg.host = h.clone();
+                }
+                if let Some(p) = port {
+                    cfg.port = p;
+                }
+                let bind_addr = format!("{}:{}", cfg.host, cfg.port);
+                let engine = NzbEngine::new(cfg.clone())?;
+                let _ = engine.queue_repair();
+
+                let (local_addr, server_handle) =
+                    spawn_http_server(engine.clone(), &bind_addr).await?;
+                tracing::info!("NZBrush listening on http://{}", local_addr);
+
+                // Check provider account expiry warnings on startup
+                let expiry_warnings = engine.check_and_notify_server_expiries().await;
+                for w in expiry_warnings {
+                    tracing::warn!("{w}");
+                }
+
+                // Spawn all 5 background daemon loops:
+                // 1. Download worker
+                // 2. Concurrent Post-Processing worker
+                // 3. Watch-folder scanner
+                // 4. Periodic RSS poller (yields to enabled ReadRss schedules)
+                // 5. Periodic Schedule ticker
+                let bg_loops = engine.spawn_background_loops();
+
+                let should_restart = tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {
+                        tracing::info!("Shutting down NZBrush gracefully...");
+                        false
+                    }
+                    _ = engine.wait_for_restart() => {
+                        tracing::info!("API restart requested — reloading configuration and restarting services...");
+                        // Allow the HTTP `{"status": true}` response to flush before tearing down listener
+                        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                        true
+                    }
+                };
+
+                bg_loops.abort_all();
+                server_handle.abort();
+                engine.pool.disconnect_idle().await;
+
+                if !should_restart {
+                    break;
+                }
+                // Brief pause so OS releases listening socket before re-binding
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
-            if let Some(p) = port {
-                cfg.port = p;
-            }
-            let bind_addr = format!("{}:{}", cfg.host, cfg.port);
-            let engine = NzbEngine::new(cfg.clone())?;
-            let _ = engine.queue_repair();
-
-            let (local_addr, _server_handle) = spawn_http_server(engine.clone(), &bind_addr).await?;
-            tracing::info!("NZBrush listening on http://{}", local_addr);
-
-            // Check provider account expiry warnings on startup
-            let expiry_warnings = engine.check_and_notify_server_expiries().await;
-            for w in expiry_warnings {
-                tracing::warn!("{w}");
-            }
-
-            // Spawn all 5 background daemon loops:
-            // 1. Download worker
-            // 2. Concurrent Post-Processing worker
-            // 3. Watch-folder scanner
-            // 4. Periodic RSS poller
-            // 5. Periodic Schedule ticker
-            let _bg_loops = engine.spawn_background_loops();
-
-            // Wait for Ctrl+C shutdown signal
-            tokio::signal::ctrl_c().await?;
-            tracing::info!("Shutting down NZBrush gracefully...");
-            _bg_loops.abort_all();
-            engine.pool.disconnect_idle().await;
             Ok(())
         }
     }

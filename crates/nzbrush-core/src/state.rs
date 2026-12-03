@@ -763,6 +763,73 @@ impl StateStore {
         Ok(true)
     }
 
+    /// Move selected active files inside a job by direction (`top`, `bottom`, `up`, `down`, or 0-based index) and step `size`.
+    pub fn move_job_files_direction(
+        &self,
+        nzo_id: &str,
+        selected_indices: &[usize],
+        direction: &str,
+        size: usize,
+    ) -> Result<bool> {
+        let dir = direction.trim().to_ascii_lowercase();
+        match dir.as_str() {
+            "top" => return self.reorder_job_files(nzo_id, selected_indices, 0),
+            "bottom" => return self.reorder_job_files(nzo_id, selected_indices, usize::MAX),
+            "up" | "down" => {}
+            _ => {
+                if let Ok(pos) = dir.parse::<usize>() {
+                    return self.reorder_job_files(nzo_id, selected_indices, pos);
+                }
+                return Ok(false);
+            }
+        }
+
+        let files = self.get_job_files(nzo_id)?;
+        let mut order: Vec<usize> = files
+            .into_iter()
+            .filter(|f| !f.deleted)
+            .map(|f| f.file_index)
+            .collect();
+        if order.is_empty() || selected_indices.is_empty() {
+            return Ok(false);
+        }
+        let sel: std::collections::HashSet<usize> = selected_indices.iter().copied().collect();
+        if !order.iter().any(|idx| sel.contains(idx)) {
+            return Ok(false);
+        }
+
+        let steps = size.max(1);
+        for _ in 0..steps {
+            if dir == "up" {
+                for i in 1..order.len() {
+                    if sel.contains(&order[i]) && !sel.contains(&order[i - 1]) {
+                        order.swap(i, i - 1);
+                    }
+                }
+            } else {
+                for i in (0..order.len().saturating_sub(1)).rev() {
+                    if sel.contains(&order[i]) && !sel.contains(&order[i + 1]) {
+                        order.swap(i, i + 1);
+                    }
+                }
+            }
+        }
+
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction()
+            .map_err(|e| NzbError::Database(e.to_string()))?;
+        for (ord, fidx) in order.into_iter().enumerate() {
+            tx.execute(
+                "UPDATE job_files SET file_order = ?3 WHERE nzo_id = ?1 AND file_index = ?2",
+                params![nzo_id, fidx as i64, ord as i64],
+            )
+            .map_err(|e| NzbError::Database(e.to_string()))?;
+        }
+        tx.commit().map_err(|e| NzbError::Database(e.to_string()))?;
+        Ok(true)
+    }
+
     /// Sort active jobs by `name`, `size`, `avg_age`/`age`, `priority`, or `cat` and persist `queue_order`.
     pub fn sort_active_jobs(&self, sort_by: &str, ascending: bool) -> Result<bool> {
         let mut jobs = self.list_active_jobs()?;
