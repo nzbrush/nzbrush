@@ -7,7 +7,7 @@ use jiff::Timestamp;
 use nzbrush_core::config::{ProxyConfig, ServerConfig};
 use nzbrush_core::state::ServerStatsRecord;
 use parking_lot::Mutex;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -407,6 +407,20 @@ impl ProviderPool {
         group: Option<&str>,
         post_date: Option<i64>,
     ) -> BatchFetchOutcome {
+        let none = HashSet::new();
+        self.fetch_batch_excluding(bracketed_ids, group, post_date, &none)
+            .await
+    }
+
+    /// Fetch a batch of articles across available providers, skipping any server names in
+    /// `excluded_servers` (used to fail over corrupt-CRC/bad-yEnc articles to backup providers).
+    pub async fn fetch_batch_excluding(
+        &self,
+        bracketed_ids: &[String],
+        group: Option<&str>,
+        post_date: Option<i64>,
+        excluded_servers: &HashSet<String>,
+    ) -> BatchFetchOutcome {
         let n = bracketed_ids.len();
         type SlotResult = Option<NntpResult<(String, Vec<u8>)>>;
         let mut results: Vec<SlotResult> = (0..n).map(|_| None).collect();
@@ -438,6 +452,9 @@ impl ProviderPool {
                     let c = provider.config.lock();
                     (c.name.clone(), c.required, c.optional, c.send_group)
                 };
+                if excluded_servers.contains(&srv_name) {
+                    continue;
+                }
 
                 let depth = self.pipeline_depth_for(&provider);
                 let mut cursor = 0usize;

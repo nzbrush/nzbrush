@@ -2125,95 +2125,156 @@ impl NzbEngine {
 
                     for (seg, res) in seg_batch.into_iter().zip(outcome.results) {
                         match res {
-                            Ok((_srv, raw_body)) => match decode_yenc(&raw_body) {
-                                Ok(frame) => {
-                                    let decoded_len = frame.data.len() as u64;
-                                    assembler.set_fault(self.faults.current_storage_fault());
-                                    match assembler.write_segment(
-                                        seg.seg_number,
-                                        frame.offset,
-                                        frame.data.clone(),
-                                        frame.actual_crc32,
-                                        frame.total_size,
-                                        frame.declared_file_crc32,
-                                    ) {
-                                        Ok(accepted_new) => {
-                                            // Stream-verify PAR2 slices directly from memory (0 disk rereads!)
-                                            if cfg.par2_streaming_verify && !file.is_par2 {
-                                                streaming_par2.feed_contiguous_range(
-                                                    &file.filename,
-                                                    frame.offset,
-                                                    &frame.data,
-                                                    frame.total_size,
+                            Ok((first_srv, first_raw)) => {
+                                // Decode yEnc and, on corrupt body / CRC mismatch, fail over ONLY
+                                // this segment to backup providers excluding servers that returned
+                                // corrupt payloads.
+                                let mut excluded_srvs = HashSet::new();
+                                let decoded_frame = match decode_yenc(&first_raw) {
+                                    Ok(f) => Ok(f),
+                                    Err(first_err) => {
+                                        excluded_srvs.insert(first_srv.clone());
+                                        let mut last_err = first_err;
+                                        let mut recovered = None;
+                                        let bid = format!(
+                                            "<{}>",
+                                            seg.message_id.trim_matches(|c| c == '<' || c == '>')
+                                        );
+                                        loop {
+                                            let fb = self
+                                                .pool
+                                                .fetch_batch_excluding(
+                                                    std::slice::from_ref(&bid),
+                                                    group.as_deref(),
+                                                    job.post_date,
+                                                    &excluded_srvs,
+                                                )
+                                                .await;
+                                            if let Some(req_fail) = fb.required_failure {
+                                                let _ = assembler.flush_available();
+                                                return Ok(
+                                                    DownloadPhaseOutcome::PausedByRequiredServer(
+                                                        req_fail,
+                                                    ),
                                                 );
                                             }
-                                            self.store.update_job_file_meta(
-                                                &job.nzo_id,
-                                                file.file_index,
-                                                Some(frame.total_size),
-                                                frame.declared_file_crc32,
-                                                false,
-                                            )?;
-                                            self.store.mark_segment_verified(
-                                                &job.nzo_id,
-                                                file.file_index,
-                                                seg.seg_number,
-                                                frame.offset,
-                                                decoded_len,
-                                                frame.actual_crc32,
-                                            )?;
-                                            if accepted_new {
-                                                job.bytes_downloaded += decoded_len;
-                                                let used = self
-                                                    .quota_bytes_used
-                                                    .fetch_add(decoded_len, Ordering::SeqCst)
-                                                    + decoded_len;
-                                                if cfg.quota_size_bytes > 0
-                                                    && used >= cfg.quota_size_bytes
-                                                {
-                                                    let _ = assembler.flush_available();
-                                                    self.store.update_job(job)?;
-                                                    return Ok(
-                                                        DownloadPhaseOutcome::PausedByQuota(
-                                                            format!(
-                                                                "Global download quota ({} bytes) reached",
-                                                                cfg.quota_size_bytes
-                                                            ),
-                                                        ),
-                                                    );
+                                            match fb.results.into_iter().next() {
+                                                Some(Ok((backup_srv, backup_raw))) => {
+                                                    match decode_yenc(&backup_raw) {
+                                                        Ok(frame) => {
+                                                            recovered = Some(frame);
+                                                            break;
+                                                        }
+                                                        Err(e2) => {
+                                                            last_err = e2;
+                                                            if !excluded_srvs.insert(backup_srv) {
+                                                                break;
+                                                            }
+                                                        }
+                                                    }
                                                 }
+                                                _ => break,
                                             }
                                         }
-                                        Err(NzbError::DiskFull(msg)) => {
-                                            self.store.update_job(job)?;
-                                            return Ok(DownloadPhaseOutcome::PausedByDiskFull(msg));
-                                        }
-                                        Err(e) => {
-                                            self.store.update_job(job)?;
-                                            return Ok(
-                                                DownloadPhaseOutcome::InterruptedForRecovery(
-                                                    e.to_string(),
-                                                ),
-                                            );
+                                        match recovered {
+                                            Some(frame) => Ok(frame),
+                                            None => Err(last_err),
                                         }
                                     }
+                                };
+
+                                match decoded_frame {
+                                    Ok(frame) => {
+                                        let decoded_len = frame.data.len() as u64;
+                                        assembler.set_fault(self.faults.current_storage_fault());
+                                        match assembler.write_segment(
+                                            seg.seg_number,
+                                            frame.offset,
+                                            frame.data.clone(),
+                                            frame.actual_crc32,
+                                            frame.total_size,
+                                            frame.declared_file_crc32,
+                                        ) {
+                                            Ok(accepted_new) => {
+                                                // Stream-verify PAR2 slices directly from memory (0 disk rereads!)
+                                                if cfg.par2_streaming_verify && !file.is_par2 {
+                                                    streaming_par2.feed_contiguous_range(
+                                                        &file.filename,
+                                                        frame.offset,
+                                                        &frame.data,
+                                                        frame.total_size,
+                                                    );
+                                                }
+                                                self.store.update_job_file_meta(
+                                                    &job.nzo_id,
+                                                    file.file_index,
+                                                    Some(frame.total_size),
+                                                    frame.declared_file_crc32,
+                                                    false,
+                                                )?;
+                                                self.store.mark_segment_verified(
+                                                    &job.nzo_id,
+                                                    file.file_index,
+                                                    seg.seg_number,
+                                                    frame.offset,
+                                                    decoded_len,
+                                                    frame.actual_crc32,
+                                                )?;
+                                                if accepted_new {
+                                                    job.bytes_downloaded += decoded_len;
+                                                    let used = self
+                                                        .quota_bytes_used
+                                                        .fetch_add(decoded_len, Ordering::SeqCst)
+                                                        + decoded_len;
+                                                    if cfg.quota_size_bytes > 0
+                                                        && used >= cfg.quota_size_bytes
+                                                    {
+                                                        let _ = assembler.flush_available();
+                                                        self.store.update_job(job)?;
+                                                        return Ok(
+                                                            DownloadPhaseOutcome::PausedByQuota(
+                                                                format!(
+                                                                    "Global download quota ({} bytes) reached",
+                                                                    cfg.quota_size_bytes
+                                                                ),
+                                                            ),
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                            Err(NzbError::DiskFull(msg)) => {
+                                                self.store.update_job(job)?;
+                                                return Ok(DownloadPhaseOutcome::PausedByDiskFull(
+                                                    msg,
+                                                ));
+                                            }
+                                            Err(e) => {
+                                                self.store.update_job(job)?;
+                                                return Ok(
+                                                    DownloadPhaseOutcome::InterruptedForRecovery(
+                                                        e.to_string(),
+                                                    ),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        // Corrupt yEnc / bad pcrc32 / truncated article across all tried providers
+                                        self.store.mark_segment_state(
+                                            &job.nzo_id,
+                                            file.file_index,
+                                            seg.seg_number,
+                                            SegmentState::Failed,
+                                            seg.attempts + 1,
+                                        )?;
+                                        job.warnings.push(format!(
+                                            "Segment {} of '{}' failed integrity check: {e}",
+                                            seg.seg_number, file.filename
+                                        ));
+                                        missing_data_segments += 1;
+                                    }
                                 }
-                                Err(e) => {
-                                    // Corrupt yEnc / bad pcrc32 / truncated article
-                                    self.store.mark_segment_state(
-                                        &job.nzo_id,
-                                        file.file_index,
-                                        seg.seg_number,
-                                        SegmentState::Failed,
-                                        seg.attempts + 1,
-                                    )?;
-                                    job.warnings.push(format!(
-                                        "Segment {} of '{}' failed integrity check: {e}",
-                                        seg.seg_number, file.filename
-                                    ));
-                                    missing_data_segments += 1;
-                                }
-                            },
+                            }
                             Err(NntpError::ArticleNotFound) => {
                                 self.store.mark_segment_state(
                                     &job.nzo_id,
