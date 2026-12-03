@@ -285,6 +285,25 @@ impl ProviderPool {
         self.speed_meter.lock().bytes_per_sec()
     }
 
+    /// Record bytes for a named server at an explicit UTC timestamp (useful for period rollover tests).
+    pub fn record_server_bytes_at(&self, name: &str, bytes: u64, ts: Timestamp) {
+        for p in self.providers.lock().iter() {
+            if p.config.lock().name == name {
+                p.record_bytes_at(bytes, ts);
+                break;
+            }
+        }
+    }
+
+    /// Snapshot all server stats evaluated at an explicit UTC timestamp.
+    pub fn all_stats_at(&self, ts: Timestamp) -> Vec<ServerStatsRecord> {
+        self.providers
+            .lock()
+            .iter()
+            .map(|p| p.snapshot_stats_at(ts))
+            .collect()
+    }
+
     /// Check all enabled servers for expired or soon-expiring `expire_date` (YYYY-MM-DD, within 7 days).
     pub fn check_expiry_alerts(&self) -> Vec<(String, String)> {
         let today = Offset::UTC.to_datetime(Timestamp::now()).date();
