@@ -862,9 +862,20 @@ async fn api_contract_auth_backup_schedule_migration_and_client_flow() {
         .await
         .unwrap();
     let pstats = &stats["servers"]["primary"];
-    assert!(pstats.get("articles_failed").is_some());
-    assert!(pstats["articles_tried"].as_u64().unwrap() >= 6);
-    assert_eq!(pstats["articles_failed"].as_u64().unwrap(), 0);
+    let tried_total: u64 = pstats["articles_tried"]
+        .as_object()
+        .expect("articles_tried should be per-day object")
+        .values()
+        .filter_map(|v| v.as_u64())
+        .sum();
+    let failed_total: u64 = pstats["articles_failed"]
+        .as_object()
+        .expect("articles_failed should be per-day object")
+        .values()
+        .filter_map(|v| v.as_u64())
+        .sum();
+    assert!(tried_total >= 6);
+    assert_eq!(failed_total, 0);
 
     // 6. Archive & scriptlog & config_lock
     client

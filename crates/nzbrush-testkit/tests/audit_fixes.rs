@@ -777,11 +777,15 @@ async fn test_runtime_config_persists_across_restart() {
         reloaded_cfg.servers.iter().any(|s| s.name == "newprov" && s.port == 1199),
         "Added provider must survive restart"
     );
-    assert_eq!(reloaded_cfg.bandwidth_limit_bps, 3_145_728);
-    assert_eq!(reloaded_cfg.speedlimit_percent, Some(30));
+    assert_eq!(reloaded_cfg.bandwidth_max_bps, 10 * 1024 * 1024);
+    assert_eq!(
+        reloaded_cfg.speedlimit_percent, None,
+        "Transient speedlimit percentage must reset across restart while bandwidth_max persists"
+    );
+    assert_eq!(reloaded_cfg.bandwidth_limit_bps, 0);
 
     let restarted = NzbEngine::new(reloaded_cfg).unwrap();
-    assert_eq!(restarted.diagnostics().bandwidth_limit_bps, 3_145_728);
+    assert_eq!(restarted.diagnostics().bandwidth_limit_bps, 0);
     assert!(restarted
         .pool
         .all_stats()
