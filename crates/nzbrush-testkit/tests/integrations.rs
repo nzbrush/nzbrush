@@ -366,6 +366,8 @@ exit 0
                 from: "nzbrush@local".into(),
                 to: vec!["user@local".into()],
                 template: Some("Event={event} Cat={category} Title={title}".into()),
+                tls_mode: nzbrush_core::config::SmtpTlsMode::Plain,
+                custom_ca_pem: None,
             },
             events: vec![NotifyEvent::Complete],
             categories: vec!["special".into()],
