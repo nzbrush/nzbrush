@@ -94,6 +94,7 @@ pub fn authorize_api_call(
                 if matches!(
                     mode,
                     "set_config"
+                        | "del_config"
                         | "config"
                         | "set_server"
                         | "del_server"
@@ -126,6 +127,7 @@ pub fn authorize_api_call(
         && matches!(
             mode,
             "set_config"
+                | "del_config"
                 | "set_server"
                 | "del_server"
                 | "set_category"

@@ -4,17 +4,36 @@ use axum::extract::{ConnectInfo, Multipart, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use nzbrush_core::config::{
-    CategoryConfig, PostProcessLevel, Priority, ServerConfig, TlsVerifyLevel,
+    CategoryConfig, Config, NotificationChannelKind, PostProcessLevel, Priority, ServerConfig,
+    TlsVerifyLevel,
 };
 use nzbrush_core::state::{HistoryRecord, JobRecord};
 use nzbrush_engine::engine::{AddJobOptions, NzbEngine};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 pub const API_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+static PROCESS_START: OnceLock<Instant> = OnceLock::new();
+
+fn process_uptime() -> String {
+    let start = PROCESS_START.get_or_init(Instant::now);
+    let secs = start.elapsed().as_secs();
+    let days = secs / 86_400;
+    let hours = (secs % 86_400) / 3600;
+    let mins = (secs % 3600) / 60;
+    if days > 0 {
+        format!("{days}d {hours}h {mins}m")
+    } else if hours > 0 {
+        format!("{hours}h {mins}m")
+    } else {
+        format!("{mins}m")
+    }
+}
 
 /// Unified GET `/api` handler.
 pub async fn api_get_handler(
@@ -54,11 +73,11 @@ pub async fn api_post_handler(
 
         if is_file_field {
             if let Ok(bytes) = field.bytes().await {
-                if !bytes.is_empty() {
+                if uploaded.is_none() || !bytes.is_empty() {
                     let fname = file_name.unwrap_or_else(|| "upload.nzb".to_string());
                     uploaded = Some((fname, bytes.to_vec()));
-                    continue;
                 }
+                continue;
             }
         } else if let Ok(text) = field.text().await {
             params.insert(field_name, text);
@@ -140,6 +159,16 @@ async fn dispatch_api(
             engine.resume_global().await;
             (StatusCode::OK, json!({ "status": true }))
         }
+        "pause_all" => {
+            engine.pause_global(Some("API pause_all".into())).await;
+            engine.pause_pp();
+            (StatusCode::OK, json!({ "status": true }))
+        }
+        "resume_all" => {
+            engine.resume_global().await;
+            engine.resume_pp();
+            (StatusCode::OK, json!({ "status": true }))
+        }
         "pause_pp" => {
             engine.pause_pp();
             (StatusCode::OK, json!({ "status": true }))
@@ -148,6 +177,7 @@ async fn dispatch_api(
             engine.resume_pp();
             (StatusCode::OK, json!({ "status": true }))
         }
+        "warnings" => handle_warnings(&engine, &params),
         "history" => handle_history(&engine, &params),
         "retry" => handle_retry(&engine, &params, uploaded),
         "retry_all" => match engine.retry_all_failed() {
@@ -168,8 +198,9 @@ async fn dispatch_api(
             let scripts = list_scripts(&cfg);
             (StatusCode::OK, json!({ "scripts": scripts }))
         }
-        "get_config" => handle_get_config(&cfg),
+        "get_config" => handle_get_config(&cfg, &params),
         "set_config" | "config" => handle_set_config(&engine, &params),
+        "del_config" => handle_del_config(&engine, &params),
         "set_server" => handle_set_server(&engine, &params),
         "del_server" => handle_del_server(&engine, &params),
         "set_category" => handle_set_category(&engine, &params),
@@ -279,26 +310,49 @@ async fn handle_addfile(
     uploaded: Option<(String, Vec<u8>)>,
 ) -> (StatusCode, Value) {
     let Some((fname, bytes)) = uploaded else {
+        let msg = "Missing multipart NZB file (name or nzbfile)";
+        let _ = engine.store.record_warning("WARNING", msg);
         return (
-            StatusCode::BAD_REQUEST,
-            json!({ "status": false, "error": "Missing multipart NZB file (name or nzbfile)" }),
+            StatusCode::OK,
+            json!({ "status": false, "nzo_ids": [], "error": msg }),
         );
     };
     let opts = parse_add_opts(params, "upload", &fname);
     match engine.add_nzb_bytes(&fname, &bytes, opts).await {
-        Ok(out) => (
-            StatusCode::OK,
-            json!({
-                "status": out.accepted,
-                "nzo_ids": out.nzo_ids,
-                "warnings": out.warnings,
-                "error": out.rejected_reason,
-            }),
-        ),
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            json!({ "status": false, "nzo_ids": [], "error": e.to_string() }),
-        ),
+        Ok(out) => {
+            if !out.accepted {
+                let msg = out
+                    .rejected_reason
+                    .clone()
+                    .unwrap_or_else(|| format!("Invalid NZB file '{fname}'"));
+                let _ = engine.store.record_warning("WARNING", &msg);
+            } else if out.warnings.iter().any(|w| {
+                w.contains("salvaged") || w.contains("Truncated") || w.contains("trailing")
+            }) {
+                let detail = out.warnings.join("; ");
+                let _ = engine.store.record_warning(
+                    "WARNING",
+                    &format!("Incomplete NZB file '{fname}' salvaged: {detail}"),
+                );
+            }
+            (
+                StatusCode::OK,
+                json!({
+                    "status": out.accepted,
+                    "nzo_ids": out.nzo_ids,
+                    "warnings": out.warnings,
+                    "error": out.rejected_reason,
+                }),
+            )
+        }
+        Err(e) => {
+            let msg = format!("Invalid NZB file '{fname}': {e}");
+            let _ = engine.store.record_warning("WARNING", &msg);
+            (
+                StatusCode::OK,
+                json!({ "status": false, "nzo_ids": [], "error": msg }),
+            )
+        }
     }
 }
 
@@ -465,10 +519,12 @@ async fn handle_queue(
             }
             "pause_all" => {
                 engine.pause_global(Some("Queue API pause_all".into())).await;
+                engine.pause_pp();
                 return (StatusCode::OK, json!({ "status": true }));
             }
             "resume_all" => {
                 engine.resume_global().await;
+                engine.resume_pp();
                 return (StatusCode::OK, json!({ "status": true }));
             }
             "delete_nzf" => {
@@ -481,9 +537,6 @@ async fn handle_queue(
                     .delete_job_files_by_nzf_ids(value, target_ids)
                     .unwrap_or(false);
                 return (StatusCode::OK, json!({ "status": ok }));
-            }
-            "move_nzf_bulk" => {
-                return handle_move_nzf_bulk(engine, params);
             }
             "sort" => {
                 let sort_by = params
@@ -567,19 +620,7 @@ async fn handle_queue(
 
     let cfg_snap = engine.config_snapshot();
     let diag = engine.diagnostics();
-    let speedlimit_display = if let Some(p) = cfg_snap.speedlimit_percent {
-        p.to_string()
-    } else if diag.bandwidth_limit_bps == 0 {
-        "0".to_string()
-    } else if let Some(pct) = diag
-        .bandwidth_limit_bps
-        .saturating_mul(100)
-        .checked_div(cfg_snap.bandwidth_max_bps)
-    {
-        pct.to_string()
-    } else {
-        diag.bandwidth_limit_bps.to_string()
-    };
+    let speedlimit_display = compute_speedlimit_display(&cfg_snap, diag.bandwidth_limit_bps);
     let bps = diag.current_bytes_per_sec;
     let kbps = bps / 1024.0;
     let queue_timeleft = engine.format_timeleft(left_bytes);
@@ -591,6 +632,26 @@ async fn handle_queue(
     } else {
         "unknown".to_string()
     };
+    let (free1_gb, total1_gb) = query_disk_space_gb(&cfg_snap.download_dir);
+    let (free2_gb, total2_gb) = if cfg_snap.complete_dir == cfg_snap.download_dir {
+        (free1_gb, total1_gb)
+    } else {
+        query_disk_space_gb(&cfg_snap.complete_dir)
+    };
+    let warnings_count = engine.store.list_warnings().map(|w| w.len()).unwrap_or(0);
+    let have_quota = cfg_snap.quota_size_bytes > 0;
+    let left_quota_bytes = if have_quota {
+        cfg_snap
+            .quota_size_bytes
+            .saturating_sub(diag.total_bytes_downloaded)
+    } else {
+        0
+    };
+    let finish = if limit == usize::MAX {
+        0
+    } else {
+        start + paged.len()
+    };
 
     (
         StatusCode::OK,
@@ -599,11 +660,25 @@ async fn handle_queue(
                 "version": API_VERSION,
                 "status": if diag.global_paused { "Paused" } else if total_slots == 0 { "Idle" } else { "Downloading" },
                 "paused": diag.global_paused,
-                "paused_all": diag.global_paused,
+                "pause_int": "0",
+                "paused_all": diag.global_paused && diag.pp_paused,
                 "pp_paused": diag.pp_paused,
+                "diskspace1": format!("{free1_gb:.2}"),
+                "diskspace1_norm": format_disk_norm(free1_gb),
+                "diskspace2": format!("{free2_gb:.2}"),
+                "diskspace2_norm": format_disk_norm(free2_gb),
+                "diskspacetotal1": format!("{total1_gb:.2}"),
+                "diskspacetotal2": format!("{total2_gb:.2}"),
                 "speedlimit": speedlimit_display,
                 "speedlimit_abs": diag.bandwidth_limit_bps.to_string(),
                 "bandwidth_max": cfg_snap.bandwidth_max_bps,
+                "have_warnings": warnings_count.to_string(),
+                "finishaction": Value::Null,
+                "quota": format_short_bytes(cfg_snap.quota_size_bytes),
+                "have_quota": have_quota,
+                "left_quota": format_short_bytes(left_quota_bytes),
+                "cache_art": estimate_cache_art(diag.current_cache_bytes),
+                "cache_size": format_short_bytes(diag.current_cache_bytes as u64),
                 "kbpersec": format!("{kbps:.2}"),
                 "speed": format_speed(bps),
                 "timeleft": queue_timeleft,
@@ -616,6 +691,7 @@ async fn handle_queue(
                 "noofslots_total": total_slots,
                 "start": start,
                 "limit": if limit == usize::MAX { total_slots } else { limit },
+                "finish": finish,
                 "slots": paged,
             }
         }),
@@ -627,21 +703,37 @@ fn job_to_queue_slot(index: usize, j: &JobRecord, engine: &NzbEngine) -> Value {
     let pct = (j.bytes_downloaded * 100)
         .checked_div(j.bytes_total)
         .map_or(0, |v| v.min(100));
+    let now_ts = jiff::Timestamp::now().as_second();
+    let avg_age = format_age_short(now_ts.saturating_sub(j.post_date.unwrap_or(j.created_at)));
+    let mut labels: Vec<String> = Vec::new();
+    if j.recovered_incomplete {
+        labels.push("INCOMPLETE".to_string());
+    }
+    if j.duplicate_of.is_some() {
+        labels.push("DUPLICATE".to_string());
+    }
     json!({
         "index": index,
         "nzo_id": j.nzo_id,
+        "unpackopts": j.pp_level.as_i32().to_string(),
         "filename": j.name,
         "status": j.status.as_str(),
         "cat": j.category,
         "priority": j.priority.label(),
         "pp": j.pp_level.as_i32(),
         "script": j.script,
+        "labels": labels,
+        "password": j.password.as_deref().unwrap_or(""),
         "mb": format!("{:.2}", j.bytes_total as f64 / 1_048_576.0),
         "mbleft": format!("{:.2}", left as f64 / 1_048_576.0),
+        "mbmissing": "0.00",
         "percentage": pct.to_string(),
         "size": format_mb(j.bytes_total),
         "sizeleft": format_mb(left),
+        "direct_unpack": Value::Null,
         "timeleft": engine.format_timeleft(left),
+        "avg_age": avg_age,
+        "time_added": j.created_at,
         "recovered_incomplete": j.recovered_incomplete,
         "recovered_files": j.recovered_files,
         "recovered_segments": j.recovered_segments,
@@ -705,11 +797,29 @@ fn handle_move_nzf_bulk(engine: &NzbEngine, params: &HashMap<String, String>) ->
             .unwrap_or("0")
     };
 
-    let size: usize = params
-        .get("size")
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(1)
-        .max(1);
+    let size: usize = if direction.eq_ignore_ascii_case("up")
+        || direction.eq_ignore_ascii_case("down")
+    {
+        match params
+            .get("size")
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+        {
+            Some(n) => n,
+            None => {
+                return (
+                    StatusCode::OK,
+                    json!({ "status": false, "error": "expects one parameter" }),
+                );
+            }
+        }
+    } else {
+        params
+            .get("size")
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(1)
+            .max(1)
+    };
 
     let ok = engine
         .move_job_files_direction(nzo_id, nzf_ids, direction, size)
@@ -778,7 +888,7 @@ fn handle_get_files(engine: &NzbEngine, params: &HashMap<String, String>) -> (St
                 "nzf_id": format!("{}_{}", f.nzo_id, f.file_index),
                 "filename": f.filename,
                 "status": if f.completed { "finished" } else { "active" },
-                "bytes": f.declared_bytes,
+                "bytes": format!("{:.2}", f.declared_bytes as f64),
                 "bytes_left": bytes_left,
                 "mb": format!("{:.2}", f.declared_bytes as f64 / 1_048_576.0),
                 "mbleft": format!("{:.2}", bytes_left as f64 / 1_048_576.0),
@@ -827,6 +937,19 @@ fn handle_switch(engine: &NzbEngine, params: &HashMap<String, String>) -> (Statu
     }
 }
 
+fn handle_warnings(engine: &NzbEngine, params: &HashMap<String, String>) -> (StatusCode, Value) {
+    if params
+        .get("name")
+        .map(|s| s.eq_ignore_ascii_case("clear"))
+        .unwrap_or(false)
+    {
+        let _ = engine.store.clear_warnings();
+        return (StatusCode::OK, json!({ "status": true }));
+    }
+    let warnings = engine.store.list_warnings().unwrap_or_default();
+    (StatusCode::OK, json!({ "warnings": warnings }))
+}
+
 fn handle_history(engine: &NzbEngine, params: &HashMap<String, String>) -> (StatusCode, Value) {
     if let Some(action) = params.get("name").map(|s| s.to_ascii_lowercase()) {
         let value = params.get("value").map(|s| s.as_str()).unwrap_or("");
@@ -870,6 +993,39 @@ fn handle_history(engine: &NzbEngine, params: &HashMap<String, String>) -> (Stat
         .list_history(archived, failed_only, cat, search)
         .unwrap_or_default();
     let total = items.len();
+    let now_ts = jiff::Timestamp::now().as_second();
+    let day_cutoff = now_ts.saturating_sub(86_400);
+    let week_cutoff = now_ts.saturating_sub(7 * 86_400);
+    let month_cutoff = now_ts.saturating_sub(30 * 86_400);
+    let mut day_bytes = 0u64;
+    let mut week_bytes = 0u64;
+    let mut month_bytes = 0u64;
+    let mut total_bytes = 0u64;
+    let mut last_history_update = 0i64;
+    for item in &items {
+        total_bytes = total_bytes.saturating_add(item.bytes);
+        if item.completed >= day_cutoff {
+            day_bytes = day_bytes.saturating_add(item.bytes);
+        }
+        if item.completed >= week_cutoff {
+            week_bytes = week_bytes.saturating_add(item.bytes);
+        }
+        if item.completed >= month_cutoff {
+            month_bytes = month_bytes.saturating_add(item.bytes);
+        }
+        if item.completed > last_history_update {
+            last_history_update = item.completed;
+        }
+    }
+
+    let ppslots = engine
+        .store
+        .list_active_jobs()
+        .unwrap_or_default()
+        .iter()
+        .filter(|j| j.status.is_postproc())
+        .count();
+
     let start: usize = params
         .get("start")
         .and_then(|s| s.parse().ok())
@@ -884,7 +1040,7 @@ fn handle_history(engine: &NzbEngine, params: &HashMap<String, String>) -> (Stat
         .iter()
         .skip(start)
         .take(limit)
-        .map(history_to_slot)
+        .map(|h| history_to_slot(engine, h))
         .collect();
 
     (
@@ -893,6 +1049,12 @@ fn handle_history(engine: &NzbEngine, params: &HashMap<String, String>) -> (Stat
             "history": {
                 "version": API_VERSION,
                 "noofslots": total,
+                "ppslots": ppslots,
+                "day_size": format_short_bytes(day_bytes),
+                "week_size": format_short_bytes(week_bytes),
+                "month_size": format_short_bytes(month_bytes),
+                "total_size": format_short_bytes(total_bytes),
+                "last_history_update": last_history_update,
                 "slots": slots,
             }
         }),
@@ -901,7 +1063,14 @@ fn handle_history(engine: &NzbEngine, params: &HashMap<String, String>) -> (Stat
 
 /// Serialize a `HistoryRecord` to the public API schema:
 /// omits deprecated fields `completeness`, `meta`, `series`, `id`, `script_log`.
-fn history_to_slot(h: &HistoryRecord) -> Value {
+fn history_to_slot(engine: &NzbEngine, h: &HistoryRecord) -> Value {
+    let script_line = engine
+        .store
+        .get_last_script_line(&h.nzo_id)
+        .unwrap_or_default();
+    let time_added = h
+        .completed
+        .saturating_sub((h.download_time.saturating_add(h.postproc_time)) as i64);
     json!({
         "nzo_id": h.nzo_id,
         "name": h.name,
@@ -909,17 +1078,28 @@ fn history_to_slot(h: &HistoryRecord) -> Value {
         "category": h.category,
         "pp": h.pp,
         "script": h.script,
+        "report": "",
+        "url": h.failure_url,
+        "url_info": "",
         "status": h.status,
         "fail_message": h.fail_message,
         "bytes": h.bytes,
+        "downloaded": h.bytes,
         "size": format_mb(h.bytes),
         "storage": h.storage,
         "path": h.path,
+        "script_line": script_line,
+        "action_line": "",
         "completed": h.completed,
+        "time_added": time_added,
         "download_time": h.download_time,
         "postproc_time": h.postproc_time,
+        "md5sum": h.content_hash,
+        "password": h.password,
+        "duplicate_key": Value::Null,
         "archive": h.archived,
-        "retry": h.retry_count,
+        "loaded": false,
+        "retry": h.retry_count > 0,
         "stage_log": h.stage_log,
     })
 }
@@ -972,39 +1152,190 @@ fn handle_status(engine: &NzbEngine, full: bool) -> (StatusCode, Value) {
     let cfg = engine.config_snapshot();
     let diag = engine.diagnostics();
     let active_jobs = engine.store.list_active_jobs().unwrap_or_default();
-    let mut obj = json!({
-        "version": API_VERSION,
-        "paused": diag.global_paused,
-        "pp_paused": diag.pp_paused,
-        "active_connections": diag.active_connections,
-        "queue_count": active_jobs.len(),
-        "download_dir": cfg.download_dir.to_string_lossy(),
-        "complete_dir": cfg.complete_dir.to_string_lossy(),
-        "last_pause_reason": diag.last_pause_reason,
-        "kbpersec": format!("{:.2}", diag.current_bytes_per_sec / 1024.0),
-        "speed": format_speed(diag.current_bytes_per_sec),
-        "expiry_warnings": diag.expiry_warnings,
-    });
+    let warnings = engine.store.list_warnings().unwrap_or_default();
+    let (free1_gb, total1_gb) = query_disk_space_gb(&cfg.download_dir);
+    let (free2_gb, total2_gb) = if cfg.complete_dir == cfg.download_dir {
+        (free1_gb, total1_gb)
+    } else {
+        query_disk_space_gb(&cfg.complete_dir)
+    };
+    let speedlimit_display = compute_speedlimit_display(&cfg, diag.bandwidth_limit_bps);
+    let have_quota = cfg.quota_size_bytes > 0;
+    let left_quota_bytes = if have_quota {
+        cfg.quota_size_bytes
+            .saturating_sub(diag.total_bytes_downloaded)
+    } else {
+        0
+    };
+    let stats_by_name: HashMap<String, _> = engine
+        .pool
+        .all_stats()
+        .into_iter()
+        .map(|s| (s.server_name.clone(), s))
+        .collect();
+    let servers_status: Vec<Value> = cfg
+        .servers
+        .iter()
+        .map(|s| {
+            let err_str = stats_by_name
+                .get(&s.name)
+                .and_then(|st| st.last_error.clone())
+                .unwrap_or_default();
+            json!({
+                "servername": s.name,
+                "serveractive": s.enabled,
+                "serveractiveconn": 0,
+                "servertotalconn": s.connections,
+                "serverconnections": [],
+                "serverssl": if s.ssl { 1 } else { 0 },
+                "serversslinfo": "",
+                "serveripaddress": Value::Null,
+                "servercanonname": Value::Null,
+                "serverwarning": "",
+                "servererror": err_str,
+                "serverpriority": s.priority,
+                "serveroptional": if s.optional { 1 } else { 0 },
+                "serverbps": "0",
+            })
+        })
+        .collect();
+    let folders: Vec<String> = active_jobs.iter().map(|j| j.name.clone()).collect();
+    let mut obj = Map::new();
+    obj.insert("uptime".into(), json!(process_uptime()));
+    obj.insert("color_scheme".into(), json!("Auto"));
+    obj.insert("confighelpuri".into(), json!(""));
+    obj.insert("pid".into(), json!(std::process::id()));
+    obj.insert("active_lang".into(), json!("en"));
+    obj.insert("rtl".into(), json!(false));
+    obj.insert(
+        "my_lcldata".into(),
+        json!(cfg.admin_dir.to_string_lossy()),
+    );
+    obj.insert("my_home".into(), json!(cfg.admin_dir.to_string_lossy()));
+    obj.insert("webdir".into(), json!(""));
+    obj.insert("url_base".into(), json!(cfg.url_base));
+    obj.insert("windows".into(), json!(cfg!(target_os = "windows")));
+    obj.insert("macos".into(), json!(cfg!(target_os = "macos")));
+    obj.insert("power_options".into(), json!(true));
+    obj.insert("pp_pause_event".into(), json!(diag.pp_paused));
+    obj.insert("new_release".into(), json!(""));
+    obj.insert("new_rel_url".into(), json!(""));
+    obj.insert("cache_buster".into(), json!(API_VERSION));
+    obj.insert("version".into(), json!(API_VERSION));
+    obj.insert("paused".into(), json!(diag.global_paused));
+    obj.insert("pause_int".into(), json!("0"));
+    obj.insert(
+        "paused_all".into(),
+        json!(diag.global_paused && diag.pp_paused),
+    );
+    obj.insert("pp_paused".into(), json!(diag.pp_paused));
+    obj.insert("diskspace1".into(), json!(format!("{free1_gb:.2}")));
+    obj.insert("diskspace1_norm".into(), json!(format_disk_norm(free1_gb)));
+    obj.insert("diskspace2".into(), json!(format!("{free2_gb:.2}")));
+    obj.insert("diskspace2_norm".into(), json!(format_disk_norm(free2_gb)));
+    obj.insert("diskspacetotal1".into(), json!(format!("{total1_gb:.2}")));
+    obj.insert("diskspacetotal2".into(), json!(format!("{total2_gb:.2}")));
+    obj.insert("speedlimit".into(), json!(speedlimit_display));
+    obj.insert(
+        "speedlimit_abs".into(),
+        json!(diag.bandwidth_limit_bps.to_string()),
+    );
+    obj.insert("have_warnings".into(), json!(warnings.len().to_string()));
+    obj.insert("finishaction".into(), Value::Null);
+    obj.insert("quota".into(), json!(format_short_bytes(cfg.quota_size_bytes)));
+    obj.insert("have_quota".into(), json!(have_quota));
+    obj.insert(
+        "left_quota".into(),
+        json!(format_short_bytes(left_quota_bytes)),
+    );
+    obj.insert(
+        "cache_art".into(),
+        json!(estimate_cache_art(diag.current_cache_bytes)),
+    );
+    obj.insert(
+        "cache_size".into(),
+        json!(format_short_bytes(diag.current_cache_bytes as u64)),
+    );
+    obj.insert(
+        "logfile".into(),
+        json!(cfg.admin_dir.join("nzbrush.log").to_string_lossy()),
+    );
+    obj.insert("weblogfile".into(), Value::Null);
+    obj.insert("loglevel".into(), json!("1"));
+    obj.insert("folders".into(), json!(folders));
+    obj.insert(
+        "configfn".into(),
+        json!(cfg.admin_dir.join("nzbrush.toml").to_string_lossy()),
+    );
+    obj.insert("warnings".into(), json!(warnings));
+    obj.insert("delayed_assembler".into(), json!(0));
+    obj.insert("loadavg".into(), json!(""));
+    obj.insert("pystone".into(), json!(0));
+    obj.insert(
+        "downloaddir".into(),
+        json!(cfg.download_dir.to_string_lossy()),
+    );
+    obj.insert("downloaddirspeed".into(), json!(0));
+    obj.insert(
+        "completedir".into(),
+        json!(cfg.complete_dir.to_string_lossy()),
+    );
+    obj.insert("completedirspeed".into(), json!(0));
+    obj.insert("internetbandwidth".into(), json!(0));
+    obj.insert("active_socks5_proxy".into(), json!(cfg.proxy.socks5_url));
+    obj.insert("localipv4".into(), json!(cfg.host));
+    obj.insert("publicipv4".into(), Value::Null);
+    obj.insert("ipv6".into(), Value::Null);
+    obj.insert("dnslookup".into(), json!(false));
+    obj.insert("servers".into(), Value::Array(servers_status));
+    obj.insert("active_connections".into(), json!(diag.active_connections));
+    obj.insert("queue_count".into(), json!(active_jobs.len()));
+    obj.insert(
+        "download_dir".into(),
+        json!(cfg.download_dir.to_string_lossy()),
+    );
+    obj.insert(
+        "complete_dir".into(),
+        json!(cfg.complete_dir.to_string_lossy()),
+    );
+    obj.insert("last_pause_reason".into(), json!(diag.last_pause_reason));
+    obj.insert(
+        "kbpersec".into(),
+        json!(format!("{:.2}", diag.current_bytes_per_sec / 1024.0)),
+    );
+    obj.insert("speed".into(), json!(format_speed(diag.current_bytes_per_sec)));
+    obj.insert("expiry_warnings".into(), json!(diag.expiry_warnings));
     if full {
-        obj["diagnostics"] = serde_json::to_value(&diag).unwrap_or(Value::Null);
-        obj["servers"] = serde_json::to_value(engine.pool.all_stats()).unwrap_or(Value::Null);
+        obj.insert(
+            "diagnostics".into(),
+            serde_json::to_value(&diag).unwrap_or(Value::Null),
+        );
     }
-    (StatusCode::OK, json!({ "status": obj }))
+    (StatusCode::OK, json!({ "status": Value::Object(obj) }))
 }
 
-/// `server_stats` endpoint exposing per-server byte totals and `articles_failed` counters.
+/// `server_stats` endpoint exposing per-server byte totals, daily breakdown, and `articles_failed` counters.
 fn handle_server_stats(engine: &NzbEngine) -> (StatusCode, Value) {
     let stats = engine.pool.all_stats();
+    let today = jiff::Timestamp::now().strftime("%Y-%m-%d").to_string();
     let mut servers_map = serde_json::Map::new();
     let mut grand_total = 0u64;
+    let mut grand_day = 0u64;
+    let mut grand_week = 0u64;
+    let mut grand_month = 0u64;
     for s in stats {
-        grand_total += s.bytes_total;
+        grand_total = grand_total.saturating_add(s.bytes_total);
+        grand_day = grand_day.saturating_add(s.bytes_day);
+        grand_week = grand_week.saturating_add(s.bytes_week);
+        grand_month = grand_month.saturating_add(s.bytes_month);
         let avail_pct = if s.articles_tried == 0 {
             100.0
         } else {
             ((s.articles_tried.saturating_sub(s.articles_failed)) as f64 / s.articles_tried as f64)
                 * 100.0
         };
+        let mut daily = Map::new();
+        daily.insert(today.clone(), json!(s.bytes_day));
         servers_map.insert(
             s.server_name.clone(),
             json!({
@@ -1012,6 +1343,7 @@ fn handle_server_stats(engine: &NzbEngine) -> (StatusCode, Value) {
                 "day": s.bytes_day,
                 "week": s.bytes_week,
                 "month": s.bytes_month,
+                "daily": daily,
                 "articles_tried": s.articles_tried,
                 "articles_success": s.articles_success,
                 "articles_failed": s.articles_failed,
@@ -1024,83 +1356,346 @@ fn handle_server_stats(engine: &NzbEngine) -> (StatusCode, Value) {
         StatusCode::OK,
         json!({
             "total": grand_total,
-            "day": grand_total,
-            "week": grand_total,
-            "month": grand_total,
+            "day": grand_day,
+            "week": grand_week,
+            "month": grand_month,
             "servers": servers_map,
         }),
     )
 }
 
-fn handle_get_config(cfg: &nzbrush_core::config::Config) -> (StatusCode, Value) {
-    // Redact secrets in API config view? Return standard structure with categories/servers/misc
-    let cats: Vec<Value> = cfg
-        .categories
-        .iter()
-        .map(|c| {
-            json!({
-                "name": c.name,
-                "order": c.order,
-                "pp": c.pp.map(|p| p.as_i32()),
-                "script": c.script,
-                "dir": c.dir,
-                "priority": c.priority.map(|p| p.as_i32()),
-                "groups": c.groups,
-            })
-        })
-        .collect();
-    let servers: Vec<Value> = cfg
-        .servers
-        .iter()
-        .map(|s| {
-            json!({
-                "name": s.name,
-                "host": s.host,
-                "port": s.port,
-                "connections": s.connections,
-                "priority": s.priority,
-                "enabled": s.enabled,
-                "required": s.required,
-                "optional": s.optional,
-                "ssl": s.ssl,
-                "ssl_verify": match s.ssl_verify {
-                    TlsVerifyLevel::Disabled => 0,
-                    TlsVerifyLevel::Minimal => 1,
-                    TlsVerifyLevel::Medium => 2,
-                    TlsVerifyLevel::Strict => 3,
-                },
-                "ssl_ciphers": s.ssl_ciphers,
-                "expire_date": s.expire_date,
-                "retention_days": s.retention_days,
-            })
-        })
-        .collect();
-    (
-        StatusCode::OK,
-        json!({
-            "config": {
-                "misc": {
-                    "download_dir": cfg.download_dir.to_string_lossy(),
-                    "complete_dir": cfg.complete_dir.to_string_lossy(),
-                    "url_base": cfg.url_base,
-                    "allow_incomplete_nzb": cfg.allow_incomplete_nzb,
-                    "direct_write": cfg.direct_write,
-                    "direct_unpack": cfg.direct_unpack,
-                    "bandwidth_limit_bps": cfg.bandwidth_limit_bps,
-                    "config_lock": cfg.config_lock,
-                },
-                "categories": cats,
-                "servers": servers,
-            }
+fn server_to_config_json(s: &ServerConfig, cfg: &Config) -> Value {
+    json!({
+        "name": s.name,
+        "displayname": if s.display_name.is_empty() { s.name.clone() } else { s.display_name.clone() },
+        "host": s.host,
+        "port": s.port,
+        "timeout": s.timeout_secs,
+        "username": s.username,
+        "password": s.password,
+        "connections": s.connections,
+        "ssl": if s.ssl { 1 } else { 0 },
+        "ssl_verify": match s.ssl_verify {
+            TlsVerifyLevel::Disabled => 0,
+            TlsVerifyLevel::Minimal => 1,
+            TlsVerifyLevel::Medium => 2,
+            TlsVerifyLevel::Strict => 3,
+        },
+        "ssl_ciphers": s.ssl_ciphers,
+        "enable": if s.enabled { 1 } else { 0 },
+        "enabled": s.enabled,
+        "required": if s.required { 1 } else { 0 },
+        "optional": if s.optional { 1 } else { 0 },
+        "pipelining_requests": s.articles_per_request.unwrap_or(cfg.articles_per_request),
+        "send_group": if s.send_group { 1 } else { 0 },
+        "retention": s.retention_days,
+        "retention_days": s.retention_days,
+        "expire_date": s.expire_date.as_deref().unwrap_or(""),
+        "quota": if s.quota_bytes == 0 { String::new() } else { format_bandwidth_max(s.quota_bytes) },
+        "usage_at_start": 0,
+        "priority": s.priority,
+        "notes": s.notes,
+    })
+}
+
+fn category_to_config_json(c: &CategoryConfig) -> Value {
+    json!({
+        "name": c.name,
+        "order": c.order,
+        "pp": c.pp.map(|p| p.as_i32()),
+        "script": c.script,
+        "dir": c.dir,
+        "priority": c.priority.map(|p| p.as_i32()),
+        "groups": c.groups,
+    })
+}
+
+fn build_misc_config_map(cfg: &Config) -> Map<String, Value> {
+    let mut m = Map::new();
+    m.insert(
+        "download_dir".into(),
+        json!(cfg.download_dir.to_string_lossy()),
+    );
+    m.insert(
+        "complete_dir".into(),
+        json!(cfg.complete_dir.to_string_lossy()),
+    );
+    m.insert("admin_dir".into(), json!(cfg.admin_dir.to_string_lossy()));
+    m.insert(
+        "script_dir".into(),
+        json!(cfg
+            .script_dir
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default()),
+    );
+    m.insert(
+        "dirscan_dir".into(),
+        json!(cfg
+            .watch_dir
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default()),
+    );
+    m.insert(
+        "nzb_backup_dir".into(),
+        json!(cfg
+            .nzb_backup_dir
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default()),
+    );
+    m.insert("host".into(), json!(cfg.host));
+    m.insert("port".into(), json!(cfg.port));
+    m.insert("url_base".into(), json!(cfg.url_base));
+    m.insert("allow_incomplete_nzb".into(), json!(cfg.allow_incomplete_nzb));
+    m.insert("direct_write".into(), json!(cfg.direct_write));
+    m.insert("direct_unpack".into(), json!(cfg.direct_unpack));
+    m.insert(
+        "deobfuscate_final_filenames".into(),
+        json!(cfg.deobfuscate_final_filenames),
+    );
+    m.insert("bandwidth_limit_bps".into(), json!(cfg.bandwidth_limit_bps));
+    m.insert(
+        "bandwidth_max".into(),
+        json!(format_bandwidth_max(cfg.bandwidth_max_bps)),
+    );
+    m.insert(
+        "bandwidth_perc".into(),
+        json!(cfg.speedlimit_percent.unwrap_or(100)),
+    );
+    m.insert(
+        "cache_limit".into(),
+        json!(format_bandwidth_max(cfg.article_cache_limit_bytes as u64)),
+    );
+    m.insert("config_lock".into(), json!(cfg.config_lock));
+    m.insert("top_only".into(), json!(cfg.top_only));
+    m.insert("sfv_check".into(), json!(cfg.sfv_check));
+    m.insert("flat_unpack".into(), json!(cfg.flat_unpack));
+    m.insert("enable_recursive".into(), json!(cfg.recursive_unpack));
+    m.insert("fail_hopeless_jobs".into(), json!(cfg.fail_hopeless_jobs));
+    m.insert("max_art_tries".into(), json!(cfg.max_art_tries));
+    m.insert("pre_check".into(), json!(cfg.pre_check));
+    m.insert("propagation_delay".into(), json!(cfg.propagation_delay_mins));
+    m.insert("rss_rate".into(), json!(cfg.rss_rate_mins));
+    m.insert("script_can_fail".into(), json!(cfg.script_can_fail));
+    m.insert("replace_spaces".into(), json!(cfg.replace_spaces));
+    m.insert("replace_dots".into(), json!(cfg.replace_dots));
+    m.insert(
+        "quota_size".into(),
+        json!(if cfg.quota_size_bytes == 0 {
+            String::new()
+        } else {
+            format_bandwidth_max(cfg.quota_size_bytes)
         }),
-    )
+    );
+    m.insert("quota_resume".into(), json!(cfg.quota_resume));
+    m.insert(
+        "socks5_proxy_url".into(),
+        json!(cfg.proxy.socks5_url.as_deref().unwrap_or("")),
+    );
+    m.insert(
+        "pre_script".into(),
+        json!(cfg.pre_script.as_deref().unwrap_or("None")),
+    );
+    m.insert(
+        "end_queue_script".into(),
+        json!(cfg.end_queue_script.as_deref().unwrap_or("None")),
+    );
+    m.insert("script_env_prefixes".into(), json!(cfg.script_env_prefixes));
+    m
+}
+
+fn build_rss_config(cfg: &Config) -> Vec<Value> {
+    cfg.rss_feeds
+        .iter()
+        .map(|f| {
+            json!({
+                "name": f.name,
+                "uri": [f.uri],
+                "cat": f.category.as_deref().unwrap_or(""),
+                "pp": f.pp.map(|p| p.as_i32().to_string()).unwrap_or_default(),
+                "script": f.script.as_deref().unwrap_or(""),
+                "enable": if f.enabled { 1 } else { 0 },
+                "priority": f.priority.map(|p| p.as_i32()).unwrap_or(-100),
+                "fetch_duplicates": if f.allow_duplicates { 1 } else { 0 },
+                "filters": f.filters,
+            })
+        })
+        .collect()
+}
+
+fn build_ncenter_config(cfg: &Config) -> Value {
+    let desktop_enabled = cfg
+        .notifications
+        .iter()
+        .any(|n| n.enabled && matches!(n.kind, NotificationChannelKind::Desktop));
+    json!({
+        "ncenter_enable": if desktop_enabled { 1 } else { 0 },
+        "ncenter_cats": ["*"],
+        "channels": cfg.notifications,
+    })
+}
+
+fn build_nscript_config(cfg: &Config) -> Value {
+    let script_chan = cfg.notifications.iter().find_map(|n| match &n.kind {
+        NotificationChannelKind::Script { script_name } => Some((n, script_name.as_str())),
+        _ => None,
+    });
+    if let Some((chan, script_name)) = script_chan {
+        let cats: Vec<String> = if chan.categories.is_empty() {
+            vec!["*".to_string()]
+        } else {
+            chan.categories.clone()
+        };
+        json!({
+            "nscript_enable": chan.enabled,
+            "nscript_cats": cats,
+            "nscript_script": script_name,
+            "nscript_parameters": "",
+        })
+    } else {
+        json!({
+            "nscript_enable": false,
+            "nscript_cats": ["*"],
+            "nscript_script": "",
+            "nscript_parameters": "",
+        })
+    }
+}
+
+fn handle_get_config(cfg: &Config, params: &HashMap<String, String>) -> (StatusCode, Value) {
+    let section = params
+        .get("section")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let keyword = params
+        .get("keyword")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+
+    let mut root = Map::new();
+    match section.as_deref() {
+        Some("misc") => {
+            let mut misc = build_misc_config_map(cfg);
+            if let Some(kw) = keyword {
+                let mut filtered = Map::new();
+                let kl = kw.to_ascii_lowercase();
+                if let Some(v) = misc.remove(&kl) {
+                    filtered.insert(kl, v);
+                }
+                root.insert("misc".into(), Value::Object(filtered));
+            } else {
+                root.insert("misc".into(), Value::Object(misc));
+            }
+        }
+        Some("servers") => {
+            let servers: Vec<Value> = cfg
+                .servers
+                .iter()
+                .filter(|s| keyword.map(|kw| s.name.eq_ignore_ascii_case(kw)).unwrap_or(true))
+                .map(|s| server_to_config_json(s, cfg))
+                .collect();
+            root.insert("servers".into(), Value::Array(servers));
+        }
+        Some("categories") => {
+            let cats: Vec<Value> = cfg
+                .categories
+                .iter()
+                .filter(|c| keyword.map(|kw| c.name.eq_ignore_ascii_case(kw)).unwrap_or(true))
+                .map(category_to_config_json)
+                .collect();
+            root.insert("categories".into(), Value::Array(cats));
+        }
+        Some("rss") => {
+            let feeds: Vec<Value> = build_rss_config(cfg)
+                .into_iter()
+                .filter(|f| {
+                    keyword
+                        .map(|kw| {
+                            f.get("name")
+                                .and_then(|v| v.as_str())
+                                .map(|n| n.eq_ignore_ascii_case(kw))
+                                .unwrap_or(false)
+                        })
+                        .unwrap_or(true)
+                })
+                .collect();
+            root.insert("rss".into(), Value::Array(feeds));
+        }
+        Some("scheduling") => {
+            root.insert(
+                "scheduling".into(),
+                serde_json::to_value(&cfg.schedules).unwrap_or_else(|_| json!([])),
+            );
+        }
+        Some("logging") => {
+            root.insert(
+                "logging".into(),
+                json!({
+                    "log_level": 1,
+                    "max_log_size": 5_242_880,
+                    "log_backups": 5,
+                }),
+            );
+        }
+        Some("ncenter") => {
+            root.insert("ncenter".into(), build_ncenter_config(cfg));
+        }
+        Some("nscript") => {
+            root.insert("nscript".into(), build_nscript_config(cfg));
+        }
+        Some(other) => {
+            root.insert(other.to_string(), json!({}));
+        }
+        None => {
+            let cats: Vec<Value> = cfg.categories.iter().map(category_to_config_json).collect();
+            let servers: Vec<Value> = cfg
+                .servers
+                .iter()
+                .map(|s| server_to_config_json(s, cfg))
+                .collect();
+            root.insert("misc".into(), Value::Object(build_misc_config_map(cfg)));
+            root.insert("categories".into(), Value::Array(cats));
+            root.insert("servers".into(), Value::Array(servers));
+            root.insert("rss".into(), Value::Array(build_rss_config(cfg)));
+            root.insert(
+                "scheduling".into(),
+                serde_json::to_value(&cfg.schedules).unwrap_or_else(|_| json!([])),
+            );
+            root.insert(
+                "logging".into(),
+                json!({
+                    "log_level": 1,
+                    "max_log_size": 5_242_880,
+                    "log_backups": 5,
+                }),
+            );
+            root.insert("ncenter".into(), build_ncenter_config(cfg));
+            root.insert("nscript".into(), build_nscript_config(cfg));
+        }
+    }
+
+    (StatusCode::OK, json!({ "config": root }))
 }
 
 fn handle_set_config(engine: &NzbEngine, params: &HashMap<String, String>) -> (StatusCode, Value) {
+    let section = params
+        .get("section")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if section == "servers" {
+        return handle_set_config_server(engine, params);
+    }
+    if section == "categories" {
+        return handle_set_config_category(engine, params);
+    }
+
     let keyword = params
         .get("keyword")
         .or_else(|| params.get("name"))
-        .map(|s| s.to_ascii_lowercase())
+        .map(|s| s.trim().to_ascii_lowercase())
         .unwrap_or_default();
     let value = params.get("value").map(|s| s.as_str()).unwrap_or("");
 
@@ -1122,6 +1717,25 @@ fn handle_set_config(engine: &NzbEngine, params: &HashMap<String, String>) -> (S
                 );
             }
         }
+        "bandwidth_perc" => {
+            if let Ok(pct_raw) = value.trim().parse::<u8>() {
+                let pct = pct_raw.min(100);
+                let cfg_snap = engine.config_snapshot();
+                let eff = if pct == 0 || cfg_snap.bandwidth_max_bps == 0 {
+                    0
+                } else {
+                    ((cfg_snap.bandwidth_max_bps as u128 * pct as u128) / 100) as u64
+                };
+                engine.set_speed_limit_spec(eff, Some(pct));
+                return (
+                    StatusCode::OK,
+                    json!({
+                        "status": true,
+                        "config": { "misc": { "bandwidth_perc": pct } },
+                    }),
+                );
+            }
+        }
         "bandwidth_limit_bps" => {
             let cfg_snap = engine.config_snapshot();
             if let Some((bps, pct)) =
@@ -1132,33 +1746,290 @@ fn handle_set_config(engine: &NzbEngine, params: &HashMap<String, String>) -> (S
             }
         }
         "bandwidth_max" | "bandwidth_max_bps" => {
+            if value.trim().is_empty() {
+                engine.set_bandwidth_max(0);
+                return (
+                    StatusCode::OK,
+                    json!({
+                        "status": true,
+                        "bandwidth_max": 0,
+                        "config": { "misc": { "bandwidth_max": "" } },
+                    }),
+                );
+            }
             if let Some((max_bps, _)) = parse_speed_limit_spec(value, 0, false) {
                 engine.set_bandwidth_max(max_bps);
                 return (
                     StatusCode::OK,
-                    json!({ "status": true, "bandwidth_max": max_bps }),
+                    json!({
+                        "status": true,
+                        "bandwidth_max": max_bps,
+                        "config": { "misc": { "bandwidth_max": format_bandwidth_max(max_bps) } },
+                    }),
                 );
             }
         }
         "allow_incomplete_nzb" => {
-            let b = matches!(value, "1" | "true" | "True");
+            let b = parse_bool_param(Some(&value.to_string()), false);
             engine.update_config(|c| c.allow_incomplete_nzb = b);
-            return (StatusCode::OK, json!({ "status": true }));
+            return (
+                StatusCode::OK,
+                json!({ "status": true, "config": { "misc": { "allow_incomplete_nzb": b } } }),
+            );
         }
         "direct_unpack" => {
-            let b = matches!(value, "1" | "true" | "True");
+            let b = parse_bool_param(Some(&value.to_string()), false);
             engine.update_config(|c| c.direct_unpack = b);
-            return (StatusCode::OK, json!({ "status": true }));
+            return (
+                StatusCode::OK,
+                json!({ "status": true, "config": { "misc": { "direct_unpack": b } } }),
+            );
         }
         "direct_write" => {
-            let b = matches!(value, "1" | "true" | "True");
+            let b = parse_bool_param(Some(&value.to_string()), false);
             engine.update_config(|c| c.direct_write = b);
-            return (StatusCode::OK, json!({ "status": true }));
+            return (
+                StatusCode::OK,
+                json!({ "status": true, "config": { "misc": { "direct_write": b } } }),
+            );
+        }
+        "deobfuscate_final_filenames" => {
+            let b = parse_bool_param(Some(&value.to_string()), false);
+            engine.update_config(|c| c.deobfuscate_final_filenames = b);
+            return (
+                StatusCode::OK,
+                json!({ "status": true, "config": { "misc": { "deobfuscate_final_filenames": b } } }),
+            );
         }
         "top_only" => {
-            let b = matches!(value, "1" | "true" | "True");
+            let b = parse_bool_param(Some(&value.to_string()), false);
             engine.update_config(|c| c.top_only = b);
-            return (StatusCode::OK, json!({ "status": true }));
+            return (
+                StatusCode::OK,
+                json!({ "status": true, "config": { "misc": { "top_only": b } } }),
+            );
+        }
+        "cache_limit" => {
+            if let Some((bytes, _)) = parse_speed_limit_spec(value, 0, false) {
+                engine.update_config(|c| c.article_cache_limit_bytes = bytes as usize);
+                return (
+                    StatusCode::OK,
+                    json!({ "status": true, "config": { "misc": { "cache_limit": format_bandwidth_max(bytes) } } }),
+                );
+            }
+        }
+        "script_dir" => {
+            let v = value.trim();
+            engine.update_config(|c| {
+                c.script_dir = if v.is_empty() {
+                    None
+                } else {
+                    Some(PathBuf::from(v))
+                };
+            });
+            return (
+                StatusCode::OK,
+                json!({ "status": true, "config": { "misc": { "script_dir": v } } }),
+            );
+        }
+        "download_dir" => {
+            let v = value.trim();
+            if !v.is_empty() {
+                engine.update_config(|c| c.download_dir = PathBuf::from(v));
+                return (
+                    StatusCode::OK,
+                    json!({ "status": true, "config": { "misc": { "download_dir": v } } }),
+                );
+            }
+        }
+        "complete_dir" => {
+            let v = value.trim();
+            if !v.is_empty() {
+                engine.update_config(|c| c.complete_dir = PathBuf::from(v));
+                return (
+                    StatusCode::OK,
+                    json!({ "status": true, "config": { "misc": { "complete_dir": v } } }),
+                );
+            }
+        }
+        "admin_dir" => {
+            let v = value.trim();
+            if !v.is_empty() {
+                engine.update_config(|c| c.admin_dir = PathBuf::from(v));
+                return (
+                    StatusCode::OK,
+                    json!({ "status": true, "config": { "misc": { "admin_dir": v } } }),
+                );
+            }
+        }
+        "dirscan_dir" | "watch_dir" => {
+            let v = value.trim();
+            engine.update_config(|c| {
+                c.watch_dir = if v.is_empty() {
+                    None
+                } else {
+                    Some(PathBuf::from(v))
+                };
+            });
+            return (
+                StatusCode::OK,
+                json!({ "status": true, "config": { "misc": { "dirscan_dir": v } } }),
+            );
+        }
+        "nzb_backup_dir" => {
+            let v = value.trim();
+            engine.update_config(|c| {
+                c.nzb_backup_dir = if v.is_empty() {
+                    None
+                } else {
+                    Some(PathBuf::from(v))
+                };
+            });
+            return (
+                StatusCode::OK,
+                json!({ "status": true, "config": { "misc": { "nzb_backup_dir": v } } }),
+            );
+        }
+        "url_base" => {
+            let v = value.trim().to_string();
+            engine.update_config(|c| c.url_base = v.clone());
+            return (
+                StatusCode::OK,
+                json!({ "status": true, "config": { "misc": { "url_base": v } } }),
+            );
+        }
+        "sfv_check" => {
+            let b = parse_bool_param(Some(&value.to_string()), false);
+            engine.update_config(|c| c.sfv_check = b);
+            return (
+                StatusCode::OK,
+                json!({ "status": true, "config": { "misc": { "sfv_check": b } } }),
+            );
+        }
+        "flat_unpack" => {
+            let b = parse_bool_param(Some(&value.to_string()), false);
+            engine.update_config(|c| c.flat_unpack = b);
+            return (
+                StatusCode::OK,
+                json!({ "status": true, "config": { "misc": { "flat_unpack": b } } }),
+            );
+        }
+        "enable_recursive" | "recursive_unpack" => {
+            let b = parse_bool_param(Some(&value.to_string()), false);
+            engine.update_config(|c| c.recursive_unpack = b);
+            return (
+                StatusCode::OK,
+                json!({ "status": true, "config": { "misc": { "enable_recursive": b } } }),
+            );
+        }
+        "fail_hopeless_jobs" => {
+            let b = parse_bool_param(Some(&value.to_string()), false);
+            engine.update_config(|c| c.fail_hopeless_jobs = b);
+            return (
+                StatusCode::OK,
+                json!({ "status": true, "config": { "misc": { "fail_hopeless_jobs": b } } }),
+            );
+        }
+        "max_art_tries" => {
+            if let Ok(n) = value.trim().parse::<u32>() {
+                engine.update_config(|c| c.max_art_tries = n.max(1));
+                return (
+                    StatusCode::OK,
+                    json!({ "status": true, "config": { "misc": { "max_art_tries": n.max(1) } } }),
+                );
+            }
+        }
+        "pre_check" => {
+            let b = parse_bool_param(Some(&value.to_string()), false);
+            engine.update_config(|c| c.pre_check = b);
+            return (
+                StatusCode::OK,
+                json!({ "status": true, "config": { "misc": { "pre_check": b } } }),
+            );
+        }
+        "propagation_delay" | "propagation_delay_mins" => {
+            if let Ok(n) = value.trim().parse::<u64>() {
+                engine.update_config(|c| c.propagation_delay_mins = n);
+                return (
+                    StatusCode::OK,
+                    json!({ "status": true, "config": { "misc": { "propagation_delay": n } } }),
+                );
+            }
+        }
+        "rss_rate" | "rss_rate_mins" => {
+            if let Ok(n) = value.trim().parse::<u64>() {
+                engine.update_config(|c| c.rss_rate_mins = n.max(1));
+                return (
+                    StatusCode::OK,
+                    json!({ "status": true, "config": { "misc": { "rss_rate": n.max(1) } } }),
+                );
+            }
+        }
+        "script_can_fail" => {
+            let b = parse_bool_param(Some(&value.to_string()), false);
+            engine.update_config(|c| c.script_can_fail = b);
+            return (
+                StatusCode::OK,
+                json!({ "status": true, "config": { "misc": { "script_can_fail": b } } }),
+            );
+        }
+        "replace_spaces" => {
+            let b = parse_bool_param(Some(&value.to_string()), false);
+            engine.update_config(|c| c.replace_spaces = b);
+            return (
+                StatusCode::OK,
+                json!({ "status": true, "config": { "misc": { "replace_spaces": b } } }),
+            );
+        }
+        "replace_dots" => {
+            let b = parse_bool_param(Some(&value.to_string()), false);
+            engine.update_config(|c| c.replace_dots = b);
+            return (
+                StatusCode::OK,
+                json!({ "status": true, "config": { "misc": { "replace_dots": b } } }),
+            );
+        }
+        "socks5_proxy_url" => {
+            let v = value.trim();
+            engine.update_config(|c| {
+                c.proxy.socks5_url = if v.is_empty() {
+                    None
+                } else {
+                    Some(v.to_string())
+                };
+            });
+            return (
+                StatusCode::OK,
+                json!({ "status": true, "config": { "misc": { "socks5_proxy_url": v } } }),
+            );
+        }
+        "quota_size" => {
+            let bytes = if value.trim().is_empty() {
+                0
+            } else {
+                match parse_speed_limit_spec(value, 0, false) {
+                    Some((b, _)) => b,
+                    None => {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            json!({ "status": false, "error": "Invalid quota_size value" }),
+                        );
+                    }
+                }
+            };
+            engine.update_config(|c| c.quota_size_bytes = bytes);
+            return (
+                StatusCode::OK,
+                json!({ "status": true, "config": { "misc": { "quota_size": format_bandwidth_max(bytes) } } }),
+            );
+        }
+        "quota_resume" => {
+            let b = parse_bool_param(Some(&value.to_string()), false);
+            engine.update_config(|c| c.quota_resume = b);
+            return (
+                StatusCode::OK,
+                json!({ "status": true, "config": { "misc": { "quota_resume": b } } }),
+            );
         }
         "script_env_prefixes" => {
             let prefixes: Vec<String> = value
@@ -1166,8 +2037,11 @@ fn handle_set_config(engine: &NzbEngine, params: &HashMap<String, String>) -> (S
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .collect();
-            engine.update_config(|c| c.script_env_prefixes = prefixes);
-            return (StatusCode::OK, json!({ "status": true }));
+            engine.update_config(|c| c.script_env_prefixes = prefixes.clone());
+            return (
+                StatusCode::OK,
+                json!({ "status": true, "config": { "misc": { "script_env_prefixes": prefixes } } }),
+            );
         }
         _ => {
             return (
@@ -1181,6 +2055,250 @@ fn handle_set_config(engine: &NzbEngine, params: &HashMap<String, String>) -> (S
         StatusCode::BAD_REQUEST,
         json!({ "status": false, "error": "Invalid config value" }),
     )
+}
+
+fn handle_set_config_server(
+    engine: &NzbEngine,
+    params: &HashMap<String, String>,
+) -> (StatusCode, Value) {
+    let Some(server_name) = params
+        .get("keyword")
+        .or_else(|| params.get("name"))
+        .or_else(|| params.get("value"))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    else {
+        return (
+            StatusCode::BAD_REQUEST,
+            json!({ "status": false, "error": "Missing server 'keyword'" }),
+        );
+    };
+
+    let cfg_snap = engine.config_snapshot();
+    let mut srv = cfg_snap
+        .servers
+        .iter()
+        .find(|s| s.name == server_name)
+        .cloned()
+        .unwrap_or_else(|| ServerConfig {
+            name: server_name.to_string(),
+            display_name: server_name.to_string(),
+            ..Default::default()
+        });
+
+    if let Some(dn) = params
+        .get("displayname")
+        .or_else(|| params.get("display_name"))
+    {
+        srv.display_name = dn.trim().to_string();
+    }
+    if let Some(h) = params.get("host").filter(|s| !s.trim().is_empty()) {
+        srv.host = h.trim().to_string();
+    }
+    if let Some(p) = params.get("port").and_then(|s| s.trim().parse::<u16>().ok()) {
+        srv.port = p;
+    }
+    if let Some(u) = params.get("username") {
+        srv.username = u.clone();
+    }
+    if let Some(pw) = params.get("password") {
+        srv.password = pw.clone();
+    }
+    if let Some(c) = params
+        .get("connections")
+        .and_then(|s| s.trim().parse::<usize>().ok())
+    {
+        srv.connections = c.max(1);
+    }
+    if let Some(t) = params
+        .get("timeout")
+        .or_else(|| params.get("timeout_secs"))
+        .and_then(|s| s.trim().parse::<u64>().ok())
+    {
+        srv.timeout_secs = t.max(1);
+    }
+    if params.contains_key("ssl") {
+        srv.ssl = parse_bool_param(params.get("ssl"), srv.ssl);
+    }
+    if let Some(v) = params
+        .get("ssl_verify")
+        .and_then(|s| s.trim().parse::<u8>().ok())
+    {
+        srv.ssl_verify = match v {
+            0 => TlsVerifyLevel::Disabled,
+            1 => TlsVerifyLevel::Minimal,
+            3 => TlsVerifyLevel::Strict,
+            _ => TlsVerifyLevel::Medium,
+        };
+    }
+    if let Some(sc) = params.get("ssl_ciphers") {
+        srv.ssl_ciphers = sc.trim().to_string();
+    }
+    if let Some(en) = params.get("enable").or_else(|| params.get("enabled")) {
+        srv.enabled = parse_bool_param(Some(en), srv.enabled);
+    }
+    if params.contains_key("required") {
+        srv.required = parse_bool_param(params.get("required"), srv.required);
+    }
+    if params.contains_key("optional") {
+        srv.optional = parse_bool_param(params.get("optional"), srv.optional);
+    }
+    if let Some(prio) = params
+        .get("priority")
+        .and_then(|s| s.trim().parse::<u8>().ok())
+    {
+        srv.priority = prio;
+    }
+    if let Some(ret) = params
+        .get("retention")
+        .or_else(|| params.get("retention_days"))
+        .and_then(|s| s.trim().parse::<u32>().ok())
+    {
+        srv.retention_days = ret;
+    }
+    if let Some(pipe) = params
+        .get("pipelining_requests")
+        .or_else(|| params.get("pipelining"))
+        .or_else(|| params.get("articles_per_request"))
+        .and_then(|s| s.trim().parse::<usize>().ok())
+    {
+        srv.articles_per_request = Some(pipe.max(1));
+    }
+    if params.contains_key("send_group") {
+        srv.send_group = parse_bool_param(params.get("send_group"), srv.send_group);
+    }
+    if let Some(exp) = params.get("expire_date") {
+        let trimmed = exp.trim();
+        srv.expire_date = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+    }
+    if let Some(notes) = params.get("notes") {
+        srv.notes = notes.clone();
+    }
+    if let Some(q) = params.get("quota").or_else(|| params.get("quota_bytes")) {
+        let trimmed = q.trim();
+        if trimmed.is_empty() {
+            srv.quota_bytes = 0;
+        } else if let Some((bytes, _)) = parse_speed_limit_spec(trimmed, 0, false) {
+            srv.quota_bytes = bytes;
+        }
+    }
+
+    engine.upsert_server(srv.clone());
+    let updated_cfg = engine.config_snapshot();
+    (
+        StatusCode::OK,
+        json!({
+            "status": true,
+            "config": {
+                "servers": [server_to_config_json(&srv, &updated_cfg)],
+            }
+        }),
+    )
+}
+
+fn handle_set_config_category(
+    engine: &NzbEngine,
+    params: &HashMap<String, String>,
+) -> (StatusCode, Value) {
+    let Some(cat_name) = params
+        .get("keyword")
+        .or_else(|| params.get("name"))
+        .or_else(|| params.get("value"))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    else {
+        return (
+            StatusCode::BAD_REQUEST,
+            json!({ "status": false, "error": "Missing category 'keyword'" }),
+        );
+    };
+
+    let cfg_snap = engine.config_snapshot();
+    let mut cat = cfg_snap
+        .categories
+        .iter()
+        .find(|c| c.name.eq_ignore_ascii_case(cat_name))
+        .cloned()
+        .unwrap_or_else(|| CategoryConfig {
+            name: cat_name.to_string(),
+            order: 10,
+            ..Default::default()
+        });
+
+    if let Some(order) = params.get("order").and_then(|s| s.trim().parse::<i32>().ok()) {
+        cat.order = order;
+    }
+    if let Some(pp) = params
+        .get("pp")
+        .and_then(|s| s.trim().parse::<i32>().ok())
+        .and_then(PostProcessLevel::from_i32)
+    {
+        cat.pp = Some(pp);
+    }
+    if let Some(script) = params.get("script") {
+        let trimmed = script.trim();
+        cat.script = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+    }
+    if let Some(dir) = params.get("dir") {
+        cat.dir = dir.clone();
+    }
+    if let Some(prio) = params
+        .get("priority")
+        .and_then(|s| s.trim().parse::<i32>().ok())
+        .and_then(Priority::from_i32)
+    {
+        cat.priority = Some(prio);
+    }
+    if let Some(g) = params.get("groups").or_else(|| params.get("newzbin")) {
+        cat.groups = g
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+    }
+
+    engine.upsert_category(cat.clone());
+    (
+        StatusCode::OK,
+        json!({
+            "status": true,
+            "config": {
+                "categories": [category_to_config_json(&cat)],
+            }
+        }),
+    )
+}
+
+fn handle_del_config(engine: &NzbEngine, params: &HashMap<String, String>) -> (StatusCode, Value) {
+    let section = params
+        .get("section")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let keyword = params
+        .get("keyword")
+        .or_else(|| params.get("name"))
+        .or_else(|| params.get("value"))
+        .map(|s| s.trim())
+        .unwrap_or("");
+    match section.as_str() {
+        "servers" => (StatusCode::OK, json!({ "status": engine.remove_server(keyword) })),
+        "categories" => (
+            StatusCode::OK,
+            json!({ "status": engine.remove_category(keyword) }),
+        ),
+        _ => (
+            StatusCode::BAD_REQUEST,
+            json!({ "status": false, "error": format!("Unsupported del_config section '{section}'") }),
+        ),
+    }
 }
 
 fn list_scripts(cfg: &nzbrush_core::config::Config) -> Vec<String> {
@@ -1233,7 +2351,7 @@ fn handle_set_server(engine: &NzbEngine, params: &HashMap<String, String>) -> (S
         .get("ssl_ciphers")
         .map(|s| s.trim().to_string())
         .unwrap_or_default();
-    let enabled = parse_bool_param(params.get("enabled"), true);
+    let enabled = parse_bool_param(params.get("enabled").or_else(|| params.get("enable")), true);
     let required = parse_bool_param(params.get("required"), false);
     let optional = parse_bool_param(params.get("optional"), false);
     let expire_date = params
@@ -1242,8 +2360,21 @@ fn handle_set_server(engine: &NzbEngine, params: &HashMap<String, String>) -> (S
         .filter(|s| !s.trim().is_empty());
     let retention_days = params
         .get("retention_days")
+        .or_else(|| params.get("retention"))
         .and_then(|s| s.parse::<u32>().ok())
         .unwrap_or(0);
+    let timeout_secs = params
+        .get("timeout")
+        .or_else(|| params.get("timeout_secs"))
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(30)
+        .max(1);
+    let articles_per_request = params
+        .get("pipelining_requests")
+        .or_else(|| params.get("pipelining"))
+        .or_else(|| params.get("articles_per_request"))
+        .and_then(|s| s.parse::<usize>().ok())
+        .map(|v| v.max(1));
 
     let srv = ServerConfig {
         name: name.trim().to_string(),
@@ -1267,8 +2398,9 @@ fn handle_set_server(engine: &NzbEngine, params: &HashMap<String, String>) -> (S
             .and_then(|s| s.parse().ok())
             .unwrap_or(0),
         expire_date,
-        timeout_secs: 30,
+        timeout_secs,
         send_group: parse_bool_param(params.get("send_group"), false),
+        articles_per_request,
         ..Default::default()
     };
     engine.upsert_server(srv);
@@ -1416,4 +2548,644 @@ fn format_speed(bps: f64) -> String {
 fn format_mb(bytes: u64) -> String {
     let mb = bytes as f64 / 1_048_576.0;
     format!("{mb:.2} MB")
+}
+
+fn format_short_bytes(bytes: u64) -> String {
+    if bytes == 0 {
+        "0 B".to_string()
+    } else if bytes >= 1_073_741_824 {
+        format!("{:.1} G", bytes as f64 / 1_073_741_824.0)
+    } else if bytes >= 1_048_576 {
+        format!("{:.1} M", bytes as f64 / 1_048_576.0)
+    } else if bytes >= 1024 {
+        format!("{:.0} K", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_bandwidth_max(bps: u64) -> String {
+    if bps == 0 {
+        String::new()
+    } else if bps.is_multiple_of(1024 * 1024 * 1024) {
+        format!("{}G", bps / (1024 * 1024 * 1024))
+    } else if bps.is_multiple_of(1024 * 1024) {
+        format!("{}M", bps / (1024 * 1024))
+    } else if bps.is_multiple_of(1024) {
+        format!("{}K", bps / 1024)
+    } else {
+        bps.to_string()
+    }
+}
+
+fn format_disk_norm(gb: f64) -> String {
+    if gb >= 1024.0 {
+        format!("{:.1} T", gb / 1024.0)
+    } else {
+        format!("{gb:.1} G")
+    }
+}
+
+fn estimate_cache_art(cache_bytes: usize) -> String {
+    if cache_bytes == 0 {
+        "0".to_string()
+    } else {
+        cache_bytes.div_ceil(768_000).to_string()
+    }
+}
+
+fn compute_speedlimit_display(cfg: &Config, bandwidth_limit_bps: u64) -> String {
+    if let Some(p) = cfg.speedlimit_percent {
+        p.to_string()
+    } else if bandwidth_limit_bps == 0 {
+        "0".to_string()
+    } else if let Some(pct) = bandwidth_limit_bps
+        .saturating_mul(100)
+        .checked_div(cfg.bandwidth_max_bps)
+    {
+        pct.to_string()
+    } else {
+        bandwidth_limit_bps.to_string()
+    }
+}
+
+/// Query filesystem free and total space in GiB for `path` (falling back to nearest existing ancestor).
+fn query_disk_space_gb(path: &Path) -> (f64, f64) {
+    #[cfg(unix)]
+    {
+        let mut probe = path;
+        while !probe.exists() {
+            match probe.parent() {
+                Some(p) => probe = p,
+                None => return (0.0, 0.0),
+            }
+        }
+        let Ok(out) = std::process::Command::new("df")
+            .args(["-Pk"])
+            .arg(probe)
+            .output()
+        else {
+            return (0.0, 0.0);
+        };
+        if !out.status.success() {
+            return (0.0, 0.0);
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        for line in stdout.lines().skip(1) {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if let Some(pct_idx) = cols.iter().position(|c| c.ends_with('%')) {
+                if pct_idx >= 3 {
+                    let total_kib = cols[pct_idx - 3].parse::<u64>().unwrap_or(0);
+                    let avail_kib = cols[pct_idx - 1].parse::<u64>().unwrap_or(0);
+                    return (
+                        avail_kib as f64 / 1_048_576.0,
+                        total_kib as f64 / 1_048_576.0,
+                    );
+                }
+            }
+        }
+        (0.0, 0.0)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        (0.0, 0.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::spawn_http_server;
+    use nzbrush_core::config::{Config, ServerConfig};
+    use nzbrush_core::state::{HistoryRecord, ScriptLogRecord};
+    use nzbrush_engine::engine::{AddJobOptions, NzbEngine};
+    use reqwest::multipart;
+    use serde_json::Value;
+    use tempfile::TempDir;
+
+    fn sample_nzb() -> String {
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+  <file poster="poster@example.invalid" date="1700000000" subject="Test [1/3] - &quot;part1.dat&quot; yEnc (1/1)">
+    <groups><group>alt.binaries.test</group></groups>
+    <segments>
+      <segment bytes="10240" number="1">seg1@example.invalid</segment>
+    </segments>
+  </file>
+  <file poster="poster@example.invalid" date="1700000000" subject="Test [2/3] - &quot;part2.dat&quot; yEnc (1/1)">
+    <groups><group>alt.binaries.test</group></groups>
+    <segments>
+      <segment bytes="20480" number="1">seg2@example.invalid</segment>
+    </segments>
+  </file>
+  <file poster="poster@example.invalid" date="1700000000" subject="Test [3/3] - &quot;part3.dat&quot; yEnc (1/1)">
+    <groups><group>alt.binaries.test</group></groups>
+    <segments>
+      <segment bytes="30720" number="1">seg3@example.invalid</segment>
+    </segments>
+  </file>
+</nzb>"#
+            .to_string()
+    }
+
+    async fn setup_test_api(
+        allow_incomplete: bool,
+    ) -> (TempDir, std::sync::Arc<NzbEngine>, String, tokio::task::JoinHandle<()>) {
+        let tmp = TempDir::new().unwrap();
+        let cfg_path = tmp.path().join("nzbrush.toml");
+        let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+        cfg.api_key = "test-api-key".into();
+        cfg.allow_incomplete_nzb = allow_incomplete;
+        cfg.servers = vec![ServerConfig {
+            name: "sim1".into(),
+            display_name: "sim1".into(),
+            host: "127.0.0.1".into(),
+            port: 1190,
+            connections: 2,
+            priority: 0,
+            enabled: true,
+            timeout_secs: 60,
+            ..Default::default()
+        }];
+        cfg.save_toml(&cfg_path).unwrap();
+        let engine = NzbEngine::new(cfg).unwrap();
+        engine.set_config_path(cfg_path);
+        let (addr, handle) = spawn_http_server(engine.clone(), "127.0.0.1:0")
+            .await
+            .unwrap();
+        let base = format!("http://{addr}/api");
+        (tmp, engine, base, handle)
+    }
+
+    #[tokio::test]
+    async fn test_addfile_malformed_returns_200_and_records_warnings() {
+        let (_tmp, _engine, base, handle) = setup_test_api(false).await;
+        let client = reqwest::Client::new();
+
+        for (fname, payload) in [
+            ("empty.nzb", Vec::new()),
+            ("not_xml.nzb", b"hello not xml".to_vec()),
+            ("bad_utf8.nzb", b"<nzb><file subject=\"\xff\xfe\"></file></nzb>".to_vec()),
+            (
+                "truncated.nzb",
+                sample_nzb().as_bytes()[..sample_nzb().len() / 2].to_vec(),
+            ),
+        ] {
+            let form = multipart::Form::new()
+                .part("name", multipart::Part::bytes(payload).file_name(fname));
+            let resp = client
+                .post(format!("{base}?mode=addfile&apikey=test-api-key"))
+                .multipart(form)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 200, "malformed {fname} must return HTTP 200");
+            let body: Value = resp.json().await.unwrap();
+            assert_eq!(body["status"], false, "malformed {fname} must have status=false");
+            assert_eq!(body["nzo_ids"], serde_json::json!([]));
+            assert!(body["error"].as_str().is_some());
+        }
+
+        let w_resp: Value = client
+            .get(format!("{base}?mode=warnings&apikey=test-api-key"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let warnings = w_resp["warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), 4);
+        assert_eq!(warnings[0]["type"], "WARNING");
+        assert!(warnings[0]["text"].as_str().is_some());
+        assert!(warnings[0]["time"].as_i64().is_some());
+
+        let clear_resp: Value = client
+            .get(format!("{base}?mode=warnings&name=clear&apikey=test-api-key"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(clear_resp["status"], true);
+
+        let w_after: Value = client
+            .get(format!("{base}?mode=warnings&apikey=test-api-key"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(w_after["warnings"].as_array().unwrap().is_empty());
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_incomplete_label_and_queue_schema_fields() {
+        let (_tmp, engine, base, handle) = setup_test_api(true).await;
+        engine.pause_global(None).await;
+        let client = reqwest::Client::new();
+
+        // 1. Valid NZB -> labels: []
+        let form_ok = multipart::Form::new().part(
+            "name",
+            multipart::Part::bytes(sample_nzb().into_bytes()).file_name("ok.nzb"),
+        );
+        let r_ok: Value = client
+            .post(format!("{base}?mode=addfile&apikey=test-api-key"))
+            .multipart(form_ok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(r_ok["status"], true);
+        let ok_id = r_ok["nzo_ids"][0].as_str().unwrap().to_string();
+
+        // 2. Truncated NZB under allow_incomplete_nzb=true -> labels: ["INCOMPLETE"]
+        let trunc = format!("{}<file subject=\"broken\" date=\"1700000000\"><segments>", &sample_nzb()[..sample_nzb().rfind("<file").unwrap()]);
+        let form_inc = multipart::Form::new().part(
+            "name",
+            multipart::Part::bytes(trunc.into_bytes()).file_name("trunc.nzb"),
+        );
+        let r_inc: Value = client
+            .post(format!("{base}?mode=addfile&apikey=test-api-key"))
+            .multipart(form_inc)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(r_inc["status"], true);
+        let inc_id = r_inc["nzo_ids"][0].as_str().unwrap().to_string();
+
+        let q: Value = client
+            .get(format!("{base}?mode=queue&apikey=test-api-key"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let queue = &q["queue"];
+        for key in [
+            "cache_art",
+            "cache_size",
+            "diskspace1",
+            "diskspace1_norm",
+            "diskspace2",
+            "diskspace2_norm",
+            "diskspacetotal1",
+            "diskspacetotal2",
+            "finish",
+            "finishaction",
+            "have_quota",
+            "have_warnings",
+            "left_quota",
+            "pause_int",
+            "quota",
+        ] {
+            assert!(queue.get(key).is_some(), "queue missing field {key}");
+        }
+
+        let slots = queue["slots"].as_array().unwrap();
+        let slot_ok = slots.iter().find(|s| s["nzo_id"] == ok_id).unwrap();
+        let slot_inc = slots.iter().find(|s| s["nzo_id"] == inc_id).unwrap();
+        assert_eq!(slot_ok["labels"], serde_json::json!([]));
+        assert_eq!(slot_inc["labels"], serde_json::json!(["INCOMPLETE"]));
+        for key in [
+            "avg_age",
+            "direct_unpack",
+            "labels",
+            "mbmissing",
+            "password",
+            "time_added",
+            "unpackopts",
+        ] {
+            assert!(slot_ok.get(key).is_some(), "queue slot missing field {key}");
+        }
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_get_config_and_set_config_sections() {
+        let (_tmp, engine, base, handle) = setup_test_api(false).await;
+        let client = reqwest::Client::new();
+
+        // get_config&section=servers returns ONLY servers
+        let srv_cfg: Value = client
+            .get(format!(
+                "{base}?mode=get_config&section=servers&apikey=test-api-key"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let cfg_obj = srv_cfg["config"].as_object().unwrap();
+        assert_eq!(cfg_obj.len(), 1);
+        assert!(cfg_obj.contains_key("servers"));
+
+        // set_config&section=misc&keyword=bandwidth_max&value=100M
+        let bw_set: Value = client
+            .get(format!(
+                "{base}?mode=set_config&section=misc&keyword=bandwidth_max&value=100M&apikey=test-api-key"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(bw_set["status"], true);
+        assert_eq!(bw_set["config"]["misc"]["bandwidth_max"], "100M");
+
+        // get_config&section=misc&keyword=bandwidth_max
+        let bw_get: Value = client
+            .get(format!(
+                "{base}?mode=get_config&section=misc&keyword=bandwidth_max&apikey=test-api-key"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(bw_get["config"].as_object().unwrap().len(), 1);
+        assert_eq!(bw_get["config"]["misc"].as_object().unwrap().len(), 1);
+        assert_eq!(bw_get["config"]["misc"]["bandwidth_max"], "100M");
+
+        // Update existing server sim1 preserving host & port
+        let upd: Value = client
+            .get(format!(
+                "{base}?mode=set_config&section=servers&keyword=sim1&connections=7&priority=3&retention=1234&timeout=33&apikey=test-api-key"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(upd["status"], true);
+        let s1 = &upd["config"]["servers"][0];
+        assert_eq!(s1["name"], "sim1");
+        assert_eq!(s1["host"], "127.0.0.1");
+        assert_eq!(s1["port"], 1190);
+        assert_eq!(s1["connections"], 7);
+        assert_eq!(s1["priority"], 3);
+        assert_eq!(s1["retention"], 1234);
+        assert_eq!(s1["timeout"], 33);
+
+        // Add new server sim2
+        let add: Value = client
+            .get(format!(
+                "{base}?mode=set_config&section=servers&keyword=sim2&host=127.0.0.1&port=1191&connections=3&enable=1&priority=5&apikey=test-api-key"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(add["status"], true);
+        assert_eq!(engine.config_snapshot().servers.len(), 2);
+
+        // Delete sim2 via del_config
+        let del: Value = client
+            .get(format!(
+                "{base}?mode=del_config&section=servers&keyword=sim2&apikey=test-api-key"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(del["status"], true);
+        assert_eq!(engine.config_snapshot().servers.len(), 1);
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_paused_all_semantics() {
+        let (_tmp, _engine, base, handle) = setup_test_api(false).await;
+        let client = reqwest::Client::new();
+
+        // Global pause sets paused=true, paused_all=false
+        client
+            .get(format!("{base}?mode=pause&apikey=test-api-key"))
+            .send()
+            .await
+            .unwrap();
+        let q: Value = client
+            .get(format!("{base}?mode=queue&apikey=test-api-key"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(q["queue"]["paused"], true);
+        assert_eq!(q["queue"]["pp_paused"], false);
+        assert_eq!(q["queue"]["paused_all"], false);
+
+        // pause_all sets both paused and pp_paused -> paused_all=true
+        client
+            .get(format!("{base}?mode=pause_all&apikey=test-api-key"))
+            .send()
+            .await
+            .unwrap();
+        let q2: Value = client
+            .get(format!("{base}?mode=queue&apikey=test-api-key"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(q2["queue"]["paused"], true);
+        assert_eq!(q2["queue"]["pp_paused"], true);
+        assert_eq!(q2["queue"]["paused_all"], true);
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_move_nzf_bulk_strict_validation() {
+        let (_tmp, engine, base, handle) = setup_test_api(false).await;
+        engine.pause_global(None).await;
+        let add = engine
+            .add_nzb_bytes("sample.nzb", sample_nzb().as_bytes(), AddJobOptions::default())
+            .await
+            .unwrap();
+        let nzo_id = add.nzo_ids[0].clone();
+        let client = reqwest::Client::new();
+
+        let files_before: Value = client
+            .get(format!(
+                "{base}?mode=get_files&value={nzo_id}&apikey=test-api-key"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let f_arr = files_before["files"].as_array().unwrap();
+        assert_eq!(f_arr[0]["bytes"], "10240.00");
+        let nzf2 = f_arr[2]["nzf_id"].as_str().unwrap().to_string();
+
+        // 1. name=up without size -> error & unchanged order
+        let err_resp: Value = client
+            .get(format!(
+                "{base}?mode=move_nzf_bulk&name=up&value={nzo_id}&nzf_ids={nzf2}&apikey=test-api-key"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(err_resp["status"], false);
+        assert_eq!(err_resp["error"], "expects one parameter");
+
+        // 2. mode=queue&name=move_nzf_bulk -> ignored, returns queue, order unchanged
+        let q_form: Value = client
+            .get(format!(
+                "{base}?mode=queue&name=move_nzf_bulk&value={nzo_id}&nzf_ids={nzf2}&value2=top&apikey=test-api-key"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(q_form.get("queue").is_some());
+
+        let files_after: Value = client
+            .get(format!(
+                "{base}?mode=get_files&value={nzo_id}&apikey=test-api-key"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let names_after: Vec<&str> = files_after["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["filename"].as_str().unwrap())
+            .collect();
+        assert_eq!(names_after, vec!["part1.dat", "part2.dat", "part3.dat"]);
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_history_status_and_server_stats_schema() {
+        let (_tmp, engine, base, handle) = setup_test_api(false).await;
+        let now = jiff::Timestamp::now().as_second();
+        let rec = HistoryRecord {
+            nzo_id: "hist-1".into(),
+            name: "SampleJob".into(),
+            nzb_name: "sample.nzb".into(),
+            category: "*".into(),
+            pp: "D".into(),
+            script: "dump.sh".into(),
+            status: "Completed".into(),
+            fail_message: String::new(),
+            bytes: 1_048_576,
+            storage: "/tmp/complete/SampleJob".into(),
+            path: "/tmp/incomplete/SampleJob".into(),
+            completed: now,
+            download_time: 2,
+            postproc_time: 1,
+            archived: false,
+            stage_log: Vec::new(),
+            retry_count: 0,
+            password: None,
+            failure_url: None,
+            content_hash: "abcdef0123456789".into(),
+        };
+        engine.store.upsert_history(&rec).unwrap();
+        engine
+            .store
+            .insert_script_log(&ScriptLogRecord {
+                id: 0,
+                nzo_id: "hist-1".into(),
+                script_name: "dump.sh".into(),
+                stage: "postproc".into(),
+                exit_code: 0,
+                output: "line one\nsecond line of script output\n".into(),
+                started_at: now - 1,
+                finished_at: now,
+            })
+            .unwrap();
+
+        let client = reqwest::Client::new();
+        let h_resp: Value = client
+            .get(format!("{base}?mode=history&apikey=test-api-key"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let hist = &h_resp["history"];
+        for k in [
+            "day_size",
+            "week_size",
+            "month_size",
+            "total_size",
+            "last_history_update",
+            "ppslots",
+        ] {
+            assert!(hist.get(k).is_some(), "history missing {k}");
+        }
+        let slot = &hist["slots"][0];
+        assert_eq!(slot["retry"], false);
+        assert_eq!(slot["script_line"], "second line of script output");
+        assert_eq!(slot["downloaded"], 1_048_576);
+        assert_eq!(slot["loaded"], false);
+        assert_eq!(slot["md5sum"], "abcdef0123456789");
+
+        let st_resp: Value = client
+            .get(format!("{base}?mode=fullstatus&apikey=test-api-key"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let st = &st_resp["status"];
+        assert_eq!(st["confighelpuri"], "");
+        assert!(st["pid"].as_u64().is_some());
+        assert!(st["servers"].as_array().is_some());
+        assert!(st["warnings"].as_array().is_some());
+
+        let ss_resp: Value = client
+            .get(format!("{base}?mode=server_stats&apikey=test-api-key"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let sim1 = &ss_resp["servers"]["sim1"];
+        assert!(sim1["daily"].as_object().is_some());
+        assert!(sim1["articles_tried"].as_u64().is_some());
+        assert!(sim1["articles_failed"].as_u64().is_some());
+
+        handle.abort();
+    }
 }
