@@ -1,0 +1,489 @@
+use crate::http_client::build_http_client;
+use chrono::{DateTime, Utc};
+use globset::Glob;
+use nzbrush_core::config::{Config, PostProcessLevel, Priority, RssFeedConfig, RssFilterAction, RssFilterRule};
+use nzbrush_core::error::{NzbError, Result};
+use nzbrush_core::state::{RssItemRecord, StateStore};
+use quick_xml::events::Event;
+use quick_xml::Reader;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use std::sync::OnceLock;
+
+/// Parsed raw RSS entry from an XML feed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ParsedRssEntry {
+    pub guid: String,
+    pub title: String,
+    pub url: String,
+    pub pub_date: i64,
+    pub size_bytes: u64,
+    pub category: String,
+}
+
+/// Evaluation outcome of ordered RSS filter rules.
+#[derive(Debug, Clone)]
+pub struct RssEvalOutcome {
+    pub accepted: bool,
+    pub matched_rule_index: Option<usize>,
+    pub category: Option<String>,
+    pub pp: Option<PostProcessLevel>,
+    pub script: Option<String>,
+    pub priority: Option<Priority>,
+    pub warnings: Vec<String>,
+}
+
+/// Summary of one RSS polling round across all enabled feeds.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RssPollReport {
+    pub feeds_polled: usize,
+    pub feeds_failed: Vec<(String, String)>,
+    pub items_seen: usize,
+    pub items_enqueued: Vec<(String, String, String)>, // (feed_name, title, nzo_id)
+    pub items_rejected: usize,
+    pub warnings: Vec<String>,
+}
+
+/// Parse RSS 2.0 / Newznab XML feed into entries.
+pub fn parse_rss_xml(xml: &str) -> Result<Vec<ParsedRssEntry>> {
+    let mut reader = Reader::from_str(xml);
+    let mut entries = Vec::new();
+    let mut in_item = false;
+    let mut cur_tag = String::new();
+    let mut title = String::new();
+    let mut link = String::new();
+    let mut enclosure_url = String::new();
+    let mut guid = String::new();
+    let mut category = String::new();
+    let mut pub_date: i64 = 0;
+    let mut size_bytes: u64 = 0;
+    let mut text_buf = String::new();
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
+                let is_empty = matches!(e.name().as_ref(), b"enclosure" | b"newznab:attr" | b"attr");
+                let local = String::from_utf8_lossy(e.local_name().as_ref()).to_ascii_lowercase();
+                if local == "item" {
+                    in_item = true;
+                    title.clear();
+                    link.clear();
+                    enclosure_url.clear();
+                    guid.clear();
+                    category.clear();
+                    pub_date = 0;
+                    size_bytes = 0;
+                } else if in_item {
+                    if local == "enclosure" {
+                        for attr in e.attributes().flatten() {
+                            let k = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
+                            let v = attr.unescape_value().map(|s| s.into_owned()).unwrap_or_default();
+                            if k == "url" && !v.is_empty() {
+                                enclosure_url = v;
+                            } else if k == "length" {
+                                if let Ok(sz) = v.parse::<u64>() {
+                                    size_bytes = sz;
+                                }
+                            }
+                        }
+                    } else if local == "attr" {
+                        let mut aname = String::new();
+                        let mut aval = String::new();
+                        for attr in e.attributes().flatten() {
+                            let k = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
+                            let v = attr.unescape_value().map(|s| s.into_owned()).unwrap_or_default();
+                            if k == "name" {
+                                aname = v.to_ascii_lowercase();
+                            } else if k == "value" {
+                                aval = v;
+                            }
+                        }
+                        if aname == "size" {
+                            if let Ok(sz) = aval.parse::<u64>() {
+                                size_bytes = sz;
+                            }
+                        } else if aname == "category" && category.is_empty() {
+                            category = aval;
+                        }
+                    } else if !is_empty {
+                        cur_tag = local;
+                        text_buf.clear();
+                    }
+                }
+            }
+            Ok(Event::Text(e)) => {
+                if in_item && !cur_tag.is_empty() {
+                    if let Ok(t) = e.unescape() {
+                        text_buf.push_str(&t);
+                    }
+                }
+            }
+            Ok(Event::CData(e)) => {
+                if in_item && !cur_tag.is_empty() {
+                    text_buf.push_str(&String::from_utf8_lossy(e.as_ref()));
+                }
+            }
+            Ok(Event::End(e)) => {
+                let local = String::from_utf8_lossy(e.local_name().as_ref()).to_ascii_lowercase();
+                if local == "item" && in_item {
+                    in_item = false;
+                    let final_url = if !enclosure_url.is_empty() {
+                        enclosure_url.clone()
+                    } else {
+                        link.clone()
+                    };
+                    let final_guid = if !guid.is_empty() {
+                        guid.clone()
+                    } else {
+                        final_url.clone()
+                    };
+                    if !final_url.is_empty() && !title.is_empty() {
+                        entries.push(ParsedRssEntry {
+                            guid: final_guid,
+                            title: title.clone(),
+                            url: final_url,
+                            pub_date,
+                            size_bytes,
+                            category: category.clone(),
+                        });
+                    }
+                } else if in_item && local == cur_tag {
+                    let v = text_buf.trim().to_string();
+                    match cur_tag.as_str() {
+                        "title" => title = v,
+                        "link" => link = v,
+                        "guid" => guid = v,
+                        "category" => {
+                            if category.is_empty() {
+                                category = v;
+                            }
+                        }
+                        "pubdate" => {
+                            if let Ok(dt) = DateTime::parse_from_rfc2822(&v) {
+                                pub_date = dt.timestamp();
+                            } else if let Ok(dt) = DateTime::parse_from_rfc3339(&v) {
+                                pub_date = dt.timestamp();
+                            }
+                        }
+                        "size" => {
+                            if let Ok(sz) = v.parse::<u64>() {
+                                size_bytes = sz;
+                            }
+                        }
+                        _ => {}
+                    }
+                    cur_tag.clear();
+                    text_buf.clear();
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => return Err(NzbError::Parse(format!("RSS XML error: {e}"))),
+            _ => {}
+        }
+    }
+
+    Ok(entries)
+}
+
+/// Evaluate ordered RSS filter rules on an entry.
+/// - `Accept` / `Reject` decide immediately when matched.
+/// - `Requires`, `RequiresCat`, `MinSize`, `MaxSize`, `MaxAge`, `FromSeasonEpisode` gate
+///   continuation: if NOT satisfied, immediately reject; if satisfied, continue!
+/// - If there are only conditional rules and no `Accept` rule matches, entry is NOT accepted.
+pub fn evaluate_rss_rules(
+    entry: &ParsedRssEntry,
+    rules: &[RssFilterRule],
+    now_ts: i64,
+) -> RssEvalOutcome {
+    let mut warnings = Vec::new();
+    if rules.is_empty() {
+        return RssEvalOutcome {
+            accepted: false,
+            matched_rule_index: None,
+            category: None,
+            pp: None,
+            script: None,
+            priority: None,
+            warnings,
+        };
+    }
+
+    for (idx, rule) in rules.iter().enumerate() {
+        if !rule.enabled {
+            continue;
+        }
+        match rule.action {
+            RssFilterAction::Accept => match matches_text_pattern(&entry.title, &rule.pattern) {
+                Ok(true) => {
+                    return RssEvalOutcome {
+                        accepted: true,
+                        matched_rule_index: Some(idx),
+                        category: rule.category.clone(),
+                        pp: rule.pp,
+                        script: rule.script.clone(),
+                        priority: rule.priority,
+                        warnings,
+                    };
+                }
+                Ok(false) => {}
+                Err(w) => warnings.push(w),
+            },
+            RssFilterAction::Reject => match matches_text_pattern(&entry.title, &rule.pattern) {
+                Ok(true) => {
+                    return RssEvalOutcome {
+                        accepted: false,
+                        matched_rule_index: Some(idx),
+                        category: None,
+                        pp: None,
+                        script: None,
+                        priority: None,
+                        warnings,
+                    };
+                }
+                Ok(false) => {}
+                Err(w) => warnings.push(w),
+            },
+            RssFilterAction::Requires => match matches_text_pattern(&entry.title, &rule.pattern) {
+                Ok(true) => {} // continue
+                Ok(false) => {
+                    return RssEvalOutcome {
+                        accepted: false,
+                        matched_rule_index: Some(idx),
+                        category: None,
+                        pp: None,
+                        script: None,
+                        priority: None,
+                        warnings,
+                    };
+                }
+                Err(w) => {
+                    warnings.push(w);
+                    return RssEvalOutcome {
+                        accepted: false,
+                        matched_rule_index: Some(idx),
+                        category: None,
+                        pp: None,
+                        script: None,
+                        priority: None,
+                        warnings,
+                    };
+                }
+            },
+            RssFilterAction::RequiresCat => {
+                if entry.category.is_empty()
+                    || !matches_text_pattern(&entry.category, &rule.pattern).unwrap_or(false)
+                {
+                    return RssEvalOutcome {
+                        accepted: false,
+                        matched_rule_index: Some(idx),
+                        category: None,
+                        pp: None,
+                        script: None,
+                        priority: None,
+                        warnings,
+                    };
+                }
+            }
+            RssFilterAction::MinSize => {
+                if let Some(min_b) = parse_size_spec(&rule.pattern) {
+                    if entry.size_bytes == 0 || entry.size_bytes < min_b {
+                        return RssEvalOutcome {
+                            accepted: false,
+                            matched_rule_index: Some(idx),
+                            category: None,
+                            pp: None,
+                            script: None,
+                            priority: None,
+                            warnings,
+                        };
+                    }
+                }
+            }
+            RssFilterAction::MaxSize => {
+                if let Some(max_b) = parse_size_spec(&rule.pattern) {
+                    if entry.size_bytes == 0 || entry.size_bytes > max_b {
+                        return RssEvalOutcome {
+                            accepted: false,
+                            matched_rule_index: Some(idx),
+                            category: None,
+                            pp: None,
+                            script: None,
+                            priority: None,
+                            warnings,
+                        };
+                    }
+                }
+            }
+            RssFilterAction::MaxAge => {
+                if let Some(max_secs) = parse_age_spec(&rule.pattern) {
+                    if entry.pub_date <= 0 || now_ts.saturating_sub(entry.pub_date) > max_secs {
+                        return RssEvalOutcome {
+                            accepted: false,
+                            matched_rule_index: Some(idx),
+                            category: None,
+                            pp: None,
+                            script: None,
+                            priority: None,
+                            warnings,
+                        };
+                    }
+                }
+            }
+            RssFilterAction::FromSeasonEpisode => {
+                if !matches_from_season_episode(&entry.title, &rule.pattern) {
+                    return RssEvalOutcome {
+                        accepted: false,
+                        matched_rule_index: Some(idx),
+                        category: None,
+                        pp: None,
+                        script: None,
+                        priority: None,
+                        warnings,
+                    };
+                }
+            }
+        }
+    }
+
+    RssEvalOutcome {
+        accepted: false,
+        matched_rule_index: None,
+        category: None,
+        pp: None,
+        script: None,
+        priority: None,
+        warnings,
+    }
+}
+
+fn matches_text_pattern(text: &str, pattern: &str) -> std::result::Result<bool, String> {
+    let p = pattern.trim();
+    if p.is_empty() || p == "*" {
+        return Ok(true);
+    }
+    if let Some(re_pat) = p.strip_prefix("re:").or_else(|| p.strip_prefix("RE:")) {
+        let re = Regex::new(re_pat).map_err(|e| format!("Invalid RSS regex '{re_pat}': {e}"))?;
+        return Ok(re.is_match(text));
+    }
+    let tl = text.to_ascii_lowercase();
+    let pl = p.to_ascii_lowercase();
+    if pl.contains('*') || pl.contains('?') {
+        let g = Glob::new(&pl).map_err(|e| format!("Invalid RSS wildcard '{p}': {e}"))?;
+        Ok(g.compile_matcher().is_match(&tl))
+    } else {
+        Ok(tl.contains(&pl))
+    }
+}
+
+fn parse_size_spec(s: &str) -> Option<u64> {
+    let t = s.trim().to_ascii_uppercase();
+    let (num_part, mult) = if let Some(n) = t.strip_suffix("GB").or_else(|| t.strip_suffix('G')) {
+        (n, 1024u64 * 1024 * 1024)
+    } else if let Some(n) = t.strip_suffix("MB").or_else(|| t.strip_suffix('M')) {
+        (n, 1024u64 * 1024)
+    } else if let Some(n) = t.strip_suffix("KB").or_else(|| t.strip_suffix('K')) {
+        (n, 1024u64)
+    } else {
+        (t.as_str(), 1u64)
+    };
+    let val: f64 = num_part.trim().parse().ok()?;
+    Some((val * mult as f64) as u64)
+}
+
+fn parse_age_spec(s: &str) -> Option<i64> {
+    let t = s.trim().to_ascii_lowercase();
+    if let Some(n) = t.strip_suffix('d') {
+        Some(n.trim().parse::<i64>().ok()? * 86_400)
+    } else if let Some(n) = t.strip_suffix('h') {
+        Some(n.trim().parse::<i64>().ok()? * 3_600)
+    } else if let Some(n) = t.strip_suffix('m') {
+        Some(n.trim().parse::<i64>().ok()? * 60)
+    } else {
+        Some(t.parse::<i64>().ok()? * 86_400)
+    }
+}
+
+/// Supports `S02E05` or `Show Name S02E05` (starting season/episode threshold).
+fn matches_from_season_episode(title: &str, pattern: &str) -> bool {
+    static SE_RE: OnceLock<Regex> = OnceLock::new();
+    let re = SE_RE.get_or_init(|| Regex::new(r"(?i)S(\d{1,2})E(\d{1,3})").unwrap());
+    let Some(p_caps) = re.captures(pattern) else {
+        return false;
+    };
+    let min_s: u32 = p_caps[1].parse().unwrap_or(0);
+    let min_e: u32 = p_caps[2].parse().unwrap_or(0);
+
+    // Optional show name prefix before SxxExx
+    let show_prefix = pattern[..p_caps.get(0).unwrap().start()].trim();
+    if !show_prefix.is_empty()
+        && !title
+            .to_ascii_lowercase()
+            .replace(['.', '_'], " ")
+            .contains(&show_prefix.to_ascii_lowercase().replace(['.', '_'], " "))
+    {
+        return false;
+    }
+
+    let Some(t_caps) = re.captures(title) else {
+        return false;
+    };
+    let s: u32 = t_caps[1].parse().unwrap_or(0);
+    let e: u32 = t_caps[2].parse().unwrap_or(0);
+    (s, e) >= (min_s, min_e)
+}
+
+/// Fetch one RSS feed over HTTP(S) honoring proxy configuration.
+pub async fn fetch_rss_feed(cfg: &Config, feed: &RssFeedConfig) -> Result<Vec<ParsedRssEntry>> {
+    let client = build_http_client(&cfg.proxy, &feed.uri, 20)?;
+    let resp = client
+        .get(&feed.uri)
+        .send()
+        .await
+        .map_err(|e| NzbError::Storage(format!("RSS fetch '{}' failed: {e}", feed.name)))?;
+    if !resp.status().is_success() {
+        return Err(NzbError::Storage(format!(
+            "RSS feed '{}' returned HTTP {}",
+            feed.name,
+            resp.status()
+        )));
+    }
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| NzbError::Storage(format!("RSS read '{}' failed: {e}", feed.name)))?;
+    parse_rss_xml(&text)
+}
+
+/// Re-evaluate stored RSS items when filter rules are updated.
+pub fn reevaluate_stored_feed_items(
+    store: &StateStore,
+    feed: &RssFeedConfig,
+) -> Result<Vec<(RssItemRecord, RssEvalOutcome)>> {
+    let now = Utc::now().timestamp();
+    let stored = store.list_rss_items(&feed.name)?;
+    let mut matched = Vec::new();
+    for mut item in stored {
+        if item.status == "downloaded" && !feed.allow_duplicates {
+            continue;
+        }
+        let entry = ParsedRssEntry {
+            guid: item.guid.clone(),
+            title: item.title.clone(),
+            url: item.url.clone(),
+            pub_date: item.pub_date,
+            size_bytes: item.size_bytes,
+            category: item.category.clone(),
+        };
+        let eval = evaluate_rss_rules(&entry, &feed.filters, now);
+        item.status = if eval.accepted {
+            "matched".into()
+        } else {
+            "rejected".into()
+        };
+        store.upsert_rss_item(&item)?;
+        if eval.accepted {
+            matched.push((item, eval));
+        }
+    }
+    Ok(matched)
+}
