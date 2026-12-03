@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 axum.workspace = true
+chrono.workspace = true
 nzbrush-core.workspace = true
 nzbrush-engine.workspace = true
 serde_json.workspace = true

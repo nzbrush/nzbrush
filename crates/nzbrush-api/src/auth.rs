@@ -91,7 +91,17 @@ pub fn authorize_api_call(
                 }
             }
             InetExposure::ApiOnly | InetExposure::FullApi | InetExposure::FullWebNoConfig => {
-                if matches!(mode, "set_config" | "restart" | "restore") {
+                if matches!(
+                    mode,
+                    "set_config"
+                        | "config"
+                        | "set_server"
+                        | "del_server"
+                        | "set_category"
+                        | "del_category"
+                        | "restart"
+                        | "restore"
+                ) {
                     return Err("External configuration modification denied");
                 }
             }
@@ -112,7 +122,18 @@ pub fn authorize_api_call(
     }
 
     // Config lock check
-    if cfg.config_lock && matches!(mode, "set_config" | "restart" | "restore") {
+    if cfg.config_lock
+        && matches!(
+            mode,
+            "set_config"
+                | "set_server"
+                | "del_server"
+                | "set_category"
+                | "del_category"
+                | "restart"
+                | "restore"
+        )
+    {
         return Err("Configuration is locked");
     }
 

@@ -3,7 +3,9 @@ use crate::format::format_api_response;
 use axum::extract::{ConnectInfo, Multipart, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
-use nzbrush_core::config::{PostProcessLevel, Priority};
+use nzbrush_core::config::{
+    CategoryConfig, PostProcessLevel, Priority, ServerConfig, TlsVerifyLevel,
+};
 use nzbrush_core::state::{HistoryRecord, JobRecord};
 use nzbrush_engine::engine::{AddJobOptions, NzbEngine};
 use serde_json::{json, Value};
@@ -128,6 +130,7 @@ async fn dispatch_api(
         "addlocalfile" => handle_addlocalfile(&engine, &params).await,
         "queue" => handle_queue(&engine, &params).await,
         "get_files" => handle_get_files(&engine, &params),
+        "move_nzf_bulk" => handle_move_nzf_bulk(&engine, &params),
         "switch" => handle_switch(&engine, &params),
         "pause" => {
             engine.pause_global(Some("API pause".into())).await;
@@ -167,6 +170,12 @@ async fn dispatch_api(
         }
         "get_config" => handle_get_config(&cfg),
         "set_config" | "config" => handle_set_config(&engine, &params),
+        "set_server" => handle_set_server(&engine, &params),
+        "del_server" => handle_del_server(&engine, &params),
+        "set_category" => handle_set_category(&engine, &params),
+        "del_category" => handle_del_category(&engine, &params),
+        "get_rss" => (StatusCode::OK, json!({ "status": true, "feeds": cfg.rss_feeds })),
+        "get_schedules" => (StatusCode::OK, json!({ "status": true, "schedules": cfg.schedules })),
         "queue_repair" => match engine.queue_repair() {
             Ok(rep) => (StatusCode::OK, json!({ "status": true, "report": rep })),
             Err(e) => (
@@ -454,13 +463,59 @@ async fn handle_queue(
                     .unwrap_or(false);
                 return (StatusCode::OK, json!({ "status": ok }));
             }
+            "pause_all" => {
+                engine.pause_global(Some("Queue API pause_all".into())).await;
+                return (StatusCode::OK, json!({ "status": true }));
+            }
+            "resume_all" => {
+                engine.resume_global().await;
+                return (StatusCode::OK, json!({ "status": true }));
+            }
             "delete_nzf" => {
-                let ok = value2
-                    .parse::<usize>()
-                    .ok()
-                    .map(|idx| engine.delete_job_file(value, idx).unwrap_or(false))
+                let target_ids = if !value2.is_empty() {
+                    value2
+                } else {
+                    params.get("nzf_ids").map(|s| s.as_str()).unwrap_or("")
+                };
+                let ok = engine
+                    .delete_job_files_by_nzf_ids(value, target_ids)
                     .unwrap_or(false);
                 return (StatusCode::OK, json!({ "status": ok }));
+            }
+            "move_nzf_bulk" => {
+                return handle_move_nzf_bulk(engine, params);
+            }
+            "sort" => {
+                let sort_by = params
+                    .get("sort")
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.as_str())
+                    .unwrap_or(if !value.is_empty() { value } else { "name" });
+                let dir_str = params
+                    .get("dir")
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.as_str())
+                    .unwrap_or(if !value2.is_empty() { value2 } else { "asc" });
+                let ascending = !dir_str.eq_ignore_ascii_case("desc");
+                let ok = engine.sort_queue(sort_by, ascending).unwrap_or(false);
+                return (
+                    StatusCode::OK,
+                    json!({ "status": ok, "sort": sort_by, "dir": if ascending { "asc" } else { "desc" } }),
+                );
+            }
+            "speedlimit" => {
+                let cur_limit = engine.config_snapshot().bandwidth_limit_bps;
+                if let Some(bps) = parse_speed_limit_value(value, cur_limit) {
+                    engine.set_speed_limit(bps);
+                    return (
+                        StatusCode::OK,
+                        json!({ "status": true, "speedlimit": bps }),
+                    );
+                }
+                return (
+                    StatusCode::BAD_REQUEST,
+                    json!({ "status": false, "error": format!("Invalid speedlimit value '{value}'") }),
+                );
             }
             _ => {}
         }
@@ -500,10 +555,22 @@ async fn handle_queue(
         .enumerate()
         .skip(start)
         .take(limit)
-        .map(|(idx, j)| job_to_queue_slot(idx, j))
+        .map(|(idx, j)| job_to_queue_slot(idx, j, engine))
         .collect();
 
     let diag = engine.diagnostics();
+    let bps = diag.current_bytes_per_sec;
+    let kbps = bps / 1024.0;
+    let queue_timeleft = engine.format_timeleft(left_bytes);
+    let eta = if bps >= 1.0 && left_bytes > 0 {
+        let secs = ((left_bytes as f64) / bps).ceil() as i64;
+        (chrono::Utc::now() + chrono::Duration::seconds(secs))
+            .format("%H:%M %a %d %b")
+            .to_string()
+    } else {
+        "unknown".to_string()
+    };
+
     (
         StatusCode::OK,
         json!({
@@ -515,7 +582,10 @@ async fn handle_queue(
                 "pp_paused": diag.pp_paused,
                 "speedlimit": diag.bandwidth_limit_bps.to_string(),
                 "speedlimit_abs": diag.bandwidth_limit_bps.to_string(),
-                "kbpersec": "0.00",
+                "kbpersec": format!("{kbps:.2}"),
+                "speed": format_speed(bps),
+                "timeleft": queue_timeleft,
+                "eta": eta,
                 "size": format_mb(total_bytes),
                 "sizeleft": format_mb(left_bytes),
                 "mb": format!("{:.2}", total_bytes as f64 / 1_048_576.0),
@@ -530,7 +600,7 @@ async fn handle_queue(
     )
 }
 
-fn job_to_queue_slot(index: usize, j: &JobRecord) -> Value {
+fn job_to_queue_slot(index: usize, j: &JobRecord, engine: &NzbEngine) -> Value {
     let left = j.bytes_total.saturating_sub(j.bytes_downloaded);
     let pct = if j.bytes_total == 0 {
         0
@@ -551,11 +621,58 @@ fn job_to_queue_slot(index: usize, j: &JobRecord) -> Value {
         "percentage": pct.to_string(),
         "size": format_mb(j.bytes_total),
         "sizeleft": format_mb(left),
-        "timeleft": "0:00:00",
+        "timeleft": engine.format_timeleft(left),
         "recovered_incomplete": j.recovered_incomplete,
         "recovered_files": j.recovered_files,
         "recovered_segments": j.recovered_segments,
     })
+}
+
+fn handle_move_nzf_bulk(engine: &NzbEngine, params: &HashMap<String, String>) -> (StatusCode, Value) {
+    let Some(nzo_id) = params.get("value").filter(|s| !s.is_empty()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            json!({ "status": false, "error": "Missing 'value' nzo_id" }),
+        );
+    };
+    let nzf_ids = params
+        .get("nzf_ids")
+        .or_else(|| params.get("value2"))
+        .or_else(|| params.get("name"))
+        .map(|s| s.as_str())
+        .unwrap_or("");
+    if nzf_ids.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            json!({ "status": false, "error": "Missing 'nzf_ids' or 'value2' file identifiers" }),
+        );
+    }
+    let pos_raw = params
+        .get("pos")
+        .or_else(|| params.get("to"))
+        .or_else(|| params.get("target"))
+        .or_else(|| params.get("value3"))
+        .or_else(|| {
+            // If `nzf_ids` was passed separately, `value2` may hold target position
+            if params.contains_key("nzf_ids") {
+                params.get("value2")
+            } else {
+                None
+            }
+        })
+        .map(|s| s.as_str())
+        .unwrap_or("0");
+    let target_pos: usize = if pos_raw.eq_ignore_ascii_case("top") {
+        0
+    } else if pos_raw.eq_ignore_ascii_case("bottom") {
+        usize::MAX
+    } else {
+        pos_raw.parse::<usize>().unwrap_or(0)
+    };
+    let ok = engine
+        .move_job_files_bulk(nzo_id, nzf_ids, target_pos)
+        .unwrap_or(false);
+    (StatusCode::OK, json!({ "status": ok }))
 }
 
 fn handle_get_files(engine: &NzbEngine, params: &HashMap<String, String>) -> (StatusCode, Value) {
@@ -758,6 +875,9 @@ fn handle_status(engine: &NzbEngine, full: bool) -> (StatusCode, Value) {
         "download_dir": cfg.download_dir.to_string_lossy(),
         "complete_dir": cfg.complete_dir.to_string_lossy(),
         "last_pause_reason": diag.last_pause_reason,
+        "kbpersec": format!("{:.2}", diag.current_bytes_per_sec / 1024.0),
+        "speed": format_speed(diag.current_bytes_per_sec),
+        "expiry_warnings": diag.expiry_warnings,
     });
     if full {
         obj["diagnostics"] = serde_json::to_value(&diag).unwrap_or(Value::Null);
@@ -837,6 +957,15 @@ fn handle_get_config(cfg: &nzbrush_core::config::Config) -> (StatusCode, Value) 
                 "required": s.required,
                 "optional": s.optional,
                 "ssl": s.ssl,
+                "ssl_verify": match s.ssl_verify {
+                    TlsVerifyLevel::Disabled => 0,
+                    TlsVerifyLevel::Minimal => 1,
+                    TlsVerifyLevel::Medium => 2,
+                    TlsVerifyLevel::Strict => 3,
+                },
+                "ssl_ciphers": s.ssl_ciphers,
+                "expire_date": s.expire_date,
+                "retention_days": s.retention_days,
             })
         })
         .collect();
@@ -871,9 +1000,10 @@ fn handle_set_config(engine: &NzbEngine, params: &HashMap<String, String>) -> (S
 
     match keyword.as_str() {
         "speedlimit" | "bandwidth_limit_bps" => {
-            if let Ok(bps) = value.parse::<u64>() {
+            let cur = engine.config_snapshot().bandwidth_limit_bps;
+            if let Some(bps) = parse_speed_limit_value(value, cur) {
                 engine.set_speed_limit(bps);
-                return (StatusCode::OK, json!({ "status": true }));
+                return (StatusCode::OK, json!({ "status": true, "speedlimit": bps }));
             }
         }
         "allow_incomplete_nzb" => {
@@ -923,6 +1053,195 @@ fn list_scripts(cfg: &nzbrush_core::config::Config) -> Vec<String> {
     }
     out.sort();
     out
+}
+
+fn handle_set_server(engine: &NzbEngine, params: &HashMap<String, String>) -> (StatusCode, Value) {
+    let Some(name) = params.get("name").filter(|s| !s.trim().is_empty()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            json!({ "status": false, "error": "Missing server 'name'" }),
+        );
+    };
+    let host = params
+        .get("host")
+        .filter(|s| !s.trim().is_empty())
+        .cloned()
+        .unwrap_or_else(|| "127.0.0.1".into());
+    let port: u16 = params
+        .get("port")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(119);
+    let connections: usize = params
+        .get("connections")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(4);
+    let priority: u8 = params
+        .get("priority")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let ssl = parse_bool_param(params.get("ssl"), false);
+    let ssl_verify = match params.get("ssl_verify").and_then(|s| s.parse::<u8>().ok()) {
+        Some(0) => TlsVerifyLevel::Disabled,
+        Some(1) => TlsVerifyLevel::Minimal,
+        Some(3) => TlsVerifyLevel::Strict,
+        _ => TlsVerifyLevel::Medium,
+    };
+    let ssl_ciphers = params
+        .get("ssl_ciphers")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let enabled = parse_bool_param(params.get("enabled"), true);
+    let required = parse_bool_param(params.get("required"), false);
+    let optional = parse_bool_param(params.get("optional"), false);
+    let expire_date = params
+        .get("expire_date")
+        .cloned()
+        .filter(|s| !s.trim().is_empty());
+    let retention_days = params
+        .get("retention_days")
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+
+    let srv = ServerConfig {
+        name: name.trim().to_string(),
+        display_name: name.trim().to_string(),
+        host,
+        port,
+        username: params.get("username").cloned().unwrap_or_default(),
+        password: params.get("password").cloned().unwrap_or_default(),
+        connections: connections.max(1),
+        priority,
+        enabled,
+        required,
+        optional,
+        ssl,
+        ssl_verify,
+        ssl_ciphers,
+        custom_ca_pem: None,
+        retention_days,
+        quota_bytes: params
+            .get("quota_bytes")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0),
+        expire_date,
+        timeout_secs: 30,
+        send_group: parse_bool_param(params.get("send_group"), false),
+        ..Default::default()
+    };
+    engine.upsert_server(srv);
+    (StatusCode::OK, json!({ "status": true }))
+}
+
+fn handle_del_server(engine: &NzbEngine, params: &HashMap<String, String>) -> (StatusCode, Value) {
+    let name = params
+        .get("name")
+        .or_else(|| params.get("value"))
+        .map(|s| s.as_str())
+        .unwrap_or("");
+    let ok = engine.remove_server(name);
+    (StatusCode::OK, json!({ "status": ok }))
+}
+
+fn handle_set_category(
+    engine: &NzbEngine,
+    params: &HashMap<String, String>,
+) -> (StatusCode, Value) {
+    let Some(name) = params.get("name").filter(|s| !s.trim().is_empty()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            json!({ "status": false, "error": "Missing category 'name'" }),
+        );
+    };
+    let groups: Vec<String> = params
+        .get("groups")
+        .map(|g| {
+            g.split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let cat = CategoryConfig {
+        name: name.trim().to_string(),
+        order: params.get("order").and_then(|s| s.parse().ok()).unwrap_or(10),
+        pp: params
+            .get("pp")
+            .and_then(|s| s.parse::<i32>().ok())
+            .and_then(PostProcessLevel::from_i32),
+        script: params.get("script").cloned().filter(|s| !s.is_empty()),
+        dir: params.get("dir").cloned().unwrap_or_default(),
+        priority: params
+            .get("priority")
+            .and_then(|s| s.parse::<i32>().ok())
+            .and_then(Priority::from_i32),
+        groups,
+    };
+    engine.upsert_category(cat);
+    (StatusCode::OK, json!({ "status": true }))
+}
+
+fn handle_del_category(
+    engine: &NzbEngine,
+    params: &HashMap<String, String>,
+) -> (StatusCode, Value) {
+    let name = params
+        .get("name")
+        .or_else(|| params.get("value"))
+        .map(|s| s.as_str())
+        .unwrap_or("");
+    let ok = engine.remove_category(name);
+    (StatusCode::OK, json!({ "status": ok }))
+}
+
+fn parse_bool_param(val: Option<&String>, default: bool) -> bool {
+    match val.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "true" | "yes" | "on") => true,
+        Some("0" | "false" | "no" | "off") => false,
+        _ => default,
+    }
+}
+
+fn parse_speed_limit_value(raw: &str, current_bps: u64) -> Option<u64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let up = s.to_ascii_uppercase();
+    if let Some(num) = up.strip_suffix('%') {
+        let pct: f64 = num.trim().parse().ok()?;
+        if pct <= 0.0 {
+            return Some(0);
+        }
+        let base = if current_bps > 0 { current_bps } else { 1_048_576 };
+        return Some(((base as f64) * (pct / 100.0)).round() as u64);
+    }
+    for (suffix, mult) in [
+        ("GIB", 1024u64 * 1024 * 1024),
+        ("GB", 1024u64 * 1024 * 1024),
+        ("G", 1024u64 * 1024 * 1024),
+        ("MIB", 1024u64 * 1024),
+        ("MB", 1024u64 * 1024),
+        ("M", 1024u64 * 1024),
+        ("KIB", 1024u64),
+        ("KB", 1024u64),
+        ("K", 1024u64),
+    ] {
+        if let Some(num) = up.strip_suffix(suffix) {
+            let v: f64 = num.trim().parse().ok()?;
+            return Some((v * mult as f64).round().max(0.0) as u64);
+        }
+    }
+    s.parse::<u64>().ok()
+}
+
+fn format_speed(bps: f64) -> String {
+    if bps >= 1_048_576.0 {
+        format!("{:.2} M", bps / 1_048_576.0)
+    } else if bps >= 1024.0 {
+        format!("{:.1} K", bps / 1024.0)
+    } else {
+        format!("{:.0} B", bps)
+    }
 }
 
 fn format_mb(bytes: u64) -> String {
