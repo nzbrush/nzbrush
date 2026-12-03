@@ -5,8 +5,8 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 pub const MAX_LINE_BYTES: usize = 64 * 1024;
 /// Maximum single NNTP article body size (64 MiB) to bound memory.
 pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
-/// Default socket read buffer size per NNTP connection (256 KiB) to minimize read syscalls.
-pub const DEFAULT_READ_BUF_CAPACITY: usize = 256 * 1024;
+/// Default socket read buffer size per NNTP connection (512 KiB) to minimize read syscalls.
+pub const DEFAULT_READ_BUF_CAPACITY: usize = 512 * 1024;
 /// Default pre-allocated capacity for multiline article bodies (~780 KiB covers typical binary segments).
 pub const DEFAULT_BODY_CAPACITY: usize = 780 * 1024;
 
@@ -223,7 +223,9 @@ impl NntpStreamReader {
         if self.pos == self.filled {
             self.pos = 0;
             self.filled = 0;
-        } else if self.filled == self.buf.len() {
+        } else if self.filled == self.buf.len()
+            || (self.pos > 0 && self.buf.len().saturating_sub(self.filled) < 64 * 1024)
+        {
             if self.pos > 0 {
                 self.buf.copy_within(self.pos..self.filled, 0);
                 self.filled -= self.pos;

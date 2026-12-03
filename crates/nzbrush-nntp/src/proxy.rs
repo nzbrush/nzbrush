@@ -4,7 +4,7 @@ use nzbrush_core::config::{IpVersion, ProxyConfig};
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{lookup_host, TcpStream};
+use tokio::net::{lookup_host, TcpSocket, TcpStream};
 use url::Url;
 
 /// Check whether `host` matches any entry in `no_proxy`.
@@ -113,9 +113,23 @@ async fn connect_direct(host: &str, port: u16, ip_version: IpVersion) -> NntpRes
         )));
     }
 
+    const SOCKET_RECV_BUF_BYTES: u32 = 1024 * 1024;
     let mut last_err = None;
     for addr in addrs {
-        match TcpStream::connect(addr).await {
+        let sock_res = if addr.is_ipv4() {
+            TcpSocket::new_v4()
+        } else {
+            TcpSocket::new_v6()
+        };
+        let connect_res = match sock_res {
+            Ok(sock) => {
+                let _ = sock.set_recv_buffer_size(SOCKET_RECV_BUF_BYTES);
+                let _ = sock.set_nodelay(true);
+                sock.connect(addr).await
+            }
+            Err(_) => TcpStream::connect(addr).await,
+        };
+        match connect_res {
             Ok(stream) => {
                 let _ = stream.set_nodelay(true);
                 return Ok(stream);

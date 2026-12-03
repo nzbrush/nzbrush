@@ -8,15 +8,19 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
 
+/// Read buffer capacity wrapping `TcpStream` underneath `tokio-rustls` so TLS record reads
+/// coalesce into large 256 KiB socket reads instead of 4 KiB `read_tls` syscalls.
+const TLS_TCP_READ_BUF_CAPACITY: usize = 256 * 1024;
+
 /// Unified TCP or TLS stream for NNTP.
 pub enum NntpTransport {
     Plain(TcpStream),
-    Tls(Box<TlsStream<TcpStream>>),
+    Tls(Box<TlsStream<BufReader<TcpStream>>>),
 }
 
 impl AsyncRead for NntpTransport {
@@ -87,7 +91,8 @@ impl NntpConnection {
             let connector = TlsConnector::from(Arc::new(tls_cfg));
             let sni = ServerName::try_from(server.host.clone())
                 .map_err(|_| NntpError::Tls(format!("Invalid TLS server name: {}", server.host)))?;
-            let tls_stream = tokio::time::timeout(timeout, connector.connect(sni, tcp))
+            let buffered_tcp = BufReader::with_capacity(TLS_TCP_READ_BUF_CAPACITY, tcp);
+            let tls_stream = tokio::time::timeout(timeout, connector.connect(sni, buffered_tcp))
                 .await
                 .map_err(|_| NntpError::Timeout)?
                 .map_err(|e| NntpError::Tls(format!("TLS handshake failed: {e}")))?;
