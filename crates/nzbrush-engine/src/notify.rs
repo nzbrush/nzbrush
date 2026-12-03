@@ -2,12 +2,20 @@ use crate::http_client::build_http_client;
 use crate::scripts::run_notification_script;
 use base64::Engine;
 use chrono::Utc;
-use nzbrush_core::config::{Config, NotificationChannelKind, NotifyEvent};
+use nzbrush_core::config::{Config, NotificationChannelKind, NotifyEvent, SmtpTlsMode};
 use parking_lot::Mutex;
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, RootCertStore};
 use serde::{Deserialize, Serialize};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
 use tokio::net::TcpStream;
+use tokio_rustls::client::TlsStream;
+use tokio_rustls::TlsConnector;
+use url::Url;
 
 /// Auditable delivery record for every notification attempt.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,7 +72,6 @@ impl Notifier {
             if !ch.events.is_empty() && !ch.events.contains(&event) {
                 continue;
             }
-            // Category filter applies to job-scoped events
             if is_job_event(event)
                 && !ch.categories.is_empty()
                 && !ch
@@ -73,6 +80,31 @@ impl Notifier {
                     .any(|c| c == "*" || c.eq_ignore_ascii_case(cat))
             {
                 continue;
+            }
+
+            match &ch.kind {
+                NotificationChannelKind::Apprise { urls } => {
+                    // Dispatch each Apprise target URL independently with isolated error tracking
+                    for (idx, raw_url) in urls.iter().enumerate() {
+                        let res = send_apprise_url(cfg, raw_url, event, title, message, cat, nzo_id)
+                            .await;
+                        let rec = NotificationDeliveryRecord {
+                            event,
+                            channel: format!("{}[{}]", ch.name, idx),
+                            category: cat.to_string(),
+                            nzo_id: nzo_id.map(String::from),
+                            title: title.to_string(),
+                            message: message.to_string(),
+                            success: res.is_ok(),
+                            error: res.err(),
+                            timestamp: Utc::now().timestamp(),
+                        };
+                        self.deliveries.lock().push(rec.clone());
+                        results.push(rec);
+                    }
+                    continue;
+                }
+                _ => {}
             }
 
             let res: Result<(), String> = match &ch.kind {
@@ -84,6 +116,8 @@ impl Notifier {
                     from,
                     to,
                     template,
+                    tls_mode,
+                    custom_ca_pem,
                 } => {
                     let body = if let Some(tmpl) = template {
                         tmpl.replace("{title}", title)
@@ -93,11 +127,24 @@ impl Notifier {
                     } else {
                         format!("{title}\r\n\r\n{message}")
                     };
-                    send_smtp_email(host, *port, username, password, from, to, title, &body).await
+                    send_smtp_email(
+                        host,
+                        *port,
+                        username,
+                        password,
+                        from,
+                        to,
+                        title,
+                        &body,
+                        *tls_mode,
+                        custom_ca_pem.as_deref(),
+                    )
+                    .await
                 }
                 NotificationChannelKind::Webhook { url, headers } => {
                     send_webhook(cfg, url, headers, event, title, message, cat, nzo_id).await
                 }
+                NotificationChannelKind::Apprise { .. } => unreachable!(),
                 NotificationChannelKind::Script { script_name } => {
                     match run_notification_script(
                         cfg,
@@ -119,7 +166,7 @@ impl Notifier {
                         Err(e) => Err(e.to_string()),
                     }
                 }
-                NotificationChannelKind::Desktop => Ok(()),
+                NotificationChannelKind::Desktop => send_desktop_notification(title, message).await,
             };
 
             let rec = NotificationDeliveryRecord {
@@ -151,6 +198,186 @@ fn is_job_event(event: NotifyEvent) -> bool {
     )
 }
 
+/// Pure-Rust Apprise URL dispatcher supporting `json://`, `jsons://`, `webhook://`, `webhooks://`,
+/// `ntfy://`, `ntfys://`, `discord://`, `slack://`, `mailto://`, and `mailtos://`.
+async fn send_apprise_url(
+    cfg: &Config,
+    raw_url: &str,
+    event: NotifyEvent,
+    title: &str,
+    message: &str,
+    category: &str,
+    nzo_id: Option<&str>,
+) -> Result<(), String> {
+    let parsed = Url::parse(raw_url.trim()).map_err(|e| format!("Invalid Apprise URL: {e}"))?;
+    let scheme = parsed.scheme().to_ascii_lowercase();
+
+    match scheme.as_str() {
+        "http" | "https" | "json" | "jsons" | "webhook" | "webhooks" => {
+            let http_scheme = if scheme == "https" || scheme.ends_with('s') {
+                "https"
+            } else {
+                "http"
+            };
+            let rest = raw_url
+                .trim()
+                .split_once("://")
+                .map(|(_, r)| r)
+                .unwrap_or("");
+            let target = format!("{http_scheme}://{rest}");
+            send_webhook(
+                cfg,
+                &target,
+                &std::collections::HashMap::new(),
+                event,
+                title,
+                message,
+                category,
+                nzo_id,
+            )
+            .await
+        }
+        "ntfy" | "ntfys" => {
+            let http_scheme = if scheme == "ntfys" { "https" } else { "http" };
+            let host = parsed.host_str().ok_or("ntfy URL missing host")?;
+            let port_s = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
+            let target = format!("{http_scheme}://{host}{port_s}{}", parsed.path());
+            let client = build_http_client(&cfg.proxy, &target, 15).map_err(|e| e.to_string())?;
+            let resp = client
+                .post(&target)
+                .header("Title", title)
+                .body(message.to_string())
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            if resp.status().is_success() {
+                Ok(())
+            } else {
+                Err(format!("ntfy returned HTTP {}", resp.status()))
+            }
+        }
+        "discord" => {
+            let wid = parsed.host_str().ok_or("discord URL missing webhook_id")?;
+            let wtok = parsed.path().trim_start_matches('/');
+            let target = format!("https://discord.com/api/webhooks/{wid}/{wtok}");
+            let client = build_http_client(&cfg.proxy, &target, 15).map_err(|e| e.to_string())?;
+            let resp = client
+                .post(&target)
+                .json(&serde_json::json!({ "content": format!("**{title}**\n{message}") }))
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            if resp.status().is_success() {
+                Ok(())
+            } else {
+                Err(format!("Discord webhook returned HTTP {}", resp.status()))
+            }
+        }
+        "slack" => {
+            let a = parsed.host_str().ok_or("slack URL missing tokenA")?;
+            let rest = parsed.path().trim_start_matches('/');
+            let target = format!("https://hooks.slack.com/services/{a}/{rest}");
+            let client = build_http_client(&cfg.proxy, &target, 15).map_err(|e| e.to_string())?;
+            let resp = client
+                .post(&target)
+                .json(&serde_json::json!({ "text": format!("*{title}*\n{message}") }))
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            if resp.status().is_success() {
+                Ok(())
+            } else {
+                Err(format!("Slack webhook returned HTTP {}", resp.status()))
+            }
+        }
+        "mailto" | "mailtos" => {
+            let host = parsed.host_str().ok_or("mailto URL missing host")?;
+            let tls_mode = if scheme == "mailtos" {
+                SmtpTlsMode::StartTls
+            } else {
+                SmtpTlsMode::Plain
+            };
+            let port = parsed
+                .port()
+                .unwrap_or(if scheme == "mailtos" { 587 } else { 25 });
+            let user = parsed.username();
+            let pass = parsed.password().unwrap_or("");
+            let q: std::collections::HashMap<_, _> = parsed.query_pairs().collect();
+            let to_addr = q
+                .get("to")
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| format!("{user}@{host}"));
+            let from_addr = q
+                .get("from")
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| format!("nzbrush@{host}"));
+            send_smtp_email(
+                host,
+                port,
+                user,
+                pass,
+                &from_addr,
+                &[to_addr],
+                title,
+                message,
+                tls_mode,
+                None,
+            )
+            .await
+        }
+        other => Err(format!("Unsupported Apprise URL scheme '{other}'")),
+    }
+}
+
+/// Real OS desktop notification delivery — returns explicit error if no desktop session/notifier is available
+/// instead of silently faking success.
+async fn send_desktop_notification(title: &str, message: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let safe_title = title.replace(['"', '\\'], " ");
+        let safe_msg = message.replace(['"', '\\'], " ");
+        let script = format!("display notification \"{safe_msg}\" with title \"{safe_title}\"");
+        let out = tokio::process::Command::new("/usr/bin/osascript")
+            .args(["-e", &script])
+            .output()
+            .await
+            .map_err(|e| format!("Desktop notifier unavailable: {e}"))?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "Desktop notification failed (exit {:?}): {}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ))
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            return Err("No active desktop display session (DISPLAY/WAYLAND_DISPLAY unset)".into());
+        }
+        let out = tokio::process::Command::new("notify-send")
+            .args([title, message])
+            .output()
+            .await
+            .map_err(|e| format!("Desktop notifier (notify-send) unavailable: {e}"))?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "notify-send failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ))
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (title, message);
+        Err("Desktop notifications are not supported on this platform".into())
+    }
+}
+
 async fn send_webhook(
     cfg: &Config,
     url: &str,
@@ -180,7 +407,75 @@ async fn send_webhook(
     }
 }
 
-/// Self-contained pure-Rust async SMTP client.
+enum SmtpStream {
+    Plain(TcpStream),
+    Tls(Box<TlsStream<TcpStream>>),
+}
+
+impl AsyncRead for SmtpStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_read(cx, buf),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for SmtpStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_write(cx, buf),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_flush(cx),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_shutdown(cx),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+        }
+    }
+}
+
+fn build_smtp_tls_connector(custom_ca_pem: Option<&str>) -> Result<TlsConnector, String> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut root_store = RootCertStore::empty();
+    if let Some(pem) = custom_ca_pem {
+        let mut cursor = std::io::Cursor::new(pem.as_bytes());
+        for cert in rustls_pemfile::certs(&mut cursor) {
+            let der = cert.map_err(|e| format!("Invalid SMTP CA PEM: {e}"))?;
+            root_store
+                .add(der)
+                .map_err(|e| format!("Failed adding SMTP CA: {e}"))?;
+        }
+    } else {
+        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    }
+    let cfg = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+    Ok(TlsConnector::from(Arc::new(cfg)))
+}
+
+/// Self-contained pure-Rust async SMTP client supporting Plain, STARTTLS, and Implicit TLS.
+#[allow(clippy::too_many_arguments)]
 async fn send_smtp_email(
     host: &str,
     port: u16,
@@ -190,69 +485,127 @@ async fn send_smtp_email(
     to: &[String],
     subject: &str,
     body: &str,
+    tls_mode: SmtpTlsMode,
+    custom_ca_pem: Option<&str>,
 ) -> Result<(), String> {
-    let stream = tokio::time::timeout(
-        Duration::from_secs(10),
-        TcpStream::connect((host, port)),
-    )
-    .await
-    .map_err(|_| "SMTP connect timeout".to_string())?
-    .map_err(|e| format!("SMTP connect failed: {e}"))?;
+    let tcp = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect((host, port)))
+        .await
+        .map_err(|_| "SMTP connect timeout".to_string())?
+        .map_err(|e| format!("SMTP connect failed: {e}"))?;
 
-    let (read_half, mut write_half) = stream.into_split();
-    let mut reader = BufReader::new(read_half);
+    let mut reader = match tls_mode {
+        SmtpTlsMode::ImplicitTls => {
+            let connector = build_smtp_tls_connector(custom_ca_pem)?;
+            let sni = ServerName::try_from(host.to_string())
+                .map_err(|_| format!("Invalid SMTP TLS hostname '{host}'"))?;
+            let tls = tokio::time::timeout(Duration::from_secs(10), connector.connect(sni, tcp))
+                .await
+                .map_err(|_| "SMTP TLS handshake timeout".to_string())?
+                .map_err(|e| format!("SMTP TLS handshake failed: {e}"))?;
+            BufReader::new(SmtpStream::Tls(Box::new(tls)))
+        }
+        SmtpTlsMode::Plain | SmtpTlsMode::StartTls => BufReader::new(SmtpStream::Plain(tcp)),
+    };
 
     let (code, msg) = read_smtp_reply(&mut reader).await?;
     if code != 220 {
         return Err(format!("Unexpected SMTP greeting: {msg}"));
     }
 
-    write_half
+    reader
+        .get_mut()
         .write_all(b"EHLO nzbrush.local\r\n")
         .await
         .map_err(|e| e.to_string())?;
+    reader.get_mut().flush().await.map_err(|e| e.to_string())?;
     let (code, msg) = read_smtp_reply(&mut reader).await?;
     if code != 250 {
         return Err(format!("SMTP EHLO failed: {msg}"));
     }
 
+    if tls_mode == SmtpTlsMode::StartTls {
+        reader
+            .get_mut()
+            .write_all(b"STARTTLS\r\n")
+            .await
+            .map_err(|e| e.to_string())?;
+        reader.get_mut().flush().await.map_err(|e| e.to_string())?;
+        let (code, msg) = read_smtp_reply(&mut reader).await?;
+        if code != 220 {
+            return Err(format!("SMTP STARTTLS rejected: {msg}"));
+        }
+        let inner = reader.into_inner();
+        let tcp_stream = match inner {
+            SmtpStream::Plain(t) => t,
+            SmtpStream::Tls(_) => unreachable!(),
+        };
+        let connector = build_smtp_tls_connector(custom_ca_pem)?;
+        let sni = ServerName::try_from(host.to_string())
+            .map_err(|_| format!("Invalid SMTP TLS hostname '{host}'"))?;
+        let tls = tokio::time::timeout(Duration::from_secs(10), connector.connect(sni, tcp_stream))
+            .await
+            .map_err(|_| "SMTP STARTTLS handshake timeout".to_string())?
+            .map_err(|e| format!("SMTP STARTTLS handshake failed: {e}"))?;
+        reader = BufReader::new(SmtpStream::Tls(Box::new(tls)));
+
+        // Re-issue EHLO over TLS per RFC 3207
+        reader
+            .get_mut()
+            .write_all(b"EHLO nzbrush.local\r\n")
+            .await
+            .map_err(|e| e.to_string())?;
+        reader.get_mut().flush().await.map_err(|e| e.to_string())?;
+        let (code, msg) = read_smtp_reply(&mut reader).await?;
+        if code != 250 {
+            return Err(format!("SMTP post-STARTTLS EHLO failed: {msg}"));
+        }
+    }
+
     if !username.is_empty() {
         let auth_raw = format!("\0{username}\0{password}");
         let encoded = base64::engine::general_purpose::STANDARD.encode(auth_raw);
-        write_half
+        reader
+            .get_mut()
             .write_all(format!("AUTH PLAIN {encoded}\r\n").as_bytes())
             .await
             .map_err(|e| e.to_string())?;
+        reader.get_mut().flush().await.map_err(|e| e.to_string())?;
         let (code, msg) = read_smtp_reply(&mut reader).await?;
         if code != 235 {
             return Err(format!("SMTP AUTH failed: {msg}"));
         }
     }
 
-    write_half
+    reader
+        .get_mut()
         .write_all(format!("MAIL FROM:<{from}>\r\n").as_bytes())
         .await
         .map_err(|e| e.to_string())?;
+    reader.get_mut().flush().await.map_err(|e| e.to_string())?;
     let (code, msg) = read_smtp_reply(&mut reader).await?;
     if code != 250 {
         return Err(format!("SMTP MAIL FROM failed: {msg}"));
     }
 
     for rcpt in to {
-        write_half
+        reader
+            .get_mut()
             .write_all(format!("RCPT TO:<{rcpt}>\r\n").as_bytes())
             .await
             .map_err(|e| e.to_string())?;
+        reader.get_mut().flush().await.map_err(|e| e.to_string())?;
         let (code, msg) = read_smtp_reply(&mut reader).await?;
         if code != 250 && code != 251 {
             return Err(format!("SMTP RCPT TO failed: {msg}"));
         }
     }
 
-    write_half
+    reader
+        .get_mut()
         .write_all(b"DATA\r\n")
         .await
         .map_err(|e| e.to_string())?;
+    reader.get_mut().flush().await.map_err(|e| e.to_string())?;
     let (code, msg) = read_smtp_reply(&mut reader).await?;
     if code != 354 {
         return Err(format!("SMTP DATA rejected: {msg}"));
@@ -271,22 +624,22 @@ async fn send_smtp_email(
     }
     payload.push_str(".\r\n");
 
-    write_half
+    reader
+        .get_mut()
         .write_all(payload.as_bytes())
         .await
         .map_err(|e| e.to_string())?;
+    reader.get_mut().flush().await.map_err(|e| e.to_string())?;
     let (code, msg) = read_smtp_reply(&mut reader).await?;
     if code != 250 {
         return Err(format!("SMTP DATA delivery failed: {msg}"));
     }
 
-    let _ = write_half.write_all(b"QUIT\r\n").await;
+    let _ = reader.get_mut().write_all(b"QUIT\r\n").await;
     Ok(())
 }
 
-async fn read_smtp_reply(
-    r: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
-) -> Result<(u16, String), String> {
+async fn read_smtp_reply(r: &mut BufReader<SmtpStream>) -> Result<(u16, String), String> {
     let mut last;
     loop {
         let mut line = String::new();
