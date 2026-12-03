@@ -41,6 +41,60 @@ fn filename_from_url(url: &str) -> String {
         .to_string()
 }
 
+/// Scan arbitrary text (such as HTTP/proxy error or warning messages) and redact userinfo
+/// credentials and sensitive query parameters in every embedded URL while preserving
+/// surrounding punctuation.
+fn redact_urls_in_text(text: &str) -> String {
+    const SCHEMES: [&str; 5] = [
+        "http://",
+        "https://",
+        "socks4://",
+        "socks5://",
+        "socks5h://",
+    ];
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut pos = 0usize;
+
+    while pos < text.len() {
+        let next_match = SCHEMES
+            .iter()
+            .filter_map(|scheme| lower[pos..].find(scheme).map(|rel| (pos + rel, scheme.len())))
+            .min_by_key(|&(idx, _)| idx);
+
+        let Some((start, scheme_len)) = next_match else {
+            out.push_str(&text[pos..]);
+            break;
+        };
+
+        out.push_str(&text[pos..start]);
+
+        let rest = &text[start..];
+        let mut end = start
+            + rest
+                .find(|c: char| {
+                    c.is_whitespace()
+                        || matches!(c, '"' | '\'' | '`' | '<' | '>' | '(' | ')' | '[' | ']')
+                })
+                .unwrap_or(rest.len());
+
+        while end > start + scheme_len
+            && matches!(
+                text.as_bytes()[end - 1],
+                b')' | b',' | b';' | b'\'' | b'"' | b':' | b']' | b'>'
+            )
+        {
+            end -= 1;
+        }
+
+        let token = &text[start..end];
+        out.push_str(&redact_url_secrets(token));
+        pos = end.max(start + scheme_len);
+    }
+
+    out
+}
+
 fn process_uptime() -> String {
     let start = PROCESS_START.get_or_init(Instant::now);
     let secs = start.elapsed().as_secs();
@@ -254,7 +308,7 @@ async fn dispatch_api(
             Ok(rep) => (StatusCode::OK, json!({ "status": true, "report": rep })),
             Err(e) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                json!({ "status": false, "error": e.to_string() }),
+                json!({ "status": false, "error": redact_urls_in_text(&e.to_string()) }),
             ),
         },
         "watched_now" => match engine.scan_watch_dir(false).await {
@@ -352,16 +406,21 @@ async fn handle_addfile(
     let opts = parse_add_opts(params, "upload", &fname);
     match engine.add_nzb_bytes(&fname, &bytes, opts).await {
         Ok(out) => {
+            let safe_warnings: Vec<String> = out
+                .warnings
+                .iter()
+                .map(|w| redact_urls_in_text(w))
+                .collect();
+            let safe_rejected = out.rejected_reason.as_deref().map(redact_urls_in_text);
             if !out.accepted {
-                let msg = out
-                    .rejected_reason
+                let msg = safe_rejected
                     .clone()
                     .unwrap_or_else(|| format!("Invalid NZB file '{fname}'"));
                 let _ = engine.store.record_warning("WARNING", &msg);
-            } else if out.warnings.iter().any(|w| {
+            } else if safe_warnings.iter().any(|w| {
                 w.contains("salvaged") || w.contains("Truncated") || w.contains("trailing")
             }) {
-                let detail = out.warnings.join("; ");
+                let detail = safe_warnings.join("; ");
                 let _ = engine.store.record_warning(
                     "WARNING",
                     &format!("Incomplete NZB file '{fname}' salvaged: {detail}"),
@@ -372,13 +431,14 @@ async fn handle_addfile(
                 json!({
                     "status": out.accepted,
                     "nzo_ids": out.nzo_ids,
-                    "warnings": out.warnings,
-                    "error": out.rejected_reason,
+                    "warnings": safe_warnings,
+                    "error": safe_rejected,
                 }),
             )
         }
         Err(e) => {
-            let msg = format!("Invalid NZB file '{fname}': {e}");
+            let err_str = redact_urls_in_text(&e.to_string());
+            let msg = format!("Invalid NZB file '{fname}': {err_str}");
             let _ = engine.store.record_warning("WARNING", &msg);
             (
                 StatusCode::OK,
@@ -398,20 +458,29 @@ async fn handle_addurl(
             json!({ "status": false, "error": "Missing 'name' URL parameter" }),
         );
     };
-    let opts = parse_add_opts(params, "url", url);
+    let safe_url = redact_url_secrets(url);
+    let opts = parse_add_opts(params, "url", &safe_url);
     match engine.add_nzb_url(url, opts).await {
         Ok(out) => {
+            let safe_warnings: Vec<String> = out
+                .warnings
+                .iter()
+                .map(|w| redact_urls_in_text(&w.replace(url, &safe_url)))
+                .collect();
+            let safe_rejected = out
+                .rejected_reason
+                .as_deref()
+                .map(|r| redact_urls_in_text(&r.replace(url, &safe_url)));
             if !out.accepted {
-                let msg = out
-                    .rejected_reason
+                let msg = safe_rejected
                     .clone()
-                    .unwrap_or_else(|| format!("Invalid NZB URL '{}'", redact_url_secrets(url)));
+                    .unwrap_or_else(|| format!("Invalid NZB URL '{safe_url}'"));
                 let _ = engine.store.record_warning("WARNING", &msg);
-            } else if out.warnings.iter().any(|w| {
+            } else if safe_warnings.iter().any(|w| {
                 w.contains("salvaged") || w.contains("Truncated") || w.contains("trailing")
             }) {
-                let detail = out.warnings.join("; ");
-                let fname = filename_from_url(url);
+                let detail = safe_warnings.join("; ");
+                let fname = filename_from_url(&safe_url);
                 let _ = engine.store.record_warning(
                     "WARNING",
                     &format!("Incomplete NZB file '{fname}' salvaged: {detail}"),
@@ -422,23 +491,24 @@ async fn handle_addurl(
                 json!({
                     "status": out.accepted,
                     "nzo_ids": out.nzo_ids,
-                    "warnings": out.warnings,
-                    "error": out.rejected_reason,
+                    "warnings": safe_warnings,
+                    "error": safe_rejected,
                 }),
             )
         }
         Err(e) => {
-            let fname = filename_from_url(url);
+            let fname = filename_from_url(&safe_url);
             let job_label = params
                 .get("nzbname")
                 .filter(|s| !s.trim().is_empty())
                 .cloned()
-                .unwrap_or_else(|| redact_url_secrets(url));
+                .unwrap_or_else(|| safe_url.clone());
+            let err_str = redact_urls_in_text(&e.to_string().replace(url, &safe_url));
             let fail_msg = match &e {
                 NzbError::Parse(_) | NzbError::Archive(_) => {
                     format!("URL Fetching failed; Empty NZB file {fname}")
                 }
-                _ => format!("URL Fetching failed; {e}"),
+                _ => format!("URL Fetching failed; {err_str}"),
             };
             let nzo_id = fresh_nzo_id();
             let category = params
@@ -511,16 +581,21 @@ async fn handle_addlocalfile(
     let opts = parse_add_opts(params, "local", path_str);
     match engine.add_local_file(path, opts).await {
         Ok(out) => {
+            let safe_warnings: Vec<String> = out
+                .warnings
+                .iter()
+                .map(|w| redact_urls_in_text(w))
+                .collect();
+            let safe_rejected = out.rejected_reason.as_deref().map(redact_urls_in_text);
             if !out.accepted {
-                let msg = out
-                    .rejected_reason
+                let msg = safe_rejected
                     .clone()
                     .unwrap_or_else(|| format!("Invalid NZB file {fname}"));
                 let _ = engine.store.record_warning("WARNING", &msg);
-            } else if out.warnings.iter().any(|w| {
+            } else if safe_warnings.iter().any(|w| {
                 w.contains("salvaged") || w.contains("Truncated") || w.contains("trailing")
             }) {
-                let detail = out.warnings.join("; ");
+                let detail = safe_warnings.join("; ");
                 let _ = engine.store.record_warning(
                     "WARNING",
                     &format!("Incomplete NZB file '{fname}' salvaged: {detail}"),
@@ -531,13 +606,14 @@ async fn handle_addlocalfile(
                 json!({
                     "status": out.accepted,
                     "nzo_ids": out.nzo_ids,
-                    "warnings": out.warnings,
-                    "error": out.rejected_reason,
+                    "warnings": safe_warnings,
+                    "error": safe_rejected,
                 }),
             )
         }
         Err(e) => {
-            let msg = format!("Invalid NZB file {fname}, skipping ({e})");
+            let err_str = redact_urls_in_text(&e.to_string());
+            let msg = format!("Invalid NZB file {fname}, skipping ({err_str})");
             let _ = engine.store.record_warning("WARNING", &msg);
             (
                 StatusCode::OK,
@@ -755,7 +831,8 @@ async fn handle_queue(
 
     let cfg_snap = engine.config_snapshot();
     let diag = engine.diagnostics();
-    let speedlimit_display = compute_speedlimit_display(&cfg_snap, diag.bandwidth_limit_bps);
+    let effective_limit_bps = effective_speedlimit_bps(&cfg_snap, diag.bandwidth_limit_bps);
+    let speedlimit_display = compute_speedlimit_display(&cfg_snap, effective_limit_bps);
     let bps = diag.current_bytes_per_sec;
     let kbps = bps / 1024.0;
     let queue_timeleft = engine.format_timeleft(left_bytes);
@@ -805,7 +882,7 @@ async fn handle_queue(
                 "diskspacetotal1": format!("{total1_gb:.2}"),
                 "diskspacetotal2": format!("{total2_gb:.2}"),
                 "speedlimit": speedlimit_display,
-                "speedlimit_abs": diag.bandwidth_limit_bps.to_string(),
+                "speedlimit_abs": effective_limit_bps.to_string(),
                 "bandwidth_max": cfg_snap.bandwidth_max_bps,
                 "have_warnings": warnings_count.to_string(),
                 "finishaction": Value::Null,
@@ -1081,7 +1158,16 @@ fn handle_warnings(engine: &NzbEngine, params: &HashMap<String, String>) -> (Sta
         let _ = engine.store.clear_warnings();
         return (StatusCode::OK, json!({ "status": true }));
     }
-    let warnings = engine.store.list_warnings().unwrap_or_default();
+    let warnings: Vec<_> = engine
+        .store
+        .list_warnings()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|mut w| {
+            w.text = redact_urls_in_text(&w.text);
+            w
+        })
+        .collect();
     (StatusCode::OK, json!({ "warnings": warnings }))
 }
 
@@ -1206,6 +1292,18 @@ fn history_to_slot(engine: &NzbEngine, h: &HistoryRecord) -> Value {
     let time_added = h
         .completed
         .saturating_sub((h.download_time.saturating_add(h.postproc_time)) as i64);
+    let safe_stage_log: Vec<StageLogEntry> = h
+        .stage_log
+        .iter()
+        .map(|entry| StageLogEntry {
+            name: entry.name.clone(),
+            actions: entry
+                .actions
+                .iter()
+                .map(|a| redact_urls_in_text(a))
+                .collect(),
+        })
+        .collect();
     json!({
         "nzo_id": h.nzo_id,
         "name": h.name,
@@ -1214,10 +1312,10 @@ fn history_to_slot(engine: &NzbEngine, h: &HistoryRecord) -> Value {
         "pp": h.pp,
         "script": h.script,
         "report": "",
-        "url": h.failure_url,
+        "url": h.failure_url.as_deref().map(redact_url_secrets),
         "url_info": "",
         "status": h.status,
-        "fail_message": h.fail_message,
+        "fail_message": redact_urls_in_text(&h.fail_message),
         "bytes": h.bytes,
         "downloaded": h.bytes,
         "size": format_mb(h.bytes),
@@ -1235,7 +1333,7 @@ fn history_to_slot(engine: &NzbEngine, h: &HistoryRecord) -> Value {
         "archive": h.archived,
         "loaded": false,
         "retry": h.retry_count > 0,
-        "stage_log": h.stage_log,
+        "stage_log": safe_stage_log,
     })
 }
 
@@ -1287,14 +1385,24 @@ fn handle_status(engine: &NzbEngine, full: bool) -> (StatusCode, Value) {
     let cfg = engine.config_snapshot();
     let diag = engine.diagnostics();
     let active_jobs = engine.store.list_active_jobs().unwrap_or_default();
-    let warnings = engine.store.list_warnings().unwrap_or_default();
+    let warnings: Vec<_> = engine
+        .store
+        .list_warnings()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|mut w| {
+            w.text = redact_urls_in_text(&w.text);
+            w
+        })
+        .collect();
     let (free1_gb, total1_gb) = query_disk_space_gb(&cfg.download_dir);
     let (free2_gb, total2_gb) = if cfg.complete_dir == cfg.download_dir {
         (free1_gb, total1_gb)
     } else {
         query_disk_space_gb(&cfg.complete_dir)
     };
-    let speedlimit_display = compute_speedlimit_display(&cfg, diag.bandwidth_limit_bps);
+    let effective_limit_bps = effective_speedlimit_bps(&cfg, diag.bandwidth_limit_bps);
+    let speedlimit_display = compute_speedlimit_display(&cfg, effective_limit_bps);
     let have_quota = cfg.quota_size_bytes > 0;
     let left_quota_bytes = if have_quota {
         cfg.quota_size_bytes
@@ -1314,7 +1422,8 @@ fn handle_status(engine: &NzbEngine, full: bool) -> (StatusCode, Value) {
         .map(|s| {
             let err_str = stats_by_name
                 .get(&s.name)
-                .and_then(|st| st.last_error.clone())
+                .and_then(|st| st.last_error.as_deref())
+                .map(redact_urls_in_text)
                 .unwrap_or_default();
             json!({
                 "servername": s.name,
@@ -1373,7 +1482,7 @@ fn handle_status(engine: &NzbEngine, full: bool) -> (StatusCode, Value) {
     obj.insert("speedlimit".into(), json!(speedlimit_display));
     obj.insert(
         "speedlimit_abs".into(),
-        json!(diag.bandwidth_limit_bps.to_string()),
+        json!(effective_limit_bps.to_string()),
     );
     obj.insert("have_warnings".into(), json!(warnings.len().to_string()));
     obj.insert("finishaction".into(), Value::Null);
@@ -1490,7 +1599,7 @@ fn handle_server_stats(engine: &NzbEngine) -> (StatusCode, Value) {
                 "articles_success": s.articles_success,
                 "articles_failed": articles_failed,
                 "availability": (avail_pct * 100.0).round() / 100.0,
-                "last_error": s.last_error,
+                "last_error": s.last_error.as_deref().map(redact_urls_in_text),
             }),
         );
     }
@@ -2933,18 +3042,26 @@ fn estimate_cache_art(cache_bytes: usize) -> String {
     }
 }
 
-fn compute_speedlimit_display(cfg: &Config, bandwidth_limit_bps: u64) -> String {
+fn effective_speedlimit_bps(cfg: &Config, diag_bandwidth_limit_bps: u64) -> u64 {
+    if diag_bandwidth_limit_bps > 0 {
+        diag_bandwidth_limit_bps
+    } else if cfg.speedlimit_percent.is_none() && cfg.bandwidth_max_bps > 0 {
+        cfg.bandwidth_max_bps
+    } else {
+        0
+    }
+}
+
+fn compute_speedlimit_display(cfg: &Config, effective_limit_bps: u64) -> String {
     if let Some(p) = cfg.speedlimit_percent {
         p.to_string()
-    } else if bandwidth_limit_bps == 0 {
+    } else if effective_limit_bps == 0 {
         "0".to_string()
-    } else if let Some(pct) = bandwidth_limit_bps
-        .saturating_mul(100)
-        .checked_div(cfg.bandwidth_max_bps)
-    {
+    } else if cfg.bandwidth_max_bps > 0 {
+        let pct = ((effective_limit_bps as u128 * 100) / cfg.bandwidth_max_bps as u128).clamp(1, 100);
         pct.to_string()
     } else {
-        bandwidth_limit_bps.to_string()
+        effective_limit_bps.to_string()
     }
 }
 
@@ -3909,6 +4026,315 @@ mod tests {
         assert_eq!(set_misc["status"], true);
         let reloaded2 = Config::load_toml(&tmp.path().join("nzbrush.toml")).unwrap();
         assert_eq!(reloaded2.nscript_parameters, "--mode beta");
+
+        handle.abort();
+    }
+
+    #[test]
+    fn test_redact_urls_in_text_preserves_punctuation_and_masks_schemes() {
+        let input = "error sending request for url (http://127.0.0.1:9/getnzb?id=2&apikey=RefusedKey123): \
+                     via socks5h://pxu:PxPass456@127.0.0.1:1080, fallback 'https://u:WebPass789@example.invalid/dl?token=Tok999'; \
+                     alt socks4://s4u:S4Pass@127.0.0.1:1081: and \"socks5://s5u:S5Pass@127.0.0.1:1082\"";
+        let out = super::redact_urls_in_text(input);
+        for secret in [
+            "RefusedKey123",
+            "PxPass456",
+            "WebPass789",
+            "Tok999",
+            "S4Pass",
+            "S5Pass",
+        ] {
+            assert!(!out.contains(secret), "secret '{secret}' leaked in: {out}");
+        }
+        assert!(out.contains("for url (http://127.0.0.1:9/getnzb?id=2&apikey="));
+        assert!(out.contains("): via socks5h://pxu:"));
+        assert!(out.contains("@127.0.0.1:1080, fallback 'https://u:"));
+        assert!(out.contains("'; alt socks4://s4u:"));
+        assert!(out.contains("@127.0.0.1:1081: and \"socks5://s5u:"));
+        assert!(out.ends_with("@127.0.0.1:1082\""));
+    }
+
+    #[tokio::test]
+    async fn test_addurl_failure_redacts_secrets_in_response_history_and_warnings() {
+        use axum::routing::get;
+        use axum::Router;
+
+        let (_tmp, engine, base, handle) = setup_test_api(false).await;
+        let client = reqwest::Client::new();
+
+        // Local 404 endpoint to exercise HTTP error URL redaction alongside connection-refused.
+        let not_found_router =
+            Router::new().route("/getnzb", get(|| async { axum::http::StatusCode::NOT_FOUND }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let nf_addr = listener.local_addr().unwrap();
+        let nf_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, not_found_router).await;
+        });
+
+        let secret_refused = "SuperSecretAddUrlKey999";
+        let secret_404 = "SuperSecret404Key888";
+        let urls = [
+            format!("http://127.0.0.1:9/getnzb?id=2&apikey={secret_refused}"),
+            format!("http://{nf_addr}/getnzb?id=1&apikey={secret_404}"),
+        ];
+
+        for target_url in &urls {
+            let resp = client
+                .get(format!("{base}?mode=addurl&apikey=test-api-key"))
+                .query(&[("name", target_url.as_str())])
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 200);
+            let resp_text = resp.text().await.unwrap();
+            assert!(
+                !resp_text.contains(secret_refused) && !resp_text.contains(secret_404),
+                "secret leaked in addurl response: {resp_text}"
+            );
+        }
+
+        let hist_text = client
+            .get(format!("{base}?mode=history&apikey=test-api-key"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let warn_text = client
+            .get(format!("{base}?mode=warnings&apikey=test-api-key"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let status_text = client
+            .get(format!("{base}?mode=fullstatus&apikey=test-api-key"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+
+        for (label, body) in [
+            ("history", &hist_text),
+            ("warnings", &warn_text),
+            ("fullstatus", &status_text),
+        ] {
+            for secret in [secret_refused, secret_404] {
+                assert!(
+                    !body.contains(secret),
+                    "secret '{secret}' leaked in {label} JSON: {body}"
+                );
+            }
+        }
+
+        // Also assert persisted store records themselves do not hold the raw secret.
+        let stored_hist = engine.store.list_history(false, false, None, None).unwrap();
+        assert_eq!(stored_hist.len(), 2);
+        for rec in &stored_hist {
+            for secret in [secret_refused, secret_404] {
+                assert!(!rec.name.contains(secret));
+                assert!(!rec.fail_message.contains(secret));
+                for st in &rec.stage_log {
+                    for a in &st.actions {
+                        assert!(!a.contains(secret));
+                    }
+                }
+            }
+        }
+        let stored_warnings = engine.store.list_warnings().unwrap();
+        assert!(stored_warnings.len() >= 2);
+        for w in &stored_warnings {
+            for secret in [secret_refused, secret_404] {
+                assert!(!w.text.contains(secret));
+            }
+        }
+
+        nf_handle.abort();
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_speedlimit_display_when_bandwidth_max_active_at_100_percent() {
+        let (tmp, engine, base, handle) = setup_test_api(false).await;
+        let client = reqwest::Client::new();
+
+        // Initially unlimited (bandwidth_max = 0, no limit) -> "0" / "0"
+        let q0: Value = client
+            .get(format!("{base}?mode=queue&apikey=test-api-key"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(q0["queue"]["speedlimit"], "0");
+        assert_eq!(q0["queue"]["speedlimit_abs"], "0");
+
+        // Configure bandwidth_max = 50M (52,428,800 B/s) with no percentage override
+        let set_max: Value = client
+            .get(format!(
+                "{base}?mode=set_config&section=misc&keyword=bandwidth_max&value=50M&apikey=test-api-key"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(set_max["status"], true);
+        assert_eq!(set_max["bandwidth_max"], 52_428_800u64);
+
+        let q1: Value = client
+            .get(format!("{base}?mode=queue&apikey=test-api-key"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(q1["queue"]["speedlimit"], "100");
+        assert_eq!(q1["queue"]["speedlimit_abs"], "52428800");
+
+        let st1: Value = client
+            .get(format!("{base}?mode=status&apikey=test-api-key"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(st1["status"]["speedlimit"], "100");
+        assert_eq!(st1["status"]["speedlimit_abs"], "52428800");
+
+        // Set a transient percentage override (40% = 20,971,520 B/s)
+        let set_pct: Value = client
+            .get(format!(
+                "{base}?mode=config&name=speedlimit&value=40&apikey=test-api-key"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(set_pct["status"], true);
+        let q_pct: Value = client
+            .get(format!("{base}?mode=queue&apikey=test-api-key"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(q_pct["queue"]["speedlimit"], "40");
+        assert_eq!(q_pct["queue"]["speedlimit_abs"], "20971520");
+
+        // Explicitly setting speedlimit=0 disables limit -> "0" / "0"
+        client
+            .get(format!(
+                "{base}?mode=config&name=speedlimit&value=0&apikey=test-api-key"
+            ))
+            .send()
+            .await
+            .unwrap();
+        let q_zero: Value = client
+            .get(format!("{base}?mode=queue&apikey=test-api-key"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(q_zero["queue"]["speedlimit"], "0");
+        assert_eq!(q_zero["queue"]["speedlimit_abs"], "0");
+
+        // Simulate restart from persisted TOML: speedlimit_percent resets to None, bandwidth_max=50M persists
+        handle.abort();
+        drop(engine);
+
+        let reloaded_cfg = Config::load_toml(&tmp.path().join("nzbrush.toml")).unwrap();
+        assert_eq!(reloaded_cfg.bandwidth_max_bps, 52_428_800);
+        assert_eq!(reloaded_cfg.speedlimit_percent, None);
+        let engine2 = NzbEngine::new(reloaded_cfg).unwrap();
+        let (addr2, handle2) = spawn_http_server(engine2, "127.0.0.1:0").await.unwrap();
+        let base2 = format!("http://{addr2}/api");
+
+        let q_after: Value = client
+            .get(format!("{base2}?mode=queue&apikey=test-api-key"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(q_after["queue"]["speedlimit"], "100");
+        assert_eq!(q_after["queue"]["speedlimit_abs"], "52428800");
+
+        let st_after: Value = client
+            .get(format!("{base2}?mode=status&apikey=test-api-key"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(st_after["status"]["speedlimit"], "100");
+        assert_eq!(st_after["status"]["speedlimit_abs"], "52428800");
+
+        handle2.abort();
+    }
+
+    #[tokio::test]
+    async fn test_addfile_accepts_large_nzb_over_2mib() {
+        let (_tmp, engine, base, handle) = setup_test_api(false).await;
+        engine.pause_global(None).await;
+        let client = reqwest::Client::new();
+
+        // Build a valid > 2.5 MiB NZB to confirm the Axum body limit exceeds its 2 MiB default.
+        let mut big_nzb = String::with_capacity(3 * 1024 * 1024);
+        big_nzb.push_str(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n",
+        );
+        for f in 0..30usize {
+            big_nzb.push_str(&format!(
+                "  <file poster=\"p@example.invalid\" date=\"1700000000\" subject=\"Big [{}/30] - &quot;part{f:03}.bin&quot; yEnc (1/1000)\">\n\
+                 <groups><group>alt.binaries.test</group></groups>\n\
+                 <segments>\n",
+                f + 1
+            ));
+            for s in 1..=1000usize {
+                big_nzb.push_str(&format!(
+                    "      <segment bytes=\"750000\" number=\"{s}\">f{f:03}s{s:04}-padding-segment-id@example.invalid</segment>\n"
+                ));
+            }
+            big_nzb.push_str("    </segments>\n  </file>\n");
+        }
+        big_nzb.push_str("</nzb>\n");
+        assert!(
+            big_nzb.len() > 2 * 1024 * 1024,
+            "test NZB must exceed 2 MiB, got {} bytes",
+            big_nzb.len()
+        );
+
+        let form = multipart::Form::new().part(
+            "name",
+            multipart::Part::bytes(big_nzb.into_bytes()).file_name("large_release.nzb"),
+        );
+        let resp = client
+            .post(format!("{base}?mode=addfile&apikey=test-api-key"))
+            .multipart(form)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["status"], true);
+        assert_eq!(body["nzo_ids"].as_array().unwrap().len(), 1);
 
         handle.abort();
     }

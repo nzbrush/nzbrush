@@ -5,6 +5,7 @@ pub mod ui;
 
 use crate::handlers::{api_get_handler, api_post_handler};
 use crate::ui::{normalize_url_base, ui_index_handler};
+use axum::extract::DefaultBodyLimit;
 use axum::routing::get;
 use axum::Router;
 use nzbrush_engine::engine::NzbEngine;
@@ -12,6 +13,9 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tower_http::cors::CorsLayer;
+
+/// Maximum HTTP request body size accepted by the API (128 MiB) for large NZB uploads.
+pub const MAX_API_BODY_BYTES: usize = 128 * 1024 * 1024;
 
 /// Build the Axum router mounted at `cfg.url_base` (supporting non-root reverse proxy prefixes).
 pub fn build_router(engine: Arc<NzbEngine>) -> Router {
@@ -28,7 +32,8 @@ pub fn build_router(engine: Arc<NzbEngine>) -> Router {
         Router::new().nest(&url_base, inner)
     };
 
-    app.layer(CorsLayer::permissive())
+    app.layer(DefaultBodyLimit::max(MAX_API_BODY_BYTES))
+        .layer(CorsLayer::permissive())
 }
 
 /// Bind and serve the HTTP API server on `addr`, returning the bound `SocketAddr` and server handle.
