@@ -1,0 +1,812 @@
+use crate::error::{NzbError, Result};
+use bzip2::read::BzDecoder;
+use flate2::read::GzDecoder;
+use quick_xml::events::Event;
+use quick_xml::Reader;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Read;
+use std::sync::OnceLock;
+
+/// Parsed NZB metadata from `<head><meta type="...">...</meta></head>`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct NzbMeta {
+    pub title: Option<String>,
+    pub password: Option<String>,
+    pub category: Option<String>,
+    pub tags: Vec<String>,
+    pub extra: HashMap<String, String>,
+}
+
+/// Single NNTP article segment inside an NZB `<file>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NzbSegment {
+    pub number: u32,
+    pub bytes: u64,
+    /// Raw Message-ID without angle brackets (normalized).
+    pub message_id: String,
+}
+
+impl NzbSegment {
+    /// Returns `<message-id>` formatted for NNTP `BODY <...>`.
+    pub fn bracketed_id(&self) -> String {
+        let trimmed = self.message_id.trim();
+        if trimmed.starts_with('<') && trimmed.ends_with('>') {
+            trimmed.to_string()
+        } else {
+            format!("<{}>", trimmed.trim_matches(|c| c == '<' || c == '>'))
+        }
+    }
+}
+
+/// Single file entry inside an NZB.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NzbFile {
+    pub poster: String,
+    pub date: i64,
+    pub subject: String,
+    pub filename: String,
+    pub groups: Vec<String>,
+    pub segments: Vec<NzbSegment>,
+}
+
+impl NzbFile {
+    pub fn declared_bytes(&self) -> u64 {
+        self.segments.iter().map(|s| s.bytes).sum()
+    }
+
+    pub fn is_par2(&self) -> bool {
+        self.filename.to_ascii_lowercase().ends_with(".par2")
+    }
+
+    pub fn is_par2_recovery_volume(&self) -> bool {
+        let lower = self.filename.to_ascii_lowercase();
+        lower.ends_with(".par2") && (lower.contains(".vol") && lower.contains('+'))
+    }
+}
+
+/// Complete parsed NZB document.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NzbDocument {
+    pub meta: NzbMeta,
+    pub files: Vec<NzbFile>,
+    /// Content hash over normalized sorted message-ids for duplicate detection.
+    pub content_hash: String,
+}
+
+impl NzbDocument {
+    pub fn total_declared_bytes(&self) -> u64 {
+        self.files.iter().map(|f| f.declared_bytes()).sum()
+    }
+
+    pub fn total_segments(&self) -> usize {
+        self.files.iter().map(|f| f.segments.len()).sum()
+    }
+
+    pub fn oldest_post_date(&self) -> Option<i64> {
+        self.files.iter().map(|f| f.date).filter(|&d| d > 0).min()
+    }
+
+    pub fn newest_post_date(&self) -> Option<i64> {
+        self.files.iter().map(|f| f.date).filter(|&d| d > 0).max()
+    }
+
+    pub fn compute_content_hash(files: &[NzbFile]) -> String {
+        let mut ids: Vec<&str> = files
+            .iter()
+            .flat_map(|f| f.segments.iter().map(|s| s.message_id.as_str()))
+            .collect();
+        ids.sort_unstable();
+        let mut hasher = Sha256::new();
+        for id in ids {
+            hasher.update(id.as_bytes());
+            hasher.update(b"\n");
+        }
+        hex::encode(hasher.finalize())
+    }
+
+    /// Serialize back to valid NZB XML.
+    pub fn to_xml(&self) -> String {
+        let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+        out.push_str("<nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n");
+        if self.meta.title.is_some()
+            || self.meta.password.is_some()
+            || self.meta.category.is_some()
+            || !self.meta.tags.is_empty()
+            || !self.meta.extra.is_empty()
+        {
+            out.push_str("  <head>\n");
+            if let Some(ref t) = self.meta.title {
+                out.push_str(&format!("    <meta type=\"title\">{}</meta>\n", xml_escape(t)));
+            }
+            if let Some(ref p) = self.meta.password {
+                out.push_str(&format!(
+                    "    <meta type=\"password\">{}</meta>\n",
+                    xml_escape(p)
+                ));
+            }
+            if let Some(ref c) = self.meta.category {
+                out.push_str(&format!(
+                    "    <meta type=\"category\">{}</meta>\n",
+                    xml_escape(c)
+                ));
+            }
+            for tag in &self.meta.tags {
+                out.push_str(&format!("    <meta type=\"tag\">{}</meta>\n", xml_escape(tag)));
+            }
+            for (k, v) in &self.meta.extra {
+                out.push_str(&format!(
+                    "    <meta type=\"{}\">{}</meta>\n",
+                    xml_escape(k),
+                    xml_escape(v)
+                ));
+            }
+            out.push_str("  </head>\n");
+        }
+        for file in &self.files {
+            out.push_str(&format!(
+                "  <file poster=\"{}\" date=\"{}\" subject=\"{}\">\n",
+                xml_escape(&file.poster),
+                file.date,
+                xml_escape(&file.subject)
+            ));
+            out.push_str("    <groups>\n");
+            for g in &file.groups {
+                out.push_str(&format!("      <group>{}</group>\n", xml_escape(g)));
+            }
+            out.push_str("    </groups>\n");
+            out.push_str("    <segments>\n");
+            for seg in &file.segments {
+                out.push_str(&format!(
+                    "      <segment bytes=\"{}\" number=\"{}\">{}</segment>\n",
+                    seg.bytes,
+                    seg.number,
+                    xml_escape(&seg.message_id)
+                ));
+            }
+            out.push_str("    </segments>\n");
+            out.push_str("  </file>\n");
+        }
+        out.push_str("</nzb>\n");
+        out
+    }
+}
+
+/// Report returned by NZB parsing, capturing recovery details for `allow_incomplete_nzb`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NzbParseReport {
+    pub document: NzbDocument,
+    pub warnings: Vec<String>,
+    /// True if the input had syntax/structural errors and was salvaged under `allow_incomplete_nzb`.
+    pub recovered_incomplete: bool,
+    pub recovered_files: usize,
+    pub recovered_segments: usize,
+    /// Password extracted from `{{password}}` in source filename/title if present.
+    pub filename_password: Option<String>,
+}
+
+/// Decode raw bytes to UTF-8 text, tolerating Latin-1/Windows-1252 or encoding mismatches when allowed.
+fn decode_xml_bytes(raw: &[u8], allow_incomplete: bool, warnings: &mut Vec<String>) -> Result<String> {
+    // Strip UTF-8 BOM if present
+    let data = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw);
+    // Check for declared encoding mismatch
+    let header_preview = String::from_utf8_lossy(&data[..data.len().min(200)]);
+    let declared_utf8 = header_preview.to_ascii_lowercase().contains("encoding=\"utf-8\"")
+        || header_preview.to_ascii_lowercase().contains("encoding='utf-8'");
+
+    match std::str::from_utf8(data) {
+        Ok(s) => Ok(s.to_string()),
+        Err(e) => {
+            if !allow_incomplete && declared_utf8 {
+                return Err(NzbError::Parse(format!(
+                    "Invalid UTF-8 bytes despite declared UTF-8 encoding: {e}"
+                )));
+            }
+            // Fallback byte-for-byte Latin-1 mapping (ISO-8859-1)
+            warnings.push(format!(
+                "Non-UTF-8 byte sequence encountered ({e}); decoded via ISO-8859-1 fallback"
+            ));
+            Ok(data.iter().map(|&b| b as char).collect())
+        }
+    }
+}
+
+/// Parse an NZB from raw bytes, supporting strict mode and `allow_incomplete_nzb` tolerant mode.
+pub fn parse_nzb(raw: &[u8], allow_incomplete: bool) -> Result<NzbParseReport> {
+    if raw.is_empty() {
+        return Err(NzbError::Parse("Empty NZB input".into()));
+    }
+    // Bound size to prevent unbounded memory DoS in fuzzing/production (256 MiB max NZB XML)
+    const MAX_NZB_BYTES: usize = 256 * 1024 * 1024;
+    if raw.len() > MAX_NZB_BYTES {
+        return Err(NzbError::Parse(format!(
+            "NZB exceeds maximum allowed size ({MAX_NZB_BYTES} bytes)"
+        )));
+    }
+
+    let mut warnings = Vec::new();
+    let text = decode_xml_bytes(raw, allow_incomplete, &mut warnings)?;
+
+    let mut had_syntax_error = !warnings.is_empty();
+    let mut saw_nzb_open = false;
+    let mut saw_nzb_close = false;
+    let mut trailing_after_close = false;
+
+    let mut reader = Reader::from_str(&text);
+    reader.config_mut().trim_text(false);
+    // In tolerant mode, relax end-tag checks so we can salvage truncated XML.
+    reader.config_mut().check_end_names = !allow_incomplete;
+
+    let mut meta = NzbMeta::default();
+    let mut files: Vec<NzbFile> = Vec::new();
+
+    struct CurrentFile {
+        poster: String,
+        date: i64,
+        subject: String,
+        groups: Vec<String>,
+        segments: BTreeMap<u32, NzbSegment>,
+        seen_numbers: HashSet<u32>,
+        next_auto_number: u32,
+    }
+
+    let mut cur_file: Option<CurrentFile> = None;
+    let mut in_meta_type: Option<String> = None;
+    let mut in_group = false;
+    let mut cur_segment: Option<(u32, u64)> = None;
+    let mut text_buf = String::new();
+
+    let flush_file = |cf: CurrentFile, files: &mut Vec<NzbFile>, warnings: &mut Vec<String>| {
+        if cf.segments.is_empty() {
+            warnings.push(format!(
+                "Skipping empty file entry with no valid segments: {}",
+                cf.subject
+            ));
+            return;
+        }
+        let filename = extract_filename_from_subject(&cf.subject)
+            .unwrap_or_else(|| format!("file_{}.bin", files.len() + 1));
+        let segments: Vec<NzbSegment> = cf.segments.into_values().collect();
+        files.push(NzbFile {
+            poster: cf.poster,
+            date: cf.date,
+            subject: cf.subject,
+            filename,
+            groups: cf.groups,
+            segments,
+        });
+    };
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                if saw_nzb_close {
+                    trailing_after_close = true;
+                    if !allow_incomplete {
+                        return Err(NzbError::Parse(
+                            "Unexpected XML element after closing </nzb>".into(),
+                        ));
+                    }
+                    warnings.push("Ignored trailing XML element after </nzb>".into());
+                    break;
+                }
+                let local = e.local_name();
+                let name = String::from_utf8_lossy(local.as_ref()).to_ascii_lowercase();
+                match name.as_str() {
+                    "nzb" => saw_nzb_open = true,
+                    "meta" => {
+                        let mut meta_type = None;
+                        for attr in e.attributes().flatten() {
+                            if attr.key.as_ref().eq_ignore_ascii_case(b"type") {
+                                meta_type = attr.unescape_value().ok().map(|v| v.into_owned());
+                            }
+                        }
+                        in_meta_type = meta_type;
+                        text_buf.clear();
+                    }
+                    "file" => {
+                        // If a previous file wasn't closed cleanly, salvage it in tolerant mode
+                        if let Some(prev) = cur_file.take() {
+                            had_syntax_error = true;
+                            warnings.push("Unclosed <file> tag salvaged".into());
+                            flush_file(prev, &mut files, &mut warnings);
+                        }
+                        let mut poster = String::new();
+                        let mut date: i64 = 0;
+                        let mut subject = String::new();
+                        let mut has_subject = false;
+                        for attr in e.attributes().flatten() {
+                            let k = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
+                            let v = attr
+                                .unescape_value()
+                                .map(|s| s.into_owned())
+                                .unwrap_or_default();
+                            match k.as_str() {
+                                "poster" => poster = v,
+                                "date" => date = v.parse::<i64>().unwrap_or(0),
+                                "subject" => {
+                                    subject = v;
+                                    has_subject = true;
+                                }
+                                _ => {}
+                            }
+                        }
+                        if !has_subject || subject.trim().is_empty() {
+                            had_syntax_error = true;
+                            if !allow_incomplete {
+                                return Err(NzbError::Parse(
+                                    "Missing required 'subject' attribute on <file>".into(),
+                                ));
+                            }
+                            warnings.push("Missing 'subject' attribute on <file>; synthesized fallback".into());
+                            subject = format!("recovered_file_{}.bin", files.len() + 1);
+                        }
+                        cur_file = Some(CurrentFile {
+                            poster,
+                            date,
+                            subject,
+                            groups: Vec::new(),
+                            segments: BTreeMap::new(),
+                            seen_numbers: HashSet::new(),
+                            next_auto_number: 1,
+                        });
+                    }
+                    "group" => {
+                        if cur_file.is_some() {
+                            in_group = true;
+                            text_buf.clear();
+                        }
+                    }
+                    "segment" => {
+                        if let Some(ref mut cf) = cur_file {
+                            let mut bytes_val: Option<u64> = None;
+                            let mut number_val: Option<u32> = None;
+                            for attr in e.attributes().flatten() {
+                                let k =
+                                    String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
+                                let v = attr
+                                    .unescape_value()
+                                    .map(|s| s.into_owned())
+                                    .unwrap_or_default();
+                                match k.as_str() {
+                                    "bytes" => bytes_val = v.parse::<u64>().ok(),
+                                    "number" => number_val = v.parse::<u32>().ok(),
+                                    _ => {}
+                                }
+                            }
+                            let seg_bytes = match bytes_val {
+                                Some(b) => b,
+                                None => {
+                                    had_syntax_error = true;
+                                    if !allow_incomplete {
+                                        return Err(NzbError::Parse(
+                                            "Missing or invalid 'bytes' attribute on <segment>".into(),
+                                        ));
+                                    }
+                                    warnings.push("Missing 'bytes' on <segment>; defaulting to 0".into());
+                                    0
+                                }
+                            };
+                            let seg_num = match number_val {
+                                Some(n) if n > 0 => n,
+                                _ => {
+                                    had_syntax_error = true;
+                                    if !allow_incomplete {
+                                        return Err(NzbError::Parse(
+                                            "Missing or invalid 'number' attribute on <segment>".into(),
+                                        ));
+                                    }
+                                    let assigned = cf.next_auto_number;
+                                    warnings.push(format!(
+                                        "Missing/invalid 'number' on <segment>; assigned {assigned}"
+                                    ));
+                                    assigned
+                                }
+                            };
+                            cf.next_auto_number = cf.next_auto_number.max(seg_num.saturating_add(1));
+                            cur_segment = Some((seg_num, seg_bytes));
+                            text_buf.clear();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Text(e)) => {
+                let s = e
+                    .unescape()
+                    .map(|v| v.into_owned())
+                    .unwrap_or_else(|_| String::from_utf8_lossy(e.as_ref()).into_owned());
+                if saw_nzb_close {
+                    if !s.trim().is_empty() {
+                        trailing_after_close = true;
+                        if !allow_incomplete {
+                            return Err(NzbError::Parse(
+                                "Trailing non-whitespace text after closing </nzb>".into(),
+                            ));
+                        }
+                        warnings.push("Ignored trailing text after </nzb>".into());
+                    }
+                } else if in_meta_type.is_some() || in_group || cur_segment.is_some() {
+                    text_buf.push_str(&s);
+                }
+            }
+            Ok(Event::CData(e)) => {
+                let s = String::from_utf8_lossy(e.as_ref());
+                if in_meta_type.is_some() || in_group || cur_segment.is_some() {
+                    text_buf.push_str(&s);
+                }
+            }
+            Ok(Event::End(e)) => {
+                let local = e.local_name();
+                let name = String::from_utf8_lossy(local.as_ref()).to_ascii_lowercase();
+                match name.as_str() {
+                    "meta" => {
+                        if let Some(mt) = in_meta_type.take() {
+                            let val = text_buf.trim().to_string();
+                            match mt.to_ascii_lowercase().as_str() {
+                                "title" => meta.title = Some(val),
+                                "password" => meta.password = Some(val),
+                                "category" => meta.category = Some(val),
+                                "tag" => meta.tags.push(val),
+                                other => {
+                                    meta.extra.insert(other.to_string(), val);
+                                }
+                            }
+                        }
+                        text_buf.clear();
+                    }
+                    "group" => {
+                        if in_group {
+                            let g = text_buf.trim().to_string();
+                            if !g.is_empty() {
+                                if let Some(ref mut cf) = cur_file {
+                                    cf.groups.push(g);
+                                }
+                            }
+                            in_group = false;
+                            text_buf.clear();
+                        }
+                    }
+                    "segment" => {
+                        if let Some((num, bytes)) = cur_segment.take() {
+                            let mid = text_buf
+                                .trim()
+                                .trim_matches(|c| c == '<' || c == '>')
+                                .to_string();
+                            if mid.is_empty() {
+                                had_syntax_error = true;
+                                warnings.push(format!("Empty message-id for segment {num}"));
+                            } else if let Some(ref mut cf) = cur_file {
+                                if cf.seen_numbers.contains(&num) {
+                                    warnings.push(format!(
+                                        "Duplicate segment number {num} in '{}'; keeping first",
+                                        cf.subject
+                                    ));
+                                } else {
+                                    cf.seen_numbers.insert(num);
+                                    cf.segments.insert(
+                                        num,
+                                        NzbSegment {
+                                            number: num,
+                                            bytes,
+                                            message_id: mid,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                        text_buf.clear();
+                    }
+                    "file" => {
+                        if let Some(cf) = cur_file.take() {
+                            flush_file(cf, &mut files, &mut warnings);
+                        }
+                    }
+                    "nzb" => {
+                        if let Some(cf) = cur_file.take() {
+                            had_syntax_error = true;
+                            warnings.push("Unclosed <file> before </nzb> salvaged".into());
+                            flush_file(cf, &mut files, &mut warnings);
+                        }
+                        saw_nzb_close = true;
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => {
+                had_syntax_error = true;
+                if !allow_incomplete {
+                    return Err(NzbError::Parse(format!("XML parse error: {e}")));
+                }
+                warnings.push(format!("XML parse error salvaged: {e}"));
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    // Salvage any open file on truncated EOF
+    if let Some(cf) = cur_file.take() {
+        had_syntax_error = true;
+        if !allow_incomplete {
+            return Err(NzbError::Parse("Truncated NZB: unclosed <file> tag".into()));
+        }
+        warnings.push("Truncated NZB: salvaged open <file> at EOF".into());
+        flush_file(cf, &mut files, &mut warnings);
+    }
+
+    if !saw_nzb_open {
+        return Err(NzbError::Parse("Input does not contain an <nzb> root element".into()));
+    }
+
+    if !saw_nzb_close {
+        had_syntax_error = true;
+        if !allow_incomplete {
+            return Err(NzbError::Parse("Truncated NZB: missing closing </nzb>".into()));
+        }
+        warnings.push("Truncated NZB: missing closing </nzb>".into());
+    }
+
+    if trailing_after_close {
+        had_syntax_error = true;
+    }
+
+    if files.is_empty() {
+        return Err(NzbError::Parse("NZB contains no valid files or segments".into()));
+    }
+
+    let recovered_files = files.len();
+    let recovered_segments: usize = files.iter().map(|f| f.segments.len()).sum();
+    let content_hash = NzbDocument::compute_content_hash(&files);
+    let filename_password = meta
+        .title
+        .as_deref()
+        .and_then(extract_braced_password);
+
+    Ok(NzbParseReport {
+        document: NzbDocument {
+            meta,
+            files,
+            content_hash,
+        },
+        warnings,
+        recovered_incomplete: allow_incomplete && had_syntax_error,
+        recovered_files,
+        recovered_segments,
+        filename_password,
+    })
+}
+
+/// Extract password from `name{{password}}` syntax.
+pub fn extract_braced_password(name: &str) -> Option<String> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"\{\{([^}]+)\}\}").unwrap());
+    re.captures(name)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Strip `{{password}}` suffix from display job name.
+pub fn strip_braced_password(name: &str) -> String {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"\{\{[^}]+\}\}").unwrap());
+    re.replace_all(name, "").trim().to_string()
+}
+
+/// Extract filename from a Usenet subject line, e.g. `Something "payload.bin" yEnc (1/3)`.
+pub fn extract_filename_from_subject(subject: &str) -> Option<String> {
+    // Prefer quoted filename
+    static QUOTED_RE: OnceLock<Regex> = OnceLock::new();
+    let quoted = QUOTED_RE.get_or_init(|| Regex::new(r#""([^"]+)""#).unwrap());
+    if let Some(caps) = quoted.captures(subject) {
+        let candidate = caps[1].trim();
+        if !candidate.is_empty() {
+            return Some(sanitize_filename(candidate));
+        }
+    }
+    // Fallback: token containing a dot before yEnc / (x/y)
+    let cleaned = subject
+        .split("yEnc")
+        .next()
+        .unwrap_or(subject)
+        .trim();
+    for tok in cleaned.split_whitespace().rev() {
+        let t = tok.trim_matches(|c: char| matches!(c, '"' | '\'' | '[' | ']' | '(' | ')'));
+        if t.contains('.') && !t.starts_with('.') && !t.ends_with('.') && t.len() >= 3 {
+            return Some(sanitize_filename(t));
+        }
+    }
+    if !cleaned.is_empty() {
+        Some(sanitize_filename(cleaned))
+    } else {
+        None
+    }
+}
+
+pub fn sanitize_filename(name: &str) -> String {
+    // Strip path components to prevent traversal
+    let base = name
+        .rsplit(|c| c == '/' || c == '\\')
+        .next()
+        .unwrap_or(name);
+    let sanitized: String = base
+        .chars()
+        .map(|c| match c {
+            '\0' | '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c if c.is_control() => '_',
+            _ => c,
+        })
+        .collect();
+    let trimmed = sanitized.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "unnamed.bin".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Extracted NZB entry from a raw file or compressed container.
+#[derive(Debug, Clone)]
+pub struct ExtractedNzbEntry {
+    pub name: String,
+    pub bytes: Vec<u8>,
+}
+
+/// Extract one or more NZB payloads from raw `.nzb`, `.gz`, `.bz2`, `.zip`, `.7z`, or `.rar`.
+/// Ignores `.nfo` files inside containers.
+pub fn extract_nzbs_from_container(filename: &str, data: &[u8]) -> Result<Vec<ExtractedNzbEntry>> {
+    let lower = filename.to_ascii_lowercase();
+
+    // Detect by magic bytes first, then by extension
+    if data.starts_with(&[0x1F, 0x8B]) || lower.ends_with(".gz") || lower.ends_with(".gzip") {
+        let mut decoder = GzDecoder::new(data);
+        let mut out = Vec::new();
+        decoder
+            .read_to_end(&mut out)
+            .map_err(|e| NzbError::Archive(format!("Corrupt gzip container '{filename}': {e}")))?;
+        let inner_name = filename
+            .strip_suffix(".gz")
+            .or_else(|| filename.strip_suffix(".GZ"))
+            .unwrap_or("archive.nzb")
+            .to_string();
+        return Ok(vec![ExtractedNzbEntry {
+            name: inner_name,
+            bytes: out,
+        }]);
+    }
+
+    if data.starts_with(b"BZh") || lower.ends_with(".bz2") {
+        let mut decoder = BzDecoder::new(data);
+        let mut out = Vec::new();
+        decoder
+            .read_to_end(&mut out)
+            .map_err(|e| NzbError::Archive(format!("Corrupt bzip2 container '{filename}': {e}")))?;
+        let inner_name = filename
+            .strip_suffix(".bz2")
+            .or_else(|| filename.strip_suffix(".BZ2"))
+            .unwrap_or("archive.nzb")
+            .to_string();
+        return Ok(vec![ExtractedNzbEntry {
+            name: inner_name,
+            bytes: out,
+        }]);
+    }
+
+    if data.starts_with(&[0x50, 0x4B, 0x03, 0x04]) || lower.ends_with(".zip") {
+        let cursor = std::io::Cursor::new(data);
+        let mut archive = zip::ZipArchive::new(cursor)
+            .map_err(|e| NzbError::Archive(format!("Corrupt ZIP container '{filename}': {e}")))?;
+        let mut results = Vec::new();
+        for i in 0..archive.len() {
+            let mut entry = archive
+                .by_index(i)
+                .map_err(|e| NzbError::Archive(format!("ZIP entry error: {e}")))?;
+            if entry.is_dir() {
+                continue;
+            }
+            let ename = entry.name().to_string();
+            let elower = ename.to_ascii_lowercase();
+            if elower.ends_with(".nfo") {
+                continue;
+            }
+            if elower.ends_with(".nzb") {
+                let mut buf = Vec::new();
+                entry
+                    .read_to_end(&mut buf)
+                    .map_err(|e| NzbError::Archive(format!("ZIP read error on '{ename}': {e}")))?;
+                let base = ename.rsplit(['/', '\\']).next().unwrap_or(&ename).to_string();
+                results.push(ExtractedNzbEntry {
+                    name: base,
+                    bytes: buf,
+                });
+            }
+        }
+        if results.is_empty() {
+            return Err(NzbError::Archive(format!(
+                "ZIP container '{filename}' contains no .nzb files"
+            )));
+        }
+        return Ok(results);
+    }
+
+    if data.starts_with(&[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C]) || lower.ends_with(".7z") {
+        let mut results = Vec::new();
+        let cursor = std::io::Cursor::new(data);
+        sevenz_rust::decompress_with_extract_fn(cursor, std::path::Path::new("."), |entry, reader, _| {
+            if entry.is_directory() {
+                return Ok(true);
+            }
+            let ename = entry.name().to_string();
+            let elower = ename.to_ascii_lowercase();
+            if elower.ends_with(".nfo") {
+                return Ok(true);
+            }
+            if elower.ends_with(".nzb") {
+                let mut buf = Vec::new();
+                reader.read_to_end(&mut buf)?;
+                let base = ename.rsplit(['/', '\\']).next().unwrap_or(&ename).to_string();
+                results.push(ExtractedNzbEntry {
+                    name: base,
+                    bytes: buf,
+                });
+            }
+            Ok(true)
+        })
+        .map_err(|e| NzbError::Archive(format!("Corrupt 7z container '{filename}': {e}")))?;
+        if results.is_empty() {
+            return Err(NzbError::Archive(format!(
+                "7z container '{filename}' contains no .nzb files"
+            )));
+        }
+        return Ok(results);
+    }
+
+    if data.starts_with(b"Rar!\x1a\x07") || lower.ends_with(".rar") {
+        let entries = crate::archive::read_rar_stored_entries(data)?;
+        let mut results = Vec::new();
+        for (ename, ebytes) in entries {
+            let elower = ename.to_ascii_lowercase();
+            if elower.ends_with(".nfo") {
+                continue;
+            }
+            if elower.ends_with(".nzb") {
+                let base = ename.rsplit(['/', '\\']).next().unwrap_or(&ename).to_string();
+                results.push(ExtractedNzbEntry {
+                    name: base,
+                    bytes: ebytes,
+                });
+            }
+        }
+        if results.is_empty() {
+            return Err(NzbError::Archive(format!(
+                "RAR container '{filename}' contains no .nzb files"
+            )));
+        }
+        return Ok(results);
+    }
+
+    // Raw NZB
+    Ok(vec![ExtractedNzbEntry {
+        name: filename.to_string(),
+        bytes: data.to_vec(),
+    }])
+}
+
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}

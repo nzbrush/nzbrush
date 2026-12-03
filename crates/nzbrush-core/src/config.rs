@@ -1,0 +1,900 @@
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+/// Post-processing level for job options.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PostProcessLevel {
+    /// 0: Download only
+    Download = 0,
+    /// 1: +Repair (verify / PAR2 repair / SFV)
+    Repair = 1,
+    /// 2: +Unpack (keep archives)
+    Unpack = 2,
+    /// 3: +Delete (unpack and delete archives)
+    Delete = 3,
+}
+
+impl Default for PostProcessLevel {
+    fn default() -> Self {
+        Self::Delete
+    }
+}
+
+impl PostProcessLevel {
+    pub fn from_i32(v: i32) -> Option<Self> {
+        match v {
+            0 => Some(Self::Download),
+            1 => Some(Self::Repair),
+            2 => Some(Self::Unpack),
+            3 => Some(Self::Delete),
+            _ => None,
+        }
+    }
+
+    pub fn as_i32(self) -> i32 {
+        self as i32
+    }
+}
+
+/// Job scheduling priority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Priority {
+    Paused = -2,
+    Low = -1,
+    Normal = 0,
+    High = 1,
+    Force = 2,
+    Duplicate = -3,
+    Stop = -4,
+}
+
+impl Default for Priority {
+    fn default() -> Self {
+        Self::Normal
+    }
+}
+
+impl Priority {
+    pub fn from_i32(v: i32) -> Option<Self> {
+        match v {
+            -4 => Some(Self::Stop),
+            -3 => Some(Self::Duplicate),
+            -2 => Some(Self::Paused),
+            -1 => Some(Self::Low),
+            0 => Some(Self::Normal),
+            1 => Some(Self::High),
+            2 => Some(Self::Force),
+            _ => None,
+        }
+    }
+
+    pub fn as_i32(self) -> i32 {
+        self as i32
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Force => "Force",
+            Self::High => "High",
+            Self::Normal => "Normal",
+            Self::Low => "Low",
+            Self::Paused => "Paused",
+            Self::Duplicate => "Duplicate",
+            Self::Stop => "Stop",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IpVersion {
+    Auto,
+    V4Only,
+    V6Only,
+}
+
+impl Default for IpVersion {
+    fn default() -> Self {
+        Self::Auto
+    }
+}
+
+/// TLS certificate verification level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TlsVerifyLevel {
+    /// 0: Disable certificate verification
+    Disabled = 0,
+    /// 1: Minimal (verify chain if possible, ignore hostname mismatch)
+    Minimal = 1,
+    /// 2: Medium (verify chain and hostname)
+    Medium = 2,
+    /// 3: Strict (verify chain, hostname, strict TLS 1.2+)
+    Strict = 3,
+}
+
+impl Default for TlsVerifyLevel {
+    fn default() -> Self {
+        Self::Medium
+    }
+}
+
+/// NNTP server configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerConfig {
+    pub name: String,
+    #[serde(default)]
+    pub display_name: String,
+    pub host: String,
+    #[serde(default = "default_nntp_port")]
+    pub port: u16,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default = "default_connections")]
+    pub connections: usize,
+    #[serde(default = "default_timeout_secs")]
+    pub timeout_secs: u64,
+    #[serde(default)]
+    pub ssl: bool,
+    #[serde(default)]
+    pub ssl_verify: TlsVerifyLevel,
+    #[serde(default)]
+    pub ssl_ciphers: String,
+    /// Optional custom CA PEM (primarily for local TLS test harnesses).
+    #[serde(default)]
+    pub custom_ca_pem: Option<String>,
+    #[serde(default)]
+    pub ip_version: IpVersion,
+    #[serde(default)]
+    pub retention_days: u32,
+    /// Priority 0 (highest) to 99 (lowest).
+    #[serde(default)]
+    pub priority: u8,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// If true, connection failures pause the queue.
+    #[serde(default)]
+    pub required: bool,
+    /// If true, repeated failures temporarily skip this server.
+    #[serde(default)]
+    pub optional: bool,
+    #[serde(default)]
+    pub send_group: bool,
+    #[serde(default)]
+    pub notes: String,
+    /// Optional per-server byte quota (0 = unlimited).
+    #[serde(default)]
+    pub quota_bytes: u64,
+    /// Optional expiration date (YYYY-MM-DD) for alerts.
+    #[serde(default)]
+    pub expire_date: Option<String>,
+    /// Optional per-server pipelining depth override.
+    #[serde(default)]
+    pub articles_per_request: Option<usize>,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            name: "default".to_string(),
+            display_name: "Default".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 119,
+            username: String::new(),
+            password: String::new(),
+            connections: 4,
+            timeout_secs: 60,
+            ssl: false,
+            ssl_verify: TlsVerifyLevel::Medium,
+            ssl_ciphers: String::new(),
+            custom_ca_pem: None,
+            ip_version: IpVersion::Auto,
+            retention_days: 0,
+            priority: 0,
+            enabled: true,
+            required: false,
+            optional: false,
+            send_group: false,
+            notes: String::new(),
+            quota_bytes: 0,
+            expire_date: None,
+            articles_per_request: None,
+        }
+    }
+}
+
+/// Category definition.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CategoryConfig {
+    pub name: String,
+    #[serde(default)]
+    pub order: i32,
+    /// Optional post-processing override; None inherits global default.
+    #[serde(default)]
+    pub pp: Option<PostProcessLevel>,
+    #[serde(default)]
+    pub script: Option<String>,
+    /// Relative to complete_dir, or absolute path. Trailing `*` omits job subdir.
+    #[serde(default)]
+    pub dir: String,
+    #[serde(default)]
+    pub priority: Option<Priority>,
+    /// Prefix/wildcard matching patterns for NZB tags or newsgroups.
+    #[serde(default)]
+    pub groups: Vec<String>,
+}
+
+impl Default for CategoryConfig {
+    fn default() -> Self {
+        Self {
+            name: "*".to_string(),
+            order: 0,
+            pp: None,
+            script: None,
+            dir: String::new(),
+            priority: None,
+            groups: Vec::new(),
+        }
+    }
+}
+
+/// Sorting rule definition.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SortingRule {
+    pub name: String,
+    pub enabled: bool,
+    pub sort_type: SortType,
+    pub template: String,
+    #[serde(default)]
+    pub categories: Vec<String>,
+    #[serde(default)]
+    pub min_size_bytes: u64,
+    #[serde(default)]
+    pub multipart_label: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SortType {
+    Movie,
+    Tv,
+    Date,
+    Generic,
+}
+
+/// External access exposure level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InetExposure {
+    /// 0: Local network only
+    LocalOnly = 0,
+    /// 1: Add NZB only (nzbkey)
+    AddNzb = 1,
+    /// 2: API only (apikey)
+    ApiOnly = 2,
+    /// 3: Full API
+    FullApi = 3,
+    /// 4: Full Web UI (no config)
+    FullWebNoConfig = 4,
+    /// 5: Full Web UI (including config)
+    FullWeb = 5,
+}
+
+impl Default for InetExposure {
+    fn default() -> Self {
+        Self::FullWeb
+    }
+}
+
+/// Password-protected RAR handling policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EncryptedArchivePolicy {
+    /// 0: Ignore / try anyway
+    Ignore = 0,
+    /// 1: Pause job
+    Pause = 1,
+    /// 2: Abort / fail job
+    Abort = 2,
+}
+
+impl Default for EncryptedArchivePolicy {
+    fn default() -> Self {
+        Self::Ignore
+    }
+}
+
+/// Unwanted extensions action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UnwantedExtAction {
+    Off = 0,
+    Pause = 1,
+    Fail = 2,
+}
+
+impl Default for UnwantedExtAction {
+    fn default() -> Self {
+        Self::Off
+    }
+}
+
+/// Duplicate detection action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DupAction {
+    Off = 0,
+    Ignore = 1,
+    Pause = 2,
+    Fail = 3,
+    Tag = 4,
+}
+
+impl Default for DupAction {
+    fn default() -> Self {
+        Self::Off
+    }
+}
+
+/// RSS filter rule.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RssFilterRule {
+    pub action: RssFilterAction,
+    pub pattern: String,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub pp: Option<PostProcessLevel>,
+    #[serde(default)]
+    pub script: Option<String>,
+    #[serde(default)]
+    pub priority: Option<Priority>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RssFilterAction {
+    Accept,
+    Reject,
+    Requires,
+    RequiresCat,
+    MinSize,
+    MaxSize,
+    MaxAge,
+    FromSeasonEpisode,
+}
+
+/// RSS feed definition.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RssFeedConfig {
+    pub name: String,
+    pub uri: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub pp: Option<PostProcessLevel>,
+    #[serde(default)]
+    pub script: Option<String>,
+    #[serde(default)]
+    pub priority: Option<Priority>,
+    #[serde(default)]
+    pub filters: Vec<RssFilterRule>,
+    /// True if this feed is an indexer cart feed (items are cleared after fetch).
+    #[serde(default)]
+    pub is_cart: bool,
+    /// Allow downloading duplicate RSS items.
+    #[serde(default)]
+    pub allow_duplicates: bool,
+}
+
+/// Built-in indexer configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IndexerConfig {
+    pub name: String,
+    pub url: String,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub categories: Vec<String>,
+}
+
+/// Notification event types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotifyEvent {
+    Startup,
+    Shutdown,
+    PauseResume,
+    NzbAdded,
+    PostProcessStart,
+    Complete,
+    Failed,
+    QueueDone,
+    LoginFailed,
+    Warning,
+    Error,
+    DiskFull,
+    QuotaReached,
+    Other,
+}
+
+impl NotifyEvent {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Startup => "startup",
+            Self::Shutdown => "shutdown",
+            Self::PauseResume => "pause_resume",
+            Self::NzbAdded => "download",
+            Self::PostProcessStart => "pp",
+            Self::Complete => "complete",
+            Self::Failed => "failed",
+            Self::QueueDone => "queue_done",
+            Self::LoginFailed => "new_login",
+            Self::Warning => "warning",
+            Self::Error => "error",
+            Self::DiskFull => "disk_full",
+            Self::QuotaReached => "quota",
+            Self::Other => "other",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum NotificationChannelKind {
+    Smtp {
+        host: String,
+        port: u16,
+        username: String,
+        password: String,
+        from: String,
+        to: Vec<String>,
+        template: Option<String>,
+    },
+    Webhook {
+        url: String,
+        #[serde(default)]
+        headers: HashMap<String, String>,
+    },
+    Script {
+        script_name: String,
+    },
+    Desktop,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NotificationChannel {
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub kind: NotificationChannelKind,
+    /// Events enabled on this channel; empty means all events.
+    #[serde(default)]
+    pub events: Vec<NotifyEvent>,
+    /// Category filter for job events; empty or containing "*" means all categories.
+    #[serde(default)]
+    pub categories: Vec<String>,
+}
+
+/// Schedule action.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum ScheduleAction {
+    PauseDownload,
+    ResumeDownload,
+    PausePostProc,
+    ResumePostProc,
+    SpeedLimit { bps: u64 },
+    EnableServer { server: String },
+    DisableServer { server: String },
+    PauseCategory { category: String },
+    ResumeCategory { category: String },
+    SetPriority { category: String, priority: Priority },
+    ScanWatchDir,
+    ReadRss,
+    Backup,
+    PurgeHistory,
+    ResetQuota,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScheduleItem {
+    pub id: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Days of week (1=Mon..7=Sun), empty = every day.
+    #[serde(default)]
+    pub days: Vec<u8>,
+    pub hour: u8,
+    pub minute: u8,
+    #[serde(default)]
+    pub priority: i32,
+    pub action: ScheduleAction,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaPeriod {
+    None,
+    Day,
+    Week,
+    Month,
+}
+
+impl Default for QuotaPeriod {
+    fn default() -> Self {
+        Self::None
+    }
+}
+
+/// Proxy settings.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ProxyConfig {
+    /// SOCKS5 URL e.g. `socks5://user:pass@127.0.0.1:1080` or `socks5h://...`.
+    #[serde(default)]
+    pub socks5_url: Option<String>,
+    /// HTTP/HTTPS forward proxy URL (NZBrush extension).
+    #[serde(default)]
+    pub http_proxy: Option<String>,
+    #[serde(default)]
+    pub https_proxy: Option<String>,
+    /// Comma-separated host patterns bypassing proxy.
+    #[serde(default)]
+    pub no_proxy: Vec<String>,
+    /// Whether NNTP connections use HTTP CONNECT when http_proxy is configured.
+    #[serde(default)]
+    pub nntp_over_http_connect: bool,
+}
+
+/// Main NZBrush configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Config {
+    // Directories
+    pub download_dir: PathBuf,
+    pub complete_dir: PathBuf,
+    pub admin_dir: PathBuf,
+    #[serde(default)]
+    pub nzb_backup_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub watch_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub script_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub password_file: Option<PathBuf>,
+    /// Explicit root boundary directories for cleanup/write security checks.
+    #[serde(default)]
+    pub allowed_root_dirs: Vec<PathBuf>,
+
+    // HTTP / API / Reverse proxy
+    #[serde(default = "default_host")]
+    pub host: String,
+    #[serde(default = "default_port")]
+    pub port: u16,
+    #[serde(default)]
+    pub url_base: String,
+    #[serde(default = "default_api_key")]
+    pub api_key: String,
+    #[serde(default = "default_nzb_key")]
+    pub nzb_key: String,
+    #[serde(default)]
+    pub config_lock: bool,
+    #[serde(default)]
+    pub inet_exposure: InetExposure,
+    /// Trusted reverse-proxy IPs/CIDRs for X-Forwarded-For.
+    #[serde(default)]
+    pub xff_trusted_hosts: Vec<String>,
+
+    // Proxy
+    #[serde(default)]
+    pub proxy: ProxyConfig,
+
+    // NNTP servers
+    #[serde(default)]
+    pub servers: Vec<ServerConfig>,
+
+    // Download & performance settings
+    #[serde(default)]
+    pub allow_incomplete_nzb: bool,
+    #[serde(default)]
+    pub new_nzb_on_failure: bool,
+    #[serde(default = "default_pipeline_depth")]
+    pub articles_per_request: usize,
+    #[serde(default = "default_article_cache")]
+    pub article_cache_limit_bytes: usize,
+    #[serde(default = "default_max_inflight")]
+    pub max_inflight_articles: usize,
+    #[serde(default = "default_max_open_handles")]
+    pub max_open_file_handles: usize,
+    #[serde(default = "default_true")]
+    pub direct_write: bool,
+    #[serde(default)]
+    pub propagation_delay_mins: u64,
+    #[serde(default)]
+    pub pre_check: bool,
+    #[serde(default = "default_true")]
+    pub fail_hopeless_jobs: bool,
+    #[serde(default = "default_art_tries")]
+    pub max_art_tries: u32,
+    #[serde(default)]
+    pub top_only: bool,
+    #[serde(default)]
+    pub bandwidth_limit_bps: u64,
+    #[serde(default)]
+    pub quota_size_bytes: u64,
+    #[serde(default)]
+    pub quota_period: QuotaPeriod,
+    #[serde(default)]
+    pub quota_resume: bool,
+    #[serde(default = "default_true")]
+    pub disconnect_on_empty_queue: bool,
+    #[serde(default = "default_watch_interval")]
+    pub watch_dir_scan_secs: u64,
+    #[serde(default = "default_rss_interval")]
+    pub rss_rate_mins: u64,
+    #[serde(default)]
+    pub min_free_space_bytes: u64,
+
+    // Post-processing settings
+    #[serde(default)]
+    pub default_pp: PostProcessLevel,
+    #[serde(default = "default_true")]
+    pub par2_streaming_verify: bool,
+    #[serde(default = "default_true")]
+    pub par2_inplace: bool,
+    #[serde(default = "default_par2_threads")]
+    pub par2_threads: usize,
+    #[serde(default = "default_par2_mem")]
+    pub par2_memory_mb: usize,
+    #[serde(default)]
+    pub only_process_verified: bool,
+    #[serde(default = "default_true")]
+    pub sfv_check: bool,
+    #[serde(default = "default_true")]
+    pub direct_unpack: bool,
+    #[serde(default)]
+    pub flat_unpack: bool,
+    #[serde(default = "default_true")]
+    pub recursive_unpack: bool,
+    #[serde(default)]
+    pub pause_on_pwrar: EncryptedArchivePolicy,
+    #[serde(default = "default_true")]
+    pub deobfuscate_final_filenames: bool,
+    #[serde(default)]
+    pub replace_spaces: bool,
+    #[serde(default)]
+    pub replace_dots: bool,
+    #[serde(default = "default_true")]
+    pub replace_illegal: bool,
+    #[serde(default)]
+    pub cleanup_list: Vec<String>,
+    #[serde(default)]
+    pub unwanted_extensions: Vec<String>,
+    #[serde(default)]
+    pub unwanted_extensions_mode: UnwantedExtAction,
+    #[serde(default)]
+    pub ignore_samples: u8,
+    #[serde(default)]
+    pub script_can_fail: bool,
+    #[serde(default)]
+    pub pre_script: Option<String>,
+    #[serde(default)]
+    pub end_queue_script: Option<String>,
+    #[serde(default = "default_script_timeout")]
+    pub script_timeout_secs: u64,
+    #[serde(default)]
+    pub unrar_bin: Option<PathBuf>,
+    #[serde(default)]
+    pub sevenz_bin: Option<PathBuf>,
+    #[serde(default)]
+    pub par2_bin: Option<PathBuf>,
+
+    // Categories, Sorting, Dedup, RSS, Indexers, Notifications, Schedules
+    #[serde(default)]
+    pub categories: Vec<CategoryConfig>,
+    #[serde(default)]
+    pub sorting: Vec<SortingRule>,
+    #[serde(default)]
+    pub no_dupes: DupAction,
+    #[serde(default)]
+    pub no_series_dupes: DupAction,
+    #[serde(default)]
+    pub no_smart_dupes: DupAction,
+    #[serde(default)]
+    pub rss_feeds: Vec<RssFeedConfig>,
+    #[serde(default)]
+    pub indexers: Vec<IndexerConfig>,
+    #[serde(default)]
+    pub notifications: Vec<NotificationChannel>,
+    #[serde(default)]
+    pub schedules: Vec<ScheduleItem>,
+}
+
+impl Config {
+    pub fn with_base_dir(base: impl AsRef<Path>) -> Self {
+        let base = base.as_ref();
+        Self {
+            download_dir: base.join("incomplete"),
+            complete_dir: base.join("complete"),
+            admin_dir: base.join("admin"),
+            nzb_backup_dir: Some(base.join("nzb_backup")),
+            watch_dir: Some(base.join("watch")),
+            script_dir: Some(base.join("scripts")),
+            password_file: None,
+            allowed_root_dirs: vec![base.to_path_buf()],
+            host: default_host(),
+            port: default_port(),
+            url_base: String::new(),
+            api_key: default_api_key(),
+            nzb_key: default_nzb_key(),
+            config_lock: false,
+            inet_exposure: InetExposure::FullWeb,
+            xff_trusted_hosts: Vec::new(),
+            proxy: ProxyConfig::default(),
+            servers: Vec::new(),
+            allow_incomplete_nzb: false,
+            new_nzb_on_failure: false,
+            articles_per_request: default_pipeline_depth(),
+            article_cache_limit_bytes: default_article_cache(),
+            max_inflight_articles: default_max_inflight(),
+            max_open_file_handles: default_max_open_handles(),
+            direct_write: true,
+            propagation_delay_mins: 0,
+            pre_check: false,
+            fail_hopeless_jobs: true,
+            max_art_tries: default_art_tries(),
+            top_only: false,
+            bandwidth_limit_bps: 0,
+            quota_size_bytes: 0,
+            quota_period: QuotaPeriod::None,
+            quota_resume: false,
+            disconnect_on_empty_queue: true,
+            watch_dir_scan_secs: default_watch_interval(),
+            rss_rate_mins: default_rss_interval(),
+            min_free_space_bytes: 0,
+            default_pp: PostProcessLevel::Delete,
+            par2_streaming_verify: true,
+            par2_inplace: true,
+            par2_threads: default_par2_threads(),
+            par2_memory_mb: default_par2_mem(),
+            only_process_verified: false,
+            sfv_check: true,
+            direct_unpack: true,
+            flat_unpack: false,
+            recursive_unpack: true,
+            pause_on_pwrar: EncryptedArchivePolicy::Ignore,
+            deobfuscate_final_filenames: true,
+            replace_spaces: false,
+            replace_dots: false,
+            replace_illegal: true,
+            cleanup_list: Vec::new(),
+            unwanted_extensions: Vec::new(),
+            unwanted_extensions_mode: UnwantedExtAction::Off,
+            ignore_samples: 0,
+            script_can_fail: false,
+            pre_script: None,
+            end_queue_script: None,
+            script_timeout_secs: default_script_timeout(),
+            unrar_bin: None,
+            sevenz_bin: None,
+            par2_bin: None,
+            categories: vec![CategoryConfig::default()],
+            sorting: Vec::new(),
+            no_dupes: DupAction::Off,
+            no_series_dupes: DupAction::Off,
+            no_smart_dupes: DupAction::Off,
+            rss_feeds: Vec::new(),
+            indexers: Vec::new(),
+            notifications: Vec::new(),
+            schedules: Vec::new(),
+        }
+    }
+
+    pub fn load_toml(path: &Path) -> crate::error::Result<Self> {
+        let content = std::fs::read_to_string(path)?;
+        toml::from_str(&content).map_err(|e| crate::error::NzbError::Config(e.to_string()))
+    }
+
+    pub fn save_toml(&self, path: &Path) -> crate::error::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let content =
+            toml::to_string_pretty(self).map_err(|e| crate::error::NzbError::Config(e.to_string()))?;
+        std::fs::write(path, content)?;
+        Ok(())
+    }
+
+    pub fn ensure_dirs(&self) -> crate::error::Result<()> {
+        std::fs::create_dir_all(&self.download_dir)?;
+        std::fs::create_dir_all(&self.complete_dir)?;
+        std::fs::create_dir_all(&self.admin_dir)?;
+        if let Some(ref d) = self.nzb_backup_dir {
+            std::fs::create_dir_all(d)?;
+        }
+        if let Some(ref d) = self.watch_dir {
+            std::fs::create_dir_all(d)?;
+        }
+        if let Some(ref d) = self.script_dir {
+            std::fs::create_dir_all(d)?;
+        }
+        Ok(())
+    }
+
+    /// Returns all effective allowed root directories for filesystem safety checks.
+    pub fn effective_root_dirs(&self) -> Vec<PathBuf> {
+        let mut roots = self.allowed_root_dirs.clone();
+        roots.push(self.download_dir.clone());
+        roots.push(self.complete_dir.clone());
+        roots.push(self.admin_dir.clone());
+        for cat in &self.categories {
+            if !cat.dir.is_empty() {
+                let cleaned = cat.dir.trim_end_matches('*');
+                let p = PathBuf::from(cleaned);
+                if p.is_absolute() {
+                    roots.push(p);
+                }
+            }
+        }
+        roots
+    }
+}
+
+fn default_nntp_port() -> u16 {
+    119
+}
+fn default_connections() -> usize {
+    4
+}
+fn default_timeout_secs() -> u64 {
+    60
+}
+fn default_true() -> bool {
+    true
+}
+fn default_host() -> String {
+    "127.0.0.1".to_string()
+}
+fn default_port() -> u16 {
+    8080
+}
+fn default_api_key() -> String {
+    "nzbrush-api-key".to_string()
+}
+fn default_nzb_key() -> String {
+    "nzbrush-nzb-key".to_string()
+}
+fn default_pipeline_depth() -> usize {
+    2
+}
+fn default_article_cache() -> usize {
+    64 * 1024 * 1024 // 64 MiB
+}
+fn default_max_inflight() -> usize {
+    256
+}
+fn default_max_open_handles() -> usize {
+    64
+}
+fn default_art_tries() -> u32 {
+    3
+}
+fn default_watch_interval() -> u64 {
+    5
+}
+fn default_rss_interval() -> u64 {
+    60
+}
+fn default_par2_threads() -> usize {
+    4
+}
+fn default_par2_mem() -> usize {
+    256
+}
+fn default_script_timeout() -> u64 {
+    300
+}

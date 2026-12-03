@@ -1,0 +1,61 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/nzbrush-core",
+    "crates/nzbrush-nntp",
+    "crates/nzbrush-engine",
+    "crates/nzbrush-api",
+    "crates/nzbrush-cli",
+    "crates/nzbrush-testkit",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1"
+axum = { version = "0.7", features = ["multipart", "macros"] }
+base64 = "0.22"
+bytes = "1"
+bzip2 = { version = "0.5", features = ["static"] }
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+crc32fast = "1"
+flate2 = "1"
+futures = "0.3"
+globset = "0.4"
+hex = "0.4"
+md-5 = "0.10"
+parking_lot = "0.12"
+proptest = "1"
+quick-xml = { version = "0.37", features = ["serialize"] }
+rcgen = "0.13"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "json", "multipart", "socks", "stream"] }
+rusqlite = { version = "0.32", features = ["bundled", "backup"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sevenz-rust = "0.6"
+sha2 = "0.10"
+tar = "0.4"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+toml = "0.8"
+tower-http = { version = "0.6", features = ["trace", "cors"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+url = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+webpki-roots = "0.26"
+zip = { version = "2", default-features = false, features = ["deflate", "bzip2"] }
+
+nzbrush-core = { path = "crates/nzbrush-core" }
+nzbrush-nntp = { path = "crates/nzbrush-nntp" }
+nzbrush-engine = { path = "crates/nzbrush-engine" }
+nzbrush-api = { path = "crates/nzbrush-api" }
