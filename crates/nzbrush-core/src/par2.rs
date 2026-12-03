@@ -549,13 +549,57 @@ fn compute_slice_checksum(data: &[u8], slice_size: usize) -> Par2SliceChecksum {
     }
 }
 
-type Par2FileSpec = ([u8; 16], [u8; 16], u64, Vec<Par2SliceChecksum>);
+use std::sync::Arc;
+
+/// Immutable per-file PAR2 slice specification suitable for lock-free parallel verification.
+#[derive(Debug, Clone)]
+pub struct Par2FileSpec {
+    pub set_id: [u8; 16],
+    pub file_id: [u8; 16],
+    pub slice_size: u64,
+    pub checksums: Vec<Par2SliceChecksum>,
+}
+
+/// Lock-free computation of PAR2 slice checksums for every complete slice contained in `[offset, offset + data.len())`.
+pub fn verify_par2_range(
+    spec: &Par2FileSpec,
+    offset: u64,
+    data: &[u8],
+    file_len: u64,
+) -> Vec<(usize, bool)> {
+    let slice_size = spec.slice_size;
+    if slice_size == 0 || data.is_empty() {
+        return Vec::new();
+    }
+    let end = offset.saturating_add(data.len() as u64);
+    let first_slice = (offset / slice_size) as usize;
+    let last_slice = if end == 0 {
+        0
+    } else {
+        ((end - 1) / slice_size) as usize
+    };
+    let mut out = Vec::new();
+    for sidx in first_slice..=last_slice {
+        if sidx >= spec.checksums.len() {
+            break;
+        }
+        let s_start = (sidx as u64) * slice_size;
+        let s_end = ((sidx as u64 + 1) * slice_size).min(file_len);
+        if s_start >= offset && s_end <= end {
+            let rel_start = (s_start - offset) as usize;
+            let rel_end = (s_end - offset) as usize;
+            let actual = compute_slice_checksum(&data[rel_start..rel_end], slice_size as usize);
+            out.push((sidx, actual == spec.checksums[sidx]));
+        }
+    }
+    out
+}
 
 /// Streaming PAR2 verifier used during download to avoid post-download whole-file re-reads.
 #[derive(Debug, Default)]
 pub struct StreamingPar2Verifier {
-    /// Map lowercase filename -> (set_id, file_id, slice_size, expected checksums)
-    file_specs: HashMap<String, Par2FileSpec>,
+    /// Map filename -> immutable per-file slice spec
+    file_specs: HashMap<String, Arc<Par2FileSpec>>,
     /// Verified slices per filename: slice_index -> valid (bool)
     verified: HashMap<String, BTreeMap<usize, bool>>,
     /// Count of slices verified directly from in-memory download stream (0 disk rereads).
@@ -571,7 +615,12 @@ impl StreamingPar2Verifier {
             if let (Some(desc), Some(csums)) = (set.files.get(fid), set.checksums.get(fid)) {
                 self.file_specs.insert(
                     desc.filename.clone(),
-                    (set.set_id, *fid, set.slice_size, csums.clone()),
+                    Arc::new(Par2FileSpec {
+                        set_id: set.set_id,
+                        file_id: *fid,
+                        slice_size: set.slice_size,
+                        checksums: csums.clone(),
+                    }),
                 );
             }
         }
@@ -581,14 +630,33 @@ impl StreamingPar2Verifier {
         self.file_specs.contains_key(filename)
     }
 
+    /// Return a cheap `Arc` handle to the immutable slice spec for lock-free worker-thread verification.
+    pub fn file_spec(&self, filename: &str) -> Option<Arc<Par2FileSpec>> {
+        self.file_specs.get(filename).cloned()
+    }
+
+    /// Record pre-computed slice verification results produced off-thread by [`verify_par2_range`].
+    pub fn record_verified_slices(&mut self, filename: &str, results: &[(usize, bool)]) {
+        if results.is_empty() {
+            return;
+        }
+        let entry = self.verified.entry(filename.to_string()).or_default();
+        for &(sidx, ok) in results {
+            if let std::collections::btree_map::Entry::Vacant(v) = entry.entry(sidx) {
+                v.insert(ok);
+                self.streaming_verified_slices += 1;
+            }
+        }
+    }
+
     /// Feed a full contiguous file buffer or aligned slices from download memory.
     /// Any complete PAR2 slice within `[offset, offset + data.len())` is verified immediately!
     pub fn feed_contiguous_range(&mut self, filename: &str, offset: u64, data: &[u8], file_len: u64) {
-        let Some((_, _, slice_size, csums)) = self.file_specs.get(filename) else {
+        let Some(spec) = self.file_specs.get(filename) else {
             return;
         };
-        let slice_size = *slice_size;
-        if slice_size == 0 {
+        let slice_size = spec.slice_size;
+        if slice_size == 0 || data.is_empty() {
             return;
         }
         let end = offset + data.len() as u64;
@@ -601,7 +669,7 @@ impl StreamingPar2Verifier {
 
         let entry = self.verified.entry(filename.to_string()).or_default();
         for sidx in first_slice..=last_slice {
-            if sidx >= csums.len() || entry.contains_key(&sidx) {
+            if sidx >= spec.checksums.len() || entry.contains_key(&sidx) {
                 continue;
             }
             let s_start = (sidx as u64) * slice_size;
@@ -610,7 +678,7 @@ impl StreamingPar2Verifier {
                 let rel_start = (s_start - offset) as usize;
                 let rel_end = (s_end - offset) as usize;
                 let actual = compute_slice_checksum(&data[rel_start..rel_end], slice_size as usize);
-                let ok = actual == csums[sidx];
+                let ok = actual == spec.checksums[sidx];
                 entry.insert(sidx, ok);
                 self.streaming_verified_slices += 1;
             }
