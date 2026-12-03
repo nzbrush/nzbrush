@@ -285,12 +285,49 @@ impl NntpConnection {
 }
 
 fn build_tls_config(server: &ServerConfig) -> NntpResult<ClientConfig> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut provider = rustls::crypto::ring::default_provider();
 
-    if server.ssl_verify == TlsVerifyLevel::Disabled {
-        let cfg = ClientConfig::builder_with_provider(provider)
+    // Apply optional custom `ssl_ciphers` filter (colon or comma separated)
+    if !server.ssl_ciphers.trim().is_empty() {
+        let wanted: Vec<String> = server
+            .ssl_ciphers
+            .split([':', ',', ';'])
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let filtered: Vec<_> = provider
+            .cipher_suites
+            .iter()
+            .copied()
+            .filter(|cs| {
+                let name = format!("{:?}", cs.suite()).to_ascii_uppercase();
+                wanted.iter().any(|w| name == *w || name.contains(w))
+            })
+            .collect();
+        if filtered.is_empty() {
+            return Err(NntpError::Tls(format!(
+                "No supported TLS cipher suites matched ssl_ciphers='{}'",
+                server.ssl_ciphers
+            )));
+        }
+        provider.cipher_suites = filtered;
+    }
+
+    let provider = Arc::new(provider);
+
+    // Distinct protocol version policy: Strict (3) enforces TLS 1.3 only; others allow TLS 1.2 + 1.3
+    let builder = if server.ssl_verify == TlsVerifyLevel::Strict {
+        ClientConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(|e| NntpError::Tls(e.to_string()))?
+    } else {
+        ClientConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()
             .map_err(|e| NntpError::Tls(e.to_string()))?
+    };
+
+    if server.ssl_verify == TlsVerifyLevel::Disabled {
+        let cfg = builder
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoCertificateVerification))
             .with_no_client_auth();
@@ -310,12 +347,74 @@ fn build_tls_config(server: &ServerConfig) -> NntpResult<ClientConfig> {
         root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     }
 
-    let cfg = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| NntpError::Tls(e.to_string()))?
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
+    if server.ssl_verify == TlsVerifyLevel::Minimal {
+        // Minimal (1): verify certificate chain against CA/roots, ignore hostname mismatch!
+        let inner = rustls::client::WebPkiServerVerifier::builder_with_provider(
+            Arc::new(root_store),
+            provider,
+        )
+        .build()
+        .map_err(|e| NntpError::Tls(format!("Failed building verifier: {e}")))?;
+        let cfg = builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(MinimalCertVerifier { inner }))
+            .with_no_client_auth();
+        return Ok(cfg);
+    }
+
+    let cfg = builder.with_root_certificates(root_store).with_no_client_auth();
     Ok(cfg)
+}
+
+/// Verifier for `TlsVerifyLevel::Minimal`: enforces valid CA chain but allows hostname mismatch.
+#[derive(Debug)]
+struct MinimalCertVerifier {
+    inner: Arc<rustls::client::WebPkiServerVerifier>,
+}
+
+impl ServerCertVerifier for MinimalCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        match self
+            .inner
+            .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
+        {
+            Ok(v) => Ok(v),
+            Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::NotValidForName
+                | rustls::CertificateError::NotValidForNameContext { .. },
+            )) => Ok(ServerCertVerified::assertion()),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
 }
 
 #[derive(Debug)]

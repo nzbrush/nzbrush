@@ -1,7 +1,7 @@
 use crate::client::NntpConnection;
 use crate::protocol::{NntpError, NntpResult};
 use crate::throttle::BandwidthLimiter;
-use chrono::Utc;
+use chrono::{NaiveDate, Utc};
 use nzbrush_core::config::{ProxyConfig, ServerConfig};
 use nzbrush_core::state::ServerStatsRecord;
 use parking_lot::Mutex;
@@ -115,6 +115,43 @@ pub struct BatchFetchOutcome {
     pub quota_alerts: Vec<String>,
 }
 
+/// Rolling 5-second download speed meter for live `kbpersec` and ETA calculations.
+#[derive(Default)]
+struct SpeedMeter {
+    samples: VecDeque<(Instant, u64)>,
+}
+
+impl SpeedMeter {
+    fn record(&mut self, bytes: u64) {
+        let now = Instant::now();
+        self.samples.push_back((now, bytes));
+        self.prune(now);
+    }
+
+    fn prune(&mut self, now: Instant) {
+        let cutoff = now.checked_sub(Duration::from_secs(5)).unwrap_or(now);
+        while let Some(&(ts, _)) = self.samples.front() {
+            if ts < cutoff {
+                self.samples.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn bytes_per_sec(&mut self) -> f64 {
+        let now = Instant::now();
+        self.prune(now);
+        if self.samples.is_empty() {
+            return 0.0;
+        }
+        let total: u64 = self.samples.iter().map(|(_, b)| *b).sum();
+        let oldest = self.samples.front().unwrap().0;
+        let span = now.duration_since(oldest).as_secs_f64().clamp(0.1, 5.0);
+        total as f64 / span
+    }
+}
+
 /// Multi-provider NNTP connection pool & priority scheduler.
 pub struct ProviderPool {
     providers: Mutex<Vec<Arc<ProviderRuntime>>>,
@@ -124,6 +161,7 @@ pub struct ProviderPool {
     pub limiter: Arc<BandwidthLimiter>,
     pub total_bytes_downloaded: AtomicU64,
     pub total_retries: AtomicU64,
+    speed_meter: Mutex<SpeedMeter>,
 }
 
 impl ProviderPool {
@@ -154,7 +192,62 @@ impl ProviderPool {
             limiter: Arc::new(BandwidthLimiter::new(bandwidth_limit_bps)),
             total_bytes_downloaded: AtomicU64::new(0),
             total_retries: AtomicU64::new(0),
+            speed_meter: Mutex::new(SpeedMeter::default()),
         }
+    }
+
+    pub fn current_bytes_per_sec(&self) -> f64 {
+        self.speed_meter.lock().bytes_per_sec()
+    }
+
+    /// Check all enabled servers for expired or soon-expiring `expire_date` (YYYY-MM-DD, within 7 days).
+    pub fn check_expiry_alerts(&self) -> Vec<(String, String)> {
+        let today = Utc::now().date_naive();
+        let mut alerts = Vec::new();
+        for p in self.providers.lock().iter() {
+            let cfg = p.config.lock();
+            if !cfg.enabled {
+                continue;
+            }
+            if let Some(ref exp_str) = cfg.expire_date {
+                if let Ok(exp_date) = NaiveDate::parse_from_str(exp_str.trim(), "%Y-%m-%d") {
+                    let days_left = (exp_date - today).num_days();
+                    if days_left < 0 {
+                        alerts.push((
+                            cfg.name.clone(),
+                            format!("Server '{}' expired on {exp_str}", cfg.name),
+                        ));
+                    } else if days_left <= 7 {
+                        alerts.push((
+                            cfg.name.clone(),
+                            format!(
+                                "Server '{}' expires in {days_left} day(s) ({exp_str})",
+                                cfg.name
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        alerts
+    }
+
+    /// Add or replace a server configuration live in the pool.
+    pub fn upsert_server(&self, cfg: ServerConfig) {
+        let mut guard = self.providers.lock();
+        if let Some(existing) = guard.iter().find(|p| p.config.lock().name == cfg.name) {
+            *existing.config.lock() = cfg;
+        } else {
+            guard.push(Arc::new(ProviderRuntime::new(cfg, None)));
+        }
+    }
+
+    /// Remove a server by name from the pool.
+    pub fn remove_server(&self, name: &str) -> bool {
+        let mut guard = self.providers.lock();
+        let before = guard.len();
+        guard.retain(|p| p.config.lock().name != name);
+        guard.len() != before
     }
 
     pub fn update_proxy(&self, proxy: ProxyConfig) {
@@ -425,6 +518,7 @@ impl ProviderPool {
                                     provider.bytes_total.fetch_add(blen, Ordering::Relaxed);
                                     provider.consecutive_failures.store(0, Ordering::Relaxed);
                                     self.total_bytes_downloaded.fetch_add(blen, Ordering::Relaxed);
+                                    self.speed_meter.lock().record(blen);
                                     self.limiter.consume(blen).await;
                                     results[slot_idx] = Ok((srv_name.clone(), body)).into();
                                 }
