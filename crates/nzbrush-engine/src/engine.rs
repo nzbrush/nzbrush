@@ -3590,13 +3590,13 @@ impl NzbEngine {
                             if par2_spec.is_none() {
                                 decode_tasks.push(tokio::spawn(async move {
                                     let decoded = decode_yenc(&raw_body);
-                                    drop(raw_body);
+                                    nzbrush_core::storage::release_article_buf(raw_body);
                                     (id, provider_id, decoded, Vec::new())
                                 }));
                             } else {
                                 decode_tasks.push(tokio::task::spawn_blocking(move || {
                                     let decoded = decode_yenc(&raw_body);
-                                    drop(raw_body);
+                                    nzbrush_core::storage::release_article_buf(raw_body);
                                     let par2_hits = match (&decoded, &par2_spec) {
                                         (Ok(frame), Some(spec)) => verify_par2_range(
                                             spec,
@@ -3727,7 +3727,7 @@ impl NzbEngine {
                                         let spec_clone = failover_spec.clone();
                                         let (dec, hits) = tokio::task::spawn_blocking(move || {
                                             let r = decode_yenc(&backup_raw);
-                                            drop(backup_raw);
+                                            nzbrush_core::storage::release_article_buf(backup_raw);
                                             let hits = match (&r, &spec_clone) {
                                                 (Ok(frame), Some(spec)) => verify_par2_range(
                                                     spec,
