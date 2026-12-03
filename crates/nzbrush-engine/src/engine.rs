@@ -3211,7 +3211,7 @@ impl NzbEngine {
             || !pending_files.is_empty()
             || !active_files.is_empty()
             || !ready_to_send.is_empty();
-        if self.should_pause_download(job) && has_unfinished_work {
+        if (control.is_stop_sending() || self.should_pause_download(job)) && has_unfinished_work {
             for af in active_files.values_mut() {
                 let _ = af.assembler.flush_all();
             }
