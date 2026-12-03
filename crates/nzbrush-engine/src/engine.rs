@@ -20,10 +20,10 @@ use nzbrush_core::category::{
     extract_filename_category_prefix, resolve_category, CategoryInputs,
 };
 use nzbrush_core::config::{
-    CategoryConfig, Config, DupAction, NotifyEvent, PostProcessLevel, Priority, ScheduleAction,
-    ServerConfig,
+    redact_url_secrets, CategoryConfig, Config, DupAction, NotifyEvent, PostProcessLevel, Priority,
+    ScheduleAction, ServerConfig,
 };
-use nzbrush_core::dedup::{check_duplicate, DupDecision};
+use nzbrush_core::dedup::{check_duplicate, smart_dedup_key, DupDecision};
 use nzbrush_core::error::{NzbError, Result};
 use nzbrush_core::nzb::{
     extract_braced_password, extract_nzbs_from_container, parse_nzb, strip_braced_password,
@@ -32,7 +32,7 @@ use nzbrush_core::par2::{load_par2_files, verify_par2_range, StreamingPar2Verifi
 use nzbrush_core::schedule::{due_schedules_at, startup_effective_actions};
 use nzbrush_core::state::{
     HistoryRecord, JobFileRecord, JobRecord, JobSegmentRecord, JobSource, JobStatus,
-    QueueRepairReport, RssItemRecord, SegmentState, StateStore,
+    QueueRepairReport, RssItemRecord, SegmentState, StageLogEntry, StateStore,
 };
 use nzbrush_core::storage::{FileAssembler, ResourceLimiter};
 use nzbrush_core::yenc::{decode_yenc, YencFrame};
@@ -1473,11 +1473,306 @@ impl NzbEngine {
         self.add_nzb_bytes(&fname, &fetched.bytes, opts).await
     }
 
+    /// Enqueue a URL fetch asynchronously: immediately inserts a `Fetching` placeholder job
+    /// into SQLite and returns its `nzo_id`, then fetches and parses the NZB in a background task.
+    pub fn enqueue_add_url_async(
+        self: &Arc<Self>,
+        url: String,
+        opts: AddJobOptions,
+    ) -> Result<String> {
+        let cfg = self.config_snapshot();
+        let nzo_id = format!("NZBrush_nzo_{}", uuid::Uuid::new_v4().simple());
+        let safe_url = redact_url_secrets(&url);
+        let url_filename = url::Url::parse(&safe_url)
+            .ok()
+            .and_then(|u| u.path_segments()?.next_back().map(String::from))
+            .filter(|s| !s.is_empty());
+
+        let resolved = resolve_category(
+            &cfg,
+            &CategoryInputs {
+                explicit_api_cat: opts.category.as_deref(),
+                rss_rule_cat: opts.rss_rule_cat.as_deref(),
+                rss_feed_cat: opts.rss_feed_cat.as_deref(),
+                watch_subdir_cat: opts.watch_subdir_cat.as_deref(),
+                filename: opts.original_filename.as_deref().or(url_filename.as_deref()),
+                nzb: None,
+            },
+            opts.pp,
+            opts.priority,
+            opts.script.as_deref(),
+        );
+
+        let placeholder_name = opts
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| format!("Trying to fetch NZB from {safe_url}"));
+
+        let order = self.store.next_queue_order()?;
+        let placeholder = JobRecord {
+            nzo_id: nzo_id.clone(),
+            name: placeholder_name,
+            source: JobSource {
+                kind: if opts.source_kind.is_empty() {
+                    "url".into()
+                } else {
+                    opts.source_kind.clone()
+                },
+                origin: safe_url.clone(),
+                original_filename: opts.original_filename.clone().or(url_filename),
+            },
+            category: resolved.category,
+            priority: resolved.priority,
+            pp_level: resolved.pp_level,
+            script: resolved.script,
+            password: opts.password.clone(),
+            status: JobStatus::Fetching,
+            paused: false,
+            fail_message: String::new(),
+            recovered_incomplete: false,
+            recovered_files: 0,
+            recovered_segments: 0,
+            warnings: Vec::new(),
+            content_hash: String::new(),
+            failure_url: opts.failure_url.clone(),
+            work_dir: cfg.download_dir.join(&nzo_id),
+            final_dir: None,
+            queue_order: order,
+            created_at: Timestamp::now().as_second(),
+            completed_at: None,
+            bytes_total: 0,
+            bytes_downloaded: 0,
+            post_date: None,
+            retry_count: 0,
+            pre_check_done: false,
+            duplicate_of: None,
+            published: false,
+            stage_log: Vec::new(),
+        };
+
+        self.store.insert_placeholder_job(&placeholder)?;
+
+        let eng = Arc::clone(self);
+        let bg_nzo_id = nzo_id.clone();
+        let mut bg_opts = opts;
+        tokio::spawn(async move {
+            let proxy = eng.config.lock().proxy.clone();
+            let fetch_res = {
+                let shutdown = eng.shutdown_notify.notified();
+                tokio::pin!(shutdown);
+                shutdown.as_mut().enable();
+                if eng.is_shutdown_requested() {
+                    return;
+                }
+                tokio::select! {
+                    res = fetch_nzb_url(&url, &proxy, 3, 50) => res,
+                    _ = shutdown => return,
+                }
+            };
+
+            if eng.is_shutdown_requested() || eng.cancelled_jobs.lock().contains(&bg_nzo_id) {
+                return;
+            }
+
+            let current_placeholder = match eng.store.get_job(&bg_nzo_id) {
+                Ok(Some(j)) if j.status == JobStatus::Fetching => j,
+                _ => return,
+            };
+
+            match fetch_res {
+                Ok(fetched) => {
+                    let fname = fetched
+                        .filename
+                        .clone()
+                        .unwrap_or_else(|| "download.nzb".into());
+                    let safe_fname = redact_urls_in_text(&fname.replace(&url, &safe_url));
+                    if bg_opts.name.is_none() {
+                        bg_opts.name = fetched.dnzb_name.clone();
+                    }
+                    if bg_opts.category.is_none() && fetched.dnzb_category.is_some() {
+                        bg_opts.category = fetched.dnzb_category.clone();
+                    }
+                    if bg_opts.failure_url.is_none() {
+                        bg_opts.failure_url = fetched.dnzb_failure_url.clone();
+                    }
+                    if bg_opts.indexer_header_pw.is_none() {
+                        bg_opts.indexer_header_pw = fetched.dnzb_password.clone();
+                    }
+                    if bg_opts.source_kind.is_empty() {
+                        bg_opts.source_kind = "url".into();
+                    }
+                    bg_opts.source_origin = safe_url.clone();
+                    bg_opts.original_filename = Some(fname.clone());
+
+                    let entries = match extract_nzbs_from_container(&fname, &fetched.bytes) {
+                        Ok(e) if !e.is_empty() => e,
+                        Ok(_) => {
+                            eng.fail_url_placeholder(
+                                &bg_nzo_id,
+                                &url,
+                                &safe_url,
+                                &format!("Empty NZB file {safe_fname}"),
+                                None,
+                            )
+                            .await;
+                            return;
+                        }
+                        Err(e) => {
+                            let err_s = e.to_string();
+                            eng.fail_url_placeholder(
+                                &bg_nzo_id,
+                                &url,
+                                &safe_url,
+                                &format!("Empty NZB file {safe_fname}"),
+                                Some(&err_s),
+                            )
+                            .await;
+                            return;
+                        }
+                    };
+
+                    let mut replaced_placeholder = false;
+                    let mut last_parse_err: Option<String> = None;
+                    let mut last_rejection: Option<String> = None;
+
+                    for entry in entries {
+                        let mut single_opts = bg_opts.clone();
+                        if single_opts.original_filename.is_none() {
+                            single_opts.original_filename = Some(entry.name.clone());
+                        }
+                        if !replaced_placeholder {
+                            match eng
+                                .ingest_single_nzb_inner(
+                                    &entry.name,
+                                    &entry.bytes,
+                                    single_opts,
+                                    Some(&current_placeholder),
+                                )
+                                .await
+                            {
+                                Ok(out) if out.accepted => {
+                                    replaced_placeholder = true;
+                                }
+                                Ok(out) => {
+                                    if let Some(rej) = out.rejected_reason {
+                                        last_rejection = Some(rej);
+                                    }
+                                }
+                                Err(e) => {
+                                    last_parse_err = Some(e.to_string());
+                                }
+                            }
+                        } else {
+                            let _ = eng
+                                .ingest_single_nzb_inner(&entry.name, &entry.bytes, single_opts, None)
+                                .await;
+                        }
+                    }
+
+                    if !replaced_placeholder {
+                        if let Some(rej) = last_rejection.filter(|_| last_parse_err.is_none()) {
+                            if let Ok(Some(_)) = eng.store.take_fetching_placeholder_job(&bg_nzo_id) {
+                                let safe_rej = redact_urls_in_text(&rej.replace(&url, &safe_url));
+                                let _ = eng.store.record_warning("WARNING", &safe_rej);
+                            }
+                        } else {
+                            eng.fail_url_placeholder(
+                                &bg_nzo_id,
+                                &url,
+                                &safe_url,
+                                &format!("Empty NZB file {safe_fname}"),
+                                last_parse_err.as_deref(),
+                            )
+                            .await;
+                        }
+                    }
+                }
+                Err(e) => {
+                    let raw_err = e.to_string();
+                    let redacted_e = redact_urls_in_text(&raw_err.replace(&url, &safe_url));
+                    eng.fail_url_placeholder(&bg_nzo_id, &url, &safe_url, &redacted_e, None)
+                        .await;
+                }
+            }
+        });
+
+        Ok(nzo_id)
+    }
+
+    async fn fail_url_placeholder(
+        &self,
+        nzo_id: &str,
+        raw_url: &str,
+        safe_url: &str,
+        reason_suffix: &str,
+        extra_detail: Option<&str>,
+    ) {
+        if self.cancelled_jobs.lock().contains(nzo_id) {
+            return;
+        }
+        let Ok(Some(mut placeholder)) = self.store.take_fetching_placeholder_job(nzo_id) else {
+            return;
+        };
+        let cfg = self.config_snapshot();
+        let clean_suffix = redact_urls_in_text(&reason_suffix.replace(raw_url, safe_url));
+        let fail_msg = sanitize_error_paths_for_config(
+            &format!("URL Fetching failed; {clean_suffix}"),
+            &cfg,
+        );
+        let mut actions = vec![fail_msg.clone()];
+        if let Some(detail) = extra_detail {
+            let clean_detail = sanitize_error_paths_for_config(
+                &redact_urls_in_text(&detail.replace(raw_url, safe_url)),
+                &cfg,
+            );
+            if !clean_detail.is_empty() && clean_detail != fail_msg {
+                actions.push(clean_detail);
+            }
+        }
+        placeholder.status = JobStatus::Failed;
+        placeholder.fail_message = fail_msg.clone();
+        placeholder.completed_at = Some(Timestamp::now().as_second());
+        placeholder.stage_log.push(StageLogEntry {
+            name: "Source".into(),
+            actions: vec![safe_url.to_string()],
+        });
+        placeholder.stage_log.push(StageLogEntry {
+            name: "Fetch".into(),
+            actions,
+        });
+        let _ = self.record_history_entry(&placeholder, 0, 0);
+        let _ = self.store.record_warning("WARNING", &fail_msg);
+        self.notifier
+            .dispatch(
+                &cfg,
+                NotifyEvent::Failed,
+                &format!("Failed: {}", placeholder.name),
+                &fail_msg,
+                Some(&placeholder.category),
+                Some(&placeholder.nzo_id),
+            )
+            .await;
+    }
+
     async fn ingest_single_nzb(
         &self,
         entry_name: &str,
         raw: &[u8],
         opts: AddJobOptions,
+    ) -> Result<AddJobOutcome> {
+        self.ingest_single_nzb_inner(entry_name, raw, opts, None)
+            .await
+    }
+
+    async fn ingest_single_nzb_inner(
+        &self,
+        entry_name: &str,
+        raw: &[u8],
+        opts: AddJobOptions,
+        placeholder: Option<&JobRecord>,
     ) -> Result<AddJobOutcome> {
         let cfg = self.config_snapshot();
         let report = parse_nzb(raw, cfg.allow_incomplete_nzb)?;
@@ -1610,10 +1905,68 @@ impl NzbEngine {
         }
 
         // Duplicate detection
-        let mut paused = report.recovered_incomplete || priority == Priority::Paused;
+        let mut paused = report.recovered_incomplete
+            || priority == Priority::Paused
+            || placeholder.map(|ph| ph.paused).unwrap_or(false);
         let mut duplicate_of: Option<String> = None;
         if fail_immediately.is_none() {
-            match check_duplicate(&self.store, &cfg, &job_name, &nzb.content_hash)? {
+            let mut dup_decision =
+                check_duplicate(&self.store, &cfg, &job_name, &nzb.content_hash)?;
+            // If smart-dedup matched the placeholder being replaced, re-check ignoring it.
+            if let (
+                Some(ph),
+                DupDecision::Duplicate {
+                    matched_nzo_id, ..
+                },
+            ) = (placeholder, &dup_decision)
+            {
+                if matched_nzo_id == &ph.nzo_id {
+                    let smart_action = if cfg.no_smart_dupes != DupAction::Off {
+                        cfg.no_smart_dupes
+                    } else {
+                        cfg.no_series_dupes
+                    };
+                    let mut fallback = DupDecision::Unique;
+                    if smart_action != DupAction::Off {
+                        if let Some(new_key) = smart_dedup_key(&job_name) {
+                            for j in self.store.list_active_jobs()? {
+                                if j.nzo_id != ph.nzo_id
+                                    && j.status != JobStatus::Fetching
+                                    && smart_dedup_key(&j.name).as_deref() == Some(new_key.as_str())
+                                {
+                                    fallback = DupDecision::Duplicate {
+                                        action: smart_action,
+                                        matched_nzo_id: j.nzo_id,
+                                        reason: format!(
+                                            "Smart duplicate match ({new_key}) in queue"
+                                        ),
+                                    };
+                                    break;
+                                }
+                            }
+                            if matches!(fallback, DupDecision::Unique) {
+                                for h in self.store.list_history(false, false, None, None)? {
+                                    if h.status == "Completed"
+                                        && smart_dedup_key(&h.name).as_deref()
+                                            == Some(new_key.as_str())
+                                    {
+                                        fallback = DupDecision::Duplicate {
+                                            action: smart_action,
+                                            matched_nzo_id: h.nzo_id,
+                                            reason: format!(
+                                                "Smart duplicate match ({new_key}) in history"
+                                            ),
+                                        };
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    dup_decision = fallback;
+                }
+            }
+            match dup_decision {
                 DupDecision::Unique => {}
                 DupDecision::Duplicate {
                     action,
@@ -1654,22 +2007,21 @@ impl NzbEngine {
             .or_else(|| nzb.meta.password.clone())
             .or_else(|| opts.indexer_header_pw.clone());
 
-        let nzo_id = format!("NZBrush_nzo_{}", uuid::Uuid::new_v4().simple());
-        let work_dir = cfg.download_dir.join(&nzo_id);
-        std::fs::create_dir_all(&work_dir)?;
-        // Persist original NZB into work_dir & nzb_backup_dir for orphan recovery
-        let nzb_xml = nzb.to_xml();
-        let _ = std::fs::write(work_dir.join("__nzbrush_job.nzb"), &nzb_xml);
-        if let Some(ref bdir) = cfg.nzb_backup_dir {
-            let _ = std::fs::create_dir_all(bdir);
-            let _ = std::fs::write(bdir.join(format!("{nzo_id}.nzb")), &nzb_xml);
-        }
+        let (nzo_id, work_dir, order, created_at) = match placeholder {
+            Some(ph) => (
+                ph.nzo_id.clone(),
+                ph.work_dir.clone(),
+                ph.queue_order,
+                ph.created_at,
+            ),
+            None => {
+                let id = format!("NZBrush_nzo_{}", uuid::Uuid::new_v4().simple());
+                let wd = cfg.download_dir.join(&id);
+                let ord = self.store.next_queue_order()?;
+                (id, wd, ord, Timestamp::now().as_second())
+            }
+        };
 
-        if let Some(hpw) = opts.indexer_header_pw {
-            self.indexer_passwords.lock().insert(nzo_id.clone(), hpw);
-        }
-
-        let order = self.store.next_queue_order()?;
         let initial_status = if fail_immediately.is_some() {
             JobStatus::Failed
         } else if paused {
@@ -1704,10 +2056,10 @@ impl NzbEngine {
             warnings: report.warnings.clone(),
             content_hash: nzb.content_hash.clone(),
             failure_url: opts.failure_url,
-            work_dir,
+            work_dir: work_dir.clone(),
             final_dir: None,
             queue_order: order,
-            created_at: Timestamp::now().as_second(),
+            created_at,
             completed_at: if fail_immediately.is_some() {
                 Some(Timestamp::now().as_second())
             } else {
@@ -1723,7 +2075,34 @@ impl NzbEngine {
             stage_log: Vec::new(),
         };
 
-        self.store.insert_job(&job, &nzb)?;
+        if placeholder.is_some() {
+            let replaced = self.store.replace_placeholder_job_with_nzb(&job, &nzb)?;
+            if !replaced {
+                return Ok(AddJobOutcome {
+                    accepted: false,
+                    nzo_ids: Vec::new(),
+                    warnings: report.warnings,
+                    rejected_reason: Some("Placeholder job was removed before fetch finished".into()),
+                });
+            }
+        }
+
+        std::fs::create_dir_all(&work_dir)?;
+        // Persist original NZB into work_dir & nzb_backup_dir for orphan recovery
+        let nzb_xml = nzb.to_xml();
+        let _ = std::fs::write(work_dir.join("__nzbrush_job.nzb"), &nzb_xml);
+        if let Some(ref bdir) = cfg.nzb_backup_dir {
+            let _ = std::fs::create_dir_all(bdir);
+            let _ = std::fs::write(bdir.join(format!("{nzo_id}.nzb")), &nzb_xml);
+        }
+
+        if let Some(hpw) = opts.indexer_header_pw {
+            self.indexer_passwords.lock().insert(nzo_id.clone(), hpw);
+        }
+
+        if placeholder.is_none() {
+            self.store.insert_job(&job, &nzb)?;
+        }
 
         if let Some(fail_reason) = fail_immediately {
             self.record_history_entry(&job, 0, 0)?;
@@ -2092,10 +2471,13 @@ impl NzbEngine {
 
         let mut seen_non_pp = 0usize;
         for job in jobs {
-            // Skip jobs that have already finished downloading and are in/awaiting post-processing
+            // Skip jobs that are still fetching an NZB URL, already downloading,
+            // or finished downloading and in/awaiting post-processing.
             if matches!(
                 job.status,
-                JobStatus::Verifying
+                JobStatus::Fetching
+                    | JobStatus::Downloading
+                    | JobStatus::Verifying
                     | JobStatus::Repairing
                     | JobStatus::Unpacking
                     | JobStatus::RunningScript
@@ -2112,7 +2494,7 @@ impl NzbEngine {
 
             let is_force = job.priority == Priority::Force;
 
-            if job.paused || job.status == JobStatus::Paused || job.priority == Priority::Paused {
+            if job.paused || job.status != JobStatus::Queued || job.priority == Priority::Paused {
                 continue;
             }
 
@@ -2810,7 +3192,7 @@ impl NzbEngine {
         let mut last_db_flush = Instant::now();
         let mut stats_dirty_segs = 0usize;
         let mut early_outcome: Option<DownloadPhaseOutcome> = None;
-        let mut poll_tick = tokio::time::interval(Duration::from_millis(15));
+        let mut poll_tick = tokio::time::interval(Duration::from_millis(250));
         poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
@@ -3205,20 +3587,28 @@ impl NzbEngine {
                             } else {
                                 None
                             };
-                            decode_tasks.push(tokio::task::spawn_blocking(move || {
-                                let decoded = decode_yenc(&raw_body);
-                                drop(raw_body);
-                                let par2_hits = match (&decoded, &par2_spec) {
-                                    (Ok(frame), Some(spec)) => verify_par2_range(
-                                        spec,
-                                        frame.offset,
-                                        &frame.data,
-                                        frame.total_size,
-                                    ),
-                                    _ => Vec::new(),
-                                };
-                                (id, provider_id, decoded, par2_hits)
-                            }));
+                            if par2_spec.is_none() {
+                                decode_tasks.push(tokio::spawn(async move {
+                                    let decoded = decode_yenc(&raw_body);
+                                    drop(raw_body);
+                                    (id, provider_id, decoded, Vec::new())
+                                }));
+                            } else {
+                                decode_tasks.push(tokio::task::spawn_blocking(move || {
+                                    let decoded = decode_yenc(&raw_body);
+                                    drop(raw_body);
+                                    let par2_hits = match (&decoded, &par2_spec) {
+                                        (Ok(frame), Some(spec)) => verify_par2_range(
+                                            spec,
+                                            frame.offset,
+                                            &frame.data,
+                                            frame.total_size,
+                                        ),
+                                        _ => Vec::new(),
+                                    };
+                                    (id, provider_id, decoded, par2_hits)
+                                }));
+                            }
                         }
                         Err(err) => {
                             in_flight_budget_bytes =
@@ -4017,6 +4407,30 @@ fn single_file_storage_path(dir: &Path) -> Option<PathBuf> {
 
 fn entries_count_is_one(ids: &[String], warnings: &[String]) -> bool {
     ids.is_empty() && warnings.is_empty()
+}
+
+fn redact_urls_in_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest
+        .find("http://")
+        .into_iter()
+        .chain(rest.find("https://"))
+        .chain(rest.find("socks5://"))
+        .chain(rest.find("socks5h://"))
+        .min()
+    {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos..];
+        let end = after
+            .find(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | ')' | ']' | '>' | ',' | ';'))
+            .unwrap_or(after.len());
+        let candidate = &after[..end];
+        out.push_str(&redact_url_secrets(candidate));
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 struct ActiveJobGuard<'a> {
@@ -5347,5 +5761,296 @@ mod tests {
             elapsed < Duration::from_millis(400),
             "event-driven wakeup must not wait for 1s idle timer; elapsed={elapsed:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn enqueue_add_url_async_returns_immediately_on_silent_server_with_fetching_placeholder() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Accept TCP connections and hold them silent without sending bytes.
+        let srv = tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                let Ok((sock, _)) = listener.accept().await else {
+                    break;
+                };
+                held.push(sock);
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+        cfg.proxy.no_proxy = vec!["127.0.0.1".into()];
+        let engine = NzbEngine::new(cfg).unwrap();
+
+        let url = format!("http://127.0.0.1:{port}/slow.nzb?apikey=SilentSecret999");
+        let t0 = Instant::now();
+        let nzo_id = engine
+            .enqueue_add_url_async(url, AddJobOptions::default())
+            .unwrap();
+        let elapsed = t0.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(100),
+            "enqueue_add_url_async must return immediately; elapsed={elapsed:?}"
+        );
+
+        let job = engine
+            .store
+            .get_job(&nzo_id)
+            .unwrap()
+            .expect("placeholder job must exist in store");
+        assert_eq!(job.status, JobStatus::Fetching);
+        assert!(
+            !job.name.contains("SilentSecret999"),
+            "placeholder display name must redact API key: {}",
+            job.name
+        );
+        assert!(
+            !job.source.origin.contains("SilentSecret999"),
+            "placeholder source origin must redact API key: {}",
+            job.source.origin
+        );
+        assert!(
+            engine
+                .store
+                .list_active_jobs()
+                .unwrap()
+                .iter()
+                .any(|j| j.nzo_id == nzo_id && j.status == JobStatus::Fetching),
+            "Fetching placeholder must be visible in active queue"
+        );
+        assert!(
+            !engine.download_next_job().await.unwrap(),
+            "download scheduler must never attempt to download a Fetching placeholder"
+        );
+
+        // User deleting a Fetching placeholder removes it cleanly without failing later.
+        assert!(engine.delete_job(&nzo_id, true).unwrap());
+        assert!(engine.store.get_job(&nzo_id).unwrap().is_none());
+
+        engine.request_shutdown();
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn enqueue_add_url_async_404_and_malformed_nzb_record_redacted_failed_history() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let resp = if req.starts_with("GET /missing.nzb") {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\nnot found".to_string()
+                    } else {
+                        let body = "<html>not a valid nzb</html>";
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/x-nzb\r\nContent-Length: {}\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.flush().await;
+                });
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+        cfg.proxy.no_proxy = vec!["127.0.0.1".into()];
+        let engine = NzbEngine::new(cfg).unwrap();
+
+        // 1. HTTP 404 URL with secret query parameter
+        let nzo_404 = engine
+            .enqueue_add_url_async(
+                format!("http://127.0.0.1:{port}/missing.nzb?apikey=SecretKey404"),
+                AddJobOptions::default(),
+            )
+            .unwrap();
+
+        let mut hist_404 = None;
+        for _ in 0..100 {
+            if let Some(h) = engine.store.get_history_item(&nzo_404).unwrap() {
+                hist_404 = Some(h);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let hist_404 = hist_404.expect("404 URL fetch must record Failed history entry");
+        assert_eq!(hist_404.nzo_id, nzo_404);
+        assert_eq!(hist_404.status, "Failed");
+        assert!(
+            hist_404.fail_message.starts_with("URL Fetching failed;"),
+            "unexpected 404 fail_message: {}",
+            hist_404.fail_message
+        );
+        assert!(
+            !hist_404.fail_message.contains("SecretKey404"),
+            "API key must be redacted in fail_message: {}",
+            hist_404.fail_message
+        );
+        assert!(
+            hist_404.fail_message.contains("apikey=**********"),
+            "API key should be masked in fail_message: {}",
+            hist_404.fail_message
+        );
+        assert!(
+            engine.store.get_job(&nzo_404).unwrap().is_none(),
+            "failed URL placeholder must be removed from jobs table"
+        );
+        assert!(!hist_404.stage_log.is_empty());
+
+        // 2. HTTP 200 with malformed / empty NZB payload
+        let nzo_bad = engine
+            .enqueue_add_url_async(
+                format!("http://127.0.0.1:{port}/broken.nzb?apikey=SecretKeyBad"),
+                AddJobOptions::default(),
+            )
+            .unwrap();
+
+        let mut hist_bad = None;
+        for _ in 0..100 {
+            if let Some(h) = engine.store.get_history_item(&nzo_bad).unwrap() {
+                hist_bad = Some(h);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let hist_bad = hist_bad.expect("malformed NZB fetch must record Failed history entry");
+        assert_eq!(hist_bad.nzo_id, nzo_bad);
+        assert_eq!(hist_bad.status, "Failed");
+        assert!(
+            hist_bad
+                .fail_message
+                .starts_with("URL Fetching failed; Empty NZB file broken.nzb"),
+            "unexpected malformed NZB fail_message: {}",
+            hist_bad.fail_message
+        );
+        assert!(
+            !hist_bad.fail_message.contains("SecretKeyBad"),
+            "API key must not leak in malformed NZB fail_message: {}",
+            hist_bad.fail_message
+        );
+        assert!(
+            engine.store.get_job(&nzo_bad).unwrap().is_none(),
+            "malformed NZB placeholder must be removed from jobs table"
+        );
+        let warnings = engine.store.list_warnings().unwrap();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.text.contains("URL Fetching failed;") && !w.text.contains("SecretKey")),
+            "URL fetch failures must record redacted warnings: {warnings:?}"
+        );
+
+        engine.request_shutdown();
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn enqueue_add_url_async_valid_nzb_replaces_placeholder_under_same_nzo_id() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let valid_nzb = r#"<?xml version="1.0" encoding="UTF-8"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+  <file poster="poster@example.com" date="1700000000" subject="Release [1/1] - &quot;movie.mkv&quot; yEnc (1/2)">
+    <groups><group>alt.binaries.test</group></groups>
+    <segments>
+      <segment bytes="512" number="1">seg1@asyncurl.test</segment>
+      <segment bytes="512" number="2">seg2@asyncurl.test</segment>
+    </segments>
+  </file>
+</nzb>"#;
+        let body_bytes = valid_nzb.as_bytes().to_vec();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let body = body_bytes.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\n\
+                         Content-Type: application/x-nzb\r\n\
+                         Content-Disposition: attachment; filename=\"release.nzb\"\r\n\
+                         X-DNZB-Name: AsyncFetchedMovie\r\n\
+                         X-DNZB-Category: movies\r\n\
+                         X-DNZB-Password: HeaderPass123\r\n\
+                         Content-Length: {}\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                    let _ = sock.flush().await;
+                });
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+        cfg.proxy.no_proxy = vec!["127.0.0.1".into()];
+        cfg.nzb_backup_dir = Some(tmp.path().join("backup"));
+        cfg.categories.push(CategoryConfig {
+            name: "movies".into(),
+            ..Default::default()
+        });
+        let engine = NzbEngine::new(cfg).unwrap();
+
+        let nzo_id = engine
+            .enqueue_add_url_async(
+                format!("http://127.0.0.1:{port}/getnzb?id=42&apikey=ValidUrlSecret"),
+                AddJobOptions::default(),
+            )
+            .unwrap();
+
+        let mut populated = None;
+        for _ in 0..100 {
+            if let Some(j) = engine.store.get_job(&nzo_id).unwrap() {
+                if j.status == JobStatus::Queued {
+                    populated = Some(j);
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let populated = populated.expect("valid URL fetch must replace placeholder with Queued job");
+        assert_eq!(populated.nzo_id, nzo_id);
+        assert_eq!(populated.status, JobStatus::Queued);
+        assert_eq!(populated.name, "AsyncFetchedMovie");
+        assert_eq!(populated.category, "movies");
+        assert_eq!(populated.password.as_deref(), Some("HeaderPass123"));
+        assert_eq!(populated.bytes_total, 1024);
+        assert!(!populated.source.origin.contains("ValidUrlSecret"));
+
+        let files = engine.store.get_job_files(&nzo_id).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].filename, "movie.mkv");
+        let segs = engine.store.get_file_segments(&nzo_id, 0).unwrap();
+        assert_eq!(segs.len(), 2);
+        assert!(
+            tmp.path().join("backup").join(format!("{nzo_id}.nzb")).is_file(),
+            "NZB backup file must be written under the placeholder's nzo_id"
+        );
+
+        engine.request_shutdown();
+        srv.abort();
     }
 }

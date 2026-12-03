@@ -551,6 +551,265 @@ impl StateStore {
         Ok(())
     }
 
+    /// Insert a lightweight `Fetching` placeholder job row with empty `nzb_xml` and 0 files/segments.
+    pub fn insert_placeholder_job(&self, job: &JobRecord) -> Result<()> {
+        let conn = self.conn.lock();
+        let source_json = serde_json::to_string(&job.source).unwrap_or_default();
+        let warnings_json = serde_json::to_string(&job.warnings).unwrap_or_else(|_| "[]".into());
+        let stage_log_json = serde_json::to_string(&job.stage_log).unwrap_or_else(|_| "[]".into());
+
+        conn.execute(
+            r#"
+            INSERT INTO jobs (
+                nzo_id, name, source_json, category, priority, pp_level, script, password,
+                status, paused, fail_message, recovered_incomplete, recovered_files,
+                recovered_segments, warnings_json, content_hash, failure_url, work_dir,
+                final_dir, queue_order, created_at, completed_at, bytes_total,
+                bytes_downloaded, post_date, retry_count, pre_check_done, duplicate_of,
+                published, stage_log_json, nzb_xml
+            ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+                ?9, ?10, ?11, ?12, ?13,
+                ?14, ?15, ?16, ?17, ?18,
+                ?19, ?20, ?21, ?22, ?23,
+                ?24, ?25, ?26, ?27, ?28,
+                ?29, ?30, ''
+            )
+            "#,
+            params![
+                job.nzo_id,
+                job.name,
+                source_json,
+                job.category,
+                job.priority.as_i32(),
+                job.pp_level.as_i32(),
+                job.script,
+                job.password,
+                job.status.as_str(),
+                job.paused as i32,
+                job.fail_message,
+                job.recovered_incomplete as i32,
+                job.recovered_files as i64,
+                job.recovered_segments as i64,
+                warnings_json,
+                job.content_hash,
+                job.failure_url,
+                job.work_dir.to_string_lossy().to_string(),
+                job.final_dir
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().to_string()),
+                job.queue_order,
+                job.created_at,
+                job.completed_at,
+                job.bytes_total as i64,
+                job.bytes_downloaded as i64,
+                job.post_date,
+                job.retry_count as i64,
+                job.pre_check_done as i32,
+                job.duplicate_of,
+                job.published as i32,
+                stage_log_json,
+            ],
+        )
+        .map_err(|e| NzbError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Atomically replace an existing `Fetching` placeholder job with a parsed NZB under the same `nzo_id`.
+    /// Returns `Ok(false)` if the placeholder was deleted or is no longer in `Fetching` state.
+    pub fn replace_placeholder_job_with_nzb(
+        &self,
+        job: &JobRecord,
+        nzb: &NzbDocument,
+    ) -> Result<bool> {
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction()
+            .map_err(|e| NzbError::Database(e.to_string()))?;
+
+        let current_status: Option<String> = tx
+            .query_row(
+                "SELECT status FROM jobs WHERE nzo_id = ?1",
+                params![job.nzo_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| NzbError::Database(e.to_string()))?;
+
+        if current_status.as_deref() != Some(JobStatus::Fetching.as_str()) {
+            return Ok(false);
+        }
+
+        let source_json = serde_json::to_string(&job.source).unwrap_or_default();
+        let warnings_json = serde_json::to_string(&job.warnings).unwrap_or_else(|_| "[]".into());
+        let stage_log_json = serde_json::to_string(&job.stage_log).unwrap_or_else(|_| "[]".into());
+        let nzb_xml = nzb.to_xml();
+
+        tx.execute(
+            r#"
+            UPDATE jobs SET
+                name = ?2,
+                source_json = ?3,
+                category = ?4,
+                priority = ?5,
+                pp_level = ?6,
+                script = ?7,
+                password = ?8,
+                status = ?9,
+                paused = ?10,
+                fail_message = ?11,
+                recovered_incomplete = ?12,
+                recovered_files = ?13,
+                recovered_segments = ?14,
+                warnings_json = ?15,
+                content_hash = ?16,
+                failure_url = ?17,
+                work_dir = ?18,
+                final_dir = ?19,
+                queue_order = ?20,
+                created_at = ?21,
+                completed_at = ?22,
+                bytes_total = ?23,
+                bytes_downloaded = ?24,
+                post_date = ?25,
+                retry_count = ?26,
+                pre_check_done = ?27,
+                duplicate_of = ?28,
+                published = ?29,
+                stage_log_json = ?30,
+                nzb_xml = ?31
+            WHERE nzo_id = ?1 AND status = 'Fetching'
+            "#,
+            params![
+                job.nzo_id,
+                job.name,
+                source_json,
+                job.category,
+                job.priority.as_i32(),
+                job.pp_level.as_i32(),
+                job.script,
+                job.password,
+                job.status.as_str(),
+                job.paused as i32,
+                job.fail_message,
+                job.recovered_incomplete as i32,
+                job.recovered_files as i64,
+                job.recovered_segments as i64,
+                warnings_json,
+                job.content_hash,
+                job.failure_url,
+                job.work_dir.to_string_lossy().to_string(),
+                job.final_dir
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().to_string()),
+                job.queue_order,
+                job.created_at,
+                job.completed_at,
+                job.bytes_total as i64,
+                job.bytes_downloaded as i64,
+                job.post_date,
+                job.retry_count as i64,
+                job.pre_check_done as i32,
+                job.duplicate_of,
+                job.published as i32,
+                stage_log_json,
+                nzb_xml,
+            ],
+        )
+        .map_err(|e| NzbError::Database(e.to_string()))?;
+
+        tx.execute(
+            "DELETE FROM job_segments WHERE nzo_id = ?1",
+            params![job.nzo_id],
+        )
+        .map_err(|e| NzbError::Database(e.to_string()))?;
+        tx.execute(
+            "DELETE FROM job_files WHERE nzo_id = ?1",
+            params![job.nzo_id],
+        )
+        .map_err(|e| NzbError::Database(e.to_string()))?;
+
+        for (fidx, file) in nzb.files.iter().enumerate() {
+            let groups_json = serde_json::to_string(&file.groups).unwrap_or_else(|_| "[]".into());
+            tx.execute(
+                r#"
+                INSERT INTO job_files (
+                    nzo_id, file_index, file_order, filename, subject, poster, post_date,
+                    declared_bytes, groups_json, is_par2, is_par2_recovery
+                ) VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                "#,
+                params![
+                    job.nzo_id,
+                    fidx as i64,
+                    file.filename,
+                    file.subject,
+                    file.poster,
+                    file.date,
+                    file.declared_bytes() as i64,
+                    groups_json,
+                    file.is_par2() as i32,
+                    file.is_par2_recovery_volume() as i32,
+                ],
+            )
+            .map_err(|e| NzbError::Database(e.to_string()))?;
+
+            for seg in &file.segments {
+                tx.execute(
+                    r#"
+                    INSERT INTO job_segments (
+                        nzo_id, file_index, seg_number, message_id, declared_bytes, state
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, 'pending')
+                    "#,
+                    params![
+                        job.nzo_id,
+                        fidx as i64,
+                        seg.number as i64,
+                        seg.message_id,
+                        seg.bytes as i64,
+                    ],
+                )
+                .map_err(|e| NzbError::Database(e.to_string()))?;
+            }
+        }
+
+        tx.commit().map_err(|e| NzbError::Database(e.to_string()))?;
+        Ok(true)
+    }
+
+    /// Atomically remove and return a placeholder job only if it still exists in `Fetching` state.
+    pub fn take_fetching_placeholder_job(&self, nzo_id: &str) -> Result<Option<JobRecord>> {
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction()
+            .map_err(|e| NzbError::Database(e.to_string()))?;
+
+        let existing = tx
+            .query_row(
+                "SELECT nzo_id, name, source_json, category, priority, pp_level, script, password,
+                        status, paused, fail_message, recovered_incomplete, recovered_files,
+                        recovered_segments, warnings_json, content_hash, failure_url, work_dir,
+                        final_dir, queue_order, created_at, completed_at, bytes_total,
+                        bytes_downloaded, post_date, retry_count, pre_check_done, duplicate_of,
+                        published, stage_log_json
+                 FROM jobs WHERE nzo_id = ?1 AND status = 'Fetching'",
+                params![nzo_id],
+                row_to_job,
+            )
+            .optional()
+            .map_err(|e| NzbError::Database(e.to_string()))?;
+
+        if existing.is_some() {
+            tx.execute(
+                "DELETE FROM jobs WHERE nzo_id = ?1 AND status = 'Fetching'",
+                params![nzo_id],
+            )
+            .map_err(|e| NzbError::Database(e.to_string()))?;
+        }
+
+        tx.commit().map_err(|e| NzbError::Database(e.to_string()))?;
+        Ok(existing)
+    }
+
     pub fn next_queue_order(&self) -> Result<i64> {
         let conn = self.conn.lock();
         let max: Option<i64> = conn
@@ -1774,7 +2033,7 @@ impl StateStore {
         let conn = self.conn.lock();
         if let Some(id) = conn
             .query_row(
-                "SELECT nzo_id FROM jobs WHERE LOWER(name) = LOWER(?1) OR (content_hash != '' AND content_hash = ?2) LIMIT 1",
+                "SELECT nzo_id FROM jobs WHERE status != 'Fetching' AND (LOWER(name) = LOWER(?1) OR (content_hash != '' AND content_hash = ?2)) LIMIT 1",
                 params![title, content_hash],
                 |r| r.get::<_, String>(0),
             )
