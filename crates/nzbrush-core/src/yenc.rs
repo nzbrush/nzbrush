@@ -181,8 +181,41 @@ fn extract_line_at(body: &[u8], start: usize) -> &[u8] {
     }
 }
 
-/// Hash newly decoded output incrementally in 32 KiB chunks so CRC32 reads stay L1-cache-hot.
+/// Hash newly decoded output incrementally in 32 KiB chunks on non-NEON paths.
+#[allow(dead_code)]
 const FUSED_CRC_CHUNK_BYTES: usize = 32 * 1024;
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+const COMPACT_SHUFFLE: [[u8; 8]; 256] = {
+    let mut table = [[0u8; 8]; 256];
+    let mut mask = 0usize;
+    while mask < 256 {
+        let mut out_idx = 0usize;
+        let mut bit = 0usize;
+        while bit < 8 {
+            if (mask & (1 << bit)) == 0 {
+                table[mask][out_idx] = bit as u8;
+                out_idx += 1;
+            }
+            bit += 1;
+        }
+        mask += 1;
+    }
+    table
+};
+
+/// Number of kept bytes (8 - popcount(mask)) for each 8-bit skip mask.
+/// Avoids scalar-to-SIMD popcount round-trips on AArch64.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+const KEEP_COUNT: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut mask = 0usize;
+    while mask < 256 {
+        table[mask] = (8 - (mask as u8).count_ones()) as u8;
+        mask += 1;
+    }
+    table
+};
 
 #[inline]
 fn decode_yenc_body_fast<'a>(body: &'a [u8], out: &mut Vec<u8>) -> Result<(Option<&'a [u8]>, u32)> {
@@ -207,26 +240,28 @@ unsafe fn decode_yenc_body_neon<'a>(
 
     let body_len = body.len();
     let mut i = 0usize;
-    let mut hasher = crc32fast::Hasher::new();
 
     if body.starts_with(b"=yend ") {
-        return Ok((Some(extract_line_at(body, 0)), hasher.finalize()));
+        return Ok((Some(extract_line_at(body, 0)), crc32fast::hash(out)));
     }
 
     let v42 = vdupq_n_u8(42);
+    let v64 = vdupq_n_u8(64);
+    let v_zero = vdupq_n_u8(0);
     let v_eq = vdupq_n_u8(b'=');
     let v_cr = vdupq_n_u8(b'\r');
     let v_lf = vdupq_n_u8(b'\n');
+    const BIT_WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+    let v_weights = vld1q_u8(BIT_WEIGHTS.as_ptr());
 
-    let mut out_len = out.len();
-    let mut hashed_up_to = out_len;
+    let start_out_len = out.len();
+    let mut out_len = start_out_len;
     let mut out_cap = out.capacity();
     let src_ptr = body.as_ptr();
     let mut dst_ptr = out.as_mut_ptr();
 
     while i + 16 <= body_len {
-        let need = if i + 32 <= body_len { 32 } else { 16 };
-        if out_cap - out_len < need {
+        if out_cap - out_len < 16 {
             // SAFETY: out[..out_len] is fully initialized.
             unsafe {
                 out.set_len(out_len);
@@ -236,150 +271,121 @@ unsafe fn decode_yenc_body_neon<'a>(
             dst_ptr = out.as_mut_ptr();
         }
 
-        // SAFETY: i + need <= body_len and out_len + need <= out_cap.
+        // SAFETY: i + 16 <= body_len and out_len + 16 <= out_cap.
         unsafe {
-            let mut hit: Option<(uint8x16_t, uint8x16_t)> = None;
+            let v = vld1q_u8(src_ptr.add(i));
+            let m_eq = vceqq_u8(v, v_eq);
+            let m_cr = vceqq_u8(v, v_cr);
+            let m_lf = vceqq_u8(v, v_lf);
 
-            // 32-byte (2x NEON) unrolled fast path for clean spans without vshrn/vget_lane.
-            while i + 32 <= body_len && out_cap - out_len >= 32 {
-                let v0 = vld1q_u8(src_ptr.add(i));
-                let v1 = vld1q_u8(src_ptr.add(i + 16));
-                let any0 = vorrq_u8(
-                    vceqq_u8(v0, v_eq),
-                    vorrq_u8(vceqq_u8(v0, v_cr), vceqq_u8(v0, v_lf)),
-                );
-                let any1 = vorrq_u8(
-                    vceqq_u8(v1, v_eq),
-                    vorrq_u8(vceqq_u8(v1, v_cr), vceqq_u8(v1, v_lf)),
-                );
+            // Compute decoded values purely in NEON in parallel with bitmask extraction:
+            // shift m_eq up by 1 lane so bytes immediately after '=' get an extra -64.
+            let m_escaped = vextq_u8(v_zero, m_eq, 15);
+            let decoded = vsubq_u8(vsubq_u8(v, v42), vandq_u8(m_escaped, v64));
 
-                if vmaxvq_u8(vorrq_u8(any0, any1)) == 0 {
-                    vst1q_u8(dst_ptr.add(out_len), vsubq_u8(v0, v42));
-                    vst1q_u8(dst_ptr.add(out_len + 16), vsubq_u8(v1, v42));
-                    i += 32;
-                    out_len += 32;
-                    if out_len - hashed_up_to >= FUSED_CRC_CHUNK_BYTES {
-                        hasher.update(std::slice::from_raw_parts(
-                            dst_ptr.add(hashed_up_to),
-                            out_len - hashed_up_to,
-                        ));
-                        hashed_up_to = out_len;
-                    }
-                    continue;
-                }
+            // Pack all three 16-bit bitmasks into a single 64-bit lane via pairwise adds.
+            let eq_w = vandq_u8(m_eq, v_weights);
+            let cr_w = vandq_u8(m_cr, v_weights);
+            let lf_w = vandq_u8(m_lf, v_weights);
+            let p0 = vpaddq_u8(eq_w, cr_w);
+            let p1 = vpaddq_u8(lf_w, lf_w);
+            let q0 = vpaddq_u8(p0, p1);
+            let r0 = vpaddq_u8(q0, q0);
+            let packed: u64 = vgetq_lane_u64(vreinterpretq_u64_u8(r0), 0);
 
-                // Special byte hit in either v0 or v1. Commit v0 immediately if clean.
-                if vmaxvq_u8(any0) == 0 {
-                    vst1q_u8(dst_ptr.add(out_len), vsubq_u8(v0, v42));
-                    i += 16;
-                    out_len += 16;
-                    hit = Some((v1, any1));
-                } else {
-                    hit = Some((v0, any0));
-                }
-                break;
-            }
+            let eq_bits = (packed & 0xFFFF) as u16;
+            let cr_bits = ((packed >> 16) & 0xFFFF) as u16;
+            let lf_bits = ((packed >> 32) & 0xFFFF) as u16;
 
-            let (v, m_any) = match hit {
-                Some(pair) => pair,
-                None => {
-                    if i + 16 > body_len {
-                        break;
-                    }
-                    if out_cap - out_len < 16 {
-                        continue;
-                    }
-                    let v = vld1q_u8(src_ptr.add(i));
-                    let m_any = vorrq_u8(
-                        vceqq_u8(v, v_eq),
-                        vorrq_u8(vceqq_u8(v, v_cr), vceqq_u8(v, v_lf)),
-                    );
-                    (v, m_any)
-                }
-            };
+            // Detect rare chunks that require exact scalar handling:
+            // - '=' or '\r' on lane 15 (spans chunk boundary)
+            // - '==' (second '=' is escaped data, not escape prefix)
+            // - '=\r' or '=\n' (dangling escape or escaped '\r')
+            // - standalone '\r' not followed by '\n'
+            // - '\n=' (possible '=yend ' trailer)
+            let unsafe_bits = (eq_bits & 0x8000)
+                | (cr_bits & 0x8000)
+                | (eq_bits & (eq_bits << 1))
+                | ((eq_bits << 1) & (cr_bits | lf_bits))
+                | (cr_bits & !(lf_bits >> 1))
+                | ((lf_bits << 1) & eq_bits);
+            let boundary_lf_eq =
+                (lf_bits & 0x8000) != 0 && i + 16 < body_len && *src_ptr.add(i + 16) == b'=';
 
-            let decoded = vsubq_u8(v, v42);
-            let narrowed = vshrn_n_u16(vreinterpretq_u16_u8(m_any), 4);
-            let mask: u64 = vget_lane_u64(vreinterpret_u64_u8(narrowed), 0);
+            if unsafe_bits == 0 && !boundary_lf_eq {
+                let skip = eq_bits | cr_bits | lf_bits;
+                let lo_skip = (skip & 0xFF) as usize;
+                let hi_skip = (skip >> 8) as usize;
 
-            vst1q_u8(dst_ptr.add(out_len), decoded);
+                let lo_idx = vld1_u8(COMPACT_SHUFFLE.as_ptr().add(lo_skip) as *const u8);
+                let lo_out = vtbl1_u8(vget_low_u8(decoded), lo_idx);
+                vst1_u8(dst_ptr.add(out_len), lo_out);
+                out_len += *KEEP_COUNT.get_unchecked(lo_skip) as usize;
 
-            if mask == 0 {
+                let hi_idx = vld1_u8(COMPACT_SHUFFLE.as_ptr().add(hi_skip) as *const u8);
+                let hi_out = vtbl1_u8(vget_high_u8(decoded), hi_idx);
+                vst1_u8(dst_ptr.add(out_len), hi_out);
+                out_len += *KEEP_COUNT.get_unchecked(hi_skip) as usize;
+
                 i += 16;
-                out_len += 16;
-                if out_len - hashed_up_to >= FUSED_CRC_CHUNK_BYTES {
-                    hasher.update(std::slice::from_raw_parts(
-                        dst_ptr.add(hashed_up_to),
-                        out_len - hashed_up_to,
-                    ));
-                    hashed_up_to = out_len;
-                }
                 continue;
             }
 
-            let first = (mask.trailing_zeros() / 4) as usize;
-            i += first;
-            out_len += first;
-
-            // `first <= 15`, so `out_len < out_cap` still holds for writing 1 byte.
-            match *src_ptr.add(i) {
-                b'=' => {
-                    if i + 1 >= body_len {
-                        out.set_len(out_len);
-                        return Err(NzbError::Integrity(
-                            "Dangling yEnc escape character '=' at end of line".into(),
-                        ));
-                    }
-                    let next = *src_ptr.add(i + 1);
-                    if next == b'\n'
-                        || (next == b'\r' && (i + 2 >= body_len || *src_ptr.add(i + 2) == b'\n'))
-                    {
-                        out.set_len(out_len);
-                        return Err(NzbError::Integrity(
-                            "Dangling yEnc escape character '=' at end of line".into(),
-                        ));
-                    }
-                    *dst_ptr.add(out_len) = next.wrapping_sub(106);
-                    out_len += 1;
-                    i += 2;
-                }
-                b'\r' => {
-                    if i + 1 < body_len && *src_ptr.add(i + 1) == b'\n' {
+            // Rare boundary/control chunk: process up to chunk_end with exact scalar semantics.
+            // Every consumed byte emits at most 1 output byte, so out_len increases by <= 16.
+            let chunk_end = i + 16;
+            while i < chunk_end {
+                match *src_ptr.add(i) {
+                    b'=' => {
+                        if i + 1 >= body_len {
+                            out.set_len(out_len);
+                            return Err(NzbError::Integrity(
+                                "Dangling yEnc escape character '=' at end of line".into(),
+                            ));
+                        }
+                        let next = *src_ptr.add(i + 1);
+                        if next == b'\n'
+                            || (next == b'\r' && (i + 2 >= body_len || *src_ptr.add(i + 2) == b'\n'))
+                        {
+                            out.set_len(out_len);
+                            return Err(NzbError::Integrity(
+                                "Dangling yEnc escape character '=' at end of line".into(),
+                            ));
+                        }
+                        *dst_ptr.add(out_len) = next.wrapping_sub(106);
+                        out_len += 1;
                         i += 2;
+                    }
+                    b'\r' => {
+                        if i + 1 < body_len && *src_ptr.add(i + 1) == b'\n' {
+                            i += 2;
+                            if body[i..].starts_with(b"=yend ") {
+                                out.set_len(out_len);
+                                let crc = crc32fast::hash(&out[start_out_len..]);
+                                return Ok((Some(extract_line_at(body, i)), crc));
+                            }
+                        } else if i + 1 >= body_len {
+                            i += 1;
+                        } else {
+                            *dst_ptr.add(out_len) = b'\r'.wrapping_sub(42);
+                            out_len += 1;
+                            i += 1;
+                        }
+                    }
+                    b'\n' => {
+                        i += 1;
                         if body[i..].starts_with(b"=yend ") {
                             out.set_len(out_len);
-                            if out_len > hashed_up_to {
-                                hasher.update(&out[hashed_up_to..out_len]);
-                            }
-                            return Ok((Some(extract_line_at(body, i)), hasher.finalize()));
+                            let crc = crc32fast::hash(&out[start_out_len..]);
+                            return Ok((Some(extract_line_at(body, i)), crc));
                         }
-                    } else if i + 1 >= body_len {
-                        i += 1;
-                    } else {
-                        *dst_ptr.add(out_len) = b'\r'.wrapping_sub(42);
+                    }
+                    b => {
+                        *dst_ptr.add(out_len) = b.wrapping_sub(42);
                         out_len += 1;
                         i += 1;
                     }
                 }
-                b'\n' => {
-                    i += 1;
-                    if body[i..].starts_with(b"=yend ") {
-                        out.set_len(out_len);
-                        if out_len > hashed_up_to {
-                            hasher.update(&out[hashed_up_to..out_len]);
-                        }
-                        return Ok((Some(extract_line_at(body, i)), hasher.finalize()));
-                    }
-                }
-                _ => unreachable!(),
-            }
-
-            if out_len - hashed_up_to >= FUSED_CRC_CHUNK_BYTES {
-                hasher.update(std::slice::from_raw_parts(
-                    dst_ptr.add(hashed_up_to),
-                    out_len - hashed_up_to,
-                ));
-                hashed_up_to = out_len;
             }
         }
     }
@@ -390,10 +396,8 @@ unsafe fn decode_yenc_body_neon<'a>(
     }
 
     let end_line = decode_yenc_body_scalar_tail(body, i, out)?;
-    if out.len() > hashed_up_to {
-        hasher.update(&out[hashed_up_to..]);
-    }
-    Ok((end_line, hasher.finalize()))
+    let crc = crc32fast::hash(&out[start_out_len..]);
+    Ok((end_line, crc))
 }
 
 #[inline(always)]
@@ -878,6 +882,10 @@ mod tests {
             b"0123456789abcdef=J0123456789abcde\r\n=yend size=32\r\n",
             b"0123456789abcdef0123456789abcde=J0123456789abcdef\r\n=yend size=48\r\n",
             b"0123456789abcdef0123456789abcdef=J0123456789abcdef\r\n=yend size=49\r\n",
+            b"0123456789abcd\r\n=yend size=14\r\n",
+            b"0123456789abcde\n=yend size=15\n",
+            b"0123456789abcde\r\n=yend size=15\r\n",
+            b"0123==J456=K=L\r\n=M0123456789abcdef\r\n=yend size=28\r\n",
             b"abc\rdef\r\n=yend size=7\r\n",
             b"0123456789abcd=\r\n=yend size=14\r\n",
             b"0123456789abcdef=\n=yend size=16\n",
