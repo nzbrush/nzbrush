@@ -7,39 +7,18 @@ use nzbrush_core::config::{
     mask_secret, redact_url_secrets, CategoryConfig, Config, IndexerConfig, NotificationChannel,
     NotificationChannelKind, PostProcessLevel, Priority, ServerConfig, TlsVerifyLevel, SECRET_MASK,
 };
-use nzbrush_core::error::NzbError;
 use nzbrush_core::state::{HistoryRecord, JobRecord, JobStatus, StageLogEntry};
 use nzbrush_engine::engine::{AddJobOptions, NzbEngine};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 pub const API_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 static PROCESS_START: OnceLock<Instant> = OnceLock::new();
-static FAILED_URL_NZO_SEQ: AtomicU64 = AtomicU64::new(1);
-
-fn fresh_nzo_id() -> String {
-    let ts = jiff::Timestamp::now().as_nanosecond() as u128;
-    let pid = std::process::id();
-    let seq = FAILED_URL_NZO_SEQ.fetch_add(1, Ordering::Relaxed);
-    format!("NZBrush_nzo_{ts:016x}{pid:08x}{seq:08x}")
-}
-
-fn filename_from_url(url: &str) -> String {
-    let without_frag = url.split('#').next().unwrap_or(url);
-    let without_query = without_frag.split('?').next().unwrap_or(without_frag);
-    without_query
-        .rsplit('/')
-        .next()
-        .filter(|s| !s.is_empty() && !s.contains("://"))
-        .unwrap_or("download.nzb")
-        .to_string()
-}
 
 /// Scan arbitrary text (such as HTTP/proxy error or warning messages) and redact userinfo
 /// credentials and sensitive query parameters in every embedded URL while preserving
@@ -258,7 +237,7 @@ async fn dispatch_api(
             }),
         ),
         "addfile" => handle_addfile(&engine, &params, uploaded).await,
-        "addurl" => handle_addurl(&engine, &params).await,
+        "addurl" => handle_addurl(&engine, &params),
         "addlocalfile" => handle_addlocalfile(&engine, &params).await,
         "queue" => handle_queue(&engine, &params).await,
         "get_files" => handle_get_files(&engine, &params),
@@ -486,8 +465,8 @@ async fn handle_addfile(
     }
 }
 
-async fn handle_addurl(
-    engine: &NzbEngine,
+fn handle_addurl(
+    engine: &Arc<NzbEngine>,
     params: &HashMap<String, String>,
 ) -> (StatusCode, Value) {
     let Some(url) = params.get("name").filter(|s| !s.trim().is_empty()) else {
@@ -498,103 +477,24 @@ async fn handle_addurl(
     };
     let safe_url = redact_url_secrets(url);
     let opts = parse_add_opts(params, "url", &safe_url);
-    match engine.add_nzb_url(url, opts).await {
-        Ok(out) => {
-            let safe_warnings: Vec<String> = out
-                .warnings
-                .iter()
-                .map(|w| redact_urls_in_text(&w.replace(url, &safe_url)))
-                .collect();
-            let safe_rejected = out
-                .rejected_reason
-                .as_deref()
-                .map(|r| redact_urls_in_text(&r.replace(url, &safe_url)));
-            if !out.accepted {
-                let msg = safe_rejected
-                    .clone()
-                    .unwrap_or_else(|| format!("Invalid NZB URL '{safe_url}'"));
-                let _ = engine.store.record_warning("WARNING", &msg);
-            } else if safe_warnings.iter().any(|w| {
-                w.contains("salvaged") || w.contains("Truncated") || w.contains("trailing")
-            }) {
-                let detail = safe_warnings.join("; ");
-                let fname = filename_from_url(&safe_url);
-                let _ = engine.store.record_warning(
-                    "WARNING",
-                    &format!("Incomplete NZB file '{fname}' salvaged: {detail}"),
-                );
-            }
-            (
-                StatusCode::OK,
-                json!({
-                    "status": out.accepted,
-                    "nzo_ids": out.nzo_ids,
-                    "warnings": safe_warnings,
-                    "error": safe_rejected,
-                }),
-            )
-        }
+    match engine.enqueue_add_url_async(url.clone(), opts) {
+        Ok(nzo_id) => (
+            StatusCode::OK,
+            json!({
+                "status": true,
+                "nzo_ids": [nzo_id],
+            }),
+        ),
         Err(e) => {
-            let fname = filename_from_url(&safe_url);
-            let job_label = params
-                .get("nzbname")
-                .filter(|s| !s.trim().is_empty())
-                .cloned()
-                .unwrap_or_else(|| safe_url.clone());
             let err_str = redact_urls_in_text(&e.to_string().replace(url, &safe_url));
-            let fail_msg = match &e {
-                NzbError::Parse(_) | NzbError::Archive(_) => {
-                    format!("URL Fetching failed; Empty NZB file {fname}")
-                }
-                _ => format!("URL Fetching failed; {err_str}"),
-            };
-            let nzo_id = fresh_nzo_id();
-            let category = params
-                .get("cat")
-                .filter(|s| !s.trim().is_empty())
-                .cloned()
-                .unwrap_or_else(|| "*".to_string());
-            let script = params
-                .get("script")
-                .filter(|s| !s.trim().is_empty())
-                .cloned()
-                .unwrap_or_default();
-            let password = params
-                .get("password")
-                .filter(|s| !s.is_empty())
-                .cloned();
-            let rec = HistoryRecord {
-                nzo_id: nzo_id.clone(),
-                name: job_label,
-                nzb_name: fname,
-                category,
-                pp: "D".to_string(),
-                script,
-                status: "Failed".to_string(),
-                fail_message: fail_msg.clone(),
-                bytes: 0,
-                storage: String::new(),
-                path: String::new(),
-                completed: jiff::Timestamp::now().as_second(),
-                download_time: 0,
-                postproc_time: 0,
-                archived: false,
-                stage_log: vec![StageLogEntry {
-                    name: "Source".to_string(),
-                    actions: vec![fail_msg.clone()],
-                }],
-                retry_count: 0,
-                password,
-                failure_url: None,
-                content_hash: String::new(),
-            };
-            let _ = engine.store.upsert_history(&rec);
-            let _ = engine.store.record_warning("WARNING", &fail_msg);
+            let msg = format!("URL Fetching failed; {err_str}");
+            let _ = engine.store.record_warning("WARNING", &msg);
             (
                 StatusCode::OK,
                 json!({
-                    "status": true,
-                    "nzo_ids": [nzo_id],
+                    "status": false,
+                    "nzo_ids": [],
+                    "error": msg,
                 }),
             )
         }
@@ -4007,8 +3907,16 @@ mod tests {
             assert_eq!(ids.len(), 1);
             let id = ids[0].as_str().unwrap();
 
-            let hist = engine.store.list_history(false, false, None, None).unwrap();
-            let entry = hist.iter().find(|h| h.nzo_id == id).expect("failed history entry missing");
+            let mut entry = None;
+            for _ in 0..100 {
+                let hist = engine.store.list_history(false, false, None, None).unwrap();
+                if let Some(found) = hist.into_iter().find(|h| h.nzo_id == id) {
+                    entry = Some(found);
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            let entry = entry.expect("failed history entry missing");
             assert_eq!(entry.status, "Failed");
             assert_eq!(
                 entry.fail_message,
@@ -4157,6 +4065,20 @@ mod tests {
                 !resp_text.contains(secret_refused) && !resp_text.contains(secret_404),
                 "secret leaked in addurl response: {resp_text}"
             );
+        }
+
+        // Wait briefly for both background addurl fetches to fail into history.
+        for _ in 0..150 {
+            if engine
+                .store
+                .list_history(false, false, None, None)
+                .unwrap()
+                .len()
+                >= 2
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
 
         let hist_text = client
