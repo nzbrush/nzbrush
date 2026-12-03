@@ -3,7 +3,7 @@ use clap::{Parser, Subcommand};
 use nzbrush_api::spawn_http_server;
 use nzbrush_core::config::Config;
 use nzbrush_core::migrate::{
-    import_legacy_history_json, import_legacy_ini, import_legacy_queue_json,
+    import_legacy_history_json, import_legacy_ini, import_legacy_queue_json_detailed,
 };
 use nzbrush_core::state::StateStore;
 use nzbrush_engine::engine::NzbEngine;
@@ -108,6 +108,8 @@ async fn main() -> Result<()> {
             cfg.save_toml(&output)?;
             let mut imported_history = 0usize;
             let mut imported_queue = 0usize;
+            let mut imported_queue_files = 0usize;
+            let mut queue_warnings: Vec<String> = Vec::new();
             if history.is_some() || queue.is_some() {
                 let store = StateStore::open(cfg.admin_dir.join("nzbrush_state.db"))?;
                 if let Some(hist_path) = history {
@@ -116,18 +118,23 @@ async fn main() -> Result<()> {
                 }
                 if let Some(queue_path) = queue {
                     let q_raw = std::fs::read_to_string(&queue_path)?;
-                    imported_queue = import_legacy_queue_json(
+                    let (q_jobs, q_files, q_warns) = import_legacy_queue_json_detailed(
                         &store,
                         &cfg.download_dir,
                         &q_raw,
                         legacy_download_dir.as_deref(),
                     )?;
+                    imported_queue = q_jobs;
+                    imported_queue_files = q_files;
+                    queue_warnings = q_warns;
                 }
             }
             let out = serde_json::json!({
                 "report": report,
                 "imported_history": imported_history,
                 "imported_queue": imported_queue,
+                "imported_queue_files": imported_queue_files,
+                "queue_warnings": queue_warnings,
             });
             println!("{}", serde_json::to_string_pretty(&out)?);
             Ok(())

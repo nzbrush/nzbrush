@@ -4,7 +4,7 @@ use crate::config::{
     ScheduleItem, ServerConfig, SmtpTlsMode, TlsVerifyLevel,
 };
 use crate::error::Result;
-use crate::nzb::{parse_nzb, NzbDocument, NzbMeta};
+use crate::nzb::{parse_nzb, NzbDocument};
 use crate::state::{HistoryRecord, JobRecord, JobSource, JobStatus, StateStore};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -605,14 +605,29 @@ pub fn import_legacy_history_json(store: &StateStore, json_text: &str) -> Result
 }
 
 /// Import active/paused queue JSON (`{"queue": {"slots": [...]}}` or array) and migrate any
-/// matching `.nzb` + partial downloaded files from `legacy_download_dir` into NZBrush `work_dir`s
-/// so `reconcile_from_disk` / `queue_repair` can seamlessly resume partial downloads.
+/// matching `.nzb` / `.nzb.gz` (including nested `__ADMIN__/*.nzb.gz`) + partial downloaded files
+/// from `legacy_download_dir` into NZBrush `work_dir`s.
+///
+/// Any slot whose NZB cannot be located or contains 0 files is skipped (with a warning) rather than
+/// inserting a hollow job that could falsely complete with 0 files.
 pub fn import_legacy_queue_json(
     store: &StateStore,
     download_dir: &Path,
     json_text: &str,
     legacy_download_dir: Option<&Path>,
 ) -> Result<usize> {
+    let (count, _files, _warnings) =
+        import_legacy_queue_json_detailed(store, download_dir, json_text, legacy_download_dir)?;
+    Ok(count)
+}
+
+/// Detailed variant of `import_legacy_queue_json` returning `(imported_jobs, imported_files, warnings)`.
+pub fn import_legacy_queue_json_detailed(
+    store: &StateStore,
+    download_dir: &Path,
+    json_text: &str,
+    legacy_download_dir: Option<&Path>,
+) -> Result<(usize, usize, Vec<String>)> {
     let val: serde_json::Value = serde_json::from_str(json_text)
         .map_err(|e| crate::error::NzbError::Parse(format!("Invalid queue JSON: {e}")))?;
 
@@ -634,6 +649,8 @@ pub fn import_legacy_queue_json(
 
     std::fs::create_dir_all(download_dir)?;
     let mut count = 0usize;
+    let mut total_files = 0usize;
+    let mut warnings = Vec::new();
 
     for (idx, item) in items.iter().enumerate() {
         let nzo_id = item
@@ -680,53 +697,43 @@ pub fn import_legacy_queue_json(
             .filter(|s| !s.is_empty())
             .map(String::from);
 
+        let candidate_dir = find_legacy_job_dir(item, &nzo_id, &name, legacy_download_dir);
+        let parsed_doc = candidate_dir
+            .as_deref()
+            .and_then(locate_legacy_nzb_in_dir);
+
+        let Some(nzb) = parsed_doc.filter(|d| !d.files.is_empty()) else {
+            warnings.push(format!(
+                "Skipped queue item '{}' ({}): no valid .nzb or .nzb.gz found in legacy incomplete directory",
+                name, nzo_id
+            ));
+            continue;
+        };
+
         let work_dir = download_dir.join(&nzo_id);
         std::fs::create_dir_all(&work_dir)?;
 
-        // Copy partial downloaded files & locate any accompanying `.nzb` from legacy_download_dir
-        let mut parsed_doc: Option<NzbDocument> = None;
-        if let Some(leg_root) = legacy_download_dir {
-            for candidate_dir in [leg_root.join(&nzo_id), leg_root.join(&name)] {
-                if candidate_dir.is_dir() {
-                    if let Ok(rd) = std::fs::read_dir(&candidate_dir) {
-                        for entry in rd.flatten() {
-                            let p = entry.path();
-                            if p.is_file() {
-                                let fname = entry.file_name();
-                                let dst = work_dir.join(&fname);
-                                let _ = std::fs::copy(&p, &dst);
-                                if parsed_doc.is_none()
-                                    && p.extension()
-                                        .and_then(|e| e.to_str())
-                                        .map(|e| e.eq_ignore_ascii_case("nzb"))
-                                        .unwrap_or(false)
-                                {
-                                    if let Ok(raw_nzb) = std::fs::read(&p) {
-                                        if let Ok(rep) = parse_nzb(&raw_nzb, true) {
-                                            parsed_doc = Some(rep.document);
-                                        }
-                                    }
-                                }
-                            }
+        // Copy partial downloaded data files (excluding __ADMIN__ metadata and raw .nzb/.nzb.gz files)
+        if let Some(ref cdir) = candidate_dir {
+            if let Ok(rd) = std::fs::read_dir(cdir) {
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    if p.is_file() {
+                        let lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                        if lower.ends_with(".nzb") || lower.ends_with(".nzb.gz") {
+                            continue;
                         }
+                        let dst = work_dir.join(entry.file_name());
+                        let _ = std::fs::copy(&p, &dst);
                     }
-                    break;
                 }
             }
         }
 
-        let nzb = parsed_doc.unwrap_or_else(|| NzbDocument {
-            meta: NzbMeta {
-                title: Some(name.clone()),
-                ..Default::default()
-            },
-            files: Vec::new(),
-            content_hash: format!("migrated-{nzo_id}"),
-        });
-
         let declared_bytes = item
             .get("bytes")
             .and_then(|v| v.as_u64())
+            .filter(|&b| b > 0)
             .unwrap_or_else(|| nzb.total_declared_bytes());
         let order = store.next_queue_order()?;
         let job = JobRecord {
@@ -769,11 +776,124 @@ pub fn import_legacy_queue_json(
             published: false,
             stage_log: Vec::new(),
         };
+        total_files += nzb.files.len();
         store.insert_job(&job, &nzb)?;
         count += 1;
     }
 
-    Ok(count)
+    Ok((count, total_files, warnings))
+}
+
+fn find_legacy_job_dir(
+    item: &serde_json::Value,
+    nzo_id: &str,
+    name: &str,
+    legacy_download_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(storage) = item
+        .get("storage")
+        .or_else(|| item.get("work_dir"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        let p = PathBuf::from(storage);
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    let leg_root = legacy_download_dir?;
+    if !leg_root.is_dir() {
+        return None;
+    }
+    let sanitized = crate::nzb::sanitize_filename(name);
+    for cand in [
+        leg_root.join(nzo_id),
+        leg_root.join(name),
+        leg_root.join(&sanitized),
+    ] {
+        if cand.is_dir() {
+            return Some(cand);
+        }
+    }
+    // Case-insensitive directory fallback inside legacy_download_dir
+    if let Ok(rd) = std::fs::read_dir(leg_root) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                let dname = entry.file_name().to_string_lossy().into_owned();
+                if dname.eq_ignore_ascii_case(nzo_id)
+                    || dname.eq_ignore_ascii_case(name)
+                    || dname.eq_ignore_ascii_case(&sanitized)
+                {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn locate_legacy_nzb_in_dir(job_dir: &Path) -> Option<NzbDocument> {
+    // 1. Check nested `__ADMIN__` subdirectory first (standard legacy layout: `<job>/__ADMIN__/*.nzb.gz`)
+    if let Ok(rd) = std::fs::read_dir(job_dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir()
+                && entry
+                    .file_name()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case("__admin__")
+            {
+                if let Some(doc) = find_and_parse_nzb_in_flat_dir(&p) {
+                    return Some(doc);
+                }
+            }
+        }
+    }
+    // 2. Fallback to top-level `.nzb.gz` or `.nzb` directly in `<job_dir>`
+    find_and_parse_nzb_in_flat_dir(job_dir)
+}
+
+fn find_and_parse_nzb_in_flat_dir(dir: &Path) -> Option<NzbDocument> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let rd = std::fs::read_dir(dir).ok()?;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_file() {
+            let lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if lower.ends_with(".nzb.gz") || lower.ends_with(".nzb") {
+                candidates.push(p);
+            }
+        }
+    }
+    candidates.sort();
+    for p in candidates {
+        let lower = p
+            .file_name()
+            .map(|s| s.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        let raw = match std::fs::read(&p) {
+            Ok(b) => b,
+            Err(_) => continue,
+        };
+        let xml_bytes = if lower.ends_with(".nzb.gz") {
+            use std::io::Read;
+            let mut gz = flate2::read::GzDecoder::new(raw.as_slice());
+            let mut out = Vec::new();
+            if gz.read_to_end(&mut out).is_err() {
+                continue;
+            }
+            out
+        } else {
+            raw
+        };
+        if let Ok(rep) = parse_nzb(&xml_bytes, true) {
+            if !rep.document.files.is_empty() {
+                return Some(rep.document);
+            }
+        }
+    }
+    None
 }
 
 fn parse_rss_action_token(tok: &str) -> Option<RssFilterAction> {

@@ -1969,6 +1969,11 @@ impl NzbEngine {
             .filter(|f| !f.deleted && !f.is_par2_recovery)
             .cloned()
             .collect();
+        if ordered_files.is_empty() {
+            return Ok(DownloadPhaseOutcome::Failed(
+                "Job contains no downloadable files (missing or empty NZB)".into(),
+            ));
+        }
         ordered_files.sort_by_key(|f| (!f.is_par2, f.file_index));
 
         let mut streaming_par2 = StreamingPar2Verifier::default();
