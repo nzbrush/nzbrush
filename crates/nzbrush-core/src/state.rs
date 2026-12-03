@@ -251,7 +251,6 @@ pub struct RssItemRecord {
     pub nzo_id: Option<String>,
 }
 
-/// SQLite-backed durable state store.
 /// Application warning entry stored for API inspection.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WarningEntry {
@@ -260,7 +259,7 @@ pub struct WarningEntry {
     pub time: i64,
 }
 
-/// Persistent SQLite state store.
+/// SQLite-backed durable state store.
 pub struct StateStore {
     db_path: PathBuf,
     conn: Mutex<Connection>,

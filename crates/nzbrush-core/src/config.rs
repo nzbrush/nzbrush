@@ -363,6 +363,83 @@ pub struct IndexerConfig {
     pub categories: Vec<String>,
 }
 
+/// Mask placeholder returned by API endpoints instead of plaintext secrets.
+pub const SECRET_MASK: &str = "**********";
+
+/// Return `SECRET_MASK` when a secret is non-empty, or `""` when unset.
+pub fn mask_secret(val: &str) -> &'static str {
+    if val.is_empty() {
+        ""
+    } else {
+        SECRET_MASK
+    }
+}
+
+/// Mask userinfo credentials and sensitive query parameters in a URL for safe API display.
+pub fn redact_url_secrets(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let Some(scheme_pos) = raw.find("://") else {
+        return SECRET_MASK.to_string();
+    };
+    let after_scheme = scheme_pos + 3;
+    let mut out = String::with_capacity(raw.len());
+    out.push_str(&raw[..after_scheme]);
+    let rest = &raw[after_scheme..];
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let tail = &rest[authority_end..];
+    if let Some(at_pos) = authority.rfind('@') {
+        let userinfo = &authority[..at_pos];
+        if let Some(colon) = userinfo.find(':') {
+            out.push_str(&userinfo[..colon + 1]);
+            out.push_str(SECRET_MASK);
+        } else {
+            out.push_str(SECRET_MASK);
+        }
+        out.push('@');
+        out.push_str(&authority[at_pos + 1..]);
+    } else {
+        out.push_str(authority);
+    }
+    if let Some(q_pos) = tail.find('?') {
+        out.push_str(&tail[..q_pos + 1]);
+        let query_and_frag = &tail[q_pos + 1..];
+        let (query, frag) = match query_and_frag.find('#') {
+            Some(f) => (&query_and_frag[..f], &query_and_frag[f..]),
+            None => (query_and_frag, ""),
+        };
+        for (idx, pair) in query.split('&').enumerate() {
+            if idx > 0 {
+                out.push('&');
+            }
+            if let Some((k, v)) = pair.split_once('=') {
+                let kl = k.to_ascii_lowercase();
+                if !v.is_empty()
+                    && (kl.contains("token")
+                        || kl.contains("key")
+                        || kl.contains("secret")
+                        || kl.contains("pass")
+                        || kl.contains("auth"))
+                {
+                    out.push_str(k);
+                    out.push('=');
+                    out.push_str(SECRET_MASK);
+                } else {
+                    out.push_str(pair);
+                }
+            } else {
+                out.push_str(pair);
+            }
+        }
+        out.push_str(frag);
+    } else {
+        out.push_str(tail);
+    }
+    out
+}
+
 /// Notification event types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -695,6 +772,9 @@ pub struct Config {
     pub indexers: Vec<IndexerConfig>,
     #[serde(default)]
     pub notifications: Vec<NotificationChannel>,
+    /// Extra parameters passed to notification scripts via `<PREFIX>NOTIFICATION_PARAMETERS`.
+    #[serde(default)]
+    pub nscript_parameters: String,
     #[serde(default)]
     pub schedules: Vec<ScheduleItem>,
 }
@@ -780,6 +860,7 @@ impl Config {
             rss_feeds: Vec::new(),
             indexers: Vec::new(),
             notifications: Vec::new(),
+            nscript_parameters: String::new(),
             schedules: Vec::new(),
         }
     }
