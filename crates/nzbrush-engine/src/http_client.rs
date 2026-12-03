@@ -207,13 +207,26 @@ fn is_env_no_proxy(target_host: &str, target_port: Option<u16>, entries: &[Strin
     false
 }
 
+/// Maximum allowed response body size when fetching an NZB URL (256 MiB, matching `MAX_NZB_BYTES`).
+pub const MAX_FETCH_NZB_BYTES: usize = 256 * 1024 * 1024;
+
 /// Fetch an NZB from a URL with incremental backoff retries, gzip decoding,
-/// and `X-DNZB-*` header extraction.
+/// bounded streaming response reading, and `X-DNZB-*` header extraction.
 pub async fn fetch_nzb_url(
     url: &str,
     proxy: &ProxyConfig,
     max_attempts: usize,
     base_backoff_ms: u64,
+) -> Result<FetchedNzb> {
+    fetch_nzb_url_with_limit(url, proxy, max_attempts, base_backoff_ms, MAX_FETCH_NZB_BYTES).await
+}
+
+async fn fetch_nzb_url_with_limit(
+    url: &str,
+    proxy: &ProxyConfig,
+    max_attempts: usize,
+    base_backoff_ms: u64,
+    max_bytes: usize,
 ) -> Result<FetchedNzb> {
     let safe_url = redact_url_secrets(url);
     let client = build_http_client(proxy, url, 30)?;
@@ -222,9 +235,17 @@ pub async fn fetch_nzb_url(
 
     for attempt in 1..=max_attempts {
         match client.get(url).send().await {
-            Ok(resp) => {
+            Ok(mut resp) => {
                 let status = resp.status();
                 if status.is_success() {
+                    if resp
+                        .content_length()
+                        .is_some_and(|cl| cl > max_bytes as u64)
+                    {
+                        return Err(NzbError::Parse(format!(
+                            "URL response from {safe_url} exceeds maximum allowed size ({max_bytes} bytes)"
+                        )));
+                    }
                     let headers = resp.headers().clone();
                     let dnzb_name = header_str(&headers, "x-dnzb-name");
                     let dnzb_category = header_str(&headers, "x-dnzb-category");
@@ -236,16 +257,24 @@ pub async fn fetch_nzb_url(
                             .and_then(|u| u.path_segments()?.next_back().map(String::from))
                             .filter(|s| !s.is_empty())
                     });
-                    let bytes = resp
-                        .bytes()
-                        .await
-                        .map_err(|e| {
-                            let clean = sanitize_reqwest_error(e, url, &safe_url);
-                            NzbError::Storage(format!(
-                                "Failed reading NZB body from {safe_url}: {clean}"
-                            ))
-                        })?
-                        .to_vec();
+                    let initial_cap = resp
+                        .content_length()
+                        .map(|cl| (cl as usize).min(max_bytes).min(1024 * 1024))
+                        .unwrap_or(0);
+                    let mut bytes = Vec::with_capacity(initial_cap);
+                    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+                        let clean = sanitize_reqwest_error(e, url, &safe_url);
+                        NzbError::Storage(format!(
+                            "Failed reading NZB body from {safe_url}: {clean}"
+                        ))
+                    })? {
+                        if bytes.len().saturating_add(chunk.len()) > max_bytes {
+                            return Err(NzbError::Parse(format!(
+                                "URL response from {safe_url} exceeds maximum allowed size ({max_bytes} bytes)"
+                            )));
+                        }
+                        bytes.extend_from_slice(&chunk);
+                    }
                     return Ok(FetchedNzb {
                         bytes,
                         filename,
@@ -413,6 +442,141 @@ mod tests {
         assert!(
             !err2.contains("TokSecret456"),
             "token query param must not leak in fetch_nzb_url error: {err2}"
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_nzb_url_rejects_oversized_content_length_without_retry() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut req_buf = [0u8; 1024];
+                    let _ = sock.read(&mut req_buf).await;
+                    let declared = (MAX_FETCH_NZB_BYTES as u64) + 1024;
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {declared}\r\nContent-Type: application/x-nzb\r\n\r\n"
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.flush().await;
+                    // Hold open briefly without sending a giant body; client must reject on headers alone.
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                });
+            }
+        });
+
+        let proxy = ProxyConfig {
+            no_proxy: vec!["127.0.0.1".into()],
+            ..Default::default()
+        };
+        let url = format!("http://127.0.0.1:{port}/huge.nzb?apikey=OversizeSecret1");
+        let t0 = std::time::Instant::now();
+        let err = fetch_nzb_url(&url, &proxy, 3, 200).await.unwrap_err();
+        let elapsed = t0.elapsed();
+        srv.abort();
+
+        assert!(
+            matches!(err, NzbError::Parse(_)),
+            "oversized Content-Length must fail with NzbError::Parse, got: {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("exceeds maximum allowed size"), "unexpected error: {msg}");
+        assert!(!msg.contains("OversizeSecret1"), "secret leaked in error: {msg}");
+        assert!(msg.contains("apikey=**********"), "secret should be redacted: {msg}");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "oversized response must not be retried"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "oversized Content-Length must abort immediately without waiting for body; elapsed={elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_nzb_url_aborts_streaming_body_exceeding_limit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let chunks_sent = Arc::new(AtomicUsize::new(0));
+        let chunks_srv = Arc::clone(&chunks_sent);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let chunks_srv = Arc::clone(&chunks_srv);
+                tokio::spawn(async move {
+                    let mut req_buf = [0u8; 1024];
+                    let _ = sock.read(&mut req_buf).await;
+                    let hdr = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+                    if sock.write_all(hdr.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    // Stream 512-byte chunks indefinitely until client aborts.
+                    let payload = vec![b'A'; 512];
+                    let mut frame = format!("{:x}\r\n", payload.len()).into_bytes();
+                    frame.extend_from_slice(&payload);
+                    frame.extend_from_slice(b"\r\n");
+                    for _ in 0..10_000 {
+                        if sock.write_all(&frame).await.is_err() {
+                            break;
+                        }
+                        chunks_srv.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                });
+            }
+        });
+
+        let proxy = ProxyConfig {
+            no_proxy: vec!["127.0.0.1".into()],
+            ..Default::default()
+        };
+        let url = format!("http://127.0.0.1:{port}/stream.nzb?apikey=StreamSecret99");
+        let err = fetch_nzb_url_with_limit(&url, &proxy, 3, 50, 1024)
+            .await
+            .unwrap_err();
+        srv.abort();
+
+        assert!(
+            matches!(err, NzbError::Parse(_)),
+            "oversized streamed body must fail with NzbError::Parse, got: {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("exceeds maximum allowed size"), "unexpected error: {msg}");
+        assert!(!msg.contains("StreamSecret99"), "secret leaked in error: {msg}");
+        assert!(msg.contains("apikey=**********"), "secret should be redacted: {msg}");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "oversized streamed response must not be retried"
+        );
+        assert!(
+            chunks_sent.load(Ordering::SeqCst) < 200,
+            "client must abort streaming early rather than buffering unbounded bytes"
         );
     }
 }
