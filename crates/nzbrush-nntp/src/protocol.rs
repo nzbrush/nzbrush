@@ -1,4 +1,3 @@
-use bytes::{Buf, BytesMut};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
@@ -6,6 +5,10 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 pub const MAX_LINE_BYTES: usize = 64 * 1024;
 /// Maximum single NNTP article body size (64 MiB) to bound memory.
 pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+/// Default socket read buffer size per NNTP connection (256 KiB) to minimize read syscalls.
+pub const DEFAULT_READ_BUF_CAPACITY: usize = 256 * 1024;
+/// Default pre-allocated capacity for multiline article bodies (~780 KiB covers typical binary segments).
+pub const DEFAULT_BODY_CAPACITY: usize = 780 * 1024;
 
 #[derive(Debug, Error, Clone)]
 pub enum NntpError {
@@ -15,6 +18,8 @@ pub enum NntpError {
     AuthFailed(String),
     #[error("Server quota or limit exceeded: {0}")]
     QuotaExceeded(String),
+    #[error("Service temporarily unavailable: {0}")]
+    ServiceUnavailable(String),
     #[error("TLS/Certificate error: {0}")]
     Tls(String),
     #[error("Proxy error: {0}")]
@@ -29,12 +34,71 @@ pub enum NntpError {
     Protocol(String),
 }
 
+impl NntpError {
+    /// Returns `true` if this error is a transient transport or server condition where
+    /// dropping the current connection, reconnecting, and retrying unconfirmed in-flight
+    /// articles is appropriate.
+    pub fn is_transient_reconnectable(&self) -> bool {
+        matches!(
+            self,
+            Self::ConnectionClosed | Self::Timeout | Self::ServiceUnavailable(_)
+        )
+    }
+
+    /// Returns `true` if this error invalidates the current connection (it must be dropped
+    /// rather than returned to the idle pool, and any remaining in-flight pipeline slots on
+    /// that connection cannot be trusted).
+    pub fn breaks_connection(&self) -> bool {
+        matches!(
+            self,
+            Self::ConnectionClosed
+                | Self::Timeout
+                | Self::ServiceUnavailable(_)
+                | Self::QuotaExceeded(_)
+                | Self::AuthFailed(_)
+                | Self::Tls(_)
+                | Self::Proxy(_)
+                | Self::ConnectFailed(_)
+        )
+    }
+}
+
+pub(crate) fn map_io_error(err: std::io::Error) -> NntpError {
+    if err.kind() == std::io::ErrorKind::TimedOut {
+        NntpError::Timeout
+    } else {
+        NntpError::ConnectionClosed
+    }
+}
+
 pub type NntpResult<T> = std::result::Result<T, NntpError>;
 
 #[derive(Debug, Clone)]
 pub struct StatusLine {
     pub code: u16,
     pub message: String,
+}
+
+fn has_quota_keyword(lower: &str) -> bool {
+    lower.contains("quota")
+        || lower.contains("limit")
+        || lower.contains("exceed")
+        || lower.contains("bandwidth")
+        || lower.contains("transfer")
+}
+
+fn has_auth_keyword(lower: &str) -> bool {
+    lower.contains("auth")
+        || lower.contains("login")
+        || lower.contains("password")
+        || lower.contains("user")
+        || lower.contains("access")
+        || lower.contains("denied")
+        || lower.contains("permission")
+        || lower.contains("credential")
+        || lower.contains("rejected")
+        || lower.contains("account")
+        || lower.contains("invalid")
 }
 
 impl StatusLine {
@@ -53,21 +117,21 @@ impl StatusLine {
         Ok(Self { code, message })
     }
 
+    /// Classify a non-success NNTP status line returned during general commands (greeting,
+    /// `BODY`, `GROUP`, `STAT`, etc.).
     pub fn classify_error(&self) -> NntpError {
         let lower = self.message.to_ascii_lowercase();
         match self.code {
             430 => NntpError::ArticleNotFound,
             481 | 482 => NntpError::AuthFailed(format!("{} {}", self.code, self.message)),
+            503 => NntpError::ServiceUnavailable(format!("{} {}", self.code, self.message)),
             502 => {
-                if lower.contains("quota")
-                    || lower.contains("limit")
-                    || lower.contains("exceed")
-                    || lower.contains("bandwidth")
-                    || lower.contains("transfer")
-                {
+                if has_quota_keyword(&lower) {
                     NntpError::QuotaExceeded(format!("{} {}", self.code, self.message))
-                } else {
+                } else if has_auth_keyword(&lower) {
                     NntpError::AuthFailed(format!("{} {}", self.code, self.message))
+                } else {
+                    NntpError::ServiceUnavailable(format!("{} {}", self.code, self.message))
                 }
             }
             400 => {
@@ -80,12 +144,42 @@ impl StatusLine {
             _ => NntpError::Protocol(format!("{} {}", self.code, self.message)),
         }
     }
+
+    /// Classify a non-success NNTP status line returned specifically during `AUTHINFO`
+    /// authentication, where `502` without quota wording indicates an authentication failure.
+    pub fn classify_auth_error(&self) -> NntpError {
+        if self.code == 502 {
+            let lower = self.message.to_ascii_lowercase();
+            if has_quota_keyword(&lower) {
+                NntpError::QuotaExceeded(format!("{} {}", self.code, self.message))
+            } else {
+                NntpError::AuthFailed(format!("{} {}", self.code, self.message))
+            }
+        } else {
+            self.classify_error()
+        }
+    }
 }
 
-/// Streaming NNTP line & RFC 3977 multiline reader resilient to arbitrary TCP chunking.
-/// Handles split `\r\n`, split `\r\n.\r\n`, and leading dot-unstuffing (`..` -> `.`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BodyScanState {
+    /// At byte 0 of the body or immediately after `\n`.
+    LineStart,
+    /// Just consumed a leading `.` at `LineStart`.
+    AfterDot,
+    /// Just consumed `.\r` at `LineStart`.
+    AfterDotCr,
+    /// Inside a line (preceding byte was NOT `\n`).
+    InLine,
+}
+
+/// High-throughput buffered NNTP line & RFC 3977 multiline reader resilient to arbitrary TCP chunking.
+/// Uses a reusable 256 KiB read buffer and bulk-copy dot-unstuffing across chunk boundaries.
 pub struct NntpStreamReader {
-    buf: BytesMut,
+    buf: Vec<u8>,
+    pos: usize,
+    filled: usize,
+    bytes_consumed: u64,
 }
 
 impl Default for NntpStreamReader {
@@ -96,70 +190,268 @@ impl Default for NntpStreamReader {
 
 impl NntpStreamReader {
     pub fn new() -> Self {
+        Self::with_capacity(DEFAULT_READ_BUF_CAPACITY)
+    }
+
+    pub fn with_capacity(capacity: usize) -> Self {
         Self {
-            buf: BytesMut::with_capacity(64 * 1024),
+            buf: vec![0u8; capacity.max(64)],
+            pos: 0,
+            filled: 0,
+            bytes_consumed: 0,
         }
     }
 
-    /// Read a single CRLF-terminated line (without trailing CRLF).
+    /// Total wire bytes consumed from the underlying reader so far.
+    #[inline]
+    pub fn bytes_consumed(&self) -> u64 {
+        self.bytes_consumed
+    }
+
+    #[inline]
+    fn consume(&mut self, amt: usize) {
+        debug_assert!(self.pos + amt <= self.filled);
+        self.pos += amt;
+        self.bytes_consumed = self.bytes_consumed.saturating_add(amt as u64);
+        if self.pos == self.filled {
+            self.pos = 0;
+            self.filled = 0;
+        }
+    }
+
+    async fn fill_more<R: AsyncRead + Unpin>(&mut self, reader: &mut R) -> NntpResult<usize> {
+        if self.pos == self.filled {
+            self.pos = 0;
+            self.filled = 0;
+        } else if self.filled == self.buf.len() {
+            if self.pos > 0 {
+                self.buf.copy_within(self.pos..self.filled, 0);
+                self.filled -= self.pos;
+                self.pos = 0;
+            } else {
+                let max_grow = MAX_LINE_BYTES + 2;
+                if self.buf.len() < max_grow {
+                    let new_len = (self.buf.len() * 2).min(max_grow);
+                    self.buf.resize(new_len, 0);
+                } else {
+                    return Err(NntpError::Protocol(format!(
+                        "NNTP line exceeded {MAX_LINE_BYTES} bytes without CRLF"
+                    )));
+                }
+            }
+        }
+
+        let n = reader
+            .read(&mut self.buf[self.filled..])
+            .await
+            .map_err(map_io_error)?;
+        if n == 0 {
+            return Err(NntpError::ConnectionClosed);
+        }
+        self.filled += n;
+        Ok(n)
+    }
+
+    /// Read a single CRLF-terminated (or bare-LF fallback) line without trailing line ending.
     pub async fn read_line<R: AsyncRead + Unpin>(&mut self, reader: &mut R) -> NntpResult<Vec<u8>> {
+        let mut searched = 0usize;
         loop {
-            if let Some(crlf_pos) = find_crlf(&self.buf) {
-                let line = self.buf.split_to(crlf_pos).to_vec();
-                self.buf.advance(2); // consume \r\n
+            let avail = &self.buf[self.pos..self.filled];
+            if let Some(rel_lf) = find_byte(&avail[searched..], b'\n') {
+                let lf_pos = searched + rel_lf;
+                let line_end = if lf_pos > 0 && avail[lf_pos - 1] == b'\r' {
+                    lf_pos - 1
+                } else {
+                    lf_pos
+                };
+                if line_end > MAX_LINE_BYTES {
+                    return Err(NntpError::Protocol(format!(
+                        "NNTP line exceeded {MAX_LINE_BYTES} bytes without CRLF"
+                    )));
+                }
+                let line = avail[..line_end].to_vec();
+                self.consume(lf_pos + 1);
                 return Ok(line);
             }
-            if self.buf.len() > MAX_LINE_BYTES {
+            searched = avail.len();
+            if searched > MAX_LINE_BYTES {
                 return Err(NntpError::Protocol(format!(
                     "NNTP line exceeded {MAX_LINE_BYTES} bytes without CRLF"
                 )));
             }
-            let n = reader
-                .read_buf(&mut self.buf)
-                .await
-                .map_err(|_| NntpError::ConnectionClosed)?;
-            if n == 0 {
-                return Err(NntpError::ConnectionClosed);
-            }
+            self.fill_more(reader).await?;
         }
     }
 
-    /// Read a single NNTP status line (`NNN message\r\n`).
+    /// Read a single NNTP status line (`NNN message\r\n`) without intermediate byte-vec allocation.
     pub async fn read_status<R: AsyncRead + Unpin>(
         &mut self,
         reader: &mut R,
     ) -> NntpResult<StatusLine> {
-        let line = self.read_line(reader).await?;
-        StatusLine::parse(&line)
+        let mut searched = 0usize;
+        loop {
+            let avail = &self.buf[self.pos..self.filled];
+            if let Some(rel_lf) = find_byte(&avail[searched..], b'\n') {
+                let lf_pos = searched + rel_lf;
+                let line_end = if lf_pos > 0 && avail[lf_pos - 1] == b'\r' {
+                    lf_pos - 1
+                } else {
+                    lf_pos
+                };
+                if line_end > MAX_LINE_BYTES {
+                    return Err(NntpError::Protocol(format!(
+                        "NNTP line exceeded {MAX_LINE_BYTES} bytes without CRLF"
+                    )));
+                }
+                let status = StatusLine::parse(&avail[..line_end]);
+                self.consume(lf_pos + 1);
+                return status;
+            }
+            searched = avail.len();
+            if searched > MAX_LINE_BYTES {
+                return Err(NntpError::Protocol(format!(
+                    "NNTP line exceeded {MAX_LINE_BYTES} bytes without CRLF"
+                )));
+            }
+            self.fill_more(reader).await?;
+        }
     }
 
-    /// Read an RFC 3977 dot-stuffed multiline response body until the terminating `.\r\n` line.
-    /// Returns the complete unstuffed body (with `\r\n` preserved between lines).
-    /// If EOF occurs before the terminating `.\r\n`, returns `Err(NntpError::ConnectionClosed)` and
-    /// discards partial data so partial bodies NEVER enter the verified set.
+    /// Read an RFC 3977 dot-stuffed multiline response body until the terminating `.\r\n` (or `.\n` fallback).
+    /// Returns the complete unstuffed body (with original line endings preserved).
+    /// If EOF occurs before the terminator, returns `Err(NntpError::ConnectionClosed)` and discards partial data.
     pub async fn read_multiline_body<R: AsyncRead + Unpin>(
         &mut self,
         reader: &mut R,
     ) -> NntpResult<Vec<u8>> {
-        let mut out = Vec::with_capacity(32 * 1024);
+        self.read_multiline_body_with_hint(reader, 0).await
+    }
+
+    /// Same as `read_multiline_body`, pre-sizing the output buffer using `expected_bytes` when non-zero.
+    pub async fn read_multiline_body_with_hint<R: AsyncRead + Unpin>(
+        &mut self,
+        reader: &mut R,
+        expected_bytes: usize,
+    ) -> NntpResult<Vec<u8>> {
+        let initial_cap = if expected_bytes > 0 {
+            expected_bytes
+                .saturating_add(expected_bytes / 16)
+                .saturating_add(4096)
+                .min(MAX_BODY_BYTES)
+        } else {
+            DEFAULT_BODY_CAPACITY
+        };
+        let mut out = Vec::with_capacity(initial_cap);
+        let mut state = BodyScanState::LineStart;
+
         loop {
-            let line = self.read_line(reader).await?;
-            if line == b"." {
-                return Ok(out);
+            if self.pos == self.filled {
+                self.fill_more(reader).await?;
             }
-            // RFC 3977 §3.1.1: leading ".." is unstuffed to "."
-            let unstuffed = if line.starts_with(b"..") {
-                &line[1..]
-            } else {
-                &line[..]
-            };
-            if out.len() + unstuffed.len() + 2 > MAX_BODY_BYTES {
-                return Err(NntpError::Protocol(format!(
-                    "NNTP multiline body exceeded {MAX_BODY_BYTES} bytes"
-                )));
+
+            let avail = &self.buf[self.pos..self.filled];
+            debug_assert!(!avail.is_empty());
+
+            match state {
+                BodyScanState::LineStart => {
+                    if avail[0] == b'.' {
+                        self.consume(1);
+                        state = BodyScanState::AfterDot;
+                    } else {
+                        state = BodyScanState::InLine;
+                    }
+                }
+                BodyScanState::AfterDot => match avail[0] {
+                    b'\r' => {
+                        self.consume(1);
+                        state = BodyScanState::AfterDotCr;
+                    }
+                    b'\n' => {
+                        // Bare-LF terminator (`.\n`)
+                        self.consume(1);
+                        return Ok(out);
+                    }
+                    b'.' => {
+                        // RFC 3977 §3.1.1: leading `..` is unstuffed to single `.`
+                        if out.len() + 1 > MAX_BODY_BYTES {
+                            return Err(NntpError::Protocol(format!(
+                                "NNTP multiline body exceeded {MAX_BODY_BYTES} bytes"
+                            )));
+                        }
+                        out.push(b'.');
+                        self.consume(1);
+                        state = BodyScanState::InLine;
+                    }
+                    _ => {
+                        // Single dot followed by non-CRLF/non-dot (tolerant handling)
+                        if out.len() + 1 > MAX_BODY_BYTES {
+                            return Err(NntpError::Protocol(format!(
+                                "NNTP multiline body exceeded {MAX_BODY_BYTES} bytes"
+                            )));
+                        }
+                        out.push(b'.');
+                        state = BodyScanState::InLine;
+                    }
+                },
+                BodyScanState::AfterDotCr => {
+                    if avail[0] == b'\n' {
+                        // Standard RFC 3977 terminator (`.\r\n`)
+                        self.consume(1);
+                        return Ok(out);
+                    } else {
+                        if out.len() + 2 > MAX_BODY_BYTES {
+                            return Err(NntpError::Protocol(format!(
+                                "NNTP multiline body exceeded {MAX_BODY_BYTES} bytes"
+                            )));
+                        }
+                        out.extend_from_slice(b".\r");
+                        state = BodyScanState::InLine;
+                    }
+                }
+                BodyScanState::InLine => {
+                    // Scan for `\n.` using word-at-a-time search for `b'.'`.
+                    // Because `state == InLine`, the byte before `avail[0]` was not `\n`.
+                    let mut search_from = 1usize;
+                    let mut found_line_start_dot = None;
+
+                    while search_from < avail.len() {
+                        if let Some(rel) = find_byte(&avail[search_from..], b'.') {
+                            let dot_idx = search_from + rel;
+                            if avail[dot_idx - 1] == b'\n' {
+                                found_line_start_dot = Some(dot_idx);
+                                break;
+                            }
+                            search_from = dot_idx + 1;
+                        } else {
+                            break;
+                        }
+                    }
+
+                    if let Some(dot_idx) = found_line_start_dot {
+                        if out.len() + dot_idx > MAX_BODY_BYTES {
+                            return Err(NntpError::Protocol(format!(
+                                "NNTP multiline body exceeded {MAX_BODY_BYTES} bytes"
+                            )));
+                        }
+                        out.extend_from_slice(&avail[..dot_idx]);
+                        self.consume(dot_idx + 1);
+                        state = BodyScanState::AfterDot;
+                    } else {
+                        let len = avail.len();
+                        if out.len() + len > MAX_BODY_BYTES {
+                            return Err(NntpError::Protocol(format!(
+                                "NNTP multiline body exceeded {MAX_BODY_BYTES} bytes"
+                            )));
+                        }
+                        let ends_with_lf = avail[len - 1] == b'\n';
+                        out.extend_from_slice(avail);
+                        self.consume(len);
+                        if ends_with_lf {
+                            state = BodyScanState::LineStart;
+                        }
+                    }
+                }
             }
-            out.extend_from_slice(unstuffed);
-            out.extend_from_slice(b"\r\n");
         }
     }
 }
@@ -169,10 +461,6 @@ pub fn dot_stuff_body(raw: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(raw.len() + 64);
     for line in raw.split(|&b| b == b'\n') {
         let clean = line.strip_suffix(b"\r").unwrap_or(line);
-        // Skip empty trailing element produced when `raw` ends with `\n`
-        if clean.is_empty() && raw.ends_with(b"\n") {
-            // Only skip if this is literally the trailing slice after final \n
-        }
         if clean.starts_with(b".") {
             out.push(b'.');
         }
@@ -187,9 +475,37 @@ pub fn dot_stuff_body(raw: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Word-at-a-time (SWAR) byte search without unsafe code.
 #[inline]
-fn find_crlf(buf: &[u8]) -> Option<usize> {
-    buf.windows(2).position(|w| w == b"\r\n")
+fn find_byte(haystack: &[u8], needle: u8) -> Option<usize> {
+    let mut i = 0;
+    let len = haystack.len();
+    let broadcast = u64::from_ne_bytes([needle; 8]);
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+
+    while i + 8 <= len {
+        let word = u64::from_ne_bytes(haystack[i..i + 8].try_into().unwrap());
+        let xored = word ^ broadcast;
+        let has_zero = xored.wrapping_sub(LO) & !xored & HI;
+        if has_zero != 0 {
+            let offset = if cfg!(target_endian = "little") {
+                (has_zero.trailing_zeros() / 8) as usize
+            } else {
+                (has_zero.leading_zeros() / 8) as usize
+            };
+            return Some(i + offset);
+        }
+        i += 8;
+    }
+
+    while i < len {
+        if haystack[i] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
 }
 
 #[cfg(test)]
@@ -257,5 +573,148 @@ mod tests {
         assert_eq!(st.code, 222);
         let err = sr.read_multiline_body(&mut r).await.unwrap_err();
         assert!(matches!(err, NntpError::ConnectionClosed));
+    }
+
+    #[test]
+    fn test_status_classification_503_502_451_482() {
+        let s503 = StatusLine::parse(b"503 Server busy").unwrap().classify_error();
+        assert!(matches!(s503, NntpError::ServiceUnavailable(_)));
+        assert!(s503.is_transient_reconnectable());
+        assert!(s503.breaks_connection());
+
+        for msg in [
+            b"502 Service temporarily unavailable".as_slice(),
+            b"502 Server busy".as_slice(),
+            b"502 Too many connections".as_slice(),
+            b"502".as_slice(),
+        ] {
+            let err = StatusLine::parse(msg).unwrap().classify_error();
+            assert!(
+                matches!(err, NntpError::ServiceUnavailable(_)),
+                "expected ServiceUnavailable for {:?}, got {:?}",
+                String::from_utf8_lossy(msg),
+                err
+            );
+            assert!(err.is_transient_reconnectable());
+            assert!(err.breaks_connection());
+        }
+
+        for msg in [
+            b"502 Authentication failed".as_slice(),
+            b"502 Access denied".as_slice(),
+            b"502 Invalid password".as_slice(),
+            b"502 User account rejected".as_slice(),
+        ] {
+            let err = StatusLine::parse(msg).unwrap().classify_error();
+            assert!(matches!(err, NntpError::AuthFailed(_)));
+            assert!(!err.is_transient_reconnectable());
+            assert!(err.breaks_connection());
+        }
+
+        for msg in [
+            b"502 Download quota limit exceeded".as_slice(),
+            b"502 Bandwidth exceeded".as_slice(),
+        ] {
+            let err = StatusLine::parse(msg).unwrap().classify_error();
+            assert!(matches!(err, NntpError::QuotaExceeded(_)));
+            assert!(!err.is_transient_reconnectable());
+            assert!(err.breaks_connection());
+        }
+
+        // During AUTHINFO, generic 502 must still classify as AuthFailed
+        let auth_502 = StatusLine::parse(b"502 Generic error")
+            .unwrap()
+            .classify_auth_error();
+        assert!(matches!(auth_502, NntpError::AuthFailed(_)));
+        assert!(!auth_502.is_transient_reconnectable());
+
+        // 451 is a non-transient protocol error and does not break the connection
+        let s451 = StatusLine::parse(b"451 Internal server error")
+            .unwrap()
+            .classify_error();
+        assert!(matches!(s451, NntpError::Protocol(_)));
+        assert!(!s451.is_transient_reconnectable());
+        assert!(!s451.breaks_connection());
+
+        // 481/482 are non-transient auth errors
+        let s482 = StatusLine::parse(b"482 Out of sequence")
+            .unwrap()
+            .classify_error();
+        assert!(matches!(s482, NntpError::AuthFailed(_)));
+        assert!(!s482.is_transient_reconnectable());
+    }
+
+    #[tokio::test]
+    async fn test_multiline_edge_cases_and_buffer_boundaries() {
+        // 1. Empty body with CRLF and bare-LF terminators
+        for wire in [b".\r\n".as_slice(), b".\n".as_slice()] {
+            for chunk_sz in [1, 2, 3, 16] {
+                let mut r = ChunkedReader {
+                    data: wire,
+                    pos: 0,
+                    chunk_size: chunk_sz,
+                };
+                let mut sr = NntpStreamReader::with_capacity(64);
+                let body = sr.read_multiline_body(&mut r).await.unwrap();
+                assert!(body.is_empty());
+            }
+        }
+
+        // 2. Leading dot-stuffing on line 1, single-dot line, multi-dot line, bare LF fallback
+        let cases: &[(&[u8], &[u8])] = &[
+            (b"..first\r\n.\r\n", b".first\r\n"),
+            (b"...twodots\r\n.\r\n", b"..twodots\r\n"),
+            (b"..\r\n.\r\n", b".\r\n"),
+            (b"line1\n..dot\n.\n", b"line1\n.dot\n"),
+            (b"\r\n..afterblank\r\n.\r\n", b"\r\n.afterblank\r\n"),
+        ];
+        for &(wire, expected) in cases {
+            for chunk_sz in [1, 2, 3, 5, 64] {
+                let mut r = ChunkedReader {
+                    data: wire,
+                    pos: 0,
+                    chunk_size: chunk_sz,
+                };
+                let mut sr = NntpStreamReader::with_capacity(64);
+                let body = sr.read_multiline_body(&mut r).await.unwrap();
+                assert_eq!(body, expected, "chunk_sz={chunk_sz}");
+            }
+        }
+
+        // 3. Back-to-back pipelined responses + large body crossing 256 KiB buffer boundary with dots
+        let mut big_raw = vec![b'A'; DEFAULT_READ_BUF_CAPACITY - 10];
+        big_raw.extend_from_slice(b"\r\n.boundary_dot_line\r\n");
+        big_raw.extend_from_slice(&vec![b'B'; 4096]);
+        big_raw.extend_from_slice(b"\r\n");
+
+        let small_raw = b".line1_second_article\r\nend\r\n";
+
+        let mut wire = b"222 0 <big@test>\r\n".to_vec();
+        wire.extend_from_slice(&dot_stuff_body(&big_raw));
+        wire.extend_from_slice(b"222 0 <small@test>\r\n");
+        wire.extend_from_slice(&dot_stuff_body(small_raw));
+
+        for chunk_sz in [7, 1024, DEFAULT_READ_BUF_CAPACITY] {
+            let mut r = ChunkedReader {
+                data: &wire,
+                pos: 0,
+                chunk_size: chunk_sz,
+            };
+            let mut sr = NntpStreamReader::new();
+
+            let st1 = sr.read_status(&mut r).await.unwrap();
+            assert_eq!(st1.code, 222);
+            let b1 = sr
+                .read_multiline_body_with_hint(&mut r, big_raw.len())
+                .await
+                .unwrap();
+            assert_eq!(b1, big_raw);
+
+            let st2 = sr.read_status(&mut r).await.unwrap();
+            assert_eq!(st2.code, 222);
+            let b2 = sr.read_multiline_body(&mut r).await.unwrap();
+            assert_eq!(b2, small_raw);
+            assert_eq!(sr.bytes_consumed() as usize, wire.len());
+        }
     }
 }

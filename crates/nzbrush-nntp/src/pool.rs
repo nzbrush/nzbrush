@@ -11,7 +11,55 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::Semaphore;
+use tokio::sync::{mpsc, Notify, Semaphore};
+
+/// Brief backoff before reconnecting after a transient server error (e.g., 503 or transient 502).
+const TRANSIENT_RETRY_BACKOFF: Duration = Duration::from_millis(50);
+
+/// A single article fetch request submitted to [`ProviderPool::fetch_stream`].
+#[derive(Debug, Clone)]
+pub struct FetchWorkItem {
+    /// Caller-defined opaque identifier (e.g., segment index).
+    pub id: usize,
+    /// Bracketed NNTP Message-ID (e.g., `"<part1@example>"`).
+    pub message_id: String,
+    /// Optional size hint in bytes used to pre-size the article body buffer (`0` = default).
+    pub expected_bytes: usize,
+}
+
+/// Outcome emitted for a single article from [`ProviderPool::fetch_stream`].
+#[derive(Debug)]
+pub struct FetchWorkResult {
+    pub id: usize,
+    pub message_id: String,
+    pub provider_id: String,
+    pub outcome: NntpResult<Vec<u8>>,
+    pub wire_bytes: u64,
+}
+
+/// Options controlling a [`ProviderPool::fetch_stream`] execution.
+#[derive(Debug, Clone, Default)]
+pub struct FetchStreamOptions {
+    /// Optional NNTP newsgroup to select via `GROUP` when a provider has `send_group = true`.
+    pub group: Option<String>,
+    /// Optional post Unix timestamp (seconds) for server retention filtering.
+    pub post_date: Option<i64>,
+    /// Provider names to exclude from this fetch (e.g., after corrupt payload failover).
+    pub excluded_servers: HashSet<String>,
+    /// Optional cap on total concurrent connections spawned per priority group (`0` = use provider configs).
+    pub max_connections: usize,
+}
+
+/// Summary returned when [`ProviderPool::fetch_stream`] completes or is cancelled.
+#[derive(Debug, Default)]
+pub struct FetchStreamSummary {
+    /// Set if a `Required` server encountered an unrecoverable failure.
+    pub required_failure: Option<RequiredServerFailure>,
+    /// Provider names that hit quota limits during this stream.
+    pub quota_alerts: Vec<String>,
+    /// Unfetched work items remaining when cancellation was triggered.
+    pub cancelled_items: Vec<FetchWorkItem>,
+}
 
 /// Reason a Required server forced a global queue pause.
 #[derive(Debug, Clone)]
@@ -581,6 +629,10 @@ impl ProviderPool {
                             Ok(c) => c,
                             Err(e) => {
                                 drop(permit);
+                                if e.is_transient_reconnectable() && attempt < max_tries {
+                                    tokio::time::sleep(TRANSIENT_RETRY_BACKOFF).await;
+                                    continue;
+                                }
                                 self.record_provider_error(
                                     &provider,
                                     &e,
@@ -653,18 +705,18 @@ impl ProviderPool {
                                 Err(e) => {
                                     provider.articles_failed.fetch_add(1, Ordering::Relaxed);
                                     results[slot_idx] = Some(Err(e.clone()));
-                                    match e {
-                                        NntpError::ConnectionClosed | NntpError::Timeout => {
-                                            // Transient / mid-pipeline disconnect -> retry unconfirmed slot!
-                                            next_retry_indices.push(slot_idx);
-                                            if fatal_server_err.is_none() {
-                                                fatal_server_err = Some(e);
-                                            }
-                                        }
-                                        NntpError::QuotaExceeded(_) | NntpError::AuthFailed(_) => {
+                                    if e.is_transient_reconnectable() {
+                                        // Transient disconnect, timeout, 503, or transient 502 ->
+                                        // drop connection and retry unconfirmed slots on a fresh connection.
+                                        next_retry_indices.push(slot_idx);
+                                        if fatal_server_err.is_none() {
                                             fatal_server_err = Some(e);
                                         }
-                                        _ => {}
+                                    } else if matches!(
+                                        e,
+                                        NntpError::QuotaExceeded(_) | NntpError::AuthFailed(_)
+                                    ) {
+                                        fatal_server_err = Some(e);
                                     }
                                 }
                             }
@@ -690,7 +742,7 @@ impl ProviderPool {
                                 }
                                 break;
                             }
-                            // If all retry attempts exhausted on a Required server for timeout/disconnect
+                            // If all retry attempts exhausted on a Required server for transient failure
                             if attempt >= max_tries {
                                 self.record_provider_error(
                                     &provider,
@@ -705,6 +757,10 @@ impl ProviderPool {
                                     });
                                     break 'group_loop;
                                 }
+                            } else if !next_retry_indices.is_empty()
+                                && matches!(ferr, NntpError::ServiceUnavailable(_))
+                            {
+                                tokio::time::sleep(TRANSIENT_RETRY_BACKOFF).await;
                             }
                         }
 
@@ -726,6 +782,722 @@ impl ProviderPool {
             required_failure,
             quota_alerts,
         }
+    }
+
+    /// Return the total number of configured connections across currently available,
+    /// non-excluded providers for the given `post_date`.
+    pub fn total_available_connections(
+        &self,
+        post_date: Option<i64>,
+        excluded_servers: &HashSet<String>,
+    ) -> usize {
+        self.priority_groups(post_date)
+            .into_iter()
+            .flatten()
+            .filter_map(|p| {
+                let c = p.config.lock();
+                if excluded_servers.contains(&c.name) {
+                    None
+                } else {
+                    Some(c.connections.max(1))
+                }
+            })
+            .sum()
+    }
+
+    /// Fetch a stream of articles using true per-connection sliding-window pipelining across
+    /// priority-grouped providers.
+    ///
+    /// - Spawns up to each provider's configured `connections` workers concurrently within each
+    ///   priority group so every connection stays continuously saturated up to its `pipeline_depth`.
+    /// - Immediately emits each completed `FetchWorkResult` on `result_tx` as soon as its `222`
+    ///   body finishes, then immediately tops up that connection's in-flight pipeline before
+    ///   reading the next reply.
+    /// - On transient errors (`503`, transient `502`, `ConnectionClosed`, `Timeout`), drops the
+    ///   broken connection, re-queues the failed article and all unconfirmed in-flight articles
+    ///   from that connection up to `max_art_tries` on a fresh connection, and fails over to
+    ///   remaining providers in the same or lower priority groups if retries are exhausted (or on `430`).
+    /// - Checks `cancel` before sending any new `BODY` command; when `cancel` becomes `true`,
+    ///   stops issuing new commands immediately and returns unfetched items in
+    ///   [`FetchStreamSummary::cancelled_items`].
+    pub async fn fetch_stream(
+        self: &Arc<Self>,
+        items: Vec<FetchWorkItem>,
+        options: FetchStreamOptions,
+        result_tx: mpsc::Sender<FetchWorkResult>,
+        cancel: Arc<AtomicBool>,
+    ) -> FetchStreamSummary {
+        let mut summary = FetchStreamSummary::default();
+        if items.is_empty() {
+            return summary;
+        }
+        if cancel.load(Ordering::Acquire) {
+            summary.cancelled_items = items;
+            return summary;
+        }
+
+        let prio_groups: Vec<Vec<Arc<ProviderRuntime>>> = self
+            .priority_groups(options.post_date)
+            .into_iter()
+            .map(|grp| {
+                grp.into_iter()
+                    .filter(|p| !options.excluded_servers.contains(&p.config.lock().name))
+                    .collect::<Vec<_>>()
+            })
+            .filter(|grp| !grp.is_empty())
+            .collect();
+
+        if prio_groups.is_empty() {
+            let err = NntpError::ConnectFailed("No enabled/available NNTP servers".into());
+            for item in items {
+                let _ = result_tx
+                    .send(FetchWorkResult {
+                        id: item.id,
+                        message_id: item.message_id,
+                        provider_id: String::new(),
+                        outcome: Err(err.clone()),
+                        wire_bytes: 0,
+                    })
+                    .await;
+            }
+            return summary;
+        }
+
+        let max_tries = self.max_art_tries.load(Ordering::Relaxed).max(1);
+        let internal_stop = Arc::new(AtomicBool::new(false));
+        let stop_notify = Arc::new(Notify::new());
+
+        // Single lightweight watcher converts external `AtomicBool` cancellation into a `Notify`
+        // wakeup for any connection currently blocked on a slow or held socket.
+        let watcher_cancel = cancel.clone();
+        let watcher_internal = internal_stop.clone();
+        let watcher_notify = stop_notify.clone();
+        let watcher = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(2));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                if is_stopped(&watcher_cancel, &watcher_internal) {
+                    watcher_notify.notify_waiters();
+                    break;
+                }
+            }
+        });
+
+        // Track remaining items across priority groups along with their last observed error.
+        let mut remaining: Vec<(FetchWorkItem, Option<(String, NntpError)>)> =
+            items.into_iter().map(|item| (item, None)).collect();
+
+        for prio_group in prio_groups {
+            if remaining.is_empty() || is_stopped(&cancel, &internal_stop) {
+                break;
+            }
+
+            let num_providers = prio_group.len();
+            let queue: VecDeque<QueuedItem> = remaining
+                .drain(..)
+                .map(|(item, last_error)| QueuedItem {
+                    item,
+                    attempts_by_provider: vec![0; num_providers],
+                    done_providers: vec![false; num_providers],
+                    last_error,
+                })
+                .collect();
+
+            let work_count = queue.len();
+            let shared = Arc::new(Mutex::new(GroupQueueState {
+                queue,
+                in_flight_total: 0,
+                alive_providers: vec![true; num_providers],
+                fallthrough: Vec::new(),
+                cancelled_out: Vec::new(),
+                required_failure: None,
+                quota_alerts: Vec::new(),
+            }));
+            let work_notify = Arc::new(Notify::new());
+
+            let mut handles = Vec::new();
+            let mut spawned_total = 0usize;
+            for (p_idx, provider) in prio_group.into_iter().enumerate() {
+                let mut conns = provider.config.lock().connections.max(1).min(work_count);
+                if options.max_connections > 0 {
+                    let budget = options.max_connections.saturating_sub(spawned_total);
+                    if budget == 0 {
+                        break;
+                    }
+                    conns = conns.min(budget);
+                }
+                spawned_total += conns;
+
+                for _ in 0..conns {
+                    let pool = Arc::clone(self);
+                    let provider = Arc::clone(&provider);
+                    let shared = Arc::clone(&shared);
+                    let work_notify = Arc::clone(&work_notify);
+                    let result_tx = result_tx.clone();
+                    let cancel = Arc::clone(&cancel);
+                    let internal_stop = Arc::clone(&internal_stop);
+                    let stop_notify = Arc::clone(&stop_notify);
+                    let group = options.group.clone();
+                    handles.push(tokio::spawn(async move {
+                        pool.run_stream_worker(
+                            provider,
+                            p_idx,
+                            max_tries,
+                            group,
+                            shared,
+                            work_notify,
+                            result_tx,
+                            cancel,
+                            internal_stop,
+                            stop_notify,
+                        )
+                        .await;
+                    }));
+                }
+            }
+
+            for h in handles {
+                let _ = h.await;
+            }
+
+            let mut st = shared.lock();
+            for qa in st.quota_alerts.drain(..) {
+                if !summary.quota_alerts.contains(&qa) {
+                    summary.quota_alerts.push(qa);
+                }
+            }
+            if let Some(rf) = st.required_failure.take() {
+                summary.required_failure = Some(rf);
+                internal_stop.store(true, Ordering::Release);
+            }
+
+            if is_stopped(&cancel, &internal_stop) {
+                summary.cancelled_items.append(&mut st.cancelled_out);
+                summary
+                    .cancelled_items
+                    .extend(st.queue.drain(..).map(|q| q.item));
+                summary
+                    .cancelled_items
+                    .extend(st.fallthrough.drain(..).map(|q| q.item));
+                break;
+            }
+
+            remaining = st
+                .fallthrough
+                .drain(..)
+                .map(|q| (q.item, q.last_error))
+                .collect();
+        }
+
+        watcher.abort();
+
+        if is_stopped(&cancel, &internal_stop) {
+            summary
+                .cancelled_items
+                .extend(remaining.into_iter().map(|(item, _)| item));
+            return summary;
+        }
+
+        // Any items that failed across every available priority group emit their final error.
+        for (item, last_err) in remaining {
+            let (provider_id, err) =
+                last_err.unwrap_or_else(|| (String::new(), NntpError::ArticleNotFound));
+            let _ = result_tx
+                .send(FetchWorkResult {
+                    id: item.id,
+                    message_id: item.message_id,
+                    provider_id,
+                    outcome: Err(err),
+                    wire_bytes: 0,
+                })
+                .await;
+        }
+
+        summary
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_stream_worker(
+        &self,
+        provider: Arc<ProviderRuntime>,
+        p_idx: usize,
+        max_tries: usize,
+        group: Option<String>,
+        shared: Arc<Mutex<GroupQueueState>>,
+        work_notify: Arc<Notify>,
+        result_tx: mpsc::Sender<FetchWorkResult>,
+        cancel: Arc<AtomicBool>,
+        internal_stop: Arc<AtomicBool>,
+        stop_notify: Arc<Notify>,
+    ) {
+        let permit = tokio::select! {
+            biased;
+            _ = wait_stopped(&cancel, &internal_stop, &stop_notify) => return,
+            p = provider.permits.clone().acquire_owned() => match p {
+                Ok(permit) => permit,
+                Err(_) => return,
+            }
+        };
+
+        let (srv_name, is_required, is_optional, send_group) = {
+            let c = provider.config.lock();
+            (c.name.clone(), c.required, c.optional, c.send_group)
+        };
+        let depth = self.pipeline_depth_for(&provider).max(1);
+
+        let mut conn: Option<NntpConnection> = None;
+        let mut local_in_flight: VecDeque<QueuedItem> = VecDeque::with_capacity(depth);
+        let mut to_send: Vec<QueuedItem> = Vec::with_capacity(depth);
+
+        loop {
+            if is_stopped(&cancel, &internal_stop) {
+                break;
+            }
+
+            // Step 1: Fill the sliding window up to `depth`.
+            while local_in_flight.len() + to_send.len() < depth {
+                if is_stopped(&cancel, &internal_stop) {
+                    break;
+                }
+                if local_in_flight.is_empty() && to_send.is_empty() {
+                    match pop_or_wait_work(
+                        &shared,
+                        p_idx,
+                        &work_notify,
+                        &cancel,
+                        &internal_stop,
+                        &stop_notify,
+                    )
+                    .await
+                    {
+                        Some(mut q) => {
+                            q.attempts_by_provider[p_idx] += 1;
+                            if q.attempts_by_provider[p_idx] > 1 {
+                                self.total_retries.fetch_add(1, Ordering::Relaxed);
+                            }
+                            to_send.push(q);
+                        }
+                        None => break,
+                    }
+                } else {
+                    match try_pop_work(&shared, p_idx) {
+                        Some(mut q) => {
+                            q.attempts_by_provider[p_idx] += 1;
+                            if q.attempts_by_provider[p_idx] > 1 {
+                                self.total_retries.fetch_add(1, Ordering::Relaxed);
+                            }
+                            to_send.push(q);
+                        }
+                        None => break,
+                    }
+                }
+            }
+
+            if local_in_flight.is_empty() && to_send.is_empty() {
+                break;
+            }
+
+            // Step 2: Connect lazily if needed and flush all newly queued commands in one write.
+            if !to_send.is_empty() {
+                if is_stopped(&cancel, &internal_stop) {
+                    break;
+                }
+                if conn.is_none() {
+                    let connect_res = tokio::select! {
+                        biased;
+                        _ = wait_stopped(&cancel, &internal_stop, &stop_notify) => None,
+                        res = self.checkout_conn(&provider) => Some(res),
+                    };
+                    match connect_res {
+                        None => break,
+                        Some(Ok(mut c)) => {
+                            let mut group_err = None;
+                            if send_group {
+                                if let Some(ref g) = group {
+                                    if let Err(e) = c.ensure_group(g).await {
+                                        if e.breaks_connection() {
+                                            group_err = Some(e);
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(e) = group_err {
+                                provider.active_conns.fetch_sub(1, Ordering::Relaxed);
+                                let need_backoff = e.is_transient_reconnectable();
+                                let should_exit = self.handle_stream_conn_error(
+                                    &shared,
+                                    &provider,
+                                    p_idx,
+                                    &srv_name,
+                                    is_required,
+                                    is_optional,
+                                    max_tries,
+                                    e,
+                                    None,
+                                    &mut local_in_flight,
+                                    &mut to_send,
+                                    &work_notify,
+                                    &internal_stop,
+                                    &stop_notify,
+                                );
+                                if should_exit {
+                                    break;
+                                }
+                                if need_backoff {
+                                    tokio::select! {
+                                        _ = wait_stopped(&cancel, &internal_stop, &stop_notify) => break,
+                                        _ = tokio::time::sleep(TRANSIENT_RETRY_BACKOFF) => {}
+                                    }
+                                }
+                                continue;
+                            }
+                            conn = Some(c);
+                        }
+                        Some(Err(e)) => {
+                            let need_backoff = e.is_transient_reconnectable();
+                            let should_exit = self.handle_stream_conn_error(
+                                &shared,
+                                &provider,
+                                p_idx,
+                                &srv_name,
+                                is_required,
+                                is_optional,
+                                max_tries,
+                                e,
+                                None,
+                                &mut local_in_flight,
+                                &mut to_send,
+                                &work_notify,
+                                &internal_stop,
+                                &stop_notify,
+                            );
+                            if should_exit {
+                                break;
+                            }
+                            if need_backoff {
+                                tokio::select! {
+                                    _ = wait_stopped(&cancel, &internal_stop, &stop_notify) => break,
+                                    _ = tokio::time::sleep(TRANSIENT_RETRY_BACKOFF) => {}
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                }
+
+                if let Some(ref mut c) = conn {
+                    c.clear_queued_commands();
+                    for q in &to_send {
+                        c.queue_body_command(&q.item.message_id);
+                    }
+                    let flush_res = tokio::select! {
+                        biased;
+                        _ = wait_stopped(&cancel, &internal_stop, &stop_notify) => None,
+                        res = c.flush_commands() => Some(res),
+                    };
+                    match flush_res {
+                        None => {
+                            conn = None;
+                            provider.active_conns.fetch_sub(1, Ordering::Relaxed);
+                            break;
+                        }
+                        Some(Ok(())) => {
+                            local_in_flight.extend(to_send.drain(..));
+                        }
+                        Some(Err(e)) => {
+                            conn = None;
+                            provider.active_conns.fetch_sub(1, Ordering::Relaxed);
+                            let need_backoff = e.is_transient_reconnectable();
+                            let should_exit = self.handle_stream_conn_error(
+                                &shared,
+                                &provider,
+                                p_idx,
+                                &srv_name,
+                                is_required,
+                                is_optional,
+                                max_tries,
+                                e,
+                                None,
+                                &mut local_in_flight,
+                                &mut to_send,
+                                &work_notify,
+                                &internal_stop,
+                                &stop_notify,
+                            );
+                            if should_exit {
+                                break;
+                            }
+                            if need_backoff {
+                                tokio::select! {
+                                    _ = wait_stopped(&cancel, &internal_stop, &stop_notify) => break,
+                                    _ = tokio::time::sleep(TRANSIENT_RETRY_BACKOFF) => {}
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            if local_in_flight.is_empty() {
+                continue;
+            }
+
+            // Step 3: Read ONE reply from the head of the in-flight pipeline, emit immediately,
+            // then loop right back to Step 1 to top up the sliding window!
+            let expected_bytes = local_in_flight.front().unwrap().item.expected_bytes;
+            let c = conn
+                .as_mut()
+                .expect("connection must be active while commands are in flight");
+            let read_res = tokio::select! {
+                biased;
+                _ = wait_stopped(&cancel, &internal_stop, &stop_notify) => None,
+                res = c.read_body_response(expected_bytes) => Some(res),
+            };
+
+            let Some((outcome, wire_bytes, healthy)) = read_res else {
+                // Interrupted mid-read by cancellation: drop connection so stream cannot desync.
+                conn = None;
+                provider.active_conns.fetch_sub(1, Ordering::Relaxed);
+                break;
+            };
+
+            let mut current = local_in_flight.pop_front().unwrap();
+            provider.articles_tried.fetch_add(1, Ordering::Relaxed);
+
+            match outcome {
+                Ok(body) => {
+                    let blen = body.len() as u64;
+                    provider.articles_success.fetch_add(1, Ordering::Relaxed);
+                    provider.record_bytes_at(blen, Timestamp::now());
+                    provider.consecutive_failures.store(0, Ordering::Relaxed);
+                    self.total_bytes_downloaded
+                        .fetch_add(blen, Ordering::Relaxed);
+                    self.speed_meter.lock().record(blen);
+                    self.limiter.consume(blen).await;
+
+                    {
+                        let mut st = shared.lock();
+                        st.in_flight_total = st.in_flight_total.saturating_sub(1);
+                        if st.queue.is_empty() && st.in_flight_total == 0 {
+                            work_notify.notify_waiters();
+                        }
+                    }
+
+                    let work_res = FetchWorkResult {
+                        id: current.item.id,
+                        message_id: current.item.message_id,
+                        provider_id: srv_name.clone(),
+                        outcome: Ok(body),
+                        wire_bytes,
+                    };
+                    match result_tx.try_send(work_res) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(work_res)) => {
+                            let sent = tokio::select! {
+                                biased;
+                                _ = wait_stopped(&cancel, &internal_stop, &stop_notify) => false,
+                                r = result_tx.send(work_res) => r.is_ok(),
+                            };
+                            if !sent {
+                                internal_stop.store(true, Ordering::Release);
+                                stop_notify.notify_waiters();
+                                break;
+                            }
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            internal_stop.store(true, Ordering::Release);
+                            stop_notify.notify_waiters();
+                            break;
+                        }
+                    }
+                }
+                Err(NntpError::ArticleNotFound) => {
+                    provider.articles_failed.fetch_add(1, Ordering::Relaxed);
+                    provider.consecutive_failures.store(0, Ordering::Relaxed);
+                    let mut st = shared.lock();
+                    current.done_providers[p_idx] = true;
+                    current.last_error = Some((srv_name.clone(), NntpError::ArticleNotFound));
+                    st.in_flight_total = st.in_flight_total.saturating_sub(1);
+                    st.route_after_provider_done(current);
+                    work_notify.notify_waiters();
+                }
+                Err(e) if healthy => {
+                    // Non-fatal protocol error (e.g., 451): keep connection alive, do not retry on this provider.
+                    provider.articles_failed.fetch_add(1, Ordering::Relaxed);
+                    let mut st = shared.lock();
+                    current.done_providers[p_idx] = true;
+                    current.last_error = Some((srv_name.clone(), e));
+                    st.in_flight_total = st.in_flight_total.saturating_sub(1);
+                    st.route_after_provider_done(current);
+                    work_notify.notify_waiters();
+                }
+                Err(e) => {
+                    // Connection-breaking error (`503`, transient `502`, `ConnectionClosed`,
+                    // `Timeout`, `QuotaExceeded`, `AuthFailed`): drop broken connection!
+                    conn = None;
+                    provider.active_conns.fetch_sub(1, Ordering::Relaxed);
+                    provider.articles_failed.fetch_add(1, Ordering::Relaxed);
+                    let need_backoff = matches!(e, NntpError::ServiceUnavailable(_));
+                    let should_exit = self.handle_stream_conn_error(
+                        &shared,
+                        &provider,
+                        p_idx,
+                        &srv_name,
+                        is_required,
+                        is_optional,
+                        max_tries,
+                        e,
+                        Some(current),
+                        &mut local_in_flight,
+                        &mut to_send,
+                        &work_notify,
+                        &internal_stop,
+                        &stop_notify,
+                    );
+                    if should_exit {
+                        break;
+                    }
+                    if need_backoff {
+                        tokio::select! {
+                            _ = wait_stopped(&cancel, &internal_stop, &stop_notify) => break,
+                            _ = tokio::time::sleep(TRANSIENT_RETRY_BACKOFF) => {}
+                        }
+                    }
+                }
+            }
+        }
+
+        // Worker cleanup: return unconfirmed items as cancelled and preserve healthy idle connections.
+        if !local_in_flight.is_empty() || !to_send.is_empty() {
+            let mut st = shared.lock();
+            let count = local_in_flight.len() + to_send.len();
+            st.in_flight_total = st.in_flight_total.saturating_sub(count);
+            for q in local_in_flight.drain(..) {
+                st.cancelled_out.push(q.item);
+            }
+            for q in to_send.drain(..) {
+                st.cancelled_out.push(q.item);
+            }
+            work_notify.notify_waiters();
+            if conn.is_some() {
+                // Commands were still in flight on this connection; do not reuse.
+                conn = None;
+                provider.active_conns.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+
+        if let Some(c) = conn {
+            self.checkin_conn(&provider, c);
+        }
+        drop(permit);
+    }
+
+    /// Handle a connection-level error in `run_stream_worker`.
+    /// Returns `true` if this worker should exit permanently (fatal provider error or required failure).
+    #[allow(clippy::too_many_arguments)]
+    fn handle_stream_conn_error(
+        &self,
+        shared: &Mutex<GroupQueueState>,
+        provider: &ProviderRuntime,
+        p_idx: usize,
+        srv_name: &str,
+        is_required: bool,
+        is_optional: bool,
+        max_tries: usize,
+        err: NntpError,
+        failing_head: Option<QueuedItem>,
+        local_in_flight: &mut VecDeque<QueuedItem>,
+        to_send: &mut Vec<QueuedItem>,
+        work_notify: &Notify,
+        internal_stop: &AtomicBool,
+        stop_notify: &Notify,
+    ) -> bool {
+        let mut head = failing_head;
+        if head.is_none() {
+            head = local_in_flight.pop_front();
+        }
+        if head.is_none() && !to_send.is_empty() {
+            head = Some(to_send.remove(0));
+        }
+
+        let mut collateral: Vec<QueuedItem> =
+            Vec::with_capacity(local_in_flight.len() + to_send.len());
+        collateral.extend(local_in_flight.drain(..));
+        collateral.append(to_send);
+
+        let total_accounted = usize::from(head.is_some()) + collateral.len();
+        let mut st = shared.lock();
+        st.in_flight_total = st.in_flight_total.saturating_sub(total_accounted);
+
+        if err.is_transient_reconnectable() {
+            // Restore attempt counters on innocent collateral pipeline items and push them
+            // right behind `head` at the front of the queue so they are retried promptly.
+            for mut item in collateral.into_iter().rev() {
+                item.attempts_by_provider[p_idx] =
+                    item.attempts_by_provider[p_idx].saturating_sub(1);
+                st.queue.push_front(item);
+            }
+
+            let mut should_exit = false;
+            if let Some(mut h) = head {
+                if h.attempts_by_provider[p_idx] >= max_tries {
+                    h.done_providers[p_idx] = true;
+                    h.last_error = Some((srv_name.to_string(), err.clone()));
+                    st.route_after_provider_done(h);
+                    self.record_provider_error(provider, &err, is_optional, &mut st.quota_alerts);
+                    if is_required {
+                        st.required_failure = Some(RequiredServerFailure {
+                            server_name: srv_name.to_string(),
+                            reason: err.to_string(),
+                        });
+                        internal_stop.store(true, Ordering::Release);
+                        stop_notify.notify_waiters();
+                        should_exit = true;
+                    }
+                } else {
+                    h.last_error = Some((srv_name.to_string(), err));
+                    st.queue.push_front(h);
+                }
+            }
+            work_notify.notify_waiters();
+            return should_exit;
+        }
+
+        // Fatal provider-level error (AuthFailed, QuotaExceeded, Tls, ConnectFailed, Proxy):
+        self.record_provider_error(provider, &err, is_optional, &mut st.quota_alerts);
+        if is_required {
+            st.required_failure = Some(RequiredServerFailure {
+                server_name: srv_name.to_string(),
+                reason: err.to_string(),
+            });
+            if let Some(h) = head {
+                st.cancelled_out.push(h.item);
+            }
+            for item in collateral {
+                st.cancelled_out.push(item.item);
+            }
+            internal_stop.store(true, Ordering::Release);
+            stop_notify.notify_waiters();
+            work_notify.notify_waiters();
+            return true;
+        }
+
+        st.alive_providers[p_idx] = false;
+        if let Some(mut h) = head {
+            h.done_providers[p_idx] = true;
+            h.last_error = Some((srv_name.to_string(), err.clone()));
+            st.route_after_provider_done(h);
+        }
+        for mut item in collateral {
+            item.done_providers[p_idx] = true;
+            item.last_error = Some((srv_name.to_string(), err.clone()));
+            st.route_after_provider_done(item);
+        }
+        st.sweep_orphaned_items();
+        work_notify.notify_waiters();
+        true
     }
 
     async fn checkout_conn(&self, provider: &ProviderRuntime) -> NntpResult<NntpConnection> {
@@ -767,5 +1539,878 @@ impl ProviderPool {
             let cooldown = Duration::from_secs((fails as u64 * 5).min(60));
             *provider.backoff_until.lock() = Some(Instant::now() + cooldown);
         }
+    }
+}
+
+struct QueuedItem {
+    item: FetchWorkItem,
+    attempts_by_provider: Vec<usize>,
+    done_providers: Vec<bool>,
+    last_error: Option<(String, NntpError)>,
+}
+
+struct GroupQueueState {
+    queue: VecDeque<QueuedItem>,
+    in_flight_total: usize,
+    alive_providers: Vec<bool>,
+    fallthrough: Vec<QueuedItem>,
+    cancelled_out: Vec<FetchWorkItem>,
+    required_failure: Option<RequiredServerFailure>,
+    quota_alerts: Vec<String>,
+}
+
+impl GroupQueueState {
+    fn has_untried_alive_provider(&self, item: &QueuedItem) -> bool {
+        self.alive_providers
+            .iter()
+            .zip(item.done_providers.iter())
+            .any(|(&alive, &done)| alive && !done)
+    }
+
+    fn route_after_provider_done(&mut self, item: QueuedItem) {
+        if self.has_untried_alive_provider(&item) {
+            self.queue.push_back(item);
+        } else {
+            self.fallthrough.push(item);
+        }
+    }
+
+    fn sweep_orphaned_items(&mut self) {
+        let mut keep = VecDeque::with_capacity(self.queue.len());
+        while let Some(item) = self.queue.pop_front() {
+            if self.has_untried_alive_provider(&item) {
+                keep.push_back(item);
+            } else {
+                self.fallthrough.push(item);
+            }
+        }
+        self.queue = keep;
+    }
+
+    fn pop_for_provider(&mut self, p_idx: usize) -> Option<QueuedItem> {
+        if !self.alive_providers[p_idx] || self.required_failure.is_some() {
+            return None;
+        }
+        if let Some(pos) = self.queue.iter().position(|q| !q.done_providers[p_idx]) {
+            let item = self.queue.remove(pos)?;
+            self.in_flight_total += 1;
+            Some(item)
+        } else {
+            None
+        }
+    }
+}
+
+#[inline]
+fn is_stopped(cancel: &AtomicBool, internal_stop: &AtomicBool) -> bool {
+    cancel.load(Ordering::Acquire) || internal_stop.load(Ordering::Acquire)
+}
+
+async fn wait_stopped(cancel: &AtomicBool, internal_stop: &AtomicBool, stop_notify: &Notify) {
+    loop {
+        let notified = stop_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if is_stopped(cancel, internal_stop) {
+            return;
+        }
+        notified.await;
+    }
+}
+
+fn try_pop_work(shared: &Mutex<GroupQueueState>, p_idx: usize) -> Option<QueuedItem> {
+    shared.lock().pop_for_provider(p_idx)
+}
+
+async fn pop_or_wait_work(
+    shared: &Mutex<GroupQueueState>,
+    p_idx: usize,
+    work_notify: &Notify,
+    cancel: &AtomicBool,
+    internal_stop: &AtomicBool,
+    stop_notify: &Notify,
+) -> Option<QueuedItem> {
+    loop {
+        let notified = work_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        {
+            let mut st = shared.lock();
+            if is_stopped(cancel, internal_stop)
+                || st.required_failure.is_some()
+                || !st.alive_providers[p_idx]
+            {
+                return None;
+            }
+            if let Some(item) = st.pop_for_provider(p_idx) {
+                return Some(item);
+            }
+            if st.in_flight_total == 0 {
+                return None;
+            }
+        }
+
+        tokio::select! {
+            biased;
+            _ = wait_stopped(cancel, internal_stop, stop_notify) => return None,
+            _ = notified => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::dot_stuff_body;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    #[derive(Clone)]
+    enum MockAction {
+        Ok,
+        StatusOnce { code: u16, msg: String, remaining: Arc<AtomicUsize> },
+        StatusAlways { code: u16, msg: String },
+        HoldForever,
+    }
+
+    struct MockServerState {
+        bodies: HashMap<String, Vec<u8>>,
+        actions: HashMap<String, MockAction>,
+        auth_fail_502: bool,
+        proc_delay: Duration,
+        connections_accepted: AtomicUsize,
+        requests_per_id: Mutex<HashMap<String, usize>>,
+        in_flight_on_arrival: Mutex<Vec<usize>>,
+    }
+
+    impl MockServerState {
+        fn new(bodies: HashMap<String, Vec<u8>>) -> Arc<Self> {
+            Arc::new(Self {
+                bodies,
+                actions: HashMap::new(),
+                auth_fail_502: false,
+                proc_delay: Duration::ZERO,
+                connections_accepted: AtomicUsize::new(0),
+                requests_per_id: Mutex::new(HashMap::new()),
+                in_flight_on_arrival: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    async fn spawn_mock_nntp(state: Arc<MockServerState>) -> (u16, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let _ = socket.set_nodelay(true);
+                state.connections_accepted.fetch_add(1, Ordering::SeqCst);
+                let st = Arc::clone(&state);
+                tokio::spawn(async move {
+                    let (read_half, mut write_half) = socket.into_split();
+                    if write_half.write_all(b"200 Mock NNTP Ready\r\n").await.is_err() {
+                        return;
+                    }
+                    let _ = write_half.flush().await;
+
+                    // Split reader -> unbounded channel -> writer so pipelined commands are read
+                    // immediately as they arrive while responses are processed sequentially,
+                    // accurately measuring in-flight depth on arrival.
+                    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<String>();
+                    let conn_in_flight = Arc::new(AtomicUsize::new(0));
+                    let reader_in_flight = Arc::clone(&conn_in_flight);
+                    let reader_state = Arc::clone(&st);
+
+                    let reader_task = tokio::spawn(async move {
+                        let mut br = BufReader::new(read_half);
+                        let mut line = String::new();
+                        loop {
+                            line.clear();
+                            match br.read_line(&mut line).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => {
+                                    let trimmed = line.trim_end_matches(['\r', '\n']).to_string();
+                                    if trimmed.starts_with("BODY ") {
+                                        let prior =
+                                            reader_in_flight.fetch_add(1, Ordering::SeqCst);
+                                        reader_state.in_flight_on_arrival.lock().push(prior);
+                                    }
+                                    if cmd_tx.send(trimmed).is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    });
+
+                    while let Some(cmd) = cmd_rx.recv().await {
+                        if cmd.starts_with("QUIT") {
+                            let _ = write_half.write_all(b"205 Bye\r\n").await;
+                            let _ = write_half.flush().await;
+                            break;
+                        } else if cmd.starts_with("AUTHINFO USER ") {
+                            let _ = write_half.write_all(b"381 Password required\r\n").await;
+                            let _ = write_half.flush().await;
+                        } else if cmd.starts_with("AUTHINFO PASS ") {
+                            if st.auth_fail_502 {
+                                let _ = write_half
+                                    .write_all(b"502 Authentication failed\r\n")
+                                    .await;
+                                let _ = write_half.flush().await;
+                                break;
+                            } else {
+                                let _ = write_half.write_all(b"281 Ok\r\n").await;
+                                let _ = write_half.flush().await;
+                            }
+                        } else if let Some(mid) = cmd.strip_prefix("BODY ") {
+                            let mid = mid.trim().to_string();
+                            *st.requests_per_id.lock().entry(mid.clone()).or_insert(0) += 1;
+
+                            if !st.proc_delay.is_zero() {
+                                tokio::time::sleep(st.proc_delay).await;
+                            }
+
+                            let action = st
+                                .actions
+                                .get(&mid)
+                                .cloned()
+                                .unwrap_or(MockAction::Ok);
+                            match action {
+                                MockAction::HoldForever => {
+                                    // Hold without responding until peer closes socket
+                                    tokio::time::sleep(Duration::from_secs(30)).await;
+                                    break;
+                                }
+                                MockAction::StatusOnce {
+                                    code,
+                                    msg,
+                                    remaining,
+                                } => {
+                                    let should_inject = loop {
+                                        let cur = remaining.load(Ordering::SeqCst);
+                                        if cur == 0 {
+                                            break false;
+                                        }
+                                        if remaining
+                                            .compare_exchange(
+                                                cur,
+                                                cur - 1,
+                                                Ordering::SeqCst,
+                                                Ordering::SeqCst,
+                                            )
+                                            .is_ok()
+                                        {
+                                            break true;
+                                        }
+                                    };
+                                    if should_inject {
+                                        let resp = format!("{code} {msg}\r\n");
+                                        let _ = write_half.write_all(resp.as_bytes()).await;
+                                        let _ = write_half.flush().await;
+                                        conn_in_flight.fetch_sub(1, Ordering::SeqCst);
+                                        continue;
+                                    }
+                                    if let Some(body) = st.bodies.get(&mid) {
+                                        let mut resp = format!("222 0 {mid}\r\n").into_bytes();
+                                        resp.extend_from_slice(&dot_stuff_body(body));
+                                        if write_half.write_all(&resp).await.is_err() {
+                                            break;
+                                        }
+                                        let _ = write_half.flush().await;
+                                    } else {
+                                        let _ = write_half
+                                            .write_all(b"430 No such article\r\n")
+                                            .await;
+                                        let _ = write_half.flush().await;
+                                    }
+                                }
+                                MockAction::StatusAlways { code, msg } => {
+                                    let resp = format!("{code} {msg}\r\n");
+                                    if write_half.write_all(resp.as_bytes()).await.is_err() {
+                                        break;
+                                    }
+                                    let _ = write_half.flush().await;
+                                }
+                                MockAction::Ok => {
+                                    if let Some(body) = st.bodies.get(&mid) {
+                                        let mut resp = format!("222 0 {mid}\r\n").into_bytes();
+                                        resp.extend_from_slice(&dot_stuff_body(body));
+                                        if write_half.write_all(&resp).await.is_err() {
+                                            break;
+                                        }
+                                        let _ = write_half.flush().await;
+                                    } else {
+                                        if write_half
+                                            .write_all(b"430 No such article\r\n")
+                                            .await
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
+                                        let _ = write_half.flush().await;
+                                    }
+                                }
+                            }
+                            conn_in_flight.fetch_sub(1, Ordering::SeqCst);
+                        }
+                    }
+                    reader_task.abort();
+                });
+            }
+        });
+        (port, handle)
+    }
+
+    fn make_server_cfg(name: &str, port: u16, priority: u8, connections: usize, depth: usize) -> ServerConfig {
+        ServerConfig {
+            name: name.to_string(),
+            host: "127.0.0.1".to_string(),
+            port,
+            ssl: false,
+            enabled: true,
+            priority,
+            connections,
+            timeout_secs: 5,
+            articles_per_request: Some(depth),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_503_mid_pipeline_reconnects_and_retries_batch_and_stream() {
+        let mut bodies = HashMap::new();
+        let mut ids = Vec::new();
+        for i in 0..12 {
+            let mid = format!("<art{i}@test>");
+            let body = format!("=ybegin line=128 size=16 name=f.bin\r\n.body_{i}\r\n=yend\r\n")
+                .into_bytes();
+            bodies.insert(mid.clone(), body);
+            ids.push(mid);
+        }
+
+        // 1) Verify `fetch_batch` recovers cleanly from mid-pipeline 503
+        {
+            let mut st = Arc::try_unwrap(MockServerState::new(bodies.clone())).ok().unwrap();
+            st.actions.insert(
+                ids[5].clone(),
+                MockAction::StatusOnce {
+                    code: 503,
+                    msg: "Server busy".into(),
+                    remaining: Arc::new(AtomicUsize::new(1)),
+                },
+            );
+            let st = Arc::new(st);
+            let (port, srv) = spawn_mock_nntp(Arc::clone(&st)).await;
+            let pool = ProviderPool::new(
+                vec![make_server_cfg("primary", port, 0, 1, 4)],
+                ProxyConfig::default(),
+                4,
+                3,
+                0,
+                &[],
+            );
+
+            let outcome = pool.fetch_batch(&ids, None, None).await;
+            assert!(outcome.required_failure.is_none());
+            assert_eq!(outcome.results.len(), 12);
+            for (i, res) in outcome.results.iter().enumerate() {
+                let (srv_name, data) = res.as_ref().expect("all articles should succeed");
+                assert_eq!(srv_name, "primary");
+                assert_eq!(data, &bodies[&ids[i]]);
+            }
+            assert!(
+                st.connections_accepted.load(Ordering::SeqCst) >= 2,
+                "503 must drop broken connection and reconnect"
+            );
+            let reqs = st.requests_per_id.lock();
+            assert_eq!(reqs[&ids[0]], 1);
+            assert_eq!(reqs[&ids[4]], 1);
+            assert_eq!(reqs[&ids[5]], 2);
+            srv.abort();
+        }
+
+        // 2) Verify `fetch_stream` recovers cleanly from mid-pipeline 503
+        {
+            let mut st = Arc::try_unwrap(MockServerState::new(bodies.clone())).ok().unwrap();
+            st.actions.insert(
+                ids[5].clone(),
+                MockAction::StatusOnce {
+                    code: 503,
+                    msg: "Server busy".into(),
+                    remaining: Arc::new(AtomicUsize::new(1)),
+                },
+            );
+            let st = Arc::new(st);
+            let (port, srv) = spawn_mock_nntp(Arc::clone(&st)).await;
+            let pool = Arc::new(ProviderPool::new(
+                vec![make_server_cfg("primary", port, 0, 1, 4)],
+                ProxyConfig::default(),
+                4,
+                3,
+                0,
+                &[],
+            ));
+
+            let items: Vec<FetchWorkItem> = ids
+                .iter()
+                .enumerate()
+                .map(|(i, mid)| FetchWorkItem {
+                    id: i,
+                    message_id: mid.clone(),
+                    expected_bytes: bodies[mid].len(),
+                })
+                .collect();
+            let (tx, mut rx) = mpsc::channel(32);
+            let cancel = Arc::new(AtomicBool::new(false));
+            let summary = pool
+                .fetch_stream(items, FetchStreamOptions::default(), tx, cancel)
+                .await;
+            assert!(summary.required_failure.is_none());
+            assert!(summary.cancelled_items.is_empty());
+
+            let mut received = HashMap::new();
+            while let Some(r) = rx.recv().await {
+                let body = r.outcome.expect("stream article should succeed");
+                assert!(r.wire_bytes > 0);
+                received.insert(r.id, body);
+            }
+            assert_eq!(received.len(), 12);
+            for (i, mid) in ids.iter().enumerate() {
+                assert_eq!(&received[&i], &bodies[mid]);
+            }
+            assert!(st.connections_accepted.load(Ordering::SeqCst) >= 2);
+            let reqs = st.requests_per_id.lock();
+            assert_eq!(reqs[&ids[0]], 1);
+            assert_eq!(reqs[&ids[5]], 2);
+            srv.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn test_transient_502_retries_while_auth_quota_451_do_not() {
+        let mut bodies = HashMap::new();
+        let ids: Vec<String> = (0..4).map(|i| format!("<m{i}@test>")).collect();
+        for (i, mid) in ids.iter().enumerate() {
+            bodies.insert(mid.clone(), format!("payload-{i}\r\n").into_bytes());
+        }
+
+        // A. Transient 502 ("Service temporarily unavailable" & "Server busy") retries and succeeds
+        for msg in ["Service temporarily unavailable", "Server busy"] {
+            let mut st = Arc::try_unwrap(MockServerState::new(bodies.clone())).ok().unwrap();
+            st.actions.insert(
+                ids[2].clone(),
+                MockAction::StatusOnce {
+                    code: 502,
+                    msg: msg.to_string(),
+                    remaining: Arc::new(AtomicUsize::new(1)),
+                },
+            );
+            let st = Arc::new(st);
+            let (port, srv) = spawn_mock_nntp(Arc::clone(&st)).await;
+            let pool = Arc::new(ProviderPool::new(
+                vec![make_server_cfg("p", port, 0, 1, 4)],
+                ProxyConfig::default(),
+                4,
+                3,
+                0,
+                &[],
+            ));
+            let items: Vec<FetchWorkItem> = ids
+                .iter()
+                .enumerate()
+                .map(|(i, mid)| FetchWorkItem {
+                    id: i,
+                    message_id: mid.clone(),
+                    expected_bytes: 0,
+                })
+                .collect();
+            let (tx, mut rx) = mpsc::channel(16);
+            let summary = pool
+                .fetch_stream(
+                    items,
+                    FetchStreamOptions::default(),
+                    tx,
+                    Arc::new(AtomicBool::new(false)),
+                )
+                .await;
+            assert!(summary.quota_alerts.is_empty());
+            let mut ok_count = 0;
+            while let Some(r) = rx.recv().await {
+                assert!(r.outcome.is_ok(), "502 {msg} should retry and succeed");
+                ok_count += 1;
+            }
+            assert_eq!(ok_count, 4);
+            assert!(st.connections_accepted.load(Ordering::SeqCst) >= 2);
+            srv.abort();
+        }
+
+        // B. Auth 502 during AUTHINFO fails with AuthFailed (not retried)
+        {
+            let mut st = Arc::try_unwrap(MockServerState::new(bodies.clone())).ok().unwrap();
+            st.auth_fail_502 = true;
+            let st = Arc::new(st);
+            let (port, srv) = spawn_mock_nntp(Arc::clone(&st)).await;
+            let mut cfg = make_server_cfg("auth_srv", port, 0, 1, 2);
+            cfg.username = "alice".into();
+            cfg.password = "wrong".into();
+            let pool = Arc::new(ProviderPool::new(vec![cfg], ProxyConfig::default(), 2, 3, 0, &[]));
+            let items = vec![FetchWorkItem {
+                id: 0,
+                message_id: ids[0].clone(),
+                expected_bytes: 0,
+            }];
+            let (tx, mut rx) = mpsc::channel(4);
+            let _ = pool
+                .fetch_stream(
+                    items,
+                    FetchStreamOptions::default(),
+                    tx,
+                    Arc::new(AtomicBool::new(false)),
+                )
+                .await;
+            let res = rx.recv().await.unwrap();
+            assert!(matches!(res.outcome, Err(NntpError::AuthFailed(_))));
+            assert_eq!(st.connections_accepted.load(Ordering::SeqCst), 1);
+            srv.abort();
+        }
+
+        // C. Quota 502 fails with QuotaExceeded and records quota alert
+        {
+            let mut st = Arc::try_unwrap(MockServerState::new(bodies.clone())).ok().unwrap();
+            st.actions.insert(
+                ids[1].clone(),
+                MockAction::StatusAlways {
+                    code: 502,
+                    msg: "Download quota limit exceeded".into(),
+                },
+            );
+            let st = Arc::new(st);
+            let (port, srv) = spawn_mock_nntp(Arc::clone(&st)).await;
+            let pool = Arc::new(ProviderPool::new(
+                vec![make_server_cfg("quota_srv", port, 0, 1, 4)],
+                ProxyConfig::default(),
+                4,
+                3,
+                0,
+                &[],
+            ));
+            let items: Vec<FetchWorkItem> = ids
+                .iter()
+                .enumerate()
+                .map(|(i, mid)| FetchWorkItem {
+                    id: i,
+                    message_id: mid.clone(),
+                    expected_bytes: 0,
+                })
+                .collect();
+            let (tx, mut rx) = mpsc::channel(16);
+            let summary = pool
+                .fetch_stream(
+                    items,
+                    FetchStreamOptions::default(),
+                    tx,
+                    Arc::new(AtomicBool::new(false)),
+                )
+                .await;
+            assert_eq!(summary.quota_alerts, vec!["quota_srv".to_string()]);
+            let mut saw_quota = false;
+            while let Some(r) = rx.recv().await {
+                if r.id == 1 {
+                    assert!(matches!(r.outcome, Err(NntpError::QuotaExceeded(_))));
+                    saw_quota = true;
+                }
+            }
+            assert!(saw_quota);
+            srv.abort();
+        }
+
+        // D. 451 returns non-retryable Protocol error without breaking the connection
+        {
+            let mut st = Arc::try_unwrap(MockServerState::new(bodies.clone())).ok().unwrap();
+            st.actions.insert(
+                ids[2].clone(),
+                MockAction::StatusAlways {
+                    code: 451,
+                    msg: "Internal server error".into(),
+                },
+            );
+            let st = Arc::new(st);
+            let (port, srv) = spawn_mock_nntp(Arc::clone(&st)).await;
+            let pool = Arc::new(ProviderPool::new(
+                vec![make_server_cfg("p451", port, 0, 1, 4)],
+                ProxyConfig::default(),
+                4,
+                3,
+                0,
+                &[],
+            ));
+            let items: Vec<FetchWorkItem> = ids
+                .iter()
+                .enumerate()
+                .map(|(i, mid)| FetchWorkItem {
+                    id: i,
+                    message_id: mid.clone(),
+                    expected_bytes: 0,
+                })
+                .collect();
+            let (tx, mut rx) = mpsc::channel(16);
+            let _ = pool
+                .fetch_stream(
+                    items,
+                    FetchStreamOptions::default(),
+                    tx,
+                    Arc::new(AtomicBool::new(false)),
+                )
+                .await;
+            let mut outcomes = HashMap::new();
+            while let Some(r) = rx.recv().await {
+                outcomes.insert(r.id, r.outcome);
+            }
+            assert!(outcomes[&0].is_ok());
+            assert!(outcomes[&1].is_ok());
+            assert!(matches!(outcomes[&2], Err(NntpError::Protocol(_))));
+            assert!(outcomes[&3].is_ok());
+            assert_eq!(st.requests_per_id.lock()[&ids[2]], 1, "451 must not retry");
+            assert_eq!(
+                st.connections_accepted.load(Ordering::SeqCst),
+                1,
+                "451 must keep connection healthy"
+            );
+            srv.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn test_503_exhausted_retries_falls_over_to_backup_provider() {
+        let mut bodies = HashMap::new();
+        let ids: Vec<String> = (0..6).map(|i| format!("<fb{i}@test>")).collect();
+        for (i, mid) in ids.iter().enumerate() {
+            bodies.insert(mid.clone(), format!("backup-data-{i}\r\n").into_bytes());
+        }
+
+        let mut primary_st = Arc::try_unwrap(MockServerState::new(bodies.clone())).ok().unwrap();
+        primary_st.actions.insert(
+            ids[3].clone(),
+            MockAction::StatusAlways {
+                code: 503,
+                msg: "Server busy".into(),
+            },
+        );
+        let primary_st = Arc::new(primary_st);
+        let backup_st = MockServerState::new(bodies.clone());
+
+        let (p_port, p_srv) = spawn_mock_nntp(Arc::clone(&primary_st)).await;
+        let (b_port, b_srv) = spawn_mock_nntp(Arc::clone(&backup_st)).await;
+
+        let pool = Arc::new(ProviderPool::new(
+            vec![
+                make_server_cfg("primary", p_port, 0, 1, 3),
+                make_server_cfg("backup", b_port, 1, 1, 3),
+            ],
+            ProxyConfig::default(),
+            3,
+            2,
+            0,
+            &[],
+        ));
+
+        let items: Vec<FetchWorkItem> = ids
+            .iter()
+            .enumerate()
+            .map(|(i, mid)| FetchWorkItem {
+                id: i,
+                message_id: mid.clone(),
+                expected_bytes: 0,
+            })
+            .collect();
+        let (tx, mut rx) = mpsc::channel(16);
+        let _ = pool
+            .fetch_stream(
+                items,
+                FetchStreamOptions::default(),
+                tx,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await;
+
+        let mut providers = HashMap::new();
+        while let Some(r) = rx.recv().await {
+            let body = r.outcome.expect("article should succeed via failover");
+            assert_eq!(body, bodies[&ids[r.id]]);
+            providers.insert(r.id, r.provider_id);
+        }
+        assert_eq!(providers.len(), 6);
+        assert_eq!(providers[&3], "backup");
+        assert_eq!(primary_st.requests_per_id.lock()[&ids[3]], 2);
+        assert_eq!(backup_st.requests_per_id.lock()[&ids[3]], 1);
+        for i in [0, 1, 2, 4, 5] {
+            assert_eq!(providers[&i], "primary");
+        }
+
+        p_srv.abort();
+        b_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_sliding_window_keeps_depth_in_flight_continuously() {
+        let mut bodies = HashMap::new();
+        let ids: Vec<String> = (0..24).map(|i| format!("<win{i}@test>")).collect();
+        for (i, mid) in ids.iter().enumerate() {
+            bodies.insert(
+                mid.clone(),
+                format!("line1\r\n.dotline-{i}\r\n..twodot\r\n").into_bytes(),
+            );
+        }
+
+        let mut st = Arc::try_unwrap(MockServerState::new(bodies.clone())).ok().unwrap();
+        st.proc_delay = Duration::from_millis(12);
+        let st = Arc::new(st);
+        let (port, srv) = spawn_mock_nntp(Arc::clone(&st)).await;
+
+        let depth = 4;
+        let pool = Arc::new(ProviderPool::new(
+            vec![make_server_cfg("win_srv", port, 0, 1, depth)],
+            ProxyConfig::default(),
+            depth,
+            3,
+            0,
+            &[],
+        ));
+
+        let items: Vec<FetchWorkItem> = ids
+            .iter()
+            .enumerate()
+            .map(|(i, mid)| FetchWorkItem {
+                id: i,
+                message_id: mid.clone(),
+                expected_bytes: bodies[mid].len(),
+            })
+            .collect();
+        let (tx, mut rx) = mpsc::channel(32);
+        let summary = pool
+            .fetch_stream(
+                items,
+                FetchStreamOptions::default(),
+                tx,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await;
+        assert!(summary.required_failure.is_none());
+
+        let mut received = HashMap::new();
+        while let Some(r) = rx.recv().await {
+            let body = r.outcome.unwrap();
+            assert!(r.wire_bytes >= body.len() as u64);
+            received.insert(r.id, body);
+        }
+        assert_eq!(received.len(), 24);
+        for (i, mid) in ids.iter().enumerate() {
+            assert_eq!(&received[&i], &bodies[mid]);
+        }
+
+        let arrivals = st.in_flight_on_arrival.lock().clone();
+        assert_eq!(arrivals.len(), 24);
+        let zero_bucket = arrivals.iter().filter(|&&v| v == 0).count();
+        let full_window = arrivals.iter().filter(|&&v| v == depth - 1).count();
+        assert_eq!(
+            zero_bucket, 1,
+            "sliding window must never drain to 0 mid-stream; arrivals={arrivals:?}"
+        );
+        assert!(
+            full_window >= 18,
+            "expected at least 18 commands arriving with full window (depth-1=3), got {full_window}; arrivals={arrivals:?}"
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_fetch_stream_cancellation_stops_new_commands_immediately() {
+        let mut bodies = HashMap::new();
+        let ids: Vec<String> = (0..20).map(|i| format!("<can{i}@test>")).collect();
+        for (i, mid) in ids.iter().enumerate() {
+            bodies.insert(mid.clone(), format!("cancel-body-{i}\r\n").into_bytes());
+        }
+
+        let mut st = Arc::try_unwrap(MockServerState::new(bodies.clone())).ok().unwrap();
+        st.actions.insert(ids[2].clone(), MockAction::HoldForever);
+        let st = Arc::new(st);
+        let (port, srv) = spawn_mock_nntp(Arc::clone(&st)).await;
+
+        let pool = Arc::new(ProviderPool::new(
+            vec![make_server_cfg("cancel_srv", port, 0, 1, 2)],
+            ProxyConfig::default(),
+            2,
+            3,
+            0,
+            &[],
+        ));
+
+        let items: Vec<FetchWorkItem> = ids
+            .iter()
+            .enumerate()
+            .map(|(i, mid)| FetchWorkItem {
+                id: i,
+                message_id: mid.clone(),
+                expected_bytes: 0,
+            })
+            .collect();
+        let (tx, mut rx) = mpsc::channel(32);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_trigger = Arc::clone(&cancel);
+
+        let stream_task = tokio::spawn({
+            let pool = Arc::clone(&pool);
+            async move {
+                pool.fetch_stream(items, FetchStreamOptions::default(), tx, cancel)
+                    .await
+            }
+        });
+
+        let mut received_ids = HashSet::new();
+        while let Some(r) = rx.recv().await {
+            assert!(r.outcome.is_ok());
+            received_ids.insert(r.id);
+            if received_ids.len() == 2 {
+                cancel_trigger.store(true, Ordering::Release);
+                break;
+            }
+        }
+
+        let started = Instant::now();
+        let summary = tokio::time::timeout(Duration::from_secs(2), stream_task)
+            .await
+            .expect("cancellation must not hang on held article")
+            .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "cancellation should complete promptly, took {:?}",
+            started.elapsed()
+        );
+
+        // Drain any remaining buffered results
+        while let Ok(r) = rx.try_recv() {
+            if r.outcome.is_ok() {
+                received_ids.insert(r.id);
+            }
+        }
+
+        assert_eq!(received_ids.len(), 2);
+        assert!(received_ids.contains(&0));
+        assert!(received_ids.contains(&1));
+        assert_eq!(
+            received_ids.len() + summary.cancelled_items.len(),
+            20,
+            "no work items may be lost on cancellation"
+        );
+        // Server must NOT have received requests for articles far beyond the depth=2 window
+        let total_sent: usize = st.requests_per_id.lock().values().sum();
+        assert!(
+            total_sent <= 4,
+            "cancellation must stop issuing new BODY commands immediately; total_sent={total_sent}"
+        );
+        srv.abort();
     }
 }

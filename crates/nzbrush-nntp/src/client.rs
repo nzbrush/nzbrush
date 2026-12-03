@@ -1,4 +1,4 @@
-use crate::protocol::{NntpError, NntpResult, NntpStreamReader};
+use crate::protocol::{map_io_error, NntpError, NntpResult, NntpStreamReader};
 use crate::proxy::connect_tcp_with_proxy;
 use nzbrush_core::config::{ProxyConfig, ServerConfig, TlsVerifyLevel};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -59,10 +59,11 @@ impl AsyncWrite for NntpTransport {
     }
 }
 
-/// Single authenticated NNTP connection supporting pipelined `BODY` commands.
+/// Single authenticated NNTP connection supporting batched and sliding-window pipelined `BODY` commands.
 pub struct NntpConnection {
     transport: NntpTransport,
     reader: NntpStreamReader,
+    write_buf: Vec<u8>,
     timeout: Duration,
     current_group: Option<String>,
     server_name: String,
@@ -79,6 +80,7 @@ impl NntpConnection {
             timeout,
         )
         .await?;
+        let _ = tcp.set_nodelay(true);
 
         let transport = if server.ssl {
             let tls_cfg = build_tls_config(server)?;
@@ -97,6 +99,7 @@ impl NntpConnection {
         let mut conn = Self {
             transport,
             reader: NntpStreamReader::new(),
+            write_buf: Vec::with_capacity(16 * 1024),
             timeout,
             current_group: None,
             server_name: server.name.clone(),
@@ -127,7 +130,7 @@ impl NntpConnection {
         match st.code {
             281 => return Ok(()),
             381 => {}
-            _ => return Err(st.classify_error()),
+            _ => return Err(st.classify_auth_error()),
         }
 
         let cmd_pass = format!("AUTHINFO PASS {pass}\r\n");
@@ -135,7 +138,7 @@ impl NntpConnection {
         let st2 = self.read_status_timeout().await?;
         match st2.code {
             281 => Ok(()),
-            _ => Err(st2.classify_error()),
+            _ => Err(st2.classify_auth_error()),
         }
     }
 
@@ -166,6 +169,89 @@ impl NntpConnection {
         }
     }
 
+    /// Queue a `BODY <bracketed_id>\r\n` command into the batched write buffer without flushing yet.
+    pub fn queue_body_command(&mut self, bracketed_id: &str) {
+        self.write_buf.extend_from_slice(b"BODY ");
+        self.write_buf.extend_from_slice(bracketed_id.as_bytes());
+        self.write_buf.extend_from_slice(b"\r\n");
+    }
+
+    /// Clear any unsent commands from the write buffer.
+    pub fn clear_queued_commands(&mut self) {
+        self.write_buf.clear();
+    }
+
+    /// Flush all queued commands to the socket in a single batched write.
+    pub async fn flush_commands(&mut self) -> NntpResult<()> {
+        if self.write_buf.is_empty() {
+            return Ok(());
+        }
+        let res = tokio::time::timeout(self.timeout, async {
+            self.transport.write_all(&self.write_buf).await?;
+            self.transport.flush().await
+        })
+        .await
+        .map_err(|_| NntpError::Timeout)
+        .and_then(|r| r.map_err(map_io_error));
+        self.write_buf.clear();
+        res
+    }
+
+    /// Read a single in-flight `BODY` response from the connection.
+    ///
+    /// Returns `(outcome, wire_bytes, healthy)`:
+    /// - `222` + complete body => `(Ok(body), wire_bytes, true)`
+    /// - `430` => `(Err(NntpError::ArticleNotFound), wire_bytes, true)`
+    /// - Non-fatal protocol error (e.g. `451`) => `(Err(NntpError::Protocol(..)), wire_bytes, true)`
+    /// - Connection-breaking error (`503`, transient `502`, `400`, EOF, timeout, quota/auth)
+    ///   => `(Err(err), wire_bytes, false)` — caller must drop the connection and handle any
+    ///   remaining unconfirmed in-flight pipeline slots.
+    pub async fn read_body_response(
+        &mut self,
+        expected_bytes: usize,
+    ) -> (NntpResult<Vec<u8>>, u64, bool) {
+        let start_wire = self.reader.bytes_consumed();
+        match self.read_status_timeout().await {
+            Ok(st) => match st.code {
+                222 => match self.read_body_timeout_with_hint(expected_bytes).await {
+                    Ok(body) => {
+                        let wire = self.reader.bytes_consumed().saturating_sub(start_wire);
+                        (Ok(body), wire, true)
+                    }
+                    Err(e) => {
+                        let wire = self.reader.bytes_consumed().saturating_sub(start_wire);
+                        (Err(e), wire, false)
+                    }
+                },
+                430 => {
+                    let wire = self.reader.bytes_consumed().saturating_sub(start_wire);
+                    (Err(NntpError::ArticleNotFound), wire, true)
+                }
+                _ => {
+                    let err = st.classify_error();
+                    let wire = self.reader.bytes_consumed().saturating_sub(start_wire);
+                    let healthy = !err.breaks_connection();
+                    (Err(err), wire, healthy)
+                }
+            },
+            Err(e) => {
+                let wire = self.reader.bytes_consumed().saturating_sub(start_wire);
+                (Err(e), wire, false)
+            }
+        }
+    }
+
+    /// Fetch a single article body (`BODY <bracketed_id>`).
+    pub async fn fetch_body(&mut self, bracketed_id: &str) -> (NntpResult<Vec<u8>>, bool) {
+        self.clear_queued_commands();
+        self.queue_body_command(bracketed_id);
+        if let Err(e) = self.flush_commands().await {
+            return (Err(e), false);
+        }
+        let (res, _wire, healthy) = self.read_body_response(0).await;
+        (res, healthy)
+    }
+
     /// Fetch a batch of articles using NNTP pipelining (`BODY <id>`), strictly correlating
     /// FIFO responses to their requested Message-IDs.
     ///
@@ -180,15 +266,12 @@ impl NntpConnection {
             return (Vec::new(), true);
         }
 
-        // Build pipelined write buffer
-        let mut req_buf = Vec::with_capacity(bracketed_ids.len() * 64);
+        self.clear_queued_commands();
         for id in bracketed_ids {
-            req_buf.extend_from_slice(b"BODY ");
-            req_buf.extend_from_slice(id.as_bytes());
-            req_buf.extend_from_slice(b"\r\n");
+            self.queue_body_command(id);
         }
 
-        if let Err(e) = self.write_all_timeout(&req_buf).await {
+        if let Err(e) = self.flush_commands().await {
             let errs = (0..bracketed_ids.len()).map(|_| Err(e.clone())).collect();
             return (errs, false);
         }
@@ -197,53 +280,20 @@ impl NntpConnection {
         let mut healthy = true;
 
         for idx in 0..bracketed_ids.len() {
-            match self.read_status_timeout().await {
-                Ok(st) => match st.code {
-                    222 => match self.read_body_timeout().await {
-                        Ok(body) => results.push(Ok(body)),
-                        Err(e) => {
-                            // Mid-body truncation/disconnect: discard partial body and abort remaining pipeline slots!
-                            healthy = false;
-                            results.push(Err(e.clone()));
-                            for _ in (idx + 1)..bracketed_ids.len() {
-                                results.push(Err(NntpError::ConnectionClosed));
-                            }
-                            break;
-                        }
-                    },
-                    430 => {
-                        // Missing article: connection stays completely healthy and in sync!
-                        results.push(Err(NntpError::ArticleNotFound));
-                    }
-                    _ => {
-                        let err = st.classify_error();
-                        // Fatal or connection-level error (quota/auth/service unavailable)
-                        if matches!(
-                            err,
-                            NntpError::ConnectionClosed
-                                | NntpError::QuotaExceeded(_)
-                                | NntpError::AuthFailed(_)
-                        ) {
-                            healthy = false;
-                            results.push(Err(err.clone()));
-                            for _ in (idx + 1)..bracketed_ids.len() {
-                                results.push(Err(err.clone()));
-                            }
-                            break;
-                        } else {
-                            results.push(Err(err));
-                        }
-                    }
-                },
-                Err(e) => {
-                    healthy = false;
-                    results.push(Err(e.clone()));
-                    for _ in (idx + 1)..bracketed_ids.len() {
-                        results.push(Err(NntpError::ConnectionClosed));
-                    }
-                    break;
+            let (res, _wire, slot_healthy) = self.read_body_response(0).await;
+            if !slot_healthy {
+                healthy = false;
+                let fill_err = match &res {
+                    Err(e) => e.clone(),
+                    Ok(_) => NntpError::ConnectionClosed,
+                };
+                results.push(res);
+                for _ in (idx + 1)..bracketed_ids.len() {
+                    results.push(Err(fill_err.clone()));
                 }
+                break;
             }
+            results.push(res);
         }
 
         (results, healthy)
@@ -265,7 +315,7 @@ impl NntpConnection {
         })
         .await
         .map_err(|_| NntpError::Timeout)?
-        .map_err(|_| NntpError::ConnectionClosed)
+        .map_err(map_io_error)
     }
 
     async fn read_status_timeout(&mut self) -> NntpResult<crate::protocol::StatusLine> {
@@ -274,10 +324,11 @@ impl NntpConnection {
             .map_err(|_| NntpError::Timeout)?
     }
 
-    async fn read_body_timeout(&mut self) -> NntpResult<Vec<u8>> {
+    async fn read_body_timeout_with_hint(&mut self, expected_bytes: usize) -> NntpResult<Vec<u8>> {
         tokio::time::timeout(
             self.timeout,
-            self.reader.read_multiline_body(&mut self.transport),
+            self.reader
+                .read_multiline_body_with_hint(&mut self.transport, expected_bytes),
         )
         .await
         .map_err(|_| NntpError::Timeout)?
