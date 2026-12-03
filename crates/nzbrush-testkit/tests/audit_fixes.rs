@@ -354,7 +354,12 @@ async fn test_corrupt_crc_primary_provider_fails_over_to_backup() {
 
     let hist = engine.store.get_history_item(nzo_id).unwrap().unwrap();
     assert_eq!(hist.status, "Completed", "Backup provider must repair bad CRC segment");
-    let final_bytes = std::fs::read(Path::new(&hist.storage).join("payload16k.bin")).unwrap();
+    let final_path = if Path::new(&hist.storage).is_file() {
+        std::path::PathBuf::from(&hist.storage)
+    } else {
+        Path::new(&hist.path).join("payload16k.bin")
+    };
+    let final_bytes = std::fs::read(&final_path).unwrap();
     assert_eq!(final_bytes.len(), 16 * 1024);
     assert_eq!(sha256_hex(&final_bytes), expected_hash);
 
