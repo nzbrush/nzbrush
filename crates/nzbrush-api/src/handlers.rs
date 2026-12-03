@@ -1,6 +1,12 @@
-use crate::auth::{authorize_api_call, evaluate_key, resolve_client_access, KeyScope};
+use crate::auth::{
+    auth_failure_status, authorize_api_call, authorize_file_upload, evaluate_key,
+    extract_provided_key, resolve_client_access, validate_early_request_auth,
+};
 use crate::format::format_api_response;
-use axum::extract::{ConnectInfo, Multipart, Query, State};
+use crate::{ApiState, MAX_FORM_TEXT_BYTES, MAX_UPLOAD_FILE_BYTES};
+use axum::body::to_bytes;
+use axum::extract::{ConnectInfo, FromRequest, Multipart, Query, Request, State};
+use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use nzbrush_core::config::{
@@ -18,7 +24,88 @@ use std::time::Instant;
 
 pub const API_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Maximum number of concurrent multipart file uploads allowed in flight.
+pub const MAX_CONCURRENT_UPLOADS: usize = 2;
+
+/// Minimum peak upload buffer size (16 MiB) that triggers OS malloc pressure relief on drop.
+const MALLOC_RELIEF_THRESHOLD_BYTES: usize = 16 * 1024 * 1024;
+
 static PROCESS_START: OnceLock<Instant> = OnceLock::new();
+
+#[cfg(target_os = "macos")]
+fn release_os_memory_if_large(peak_bytes: usize) {
+    if peak_bytes >= MALLOC_RELIEF_THRESHOLD_BYTES {
+        extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+        }
+        // SAFETY: Passing a null zone asks libmalloc to relieve memory pressure across all
+        // default zones; goal=0 requests returning as much free memory as possible.
+        unsafe {
+            let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn release_os_memory_if_large(_peak_bytes: usize) {}
+
+/// Drop guard that triggers OS memory relief once any large temporary upload buffer has been freed.
+struct UploadMemoryReliefGuard {
+    peak_bytes: usize,
+}
+
+impl UploadMemoryReliefGuard {
+    fn new() -> Self {
+        Self { peak_bytes: 0 }
+    }
+
+    fn note_bytes(&mut self, bytes: usize) {
+        if bytes > self.peak_bytes {
+            self.peak_bytes = bytes;
+        }
+    }
+}
+
+impl Drop for UploadMemoryReliefGuard {
+    fn drop(&mut self) {
+        release_os_memory_if_large(self.peak_bytes);
+    }
+}
+
+/// Append a streamed chunk into `buf` without exceeding `max_bytes` or doubling past `max_bytes`.
+///
+/// Once the buffer reaches 1 MiB, capacity grows by at most ~10% per step (minimum 1 MiB) and is
+/// clamped to `max_bytes`, keeping peak allocation within ~1.1x of payload size.
+fn append_upload_chunk(
+    buf: &mut Vec<u8>,
+    chunk: &[u8],
+    max_bytes: usize,
+) -> Result<(), String> {
+    let new_len = buf
+        .len()
+        .checked_add(chunk.len())
+        .filter(|&n| n <= max_bytes)
+        .ok_or_else(|| format!("File upload exceeds maximum size of {max_bytes} bytes"))?;
+    if new_len > buf.capacity() {
+        let current_cap = buf.capacity();
+        let next_cap = if current_cap < 1024 * 1024 {
+            (current_cap.max(64 * 1024) * 2).max(new_len)
+        } else {
+            let step = (current_cap / 10).max(1024 * 1024);
+            current_cap.saturating_add(step).max(new_len)
+        }
+        .min(max_bytes);
+        buf.reserve_exact(next_cap - buf.len());
+    }
+    buf.extend_from_slice(chunk);
+    Ok(())
+}
+
+fn try_acquire_upload_permit(
+    semaphore: &tokio::sync::Semaphore,
+) -> Result<tokio::sync::SemaphorePermit<'_>, tokio::sync::TryAcquireError> {
+    semaphore.try_acquire()
+}
 
 /// Scan arbitrary text (such as HTTP/proxy error or warning messages) and redact userinfo
 /// credentials and sensitive query parameters in every embedded URL while preserving
@@ -106,14 +193,36 @@ pub async fn api_get_handler(
     .await
 }
 
+fn auth_error_response(
+    params: &HashMap<String, String>,
+    code: StatusCode,
+    err_msg: &str,
+) -> Response {
+    let output_fmt = params
+        .get("output")
+        .map(|s| s.as_str())
+        .unwrap_or("json");
+    format_api_response(
+        code,
+        output_fmt,
+        json!({
+            "status": false,
+            "error": err_msg,
+        }),
+    )
+}
+
 fn multipart_error_response(
     engine: &NzbEngine,
     params: &HashMap<String, String>,
     err: impl std::fmt::Display,
+    authenticated: bool,
 ) -> Response {
     let err_str = redact_urls_in_text(&err.to_string());
     let msg = format!("Multipart upload error: {err_str}");
-    let _ = engine.store.record_warning("WARNING", &msg);
+    if authenticated {
+        let _ = engine.store.record_warning("WARNING", &msg);
+    }
     let output_fmt = params
         .get("output")
         .map(|s| s.as_str())
@@ -129,61 +238,219 @@ fn multipart_error_response(
     )
 }
 
-/// Unified POST `/api` handler supporting `multipart/form-data` uploads (`name` & `nzbfile`)
-/// and URL-encoded form submissions.
+/// Unified POST `/api` handler supporting three request body modes:
+///
+/// 1. `multipart/form-data` (case-insensitive): validates query/`X-Api-Key` credentials before
+///    consuming the body, streams non-file form fields up to `MAX_FORM_TEXT_BYTES` (64 KiB
+///    cumulative), re-validates authorization before reading any file field (`name`, `nzbfile`,
+///    or any field with a filename), enforces `MAX_CONCURRENT_UPLOADS` via a semaphore, and
+///    streams file bytes into a single bounded buffer (`<= MAX_UPLOAD_FILE_BYTES`).
+/// 2. `application/x-www-form-urlencoded` (case-insensitive): validates any query/`X-Api-Key`
+///    credentials early, streams the body up to `MAX_FORM_TEXT_BYTES` (64 KiB), parses form
+///    parameters, merges missing keys into the query map (query parameters take precedence), and
+///    dispatches.
+/// 3. Any other `Content-Type`, empty body, or missing `Content-Type` (e.g., `application/json`
+///    or query-only POST such as `POST /api?mode=pause&apikey=...`): dispatches directly using
+///    query parameters and headers without reading the request body.
 pub async fn api_post_handler(
-    State(engine): State<Arc<NzbEngine>>,
+    State(state): State<ApiState>,
     connect_info: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     Query(mut params): Query<HashMap<String, String>>,
-    mut multipart: Multipart,
+    req: Request,
 ) -> Response {
-    let mut uploaded: Option<(String, Vec<u8>)> = None;
+    let engine = state.engine.clone();
+    let peer = connect_info.map(|c| c.0);
+    let content_type_lower = headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
 
-    loop {
-        let field = match multipart.next_field().await {
-            Ok(Some(f)) => f,
-            Ok(None) => break,
-            Err(e) => return multipart_error_response(&engine, &params, e),
+    if content_type_lower.starts_with("multipart/form-data") {
+        let cfg = engine.config_snapshot();
+        let client = resolve_client_access(&cfg, peer, &headers);
+        let mut authenticated = match validate_early_request_auth(&cfg, &params, &headers, &client) {
+            Ok(is_authed) => is_authed,
+            Err((code, msg)) => return auth_error_response(&params, code, msg),
         };
-        let field_name = field.name().unwrap_or("").to_string();
-        let file_name = field.file_name().map(String::from);
-        let is_file_field = file_name.is_some()
-            || field_name.eq_ignore_ascii_case("nzbfile")
-            || (field_name.eq_ignore_ascii_case("name")
-                && params
-                    .get("mode")
-                    .map(|m| m == "addfile" || m == "retry")
-                    .unwrap_or(false));
 
-        if is_file_field {
-            match field.bytes().await {
-                Ok(bytes) => {
-                    if uploaded.is_none() || !bytes.is_empty() {
-                        let fname = file_name.unwrap_or_else(|| "upload.nzb".to_string());
-                        uploaded = Some((fname, bytes.to_vec()));
+        let mut multipart = match Multipart::from_request(req, &state).await {
+            Ok(mp) => mp,
+            Err(e) => return multipart_error_response(&engine, &params, e, authenticated),
+        };
+
+        // Drop order (reverse of declaration): `uploaded` is moved into `dispatch_api` and
+        // dropped before `relief_guard` runs OS memory relief, and `_upload_permit` is released
+        // last so concurrent upload memory remains bounded.
+        let mut _upload_permit: Option<tokio::sync::SemaphorePermit<'_>> = None;
+        let mut relief_guard = UploadMemoryReliefGuard::new();
+        let mut uploaded: Option<(String, Vec<u8>)> = None;
+        let mut text_bytes_total: usize = 0;
+
+        loop {
+            let mut field = match multipart.next_field().await {
+                Ok(Some(f)) => f,
+                Ok(None) => break,
+                Err(e) => return multipart_error_response(&engine, &params, e, authenticated),
+            };
+            let field_name = field.name().unwrap_or("").to_string();
+            let file_name = field.file_name().map(String::from);
+            let is_file_field = file_name.is_some()
+                || field_name.eq_ignore_ascii_case("nzbfile")
+                || (field_name.eq_ignore_ascii_case("name")
+                    && params
+                        .get("mode")
+                        .map(|m| m.eq_ignore_ascii_case("addfile") || m.eq_ignore_ascii_case("retry"))
+                        .unwrap_or(false));
+
+            if is_file_field {
+                if let Err((code, msg)) = authorize_file_upload(&cfg, &params, &headers, &client) {
+                    return auth_error_response(&params, code, msg);
+                }
+                authenticated = true;
+
+                if _upload_permit.is_none() {
+                    match try_acquire_upload_permit(&state.upload_semaphore) {
+                        Ok(permit) => _upload_permit = Some(permit),
+                        Err(_) => {
+                            let output_fmt = params
+                                .get("output")
+                                .map(|s| s.as_str())
+                                .unwrap_or("json");
+                            return format_api_response(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                output_fmt,
+                                json!({
+                                    "status": false,
+                                    "error": "Too many concurrent uploads",
+                                }),
+                            );
+                        }
                     }
                 }
-                Err(e) => return multipart_error_response(&engine, &params, e),
-            }
-        } else {
-            match field.text().await {
-                Ok(text) => {
-                    params.insert(field_name, text);
+
+                let mut buf: Option<Vec<u8>> = None;
+                loop {
+                    match field.chunk().await {
+                        Ok(Some(chunk)) => {
+                            if chunk.is_empty() {
+                                continue;
+                            }
+                            let target = buf.get_or_insert_with(|| {
+                                uploaded = None;
+                                Vec::new()
+                            });
+                            if let Err(e) =
+                                append_upload_chunk(target, &chunk, MAX_UPLOAD_FILE_BYTES)
+                            {
+                                return multipart_error_response(
+                                    &engine,
+                                    &params,
+                                    e,
+                                    authenticated,
+                                );
+                            }
+                            relief_guard.note_bytes(target.capacity().max(target.len()));
+                        }
+                        Ok(None) => break,
+                        Err(e) => {
+                            return multipart_error_response(&engine, &params, e, authenticated);
+                        }
+                    }
                 }
-                Err(e) => return multipart_error_response(&engine, &params, e),
+
+                if let Some(bytes) = buf {
+                    let fname = file_name.unwrap_or_else(|| "upload.nzb".to_string());
+                    uploaded = Some((fname, bytes));
+                } else if uploaded.is_none() {
+                    let fname = file_name.unwrap_or_else(|| "upload.nzb".to_string());
+                    uploaded = Some((fname, Vec::new()));
+                }
+            } else {
+                let mut text_buf = Vec::new();
+                loop {
+                    match field.chunk().await {
+                        Ok(Some(chunk)) => {
+                            text_bytes_total = match text_bytes_total.checked_add(chunk.len()) {
+                                Some(n) if n <= MAX_FORM_TEXT_BYTES => n,
+                                _ => {
+                                    return multipart_error_response(
+                                        &engine,
+                                        &params,
+                                        format!(
+                                            "Form fields exceed maximum cumulative size of {MAX_FORM_TEXT_BYTES} bytes"
+                                        ),
+                                        authenticated,
+                                    );
+                                }
+                            };
+                            text_buf.extend_from_slice(&chunk);
+                        }
+                        Ok(None) => break,
+                        Err(e) => {
+                            return multipart_error_response(&engine, &params, e, authenticated);
+                        }
+                    }
+                }
+                let text = match String::from_utf8(text_buf) {
+                    Ok(s) => s,
+                    Err(e) => return multipart_error_response(&engine, &params, e, authenticated),
+                };
+                params.entry(field_name).or_insert(text);
+                if !authenticated && authorize_file_upload(&cfg, &params, &headers, &client).is_ok()
+                {
+                    authenticated = true;
+                }
             }
         }
+
+        return dispatch_api(engine, peer, headers, params, uploaded).await;
     }
 
-    dispatch_api(
-        engine,
-        connect_info.map(|c| c.0),
-        headers,
-        params,
-        uploaded,
-    )
-    .await
+    if content_type_lower.starts_with("application/x-www-form-urlencoded") {
+        let cfg = engine.config_snapshot();
+        let client = resolve_client_access(&cfg, peer, &headers);
+        if let Err((code, msg)) = validate_early_request_auth(&cfg, &params, &headers, &client) {
+            return auth_error_response(&params, code, msg);
+        }
+
+        let body_bytes = match to_bytes(req.into_body(), MAX_FORM_TEXT_BYTES).await {
+            Ok(b) => b,
+            Err(e) => {
+                let err_str = redact_urls_in_text(&e.to_string());
+                let status = if err_str.contains("length limit exceeded") {
+                    StatusCode::PAYLOAD_TOO_LARGE
+                } else {
+                    StatusCode::BAD_REQUEST
+                };
+                let output_fmt = params
+                    .get("output")
+                    .map(|s| s.as_str())
+                    .unwrap_or("json");
+                return format_api_response(
+                    status,
+                    output_fmt,
+                    json!({
+                        "status": false,
+                        "error": format!("Form body error: {err_str}"),
+                    }),
+                );
+            }
+        };
+
+        for (k, v) in url::form_urlencoded::parse(&body_bytes) {
+            params
+                .entry(k.into_owned())
+                .or_insert_with(|| v.into_owned());
+        }
+
+        return dispatch_api(engine, peer, headers, params, None).await;
+    }
+
+    // Any other Content-Type, empty body, or missing Content-Type: do not read the body.
+    drop(req);
+    dispatch_api(engine, peer, headers, params, None).await
 }
 
 async fn dispatch_api(
@@ -204,26 +471,11 @@ async fn dispatch_api(
 
     let cfg = engine.config_snapshot();
     let client = resolve_client_access(&cfg, peer, &headers);
-    let provided_key = params
-        .get("apikey")
-        .map(|s| s.as_str())
-        .or_else(|| headers.get("x-api-key").and_then(|v| v.to_str().ok()));
+    let provided_key = extract_provided_key(&params, &headers);
     let scope = evaluate_key(&cfg, provided_key);
 
     if let Err(err_msg) = authorize_api_call(&cfg, &mode, scope, &client) {
-        let code = if matches!(scope, KeyScope::None | KeyScope::Invalid) {
-            StatusCode::UNAUTHORIZED
-        } else {
-            StatusCode::FORBIDDEN
-        };
-        return format_api_response(
-            code,
-            output_fmt,
-            json!({
-                "status": false,
-                "error": err_msg,
-            }),
-        );
+        return auth_error_response(&params, auth_failure_status(scope), err_msg);
     }
 
     let (status, payload) = match mode.as_str() {
@@ -847,7 +1099,7 @@ async fn handle_queue(
                 "sizeleft": format_mb(left_bytes),
                 "mb": format!("{:.2}", total_bytes as f64 / 1_048_576.0),
                 "mbleft": format!("{:.2}", left_bytes as f64 / 1_048_576.0),
-                "noofslots": paged.len(),
+                "noofslots": total_slots,
                 "noofslots_total": total_slots,
                 "start": effective_start,
                 "limit": if limit == 0 { total_slots } else { limit },
@@ -4475,7 +4727,7 @@ mod tests {
         assert_eq!(q_start1_lim0["queue"]["noofslots"], 3);
         assert_eq!(q_start1_lim0["queue"]["noofslots_total"], 3);
 
-        // 4. queue&limit=2 -> 2 slots, noofslots=2, noofslots_total=3
+        // 4. queue&limit=2 -> 2 slots, noofslots=3 (filtered total), noofslots_total=3
         let q_lim2: Value = client
             .get(format!("{base}?mode=queue&limit=2&apikey=test-api-key"))
             .send()
@@ -4485,12 +4737,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(q_lim2["queue"]["slots"].as_array().unwrap().len(), 2);
-        assert_eq!(q_lim2["queue"]["noofslots"], 2);
+        assert_eq!(q_lim2["queue"]["noofslots"], 3);
         assert_eq!(q_lim2["queue"]["noofslots_total"], 3);
         assert_eq!(q_lim2["queue"]["slots"][0]["index"], 0);
         assert_eq!(q_lim2["queue"]["slots"][1]["index"], 1);
 
-        // 5. queue&start=1&limit=2 -> 2 slots (skips 1, takes 2)
+        // 5. queue&start=1&limit=2 -> 2 slots (skips 1, takes 2), noofslots=3
         let q_start1_lim2: Value = client
             .get(format!(
                 "{base}?mode=queue&start=1&limit=2&apikey=test-api-key"
@@ -4502,7 +4754,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(q_start1_lim2["queue"]["slots"].as_array().unwrap().len(), 2);
-        assert_eq!(q_start1_lim2["queue"]["noofslots"], 2);
+        assert_eq!(q_start1_lim2["queue"]["noofslots"], 3);
         assert_eq!(q_start1_lim2["queue"]["noofslots_total"], 3);
         assert_eq!(q_start1_lim2["queue"]["slots"][0]["index"], 1);
         assert_eq!(q_start1_lim2["queue"]["slots"][1]["index"], 2);
@@ -4616,6 +4868,292 @@ mod tests {
         assert_eq!(slots[0]["nzo_id"], nzo_id);
         assert_eq!(slots[0]["status"], "Grabbing");
 
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_unauthenticated_multipart_upload_rejects_without_reading_file_or_warning() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        let (_tmp, engine, base, handle) = setup_test_api(false).await;
+        let host_port = base
+            .strip_prefix("http://")
+            .unwrap()
+            .split('/')
+            .next()
+            .unwrap();
+
+        let mut stream = TcpStream::connect(host_port).await.unwrap();
+        // Advertise a 10 MiB body, send only the multipart file field header, and withhold the
+        // file payload bytes. The handler must return 401 immediately without waiting to read
+        // the file field and must not record a warning.
+        let part_header = "--boundary123\r\n\
+            Content-Disposition: form-data; name=\"name\"; filename=\"huge.nzb\"\r\n\
+            Content-Type: application/octet-stream\r\n\r\n";
+        let req = format!(
+            "POST /api?mode=addfile HTTP/1.1\r\n\
+             Host: {host_port}\r\n\
+             Content-Type: multipart/form-data; boundary=boundary123\r\n\
+             Content-Length: 10485760\r\n\
+             Connection: close\r\n\r\n\
+             {part_header}"
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+
+        let mut raw_resp = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            stream.read_to_end(&mut raw_resp),
+        )
+        .await
+        .expect("server must respond 401 without waiting for file payload bytes")
+        .unwrap();
+
+        let resp_text = String::from_utf8_lossy(&raw_resp);
+        assert!(
+            resp_text.starts_with("HTTP/1.1 401"),
+            "expected HTTP 401, got: {resp_text}"
+        );
+        let (_, json_body) = resp_text.split_once("\r\n\r\n").unwrap();
+        let parsed: Value = serde_json::from_str(json_body).unwrap();
+        assert_eq!(parsed["status"], false);
+        assert_eq!(parsed["error"], "API Key Required");
+
+        let warnings = engine.store.list_warnings().unwrap();
+        assert!(
+            warnings.is_empty(),
+            "unauthenticated multipart upload must not record warnings, got: {warnings:?}"
+        );
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_invalid_query_apikey_rejects_before_reading_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        let (_tmp, engine, base, handle) = setup_test_api(false).await;
+        let host_port = base
+            .strip_prefix("http://")
+            .unwrap()
+            .split('/')
+            .next()
+            .unwrap();
+
+        let mut stream = TcpStream::connect(host_port).await.unwrap();
+        // Advertise a 10 MiB multipart body and send zero body bytes. Early auth on query
+        // `apikey` must return 401 immediately without reading the body.
+        let req = format!(
+            "POST /api?mode=addfile&apikey=invalid-key HTTP/1.1\r\n\
+             Host: {host_port}\r\n\
+             Content-Type: multipart/form-data; boundary=boundary123\r\n\
+             Content-Length: 10485760\r\n\
+             Connection: close\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+
+        let mut raw_resp = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            stream.read_to_end(&mut raw_resp),
+        )
+        .await
+        .expect("server must respond 401 before reading any body bytes")
+        .unwrap();
+
+        let resp_text = String::from_utf8_lossy(&raw_resp);
+        assert!(
+            resp_text.starts_with("HTTP/1.1 401"),
+            "expected HTTP 401, got: {resp_text}"
+        );
+        let (_, json_body) = resp_text.split_once("\r\n\r\n").unwrap();
+        let parsed: Value = serde_json::from_str(json_body).unwrap();
+        assert_eq!(parsed["status"], false);
+        assert_eq!(parsed["error"], "API Key Incorrect");
+
+        let warnings = engine.store.list_warnings().unwrap();
+        assert!(
+            warnings.is_empty(),
+            "invalid apikey rejection must not record warnings, got: {warnings:?}"
+        );
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_post_api_flexible_content_types() {
+        let (_tmp, engine, base, handle) = setup_test_api(false).await;
+        let client = reqwest::Client::new();
+
+        // 1. application/x-www-form-urlencoded: mode=version
+        let r_ver = client
+            .post(&base)
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded",
+            )
+            .body("mode=version")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_ver.status(), 200);
+        let v_body: Value = r_ver.json().await.unwrap();
+        assert_eq!(v_body["version"], super::API_VERSION);
+
+        // 2. application/x-www-form-urlencoded: mode=queue&apikey=...
+        let r_queue = client
+            .post(&base)
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "Application/X-WWW-Form-Urlencoded; charset=utf-8",
+            )
+            .body("mode=queue&apikey=test-api-key")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_queue.status(), 200);
+        let q_body: Value = r_queue.json().await.unwrap();
+        assert!(q_body["queue"].is_object());
+
+        // 3. Query parameters take precedence over urlencoded body keys
+        let r_prec = client
+            .post(format!("{base}?mode=version"))
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded",
+            )
+            .body("mode=queue")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_prec.status(), 200);
+        let p_body: Value = r_prec.json().await.unwrap();
+        assert_eq!(p_body["version"], super::API_VERSION);
+
+        // 4. Query-only empty-body POST: pause
+        let r_pause = client
+            .post(format!("{base}?mode=pause&apikey=test-api-key"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_pause.status(), 200);
+        let pause_body: Value = r_pause.json().await.unwrap();
+        assert_eq!(pause_body["status"], true);
+        assert!(engine.diagnostics().global_paused);
+
+        // 5. POST with application/json body: resume (body ignored, query params dispatched)
+        let r_resume = client
+            .post(format!("{base}?mode=resume&apikey=test-api-key"))
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(r#"{"unused":true}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_resume.status(), 200);
+        let resume_body: Value = r_resume.json().await.unwrap();
+        assert_eq!(resume_body["status"], true);
+        assert!(!engine.diagnostics().global_paused);
+
+        handle.abort();
+    }
+
+    #[test]
+    fn test_upload_buffer_growth_and_concurrency_permit() {
+        // Verify bounded growth never exceeds max_bytes and stays <= 1.1x once >= 10 MiB.
+        let max_bytes = 24 * 1024 * 1024;
+        let chunk = vec![0xABu8; 64 * 1024];
+        let mut buf = Vec::new();
+        for _ in 0..(24 * 1024 * 1024 / chunk.len()) {
+            super::append_upload_chunk(&mut buf, &chunk, max_bytes).unwrap();
+            assert!(buf.capacity() <= max_bytes);
+            if buf.len() >= 10 * 1024 * 1024 {
+                assert!(
+                    buf.capacity() <= buf.len() + buf.len() / 10 + 1024 * 1024,
+                    "capacity {} grew too aggressively for len {}",
+                    buf.capacity(),
+                    buf.len()
+                );
+            }
+        }
+        assert_eq!(buf.len(), max_bytes);
+        assert_eq!(buf.capacity(), max_bytes);
+        assert!(super::append_upload_chunk(&mut buf, &[1], max_bytes).is_err());
+
+        // Verify concurrency permit helper enforces MAX_CONCURRENT_UPLOADS.
+        let sem = tokio::sync::Semaphore::new(super::MAX_CONCURRENT_UPLOADS);
+        let p1 = super::try_acquire_upload_permit(&sem).unwrap();
+        let p2 = super::try_acquire_upload_permit(&sem).unwrap();
+        assert!(super::try_acquire_upload_permit(&sem).is_err());
+        drop(p1);
+        let _p3 = super::try_acquire_upload_permit(&sem).unwrap();
+        drop(p2);
+    }
+
+    #[tokio::test]
+    async fn test_concurrent_upload_limit_returns_503() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        let (_tmp, _engine, base, handle) = setup_test_api(false).await;
+        let host_port = base
+            .strip_prefix("http://")
+            .unwrap()
+            .split('/')
+            .next()
+            .unwrap();
+
+        let partial_req = format!(
+            "POST /api?mode=addfile&apikey=test-api-key HTTP/1.1\r\n\
+             Host: {host_port}\r\n\
+             Content-Type: multipart/form-data; boundary=boundary123\r\n\
+             Content-Length: 1048576\r\n\
+             Connection: close\r\n\r\n\
+             --boundary123\r\n\
+             Content-Disposition: form-data; name=\"name\"; filename=\"in_flight.nzb\"\r\n\
+             Content-Type: application/octet-stream\r\n\r\n\
+             <nzb>"
+        );
+
+        // Hold MAX_CONCURRENT_UPLOADS (2) authenticated uploads in flight.
+        let mut held = Vec::new();
+        for _ in 0..super::MAX_CONCURRENT_UPLOADS {
+            let mut s = TcpStream::connect(host_port).await.unwrap();
+            s.write_all(partial_req.as_bytes()).await.unwrap();
+            s.flush().await.unwrap();
+            held.push(s);
+        }
+        // Give the server tasks a brief moment to enter the file field loop and acquire permits.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        // A 3rd concurrent upload must receive HTTP 503 immediately without reading its file body.
+        let mut third = TcpStream::connect(host_port).await.unwrap();
+        third.write_all(partial_req.as_bytes()).await.unwrap();
+        third.flush().await.unwrap();
+
+        let mut raw_resp = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            third.read_to_end(&mut raw_resp),
+        )
+        .await
+        .expect("3rd concurrent upload must return 503 immediately")
+        .unwrap();
+
+        let resp_text = String::from_utf8_lossy(&raw_resp);
+        assert!(
+            resp_text.starts_with("HTTP/1.1 503"),
+            "expected HTTP 503, got: {resp_text}"
+        );
+        let (_, json_body) = resp_text.split_once("\r\n\r\n").unwrap();
+        let parsed: Value = serde_json::from_str(json_body).unwrap();
+        assert_eq!(parsed["status"], false);
+        assert_eq!(parsed["error"], "Too many concurrent uploads");
+
+        drop(held);
         handle.abort();
     }
 }

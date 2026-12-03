@@ -801,7 +801,8 @@ async fn api_contract_auth_backup_schedule_migration_and_client_flow() {
         .json()
         .await
         .unwrap();
-    assert_eq!(q_page["queue"]["noofslots"], 1);
+    assert_eq!(q_page["queue"]["slots"].as_array().unwrap().len(), 1);
+    assert_eq!(q_page["queue"]["noofslots"], 2);
     assert_eq!(q_page["queue"]["noofslots_total"], 2);
 
     // Switch job2 to position 0

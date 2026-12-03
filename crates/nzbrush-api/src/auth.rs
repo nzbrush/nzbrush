@@ -1,5 +1,6 @@
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
 use nzbrush_core::config::{Config, InetExposure};
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 
 /// Authenticated key scope.
@@ -56,17 +57,129 @@ pub fn resolve_client_access(
     }
 }
 
+/// Compare two byte slices in constant time with respect to their contents.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
+}
+
+/// Return whether API key authentication is configured.
+pub fn is_auth_enabled(cfg: &Config) -> bool {
+    !cfg.api_key.is_empty() || !cfg.nzb_key.is_empty()
+}
+
+/// Extract the API key from parameters (`apikey`) or the `X-Api-Key` header.
+pub fn extract_provided_key<'a>(
+    params: &'a HashMap<String, String>,
+    headers: &'a HeaderMap,
+) -> Option<&'a str> {
+    params
+        .get("apikey")
+        .map(|s| s.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            headers
+                .get("x-api-key")
+                .and_then(|v| v.to_str().ok())
+                .filter(|s| !s.trim().is_empty())
+        })
+}
+
+/// Map an authorization failure to the appropriate HTTP status code.
+pub fn auth_failure_status(scope: KeyScope) -> StatusCode {
+    if matches!(scope, KeyScope::None | KeyScope::Invalid) {
+        StatusCode::UNAUTHORIZED
+    } else {
+        StatusCode::FORBIDDEN
+    }
+}
+
 pub fn evaluate_key(cfg: &Config, provided: Option<&str>) -> KeyScope {
     let Some(k) = provided.map(|s| s.trim()).filter(|s| !s.is_empty()) else {
         return KeyScope::None;
     };
-    if !cfg.api_key.is_empty() && k == cfg.api_key {
+    let kb = k.as_bytes();
+    let is_api = !cfg.api_key.is_empty() && constant_time_eq(kb, cfg.api_key.as_bytes());
+    let is_nzb = !cfg.nzb_key.is_empty() && constant_time_eq(kb, cfg.nzb_key.as_bytes());
+    if is_api {
         return KeyScope::ApiKey;
     }
-    if !cfg.nzb_key.is_empty() && k == cfg.nzb_key {
+    if is_nzb {
         return KeyScope::NzbKey;
     }
     KeyScope::Invalid
+}
+
+/// Validate credentials already present in query parameters or `X-Api-Key` before reading
+/// a POST request body.
+///
+/// Returns `Ok(true)` if a valid key has already passed authorization, `Ok(false)` if no key
+/// has been supplied yet (or the endpoint is public), or `Err((status, message))` if a supplied
+/// key is invalid or unauthorized.
+pub fn validate_early_request_auth(
+    cfg: &Config,
+    params: &HashMap<String, String>,
+    headers: &HeaderMap,
+    client: &ClientAccess,
+) -> Result<bool, (StatusCode, &'static str)> {
+    let mode = params
+        .get("mode")
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if matches!(mode.as_str(), "version" | "auth") {
+        return Ok(false);
+    }
+    let Some(provided) = extract_provided_key(params, headers) else {
+        return Ok(false);
+    };
+    if !is_auth_enabled(cfg) {
+        return Ok(false);
+    }
+    let scope = evaluate_key(cfg, Some(provided));
+    if scope == KeyScope::Invalid {
+        return Err((StatusCode::UNAUTHORIZED, "API Key Incorrect"));
+    }
+    if !mode.is_empty() {
+        authorize_api_call(cfg, &mode, scope, client)
+            .map_err(|msg| (auth_failure_status(scope), msg))?;
+        return Ok(true);
+    }
+    if !client.is_local && cfg.inet_exposure == InetExposure::LocalOnly {
+        return Err((StatusCode::FORBIDDEN, "Access denied from external address"));
+    }
+    Ok(true)
+}
+
+/// Authorize a multipart file upload before consuming any bytes of the file payload.
+///
+/// Uses query parameters, `X-Api-Key`, and any earlier form text fields merged into `params`.
+/// File uploads always require valid credentials even when `mode` is omitted or set to a public
+/// endpoint.
+pub fn authorize_file_upload(
+    cfg: &Config,
+    params: &HashMap<String, String>,
+    headers: &HeaderMap,
+    client: &ClientAccess,
+) -> Result<(), (StatusCode, &'static str)> {
+    let mode = params
+        .get("mode")
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let effective_mode = if mode.is_empty() || matches!(mode.as_str(), "version" | "auth") {
+        "addfile"
+    } else {
+        mode.as_str()
+    };
+    let provided = extract_provided_key(params, headers);
+    let scope = evaluate_key(cfg, provided);
+    authorize_api_call(cfg, effective_mode, scope, client)
+        .map_err(|msg| (auth_failure_status(scope), msg))
 }
 
 /// Authorize an API `mode` against key scope, `config_lock`, and `inet_exposure`.
@@ -188,4 +301,81 @@ fn is_trusted_proxy(peer: IpAddr, trusted: &[String]) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    #[test]
+    fn test_constant_time_eq() {
+        assert!(constant_time_eq(b"", b""));
+        assert!(constant_time_eq(b"secret-api-key", b"secret-api-key"));
+        assert!(!constant_time_eq(b"secret-api-key", b"secret-api-kez"));
+        assert!(!constant_time_eq(b"secret-api-key", b"aecret-api-key"));
+        assert!(!constant_time_eq(b"short", b"longer"));
+        assert!(!constant_time_eq(b"", b"nonempty"));
+    }
+
+    #[test]
+    fn test_early_and_file_upload_auth_helpers() {
+        let mut cfg = Config::with_base_dir(std::env::temp_dir());
+        cfg.api_key = "full-key".to_string();
+        cfg.nzb_key = "nzb-only-key".to_string();
+        let local = ClientAccess {
+            peer_ip: IpAddr::from([127, 0, 0, 1]),
+            effective_ip: IpAddr::from([127, 0, 0, 1]),
+            via_trusted_proxy: false,
+            is_local: true,
+        };
+
+        // No key in query/headers -> early check defers, file upload check rejects with 401.
+        let empty_params = HashMap::new();
+        let empty_headers = HeaderMap::new();
+        assert_eq!(
+            validate_early_request_auth(&cfg, &empty_params, &empty_headers, &local),
+            Ok(false)
+        );
+        assert_eq!(
+            authorize_file_upload(&cfg, &empty_params, &empty_headers, &local),
+            Err((StatusCode::UNAUTHORIZED, "API Key Required"))
+        );
+
+        // Invalid key in query -> early check rejects immediately with 401.
+        let mut bad_params = HashMap::new();
+        bad_params.insert("apikey".to_string(), "wrong".to_string());
+        assert_eq!(
+            validate_early_request_auth(&cfg, &bad_params, &empty_headers, &local),
+            Err((StatusCode::UNAUTHORIZED, "API Key Incorrect"))
+        );
+
+        // Invalid key in X-Api-Key header -> early check rejects immediately with 401.
+        let mut bad_headers = HeaderMap::new();
+        bad_headers.insert("x-api-key", HeaderValue::from_static("wrong"));
+        assert_eq!(
+            validate_early_request_auth(&cfg, &empty_params, &bad_headers, &local),
+            Err((StatusCode::UNAUTHORIZED, "API Key Incorrect"))
+        );
+
+        // Valid key in X-Api-Key header -> both early and file upload checks pass.
+        let mut good_headers = HeaderMap::new();
+        good_headers.insert("x-api-key", HeaderValue::from_static("nzb-only-key"));
+        assert_eq!(
+            validate_early_request_auth(&cfg, &empty_params, &good_headers, &local),
+            Ok(true)
+        );
+        assert_eq!(
+            authorize_file_upload(&cfg, &empty_params, &good_headers, &local),
+            Ok(())
+        );
+
+        // nzb_key cannot upload to non-add modes like retry -> 403 Forbidden.
+        let mut retry_params = HashMap::new();
+        retry_params.insert("mode".to_string(), "retry".to_string());
+        assert_eq!(
+            authorize_file_upload(&cfg, &retry_params, &good_headers, &local),
+            Err((StatusCode::FORBIDDEN, "API Key Incorrect"))
+        );
+    }
 }
