@@ -460,49 +460,204 @@ pub fn import_legacy_ini(ini_text: &str, base_dir: PathBuf) -> Result<(Config, M
 }
 
 /// Import exported history JSON records into a `StateStore`.
+/// Supports raw `Vec<HistoryRecord>`, `{"slots": [...]}`, and `{"history": {"slots": [...]}}`.
 pub fn import_legacy_history_json(store: &StateStore, json_text: &str) -> Result<usize> {
-    let records: Vec<HistoryRecord> = serde_json::from_str(json_text)
+    let val: serde_json::Value = serde_json::from_str(json_text)
         .map_err(|e| crate::error::NzbError::Parse(format!("Invalid history JSON: {e}")))?;
+
+    let items: &[serde_json::Value] = if let Some(arr) = val.as_array() {
+        arr.as_slice()
+    } else if let Some(arr) = val
+        .get("history")
+        .and_then(|h| h.get("slots"))
+        .and_then(|s| s.as_array())
+    {
+        arr.as_slice()
+    } else if let Some(arr) = val.get("slots").and_then(|s| s.as_array()) {
+        arr.as_slice()
+    } else {
+        return Err(crate::error::NzbError::Parse(
+            "History JSON must be an array or object with 'slots' / 'history.slots'".into(),
+        ));
+    };
+
     let mut count = 0usize;
-    for rec in records {
+    for item in items {
+        let rec = if let Ok(exact) = serde_json::from_value::<HistoryRecord>(item.clone()) {
+            exact
+        } else {
+            let nzo_id = item
+                .get("nzo_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| format!("migrated_nzo_{count}"));
+            let name = item
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unnamed")
+                .to_string();
+            let storage = item
+                .get("storage")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let path = item
+                .get("path")
+                .and_then(|v| v.as_str())
+                .map(String::from)
+                .unwrap_or_else(|| storage.clone());
+            HistoryRecord {
+                nzo_id,
+                nzb_name: item
+                    .get("nzb_name")
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+                    .unwrap_or_else(|| format!("{name}.nzb")),
+                name,
+                category: item
+                    .get("category")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("*")
+                    .to_string(),
+                pp: item
+                    .get("pp")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("D")
+                    .to_string(),
+                script: item
+                    .get("script")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("None")
+                    .to_string(),
+                status: item
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Completed")
+                    .to_string(),
+                fail_message: item
+                    .get("fail_message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                bytes: item.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0),
+                storage,
+                path,
+                completed: item.get("completed").and_then(|v| v.as_i64()).unwrap_or(0),
+                download_time: item
+                    .get("download_time")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0),
+                postproc_time: item
+                    .get("postproc_time")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0),
+                archived: item
+                    .get("archived")
+                    .or_else(|| item.get("archive"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                stage_log: item
+                    .get("stage_log")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default(),
+                retry_count: item
+                    .get("retry_count")
+                    .or_else(|| item.get("retry"))
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as u32)
+                    .unwrap_or(0),
+                password: item
+                    .get("password")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                failure_url: item
+                    .get("failure_url")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                content_hash: item
+                    .get("content_hash")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+            }
+        };
         store.upsert_history(&rec)?;
         count += 1;
     }
     Ok(count)
 }
 
+fn parse_rss_action_token(tok: &str) -> Option<RssFilterAction> {
+    match tok.to_ascii_uppercase().as_str() {
+        "A" | "ACCEPT" => Some(RssFilterAction::Accept),
+        "R" | "REJECT" => Some(RssFilterAction::Reject),
+        "M" | "REQUIRES" => Some(RssFilterAction::Requires),
+        "C" | "REQUIRESCAT" => Some(RssFilterAction::RequiresCat),
+        ">" | "MINSIZE" => Some(RssFilterAction::MinSize),
+        "<" | "MAXSIZE" => Some(RssFilterAction::MaxSize),
+        "F" | "FROM" => Some(RssFilterAction::FromSeasonEpisode),
+        _ => None,
+    }
+}
+
 fn parse_legacy_rss_filter(line: &str) -> Option<RssFilterRule> {
-    // Format: `cat, pp, script, action, pattern, priority, enabled` (comma-separated)
     let parts: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
     if parts.len() < 5 {
         return None;
     }
-    let action = match parts[3].to_ascii_uppercase().as_str() {
-        "A" | "ACCEPT" => RssFilterAction::Accept,
-        "R" | "REJECT" => RssFilterAction::Reject,
-        "M" | "REQUIRES" => RssFilterAction::Requires,
-        "C" | "REQUIRESCAT" => RssFilterAction::RequiresCat,
-        ">" | "MINSIZE" => RssFilterAction::MinSize,
-        "<" | "MAXSIZE" => RssFilterAction::MaxSize,
-        "F" | "FROM" => RssFilterAction::FromSeasonEpisode,
-        _ => return None,
-    };
-    Some(RssFilterRule {
-        action,
-        pattern: parts[4].to_string(),
-        category: (!parts[0].is_empty() && parts[0] != "*").then(|| parts[0].to_string()),
-        pp: parts[1].parse::<i32>().ok().and_then(PostProcessLevel::from_i32),
-        script: (!parts[2].is_empty() && parts[2] != "Default").then(|| parts[2].to_string()),
-        priority: parts
-            .get(5)
-            .and_then(|s| s.parse::<i32>().ok())
-            .and_then(Priority::from_i32),
-        enabled: parts.get(6).map(|s| parse_ini_bool(s)).unwrap_or(true),
-    })
+    // Layout A (compact): `cat, pp, script, action, pattern [, priority, enabled]`
+    if let Some(action) = parse_rss_action_token(parts[3]) {
+        return Some(RssFilterRule {
+            action,
+            pattern: parts[4].to_string(),
+            category: (!parts[0].is_empty() && parts[0] != "*").then(|| parts[0].to_string()),
+            pp: parts[1].parse::<i32>().ok().and_then(PostProcessLevel::from_i32),
+            script: (!parts[2].is_empty() && parts[2] != "Default").then(|| parts[2].to_string()),
+            priority: parts
+                .get(5)
+                .and_then(|s| s.parse::<i32>().ok())
+                .and_then(Priority::from_i32),
+            enabled: parts.get(6).map(|s| parse_ini_bool(s)).unwrap_or(true),
+        });
+    }
+    // Layout B (extended INI): `cat, pp, priority, script, action, pattern [, enabled, ...]`
+    if parts.len() >= 6 {
+        if let Some(action) = parse_rss_action_token(parts[4]) {
+            return Some(RssFilterRule {
+                action,
+                pattern: parts[5].to_string(),
+                category: (!parts[0].is_empty() && parts[0] != "*").then(|| parts[0].to_string()),
+                pp: parts[1].parse::<i32>().ok().and_then(PostProcessLevel::from_i32),
+                priority: parts[2].parse::<i32>().ok().and_then(Priority::from_i32),
+                script: (!parts[3].is_empty() && parts[3] != "Default")
+                    .then(|| parts[3].to_string()),
+                enabled: parts.get(6).map(|s| parse_ini_bool(s)).unwrap_or(true),
+            });
+        }
+    }
+    None
+}
+
+fn parse_size_or_bps(s: &str) -> u64 {
+    let t = s.trim().to_ascii_uppercase();
+    for (suf, mult) in [
+        ("G", 1024u64 * 1024 * 1024),
+        ("M", 1024u64 * 1024),
+        ("K", 1024u64),
+    ] {
+        if let Some(n) = t.strip_suffix(suf) {
+            if let Ok(v) = n.trim().parse::<f64>() {
+                return (v * mult as f64).round().max(0.0) as u64;
+            }
+        }
+    }
+    t.parse::<u64>().unwrap_or(0)
 }
 
 fn parse_legacy_schedule(idx: usize, line: &str) -> Option<ScheduleItem> {
-    // Format: `minute hour days action [arg]` e.g. `0 23 * speedlimit 1048576` or `30 8 12345 pause`
+    // Format: `minute hour days action [arg]` e.g. `0 23 * speedlimit 500K` or `30 8 12345 pause`
     let parts: Vec<&str> = line.split_whitespace().collect();
     if parts.len() < 4 {
         return None;
@@ -525,7 +680,7 @@ fn parse_legacy_schedule(idx: usize, line: &str) -> Option<ScheduleItem> {
         "pause_post" => ScheduleAction::PausePostProc,
         "resume_post" => ScheduleAction::ResumePostProc,
         "speedlimit" => ScheduleAction::SpeedLimit {
-            bps: arg.parse::<u64>().unwrap_or(0),
+            bps: parse_size_or_bps(arg),
         },
         "enable_server" => ScheduleAction::EnableServer {
             server: arg.to_string(),
