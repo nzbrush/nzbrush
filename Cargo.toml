@@ -59,3 +59,7 @@ nzbrush-core = { path = "crates/nzbrush-core" }
 nzbrush-nntp = { path = "crates/nzbrush-nntp" }
 nzbrush-engine = { path = "crates/nzbrush-engine" }
 nzbrush-api = { path = "crates/nzbrush-api" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
