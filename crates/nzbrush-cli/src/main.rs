@@ -2,7 +2,9 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use nzbrush_api::spawn_http_server;
 use nzbrush_core::config::Config;
-use nzbrush_core::migrate::{import_legacy_history_json, import_legacy_ini};
+use nzbrush_core::migrate::{
+    import_legacy_history_json, import_legacy_ini, import_legacy_queue_json,
+};
 use nzbrush_core::state::StateStore;
 use nzbrush_engine::engine::NzbEngine;
 use std::path::PathBuf;
@@ -43,7 +45,7 @@ enum Commands {
         #[arg(short, long, default_value = "./nzbrush.toml")]
         output: PathBuf,
     },
-    /// Import a legacy INI configuration (and optional history JSON) into NZBrush
+    /// Import a legacy INI configuration (and optional history/queue JSON + partial downloads) into NZBrush
     Migrate {
         #[arg(long)]
         ini: PathBuf,
@@ -52,6 +54,12 @@ enum Commands {
         /// Optional path to legacy history JSON export to import into SQLite state store
         #[arg(long)]
         history: Option<PathBuf>,
+        /// Optional path to legacy queue JSON export to import in-flight/paused jobs
+        #[arg(long)]
+        queue: Option<PathBuf>,
+        /// Optional path to legacy incomplete download directory containing partial files/.nzb
+        #[arg(long)]
+        legacy_download_dir: Option<PathBuf>,
     },
     /// Run directory, queue, and provider diagnostics
     Diagnose,
@@ -91,20 +99,35 @@ async fn main() -> Result<()> {
             ini,
             output,
             history,
+            queue,
+            legacy_download_dir,
         } => {
             let raw = std::fs::read_to_string(&ini)?;
             let (cfg, report) = import_legacy_ini(&raw, cli.data_dir)?;
             cfg.ensure_dirs()?;
             cfg.save_toml(&output)?;
             let mut imported_history = 0usize;
-            if let Some(hist_path) = history {
-                let hist_raw = std::fs::read_to_string(&hist_path)?;
+            let mut imported_queue = 0usize;
+            if history.is_some() || queue.is_some() {
                 let store = StateStore::open(cfg.admin_dir.join("nzbrush_state.db"))?;
-                imported_history = import_legacy_history_json(&store, &hist_raw)?;
+                if let Some(hist_path) = history {
+                    let hist_raw = std::fs::read_to_string(&hist_path)?;
+                    imported_history = import_legacy_history_json(&store, &hist_raw)?;
+                }
+                if let Some(queue_path) = queue {
+                    let q_raw = std::fs::read_to_string(&queue_path)?;
+                    imported_queue = import_legacy_queue_json(
+                        &store,
+                        &cfg.download_dir,
+                        &q_raw,
+                        legacy_download_dir.as_deref(),
+                    )?;
+                }
             }
             let out = serde_json::json!({
                 "report": report,
                 "imported_history": imported_history,
+                "imported_queue": imported_queue,
             });
             println!("{}", serde_json::to_string_pretty(&out)?);
             Ok(())

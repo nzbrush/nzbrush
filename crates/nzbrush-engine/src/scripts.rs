@@ -72,7 +72,34 @@ pub fn redact_secrets(text: &str, secrets: &[&str]) -> String {
     out
 }
 
-/// Execute a Pre-Queue script using `NZBRUSH_*` environment variables.
+/// Expand `(suffix, value)` pairs across `"NZBRUSH_"` and any additional user-configured
+/// `cfg.script_env_prefixes` so existing third-party scripts work without modification.
+fn build_prefixed_env(cfg: &Config, pairs: &[(&str, String)]) -> HashMap<String, String> {
+    let mut prefixes: Vec<String> = vec!["NZBRUSH_".to_string()];
+    for raw in &cfg.script_env_prefixes {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let norm = if trimmed.ends_with('_') {
+            trimmed.to_string()
+        } else {
+            format!("{trimmed}_")
+        };
+        if !prefixes.iter().any(|p| p == &norm) {
+            prefixes.push(norm);
+        }
+    }
+    let mut env_vars = HashMap::with_capacity(pairs.len() * prefixes.len());
+    for prefix in &prefixes {
+        for (suffix, val) in pairs {
+            env_vars.insert(format!("{prefix}{suffix}"), val.clone());
+        }
+    }
+    env_vars
+}
+
+/// Execute a Pre-Queue script using `NZBRUSH_*` (and any configured `script_env_prefixes`) env vars.
 pub async fn run_pre_queue_script(
     cfg: &Config,
     script_name: &str,
@@ -87,16 +114,20 @@ pub async fn run_pre_queue_script(
     secrets_to_redact: &[&str],
 ) -> Result<PreQueueDecision> {
     let path = resolve_script_path(cfg, script_name)?;
-    let mut env_vars = HashMap::new();
-    env_vars.insert("NZBRUSH_NZB_NAME", nzb_name.to_string());
-    env_vars.insert("NZBRUSH_PP", pp.as_i32().to_string());
-    env_vars.insert("NZBRUSH_CAT", category.to_string());
-    env_vars.insert("NZBRUSH_SCRIPT", script.to_string());
-    env_vars.insert("NZBRUSH_PRIORITY", priority.as_i32().to_string());
-    env_vars.insert("NZBRUSH_SIZE", size_bytes.to_string());
-    env_vars.insert("NZBRUSH_GROUPS", groups.join(","));
-    env_vars.insert("NZBRUSH_URL", url.to_string());
-    env_vars.insert("NZBRUSH_VERSION", env!("CARGO_PKG_VERSION").to_string());
+    let env_vars = build_prefixed_env(
+        cfg,
+        &[
+            ("NZB_NAME", nzb_name.to_string()),
+            ("PP", pp.as_i32().to_string()),
+            ("CAT", category.to_string()),
+            ("SCRIPT", script.to_string()),
+            ("PRIORITY", priority.as_i32().to_string()),
+            ("SIZE", size_bytes.to_string()),
+            ("GROUPS", groups.join(",")),
+            ("URL", url.to_string()),
+            ("VERSION", env!("CARGO_PKG_VERSION").to_string()),
+        ],
+    );
 
     let (exit_code, raw_stdout, raw_stderr, timed_out) =
         exec_script(&path, cfg.script_dir.as_deref(), &env_vars, cfg.script_timeout_secs).await?;
@@ -181,23 +212,33 @@ pub async fn run_post_proc_script(
         .map(|p| p.to_string_lossy().into_owned())
         .collect();
 
-    let mut env_vars = HashMap::new();
-    env_vars.insert("NZBRUSH_NZO_ID", job.nzo_id.clone());
-    env_vars.insert("NZBRUSH_FINAL_NAME", job.name.clone());
-    env_vars.insert("NZBRUSH_COMPLETE_DIR", complete_dir.to_string_lossy().into_owned());
-    env_vars.insert("NZBRUSH_CAT", job.category.clone());
-    env_vars.insert("NZBRUSH_PP_STATUS", pp_status.to_string());
-    env_vars.insert("NZBRUSH_STATUS", if job_status_ok { "0" } else { "1" }.to_string());
-    env_vars.insert("NZBRUSH_FAIL_MSG", job.fail_message.clone());
-    env_vars.insert("NZBRUSH_FILES", files_list.join("\n"));
-    env_vars.insert(
-        "NZBRUSH_ORIG_NZB_NAME",
-        job.source
-            .original_filename
-            .clone()
-            .unwrap_or_else(|| format!("{}.nzb", job.name)),
+    let orig_nzb = job
+        .source
+        .original_filename
+        .clone()
+        .unwrap_or_else(|| format!("{}.nzb", job.name));
+    let env_vars = build_prefixed_env(
+        cfg,
+        &[
+            ("NZO_ID", job.nzo_id.clone()),
+            ("FINAL_NAME", job.name.clone()),
+            ("ORIG_NAME", job.name.clone()),
+            ("COMPLETE_DIR", complete_dir.to_string_lossy().into_owned()),
+            ("CAT", job.category.clone()),
+            ("PP", job.pp_level.as_i32().to_string()),
+            ("PP_STATUS", pp_status.to_string()),
+            ("STATUS", if job_status_ok { "0" } else { "1" }.to_string()),
+            ("FAIL_MSG", job.fail_message.clone()),
+            ("FILES", files_list.join("\n")),
+            ("BYTES", job.bytes_total.to_string()),
+            ("BYTES_DOWNLOADED", job.bytes_downloaded.to_string()),
+            ("SCRIPT", script_name.to_string()),
+            ("PRIORITY", job.priority.as_i32().to_string()),
+            ("ORIG_NZB_NAME", orig_nzb.clone()),
+            ("FILENAME", orig_nzb),
+            ("VERSION", env!("CARGO_PKG_VERSION").to_string()),
+        ],
     );
-    env_vars.insert("NZBRUSH_VERSION", env!("CARGO_PKG_VERSION").to_string());
 
     let (exit_code, stdout, stderr, timed_out) =
         exec_script(&path, Some(complete_dir), &env_vars, cfg.script_timeout_secs).await?;
@@ -240,13 +281,17 @@ pub async fn run_notification_script(
     let path = resolve_script_path(cfg, script_name)?;
     let started_at = Utc::now().timestamp();
 
-    let mut env_vars = HashMap::new();
-    env_vars.insert("NZBRUSH_NOTIFICATION_TYPE", event_type.to_string());
-    env_vars.insert("NZBRUSH_NOTIFICATION_TITLE", title.to_string());
-    env_vars.insert("NZBRUSH_NOTIFICATION_MSG", message.to_string());
-    env_vars.insert("NZBRUSH_CAT", category.to_string());
-    env_vars.insert("NZBRUSH_NZO_ID", nzo_id.unwrap_or("").to_string());
-    env_vars.insert("NZBRUSH_VERSION", env!("CARGO_PKG_VERSION").to_string());
+    let env_vars = build_prefixed_env(
+        cfg,
+        &[
+            ("NOTIFICATION_TYPE", event_type.to_string()),
+            ("NOTIFICATION_TITLE", title.to_string()),
+            ("NOTIFICATION_MSG", message.to_string()),
+            ("CAT", category.to_string()),
+            ("NZO_ID", nzo_id.unwrap_or("").to_string()),
+            ("VERSION", env!("CARGO_PKG_VERSION").to_string()),
+        ],
+    );
 
     let (exit_code, stdout, stderr, timed_out) =
         exec_script(&path, cfg.script_dir.as_deref(), &env_vars, cfg.script_timeout_secs).await?;
@@ -284,10 +329,14 @@ pub async fn run_end_of_queue_script(
     let path = resolve_script_path(cfg, script_name)?;
     let started_at = Utc::now().timestamp();
 
-    let mut env_vars = HashMap::new();
-    env_vars.insert("NZBRUSH_QUEUE_STATUS", "finished".to_string());
-    env_vars.insert("NZBRUSH_QUEUE_COMPLETED", completed_count.to_string());
-    env_vars.insert("NZBRUSH_VERSION", env!("CARGO_PKG_VERSION").to_string());
+    let env_vars = build_prefixed_env(
+        cfg,
+        &[
+            ("QUEUE_STATUS", "finished".to_string()),
+            ("QUEUE_COMPLETED", completed_count.to_string()),
+            ("VERSION", env!("CARGO_PKG_VERSION").to_string()),
+        ],
+    );
 
     let (exit_code, stdout, stderr, timed_out) =
         exec_script(&path, cfg.script_dir.as_deref(), &env_vars, cfg.script_timeout_secs).await?;
@@ -318,7 +367,7 @@ pub async fn run_end_of_queue_script(
 async fn exec_script(
     path: &Path,
     cwd: Option<&Path>,
-    env_vars: &HashMap<&str, String>,
+    env_vars: &HashMap<String, String>,
     timeout_secs: u64,
 ) -> Result<(i32, String, String, bool)> {
     let mut cmd = Command::new(path);

@@ -1094,6 +1094,15 @@ fn handle_set_config(engine: &NzbEngine, params: &HashMap<String, String>) -> (S
             engine.update_config(|c| c.top_only = b);
             return (StatusCode::OK, json!({ "status": true }));
         }
+        "script_env_prefixes" => {
+            let prefixes: Vec<String> = value
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            engine.update_config(|c| c.script_env_prefixes = prefixes);
+            return (StatusCode::OK, json!({ "status": true }));
+        }
         _ => {
             return (
                 StatusCode::BAD_REQUEST,

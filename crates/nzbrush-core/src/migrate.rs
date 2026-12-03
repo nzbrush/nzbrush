@@ -4,10 +4,11 @@ use crate::config::{
     ScheduleItem, ServerConfig, SmtpTlsMode, TlsVerifyLevel,
 };
 use crate::error::Result;
-use crate::state::{HistoryRecord, StateStore};
+use crate::nzb::{parse_nzb, NzbDocument, NzbMeta};
+use crate::state::{HistoryRecord, JobRecord, JobSource, JobStatus, StateStore};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Redacted validation & migration report for legacy INI import.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -171,6 +172,20 @@ pub fn import_legacy_ini(ini_text: &str, base_dir: PathBuf) -> Result<(Config, M
     if let Some(v) = misc.get("rss_rate").and_then(|s| s.parse::<u64>().ok()) {
         cfg.rss_rate_mins = v.max(1);
         report.imported_keys.push("rss_rate_mins".into());
+    }
+    if let Some(v) = misc.get("bandwidth_max").filter(|s| !s.is_empty()) {
+        let max_bps = parse_size_or_bps(v);
+        cfg.bandwidth_max_bps = max_bps;
+        report.imported_keys.push("bandwidth_max_bps".into());
+    }
+    if let Some(v) = misc.get("bandwidth_perc").and_then(|s| s.parse::<u8>().ok()) {
+        let pct = v.min(100);
+        cfg.speedlimit_percent = Some(pct);
+        if cfg.bandwidth_max_bps > 0 && pct > 0 {
+            cfg.bandwidth_limit_bps =
+                ((cfg.bandwidth_max_bps as u128 * pct as u128) / 100) as u64;
+        }
+        report.imported_keys.push("speedlimit_percent".into());
     }
 
     // Apply email notification settings from [misc]
@@ -586,6 +601,178 @@ pub fn import_legacy_history_json(store: &StateStore, json_text: &str) -> Result
         store.upsert_history(&rec)?;
         count += 1;
     }
+    Ok(count)
+}
+
+/// Import active/paused queue JSON (`{"queue": {"slots": [...]}}` or array) and migrate any
+/// matching `.nzb` + partial downloaded files from `legacy_download_dir` into NZBrush `work_dir`s
+/// so `reconcile_from_disk` / `queue_repair` can seamlessly resume partial downloads.
+pub fn import_legacy_queue_json(
+    store: &StateStore,
+    download_dir: &Path,
+    json_text: &str,
+    legacy_download_dir: Option<&Path>,
+) -> Result<usize> {
+    let val: serde_json::Value = serde_json::from_str(json_text)
+        .map_err(|e| crate::error::NzbError::Parse(format!("Invalid queue JSON: {e}")))?;
+
+    let items: &[serde_json::Value] = if let Some(arr) = val.as_array() {
+        arr.as_slice()
+    } else if let Some(arr) = val
+        .get("queue")
+        .and_then(|q| q.get("slots"))
+        .and_then(|s| s.as_array())
+    {
+        arr.as_slice()
+    } else if let Some(arr) = val.get("slots").and_then(|s| s.as_array()) {
+        arr.as_slice()
+    } else {
+        return Err(crate::error::NzbError::Parse(
+            "Queue JSON must be an array or object with 'slots' / 'queue.slots'".into(),
+        ));
+    };
+
+    std::fs::create_dir_all(download_dir)?;
+    let mut count = 0usize;
+
+    for (idx, item) in items.iter().enumerate() {
+        let nzo_id = item
+            .get("nzo_id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| format!("migrated_q_{idx}"));
+        let name = item
+            .get("filename")
+            .or_else(|| item.get("name"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("migrated_job")
+            .to_string();
+        let category = item
+            .get("cat")
+            .or_else(|| item.get("category"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("*")
+            .to_string();
+        let status_str = item
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Paused");
+        let paused = status_str.eq_ignore_ascii_case("paused");
+        let priority = item
+            .get("priority")
+            .and_then(|v| v.as_i64())
+            .and_then(|n| Priority::from_i32(n as i32))
+            .unwrap_or(Priority::Normal);
+        let pp_level = item
+            .get("pp")
+            .and_then(|v| v.as_i64())
+            .and_then(|n| PostProcessLevel::from_i32(n as i32))
+            .unwrap_or(PostProcessLevel::Delete);
+        let script = item
+            .get("script")
+            .and_then(|v| v.as_str())
+            .unwrap_or("None")
+            .to_string();
+        let password = item
+            .get("password")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+
+        let work_dir = download_dir.join(&nzo_id);
+        std::fs::create_dir_all(&work_dir)?;
+
+        // Copy partial downloaded files & locate any accompanying `.nzb` from legacy_download_dir
+        let mut parsed_doc: Option<NzbDocument> = None;
+        if let Some(leg_root) = legacy_download_dir {
+            for candidate_dir in [leg_root.join(&nzo_id), leg_root.join(&name)] {
+                if candidate_dir.is_dir() {
+                    if let Ok(rd) = std::fs::read_dir(&candidate_dir) {
+                        for entry in rd.flatten() {
+                            let p = entry.path();
+                            if p.is_file() {
+                                let fname = entry.file_name();
+                                let dst = work_dir.join(&fname);
+                                let _ = std::fs::copy(&p, &dst);
+                                if parsed_doc.is_none()
+                                    && p.extension()
+                                        .and_then(|e| e.to_str())
+                                        .map(|e| e.eq_ignore_ascii_case("nzb"))
+                                        .unwrap_or(false)
+                                {
+                                    if let Ok(raw_nzb) = std::fs::read(&p) {
+                                        if let Ok(rep) = parse_nzb(&raw_nzb, true) {
+                                            parsed_doc = Some(rep.document);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+
+        let nzb = parsed_doc.unwrap_or_else(|| NzbDocument {
+            meta: NzbMeta {
+                title: Some(name.clone()),
+                ..Default::default()
+            },
+            files: Vec::new(),
+            content_hash: format!("migrated-{nzo_id}"),
+        });
+
+        let declared_bytes = item
+            .get("bytes")
+            .and_then(|v| v.as_u64())
+            .unwrap_or_else(|| nzb.total_declared_bytes());
+        let order = store.next_queue_order()?;
+        let job = JobRecord {
+            nzo_id: nzo_id.clone(),
+            name: name.clone(),
+            source: JobSource {
+                kind: "migrated".into(),
+                origin: "legacy_queue_json".into(),
+                original_filename: Some(format!("{name}.nzb")),
+            },
+            category,
+            priority,
+            pp_level,
+            script,
+            password,
+            status: if paused {
+                JobStatus::Paused
+            } else {
+                JobStatus::Queued
+            },
+            paused,
+            fail_message: String::new(),
+            recovered_incomplete: false,
+            recovered_files: 0,
+            recovered_segments: 0,
+            warnings: Vec::new(),
+            content_hash: nzb.content_hash.clone(),
+            failure_url: None,
+            work_dir,
+            final_dir: None,
+            queue_order: order,
+            created_at: chrono::Utc::now().timestamp(),
+            completed_at: None,
+            bytes_total: declared_bytes,
+            bytes_downloaded: 0,
+            post_date: nzb.oldest_post_date(),
+            retry_count: 0,
+            pre_check_done: false,
+            duplicate_of: None,
+            published: false,
+            stage_log: Vec::new(),
+        };
+        store.insert_job(&job, &nzb)?;
+        count += 1;
+    }
+
     Ok(count)
 }
 

@@ -213,7 +213,7 @@ async fn send_apprise_url(
     let scheme = parsed.scheme().to_ascii_lowercase();
 
     match scheme.as_str() {
-        "http" | "https" | "json" | "jsons" | "webhook" | "webhooks" => {
+        "http" | "https" | "json" | "jsons" | "webhook" | "webhooks" | "post" | "posts" => {
             let http_scheme = if scheme == "https" || scheme.ends_with('s') {
                 "https"
             } else {
@@ -236,6 +236,110 @@ async fn send_apprise_url(
                 nzo_id,
             )
             .await
+        }
+        "tgram" => {
+            // tgram://bot_token/chat_id
+            let rest = raw_url.trim().split_once("://").map(|(_, r)| r).unwrap_or("");
+            let (token, chat_id) = rest
+                .split_once('/')
+                .ok_or("tgram URL must be tgram://<bot_token>/<chat_id>")?;
+            let target = format!("https://api.telegram.org/bot{token}/sendMessage");
+            let client = build_http_client(&cfg.proxy, &target, 15).map_err(|e| e.to_string())?;
+            let resp = client
+                .post(&target)
+                .json(&serde_json::json!({
+                    "chat_id": chat_id.trim_matches('/'),
+                    "text": format!("{title}\n{message}"),
+                }))
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            if resp.status().is_success() {
+                Ok(())
+            } else {
+                Err(format!("Telegram API returned HTTP {}", resp.status()))
+            }
+        }
+        "pover" => {
+            // pover://user_key@app_token
+            let user = parsed.username();
+            let token = parsed.host_str().ok_or("pover URL missing app token")?;
+            let target = "https://api.pushover.net/1/messages.json";
+            let client = build_http_client(&cfg.proxy, target, 15).map_err(|e| e.to_string())?;
+            let resp = client
+                .post(target)
+                .form(&[
+                    ("token", token),
+                    ("user", user),
+                    ("title", title),
+                    ("message", message),
+                ])
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            if resp.status().is_success() {
+                Ok(())
+            } else {
+                Err(format!("Pushover API returned HTTP {}", resp.status()))
+            }
+        }
+        "gotify" | "gotifys" => {
+            // gotify[s]://host[:port]/token
+            let http_scheme = if scheme == "gotifys" { "https" } else { "http" };
+            let host = parsed.host_str().ok_or("gotify URL missing host")?;
+            let port_s = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
+            let token = parsed.path().trim_matches('/');
+            let target = format!("{http_scheme}://{host}{port_s}/message?token={token}");
+            let client = build_http_client(&cfg.proxy, &target, 15).map_err(|e| e.to_string())?;
+            let resp = client
+                .post(&target)
+                .json(&serde_json::json!({ "title": title, "message": message, "priority": 5 }))
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            if resp.status().is_success() {
+                Ok(())
+            } else {
+                Err(format!("Gotify returned HTTP {}", resp.status()))
+            }
+        }
+        "bark" | "barks" => {
+            // bark[s]://host[:port]/device_key
+            let http_scheme = if scheme == "barks" { "https" } else { "http" };
+            let host = parsed.host_str().ok_or("bark URL missing host")?;
+            let port_s = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
+            let key = parsed.path().trim_matches('/');
+            let target = format!("{http_scheme}://{host}{port_s}/push");
+            let client = build_http_client(&cfg.proxy, &target, 15).map_err(|e| e.to_string())?;
+            let resp = client
+                .post(&target)
+                .json(&serde_json::json!({ "device_key": key, "title": title, "body": message }))
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            if resp.status().is_success() {
+                Ok(())
+            } else {
+                Err(format!("Bark returned HTTP {}", resp.status()))
+            }
+        }
+        "pbul" => {
+            // pbul://access_token
+            let token = parsed.host_str().ok_or("pbul URL missing access token")?;
+            let target = "https://api.pushbullet.com/v2/pushes";
+            let client = build_http_client(&cfg.proxy, target, 15).map_err(|e| e.to_string())?;
+            let resp = client
+                .post(target)
+                .header("Access-Token", token)
+                .json(&serde_json::json!({ "type": "note", "title": title, "body": message }))
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            if resp.status().is_success() {
+                Ok(())
+            } else {
+                Err(format!("Pushbullet returned HTTP {}", resp.status()))
+            }
         }
         "ntfy" | "ntfys" => {
             let http_scheme = if scheme == "ntfys" { "https" } else { "http" };
@@ -371,7 +475,32 @@ async fn send_desktop_notification(title: &str, message: &str) -> Result<(), Str
             ))
         }
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    {
+        let safe_title = title.replace('\'', "''");
+        let safe_msg = message.replace('\'', "''");
+        let ps = format!(
+            "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; \
+             $t = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02); \
+             $n = $t.GetElementsByTagName('text'); $n[0].AppendChild($t.CreateTextNode('{safe_title}')) > $null; \
+             $n[1].AppendChild($t.CreateTextNode('{safe_msg}')) > $null; \
+             [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('NZBrush').Show([Windows.UI.Notifications.ToastNotification]::new($t))"
+        );
+        let out = tokio::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+            .output()
+            .await
+            .map_err(|e| format!("Windows desktop notifier unavailable: {e}"))?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "Windows toast notification failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ))
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         let _ = (title, message);
         Err("Desktop notifications are not supported on this platform".into())
