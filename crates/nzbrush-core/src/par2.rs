@@ -100,26 +100,155 @@ fn gf_mul_add_slice(dst: &mut [u8], src: &[u8], coeff: u16) {
     if coeff == 0 {
         return;
     }
-    if coeff == 1 {
-        for (d, &s) in dst.iter_mut().zip(src.iter()) {
-            *d ^= s;
-        }
+    let len = dst.len().min(src.len()) & !1usize;
+    if len == 0 {
         return;
     }
+    if coeff == 1 {
+        gf_xor_slice(&mut dst[..len], &src[..len]);
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is mandatory on aarch64.
+        unsafe { gf_mul_add_slice_neon(&mut dst[..len], &src[..len], coeff) }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        gf_mul_add_slice_table(&mut dst[..len], &src[..len], coeff);
+    }
+}
+
+#[inline]
+fn gf_xor_slice(dst: &mut [u8], src: &[u8]) {
+    let mut i = 0usize;
+    let len = dst.len().min(src.len());
+    while i + 8 <= len {
+        let d = u64::from_ne_bytes(dst[i..i + 8].try_into().unwrap());
+        let s = u64::from_ne_bytes(src[i..i + 8].try_into().unwrap());
+        dst[i..i + 8].copy_from_slice(&(d ^ s).to_ne_bytes());
+        i += 8;
+    }
+    while i < len {
+        dst[i] ^= src[i];
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn gf_mul_add_slice_neon(dst: &mut [u8], src: &[u8], coeff: u16) {
+    use std::arch::aarch64::*;
+
+    // 4 pairs of 16-byte nibble lookup tables (128 bytes total -> resident in 8 NEON registers)
+    let mut lo_tbls = [[0u8; 16]; 4];
+    let mut hi_tbls = [[0u8; 16]; 4];
+    for nib in 0..4usize {
+        let shift = nib * 4;
+        for val in 1..16usize {
+            let prod = gf_mul(coeff, (val as u16) << shift);
+            lo_tbls[nib][val] = prod as u8;
+            hi_tbls[nib][val] = (prod >> 8) as u8;
+        }
+    }
+
+    let total_bytes = dst.len().min(src.len()) & !1usize;
+    let simd_bytes = total_bytes & !31usize;
+
+    if simd_bytes > 0 {
+        // SAFETY: `simd_bytes <= dst.len()` and `simd_bytes <= src.len()`, stepped by 32 bytes.
+        unsafe {
+            let t0_lo = vld1q_u8(lo_tbls[0].as_ptr());
+            let t1_lo = vld1q_u8(lo_tbls[1].as_ptr());
+            let t2_lo = vld1q_u8(lo_tbls[2].as_ptr());
+            let t3_lo = vld1q_u8(lo_tbls[3].as_ptr());
+
+            let t0_hi = vld1q_u8(hi_tbls[0].as_ptr());
+            let t1_hi = vld1q_u8(hi_tbls[1].as_ptr());
+            let t2_hi = vld1q_u8(hi_tbls[2].as_ptr());
+            let t3_hi = vld1q_u8(hi_tbls[3].as_ptr());
+
+            let mask_0f = vdupq_n_u8(0x0F);
+            let mut src_ptr = src.as_ptr();
+            let mut dst_ptr = dst.as_mut_ptr();
+            let end_ptr = src_ptr.add(simd_bytes);
+
+            while src_ptr < end_ptr {
+                let s = vld2q_u8(src_ptr);
+                let d = vld2q_u8(dst_ptr);
+
+                let n0 = vandq_u8(s.0, mask_0f);
+                let n1 = vshrq_n_u8(s.0, 4);
+                let n2 = vandq_u8(s.1, mask_0f);
+                let n3 = vshrq_n_u8(s.1, 4);
+
+                let p_lo = veorq_u8(
+                    veorq_u8(vqtbl1q_u8(t0_lo, n0), vqtbl1q_u8(t1_lo, n1)),
+                    veorq_u8(vqtbl1q_u8(t2_lo, n2), vqtbl1q_u8(t3_lo, n3)),
+                );
+                let p_hi = veorq_u8(
+                    veorq_u8(vqtbl1q_u8(t0_hi, n0), vqtbl1q_u8(t1_hi, n1)),
+                    veorq_u8(vqtbl1q_u8(t2_hi, n2), vqtbl1q_u8(t3_hi, n3)),
+                );
+
+                let out = uint8x16x2_t(veorq_u8(d.0, p_lo), veorq_u8(d.1, p_hi));
+                vst2q_u8(dst_ptr, out);
+
+                src_ptr = src_ptr.add(32);
+                dst_ptr = dst_ptr.add(32);
+            }
+        }
+    }
+
+    if simd_bytes < total_bytes {
+        gf_mul_add_slice_table(
+            &mut dst[simd_bytes..total_bytes],
+            &src[simd_bytes..total_bytes],
+            coeff,
+        );
+    }
+}
+
+/// 2-table split-byte GF(2^16) multiply-add (1 KiB L1-resident table, zero inner branches).
+fn gf_mul_add_slice_table(dst: &mut [u8], src: &[u8], coeff: u16) {
     let t = gf16_tables();
     let log_c = t.log[coeff as usize] as u32;
-    let pairs = dst.len().min(src.len()) / 2;
-    for i in 0..pairs {
-        let s_word = u16::from_le_bytes([src[2 * i], src[2 * i + 1]]);
-        if s_word != 0 {
-            let sum = (t.log[s_word as usize] as u32) + log_c;
-            let idx = if sum >= 65535 { sum - 65535 } else { sum };
-            let prod = t.antilog[idx as usize];
-            let d_word = u16::from_le_bytes([dst[2 * i], dst[2 * i + 1]]) ^ prod;
-            let bytes = d_word.to_le_bytes();
-            dst[2 * i] = bytes[0];
-            dst[2 * i + 1] = bytes[1];
-        }
+    let mut lo = [0u16; 256];
+    let mut hi = [0u16; 256];
+    for b in 1..256usize {
+        let s_lo = (t.log[b] as u32) + log_c;
+        lo[b] = t.antilog[(if s_lo >= 65535 { s_lo - 65535 } else { s_lo }) as usize];
+        let s_hi = (t.log[b << 8] as u32) + log_c;
+        hi[b] = t.antilog[(if s_hi >= 65535 { s_hi - 65535 } else { s_hi }) as usize];
+    }
+
+    let len = dst.len().min(src.len()) & !1usize;
+    let dst = &mut dst[..len];
+    let src = &src[..len];
+
+    let mut i = 0usize;
+    while i + 8 <= len {
+        let p0 = lo[src[i] as usize] ^ hi[src[i + 1] as usize];
+        let p1 = lo[src[i + 2] as usize] ^ hi[src[i + 3] as usize];
+        let p2 = lo[src[i + 4] as usize] ^ hi[src[i + 5] as usize];
+        let p3 = lo[src[i + 6] as usize] ^ hi[src[i + 7] as usize];
+
+        let d0 = u16::from_le_bytes([dst[i], dst[i + 1]]) ^ p0;
+        let d1 = u16::from_le_bytes([dst[i + 2], dst[i + 3]]) ^ p1;
+        let d2 = u16::from_le_bytes([dst[i + 4], dst[i + 5]]) ^ p2;
+        let d3 = u16::from_le_bytes([dst[i + 6], dst[i + 7]]) ^ p3;
+
+        dst[i..i + 2].copy_from_slice(&d0.to_le_bytes());
+        dst[i + 2..i + 4].copy_from_slice(&d1.to_le_bytes());
+        dst[i + 4..i + 6].copy_from_slice(&d2.to_le_bytes());
+        dst[i + 6..i + 8].copy_from_slice(&d3.to_le_bytes());
+        i += 8;
+    }
+    while i + 2 <= len {
+        let p = lo[src[i] as usize] ^ hi[src[i + 1] as usize];
+        let d = u16::from_le_bytes([dst[i], dst[i + 1]]) ^ p;
+        dst[i..i + 2].copy_from_slice(&d.to_le_bytes());
+        i += 2;
     }
 }
 
@@ -309,6 +438,96 @@ pub fn load_par2_files(paths: &[PathBuf]) -> Result<HashMap<[u8; 16], Par2Set>> 
     Ok(sets)
 }
 
+/// Update `report.available_recovery_slices` and `report.repairable` from `set` without
+/// re-reading any data files.
+pub fn update_report_recovery_slices(set: &Par2Set, report: &mut Par2VerifyReport) {
+    report.available_recovery_slices = set.recovery_slices.len();
+    report.repairable =
+        !report.needs_repair || report.available_recovery_slices >= report.missing_or_damaged_slices;
+}
+
+/// Parse PAR2 recovery packets for `set.set_id` from `paths` and merge any newly discovered
+/// recovery slices into `set`, skipping already-loaded recovery exponents.
+/// Returns the number of newly added recovery slices.
+pub fn load_recovery_slices_from_files(set: &mut Par2Set, paths: &[PathBuf]) -> Result<usize> {
+    let before = set.recovery_slices.len();
+    for p in paths {
+        let Ok(data) = std::fs::read(p) else {
+            continue;
+        };
+        let mut pos = 0usize;
+        while pos + 64 <= data.len() {
+            if &data[pos..pos + 8] != PAR2_MAGIC {
+                if let Some(rel) = find_magic(&data[pos + 1..]) {
+                    pos += 1 + rel;
+                    continue;
+                } else {
+                    break;
+                }
+            }
+            let pkt_len =
+                u64::from_le_bytes(data[pos + 8..pos + 16].try_into().unwrap()) as usize;
+            if pkt_len < 64 || pos + pkt_len > data.len() {
+                pos += 8;
+                continue;
+            }
+            let set_id: [u8; 16] = data[pos + 32..pos + 48].try_into().unwrap();
+            if set_id != set.set_id {
+                pos += pkt_len;
+                continue;
+            }
+            let pkt_type: [u8; 16] = data[pos + 48..pos + 64].try_into().unwrap();
+            let body = &data[pos + 64..pos + pkt_len];
+            if &pkt_type == TYPE_RECV_SLIC && body.len() >= 4 {
+                let exponent = u32::from_le_bytes(body[0..4].try_into().unwrap());
+                if set.recovery_slices.contains_key(&exponent) {
+                    pos += pkt_len;
+                    continue;
+                }
+                let expected_hash: [u8; 16] = data[pos + 16..pos + 32].try_into().unwrap();
+                let actual_hash: [u8; 16] = Md5::digest(&data[pos + 32..pos + pkt_len]).into();
+                if actual_hash != expected_hash {
+                    pos += 8;
+                    continue;
+                }
+                set.recovery_slices.insert(exponent, body[4..].to_vec());
+            }
+            pos += pkt_len;
+        }
+    }
+    Ok(set.recovery_slices.len().saturating_sub(before))
+}
+
+/// Scan `work_dir` for `.par2` files, merge any newly downloaded recovery slices for `set`,
+/// and update `report` without re-reading a single byte of the data files!
+/// Returns the number of newly added recovery slices.
+pub fn refresh_recovery_slices(
+    set: &mut Par2Set,
+    report: &mut Par2VerifyReport,
+    work_dir: &Path,
+) -> Result<usize> {
+    let mut par2_paths = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(work_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() {
+                let is_par2 = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("par2"))
+                    .unwrap_or(false);
+                if is_par2 {
+                    par2_paths.push(path);
+                }
+            }
+        }
+    }
+    par2_paths.sort();
+    let added = load_recovery_slices_from_files(set, &par2_paths)?;
+    update_report_recovery_slices(set, report);
+    Ok(added)
+}
+
 fn find_magic(haystack: &[u8]) -> Option<usize> {
     haystack.windows(8).position(|w| w == PAR2_MAGIC)
 }
@@ -433,9 +652,39 @@ pub struct Par2RepairReport {
     pub repaired_files: Vec<String>,
     pub in_place: bool,
     pub verified_after_repair: bool,
+    /// Total bytes read from disk during repair (and any fallback post-repair verification).
+    #[serde(default)]
+    pub disk_read_bytes: u64,
 }
 
-/// Verify all recovery files in a PAR2 set, reusing any streaming verification results.
+/// Verify a file's length and full MD5 using a bounded streaming 256 KiB buffer (never loads whole file).
+fn verify_file_md5_streaming(
+    path: &Path,
+    expected_len: u64,
+    expected_md5: &[u8; 16],
+) -> Result<(bool, u64)> {
+    let mut file = File::open(path)?;
+    let actual_len = file.metadata()?.len();
+    if actual_len != expected_len {
+        return Ok((false, 0));
+    }
+    let mut hasher = Md5::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut read_bytes = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        read_bytes += n as u64;
+    }
+    let actual_md5: [u8; 16] = hasher.finalize().into();
+    Ok((actual_md5 == *expected_md5 && read_bytes == expected_len, read_bytes))
+}
+
+/// Verify all recovery files in a PAR2 set, reusing per-slice streaming verification results
+/// even for partially damaged files.
 pub fn verify_par2_set(
     set: &Par2Set,
     work_dir: &Path,
@@ -473,10 +722,13 @@ pub fn verify_par2_set(
             continue;
         }
 
-        // Check if streaming verifier already checked every slice
-        if let Some(sv) = streaming {
-            if let Some(cached) = sv.get_cached_slice_status(&desc.filename) {
-                if cached.len() == num_slices {
+        let cached_map = streaming.and_then(|sv| sv.get_cached_slice_status(&desc.filename));
+
+        // Fast path: if streaming verifier already checked every slice and on-disk length matches
+        if let Some(cached) = cached_map {
+            if cached.len() == num_slices {
+                let meta_len = std::fs::metadata(&fpath)?.len();
+                if meta_len == desc.length {
                     let mut damaged = Vec::new();
                     let mut ok_cnt = 0usize;
                     for sidx in 0..num_slices {
@@ -501,28 +753,33 @@ pub fn verify_par2_set(
             }
         }
 
-        // Scan file on disk slice-by-slice
+        // Per-slice check: reuse any streaming-verified valid slice that lies within `file_len`
+        // and only seek/read slices that were not verified in memory.
         let mut f = File::open(&fpath)?;
         let file_len = f.metadata()?.len();
         let mut damaged = Vec::new();
         let mut ok_cnt = 0usize;
-        let mut buf = vec![0u8; slice_size];
+        let mut file_reread_bytes = 0u64;
+        let mut buf: Vec<u8> = Vec::new();
 
         for sidx in 0..num_slices {
             let offset = (sidx as u64) * set.slice_size;
             let want_len = ((desc.length - offset).min(set.slice_size)) as usize;
-            if offset >= file_len {
+            if offset >= file_len || (file_len - offset) < (want_len as u64) {
                 damaged.push(sidx);
                 continue;
             }
-            let readable = ((file_len - offset).min(want_len as u64)) as usize;
-            if readable < want_len {
-                damaged.push(sidx);
+            if cached_map.and_then(|m| m.get(&sidx)) == Some(&true) {
+                ok_cnt += 1;
                 continue;
+            }
+
+            if buf.len() < slice_size {
+                buf.resize(slice_size, 0);
             }
             f.seek(SeekFrom::Start(offset))?;
             f.read_exact(&mut buf[..want_len])?;
-            disk_reread_bytes += want_len as u64;
+            file_reread_bytes += want_len as u64;
 
             if let Some(csums) = expected {
                 if sidx < csums.len() {
@@ -541,27 +798,26 @@ pub fn verify_par2_set(
         }
 
         // Also check trailing junk bytes beyond desc.length
-        if file_len != desc.length && damaged.is_empty() {
-            // File has extra bytes; treat as needing truncation/repair of last slice or metadata fix
-            if file_len > desc.length {
-                let mut md5 = Md5::new();
-                f.seek(SeekFrom::Start(0))?;
-                let mut left = desc.length as usize;
-                while left > 0 {
-                    let n = left.min(buf.len());
-                    f.read_exact(&mut buf[..n])?;
-                    disk_reread_bytes += n as u64;
-                    md5.update(&buf[..n]);
-                    left -= n;
-                }
-                let actual_full: [u8; 16] = md5.finalize().into();
-                if actual_full != desc.hash_full && num_slices > 0 {
-                    damaged.push(num_slices - 1);
-                    ok_cnt = ok_cnt.saturating_sub(1);
-                }
+        if file_len > desc.length && damaged.is_empty() {
+            let mut md5 = Md5::new();
+            let mut stream_buf = vec![0u8; 256 * 1024];
+            f.seek(SeekFrom::Start(0))?;
+            let mut left = desc.length;
+            while left > 0 {
+                let n = (left as usize).min(stream_buf.len());
+                f.read_exact(&mut stream_buf[..n])?;
+                file_reread_bytes += n as u64;
+                md5.update(&stream_buf[..n]);
+                left -= n as u64;
+            }
+            let actual_full: [u8; 16] = md5.finalize().into();
+            if actual_full != desc.hash_full && num_slices > 0 {
+                damaged.push(num_slices - 1);
+                ok_cnt = ok_cnt.saturating_sub(1);
             }
         }
 
+        disk_reread_bytes += file_reread_bytes;
         valid_slices += ok_cnt;
         missing_or_damaged += damaged.len();
         file_statuses.push(Par2FileVerifyStatus {
@@ -570,7 +826,7 @@ pub fn verify_par2_set(
             total_slices: num_slices,
             valid_slices: ok_cnt,
             damaged_slices: damaged,
-            verified_without_reread: false,
+            verified_without_reread: file_reread_bytes == 0,
         });
     }
 
@@ -619,6 +875,7 @@ pub fn repair_par2_set_with_limits(
             repaired_files: Vec::new(),
             in_place,
             verified_after_repair: true,
+            disk_read_bytes: 0,
         });
     }
     if !verify.repairable {
@@ -633,6 +890,7 @@ pub fn repair_par2_set_with_limits(
     let mem_budget = (max_memory_mb.max(1)) * 1024 * 1024;
 
     struct GlobalSlice {
+        file_id: [u8; 16],
         filename: String,
         file_len: u64,
         local_idx: usize,
@@ -656,6 +914,7 @@ pub fn repair_par2_set_with_limits(
             .unwrap_or_default();
         for lidx in 0..num_slices {
             global_slices.push(GlobalSlice {
+                file_id: *fid,
                 filename: desc.filename.clone(),
                 file_len: desc.length,
                 local_idx: lidx,
@@ -722,14 +981,35 @@ pub fn repair_par2_set_with_limits(
         }
     }
 
-    // Bound stripe size so `2 * m * stripe_bytes <= mem_budget` (respects `par2_memory_mb`!)
-    // Always keep stripe_bytes even for 16-bit GF(2^16) words.
-    let max_stripe = (mem_budget / (m.max(1) * 2 + 1)).max(4096) & !1usize;
+    // Bound stripe size so each buffer stays <= 1 MiB (avoids large-zone heap retention) and
+    // respects `max_memory_mb`. Always keep stripe_bytes even for 16-bit GF(2^16) words.
+    let max_stripe = (mem_budget / (m.max(1) * 2 + 1)).clamp(4096, 1024 * 1024) & !1usize;
     let stripe_size = slice_size.min(max_stripe).max(2);
+
+    // Batch input slices into reusable <= 1 MiB buffers so threads are spawned per batch (~32 slices)
+    // instead of once per input slice.
+    let batch_mem_budget = (mem_budget / 8).clamp(2 * 1024 * 1024, 16 * 1024 * 1024);
+    let batch_cap = (batch_mem_budget / stripe_size.max(1)).clamp(1, 32);
+
+    let mut batch_bufs: Vec<Vec<u8>> = (0..batch_cap).map(|_| vec![0u8; stripe_size]).collect();
+    let mut batch_bases: Vec<u16> = Vec::with_capacity(batch_cap);
+    let valid_slice_indices: Vec<usize> = global_slices
+        .iter()
+        .enumerate()
+        .filter(|(_, gs)| gs.valid)
+        .map(|(i, _)| i)
+        .collect();
 
     let mut repaired_files_set = std::collections::BTreeSet::new();
     let mut rw_files: HashMap<String, File> = HashMap::new();
     let mut open_ro_files: HashMap<String, File> = HashMap::new();
+    let mut disk_read_bytes = 0u64;
+
+    // Accumulate exact PAR2 slice checksums (MD5 + CRC32) for every reconstructed slice in memory
+    // across stripes so post-repair verification requires ZERO extra disk reads when IFSC is present.
+    let mut slice_hashers: Vec<(Md5, crc32fast::Hasher)> = (0..m)
+        .map(|_| (Md5::new(), crc32fast::Hasher::new()))
+        .collect();
 
     let mut stripe_off = 0usize;
     while stripe_off < slice_size {
@@ -746,50 +1026,79 @@ pub fn repair_par2_set_with_limits(
             })
             .collect();
 
-        let mut slice_buf = vec![0u8; stripe_len];
-        for (gidx, gs) in global_slices.iter().enumerate() {
-            if !gs.valid {
-                continue;
-            }
-            let file = match open_ro_files.get_mut(&gs.filename) {
-                Some(f) => f,
-                None => {
-                    let f = File::open(work_dir.join(&gs.filename))?;
-                    open_ro_files.insert(gs.filename.clone(), f);
-                    open_ro_files.get_mut(&gs.filename).unwrap()
+        for batch_indices in valid_slice_indices.chunks(batch_cap) {
+            batch_bases.clear();
+            for (slot, &gidx) in batch_indices.iter().enumerate() {
+                let gs = &global_slices[gidx];
+                let file = match open_ro_files.get_mut(&gs.filename) {
+                    Some(f) => f,
+                    None => {
+                        let f = File::open(work_dir.join(&gs.filename))?;
+                        open_ro_files.insert(gs.filename.clone(), f);
+                        open_ro_files.get_mut(&gs.filename).unwrap()
+                    }
+                };
+                let base_off = (gs.local_idx as u64) * set.slice_size + (stripe_off as u64);
+                let buf = &mut batch_bufs[slot][..stripe_len];
+                if base_off < gs.file_len {
+                    let read_len = ((gs.file_len - base_off).min(stripe_len as u64)) as usize;
+                    file.seek(SeekFrom::Start(base_off))?;
+                    file.read_exact(&mut buf[..read_len])?;
+                    disk_read_bytes += read_len as u64;
+                    if read_len < stripe_len {
+                        buf[read_len..].fill(0);
+                    }
+                } else {
+                    buf.fill(0);
                 }
-            };
-            let base_off = (gs.local_idx as u64) * set.slice_size + (stripe_off as u64);
-            slice_buf.fill(0);
-            if base_off < gs.file_len {
-                let read_len = ((gs.file_len - base_off).min(stripe_len as u64)) as usize;
-                file.seek(SeekFrom::Start(base_off))?;
-                file.read_exact(&mut slice_buf[..read_len])?;
+                batch_bases.push(constants[gidx]);
             }
 
-            let base = constants[gidx];
+            let n_in_batch = batch_bases.len();
             if threads > 1 && m >= 2 {
-                // Parallelize across `rhs` rows using bounded `threads`
                 let chunk_rows = m.div_ceil(threads);
+                let bufs_ref = &batch_bufs[..n_in_batch];
+                let bases_ref = &batch_bases;
+                let rec_ref = &chosen_recovery;
                 std::thread::scope(|s| {
                     for (t_idx, rhs_chunk) in rhs.chunks_mut(chunk_rows).enumerate() {
                         let start_r = t_idx * chunk_rows;
-                        let exps: Vec<u32> = (0..rhs_chunk.len())
-                            .map(|k| chosen_recovery[start_r + k].0)
-                            .collect();
-                        let sb = &slice_buf;
                         s.spawn(move || {
-                            for (dst, exp) in rhs_chunk.iter_mut().zip(exps) {
-                                let coeff = gf_pow(base, exp);
-                                gf_mul_add_slice(dst, sb, coeff);
+                            for (slot, &base) in bases_ref.iter().enumerate() {
+                                let sb = &bufs_ref[slot][..stripe_len];
+                                for (k, dst) in rhs_chunk.iter_mut().enumerate() {
+                                    let exp = rec_ref[start_r + k].0;
+                                    let coeff = gf_pow(base, exp);
+                                    gf_mul_add_slice(dst, sb, coeff);
+                                }
+                            }
+                        });
+                    }
+                });
+            } else if threads > 1 && m == 1 && stripe_len >= 4096 {
+                let chunk_bytes = (stripe_len.div_ceil(threads) + 1) & !1usize;
+                let exp = chosen_recovery[0].0;
+                let coeffs: Vec<u16> = batch_bases.iter().map(|&b| gf_pow(b, exp)).collect();
+                let bufs_ref = &batch_bufs[..n_in_batch];
+                let coeffs_ref = &coeffs;
+                std::thread::scope(|s| {
+                    for (t_idx, dst_chunk) in rhs[0].chunks_mut(chunk_bytes).enumerate() {
+                        let start_b = t_idx * chunk_bytes;
+                        let end_b = start_b + dst_chunk.len();
+                        s.spawn(move || {
+                            for (slot, &coeff) in coeffs_ref.iter().enumerate() {
+                                gf_mul_add_slice(dst_chunk, &bufs_ref[slot][start_b..end_b], coeff);
                             }
                         });
                     }
                 });
             } else {
-                for (r, (exp, _)) in chosen_recovery.iter().enumerate() {
-                    let coeff = gf_pow(base, *exp);
-                    gf_mul_add_slice(&mut rhs[r], &slice_buf, coeff);
+                for (slot, &base) in batch_bases.iter().enumerate() {
+                    let sb = &batch_bufs[slot][..stripe_len];
+                    for (r, (exp, _)) in chosen_recovery.iter().enumerate() {
+                        let coeff = gf_pow(base, *exp);
+                        gf_mul_add_slice(&mut rhs[r], sb, coeff);
+                    }
                 }
             }
         }
@@ -814,6 +1123,19 @@ pub fn repair_par2_set_with_limits(
                     });
                 }
             });
+        } else if threads > 1 && m == 1 && stripe_len >= 4096 {
+            let chunk_bytes = (stripe_len.div_ceil(threads) + 1) & !1usize;
+            let rhs_ref = &rhs[0];
+            let inv_coeff = mat[0][1];
+            std::thread::scope(|s| {
+                for (t_idx, dst_chunk) in recovered_stripes[0].chunks_mut(chunk_bytes).enumerate() {
+                    let start_b = t_idx * chunk_bytes;
+                    let end_b = start_b + dst_chunk.len();
+                    s.spawn(move || {
+                        gf_mul_add_slice(dst_chunk, &rhs_ref[start_b..end_b], inv_coeff);
+                    });
+                }
+            });
         } else {
             for c in 0..m {
                 for r in 0..m {
@@ -825,6 +1147,10 @@ pub fn repair_par2_set_with_limits(
 
         for (c, &gidx) in missing_indices.iter().enumerate() {
             let gs = &global_slices[gidx];
+            // Feed exact reconstructed zero-padded slice stripe into per-slice MD5 + CRC32 hashers
+            slice_hashers[c].0.update(&recovered_stripes[c]);
+            slice_hashers[c].1.update(&recovered_stripes[c]);
+
             let fpath = work_dir.join(&gs.filename);
             let file = match rw_files.get_mut(&gs.filename) {
                 Some(f) => f,
@@ -868,20 +1194,54 @@ pub fn repair_par2_set_with_limits(
     }
     drop(rw_files);
 
-    // Post-repair verification (full MD5 check)
+    // Post-repair verification:
+    // 1. Verify every reconstructed slice's in-memory MD5 + CRC32 against IFSC checksums (0 extra reads!).
+    // 2. For any file lacking complete IFSC checksums, fall back to bounded 256 KiB streaming MD5.
     let mut verified_after = true;
-    for fid in &set.recovery_file_ids {
-        if let Some(desc) = set.files.get(fid) {
-            let fpath = work_dir.join(&desc.filename);
-            if !fpath.exists() {
-                verified_after = false;
-                break;
+    for (c, (md5_h, crc_h)) in slice_hashers.into_iter().enumerate() {
+        let gs = &global_slices[missing_indices[c]];
+        if let Some(csums) = set.checksums.get(&gs.file_id) {
+            if let Some(expected) = csums.get(gs.local_idx) {
+                let actual = Par2SliceChecksum {
+                    md5: md5_h.finalize().into(),
+                    crc32: crc_h.finalize(),
+                };
+                if actual != *expected {
+                    verified_after = false;
+                    break;
+                }
             }
-            let bytes = std::fs::read(&fpath)?;
-            let actual_md5: [u8; 16] = Md5::digest(&bytes).into();
-            if actual_md5 != desc.hash_full || bytes.len() as u64 != desc.length {
-                verified_after = false;
-                break;
+        }
+    }
+
+    if verified_after {
+        for fid in &set.recovery_file_ids {
+            if let Some(desc) = set.files.get(fid) {
+                let fpath = work_dir.join(&desc.filename);
+                if !fpath.exists() {
+                    verified_after = false;
+                    break;
+                }
+                let num_slices = desc.length.div_ceil(set.slice_size) as usize;
+                let has_full_ifsc = set
+                    .checksums
+                    .get(fid)
+                    .map(|v| v.len() == num_slices)
+                    .unwrap_or(false);
+                if has_full_ifsc {
+                    if std::fs::metadata(&fpath)?.len() != desc.length {
+                        verified_after = false;
+                        break;
+                    }
+                } else {
+                    let (ok, read_bytes) =
+                        verify_file_md5_streaming(&fpath, desc.length, &desc.hash_full)?;
+                    disk_read_bytes += read_bytes;
+                    if !ok {
+                        verified_after = false;
+                        break;
+                    }
+                }
             }
         }
     }
@@ -898,6 +1258,7 @@ pub fn repair_par2_set_with_limits(
         repaired_files: repaired_files_set.into_iter().collect(),
         in_place,
         verified_after_repair: verified_after,
+        disk_read_bytes,
     })
 }
 
@@ -1120,5 +1481,149 @@ mod tests {
             use std::os::unix::fs::MetadataExt;
             assert_eq!(std::fs::metadata(&f1).unwrap().ino(), orig_ino);
         }
+    }
+
+    #[test]
+    fn test_gf_mul_add_slice_fast_matches_reference() {
+        let coeffs = [0u16, 1, 2, 3, 0x00FF, 0xFF00, 0x1234, 0xABCD, 0xFFFF];
+        let lengths = [0usize, 2, 4, 6, 8, 14, 30, 32, 34, 62, 64, 66, 1024, 4098];
+
+        for &len in &lengths {
+            let src: Vec<u8> = (0..len).map(|i| ((i * 53 + 11) % 256) as u8).collect();
+            let init_dst: Vec<u8> = (0..len).map(|i| ((i * 97 + 23) % 256) as u8).collect();
+
+            for &coeff in &coeffs {
+                let mut ref_dst = init_dst.clone();
+                for i in 0..(len / 2) {
+                    let s = u16::from_le_bytes([src[2 * i], src[2 * i + 1]]);
+                    let d = u16::from_le_bytes([ref_dst[2 * i], ref_dst[2 * i + 1]]);
+                    let out = d ^ gf_mul(s, coeff);
+                    ref_dst[2 * i..2 * i + 2].copy_from_slice(&out.to_le_bytes());
+                }
+
+                let mut fast_dst = init_dst.clone();
+                gf_mul_add_slice(&mut fast_dst, &src, coeff);
+                assert_eq!(fast_dst, ref_dst, "fast mismatch len={len} coeff={coeff:#x}");
+
+                let mut tbl_dst = init_dst.clone();
+                if coeff == 0 {
+                    // unchanged
+                } else if coeff == 1 {
+                    gf_xor_slice(&mut tbl_dst, &src);
+                } else {
+                    gf_mul_add_slice_table(&mut tbl_dst, &src, coeff);
+                }
+                assert_eq!(tbl_dst, ref_dst, "table mismatch len={len} coeff={coeff:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_per_slice_streaming_reuse_and_incremental_recovery_refresh() {
+        let dir = tempdir().unwrap();
+        let f1 = dir.path().join("big.bin");
+        let f2 = dir.path().join("clean.bin");
+
+        let slice_size = 1024u64;
+        // 16 slices in big.bin (16 KiB), 8 slices in clean.bin (8 KiB)
+        let data1: Vec<u8> = (0..(16 * 1024)).map(|i| ((i * 37 + 5) % 256) as u8).collect();
+        let data2: Vec<u8> = (0..(8 * 1024)).map(|i| ((i * 19 + 9) % 256) as u8).collect();
+        std::fs::write(&f1, &data1).unwrap();
+        std::fs::write(&f2, &data2).unwrap();
+
+        let par2_paths = create_par2_set(
+            &[f1.clone(), f2.clone()],
+            dir.path(),
+            "set1",
+            slice_size,
+            &[(0, 2), (2, 2)],
+        )
+        .unwrap();
+
+        // Initially load ONLY the base index .par2 (0 recovery slices), move recovery vols aside
+        let index_path = par2_paths[0].clone();
+        let vol_paths = par2_paths[1..].to_vec();
+        let stash_dir = tempdir().unwrap();
+        let mut stashed_vols = Vec::new();
+        for vp in &vol_paths {
+            let dst = stash_dir.path().join(vp.file_name().unwrap());
+            std::fs::rename(vp, &dst).unwrap();
+            stashed_vols.push((dst, vp.clone()));
+        }
+
+        let mut sets = load_par2_files(&[index_path]).unwrap();
+        let mut set = sets.drain().next().unwrap().1;
+        assert_eq!(set.recovery_slice_count(), 0);
+
+        // Simulate streaming download where slices 4 and 5 of big.bin were missing (zeroed on disk)
+        let mut damaged1 = data1.clone();
+        damaged1[4096..6144].fill(0);
+        std::fs::write(&f1, &damaged1).unwrap();
+
+        let mut sv = StreamingPar2Verifier::default();
+        sv.register_set(&set);
+        // Feed clean.bin completely and big.bin except slices 4..6
+        sv.feed_contiguous_range("clean.bin", 0, &data2, data2.len() as u64);
+        sv.feed_contiguous_range("big.bin", 0, &data1[0..4096], data1.len() as u64);
+        sv.feed_contiguous_range("big.bin", 6144, &data1[6144..], data1.len() as u64);
+
+        // Verify should ONLY re-read the 2 unverified slices (2048 bytes), NOT all 16 KiB + 8 KiB!
+        let mut vrep = verify_par2_set(&set, dir.path(), Some(&sv)).unwrap();
+        assert!(vrep.needs_repair);
+        assert!(!vrep.repairable);
+        assert_eq!(vrep.missing_or_damaged_slices, 2);
+        assert_eq!(vrep.disk_reread_bytes, 2 * slice_size);
+
+        // Now "download" the recovery volume and refresh without re-reading data files
+        std::fs::rename(&stashed_vols[0].0, &stashed_vols[0].1).unwrap();
+        let added = refresh_recovery_slices(&mut set, &mut vrep, dir.path()).unwrap();
+        assert_eq!(added, 2);
+        assert_eq!(vrep.available_recovery_slices, 2);
+        assert!(vrep.repairable);
+        // Refreshing again adds 0 duplicate slices
+        assert_eq!(refresh_recovery_slices(&mut set, &mut vrep, dir.path()).unwrap(), 0);
+
+        // Repair with multiple threads & small stripe bound (forces multi-stripe + in-memory slice MD5)
+        let rrep = repair_par2_set_with_limits(&set, dir.path(), &vrep, true, 4, 1).unwrap();
+        assert_eq!(rrep.repaired_slices, 2);
+        assert!(rrep.verified_after_repair);
+        assert_eq!(rrep.repaired_files, vec!["big.bin".to_string()]);
+        // Only the 22 valid slices (22 KiB) were read during repair; 0 bytes re-read for post-repair MD5
+        assert_eq!(rrep.disk_read_bytes, 22 * slice_size);
+        assert_eq!(std::fs::read(&f1).unwrap(), data1);
+        assert_eq!(std::fs::read(&f2).unwrap(), data2);
+    }
+
+    #[test]
+    fn test_single_missing_slice_parallel_repair() {
+        let dir = tempdir().unwrap();
+        let f1 = dir.path().join("single.bin");
+        let slice_size = 8192u64;
+        let data: Vec<u8> = (0..(4 * 8192)).map(|i| ((i * 29 + 3) % 256) as u8).collect();
+        std::fs::write(&f1, &data).unwrap();
+
+        let par2_paths = create_par2_set(
+            std::slice::from_ref(&f1),
+            dir.path(),
+            "single",
+            slice_size,
+            &[(0, 1)],
+        )
+        .unwrap();
+        let sets = load_par2_files(&par2_paths).unwrap();
+        let set = sets.values().next().unwrap();
+
+        let mut bad = data.clone();
+        bad[8192..16384].fill(0x55);
+        std::fs::write(&f1, &bad).unwrap();
+
+        let vrep = verify_par2_set(set, dir.path(), None).unwrap();
+        assert_eq!(vrep.missing_or_damaged_slices, 1);
+
+        // Exercises the m == 1 && threads > 1 && stripe_len >= 4096 parallel chunk path
+        let rrep = repair_par2_set_with_limits(set, dir.path(), &vrep, true, 4, 64).unwrap();
+        assert_eq!(rrep.repaired_slices, 1);
+        assert!(rrep.verified_after_repair);
+        assert_eq!(std::fs::read(&f1).unwrap(), data);
     }
 }
