@@ -2304,41 +2304,45 @@ impl RollingCrc32 {
     }
 }
 
-/// Validate that a PAR2 descriptor filename resolves strictly inside `work_dir`.
-/// Allows normal relative subdirectories (including Windows `\` separators) and filenames
-/// containing consecutive dots (e.g. `Show..S01E01.bin`, `Name...mkv`), while rejecting
-/// empty names, NUL bytes, leading separators, drive prefixes, bare `.`, and any `..` component.
+/// Sanitize and resolve a PAR2 descriptor filename strictly inside `work_dir`.
+///
+/// - Normalizes Windows `\` separators to `/`.
+/// - Preserves normal relative subdirectories (e.g. `sub/C.bin`) and filenames with
+///   consecutive dots (e.g. `Show..S01E01.bin`, `Name...mkv`).
+/// - Rewrites any `..` path component to `%2E%2E` (matching standard `par2cmdline`
+///   sanitization), strips leading/trailing/redundant `/` and `.` components, and encodes
+///   Windows drive colons (`C:` -> `C%3A`) so the resolved path can NEVER escape `work_dir`.
+/// - Rejects only unrepresentable inputs (empty strings, NUL bytes, or paths with no
+///   normal components remaining such as `"."` or `"/"`).
 fn safe_par2_target_path(work_dir: &Path, filename: &str) -> Result<PathBuf> {
-    if filename.is_empty()
-        || filename.contains('\0')
-        || filename.starts_with('/')
-        || filename.starts_with('\\')
-    {
+    if filename.is_empty() || filename.contains('\0') {
         return Err(NzbError::Par2(format!(
             "Unsafe PAR2 filename rejected: {filename:?}"
         )));
     }
     let normalized = filename.replace('\\', "/");
-    if normalized.ends_with('/') {
-        return Err(NzbError::Par2(format!(
-            "Unsafe PAR2 filename rejected: {filename:?}"
-        )));
-    }
-    let bytes = normalized.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        return Err(NzbError::Par2(format!(
-            "Unsafe PAR2 filename rejected: {filename:?}"
-        )));
-    }
 
     let mut clean_rel = PathBuf::new();
-    for comp in Path::new(&normalized).components() {
-        match comp {
-            std::path::Component::Normal(c) => clean_rel.push(c),
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir
-            | std::path::Component::RootDir
-            | std::path::Component::Prefix(_) => {
+    for (idx, raw_seg) in normalized.split('/').enumerate() {
+        if raw_seg.is_empty() || raw_seg == "." {
+            continue;
+        }
+        let seg: std::borrow::Cow<'_, str> = if raw_seg == ".." {
+            std::borrow::Cow::Borrowed("%2E%2E")
+        } else if idx == 0 {
+            let b = raw_seg.as_bytes();
+            if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+                std::borrow::Cow::Owned(raw_seg.replacen(':', "%3A", 1))
+            } else {
+                std::borrow::Cow::Borrowed(raw_seg)
+            }
+        } else {
+            std::borrow::Cow::Borrowed(raw_seg)
+        };
+        let mut comps = Path::new(seg.as_ref()).components();
+        match (comps.next(), comps.next()) {
+            (Some(std::path::Component::Normal(c)), None) => clean_rel.push(c),
+            _ => {
                 return Err(NzbError::Par2(format!(
                     "Unsafe PAR2 filename rejected: {filename:?}"
                 )));
@@ -7692,16 +7696,30 @@ mod tests {
             work_dir.join("sub").join("C.bin")
         );
 
-        // Unsafe filenames must all be rejected by `safe_par2_target_path`
-        let bad_names = [
-            "../escape.bin",
-            "/etc/passwd",
-            "a\\..\\b.bin",
-            "bad\0name",
-            ".",
-            "..",
-            "",
-        ];
+        // Traversal/absolute paths are sanitized strictly inside `work_dir` (matching par2cmdline)
+        assert_eq!(
+            safe_par2_target_path(&work_dir, "../escape.bin").unwrap(),
+            work_dir.join("%2E%2E").join("escape.bin")
+        );
+        assert_eq!(
+            safe_par2_target_path(&work_dir, "/etc/passwd").unwrap(),
+            work_dir.join("etc").join("passwd")
+        );
+        assert_eq!(
+            safe_par2_target_path(&work_dir, "a\\..\\b.bin").unwrap(),
+            work_dir.join("a").join("%2E%2E").join("b.bin")
+        );
+        assert_eq!(
+            safe_par2_target_path(&work_dir, "C:\\dir\\file.bin").unwrap(),
+            work_dir.join("C%3A").join("dir").join("file.bin")
+        );
+        assert_eq!(
+            safe_par2_target_path(&work_dir, "..").unwrap(),
+            work_dir.join("%2E%2E")
+        );
+
+        // Truly unrepresentable filenames are still rejected cleanly
+        let bad_names = ["bad\0name", ".", "/", ""];
         for bad in bad_names {
             assert!(
                 safe_par2_target_path(&work_dir, bad).is_err(),
@@ -7783,9 +7801,57 @@ mod tests {
         assert_eq!(std::fs::read(sub_dir.join("D.bin")).unwrap(), data_sub_win);
         assert!(!obf_d.exists());
 
-        // Now verify unsafe filenames: `verify_par2_set_cancellable` MUST return Ok (non-fatal!)
-        // with `unsafe_path == true` and `repairable == false`, and repair MUST refuse to write
-        // outside `work_dir`.
+        // A PAR2 set containing `A.bin` + `../X.bin` (with `XXXX.bin` on disk) must
+        // sanitize `../X.bin` to `work_dir/%2E%2E/X.bin`, repair `A.bin` if damaged, never
+        // touch parent directory, and complete cleanly!
+        {
+            let p35_dir = parent_dir.path().join("p35_work");
+            std::fs::create_dir_all(&p35_dir).unwrap();
+            let data_a: Vec<u8> = (0..4096).map(|i| ((i * 13 + 5) & 0xFF) as u8).collect();
+            let data_x: Vec<u8> = (0..4096).map(|i| ((i * 29 + 7) & 0xFF) as u8).collect();
+            let fa = p35_dir.join("A.bin");
+            let fx = p35_dir.join("XXXX.bin");
+            std::fs::write(&fa, &data_a).unwrap();
+            std::fs::write(&fx, &data_x).unwrap();
+            let par2_p35 = create_par2_set(
+                &[fa.clone(), fx.clone()],
+                &p35_dir,
+                "p35",
+                1024,
+                &[(0, 2)],
+            )
+            .unwrap();
+            let mut psets = load_par2_files(&par2_p35).unwrap();
+            let mut pset = psets.drain().next().unwrap().1;
+            for desc in pset.files.values_mut() {
+                if desc.filename == "XXXX.bin" {
+                    desc.filename = "../X.bin".to_string();
+                }
+            }
+            // Damage 1 slice in A.bin while XXXX.bin is intact under its obfuscated name
+            let mut dmg_a = data_a.clone();
+            dmg_a[100] ^= 0xFF;
+            std::fs::write(&fa, &dmg_a).unwrap();
+
+            let vrep = verify_par2_set_cancellable(&pset, &p35_dir, None, false, None).unwrap();
+            assert!(vrep.needs_repair);
+            assert!(vrep.repairable);
+            assert_eq!(vrep.missing_or_damaged_slices, 1);
+
+            let rrep = repair_par2_set_cancellable(&pset, &p35_dir, &vrep, true, 0, 64, None).unwrap();
+            assert_eq!(rrep.repaired_slices, 1);
+            assert!(rrep.verified_after_repair);
+            assert_eq!(std::fs::read(&fa).unwrap(), data_a);
+            assert_eq!(
+                std::fs::read(p35_dir.join("%2E%2E").join("X.bin")).unwrap(),
+                data_x
+            );
+            assert!(!parent_dir.path().join("X.bin").exists());
+        }
+
+        // Now verify truly unrepresentable filenames (`""`, `"."`, `"/"`, `"bad\0name"`):
+        // `verify_par2_set_cancellable` MUST return Ok (non-fatal!) with `unsafe_path == true`
+        // and `repairable == false`, and repair MUST refuse to write outside `work_dir`.
         let unsafe_dir = parent_dir.path().join("unsafe_work");
         std::fs::create_dir_all(&unsafe_dir).unwrap();
         let f_safe = unsafe_dir.join("safe.bin");
