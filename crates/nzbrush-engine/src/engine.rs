@@ -30,8 +30,9 @@ use nzbrush_core::nzb::{
     parse_nzb, strip_braced_password,
 };
 use nzbrush_core::par2::{
-    compute_par2_range_crc_fragments, load_par2_files, verify_par2_range_fast, Par2FileSpec,
-    Par2SliceCrcFragment, StreamingPar2Snapshot, StreamingPar2Verifier,
+    compute_par2_range_crc_fragments, count_recovery_slices_for_set, load_par2_files,
+    verify_par2_range_fast, Par2FileSpec, Par2SliceCrcFragment, StreamingPar2Snapshot,
+    StreamingPar2Verifier,
 };
 use nzbrush_core::schedule::{due_schedules_at, startup_effective_actions};
 use nzbrush_core::state::{
@@ -5165,13 +5166,10 @@ impl<'a> Par2VolumeFetcher for EnginePar2Fetcher<'a> {
             }
 
             // Count ONLY recovery slices belonging to `target_set_id` (multi-set PAR2 support)
-            // off the Tokio async worker thread.
+            // using a header-only scan off the Tokio async worker thread (avoids hashing payloads twice).
             if !finalized_paths.is_empty() {
                 let counted = tokio::task::spawn_blocking(move || {
-                    load_par2_files(&finalized_paths)
-                        .ok()
-                        .and_then(|sets| sets.get(&target_set_id).map(|s| s.recovery_slice_count()))
-                        .unwrap_or(0)
+                    count_recovery_slices_for_set(&finalized_paths, target_set_id)
                 })
                 .await
                 .unwrap_or(0);

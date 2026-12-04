@@ -886,8 +886,61 @@ pub fn update_report_recovery_slices(set: &Par2Set, report: &mut Par2VerifyRepor
         !report.needs_repair || report.available_recovery_slices >= report.missing_or_damaged_slices;
 }
 
+/// Fast header-only count of distinct PAR2 recovery slice packets matching `target_set_id`
+/// across `paths` without reading or hashing slice payloads (seeks past packet bodies).
+/// Falls back to scanning bytes if a file contains non-aligned packet boundaries.
+pub fn count_recovery_slices_for_set(paths: &[PathBuf], target_set_id: [u8; 16]) -> usize {
+    let mut exponents = std::collections::HashSet::new();
+    for p in paths {
+        let Ok(mut f) = File::open(p) else {
+            continue;
+        };
+        let Ok(meta) = f.metadata() else {
+            continue;
+        };
+        let file_len = meta.len();
+        let mut pos = 0u64;
+        let mut hdr = [0u8; 68];
+        let mut needs_fallback = false;
+        while pos + 64 <= file_len {
+            if f.seek(SeekFrom::Start(pos)).is_err() {
+                needs_fallback = true;
+                break;
+            }
+            let want = if pos + 68 <= file_len { 68 } else { 64 };
+            if f.read_exact(&mut hdr[..want]).is_err() {
+                needs_fallback = true;
+                break;
+            }
+            if &hdr[0..8] != PAR2_MAGIC {
+                needs_fallback = true;
+                break;
+            }
+            let pkt_len = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+            if pkt_len < 64 || pos.saturating_add(pkt_len) > file_len {
+                needs_fallback = true;
+                break;
+            }
+            if hdr[32..48] == target_set_id && &hdr[48..64] == TYPE_RECV_SLIC && pkt_len >= 68 {
+                let exp = u32::from_le_bytes(hdr[64..68].try_into().unwrap());
+                exponents.insert(exp);
+            }
+            pos = pos.saturating_add(pkt_len);
+        }
+        if needs_fallback {
+            if let Ok(sets) = load_par2_files(std::slice::from_ref(p)) {
+                if let Some(s) = sets.get(&target_set_id) {
+                    exponents.extend(s.recovery_slices.keys().copied());
+                }
+            }
+        }
+    }
+    exponents.len()
+}
+
 /// Parse PAR2 recovery packets for `set.set_id` from `paths` and merge any newly discovered
 /// recovery slices into `set`, skipping already-loaded recovery exponents.
+/// Verifies packet MD5 checksums in parallel when multiple new recovery packets are present.
 /// Returns the number of newly added recovery slices.
 pub fn load_recovery_slices_from_files(set: &mut Par2Set, paths: &[PathBuf]) -> Result<usize> {
     let before = set.recovery_slices.len();
@@ -895,6 +948,8 @@ pub fn load_recovery_slices_from_files(set: &mut Par2Set, paths: &[PathBuf]) -> 
         let Ok(data) = std::fs::read(p) else {
             continue;
         };
+        let mut candidates: Vec<(usize, usize, u32, [u8; 16])> = Vec::new();
+        let mut seen_in_file = std::collections::HashSet::new();
         let mut pos = 0usize;
         while pos + 64 <= data.len() {
             if &data[pos..pos + 8] != PAR2_MAGIC {
@@ -920,19 +975,66 @@ pub fn load_recovery_slices_from_files(set: &mut Par2Set, paths: &[PathBuf]) -> 
             let body = &data[pos + 64..pos + pkt_len];
             if &pkt_type == TYPE_RECV_SLIC && body.len() >= 4 {
                 let exponent = u32::from_le_bytes(body[0..4].try_into().unwrap());
-                if set.recovery_slices.contains_key(&exponent) {
-                    pos += pkt_len;
-                    continue;
+                if !set.recovery_slices.contains_key(&exponent) && seen_in_file.insert(exponent) {
+                    let expected_hash: [u8; 16] = data[pos + 16..pos + 32].try_into().unwrap();
+                    candidates.push((pos, pkt_len, exponent, expected_hash));
                 }
-                let expected_hash: [u8; 16] = data[pos + 16..pos + 32].try_into().unwrap();
-                let actual_hash: [u8; 16] = Md5::digest(&data[pos + 32..pos + pkt_len]).into();
-                if actual_hash != expected_hash {
-                    pos += 8;
-                    continue;
-                }
-                set.recovery_slices.insert(exponent, body[4..].to_vec());
             }
             pos += pkt_len;
+        }
+
+        if candidates.is_empty() {
+            continue;
+        }
+
+        if candidates.len() < 4 {
+            for (cpos, clen, exponent, expected_hash) in candidates {
+                let actual_hash: [u8; 16] = Md5::digest(&data[cpos + 32..cpos + clen]).into();
+                if actual_hash == expected_hash {
+                    set.recovery_slices
+                        .insert(exponent, data[cpos + 68..cpos + clen].to_vec());
+                }
+            }
+        } else {
+            let n_threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .min(candidates.len())
+                .clamp(1, 16);
+            let next_idx = std::sync::atomic::AtomicUsize::new(0);
+            let data_ref = data.as_slice();
+            let cand_ref = candidates.as_slice();
+            let next_ref = &next_idx;
+            let verified_parts: Vec<Vec<(u32, Vec<u8>)>> = std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(n_threads);
+                for _ in 0..n_threads {
+                    handles.push(s.spawn(move || {
+                        let mut out = Vec::new();
+                        loop {
+                            let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                            if idx >= cand_ref.len() {
+                                break;
+                            }
+                            let (cpos, clen, exponent, expected_hash) = cand_ref[idx];
+                            let actual_hash: [u8; 16] =
+                                Md5::digest(&data_ref[cpos + 32..cpos + clen]).into();
+                            if actual_hash == expected_hash {
+                                out.push((exponent, data_ref[cpos + 68..cpos + clen].to_vec()));
+                            }
+                        }
+                        out
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("PAR2 recovery MD5 worker panicked"))
+                    .collect()
+            });
+            for part in verified_parts {
+                for (exponent, slice_data) in part {
+                    set.recovery_slices.entry(exponent).or_insert(slice_data);
+                }
+            }
         }
     }
     Ok(set.recovery_slices.len().saturating_sub(before))
@@ -2022,8 +2124,10 @@ pub fn repair_par2_set_cancellable(
     let stripe_size = slice_size.min(max_stripe).max(2);
 
     // Double-buffer input slice batches so disk I/O runs concurrently with persistent SIMD workers.
-    let batch_mem_budget = (mem_budget / 12).clamp(2 * 1024 * 1024, 12 * 1024 * 1024);
-    let batch_cap = (batch_mem_budget / stripe_size.max(1)).clamp(1, 16);
+    // Keep `batch_cap <= 8` with `TILE_WORDS = 1024` so each worker's nibble scratch (`8 * 4 * 1 KiB
+    // = 32 KiB`) stays 100% L1D-resident across both P-cores (128 KiB) and E-cores (64 KiB).
+    let batch_mem_budget = (mem_budget / 12).clamp(2 * 1024 * 1024, 8 * 1024 * 1024);
+    let batch_cap = (batch_mem_budget / stripe_size.max(1)).clamp(1, 8);
 
     let valid_slice_indices: Vec<usize> = global_slices
         .iter()
@@ -2078,7 +2182,7 @@ pub fn repair_par2_set_cancellable(
         std::sync::RwLock::new(BatchSlot::new(batch_cap, stripe_size, m)),
     ];
 
-    const TILE_WORDS: usize = 2048;
+    const TILE_WORDS: usize = 1024;
 
     let mut stripe_off = 0usize;
     while stripe_off < slice_size {
@@ -2088,29 +2192,50 @@ pub fn repair_par2_set_cancellable(
         let stripe_len = (slice_size - stripe_off).min(stripe_size);
         let half_len = stripe_len / 2;
 
-        // Partition `[0, half_len)` into disjoint 16-word-aligned ranges across workers so every
-        // input byte is split into nibbles exactly once across all cores and all `m >= 1` cases
-        // scale cleanly across all available threads.
-        let num_workers = if half_len < 64 {
+        let active_workers = if half_len < 64 {
             1
         } else {
             threads.min(half_len.div_ceil(64)).max(1)
         };
-        let mut word_ranges: Vec<(usize, usize)> = Vec::with_capacity(num_workers);
-        let base_step = ((half_len.div_ceil(num_workers) + 15) & !15usize).max(16);
+
+        // Partition `[0, half_len)` into fine-grained 16-word-aligned work-stealing chunks so
+        // fast P-cores and slower E-cores dynamically balance every batch without barrier stalls.
+        let target_chunks = if half_len < TILE_WORDS {
+            active_workers
+        } else {
+            (active_workers * 6)
+                .min(half_len / TILE_WORDS)
+                .max(active_workers)
+        };
+        let chunk_step = ((half_len.div_ceil(target_chunks) + 15) & !15usize).max(16);
+        let mut chunk_ranges: Vec<(usize, usize)> = Vec::with_capacity(target_chunks);
         let mut w_cur = 0usize;
-        for w_idx in 0..num_workers {
-            let w_end = if w_idx + 1 == num_workers {
-                half_len
-            } else {
-                (w_cur + base_step).min(half_len)
-            };
-            if w_cur < w_end {
-                word_ranges.push((w_cur, w_end));
-            }
+        while w_cur < half_len {
+            let w_end = (w_cur + chunk_step).min(half_len);
+            chunk_ranges.push((w_cur, w_end));
             w_cur = w_end;
         }
-        let active_workers = word_ranges.len();
+        let num_chunks = chunk_ranges.len();
+
+        struct RepairChunk {
+            w_start: usize,
+            w_end: usize,
+            rhs_lo: Vec<Vec<u8>>,
+            rhs_hi: Vec<Vec<u8>>,
+            out_interleaved: Vec<Vec<u8>>,
+        }
+        let chunks: Vec<Mutex<RepairChunk>> = chunk_ranges
+            .iter()
+            .map(|&(w_start, w_end)| {
+                Mutex::new(RepairChunk {
+                    w_start,
+                    w_end,
+                    rhs_lo: Vec::new(),
+                    rhs_hi: Vec::new(),
+                    out_interleaved: Vec::new(),
+                })
+            })
+            .collect();
 
         #[derive(Default)]
         struct BatchSync {
@@ -2123,11 +2248,14 @@ pub fn repair_par2_set_cancellable(
         let sync_mu = Mutex::new(BatchSync {
             gen: 0,
             active_slot: 0,
-            done_workers: active_workers,
+            done_workers: 0,
             finished: false,
             cancelled: false,
         });
         let sync_cv = Condvar::new();
+        let next_init_chunk = std::sync::atomic::AtomicUsize::new(0);
+        let next_batch_chunk = std::sync::atomic::AtomicUsize::new(0);
+        let next_final_chunk = std::sync::atomic::AtomicUsize::new(0);
 
         let rec_ref = &chosen_recovery;
         let inv_tables_ref = &inv_tables;
@@ -2135,37 +2263,59 @@ pub fn repair_par2_set_cancellable(
         let slot_pair_ref = &slot_pair;
         let sync_mu_ref = &sync_mu;
         let sync_cv_ref = &sync_cv;
+        let chunks_ref = chunks.as_slice();
+        let next_init_ref = &next_init_chunk;
+        let next_batch_ref = &next_batch_chunk;
+        let next_final_ref = &next_final_chunk;
 
         let mut recovered_stripes = vec![vec![0u8; stripe_len]; m];
         let mut io_error: Option<NzbError> = None;
 
-        let worker_outputs: Vec<(usize, usize, Vec<Vec<u8>>)> = std::thread::scope(|s| {
+        std::thread::scope(|s| {
             let mut handles = Vec::with_capacity(active_workers);
-            for &(w_start, w_end) in &word_ranges {
-                let my_words = w_end - w_start;
+            for _ in 0..active_workers {
                 handles.push(s.spawn(move || {
-                    // Initialize this worker's split-planar slice of `rhs` from recovery slices.
-                    let mut rhs_lo: Vec<Vec<u8>> = (0..m).map(|_| vec![0u8; my_words]).collect();
-                    let mut rhs_hi: Vec<Vec<u8>> = (0..m).map(|_| vec![0u8; my_words]).collect();
-                    let byte_start = stripe_off + w_start * 2;
-                    let byte_len = my_words * 2;
+                    // Phase 0: Initialize chunk `(rhs_lo, rhs_hi)` buffers in parallel.
                     let mut tmp_in = Vec::new();
-                    for (r, (_, data)) in rec_ref.iter().enumerate() {
-                        if byte_start < data.len() {
-                            let avail = (data.len() - byte_start).min(byte_len);
-                            if avail == byte_len {
-                                deinterleave_slice(
-                                    &data[byte_start..byte_start + byte_len],
-                                    &mut rhs_lo[r],
-                                    &mut rhs_hi[r],
-                                );
-                            } else {
-                                tmp_in.resize(byte_len, 0);
-                                tmp_in[..avail]
-                                    .copy_from_slice(&data[byte_start..byte_start + avail]);
-                                tmp_in[avail..].fill(0);
-                                deinterleave_slice(&tmp_in, &mut rhs_lo[r], &mut rhs_hi[r]);
+                    loop {
+                        let cid = next_init_ref.fetch_add(1, Ordering::AcqRel);
+                        if cid >= num_chunks {
+                            break;
+                        }
+                        let mut ch = chunks_ref[cid].lock().unwrap();
+                        let my_words = ch.w_end - ch.w_start;
+                        let mut rhs_lo: Vec<Vec<u8>> = (0..m).map(|_| vec![0u8; my_words]).collect();
+                        let mut rhs_hi: Vec<Vec<u8>> = (0..m).map(|_| vec![0u8; my_words]).collect();
+                        let byte_start = stripe_off + ch.w_start * 2;
+                        let byte_len = my_words * 2;
+                        for (r, (_, data)) in rec_ref.iter().enumerate() {
+                            if byte_start < data.len() {
+                                let avail = (data.len() - byte_start).min(byte_len);
+                                if avail == byte_len {
+                                    deinterleave_slice(
+                                        &data[byte_start..byte_start + byte_len],
+                                        &mut rhs_lo[r],
+                                        &mut rhs_hi[r],
+                                    );
+                                } else {
+                                    tmp_in.resize(byte_len, 0);
+                                    tmp_in[..avail]
+                                        .copy_from_slice(&data[byte_start..byte_start + avail]);
+                                    tmp_in[avail..].fill(0);
+                                    deinterleave_slice(&tmp_in, &mut rhs_lo[r], &mut rhs_hi[r]);
+                                }
                             }
+                        }
+                        ch.rhs_lo = rhs_lo;
+                        ch.rhs_hi = rhs_hi;
+                    }
+
+                    // Signal init completion so producer can publish batch 1 immediately.
+                    {
+                        let mut st = sync_mu_ref.lock().unwrap();
+                        st.done_workers += 1;
+                        if st.done_workers == active_workers {
+                            sync_cv_ref.notify_all();
                         }
                     }
 
@@ -2205,103 +2355,122 @@ pub fn repair_par2_set_cancellable(
                             let tables = &guard.tables;
                             let coeffs = &guard.coeffs;
 
-                            let mut tw0 = 0usize;
-                            while tw0 < my_words {
+                            loop {
                                 if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                                     aborted = true;
                                     break;
                                 }
-                                let tw_len = (my_words - tw0).min(TILE_WORDS);
-                                let abs_b0 = (w_start + tw0) * 2;
-                                let abs_b1 = abs_b0 + tw_len * 2;
-
-                                // Split all `n_in` input slices in this tile into nibble planes ONCE.
-                                for sl in 0..n_in {
-                                    split_interleaved_to_nibbles(
-                                        &guard.bufs[sl][abs_b0..abs_b1],
-                                        &mut nib_n0[sl][..tw_len],
-                                        &mut nib_n1[sl][..tw_len],
-                                        &mut nib_n2[sl][..tw_len],
-                                        &mut nib_n3[sl][..tw_len],
-                                    );
+                                let cid = next_batch_ref.fetch_add(1, Ordering::AcqRel);
+                                if cid >= num_chunks {
+                                    break;
                                 }
+                                let mut ch = chunks_ref[cid].lock().unwrap();
+                                let w_start = ch.w_start;
+                                let my_words = ch.w_end - w_start;
+                                let RepairChunk {
+                                    ref mut rhs_lo,
+                                    ref mut rhs_hi,
+                                    ..
+                                } = *ch;
 
-                                // Accumulate 2 outputs at a time so each output pair stays pinned
-                                // in L1 cache across all `n_in` input slices in the batch.
-                                let mut r = 0usize;
-                                while r + 1 < m {
-                                    let (lo_left, lo_right) = rhs_lo.split_at_mut(r + 1);
-                                    let (hi_left, hi_right) = rhs_hi.split_at_mut(r + 1);
-                                    let d0_lo = &mut lo_left[r][tw0..tw0 + tw_len];
-                                    let d0_hi = &mut hi_left[r][tw0..tw0 + tw_len];
-                                    let d1_lo = &mut lo_right[0][tw0..tw0 + tw_len];
-                                    let d1_hi = &mut hi_right[0][tw0..tw0 + tw_len];
+                                let mut tw0 = 0usize;
+                                while tw0 < my_words {
+                                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                                        aborted = true;
+                                        break;
+                                    }
+                                    let tw_len = (my_words - tw0).min(TILE_WORDS);
+                                    let abs_b0 = (w_start + tw0) * 2;
+                                    let abs_b1 = abs_b0 + tw_len * 2;
 
                                     for sl in 0..n_in {
-                                        let base_idx = sl * m + r;
-                                        let c0 = coeffs[base_idx];
-                                        let c1 = coeffs[base_idx + 1];
-                                        let n0 = &nib_n0[sl][..tw_len];
-                                        let n1 = &nib_n1[sl][..tw_len];
-                                        let n2 = &nib_n2[sl][..tw_len];
-                                        let n3 = &nib_n3[sl][..tw_len];
-                                        if c0 != 0 && c1 != 0 {
-                                            gf_mul_add_planar_2out(
-                                                d0_lo,
-                                                d0_hi,
-                                                d1_lo,
-                                                d1_hi,
-                                                n0,
-                                                n1,
-                                                n2,
-                                                n3,
-                                                &tables[base_idx],
-                                                &tables[base_idx + 1],
-                                            );
-                                        } else if c0 != 0 {
-                                            gf_mul_add_planar_1out(
-                                                d0_lo,
-                                                d0_hi,
-                                                n0,
-                                                n1,
-                                                n2,
-                                                n3,
-                                                &tables[base_idx],
-                                            );
-                                        } else if c1 != 0 {
-                                            gf_mul_add_planar_1out(
-                                                d1_lo,
-                                                d1_hi,
-                                                n0,
-                                                n1,
-                                                n2,
-                                                n3,
-                                                &tables[base_idx + 1],
-                                            );
-                                        }
+                                        split_interleaved_to_nibbles(
+                                            &guard.bufs[sl][abs_b0..abs_b1],
+                                            &mut nib_n0[sl][..tw_len],
+                                            &mut nib_n1[sl][..tw_len],
+                                            &mut nib_n2[sl][..tw_len],
+                                            &mut nib_n3[sl][..tw_len],
+                                        );
                                     }
-                                    r += 2;
-                                }
-                                if r < m {
-                                    let d0_lo = &mut rhs_lo[r][tw0..tw0 + tw_len];
-                                    let d0_hi = &mut rhs_hi[r][tw0..tw0 + tw_len];
-                                    for sl in 0..n_in {
-                                        let base_idx = sl * m + r;
-                                        if coeffs[base_idx] != 0 {
-                                            gf_mul_add_planar_1out(
-                                                d0_lo,
-                                                d0_hi,
-                                                &nib_n0[sl][..tw_len],
-                                                &nib_n1[sl][..tw_len],
-                                                &nib_n2[sl][..tw_len],
-                                                &nib_n3[sl][..tw_len],
-                                                &tables[base_idx],
-                                            );
-                                        }
-                                    }
-                                }
 
-                                tw0 += tw_len;
+                                    let mut r = 0usize;
+                                    while r + 1 < m {
+                                        let (lo_left, lo_right) = rhs_lo.split_at_mut(r + 1);
+                                        let (hi_left, hi_right) = rhs_hi.split_at_mut(r + 1);
+                                        let d0_lo = &mut lo_left[r][tw0..tw0 + tw_len];
+                                        let d0_hi = &mut hi_left[r][tw0..tw0 + tw_len];
+                                        let d1_lo = &mut lo_right[0][tw0..tw0 + tw_len];
+                                        let d1_hi = &mut hi_right[0][tw0..tw0 + tw_len];
+
+                                        for sl in 0..n_in {
+                                            let base_idx = sl * m + r;
+                                            let c0 = coeffs[base_idx];
+                                            let c1 = coeffs[base_idx + 1];
+                                            let n0 = &nib_n0[sl][..tw_len];
+                                            let n1 = &nib_n1[sl][..tw_len];
+                                            let n2 = &nib_n2[sl][..tw_len];
+                                            let n3 = &nib_n3[sl][..tw_len];
+                                            if c0 != 0 && c1 != 0 {
+                                                gf_mul_add_planar_2out(
+                                                    d0_lo,
+                                                    d0_hi,
+                                                    d1_lo,
+                                                    d1_hi,
+                                                    n0,
+                                                    n1,
+                                                    n2,
+                                                    n3,
+                                                    &tables[base_idx],
+                                                    &tables[base_idx + 1],
+                                                );
+                                            } else if c0 != 0 {
+                                                gf_mul_add_planar_1out(
+                                                    d0_lo,
+                                                    d0_hi,
+                                                    n0,
+                                                    n1,
+                                                    n2,
+                                                    n3,
+                                                    &tables[base_idx],
+                                                );
+                                            } else if c1 != 0 {
+                                                gf_mul_add_planar_1out(
+                                                    d1_lo,
+                                                    d1_hi,
+                                                    n0,
+                                                    n1,
+                                                    n2,
+                                                    n3,
+                                                    &tables[base_idx + 1],
+                                                );
+                                            }
+                                        }
+                                        r += 2;
+                                    }
+                                    if r < m {
+                                        let d0_lo = &mut rhs_lo[r][tw0..tw0 + tw_len];
+                                        let d0_hi = &mut rhs_hi[r][tw0..tw0 + tw_len];
+                                        for sl in 0..n_in {
+                                            let base_idx = sl * m + r;
+                                            if coeffs[base_idx] != 0 {
+                                                gf_mul_add_planar_1out(
+                                                    d0_lo,
+                                                    d0_hi,
+                                                    &nib_n0[sl][..tw_len],
+                                                    &nib_n1[sl][..tw_len],
+                                                    &nib_n2[sl][..tw_len],
+                                                    &nib_n3[sl][..tw_len],
+                                                    &tables[base_idx],
+                                                );
+                                            }
+                                        }
+                                    }
+
+                                    tw0 += tw_len;
+                                }
+                                if aborted {
+                                    break;
+                                }
                             }
                         }
 
@@ -2321,13 +2490,10 @@ pub fn repair_par2_set_cancellable(
                     }
 
                     if aborted || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                        return (w_start, w_end, Vec::new());
+                        return;
                     }
 
-                    // Final m x m multiply `recovered = mat_inv * rhs` on this worker's word range
-                    // using the same L1-tiled split-planar 2-output NEON kernel.
-                    let mut out_interleaved: Vec<Vec<u8>> =
-                        (0..m).map(|_| vec![0u8; my_words * 2]).collect();
+                    // Final m x m multiply `recovered = mat_inv * rhs` dynamically stolen per chunk.
                     let mut rec_lo = vec![vec![0u8; TILE_WORDS]; m];
                     let mut rec_hi = vec![vec![0u8; TILE_WORDS]; m];
                     let mut r_n0 = vec![0u8; TILE_WORDS];
@@ -2335,96 +2501,112 @@ pub fn repair_par2_set_cancellable(
                     let mut r_n2 = vec![0u8; TILE_WORDS];
                     let mut r_n3 = vec![0u8; TILE_WORDS];
 
-                    let mut tw0 = 0usize;
-                    while tw0 < my_words {
+                    loop {
                         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                            return (w_start, w_end, Vec::new());
+                            return;
                         }
-                        let tw_len = (my_words - tw0).min(TILE_WORDS);
-                        for c in 0..m {
-                            rec_lo[c][..tw_len].fill(0);
-                            rec_hi[c][..tw_len].fill(0);
+                        let cid = next_final_ref.fetch_add(1, Ordering::AcqRel);
+                        if cid >= num_chunks {
+                            break;
                         }
-                        for r in 0..m {
-                            split_planar_to_nibbles(
-                                &rhs_lo[r][tw0..tw0 + tw_len],
-                                &rhs_hi[r][tw0..tw0 + tw_len],
-                                &mut r_n0[..tw_len],
-                                &mut r_n1[..tw_len],
-                                &mut r_n2[..tw_len],
-                                &mut r_n3[..tw_len],
-                            );
-                            let mut c = 0usize;
-                            while c + 1 < m {
-                                let (lo_left, lo_right) = rec_lo.split_at_mut(c + 1);
-                                let (hi_left, hi_right) = rec_hi.split_at_mut(c + 1);
-                                let d0_lo = &mut lo_left[c][..tw_len];
-                                let d0_hi = &mut hi_left[c][..tw_len];
-                                let d1_lo = &mut lo_right[0][..tw_len];
-                                let d1_hi = &mut hi_right[0][..tw_len];
-                                let k0 = inv_coeffs_ref[c][r];
-                                let k1 = inv_coeffs_ref[c + 1][r];
-                                if k0 != 0 && k1 != 0 {
-                                    gf_mul_add_planar_2out(
-                                        d0_lo,
-                                        d0_hi,
-                                        d1_lo,
-                                        d1_hi,
+                        let mut ch = chunks_ref[cid].lock().unwrap();
+                        let my_words = ch.w_end - ch.w_start;
+                        let mut out_interleaved: Vec<Vec<u8>> =
+                            (0..m).map(|_| vec![0u8; my_words * 2]).collect();
+
+                        let mut tw0 = 0usize;
+                        while tw0 < my_words {
+                            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                                return;
+                            }
+                            let tw_len = (my_words - tw0).min(TILE_WORDS);
+                            for c in 0..m {
+                                rec_lo[c][..tw_len].fill(0);
+                                rec_hi[c][..tw_len].fill(0);
+                            }
+                            for r in 0..m {
+                                split_planar_to_nibbles(
+                                    &ch.rhs_lo[r][tw0..tw0 + tw_len],
+                                    &ch.rhs_hi[r][tw0..tw0 + tw_len],
+                                    &mut r_n0[..tw_len],
+                                    &mut r_n1[..tw_len],
+                                    &mut r_n2[..tw_len],
+                                    &mut r_n3[..tw_len],
+                                );
+                                let mut c = 0usize;
+                                while c + 1 < m {
+                                    let (lo_left, lo_right) = rec_lo.split_at_mut(c + 1);
+                                    let (hi_left, hi_right) = rec_hi.split_at_mut(c + 1);
+                                    let d0_lo = &mut lo_left[c][..tw_len];
+                                    let d0_hi = &mut hi_left[c][..tw_len];
+                                    let d1_lo = &mut lo_right[0][..tw_len];
+                                    let d1_hi = &mut hi_right[0][..tw_len];
+                                    let k0 = inv_coeffs_ref[c][r];
+                                    let k1 = inv_coeffs_ref[c + 1][r];
+                                    if k0 != 0 && k1 != 0 {
+                                        gf_mul_add_planar_2out(
+                                            d0_lo,
+                                            d0_hi,
+                                            d1_lo,
+                                            d1_hi,
+                                            &r_n0[..tw_len],
+                                            &r_n1[..tw_len],
+                                            &r_n2[..tw_len],
+                                            &r_n3[..tw_len],
+                                            &inv_tables_ref[c][r],
+                                            &inv_tables_ref[c + 1][r],
+                                        );
+                                    } else if k0 != 0 {
+                                        gf_mul_add_planar_1out(
+                                            d0_lo,
+                                            d0_hi,
+                                            &r_n0[..tw_len],
+                                            &r_n1[..tw_len],
+                                            &r_n2[..tw_len],
+                                            &r_n3[..tw_len],
+                                            &inv_tables_ref[c][r],
+                                        );
+                                    } else if k1 != 0 {
+                                        gf_mul_add_planar_1out(
+                                            d1_lo,
+                                            d1_hi,
+                                            &r_n0[..tw_len],
+                                            &r_n1[..tw_len],
+                                            &r_n2[..tw_len],
+                                            &r_n3[..tw_len],
+                                            &inv_tables_ref[c + 1][r],
+                                        );
+                                    }
+                                    c += 2;
+                                }
+                                if c < m && inv_coeffs_ref[c][r] != 0 {
+                                    gf_mul_add_planar_1out(
+                                        &mut rec_lo[c][..tw_len],
+                                        &mut rec_hi[c][..tw_len],
                                         &r_n0[..tw_len],
                                         &r_n1[..tw_len],
                                         &r_n2[..tw_len],
                                         &r_n3[..tw_len],
                                         &inv_tables_ref[c][r],
-                                        &inv_tables_ref[c + 1][r],
-                                    );
-                                } else if k0 != 0 {
-                                    gf_mul_add_planar_1out(
-                                        d0_lo,
-                                        d0_hi,
-                                        &r_n0[..tw_len],
-                                        &r_n1[..tw_len],
-                                        &r_n2[..tw_len],
-                                        &r_n3[..tw_len],
-                                        &inv_tables_ref[c][r],
-                                    );
-                                } else if k1 != 0 {
-                                    gf_mul_add_planar_1out(
-                                        d1_lo,
-                                        d1_hi,
-                                        &r_n0[..tw_len],
-                                        &r_n1[..tw_len],
-                                        &r_n2[..tw_len],
-                                        &r_n3[..tw_len],
-                                        &inv_tables_ref[c + 1][r],
                                     );
                                 }
-                                c += 2;
                             }
-                            if c < m && inv_coeffs_ref[c][r] != 0 {
-                                gf_mul_add_planar_1out(
-                                    &mut rec_lo[c][..tw_len],
-                                    &mut rec_hi[c][..tw_len],
-                                    &r_n0[..tw_len],
-                                    &r_n1[..tw_len],
-                                    &r_n2[..tw_len],
-                                    &r_n3[..tw_len],
-                                    &inv_tables_ref[c][r],
+                            let b0 = tw0 * 2;
+                            let b1 = b0 + tw_len * 2;
+                            for c in 0..m {
+                                interleave_slice(
+                                    &rec_lo[c][..tw_len],
+                                    &rec_hi[c][..tw_len],
+                                    &mut out_interleaved[c][b0..b1],
                                 );
                             }
+                            tw0 += tw_len;
                         }
-                        let b0 = tw0 * 2;
-                        let b1 = b0 + tw_len * 2;
-                        for c in 0..m {
-                            interleave_slice(
-                                &rec_lo[c][..tw_len],
-                                &rec_hi[c][..tw_len],
-                                &mut out_interleaved[c][b0..b1],
-                            );
-                        }
-                        tw0 += tw_len;
-                    }
 
-                    (w_start, w_end, out_interleaved)
+                        ch.out_interleaved = out_interleaved;
+                        ch.rhs_lo.clear();
+                        ch.rhs_hi.clear();
+                    }
                 }));
             }
 
@@ -2503,7 +2685,7 @@ pub fn repair_par2_set_cancellable(
                     break;
                 }
 
-                // Wait for workers to finish the previous batch before publishing this slot.
+                // Wait for workers to finish the previous batch (or initial rhs setup) before publishing.
                 {
                     let mut st = sync_mu_ref.lock().unwrap();
                     while st.done_workers < active_workers && !st.cancelled {
@@ -2514,6 +2696,7 @@ pub fn repair_par2_set_cancellable(
                         sync_cv_ref.notify_all();
                         break;
                     }
+                    next_batch_ref.store(0, Ordering::Release);
                     st.active_slot = next_write_slot;
                     st.done_workers = 0;
                     st.gen += 1;
@@ -2532,10 +2715,9 @@ pub fn repair_par2_set_cancellable(
                 sync_cv_ref.notify_all();
             }
 
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("PAR2 repair worker panicked"))
-                .collect()
+            for h in handles {
+                h.join().expect("PAR2 repair worker panicked");
+            }
         });
 
         if let Some(err) = io_error {
@@ -2547,19 +2729,45 @@ pub fn repair_par2_set_cancellable(
             return Err(NzbError::Cancelled);
         }
 
-        for (w_start, w_end, piece) in worker_outputs {
-            let b0 = w_start * 2;
-            let b1 = w_end * 2;
-            for c in 0..m {
-                recovered_stripes[c][b0..b1].copy_from_slice(&piece[c]);
+        // Gather interleaved chunks and update per-slice MD5 + CRC32 hashers in parallel across `c in 0..m`.
+        let chunks_done: Vec<RepairChunk> = chunks
+            .into_iter()
+            .map(|ch| ch.into_inner().unwrap())
+            .collect();
+        let hash_threads = threads.min(m).max(1);
+        let gather_slice_chunk = m.div_ceil(hash_threads).max(1);
+        std::thread::scope(|s| {
+            let mut rem_stripes = recovered_stripes.as_mut_slice();
+            let mut rem_hashers = slice_hashers.as_mut_slice();
+            let chunks_ro = chunks_done.as_slice();
+            let mut base_c = 0usize;
+            while !rem_stripes.is_empty() {
+                let take = gather_slice_chunk.min(rem_stripes.len());
+                let (st_part, st_rest) = rem_stripes.split_at_mut(take);
+                let (hs_part, hs_rest) = rem_hashers.split_at_mut(take);
+                rem_stripes = st_rest;
+                rem_hashers = hs_rest;
+                let c0 = base_c;
+                base_c += take;
+                s.spawn(move || {
+                    for (local_i, (stripe, hasher)) in
+                        st_part.iter_mut().zip(hs_part.iter_mut()).enumerate()
+                    {
+                        let c = c0 + local_i;
+                        for ch in chunks_ro {
+                            let b0 = ch.w_start * 2;
+                            let b1 = ch.w_end * 2;
+                            stripe[b0..b1].copy_from_slice(&ch.out_interleaved[c]);
+                        }
+                        hasher.0.update(&*stripe);
+                        hasher.1.update(&*stripe);
+                    }
+                });
             }
-        }
+        });
 
         for (c, &gidx) in missing_indices.iter().enumerate() {
             let gs = &global_slices[gidx];
-            // Feed exact reconstructed zero-padded slice stripe into per-slice MD5 + CRC32 hashers
-            slice_hashers[c].0.update(&recovered_stripes[c]);
-            slice_hashers[c].1.update(&recovered_stripes[c]);
 
             let fpath = work_dir.join(&gs.filename);
             let file = match rw_files.get_mut(&gs.filename) {
