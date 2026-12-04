@@ -289,7 +289,7 @@ pub struct NzbEngine {
     quota_bytes_used: AtomicU64,
     restart_requested: AtomicBool,
     restart_notify: Arc<tokio::sync::Notify>,
-    shutdown_requested: AtomicBool,
+    shutdown_requested: Arc<AtomicBool>,
     shutdown_notify: Arc<tokio::sync::Notify>,
     active_download_workers: AtomicUsize,
     active_postproc_workers: AtomicUsize,
@@ -356,7 +356,7 @@ impl NzbEngine {
             quota_bytes_used: AtomicU64::new(0),
             restart_requested: AtomicBool::new(false),
             restart_notify: Arc::new(tokio::sync::Notify::new()),
-            shutdown_requested: AtomicBool::new(false),
+            shutdown_requested: Arc::new(AtomicBool::new(false)),
             shutdown_notify: Arc::new(tokio::sync::Notify::new()),
             active_download_workers: AtomicUsize::new(0),
             active_postproc_workers: AtomicUsize::new(0),
@@ -3279,11 +3279,12 @@ impl NzbEngine {
             download_time,
             download_duration_ms,
             bytes_tried,
-            streaming_par2.as_deref(),
+            streaming_par2.clone(),
             direct_unpack_report,
             idx_pw.as_deref(),
             &fetcher,
             &self.faults,
+            Arc::clone(&self.shutdown_requested),
         )
         .await
         {
@@ -3338,6 +3339,12 @@ impl NzbEngine {
                 job.stage_log.extend(stages);
                 self.finalize_failed_job(&mut job, reason, download_time, pp_time)
                     .await?;
+            }
+            Err(NzbError::Cancelled) => {
+                // Shutdown interrupted post-processing cleanly before publish; leave job status
+                // untouched so `queue_repair` resumes it on restart without marking it Paused.
+                drop(_guard);
+                return Ok(false);
             }
             Err(NzbError::DiskFull(msg)) => {
                 let clean = sanitize_error_paths_for_config(&msg, &pp_cfg);

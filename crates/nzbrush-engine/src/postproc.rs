@@ -11,8 +11,8 @@ use nzbrush_core::config::{
 use nzbrush_core::error::{NzbError, Result};
 use nzbrush_core::nzb::extract_braced_password;
 use nzbrush_core::par2::{
-    load_par2_files, refresh_recovery_slices, repair_par2_set_with_limits, verify_par2_set_with_mode,
-    Par2RepairReport, Par2VerifyReport, StreamingPar2Verifier,
+    load_par2_files, refresh_recovery_slices, repair_par2_set_cancellable,
+    verify_par2_set_cancellable, Par2RepairReport, Par2VerifyReport, StreamingPar2Verifier,
 };
 use nzbrush_core::sorting::{
     assert_within_allowed_roots, collect_files_recursive, plan_file_sort, run_cleanup_and_checks,
@@ -20,7 +20,8 @@ use nzbrush_core::sorting::{
 use nzbrush_core::state::{JobRecord, JobStatus, ScriptLogRecord, StageLogEntry, StateStore};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 /// Detailed post-processing execution outcome.
 #[derive(Debug, Clone)]
@@ -68,11 +69,12 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
     download_time: u64,
     download_duration_ms: u64,
     bytes_tried: u64,
-    streaming_par2: Option<&StreamingPar2Verifier>,
+    streaming_par2: Option<Arc<StreamingPar2Verifier>>,
     direct_unpack_report: Option<ExtractReport>,
     indexer_header_pw: Option<&str>,
     fetcher: &F,
     faults: &FaultInjector,
+    cancel: Arc<AtomicBool>,
 ) -> Result<PostProcResult> {
     let mut stages: Vec<StageLogEntry> = Vec::new();
     let mut par2_verify_reports = Vec::new();
@@ -91,19 +93,34 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
         let par2_paths = find_par2_files(&job.work_dir)?;
 
         if !par2_paths.is_empty() {
-            let mut sets = load_par2_files(&par2_paths)?;
+            let mut sets = tokio::task::spawn_blocking(move || load_par2_files(&par2_paths))
+                .await
+                .map_err(|je| NzbError::Par2(format!("PAR2 loader worker panicked: {je}")))??;
             let mut set_ids: Vec<[u8; 16]> = sets.keys().copied().collect();
             set_ids.sort();
 
             let mut all_sets_ok = true;
             for sid in set_ids {
-                let mut set = sets.remove(&sid).unwrap();
-                let mut vrep = verify_par2_set_with_mode(
-                    &set,
-                    &job.work_dir,
-                    streaming_par2,
-                    cfg.par2_full_md5_verify,
-                )?;
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(NzbError::Cancelled);
+                }
+                let set = sets.remove(&sid).unwrap();
+                let work_dir_v = job.work_dir.clone();
+                let sv_v = streaming_par2.clone();
+                let full_md5 = cfg.par2_full_md5_verify;
+                let cancel_v = Arc::clone(&cancel);
+                let (mut set, mut vrep) = tokio::task::spawn_blocking(move || {
+                    let vrep = verify_par2_set_cancellable(
+                        &set,
+                        &work_dir_v,
+                        sv_v.as_deref(),
+                        full_md5,
+                        Some(&cancel_v),
+                    )?;
+                    Ok::<_, NzbError>((set, vrep))
+                })
+                .await
+                .map_err(|je| NzbError::Par2(format!("PAR2 verify worker panicked: {je}")))??;
                 verify_actions.push(format!(
                     "PAR2 set {}: {}/{} slices valid (reread={}B)",
                     &vrep.set_id[..8],
@@ -132,8 +149,27 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                             ));
                             // Merge newly fetched recovery slices directly into `set` & `vrep`
                             // without re-reading any data files from disk!
-                            let _ = refresh_recovery_slices(&mut set, &mut vrep, &job.work_dir)?;
+                            let work_dir_r = job.work_dir.clone();
+                            let (refreshed_set, refreshed_vrep) =
+                                tokio::task::spawn_blocking(move || {
+                                    let _ = refresh_recovery_slices(
+                                        &mut set,
+                                        &mut vrep,
+                                        &work_dir_r,
+                                    )?;
+                                    Ok::<_, NzbError>((set, vrep))
+                                })
+                                .await
+                                .map_err(|je| {
+                                    NzbError::Par2(format!("PAR2 refresh worker panicked: {je}"))
+                                })??;
+                            set = refreshed_set;
+                            vrep = refreshed_vrep;
                         }
+                    }
+
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(NzbError::Cancelled);
                     }
 
                     if !vrep.repairable {
@@ -173,14 +209,26 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                         job.status = JobStatus::Repairing;
                         let _ = store.update_job(job);
                     }
-                    let rrep = repair_par2_set_with_limits(
-                        &set,
-                        &job.work_dir,
-                        &vrep,
-                        cfg.par2_inplace,
-                        cfg.par2_threads,
-                        cfg.par2_memory_mb,
-                    )?;
+                    let work_dir_rep = job.work_dir.clone();
+                    let par2_inplace = cfg.par2_inplace;
+                    let par2_threads = cfg.par2_threads;
+                    let par2_memory_mb = cfg.par2_memory_mb;
+                    let cancel_rep = Arc::clone(&cancel);
+                    let (repaired_vrep, rrep) = tokio::task::spawn_blocking(move || {
+                        let rrep = repair_par2_set_cancellable(
+                            &set,
+                            &work_dir_rep,
+                            &vrep,
+                            par2_inplace,
+                            par2_threads,
+                            par2_memory_mb,
+                            Some(&cancel_rep),
+                        )?;
+                        Ok::<_, NzbError>((vrep, rrep))
+                    })
+                    .await
+                    .map_err(|je| NzbError::Par2(format!("PAR2 repair worker panicked: {je}")))??;
+                    vrep = repaired_vrep;
                     let total_read_bytes =
                         vrep.disk_reread_bytes.saturating_add(rrep.disk_read_bytes);
                     verify_actions.push(format!(
@@ -206,7 +254,13 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
             // SFV fallback when no PAR2 files are present
             let sfv_files = find_sfv_files(&job.work_dir)?;
             if !sfv_files.is_empty() {
-                match verify_sfv_files(&job.work_dir, &sfv_files) {
+                let work_dir_sfv = job.work_dir.clone();
+                let sfv_res = tokio::task::spawn_blocking(move || {
+                    verify_sfv_files(&work_dir_sfv, &sfv_files)
+                })
+                .await
+                .map_err(|je| NzbError::Par2(format!("SFV worker panicked: {je}")))?;
+                match sfv_res {
                     Ok(count) => {
                         verified_ok = true;
                         verify_actions.push(format!("SFV verified {count} file(s)"));
@@ -302,13 +356,20 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
             if !first_archives.is_empty() {
                 std::fs::create_dir_all(&unpack_staging)?;
                 for arch in first_archives {
-                    match extract_archive_set(
-                        &arch,
-                        &work_files,
-                        &unpack_staging,
-                        cfg.flat_unpack,
-                        &passwords,
-                    )? {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(NzbError::Cancelled);
+                    }
+                    let arch_c = arch.clone();
+                    let work_files_c = work_files.clone();
+                    let staging_c = unpack_staging.clone();
+                    let flat = cfg.flat_unpack;
+                    let passwords_c = passwords.clone();
+                    let outcome = tokio::task::spawn_blocking(move || {
+                        extract_archive_set(&arch_c, &work_files_c, &staging_c, flat, &passwords_c)
+                    })
+                    .await
+                    .map_err(|je| NzbError::Archive(format!("Unpack worker panicked: {je}")))??;
+                    match outcome {
                         ExtractOutcome::Success(rep) => {
                             extracted_any = true;
                             record_extract_password_meta(
@@ -408,14 +469,21 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                 }
                 let mut unpacked_round = false;
                 for arch in nested {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(NzbError::Cancelled);
+                    }
                     let parent = arch.parent().unwrap_or(&unpack_staging).to_path_buf();
-                    if let ExtractOutcome::Success(rep) = extract_archive_set(
-                        &arch,
-                        &inner_files,
-                        &parent,
-                        cfg.flat_unpack,
-                        &passwords,
-                    )? {
+                    let arch_c = arch.clone();
+                    let inner_c = inner_files.clone();
+                    let parent_c = parent.clone();
+                    let flat = cfg.flat_unpack;
+                    let passwords_c = passwords.clone();
+                    let outcome = tokio::task::spawn_blocking(move || {
+                        extract_archive_set(&arch_c, &inner_c, &parent_c, flat, &passwords_c)
+                    })
+                    .await
+                    .map_err(|je| NzbError::Archive(format!("Unpack worker panicked: {je}")))??;
+                    if let ExtractOutcome::Success(rep) = outcome {
                         unpacked_round = true;
                         for src in &rep.source_volumes {
                             let _ = std::fs::remove_file(src);
@@ -548,6 +616,10 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
     }
 
     // Step 5: Atomic / Cross-Volume Publish to Category Target Directory
+    if cancel.load(Ordering::Relaxed) {
+        let _ = std::fs::remove_dir_all(&publish_staging);
+        return Err(NzbError::Cancelled);
+    }
     if job.status != JobStatus::Moving {
         job.status = JobStatus::Moving;
         let _ = store.update_job(job);
@@ -570,23 +642,27 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
 
     std::fs::create_dir_all(&target_base)?;
 
+    let force_cross = faults.force_cross_device_copy.load(Ordering::SeqCst);
     let final_dir = if omit_subdir {
         // Trailing `*` in category dir: publish files directly into target_base
-        move_dir_contents(
-            &publish_staging,
-            &target_base,
-            faults.force_cross_device_copy.load(Ordering::SeqCst),
-        )?;
-        let _ = std::fs::remove_dir_all(&publish_staging);
+        let staging_c = publish_staging.clone();
+        let target_c = target_base.clone();
+        tokio::task::spawn_blocking(move || {
+            move_dir_contents(&staging_c, &target_c, force_cross)?;
+            let _ = std::fs::remove_dir_all(&staging_c);
+            Ok::<_, NzbError>(())
+        })
+        .await
+        .map_err(|je| NzbError::Storage(format!("Publish worker panicked: {je}")))??;
         target_base
     } else {
         let desired = target_base.join(nzbrush_core::nzb::sanitize_filename(&job.name));
         let dest_dir = unique_dir_path(&desired);
-        publish_directory(
-            &publish_staging,
-            &dest_dir,
-            faults.force_cross_device_copy.load(Ordering::SeqCst),
-        )?;
+        let staging_c = publish_staging.clone();
+        let dest_c = dest_dir.clone();
+        tokio::task::spawn_blocking(move || publish_directory(&staging_c, &dest_c, force_cross))
+            .await
+            .map_err(|je| NzbError::Storage(format!("Publish worker panicked: {je}")))??;
         dest_dir
     };
 
