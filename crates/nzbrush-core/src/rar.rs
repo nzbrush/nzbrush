@@ -3171,7 +3171,7 @@ pub fn decode_rar_file_to_file(
     target: &Path,
     state: &mut RarArchiveDecoderState,
 ) -> std::result::Result<(), RarDecodeFailure> {
-    decode_rar_file_to_file_cancellable(slices, spec, password, target, state, None)
+    decode_rar_file_to_file_with_options(slices, spec, password, target, state, None, false)
 }
 
 /// Stream-decrypt and stream-decompress a RAR4 or RAR5 entry directly to disk with cooperative cancellation.
@@ -3182,6 +3182,25 @@ pub fn decode_rar_file_to_file_cancellable(
     target: &Path,
     state: &mut RarArchiveDecoderState,
     cancel: Option<&AtomicBool>,
+) -> std::result::Result<(), RarDecodeFailure> {
+    decode_rar_file_to_file_with_options(slices, spec, password, target, state, cancel, false)
+}
+
+/// Stream-decrypt and stream-decompress a RAR4 or RAR5 entry directly to disk with cooperative
+/// cancellation and optional retention of partial/corrupt output (`keep_broken`).
+///
+/// When `keep_broken` is `true` and decoding encounters truncation, decompression failure, or a
+/// CRC/size mismatch after writing `> 0` bytes, `target` is flushed and retained on disk and
+/// `Err(RarDecodeFailure::PartialCorrupt(reason))` is returned. Cancellation and wrong-password
+/// failures always remove partial output and return `Cancelled` / `WrongPassword`.
+pub fn decode_rar_file_to_file_with_options(
+    slices: &[RarChunkDiskSlice],
+    spec: &RarFileStreamSpec<'_>,
+    password: Option<&str>,
+    target: &Path,
+    state: &mut RarArchiveDecoderState,
+    cancel: Option<&AtomicBool>,
+    keep_broken: bool,
 ) -> std::result::Result<(), RarDecodeFailure> {
     if is_cancelled(cancel) {
         return Err(RarDecodeFailure::Cancelled);
@@ -3267,11 +3286,23 @@ pub fn decode_rar_file_to_file_cancellable(
                         }
                     };
                     if !spec.unp_unknown && written != spec.unpacked_size {
+                        if keep_broken && spec.confirmed_rar350_mode.is_some() && written > 0 {
+                            return Err(RarDecodeFailure::PartialCorrupt(format!(
+                                "RAR unpacked length mismatch: expected {}, got {written}",
+                                spec.unpacked_size
+                            )));
+                        }
                         let _ = std::fs::remove_file(target);
                         last_err = RarDecodeFailure::WrongPassword;
                         continue;
                     }
                     if spec.has_crc32 && raw_crc != spec.expected_crc32 {
+                        if keep_broken && spec.confirmed_rar350_mode.is_some() && written > 0 {
+                            return Err(RarDecodeFailure::PartialCorrupt(format!(
+                                "RAR CRC32 mismatch: expected {:08x}, got {raw_crc:08x}",
+                                spec.expected_crc32
+                            )));
+                        }
                         let _ = std::fs::remove_file(target);
                         last_err = RarDecodeFailure::WrongPassword;
                         continue;
@@ -3284,11 +3315,22 @@ pub fn decode_rar_file_to_file_cancellable(
                     return Err(RarDecodeFailure::Cancelled);
                 }
                 Err(e) => {
-                    drop(writer);
-                    let _ = std::fs::remove_file(target);
                     if is_cancelled(cancel) {
+                        drop(writer);
+                        let _ = std::fs::remove_file(target);
                         return Err(RarDecodeFailure::Cancelled);
                     }
+                    if keep_broken && spec.confirmed_rar350_mode.is_some() && writer.written > 0 {
+                        let _ = writer.inner.flush();
+                        drop(writer);
+                        let msg = match e {
+                            RarDecodeFailure::Corrupt(m) | RarDecodeFailure::PartialCorrupt(m) => m,
+                            _ => "RAR4 encrypted decode error".into(),
+                        };
+                        return Err(RarDecodeFailure::PartialCorrupt(msg));
+                    }
+                    drop(writer);
+                    let _ = std::fs::remove_file(target);
                     last_err = e;
                 }
             }
@@ -3297,6 +3339,7 @@ pub fn decode_rar_file_to_file_cancellable(
     }
 
     let mut rar5_hash_key: Option<[u8; 32]> = None;
+    let mut rar5_pw_verified = false;
     let rar5_aes_key_iv: Option<([u8; 32], [u8; 16])> = if spec.encrypted {
         let pw = password.ok_or(RarDecodeFailure::WrongPassword)?;
         let ci = spec.rar5_crypt.ok_or_else(|| {
@@ -3309,6 +3352,7 @@ pub fn decode_rar_file_to_file_cancellable(
             if pw_check != exp_chk || pw_check_csum != exp_csum {
                 return Err(RarDecodeFailure::WrongPassword);
             }
+            rar5_pw_verified = true;
         }
         if ci.use_hash_key {
             rar5_hash_key = Some(hash_key);
@@ -3330,7 +3374,7 @@ pub fn decode_rar_file_to_file_cancellable(
                 &mut reader,
                 spec.unpacked_size,
                 spec.unp_unknown,
-                true,
+                !rar5_pw_verified,
                 &mut writer,
                 cancel,
             )
@@ -3382,12 +3426,29 @@ pub fn decode_rar_file_to_file_cancellable(
     };
 
     if let Err(e) = decode_res {
-        drop(writer);
-        let _ = std::fs::remove_file(target);
-        if is_cancelled(cancel) {
+        if matches!(e, RarDecodeFailure::Cancelled) || is_cancelled(cancel) {
+            drop(writer);
+            let _ = std::fs::remove_file(target);
             return Err(RarDecodeFailure::Cancelled);
         }
-        return Err(e);
+        if matches!(e, RarDecodeFailure::WrongPassword) && !(keep_broken && rar5_pw_verified) {
+            drop(writer);
+            let _ = std::fs::remove_file(target);
+            return Err(RarDecodeFailure::WrongPassword);
+        }
+        let reason = match e {
+            RarDecodeFailure::Corrupt(m) | RarDecodeFailure::PartialCorrupt(m) => m,
+            RarDecodeFailure::WrongPassword => "RAR5 decode error on encrypted stream".into(),
+            RarDecodeFailure::Cancelled => unreachable!(),
+        };
+        if keep_broken && writer.written > 0 {
+            let _ = writer.inner.flush();
+            drop(writer);
+            return Err(RarDecodeFailure::PartialCorrupt(reason));
+        }
+        drop(writer);
+        let _ = std::fs::remove_file(target);
+        return Err(RarDecodeFailure::Corrupt(reason));
     }
 
     let (written, raw_crc) = match writer.finish() {
@@ -3402,15 +3463,19 @@ pub fn decode_rar_file_to_file_cancellable(
     };
 
     if !spec.unp_unknown && written != spec.unpacked_size {
+        if spec.encrypted && !(keep_broken && rar5_pw_verified) {
+            let _ = std::fs::remove_file(target);
+            return Err(RarDecodeFailure::WrongPassword);
+        }
+        let msg = format!(
+            "RAR unpacked length mismatch: expected {}, got {written}",
+            spec.unpacked_size
+        );
+        if keep_broken && written > 0 {
+            return Err(RarDecodeFailure::PartialCorrupt(msg));
+        }
         let _ = std::fs::remove_file(target);
-        return Err(if spec.encrypted {
-            RarDecodeFailure::WrongPassword
-        } else {
-            RarDecodeFailure::Corrupt(format!(
-                "RAR unpacked length mismatch: expected {}, got {written}",
-                spec.unpacked_size
-            ))
-        });
+        return Err(RarDecodeFailure::Corrupt(msg));
     }
 
     if spec.has_crc32 {
@@ -3419,15 +3484,19 @@ pub fn decode_rar_file_to_file_cancellable(
             None => raw_crc,
         };
         if check_crc != spec.expected_crc32 {
+            if spec.encrypted && !(keep_broken && rar5_pw_verified) {
+                let _ = std::fs::remove_file(target);
+                return Err(RarDecodeFailure::WrongPassword);
+            }
+            let msg = format!(
+                "RAR CRC32 mismatch: expected {:08x}, got {check_crc:08x}",
+                spec.expected_crc32
+            );
+            if keep_broken && written > 0 {
+                return Err(RarDecodeFailure::PartialCorrupt(msg));
+            }
             let _ = std::fs::remove_file(target);
-            return Err(if spec.encrypted {
-                RarDecodeFailure::WrongPassword
-            } else {
-                RarDecodeFailure::Corrupt(format!(
-                    "RAR CRC32 mismatch: expected {:08x}, got {check_crc:08x}",
-                    spec.expected_crc32
-                ))
-            });
+            return Err(RarDecodeFailure::Corrupt(msg));
         }
     }
 
@@ -3662,6 +3731,9 @@ pub fn decode_rar_file_payload(
 pub enum RarDecodeFailure {
     WrongPassword,
     Corrupt(String),
+    /// Decoding failed (CRC/size mismatch, truncation, or decompression error) after writing
+    /// partial output to disk that was flushed and retained because `keep_broken` is enabled.
+    PartialCorrupt(String),
     Cancelled,
 }
 

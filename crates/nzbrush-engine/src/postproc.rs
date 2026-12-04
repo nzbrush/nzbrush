@@ -1,9 +1,9 @@
 use crate::fault::FaultInjector;
 use crate::scripts::{run_post_proc_script, PostProcScriptContext};
 use nzbrush_core::archive::{
-    detect_archive_format, extract_archive_set_cancellable, is_first_rar_volume,
-    resolve_password_candidates,
-    ArchiveFormat, ExtractOutcome, ExtractReport, PasswordCandidate,
+    detect_archive_format, extract_archive_set_with_options, is_first_rar_volume,
+    resolve_password_candidates, ArchiveFormat, ExtractOptions, ExtractOutcome, ExtractReport,
+    PasswordCandidate,
 };
 use nzbrush_core::category::{resolve_category_dir};
 use nzbrush_core::config::{
@@ -180,6 +180,14 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                             vrep.missing_or_damaged_slices,
                             vrep.available_recovery_slices
                         );
+                        if cfg.keep_broken_archives {
+                            let warn_msg = format!("{msg}; continuing due to keep_broken_archives");
+                            verify_actions.push(warn_msg.clone());
+                            let _ = store.record_warning("WARNING", &warn_msg);
+                            par2_verify_reports.push(vrep);
+                            all_sets_ok = false;
+                            continue;
+                        }
                         verify_actions.push(msg.clone());
                         stages.push(StageLogEntry {
                             name: "Repair".into(),
@@ -364,15 +372,18 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                     let arch_c = arch.clone();
                     let work_files_c = work_files.clone();
                     let staging_c = unpack_staging.clone();
-                    let flat = cfg.flat_unpack;
+                    let extract_opts = ExtractOptions {
+                        flat: cfg.flat_unpack,
+                        keep_broken: cfg.keep_broken_archives,
+                    };
                     let passwords_c = passwords.clone();
                     let cancel_ext = Arc::clone(&cancel);
                     let outcome = match tokio::task::spawn_blocking(move || {
-                        extract_archive_set_cancellable(
+                        extract_archive_set_with_options(
                             &arch_c,
                             &work_files_c,
                             &staging_c,
-                            flat,
+                            extract_opts,
                             &passwords_c,
                             Some(&cancel_ext),
                         )
@@ -405,6 +416,25 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                                 rep.extracted_files.len(),
                                 rep.used_password_source
                             ));
+                        }
+                        ExtractOutcome::PartialCorrupt { report, reason } => {
+                            extracted_any = true;
+                            record_extract_password_meta(
+                                &report,
+                                &passwords,
+                                job.password.as_deref(),
+                                &mut script_ctx,
+                            );
+                            for src in &report.source_volumes {
+                                archive_source_files.insert(src.clone());
+                            }
+                            let clean_reason = sanitize_error_paths_for_config(&reason, cfg);
+                            let warn_msg = format!(
+                                "Unpack partial (keep_broken): {clean_reason}; retained {} file(s)",
+                                report.extracted_files.len()
+                            );
+                            unpack_actions.push(warn_msg.clone());
+                            let _ = store.record_warning("WARNING", &warn_msg);
                         }
                         ExtractOutcome::WrongPassword { .. } => {
                             let _ = std::fs::remove_dir_all(&unpack_staging);
@@ -479,9 +509,13 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
 
         // Recursive unpack of nested archives inside `_UNPACK_`
         if extracted_any && cfg.recursive_unpack && unpack_staging.exists() {
+            let mut attempted_nested: HashSet<PathBuf> = HashSet::new();
             for depth in 0..8 {
                 let inner_files = collect_files_recursive(&unpack_staging)?;
-                let nested = find_archive_entrypoints(&inner_files);
+                let nested: Vec<PathBuf> = find_archive_entrypoints(&inner_files)
+                    .into_iter()
+                    .filter(|p| attempted_nested.insert(p.clone()))
+                    .collect();
                 if nested.is_empty() {
                     break;
                 }
@@ -495,15 +529,18 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                     let arch_c = arch.clone();
                     let inner_c = inner_files.clone();
                     let parent_c = parent.clone();
-                    let flat = cfg.flat_unpack;
+                    let extract_opts = ExtractOptions {
+                        flat: cfg.flat_unpack,
+                        keep_broken: cfg.keep_broken_archives,
+                    };
                     let passwords_c = passwords.clone();
                     let cancel_ext = Arc::clone(&cancel);
                     let outcome = match tokio::task::spawn_blocking(move || {
-                        extract_archive_set_cancellable(
+                        extract_archive_set_with_options(
                             &arch_c,
                             &inner_c,
                             &parent_c,
-                            flat,
+                            extract_opts,
                             &passwords_c,
                             Some(&cancel_ext),
                         )
@@ -518,16 +555,42 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                         }
                         Err(e) => return Err(e),
                     };
-                    if let ExtractOutcome::Success(rep) = outcome {
-                        unpacked_round = true;
-                        for src in &rep.source_volumes {
-                            let _ = std::fs::remove_file(src);
+                    match outcome {
+                        ExtractOutcome::Success(rep) => {
+                            unpacked_round = true;
+                            for src in &rep.source_volumes {
+                                let _ = std::fs::remove_file(src);
+                            }
+                            unpack_actions.push(format!(
+                                "Recursive unpack depth {}: {} file(s)",
+                                depth + 1,
+                                rep.extracted_files.len()
+                            ));
                         }
-                        unpack_actions.push(format!(
-                            "Recursive unpack depth {}: {} file(s)",
-                            depth + 1,
-                            rep.extracted_files.len()
-                        ));
+                        ExtractOutcome::PartialCorrupt { report, reason } => {
+                            unpacked_round = true;
+                            for src in &report.source_volumes {
+                                let _ = std::fs::remove_file(src);
+                            }
+                            let clean_reason = sanitize_error_paths_for_config(&reason, cfg);
+                            let warn_msg = format!(
+                                "Recursive unpack depth {} partial (keep_broken): {clean_reason}; retained {} file(s)",
+                                depth + 1,
+                                report.extracted_files.len()
+                            );
+                            unpack_actions.push(warn_msg.clone());
+                            let _ = store.record_warning("WARNING", &warn_msg);
+                        }
+                        ExtractOutcome::Corrupt(err) if cfg.keep_broken_archives => {
+                            let clean_err = sanitize_error_paths_for_config(&err, cfg);
+                            let warn_msg = format!(
+                                "Recursive unpack depth {} corrupt (keep_broken): {clean_err}",
+                                depth + 1
+                            );
+                            unpack_actions.push(warn_msg.clone());
+                            let _ = store.record_warning("WARNING", &warn_msg);
+                        }
+                        ExtractOutcome::Corrupt(_) | ExtractOutcome::WrongPassword { .. } => {}
                     }
                 }
                 if !unpacked_round {

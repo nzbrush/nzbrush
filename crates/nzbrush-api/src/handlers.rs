@@ -2314,6 +2314,7 @@ fn build_misc_config_map(cfg: &Config) -> Map<String, Value> {
     m.insert("sfv_check".into(), json!(cfg.sfv_check));
     m.insert("flat_unpack".into(), json!(cfg.flat_unpack));
     m.insert("enable_recursive".into(), json!(cfg.recursive_unpack));
+    m.insert("keep_broken_archives".into(), json!(cfg.keep_broken_archives));
     m.insert("fail_hopeless_jobs".into(), json!(cfg.fail_hopeless_jobs));
     m.insert("max_art_tries".into(), json!(cfg.max_art_tries));
     m.insert("pre_check".into(), json!(cfg.pre_check));
@@ -2923,6 +2924,14 @@ fn handle_set_config(engine: &NzbEngine, params: &HashMap<String, String>) -> (S
             return (
                 StatusCode::OK,
                 json!({ "status": true, "config": { "misc": { "enable_recursive": b } } }),
+            );
+        }
+        "keep_broken_archives" => {
+            let b = parse_bool_param(Some(&value.to_string()), false);
+            engine.update_config(|c| c.keep_broken_archives = b);
+            return (
+                StatusCode::OK,
+                json!({ "status": true, "config": { "misc": { "keep_broken_archives": b } } }),
             );
         }
         "fail_hopeless_jobs" => {
@@ -6022,5 +6031,81 @@ mod tests {
             assert_eq!(label, expected);
             assert!(allowed.contains(&label));
         }
+    }
+
+    #[tokio::test]
+    async fn test_get_and_set_config_keep_broken_archives_roundtrip() {
+        let (_tmp, engine, base, handle) = setup_test_api(false).await;
+        let client = reqwest::Client::new();
+
+        // Default is false
+        assert!(!engine.config_snapshot().keep_broken_archives);
+        let initial: Value = client
+            .get(format!(
+                "{base}?mode=get_config&section=misc&keyword=keep_broken_archives&apikey=test-api-key"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(initial["config"]["misc"]["keep_broken_archives"], false);
+
+        // Enable via set_config
+        let set_on: Value = client
+            .get(format!(
+                "{base}?mode=set_config&section=misc&keyword=keep_broken_archives&value=1&apikey=test-api-key"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(set_on["status"], true);
+        assert_eq!(set_on["config"]["misc"]["keep_broken_archives"], true);
+        assert!(engine.config_snapshot().keep_broken_archives);
+
+        let after_on: Value = client
+            .get(format!(
+                "{base}?mode=get_config&section=misc&keyword=keep_broken_archives&apikey=test-api-key"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(after_on["config"]["misc"]["keep_broken_archives"], true);
+
+        // Disable via set_config
+        let set_off: Value = client
+            .get(format!(
+                "{base}?mode=set_config&section=misc&keyword=keep_broken_archives&value=false&apikey=test-api-key"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(set_off["status"], true);
+        assert_eq!(set_off["config"]["misc"]["keep_broken_archives"], false);
+        assert!(!engine.config_snapshot().keep_broken_archives);
+
+        let full_misc: Value = client
+            .get(format!(
+                "{base}?mode=get_config&section=misc&apikey=test-api-key"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(full_misc["config"]["misc"]["keep_broken_archives"], false);
+
+        handle.abort();
     }
 }

@@ -1,7 +1,7 @@
 use crate::error::{NzbError, Result};
 pub use crate::rar::{create_rar4_volumes_real, create_rar5_volumes};
 use crate::rar::{
-    decode_rar_file_payload_ex, decode_rar_file_to_file, decode_rar_file_to_file_cancellable,
+    decode_rar_file_payload_ex, decode_rar_file_to_file, decode_rar_file_to_file_with_options,
     parse_any_rar_volume, parse_rar_volume_headers_from_file,
     parse_rar_volume_headers_from_file_cancellable, rar4_derive_aes128_key_iv_ex, rar5_derive_keys,
     rar5_mac_crc32, AesCbcStreamDecryptor, Rar5EncryptionInfo, Rar5StreamDecoder,
@@ -89,28 +89,65 @@ impl<W: Write> Write for CancellableWriter<'_, W> {
     }
 }
 
+fn copy_cancellable_tracked<R: Read + ?Sized, W: Write + ?Sized>(
+    reader: &mut R,
+    writer: &mut W,
+    buf: &mut [u8],
+    cancel: Option<&AtomicBool>,
+) -> std::result::Result<u64, (u64, std::io::Error)> {
+    let mut total = 0u64;
+    loop {
+        if is_cancelled(cancel) {
+            return Err((total, std::io::Error::other("cancelled")));
+        }
+        let n = match reader.read(buf) {
+            Ok(n) => n,
+            Err(e) => return Err((total, e)),
+        };
+        if n == 0 {
+            break;
+        }
+        if is_cancelled(cancel) {
+            return Err((total, std::io::Error::other("cancelled")));
+        }
+        if let Err(e) = writer.write_all(&buf[..n]) {
+            return Err((total, e));
+        }
+        total += n as u64;
+    }
+    Ok(total)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn copy_cancellable<R: Read + ?Sized, W: Write + ?Sized>(
     reader: &mut R,
     writer: &mut W,
     buf: &mut [u8],
     cancel: Option<&AtomicBool>,
 ) -> std::io::Result<u64> {
-    let mut total = 0u64;
-    loop {
-        if is_cancelled(cancel) {
-            return Err(std::io::Error::other("cancelled"));
+    copy_cancellable_tracked(reader, writer, buf, cancel).map_err(|(_, e)| e)
+}
+
+fn collect_non_empty_files(dir: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if let Ok(meta) = entry.metadata() {
+                if meta.is_file() && meta.len() > 0 {
+                    files.push(p);
+                }
+            }
         }
-        let n = reader.read(buf)?;
-        if n == 0 {
-            break;
-        }
-        if is_cancelled(cancel) {
-            return Err(std::io::Error::other("cancelled"));
-        }
-        writer.write_all(&buf[..n])?;
-        total += n as u64;
     }
-    Ok(total)
+    files.sort();
+    files
 }
 
 /// Supported self-contained archive formats.
@@ -263,6 +300,12 @@ pub fn safe_join_extract_path(dest_dir: &Path, member: &str, flat: bool) -> Resu
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ExtractOptions {
+    pub flat: bool,
+    pub keep_broken: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtractReport {
     pub format: ArchiveFormat,
@@ -275,6 +318,12 @@ pub struct ExtractReport {
 #[derive(Debug, Clone)]
 pub enum ExtractOutcome {
     Success(ExtractReport),
+    /// Extraction encountered corruption/truncation/missing volumes, but `keep_broken`
+    /// preserved one or more readable (intact or partially extracted) output files.
+    PartialCorrupt {
+        report: ExtractReport,
+        reason: String,
+    },
     WrongPassword { encrypted: bool },
     Corrupt(String),
 }
@@ -288,7 +337,17 @@ pub fn extract_archive_set(
     flat: bool,
     passwords: &[PasswordCandidate],
 ) -> Result<ExtractOutcome> {
-    extract_archive_set_cancellable(first_volume, all_dir_files, dest_dir, flat, passwords, None)
+    extract_archive_set_with_options(
+        first_volume,
+        all_dir_files,
+        dest_dir,
+        ExtractOptions {
+            flat,
+            keep_broken: false,
+        },
+        passwords,
+        None,
+    )
 }
 
 /// Extract an archive with cooperative cancellation via `cancel`.
@@ -298,6 +357,29 @@ pub fn extract_archive_set_cancellable(
     all_dir_files: &[PathBuf],
     dest_dir: &Path,
     flat: bool,
+    passwords: &[PasswordCandidate],
+    cancel: Option<&AtomicBool>,
+) -> Result<ExtractOutcome> {
+    extract_archive_set_with_options(
+        first_volume,
+        all_dir_files,
+        dest_dir,
+        ExtractOptions {
+            flat,
+            keep_broken: false,
+        },
+        passwords,
+        cancel,
+    )
+}
+
+/// Extract an archive with full extraction options (`flat`, `keep_broken`) and cooperative
+/// cancellation via `cancel`.
+pub fn extract_archive_set_with_options(
+    first_volume: &Path,
+    all_dir_files: &[PathBuf],
+    dest_dir: &Path,
+    options: ExtractOptions,
     passwords: &[PasswordCandidate],
     cancel: Option<&AtomicBool>,
 ) -> Result<ExtractOutcome> {
@@ -311,23 +393,23 @@ pub fn extract_archive_set_cancellable(
             CancellableReader::new(File::open(first_volume)?, cancel),
             first_volume,
             dest_dir,
-            flat,
+            options,
             fmt,
             cancel,
         ),
         ArchiveFormat::TarGz => {
             let dec = GzDecoder::new(CancellableReader::new(File::open(first_volume)?, cancel));
-            extract_tar(dec, first_volume, dest_dir, flat, fmt, cancel)
+            extract_tar(dec, first_volume, dest_dir, options, fmt, cancel)
         }
         ArchiveFormat::TarBz2 => {
             let dec = BzDecoder::new(CancellableReader::new(File::open(first_volume)?, cancel));
-            extract_tar(dec, first_volume, dest_dir, flat, fmt, cancel)
+            extract_tar(dec, first_volume, dest_dir, options, fmt, cancel)
         }
-        ArchiveFormat::Zip => extract_zip(first_volume, dest_dir, flat, passwords, cancel),
-        ArchiveFormat::SevenZ => extract_7z(first_volume, dest_dir, flat, passwords, cancel),
+        ArchiveFormat::Zip => extract_zip(first_volume, dest_dir, options, passwords, cancel),
+        ArchiveFormat::SevenZ => extract_7z(first_volume, dest_dir, options, passwords, cancel),
         ArchiveFormat::Rar4 | ArchiveFormat::Rar5 => {
             let volumes = discover_rar_volumes_cancellable(first_volume, all_dir_files, cancel)?;
-            extract_rar_volumes(&volumes, dest_dir, flat, passwords, fmt, cancel)
+            extract_rar_volumes(&volumes, dest_dir, options, passwords, fmt, cancel)
         }
     }
 }
@@ -336,7 +418,7 @@ fn extract_tar<R: Read>(
     reader: R,
     source: &Path,
     dest_dir: &Path,
-    flat: bool,
+    options: ExtractOptions,
     fmt: ArchiveFormat,
     cancel: Option<&AtomicBool>,
 ) -> Result<ExtractOutcome> {
@@ -369,7 +451,23 @@ fn extract_tar<R: Read>(
                     }
                     return Err(NzbError::Cancelled);
                 }
-                return Ok(ExtractOutcome::Corrupt(format!("TAR entry error: {e}")));
+                let reason = format!("TAR entry error: {e}");
+                if options.keep_broken && !extracted.is_empty() {
+                    return Ok(ExtractOutcome::PartialCorrupt {
+                        report: ExtractReport {
+                            format: fmt,
+                            extracted_files: extracted,
+                            source_volumes: vec![source.to_path_buf()],
+                            used_password_source: None,
+                            encrypted: false,
+                        },
+                        reason,
+                    });
+                }
+                for p in extracted {
+                    let _ = std::fs::remove_file(p);
+                }
+                return Ok(ExtractOutcome::Corrupt(reason));
             }
         };
         if entry.header().entry_type().is_dir() {
@@ -385,23 +483,67 @@ fn extract_tar<R: Read>(
             .map_err(|e| NzbError::Archive(e.to_string()))?
             .to_string_lossy()
             .into_owned();
-        let target = safe_join_extract_path(dest_dir, &path_str, flat)?;
+        let target = safe_join_extract_path(dest_dir, &path_str, options.flat)?;
         if let Some(p) = target.parent() {
             std::fs::create_dir_all(p)?;
         }
         let mut out = File::create(&target)?;
-        if let Err(e) = copy_cancellable(&mut entry, &mut out, &mut copy_buf, cancel) {
-            drop(out);
-            let _ = std::fs::remove_file(&target);
-            if is_cancelled(cancel) {
+        match copy_cancellable_tracked(&mut entry, &mut out, &mut copy_buf, cancel) {
+            Ok(_) => {
+                if let Err(e) = out.flush() {
+                    drop(out);
+                    let _ = std::fs::remove_file(&target);
+                    if is_cancelled(cancel) {
+                        for p in extracted {
+                            let _ = std::fs::remove_file(p);
+                        }
+                        return Err(NzbError::Cancelled);
+                    }
+                    return Err(e.into());
+                }
+                extracted.push(target);
+            }
+            Err((written, e)) => {
+                if is_cancelled(cancel) {
+                    drop(out);
+                    let _ = std::fs::remove_file(&target);
+                    for p in extracted {
+                        let _ = std::fs::remove_file(p);
+                    }
+                    return Err(NzbError::Cancelled);
+                }
+                let reason = format!("TAR extract error: {e}");
+                if options.keep_broken {
+                    if written > 0 {
+                        let _ = out.flush();
+                        drop(out);
+                        extracted.push(target);
+                    } else {
+                        drop(out);
+                        let _ = std::fs::remove_file(&target);
+                    }
+                    if !extracted.is_empty() {
+                        return Ok(ExtractOutcome::PartialCorrupt {
+                            report: ExtractReport {
+                                format: fmt,
+                                extracted_files: extracted,
+                                source_volumes: vec![source.to_path_buf()],
+                                used_password_source: None,
+                                encrypted: false,
+                            },
+                            reason,
+                        });
+                    }
+                    return Ok(ExtractOutcome::Corrupt(reason));
+                }
+                drop(out);
+                let _ = std::fs::remove_file(&target);
                 for p in extracted {
                     let _ = std::fs::remove_file(p);
                 }
-                return Err(NzbError::Cancelled);
+                return Ok(ExtractOutcome::Corrupt(reason));
             }
-            return Err(e.into());
         }
-        extracted.push(target);
     }
     Ok(ExtractOutcome::Success(ExtractReport {
         format: fmt,
@@ -415,7 +557,7 @@ fn extract_tar<R: Read>(
 fn extract_zip(
     path: &Path,
     dest_dir: &Path,
-    flat: bool,
+    options: ExtractOptions,
     passwords: &[PasswordCandidate],
     cancel: Option<&AtomicBool>,
 ) -> Result<ExtractOutcome> {
@@ -460,6 +602,7 @@ fn extract_zip(
         check_cancelled(cancel)?;
         let mut extracted = Vec::new();
         let mut pw_failed = false;
+        let mut first_error: Option<String> = None;
 
         for i in 0..archive.len() {
             if is_cancelled(cancel) {
@@ -489,36 +632,94 @@ fn extract_zip(
                         pw_failed = true;
                         break;
                     }
-                    return Ok(ExtractOutcome::Corrupt(format!("ZIP entry error: {e}")));
+                    let reason = format!("ZIP entry error: {e}");
+                    if options.keep_broken {
+                        first_error.get_or_insert(reason);
+                        continue;
+                    }
+                    for p in extracted {
+                        let _ = std::fs::remove_file(p);
+                    }
+                    return Ok(ExtractOutcome::Corrupt(reason));
                 }
             };
             if entry.is_dir() {
                 continue;
             }
-            let target = safe_join_extract_path(dest_dir, entry.name(), flat)?;
+            let target = safe_join_extract_path(dest_dir, entry.name(), options.flat)?;
             if let Some(p) = target.parent() {
                 std::fs::create_dir_all(p)?;
             }
             let mut out = File::create(&target)?;
-            if let Err(e) = copy_cancellable(&mut entry, &mut out, &mut copy_buf, cancel) {
-                drop(out);
-                let _ = std::fs::remove_file(&target);
-                if is_cancelled(cancel) {
+            match copy_cancellable_tracked(&mut entry, &mut out, &mut copy_buf, cancel) {
+                Ok(_) => {
+                    if let Err(e) = out.flush() {
+                        drop(out);
+                        let _ = std::fs::remove_file(&target);
+                        if is_cancelled(cancel) {
+                            for p in extracted {
+                                let _ = std::fs::remove_file(p);
+                            }
+                            return Err(NzbError::Cancelled);
+                        }
+                        return Err(e.into());
+                    }
+                    extracted.push(target);
+                }
+                Err((written, e)) => {
+                    if is_cancelled(cancel) {
+                        drop(out);
+                        let _ = std::fs::remove_file(&target);
+                        for p in extracted {
+                            let _ = std::fs::remove_file(p);
+                        }
+                        return Err(NzbError::Cancelled);
+                    }
+                    if is_encrypted {
+                        drop(out);
+                        let _ = std::fs::remove_file(&target);
+                        pw_failed = true;
+                        break;
+                    }
+                    let reason = format!("ZIP extract IO error: {e}");
+                    if options.keep_broken {
+                        if written > 0 {
+                            let _ = out.flush();
+                            drop(out);
+                            extracted.push(target);
+                        } else {
+                            drop(out);
+                            let _ = std::fs::remove_file(&target);
+                        }
+                        first_error.get_or_insert(reason);
+                        continue;
+                    }
+                    drop(out);
+                    let _ = std::fs::remove_file(&target);
                     for p in extracted {
                         let _ = std::fs::remove_file(p);
                     }
-                    return Err(NzbError::Cancelled);
+                    return Ok(ExtractOutcome::Corrupt(reason));
                 }
-                if is_encrypted {
-                    pw_failed = true;
-                    break;
-                }
-                return Ok(ExtractOutcome::Corrupt(format!("ZIP extract IO error: {e}")));
             }
-            extracted.push(target);
         }
 
         if !pw_failed {
+            if let Some(reason) = first_error {
+                if !extracted.is_empty() {
+                    return Ok(ExtractOutcome::PartialCorrupt {
+                        report: ExtractReport {
+                            format: ArchiveFormat::Zip,
+                            extracted_files: extracted,
+                            source_volumes: vec![path.to_path_buf()],
+                            used_password_source: pw_opt.map(|p| p.source.clone()),
+                            encrypted: is_encrypted,
+                        },
+                        reason,
+                    });
+                }
+                return Ok(ExtractOutcome::Corrupt(reason));
+            }
             return Ok(ExtractOutcome::Success(ExtractReport {
                 format: ArchiveFormat::Zip,
                 extracted_files: extracted,
@@ -539,12 +740,14 @@ fn extract_zip(
 fn extract_7z(
     path: &Path,
     dest_dir: &Path,
-    flat: bool,
+    options: ExtractOptions,
     passwords: &[PasswordCandidate],
     cancel: Option<&AtomicBool>,
 ) -> Result<ExtractOutcome> {
     check_cancelled(cancel)?;
-    let run_extract = |pw: sevenz_rust::Password| -> std::result::Result<Vec<PathBuf>, (String, bool, Vec<PathBuf>)> {
+    let run_extract = |pw: sevenz_rust::Password,
+                       keep_partial_on_err: bool|
+     -> std::result::Result<Vec<PathBuf>, (String, bool, Vec<PathBuf>)> {
         if is_cancelled(cancel) {
             return Err(("cancelled".to_string(), true, Vec::new()));
         }
@@ -565,7 +768,7 @@ fn extract_7z(
                 if entry.is_directory() {
                     return Ok(true);
                 }
-                let target = safe_join_extract_path(dest_dir, entry.name(), flat)
+                let target = safe_join_extract_path(dest_dir, entry.name(), options.flat)
                     .map_err(|e| sevenz_rust::Error::other(e.to_string()))?;
                 if let Some(p) = target.parent() {
                     std::fs::create_dir_all(p)?;
@@ -574,10 +777,19 @@ fn extract_7z(
                     BufWriter::with_capacity(64 * 1024, File::create(&target)?),
                     cancel,
                 );
-                if let Err(e) = copy_cancellable(reader, &mut out, &mut copy_buf, cancel) {
-                    drop(out);
-                    let _ = std::fs::remove_file(&target);
-                    return Err(e.into());
+                match copy_cancellable_tracked(reader, &mut out, &mut copy_buf, cancel) {
+                    Ok(_) => {}
+                    Err((written, e)) => {
+                        if !is_cancelled(cancel) && keep_partial_on_err && written > 0 {
+                            let _ = out.flush();
+                            drop(out);
+                            extracted.push(target);
+                        } else {
+                            drop(out);
+                            let _ = std::fs::remove_file(&target);
+                        }
+                        return Err(e.into());
+                    }
                 }
                 if let Err(e) = out.flush() {
                     drop(out);
@@ -595,7 +807,7 @@ fn extract_7z(
     };
 
     // 1. Try without password first
-    let first_err = match run_extract(sevenz_rust::Password::empty()) {
+    let (first_err, first_partial) = match run_extract(sevenz_rust::Password::empty(), options.keep_broken) {
         Ok(extracted) => {
             return Ok(ExtractOutcome::Success(ExtractReport {
                 format: ArchiveFormat::SevenZ,
@@ -606,13 +818,13 @@ fn extract_7z(
             }));
         }
         Err((msg, cancelled, partial)) => {
-            for p in partial {
-                let _ = std::fs::remove_file(p);
-            }
             if cancelled || is_cancelled(cancel) {
+                for p in partial {
+                    let _ = std::fs::remove_file(p);
+                }
                 return Err(NzbError::Cancelled);
             }
-            msg
+            (msg, partial)
         }
     };
 
@@ -623,10 +835,38 @@ fn extract_7z(
         || lower_err.contains("decrypt")
         || lower_err.contains("maybe");
 
+    if !looks_encrypted && options.keep_broken {
+        let kept = collect_non_empty_files(dest_dir);
+        if !kept.is_empty() {
+            // Remove any 0-byte leftover entries so only readable non-empty files remain
+            for p in &first_partial {
+                if let Ok(m) = std::fs::metadata(p) {
+                    if m.len() == 0 {
+                        let _ = std::fs::remove_file(p);
+                    }
+                }
+            }
+            return Ok(ExtractOutcome::PartialCorrupt {
+                report: ExtractReport {
+                    format: ArchiveFormat::SevenZ,
+                    extracted_files: kept,
+                    source_volumes: vec![path.to_path_buf()],
+                    used_password_source: None,
+                    encrypted: false,
+                },
+                reason: format!("7z error: {first_err}"),
+            });
+        }
+    }
+
+    for p in first_partial {
+        let _ = std::fs::remove_file(p);
+    }
+
     // 2. Try candidate passwords via AES256SHA256 decryption
     for cand in passwords {
         check_cancelled(cancel)?;
-        match run_extract(sevenz_rust::Password::from(cand.value.as_str())) {
+        match run_extract(sevenz_rust::Password::from(cand.value.as_str()), false) {
             Ok(extracted) => {
                 return Ok(ExtractOutcome::Success(ExtractReport {
                     format: ArchiveFormat::SevenZ,
@@ -694,7 +934,9 @@ pub fn read_rar_stored_entries(data: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
         )
         .map_err(|e| match e {
             RarDecodeFailure::WrongPassword => NzbError::Archive("Encrypted RAR entry".into()),
-            RarDecodeFailure::Corrupt(m) => NzbError::Archive(m),
+            RarDecodeFailure::Corrupt(m) | RarDecodeFailure::PartialCorrupt(m) => {
+                NzbError::Archive(m)
+            }
             RarDecodeFailure::Cancelled => NzbError::Cancelled,
         })?;
         out.push((ch.filename, plain));
@@ -868,7 +1110,7 @@ struct StreamableRarFile {
 fn extract_rar_volumes(
     volumes: &[PathBuf],
     dest_dir: &Path,
-    flat: bool,
+    options: ExtractOptions,
     passwords: &[PasswordCandidate],
     fmt: ArchiveFormat,
     cancel: Option<&AtomicBool>,
@@ -889,6 +1131,7 @@ fn extract_rar_volumes(
     let mut any_encrypted = probe.header_encrypted;
     let mut header_pw_used: Option<PasswordCandidate> = None;
     let mut confirmed_rar350_mode: Option<bool> = None;
+    let mut initial_error: Option<String> = None;
 
     if probe.header_encrypted {
         if passwords.is_empty() {
@@ -927,6 +1170,10 @@ fn extract_rar_volumes(
                         attempt_vols.push(info);
                     }
                     Err(NzbError::Cancelled) => return Err(NzbError::Cancelled),
+                    Err(e) if options.keep_broken => {
+                        initial_error.get_or_insert_with(|| e.to_string());
+                        break;
+                    }
                     _ => {
                         ok = false;
                         break;
@@ -962,6 +1209,10 @@ fn extract_rar_volumes(
                     parsed_vols.push(info);
                 }
                 Err(NzbError::Cancelled) => return Err(NzbError::Cancelled),
+                Err(e) if options.keep_broken => {
+                    initial_error.get_or_insert_with(|| e.to_string());
+                    break;
+                }
                 Err(e) => return Ok(ExtractOutcome::Corrupt(e.to_string())),
             }
         }
@@ -978,10 +1229,12 @@ fn extract_rar_volumes(
             check_cancelled(cancel)?;
             if !file_entries.contains_key(&ch.filename) {
                 if ch.split_before {
-                    return Ok(ExtractOutcome::Corrupt(format!(
-                        "Missing first volume for '{}'",
-                        ch.filename
-                    )));
+                    let msg = format!("Missing first volume for '{}'", ch.filename);
+                    if options.keep_broken {
+                        initial_error.get_or_insert(msg);
+                        continue;
+                    }
+                    return Ok(ExtractOutcome::Corrupt(msg));
                 }
                 file_order.push(ch.filename.clone());
                 file_entries.insert(
@@ -1023,9 +1276,12 @@ fn extract_rar_volumes(
     }
 
     if expected_continuation {
-        return Ok(ExtractOutcome::Corrupt(
-            "Incomplete multi-volume RAR set: missing trailing volume".into(),
-        ));
+        let msg = "Incomplete multi-volume RAR set: missing trailing volume".to_string();
+        if options.keep_broken {
+            initial_error.get_or_insert(msg);
+        } else {
+            return Ok(ExtractOutcome::Corrupt(msg));
+        }
     }
 
     let mut try_pws: Vec<Option<&PasswordCandidate>> = Vec::new();
@@ -1047,6 +1303,8 @@ fn extract_rar_volumes(
         let mut all_ok = true;
         let mut extracted: Vec<PathBuf> = Vec::new();
         let mut dec_state = RarArchiveDecoderState::new();
+        let mut first_error: Option<String> = initial_error.clone();
+        let mut solid_chain_broken = false;
 
         for fname in &file_order {
             if is_cancelled(cancel) {
@@ -1056,7 +1314,10 @@ fn extract_rar_volumes(
                 return Err(NzbError::Cancelled);
             }
             let entry = &file_entries[fname];
-            let target = safe_join_extract_path(dest_dir, fname, flat)?;
+            if solid_chain_broken && entry.is_solid {
+                continue;
+            }
+            let target = safe_join_extract_path(dest_dir, fname, options.flat)?;
             let spec = RarFileStreamSpec {
                 is_rar5: entry.is_rar5,
                 unpacked_size: entry.unpacked_size,
@@ -1073,16 +1334,18 @@ fn extract_rar_volumes(
                 confirmed_rar350_mode,
             };
 
-            match decode_rar_file_to_file_cancellable(
+            match decode_rar_file_to_file_with_options(
                 &entry.slices,
                 &spec,
                 pw_opt.map(|p| p.value.as_str()),
                 &target,
                 &mut dec_state,
                 cancel,
+                options.keep_broken,
             ) {
                 Ok(()) => {
                     extracted.push(target);
+                    solid_chain_broken = false;
                 }
                 Err(RarDecodeFailure::Cancelled) => {
                     for p in extracted.drain(..) {
@@ -1097,7 +1360,17 @@ fn extract_rar_volumes(
                     all_ok = false;
                     break;
                 }
+                Err(RarDecodeFailure::PartialCorrupt(msg)) => {
+                    extracted.push(target);
+                    first_error.get_or_insert(msg);
+                    solid_chain_broken = true;
+                }
                 Err(RarDecodeFailure::Corrupt(msg)) => {
+                    if options.keep_broken {
+                        first_error.get_or_insert(msg);
+                        solid_chain_broken = true;
+                        continue;
+                    }
                     for p in extracted.drain(..) {
                         let _ = std::fs::remove_file(p);
                     }
@@ -1107,6 +1380,21 @@ fn extract_rar_volumes(
         }
 
         if all_ok {
+            if let Some(reason) = first_error {
+                if !extracted.is_empty() {
+                    return Ok(ExtractOutcome::PartialCorrupt {
+                        report: ExtractReport {
+                            format: fmt,
+                            extracted_files: extracted,
+                            source_volumes: volumes.to_vec(),
+                            used_password_source: pw_opt.map(|p| p.source.clone()),
+                            encrypted: any_encrypted,
+                        },
+                        reason,
+                    });
+                }
+                return Ok(ExtractOutcome::Corrupt(reason));
+            }
             return Ok(ExtractOutcome::Success(ExtractReport {
                 format: fmt,
                 extracted_files: extracted,
@@ -2287,5 +2575,365 @@ mod tests {
             }
             other => panic!("expected 7z Success, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_keep_broken_zip_retains_intact_and_partial_files() {
+        let dir = tempdir().unwrap();
+        let zip_path = dir.path().join("broken_crc.zip");
+        let intact_before = b"INTACT_BEFORE_PAYLOAD_0123456789".repeat(64);
+        let corrupt_marker = b"CORRUPT_ZIP_ENTRY_UNIQUE_MARKER_";
+        let mut corrupt_payload = Vec::new();
+        corrupt_payload.extend_from_slice(corrupt_marker);
+        corrupt_payload.extend_from_slice(&b"abcdefghijklmnopqrstuvwxyz012345".repeat(64));
+        let intact_after = b"INTACT_AFTER_PAYLOAD_9876543210!".repeat(64);
+
+        {
+            let f = File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let stored = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            zw.start_file("intact_before.txt", stored).unwrap();
+            zw.write_all(&intact_before).unwrap();
+            zw.start_file("corrupt_mid.txt", stored).unwrap();
+            zw.write_all(&corrupt_payload).unwrap();
+            zw.start_file("intact_after.txt", stored).unwrap();
+            zw.write_all(&intact_after).unwrap();
+            zw.finish().unwrap();
+        }
+
+        // Flip a byte inside `corrupt_mid.txt`'s stored payload to trigger a CRC32 mismatch
+        let mut raw = std::fs::read(&zip_path).unwrap();
+        let pos = raw
+            .windows(corrupt_marker.len())
+            .position(|w| w == corrupt_marker)
+            .expect("marker not found in zip");
+        raw[pos + corrupt_marker.len() + 10] ^= 0xFF;
+        std::fs::write(&zip_path, &raw).unwrap();
+
+        // keep_broken = false -> Corrupt & output directory cleaned
+        let out_false = dir.path().join("out_false");
+        match extract_archive_set_with_options(
+            &zip_path,
+            std::slice::from_ref(&zip_path),
+            &out_false,
+            ExtractOptions {
+                flat: false,
+                keep_broken: false,
+            },
+            &[],
+            None,
+        )
+        .unwrap()
+        {
+            ExtractOutcome::Corrupt(_) => {}
+            other => panic!("expected Corrupt when keep_broken=false, got {other:?}"),
+        }
+        assert!(!out_false.join("intact_before.txt").exists());
+        assert!(!out_false.join("corrupt_mid.txt").exists());
+        assert!(!out_false.join("intact_after.txt").exists());
+
+        // keep_broken = true -> PartialCorrupt & intact before/after + corrupt entry preserved
+        let out_true = dir.path().join("out_true");
+        match extract_archive_set_with_options(
+            &zip_path,
+            std::slice::from_ref(&zip_path),
+            &out_true,
+            ExtractOptions {
+                flat: false,
+                keep_broken: true,
+            },
+            &[],
+            None,
+        )
+        .unwrap()
+        {
+            ExtractOutcome::PartialCorrupt { report, reason } => {
+                assert_eq!(report.format, ArchiveFormat::Zip);
+                assert!(!reason.is_empty());
+                assert_eq!(report.extracted_files.len(), 3);
+                assert_eq!(
+                    std::fs::read(out_true.join("intact_before.txt")).unwrap(),
+                    intact_before
+                );
+                let partial = std::fs::read(out_true.join("corrupt_mid.txt")).unwrap();
+                assert_eq!(partial.len(), corrupt_payload.len());
+                assert_eq!(&partial[..corrupt_marker.len()], corrupt_marker);
+                assert_eq!(
+                    std::fs::read(out_true.join("intact_after.txt")).unwrap(),
+                    intact_after
+                );
+            }
+            other => panic!("expected PartialCorrupt when keep_broken=true, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_keep_broken_tar_truncated_retains_readable_prefix() {
+        let dir = tempdir().unwrap();
+        let tar_path = dir.path().join("truncated.tar");
+        let first_payload = b"FIRST_TAR_ENTRY_INTACT_DATA_1234".repeat(64);
+        let second_payload = b"SECOND_TAR_ENTRY_PREFIX_CONTENT!".repeat(128); // 4096 bytes
+        let keep_prefix_len = 1500usize;
+
+        {
+            let mut builder = tar::Builder::new(File::create(&tar_path).unwrap());
+            let mut h1 = tar::Header::new_gnu();
+            h1.set_size(first_payload.len() as u64);
+            h1.set_mode(0o644);
+            h1.set_cksum();
+            builder
+                .append_data(&mut h1, "first.txt", &first_payload[..])
+                .unwrap();
+
+            let mut h2 = tar::Header::new_gnu();
+            h2.set_size(second_payload.len() as u64);
+            h2.set_mode(0o644);
+            h2.set_cksum();
+            builder
+                .append_data(&mut h2, "second.txt", &second_payload[..])
+                .unwrap();
+            builder.finish().unwrap();
+        }
+
+        // Truncate mid-way through `second.txt` (header1=512, data1=2048, header2=512, prefix=1500)
+        let first_padded = first_payload.len().div_ceil(512) * 512;
+        let trunc_len = 512 + first_padded + 512 + keep_prefix_len;
+        let raw = std::fs::read(&tar_path).unwrap();
+        assert!(raw.len() > trunc_len);
+        std::fs::write(&tar_path, &raw[..trunc_len]).unwrap();
+
+        // keep_broken = false -> Corrupt & cleaned
+        let out_false = dir.path().join("tar_false");
+        match extract_archive_set_with_options(
+            &tar_path,
+            std::slice::from_ref(&tar_path),
+            &out_false,
+            ExtractOptions {
+                flat: false,
+                keep_broken: false,
+            },
+            &[],
+            None,
+        )
+        .unwrap()
+        {
+            ExtractOutcome::Corrupt(_) => {}
+            other => panic!("expected Corrupt on truncated TAR when keep_broken=false, got {other:?}"),
+        }
+        assert!(!out_false.join("first.txt").exists());
+        assert!(!out_false.join("second.txt").exists());
+
+        // keep_broken = true -> PartialCorrupt retaining intact first.txt + readable prefix of second.txt
+        let out_true = dir.path().join("tar_true");
+        match extract_archive_set_with_options(
+            &tar_path,
+            std::slice::from_ref(&tar_path),
+            &out_true,
+            ExtractOptions {
+                flat: false,
+                keep_broken: true,
+            },
+            &[],
+            None,
+        )
+        .unwrap()
+        {
+            ExtractOutcome::PartialCorrupt { report, reason } => {
+                assert_eq!(report.format, ArchiveFormat::Tar);
+                assert!(!reason.is_empty());
+                assert_eq!(report.extracted_files.len(), 2);
+                assert_eq!(
+                    std::fs::read(out_true.join("first.txt")).unwrap(),
+                    first_payload
+                );
+                assert_eq!(
+                    std::fs::read(out_true.join("second.txt")).unwrap(),
+                    &second_payload[..keep_prefix_len]
+                );
+            }
+            other => panic!("expected PartialCorrupt on truncated TAR when keep_broken=true, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_keep_broken_rar_corrupt_crc_retains_partial_output_and_still_honors_cancel() {
+        let dir = tempdir().unwrap();
+
+        // 1. Single-volume RAR4 with 2 files where the first file has a CRC mismatch
+        let marker = b"RAR_BROKEN_FILE_UNIQUE_MARKER___";
+        let mut broken_payload = Vec::new();
+        broken_payload.extend_from_slice(marker);
+        broken_payload.extend_from_slice(&b"0123456789abcdef".repeat(128));
+        let intact_payload = b"RAR_SECOND_INTACT_FILE_CONTENT!!".repeat(96);
+
+        let vols = create_rar4_volumes(
+            &[("broken.bin", &broken_payload), ("intact.bin", &intact_payload)],
+            &dir.path().join("rar_crc"),
+            &["crc_test.rar".into()],
+            None,
+        )
+        .unwrap();
+        let mut raw = std::fs::read(&vols[0]).unwrap();
+        let pos = raw
+            .windows(marker.len())
+            .position(|w| w == marker)
+            .expect("marker not found in RAR volume");
+        raw[pos + marker.len() + 16] ^= 0xFF;
+        std::fs::write(&vols[0], &raw).unwrap();
+
+        // keep_broken = false -> Corrupt & cleaned
+        let out_false = dir.path().join("rar_out_false");
+        match extract_archive_set_with_options(
+            &vols[0],
+            &vols,
+            &out_false,
+            ExtractOptions {
+                flat: false,
+                keep_broken: false,
+            },
+            &[],
+            None,
+        )
+        .unwrap()
+        {
+            ExtractOutcome::Corrupt(_) => {}
+            other => panic!("expected Corrupt when keep_broken=false, got {other:?}"),
+        }
+        assert!(!out_false.join("broken.bin").exists());
+        assert!(!out_false.join("intact.bin").exists());
+
+        // keep_broken = true -> PartialCorrupt retaining broken.bin + intact.bin
+        let out_true = dir.path().join("rar_out_true");
+        match extract_archive_set_with_options(
+            &vols[0],
+            &vols,
+            &out_true,
+            ExtractOptions {
+                flat: false,
+                keep_broken: true,
+            },
+            &[],
+            None,
+        )
+        .unwrap()
+        {
+            ExtractOutcome::PartialCorrupt { report, reason } => {
+                assert_eq!(report.format, ArchiveFormat::Rar4);
+                assert!(!reason.is_empty());
+                assert_eq!(report.extracted_files.len(), 2);
+                let broken_out = std::fs::read(out_true.join("broken.bin")).unwrap();
+                assert_eq!(broken_out.len(), broken_payload.len());
+                assert_eq!(&broken_out[..marker.len()], marker);
+                assert_eq!(
+                    std::fs::read(out_true.join("intact.bin")).unwrap(),
+                    intact_payload
+                );
+            }
+            other => panic!("expected PartialCorrupt when keep_broken=true, got {other:?}"),
+        }
+
+        // 2. Multi-volume RAR4 missing trailing volume -> keep_broken preserves decoded prefix
+        let mv_payload = b"MULTIVOLUME_RAR_PREFIX_PAYLOAD!!".repeat(200);
+        let mv_vols = create_rar4_volumes(
+            &[("movie.bin", &mv_payload)],
+            &dir.path().join("rar_mv"),
+            &["mv.part1.rar".into(), "mv.part2.rar".into()],
+            None,
+        )
+        .unwrap();
+        let only_first = vec![mv_vols[0].clone()];
+        let mv_out_false = dir.path().join("rar_mv_false");
+        assert!(matches!(
+            extract_archive_set_with_options(
+                &only_first[0],
+                &only_first,
+                &mv_out_false,
+                ExtractOptions {
+                    flat: false,
+                    keep_broken: false,
+                },
+                &[],
+                None,
+            )
+            .unwrap(),
+            ExtractOutcome::Corrupt(_)
+        ));
+        let mv_out_true = dir.path().join("rar_mv_true");
+        match extract_archive_set_with_options(
+            &only_first[0],
+            &only_first,
+            &mv_out_true,
+            ExtractOptions {
+                flat: false,
+                keep_broken: true,
+            },
+            &[],
+            None,
+        )
+        .unwrap()
+        {
+            ExtractOutcome::PartialCorrupt { report, reason } => {
+                assert_eq!(report.format, ArchiveFormat::Rar4);
+                assert!(!reason.is_empty());
+                assert_eq!(report.extracted_files.len(), 1);
+                let prefix = std::fs::read(mv_out_true.join("movie.bin")).unwrap();
+                assert!(!prefix.is_empty() && prefix.len() < mv_payload.len());
+                assert_eq!(prefix, &mv_payload[..prefix.len()]);
+            }
+            other => panic!("expected PartialCorrupt for missing trailing RAR volume, got {other:?}"),
+        }
+
+        // 3. Cancellation MUST still return Err(NzbError::Cancelled) even with keep_broken=true
+        let cancel_true = AtomicBool::new(true);
+        let out_cancel = dir.path().join("rar_out_cancel");
+        let cancel_res = extract_archive_set_with_options(
+            &vols[0],
+            &vols,
+            &out_cancel,
+            ExtractOptions {
+                flat: false,
+                keep_broken: true,
+            },
+            &[],
+            Some(&cancel_true),
+        );
+        assert!(
+            matches!(cancel_res, Err(NzbError::Cancelled)),
+            "expected Err(NzbError::Cancelled) even when keep_broken=true, got {cancel_res:?}"
+        );
+        assert!(!out_cancel.join("broken.bin").exists());
+        assert!(!out_cancel.join("intact.bin").exists());
+
+        // 4. Wrong password MUST still return WrongPassword even with keep_broken=true
+        let enc_vols = create_rar4_volumes(
+            &[("secret.bin", &intact_payload)],
+            &dir.path().join("rar_enc"),
+            &["enc.rar".into()],
+            Some("correct-pw"),
+        )
+        .unwrap();
+        let bad_pw = vec![PasswordCandidate {
+            source: "manual".into(),
+            value: "wrong-pw".into(),
+        }];
+        let out_pw = dir.path().join("rar_out_pw");
+        let pw_res = extract_archive_set_with_options(
+            &enc_vols[0],
+            &enc_vols,
+            &out_pw,
+            ExtractOptions {
+                flat: false,
+                keep_broken: true,
+            },
+            &bad_pw,
+            None,
+        )
+        .unwrap();
+        assert!(
+            matches!(pw_res, ExtractOutcome::WrongPassword { encrypted: true }),
+            "expected WrongPassword even when keep_broken=true, got {pw_res:?}"
+        );
+        assert!(!out_pw.join("secret.bin").exists());
     }
 }

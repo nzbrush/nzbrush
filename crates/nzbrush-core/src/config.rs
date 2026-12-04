@@ -726,6 +726,9 @@ pub struct Config {
     pub flat_unpack: bool,
     #[serde(default = "default_true")]
     pub recursive_unpack: bool,
+    /// When true, retain intact and partially-extracted files from corrupt or incomplete archives.
+    #[serde(default)]
+    pub keep_broken_archives: bool,
     #[serde(default)]
     pub pause_on_pwrar: EncryptedArchivePolicy,
     #[serde(default = "default_true")]
@@ -841,6 +844,7 @@ impl Config {
             direct_unpack: true,
             flat_unpack: false,
             recursive_unpack: true,
+            keep_broken_archives: false,
             pause_on_pwrar: EncryptedArchivePolicy::Ignore,
             deobfuscate_final_filenames: true,
             replace_spaces: false,
