@@ -3688,6 +3688,7 @@ impl NzbEngine {
             excluded_servers: HashSet::new(),
             max_connections: effective_max_conns,
             decode_yenc: effective_depth >= 2,
+            high_priority: false,
         };
         let pool_clone = self.pool.clone();
         let control_for_stream = control.clone();
@@ -4835,6 +4836,91 @@ enum DownloadPhaseOutcome {
     },
 }
 
+/// Parse the declared recovery slice count from a standard PAR2 volume filename
+/// (`<base>.vol<start>+<count>.par2`, case-insensitive).
+fn parse_par2_volume_slice_count(filename: &str) -> Option<usize> {
+    let lower = filename.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".par2")?;
+    let (_, vol_part) = stem.rsplit_once(".vol")?;
+    let (start_str, count_str) = vol_part.split_once('+')?;
+    if start_str.is_empty()
+        || count_str.is_empty()
+        || !start_str.bytes().all(|b| b.is_ascii_digit())
+        || !count_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let count = count_str.parse::<usize>().ok()?;
+    (count > 0).then_some(count)
+}
+
+/// Choose the minimal batch of undownloaded recovery volumes covering `target_slices`.
+///
+/// When volumes carry standard `.vol<start>+<count>.par2` names, selects the smallest-overshoot
+/// subset so all required volumes can be streamed concurrently in one high-priority pass.
+/// Falls back to one smallest unknown volume per pass when filenames do not declare counts.
+fn select_recovery_volume_batch(
+    remaining_vols: &mut Vec<JobFileRecord>,
+    target_slices: usize,
+) -> Vec<JobFileRecord> {
+    if remaining_vols.is_empty() {
+        return Vec::new();
+    }
+    let want = target_slices.max(1);
+    let mut known: Vec<(usize, usize, u64)> = Vec::new();
+    for (idx, vol) in remaining_vols.iter().enumerate() {
+        if let Some(count) = parse_par2_volume_slice_count(&vol.filename) {
+            known.push((idx, count, vol.declared_bytes));
+        }
+    }
+
+    let mut chosen_indices: Vec<usize> = Vec::new();
+    if !known.is_empty() {
+        known.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
+        let mut suffix_sum = vec![0usize; known.len()];
+        let mut acc = 0usize;
+        for i in (0..known.len()).rev() {
+            suffix_sum[i] = acc;
+            acc = acc.saturating_add(known[i].1);
+        }
+
+        let mut rem = want;
+        for (i, &(idx, count, _)) in known.iter().enumerate() {
+            if rem == 0 {
+                break;
+            }
+            if count <= rem || suffix_sum[i] < rem {
+                chosen_indices.push(idx);
+                rem = rem.saturating_sub(count);
+            }
+        }
+        if chosen_indices.is_empty() {
+            chosen_indices.push(known.last().unwrap().0);
+        }
+    } else if let Some((min_idx, _)) = remaining_vols
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, v)| v.declared_bytes)
+    {
+        chosen_indices.push(min_idx);
+    }
+
+    chosen_indices.sort_unstable();
+    let chosen_set: HashSet<usize> = chosen_indices.into_iter().collect();
+    let mut selected = Vec::with_capacity(chosen_set.len());
+    let mut kept = Vec::with_capacity(remaining_vols.len().saturating_sub(chosen_set.len()));
+    for (idx, vol) in remaining_vols.drain(..).enumerate() {
+        if chosen_set.contains(&idx) {
+            selected.push(vol);
+        } else {
+            kept.push(vol);
+        }
+    }
+    *remaining_vols = kept;
+    selected.sort_by_key(|v| v.declared_bytes);
+    selected
+}
+
 /// On-demand PAR2 recovery volume fetcher invoked during post-processing repair.
 struct EnginePar2Fetcher<'a> {
     engine: &'a NzbEngine,
@@ -4851,98 +4937,245 @@ impl<'a> Par2VolumeFetcher for EnginePar2Fetcher<'a> {
     ) -> Result<(usize, u64)> {
         let cfg = self.engine.config_snapshot();
         let files = self.engine.store.get_job_files(&self.nzo_id)?;
-        let mut recovery_vols: Vec<JobFileRecord> = files
+        let mut remaining_vols: Vec<JobFileRecord> = files
             .into_iter()
             .filter(|f| !f.deleted && f.is_par2_recovery && !f.completed)
             .collect();
         // Sort smallest recovery volumes first to minimize wasted transfer
-        recovery_vols.sort_by_key(|f| f.declared_bytes);
+        remaining_vols.sort_by_key(|f| f.declared_bytes);
 
         let mut downloaded_files = 0usize;
         let mut total_fetched_bytes = 0u64;
         let mut fetched_slices_for_target = 0usize;
 
-        for vol in recovery_vols {
+        while !remaining_vols.is_empty() {
             if fetched_slices_for_target >= needed_slices && downloaded_files > 0 {
                 break;
             }
-            let segs = self
-                .engine
-                .store
-                .get_file_segments(&self.nzo_id, vol.file_index)?;
-            let bids: Vec<String> = segs
-                .iter()
-                .map(|s| {
-                    format!(
+            if self.engine.shutdown_requested.load(Ordering::Acquire) {
+                return Err(NzbError::Cancelled);
+            }
+
+            let want_slices = needed_slices
+                .saturating_sub(fetched_slices_for_target)
+                .max(1);
+            let batch_vols = select_recovery_volume_batch(&mut remaining_vols, want_slices);
+            if batch_vols.is_empty() {
+                break;
+            }
+
+            struct RecoverySegMeta {
+                vol_idx: usize,
+                seg_number: u32,
+                bracketed_mid: String,
+                group: Option<String>,
+            }
+
+            let mut assemblers: Vec<FileAssembler> = Vec::with_capacity(batch_vols.len());
+            let mut verified_batches: Vec<Vec<(u32, u64, u64, u32)>> =
+                Vec::with_capacity(batch_vols.len());
+            let mut vol_bytes: Vec<u64> = vec![0u64; batch_vols.len()];
+            let mut vol_paths: Vec<PathBuf> = Vec::with_capacity(batch_vols.len());
+            let mut work_items: Vec<DynamicWorkItem> = Vec::new();
+            let mut work_meta: Vec<RecoverySegMeta> = Vec::new();
+            let mut default_group: Option<String> = None;
+
+            for (vol_idx, vol) in batch_vols.iter().enumerate() {
+                let segs = self
+                    .engine
+                    .store
+                    .get_file_segments(&self.nzo_id, vol.file_index)?;
+                let grp = vol.groups.first().cloned();
+                if default_group.is_none() {
+                    default_group = grp.clone();
+                }
+                let fpath = self.work_dir.join(&vol.filename);
+                assemblers.push(FileAssembler::new(
+                    fpath.clone(),
+                    cfg.direct_write,
+                    cfg.article_cache_limit_bytes,
+                    self.engine.limiter.metrics.clone(),
+                ));
+                verified_batches.push(Vec::with_capacity(segs.len()));
+                vol_paths.push(fpath);
+
+                for seg in segs {
+                    let mid = format!(
                         "<{}>",
-                        s.message_id.trim_matches(|c| c == '<' || c == '>')
-                    )
-                })
-                .collect();
-            let grp = vol.groups.first().map(|s| s.as_str());
-            let outcome = self.engine.pool.fetch_batch(&bids, grp, self.post_date).await;
+                        seg.message_id.trim_matches(|c| c == '<' || c == '>')
+                    );
+                    let id = work_meta.len();
+                    work_meta.push(RecoverySegMeta {
+                        vol_idx,
+                        seg_number: seg.seg_number,
+                        bracketed_mid: mid.clone(),
+                        group: grp.clone(),
+                    });
+                    work_items.push(DynamicWorkItem {
+                        item: FetchWorkItem {
+                            id,
+                            message_id: mid,
+                            expected_bytes: seg.declared_bytes as usize,
+                        },
+                        group: grp.clone(),
+                    });
+                }
+            }
 
-            let fpath = self.work_dir.join(&vol.filename);
-            let mut asm = FileAssembler::new(
-                fpath.clone(),
-                cfg.direct_write,
-                cfg.article_cache_limit_bytes,
-                self.engine.limiter.metrics.clone(),
-            );
-            let mut verified_batch: Vec<(u32, u64, u64, u32)> = Vec::with_capacity(segs.len());
-            let mut vol_bytes = 0u64;
+            if !work_items.is_empty() {
+                let total_items = work_items.len();
+                let chan_cap = total_items.clamp(32, 512);
+                let (work_tx, work_rx) = mpsc::channel::<DynamicWorkItem>(chan_cap);
+                let (res_tx, mut res_rx) = mpsc::channel::<FetchWorkResult>(chan_cap);
+                let control = StreamControl::new();
 
-            for (seg, res) in segs.into_iter().zip(outcome.results) {
-                if let Ok((_, raw)) = res {
-                    if let Ok(frame) = decode_yenc(&raw) {
+                let shutdown_flag = Arc::clone(&self.engine.shutdown_requested);
+                let shutdown_ctrl = control.clone();
+                let shutdown_watcher = tokio::spawn(async move {
+                    let mut interval = tokio::time::interval(Duration::from_millis(10));
+                    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    loop {
+                        interval.tick().await;
+                        if shutdown_flag.load(Ordering::Acquire) {
+                            shutdown_ctrl.request_abort();
+                            break;
+                        }
+                    }
+                });
+
+                let feeder_ctrl = control.clone();
+                let feeder = tokio::spawn(async move {
+                    for w in work_items {
+                        if feeder_ctrl.is_stop_sending() || work_tx.send(w).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+
+                let stream_opts = FetchStreamOptions {
+                    group: default_group,
+                    post_date: self.post_date,
+                    excluded_servers: HashSet::new(),
+                    max_connections: total_items.max(1),
+                    decode_yenc: true,
+                    high_priority: true,
+                };
+                let pool = Arc::clone(&self.engine.pool);
+                let stream_ctrl = control.clone();
+                let stream_handle = tokio::spawn(async move {
+                    pool.fetch_stream_dynamic(work_rx, stream_opts, res_tx, stream_ctrl)
+                        .await
+                });
+
+                while let Some(res) = res_rx.recv().await {
+                    if self.engine.shutdown_requested.load(Ordering::Acquire) {
+                        control.request_abort();
+                        break;
+                    }
+                    let Some(meta) = work_meta.get(res.id) else {
+                        continue;
+                    };
+
+                    let decoded_frame: Option<YencFrame> = match (res.outcome, res.decoded) {
+                        (Ok(_), Some(Ok(frame))) => Some(frame),
+                        (Ok(raw), None) => decode_yenc(&raw).ok(),
+                        (Ok(_), Some(Err(_))) if !res.provider_id.is_empty() => {
+                            // Bad CRC on primary provider: try remaining backup providers.
+                            let mut excluded = HashSet::with_capacity(1);
+                            excluded.insert(res.provider_id);
+                            let retry = self
+                                .engine
+                                .pool
+                                .fetch_batch_excluding(
+                                    std::slice::from_ref(&meta.bracketed_mid),
+                                    meta.group.as_deref(),
+                                    self.post_date,
+                                    &excluded,
+                                )
+                                .await;
+                            retry
+                                .results
+                                .into_iter()
+                                .next()
+                                .and_then(|r| r.ok())
+                                .and_then(|(_, raw)| decode_yenc(&raw).ok())
+                        }
+                        _ => None,
+                    };
+
+                    if let Some(frame) = decoded_frame {
                         let decoded_len = frame.data.len() as u64;
-                        if let Ok(accepted_new) = asm.write_segment(
-                            seg.seg_number,
+                        if let Ok(accepted_new) = assemblers[meta.vol_idx].write_segment(
+                            meta.seg_number,
                             frame.offset,
                             frame.data,
                             frame.actual_crc32,
                             frame.total_size,
                             frame.declared_file_crc32,
                         ) {
-                            verified_batch.push((
-                                seg.seg_number,
+                            verified_batches[meta.vol_idx].push((
+                                meta.seg_number,
                                 frame.offset,
                                 decoded_len,
                                 frame.actual_crc32,
                             ));
                             if accepted_new {
-                                vol_bytes = vol_bytes.saturating_add(decoded_len);
+                                vol_bytes[meta.vol_idx] =
+                                    vol_bytes[meta.vol_idx].saturating_add(decoded_len);
                             }
                         }
                     }
                 }
-            }
 
-            if !verified_batch.is_empty() || vol_bytes > 0 {
-                let _ = self.engine.store.mark_segments_verified_batch(
-                    &self.nzo_id,
-                    vol.file_index,
-                    &verified_batch,
-                    vol_bytes,
-                );
-                total_fetched_bytes = total_fetched_bytes.saturating_add(vol_bytes);
-            }
+                drop(res_rx);
+                let _ = feeder.await;
+                let _ = stream_handle.await;
+                shutdown_watcher.abort();
 
-            if asm.finalize().is_ok() {
-                let _ = self.engine.store.update_job_file_meta(
-                    &self.nzo_id,
-                    vol.file_index,
-                    asm.total_size(),
-                    asm.declared_file_crc32(),
-                    true,
-                );
-                // Count ONLY recovery slices belonging to `target_set_id` (multi-set PAR2 support)!
-                if let Ok(sets) = load_par2_files(std::slice::from_ref(&fpath)) {
-                    if let Some(tset) = sets.get(&target_set_id) {
-                        fetched_slices_for_target += tset.recovery_slice_count();
-                    }
+                if self.engine.shutdown_requested.load(Ordering::Acquire) {
+                    return Err(NzbError::Cancelled);
                 }
-                downloaded_files += 1;
+            }
+
+            let mut finalized_paths: Vec<PathBuf> = Vec::with_capacity(batch_vols.len());
+            for (vol_idx, (vol, mut asm)) in batch_vols.into_iter().zip(assemblers).enumerate() {
+                let vbatch = &verified_batches[vol_idx];
+                let vbytes = vol_bytes[vol_idx];
+                if !vbatch.is_empty() || vbytes > 0 {
+                    let _ = self.engine.store.mark_segments_verified_batch(
+                        &self.nzo_id,
+                        vol.file_index,
+                        vbatch,
+                        vbytes,
+                    );
+                    total_fetched_bytes = total_fetched_bytes.saturating_add(vbytes);
+                }
+
+                if asm.finalize().is_ok() {
+                    let _ = self.engine.store.update_job_file_meta(
+                        &self.nzo_id,
+                        vol.file_index,
+                        asm.total_size(),
+                        asm.declared_file_crc32(),
+                        true,
+                    );
+                    finalized_paths.push(vol_paths[vol_idx].clone());
+                    downloaded_files += 1;
+                }
+            }
+
+            // Count ONLY recovery slices belonging to `target_set_id` (multi-set PAR2 support)
+            // off the Tokio async worker thread.
+            if !finalized_paths.is_empty() {
+                let counted = tokio::task::spawn_blocking(move || {
+                    load_par2_files(&finalized_paths)
+                        .ok()
+                        .and_then(|sets| sets.get(&target_set_id).map(|s| s.recovery_slice_count()))
+                        .unwrap_or(0)
+                })
+                .await
+                .unwrap_or(0);
+                fetched_slices_for_target = fetched_slices_for_target.saturating_add(counted);
             }
         }
 
@@ -7584,5 +7817,380 @@ mod tests {
 
         eng2.request_shutdown();
         srv.abort();
+    }
+
+    #[test]
+    fn test_parse_and_select_recovery_volume_batch() {
+        assert_eq!(parse_par2_volume_slice_count("set.vol00+01.par2"), Some(1));
+        assert_eq!(parse_par2_volume_slice_count("set.VOL031+064.PAR2"), Some(64));
+        assert_eq!(parse_par2_volume_slice_count("set.par2"), None);
+        assert_eq!(parse_par2_volume_slice_count("obfuscated_01.par2"), None);
+
+        let make_vol = |idx: usize, name: &str, bytes: u64| JobFileRecord {
+            nzo_id: "j1".into(),
+            file_index: idx,
+            subject: name.into(),
+            filename: name.into(),
+            poster: String::new(),
+            post_date: 0,
+            groups: vec![],
+            declared_bytes: bytes,
+            actual_total_size: None,
+            declared_crc32: None,
+            is_par2: true,
+            is_par2_recovery: true,
+            completed: false,
+            deleted: false,
+        };
+
+        // Power-of-2 set: 100 slices -> exact 64 + 32 + 4 = 100 in 3 files.
+        let mut vols = vec![
+            make_vol(0, "a.vol00+01.par2", 1_000),
+            make_vol(1, "a.vol01+02.par2", 2_000),
+            make_vol(2, "a.vol03+04.par2", 4_000),
+            make_vol(3, "a.vol07+08.par2", 8_000),
+            make_vol(4, "a.vol15+16.par2", 16_000),
+            make_vol(5, "a.vol31+32.par2", 32_000),
+            make_vol(6, "a.vol63+64.par2", 64_000),
+            make_vol(7, "a.vol127+128.par2", 128_000),
+        ];
+        let picked = select_recovery_volume_batch(&mut vols, 100);
+        let picked_names: Vec<&str> = picked.iter().map(|v| v.filename.as_str()).collect();
+        assert_eq!(
+            picked_names,
+            vec!["a.vol03+04.par2", "a.vol31+32.par2", "a.vol63+64.par2"]
+        );
+        assert_eq!(vols.len(), 5);
+
+        // Unknown filenames fall back to 1 smallest volume at a time.
+        let mut unknown = vec![
+            make_vol(0, "obf_big.par2", 50_000),
+            make_vol(1, "obf_small.par2", 10_000),
+        ];
+        let picked_u = select_recovery_volume_batch(&mut unknown, 5);
+        assert_eq!(picked_u.len(), 1);
+        assert_eq!(picked_u[0].filename, "obf_small.par2");
+        assert_eq!(unknown.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_recovery_job_completes_before_large_concurrent_download() {
+        use nzbrush_core::par2::create_par2_set;
+        use nzbrush_core::yenc::encode_yenc;
+        use nzbrush_nntp::protocol::dot_stuff_body;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+
+        // Job A: 64 KiB file split across 8 x 8 KiB segments (segment 3 returns 430 -> needs PAR2 recovery).
+        let data_a: Vec<u8> = (0..65_536)
+            .map(|i| ((i * 31 + 17) & 0xFF) as u8)
+            .collect();
+        let path_a = src_dir.join("payload_a.bin");
+        std::fs::write(&path_a, &data_a).unwrap();
+        let par2_paths = create_par2_set(
+            std::slice::from_ref(&path_a),
+            &src_dir,
+            "payload_a",
+            8192,
+            &[(0, 1), (1, 2)],
+        )
+        .unwrap();
+
+        let mut bodies: HashMap<String, Vec<u8>> = HashMap::new();
+        let mut nzb_a_files = String::new();
+
+        for (idx, p) in par2_paths.iter().enumerate() {
+            let pdata = std::fs::read(p).unwrap();
+            let pname = p.file_name().unwrap().to_str().unwrap();
+            let mid = format!("joba_par2_{idx}@prio.test");
+            let yenc = encode_yenc(
+                &pdata,
+                pname,
+                128,
+                Some((
+                    1,
+                    1,
+                    1,
+                    pdata.len() as u64,
+                    pdata.len() as u64,
+                    Some(crc32fast::hash(&pdata)),
+                )),
+            );
+            bodies.insert(format!("<{mid}>"), yenc);
+            nzb_a_files.push_str(&format!(
+                "  <file poster=\"t@prio.test\" date=\"1700000000\" subject=\"joba - &quot;{pname}&quot; yEnc (1/1)\">\n\
+                 <groups><group>alt.binaries.test</group></groups>\n\
+                 <segments><segment bytes=\"{}\" number=\"1\">{mid}</segment></segments>\n\
+                 </file>\n",
+                pdata.len()
+            ));
+        }
+
+        let mut segs_a_xml = String::new();
+        let seg_size_a = 8192usize;
+        let total_segs_a = data_a.len() / seg_size_a;
+        for s in 0..total_segs_a {
+            let start = s * seg_size_a;
+            let end = start + seg_size_a;
+            let mid = format!("joba_seg_{s}@prio.test");
+            if s != 3 {
+                let yenc = encode_yenc(
+                    &data_a[start..end],
+                    "payload_a.bin",
+                    128,
+                    Some((
+                        (s + 1) as u32,
+                        total_segs_a as u32,
+                        (start + 1) as u64,
+                        end as u64,
+                        data_a.len() as u64,
+                        Some(crc32fast::hash(&data_a)),
+                    )),
+                );
+                bodies.insert(format!("<{mid}>"), yenc);
+            }
+            segs_a_xml.push_str(&format!(
+                "      <segment bytes=\"{seg_size_a}\" number=\"{}\">{mid}</segment>\n",
+                s + 1
+            ));
+        }
+        nzb_a_files.push_str(&format!(
+            "  <file poster=\"t@prio.test\" date=\"1700000000\" subject=\"joba - &quot;payload_a.bin&quot; yEnc (1/{total_segs_a})\">\n\
+             <groups><group>alt.binaries.test</group></groups>\n\
+             <segments>\n{segs_a_xml}    </segments>\n\
+             </file>\n"
+        ));
+        let nzb_a_xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n{nzb_a_files}</nzb>"
+        );
+
+        // Job B: 80 segments (no PAR2) so downloading B takes noticeably longer than A's repair.
+        let seg_size_b = 4096usize;
+        let total_segs_b = 80usize;
+        let data_b: Vec<u8> = (0..seg_size_b * total_segs_b)
+            .map(|i| ((i * 19 + 5) & 0xFF) as u8)
+            .collect();
+        let mut segs_b_xml = String::new();
+        for s in 0..total_segs_b {
+            let start = s * seg_size_b;
+            let end = start + seg_size_b;
+            let mid = format!("jobb_seg_{s}@prio.test");
+            let yenc = encode_yenc(
+                &data_b[start..end],
+                "payload_b.bin",
+                128,
+                Some((
+                    (s + 1) as u32,
+                    total_segs_b as u32,
+                    (start + 1) as u64,
+                    end as u64,
+                    data_b.len() as u64,
+                    Some(crc32fast::hash(&data_b)),
+                )),
+            );
+            bodies.insert(format!("<{mid}>"), yenc);
+            segs_b_xml.push_str(&format!(
+                "      <segment bytes=\"{seg_size_b}\" number=\"{}\">{mid}</segment>\n",
+                s + 1
+            ));
+        }
+        let nzb_b_xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n\
+             <file poster=\"t@prio.test\" date=\"1700000000\" subject=\"jobb - &quot;payload_b.bin&quot; yEnc (1/{total_segs_b})\">\n\
+             <groups><group>alt.binaries.test</group></groups>\n\
+             <segments>\n{segs_b_xml}    </segments>\n\
+             </file>\n\
+             </nzb>"
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv_bodies = Arc::new(bodies);
+        let srv = tokio::spawn({
+            let srv_bodies = Arc::clone(&srv_bodies);
+            async move {
+                loop {
+                    let Ok((socket, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let _ = socket.set_nodelay(true);
+                    let srv_bodies = Arc::clone(&srv_bodies);
+                    tokio::spawn(async move {
+                        let (r, mut w) = socket.into_split();
+                        let mut br = BufReader::new(r);
+                        let _ = w.write_all(b"200 ready\r\n").await;
+                        let mut line = String::new();
+                        loop {
+                            line.clear();
+                            let Ok(n) = br.read_line(&mut line).await else {
+                                break;
+                            };
+                            if n == 0 {
+                                break;
+                            }
+                            let trimmed = line.trim();
+                            let upper = trimmed.to_ascii_uppercase();
+                            if upper == "QUIT" {
+                                let _ = w.write_all(b"205 bye\r\n").await;
+                                break;
+                            } else if upper.starts_with("BODY ") || upper.starts_with("ARTICLE ") {
+                                tokio::time::sleep(Duration::from_millis(20)).await;
+                                let mid = trimmed.split_whitespace().nth(1).unwrap_or("");
+                                if let Some(raw) = srv_bodies.get(mid) {
+                                    let mut resp = format!("222 0 {mid}\r\n").into_bytes();
+                                    resp.extend_from_slice(&dot_stuff_body(raw));
+                                    let _ = w.write_all(&resp).await;
+                                    let _ = w.flush().await;
+                                } else {
+                                    let _ = w.write_all(b"430 missing\r\n").await;
+                                    let _ = w.flush().await;
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+        });
+
+        let data_dir = tmp.path().join("data");
+        let mut cfg = Config::with_base_dir(&data_dir);
+        cfg.direct_write = true;
+        cfg.par2_streaming_verify = true;
+        cfg.servers = vec![ServerConfig {
+            name: "prio_sim".into(),
+            display_name: "prio_sim".into(),
+            host: "127.0.0.1".into(),
+            port,
+            connections: 2,
+            priority: 0,
+            enabled: true,
+            timeout_secs: 10,
+            ..Default::default()
+        }];
+        cfg.articles_per_request = 1;
+
+        let eng = NzbEngine::new(cfg).unwrap();
+        let add_a = eng
+            .add_nzb_bytes("repair_a.nzb", nzb_a_xml.as_bytes(), AddJobOptions::default())
+            .await
+            .unwrap();
+        let nzo_a = add_a.nzo_ids[0].clone();
+        let add_b = eng
+            .add_nzb_bytes("big_b.nzb", nzb_b_xml.as_bytes(), AddJobOptions::default())
+            .await
+            .unwrap();
+        let nzo_b = add_b.nzo_ids[0].clone();
+
+        let loops = eng.spawn_background_loops();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut done_a: Option<Instant> = None;
+        let mut done_b: Option<Instant> = None;
+        while (done_a.is_none() || done_b.is_none()) && Instant::now() < deadline {
+            let hist = eng.store.list_history(false, false, None, None).unwrap();
+            for h in &hist {
+                if h.nzo_id == nzo_a && done_a.is_none() {
+                    done_a = Some(Instant::now());
+                }
+                if h.nzo_id == nzo_b && done_b.is_none() {
+                    done_b = Some(Instant::now());
+                }
+            }
+            if done_a.is_none() || done_b.is_none() {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        }
+
+        eng.request_shutdown();
+        eng.wait_for_active_flush(Duration::from_secs(5)).await;
+        loops.abort_all();
+        srv.abort();
+
+        let ta = done_a.expect("repair job A must complete");
+        let tb = done_b.expect("large job B must complete");
+        assert!(
+            ta < tb,
+            "repair job A must preempt B for recovery volumes and complete BEFORE B finishes"
+        );
+
+        let hist = eng.store.list_history(false, false, None, None).unwrap();
+        let ha = hist.iter().find(|h| h.nzo_id == nzo_a).unwrap();
+        let hb = hist.iter().find(|h| h.nzo_id == nzo_b).unwrap();
+        assert_eq!(ha.status, "Completed");
+        assert_eq!(hb.status, "Completed");
+        assert_eq!(std::fs::read(&ha.storage).unwrap(), data_a);
+        assert_eq!(std::fs::read(&hb.storage).unwrap(), data_b);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_tokio_runtime_stays_responsive_during_par2_repair() {
+        use nzbrush_core::par2::{
+            create_par2_set, load_par2_files, repair_par2_set_cancellable,
+            verify_par2_set_cancellable,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+
+        let slice_size = 65_536usize;
+        let data: Vec<u8> = (0..slice_size * 32)
+            .map(|i| ((i * 53 + 7) & 0xFF) as u8)
+            .collect();
+        let fpath = work.join("resp.bin");
+        std::fs::write(&fpath, &data).unwrap();
+        let par2_paths =
+            create_par2_set(std::slice::from_ref(&fpath), &work, "resp", slice_size as u64, &[(0, 8)])
+                .unwrap();
+
+        // Corrupt 4 slices so repair must run full GF(2^16) reconstruction.
+        let mut damaged = data.clone();
+        for s in [1usize, 5, 11, 20] {
+            damaged[s * slice_size] ^= 0xFF;
+        }
+        std::fs::write(&fpath, &damaged).unwrap();
+
+        let sets = load_par2_files(&par2_paths).unwrap();
+        let set = sets.into_values().next().unwrap();
+        let vrep = verify_par2_set_cancellable(&set, &work, None, false, None).unwrap();
+        assert!(vrep.needs_repair && vrep.repairable);
+
+        let done = Arc::new(AtomicBool::new(false));
+        let done_probe = Arc::clone(&done);
+        let probe = tokio::spawn(async move {
+            let mut max_gap = Duration::ZERO;
+            while !done_probe.load(Ordering::Acquire) {
+                let t0 = Instant::now();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                let elapsed = t0.elapsed();
+                if elapsed > max_gap {
+                    max_gap = elapsed;
+                }
+            }
+            max_gap
+        });
+
+        let work_rep = work.clone();
+        let rrep = tokio::task::spawn_blocking(move || {
+            repair_par2_set_cancellable(&set, &work_rep, &vrep, true, 0, 64, None)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        done.store(true, Ordering::Release);
+        let max_gap = probe.await.unwrap();
+
+        assert_eq!(rrep.repaired_slices, 4);
+        assert_eq!(std::fs::read(&fpath).unwrap(), data);
+        assert!(
+            max_gap < Duration::from_millis(200),
+            "Tokio async runtime stalled for {:?} during spawn_blocking PAR2 repair",
+            max_gap
+        );
     }
 }

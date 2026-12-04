@@ -114,6 +114,10 @@ pub struct FetchStreamOptions {
     /// When `true`, dynamic stream workers decode yEnc directly on the worker core while the
     /// raw body is still L2-cache-hot and release the raw buffer immediately.
     pub decode_yenc: bool,
+    /// When `true`, this stream preempts normal-priority streams on the same provider so
+    /// urgent fetches (such as on-demand PAR2 recovery volumes) acquire connection permits
+    /// without waiting behind large active downloads, while strictly honoring server caps.
+    pub high_priority: bool,
 }
 
 /// Summary returned when [`ProviderPool::fetch_stream`] completes or is cancelled.
@@ -220,6 +224,9 @@ pub struct ProviderRuntime {
     pub config: Mutex<ServerConfig>,
     permits: Arc<Semaphore>,
     idle_conns: Mutex<VecDeque<NntpConnection>>,
+    high_priority_waiters: AtomicUsize,
+    high_priority_start: Notify,
+    high_priority_done: Notify,
     pub active_conns: AtomicUsize,
     pub bytes_total: AtomicU64,
     period_bytes: Mutex<PeriodBytesTracker>,
@@ -240,6 +247,9 @@ impl ProviderRuntime {
             config: Mutex::new(cfg),
             permits: Arc::new(Semaphore::new(max_conns)),
             idle_conns: Mutex::new(VecDeque::new()),
+            high_priority_waiters: AtomicUsize::new(0),
+            high_priority_start: Notify::new(),
+            high_priority_done: Notify::new(),
             active_conns: AtomicUsize::new(0),
             bytes_total: AtomicU64::new(initial_stats.map(|s| s.bytes_total).unwrap_or(0)),
             period_bytes: Mutex::new(PeriodBytesTracker::new(
@@ -262,6 +272,35 @@ impl ProviderRuntime {
     pub fn record_bytes_at(&self, bytes: u64, ts: Timestamp) {
         self.bytes_total.fetch_add(bytes, Ordering::Relaxed);
         self.period_bytes.lock().record(bytes, ts);
+    }
+
+    #[inline]
+    fn has_high_priority_waiters(&self) -> bool {
+        self.high_priority_waiters.load(Ordering::Acquire) > 0
+    }
+
+    async fn wait_high_priority_start(&self) {
+        loop {
+            let notified = self.high_priority_start.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.has_high_priority_waiters() {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    async fn wait_high_priority_done(&self) {
+        loop {
+            let notified = self.high_priority_done.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.has_high_priority_waiters() {
+                return;
+            }
+            notified.await;
+        }
     }
 
     pub fn snapshot_stats(&self) -> ServerStatsRecord {
@@ -1245,6 +1284,7 @@ impl ProviderPool {
             let internal_stop = Arc::clone(&internal_stop);
             let max_connections = options.max_connections;
             let decode_yenc_inline = options.decode_yenc;
+            let high_priority = options.high_priority;
 
             group_handles.push(tokio::spawn(async move {
                 // For fill groups (g_idx > 0), wait lazily until at least one item actually
@@ -1315,6 +1355,7 @@ impl ProviderPool {
                                 control,
                                 internal_stop,
                                 decode_yenc_inline,
+                                high_priority,
                             )
                             .await;
                         }));
@@ -1369,6 +1410,7 @@ impl ProviderPool {
         control: StreamControl,
         internal_stop: Arc<AtomicBool>,
         decode_yenc_inline: bool,
+        high_priority: bool,
     ) {
         let (srv_name, is_required, is_optional, send_group) = {
             let c = provider.config.lock();
@@ -1388,22 +1430,61 @@ impl ProviderPool {
                 break;
             }
 
-            // Step 1: Fill the sliding window ONLY when `stop_sending` is NOT set.
-            if !is_dynamic_stop_sending(&control, &internal_stop) {
+            // If a high-priority stream needs permits on this provider and we have no commands
+            // in flight, immediately return our warm connection + permit and wait until
+            // high-priority permit acquisition completes.
+            if !high_priority
+                && provider.has_high_priority_waiters()
+                && local_in_flight.is_empty()
+                && to_send.is_empty()
+            {
+                if let Some(c) = conn.take() {
+                    self.checkin_conn(&provider, c);
+                    active_group = None;
+                }
+                permit = None;
+                tokio::select! {
+                    biased;
+                    _ = wait_dynamic_stop_sending(&control, &internal_stop) => break,
+                    _ = provider.wait_high_priority_done() => {}
+                }
+                continue;
+            }
+
+            // Step 1: Fill the sliding window ONLY when `stop_sending` is NOT set and not preempted.
+            if !is_dynamic_stop_sending(&control, &internal_stop)
+                && (high_priority || !provider.has_high_priority_waiters())
+            {
                 while local_in_flight.len() + to_send.len() < depth {
-                    if is_dynamic_stop_sending(&control, &internal_stop) {
+                    if is_dynamic_stop_sending(&control, &internal_stop)
+                        || (!high_priority && provider.has_high_priority_waiters())
+                    {
                         break;
                     }
                     if local_in_flight.is_empty() && to_send.is_empty() {
-                        match pop_or_wait_dynamic_work(
-                            &shared,
-                            p_idx,
-                            &work_notify,
-                            &control,
-                            &internal_stop,
-                        )
-                        .await
-                        {
+                        let popped = if !high_priority && permit.is_some() {
+                            tokio::select! {
+                                biased;
+                                _ = provider.wait_high_priority_start() => None,
+                                res = pop_or_wait_dynamic_work(
+                                    &shared,
+                                    p_idx,
+                                    &work_notify,
+                                    &control,
+                                    &internal_stop,
+                                ) => res,
+                            }
+                        } else {
+                            pop_or_wait_dynamic_work(
+                                &shared,
+                                p_idx,
+                                &work_notify,
+                                &control,
+                                &internal_stop,
+                            )
+                            .await
+                        };
+                        match popped {
                             Some(mut q) => {
                                 q.attempts_by_provider[p_idx] += 1;
                                 if q.attempts_by_provider[p_idx] > 1 {
@@ -1446,30 +1527,75 @@ impl ProviderPool {
             }
 
             if local_in_flight.is_empty() && to_send.is_empty() {
+                if !high_priority
+                    && provider.has_high_priority_waiters()
+                    && !is_dynamic_stop_sending(&control, &internal_stop)
+                {
+                    continue;
+                }
                 break;
             }
 
             // Step 2: Acquire permit lazily, connect lazily, and send `to_send` ONLY if not stopped.
             if !to_send.is_empty() {
                 if permit.is_none() {
-                    let acq = tokio::select! {
-                        biased;
-                        _ = wait_dynamic_stop_sending(&control, &internal_stop) => None,
-                        p = provider.permits.clone().acquire_owned() => p.ok(),
-                    };
-                    match acq {
-                        Some(p) => permit = Some(p),
-                        None => {
-                            let mut st = shared.lock();
-                            st.in_flight_total = st.in_flight_total.saturating_sub(to_send.len());
-                            for q in to_send.drain(..) {
-                                st.cancelled_out.push(q.item);
-                            }
-                            work_notify.notify_waiters();
-                            if local_in_flight.is_empty() {
-                                break;
-                            }
+                    if !high_priority {
+                        if provider.has_high_priority_waiters() {
+                            requeue_dynamic_unsent(&shared, p_idx, &mut to_send, &work_notify);
                             continue;
+                        }
+                        let acq = tokio::select! {
+                            biased;
+                            _ = wait_dynamic_stop_sending(&control, &internal_stop) => DynamicPermitAcquire::Stopped,
+                            _ = provider.wait_high_priority_start() => DynamicPermitAcquire::Preempted,
+                            p = provider.permits.clone().acquire_owned() => match p {
+                                Ok(p) => DynamicPermitAcquire::Acquired(p),
+                                Err(_) => DynamicPermitAcquire::Stopped,
+                            },
+                        };
+                        match acq {
+                            DynamicPermitAcquire::Acquired(p) => permit = Some(p),
+                            DynamicPermitAcquire::Preempted => {
+                                requeue_dynamic_unsent(&shared, p_idx, &mut to_send, &work_notify);
+                                continue;
+                            }
+                            DynamicPermitAcquire::Stopped => {
+                                let mut st = shared.lock();
+                                st.in_flight_total =
+                                    st.in_flight_total.saturating_sub(to_send.len());
+                                for q in to_send.drain(..) {
+                                    st.cancelled_out.push(q.item);
+                                }
+                                work_notify.notify_waiters();
+                                if local_in_flight.is_empty() {
+                                    break;
+                                }
+                                continue;
+                            }
+                        }
+                    } else {
+                        let _hp_guard = HighPriorityGuard::enter(Arc::clone(&provider));
+                        let acq = tokio::select! {
+                            biased;
+                            _ = wait_dynamic_stop_sending(&control, &internal_stop) => None,
+                            p = provider.permits.clone().acquire_owned() => p.ok(),
+                        };
+                        drop(_hp_guard);
+                        match acq {
+                            Some(p) => permit = Some(p),
+                            None => {
+                                let mut st = shared.lock();
+                                st.in_flight_total =
+                                    st.in_flight_total.saturating_sub(to_send.len());
+                                for q in to_send.drain(..) {
+                                    st.cancelled_out.push(q.item);
+                                }
+                                work_notify.notify_waiters();
+                                if local_in_flight.is_empty() {
+                                    break;
+                                }
+                                continue;
+                            }
                         }
                     }
                 }
@@ -1639,6 +1765,13 @@ impl ProviderPool {
                     }
                     continue;
                 }
+                if local_in_flight.is_empty()
+                    && !high_priority
+                    && provider.has_high_priority_waiters()
+                {
+                    requeue_dynamic_unsent(&shared, p_idx, &mut to_send, &work_notify);
+                    continue;
+                }
 
                 if let Some(ref mut c) = conn {
                     c.clear_queued_commands();
@@ -1767,6 +1900,7 @@ impl ProviderPool {
                     if decode_yenc_inline
                         && healthy
                         && !is_dynamic_stop_sending(&control, &internal_stop)
+                        && (high_priority || !provider.has_high_priority_waiters())
                         && local_in_flight.len() < depth
                     {
                         let req_group = if send_group {
@@ -2908,6 +3042,57 @@ fn try_pop_dynamic_work(
     shared.lock().pop_for_provider(p_idx, required_group)
 }
 
+enum DynamicPermitAcquire {
+    Acquired(tokio::sync::OwnedSemaphorePermit),
+    Preempted,
+    Stopped,
+}
+
+struct HighPriorityGuard {
+    provider: Arc<ProviderRuntime>,
+}
+
+impl HighPriorityGuard {
+    fn enter(provider: Arc<ProviderRuntime>) -> Self {
+        provider
+            .high_priority_waiters
+            .fetch_add(1, Ordering::AcqRel);
+        provider.high_priority_start.notify_waiters();
+        Self { provider }
+    }
+}
+
+impl Drop for HighPriorityGuard {
+    fn drop(&mut self) {
+        if self
+            .provider
+            .high_priority_waiters
+            .fetch_sub(1, Ordering::AcqRel)
+            == 1
+        {
+            self.provider.high_priority_done.notify_waiters();
+        }
+    }
+}
+
+fn requeue_dynamic_unsent(
+    shared: &Mutex<DynamicGroupState>,
+    p_idx: usize,
+    to_send: &mut Vec<DynamicQueuedItem>,
+    work_notify: &Notify,
+) {
+    if to_send.is_empty() {
+        return;
+    }
+    let mut st = shared.lock();
+    st.in_flight_total = st.in_flight_total.saturating_sub(to_send.len());
+    for mut q in to_send.drain(..).rev() {
+        q.attempts_by_provider[p_idx] = q.attempts_by_provider[p_idx].saturating_sub(1);
+        st.queue.push_front(q);
+    }
+    work_notify.notify_waiters();
+}
+
 async fn pop_or_wait_dynamic_work(
     shared: &Mutex<DynamicGroupState>,
     p_idx: usize,
@@ -3940,6 +4125,155 @@ mod tests {
         assert!(
             st.connections_accepted.load(Ordering::SeqCst) >= 2,
             "job-level dynamic stream must open multiple concurrent connections across small files, got {}",
+            st.connections_accepted.load(Ordering::SeqCst)
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_fetch_stream_dynamic_high_priority_preempts_normal_within_connection_cap() {
+        let mut bodies = HashMap::new();
+        let bg_ids: Vec<String> = (0..64).map(|i| format!("<bg{i}@test>")).collect();
+        let hp_ids: Vec<String> = (0..8).map(|i| format!("<hp{i}@test>")).collect();
+        for (i, mid) in bg_ids.iter().enumerate() {
+            bodies.insert(mid.clone(), format!("bg-body-{i}\r\n").into_bytes());
+        }
+        for (i, mid) in hp_ids.iter().enumerate() {
+            bodies.insert(mid.clone(), format!("hp-body-{i}\r\n").into_bytes());
+        }
+
+        let mut st = Arc::try_unwrap(MockServerState::new(bodies.clone()))
+            .ok()
+            .unwrap();
+        st.proc_delay = Duration::from_millis(30);
+        let st = Arc::new(st);
+        let (port, srv) = spawn_mock_nntp(Arc::clone(&st)).await;
+
+        let max_conns = 4usize;
+        let pool = Arc::new(ProviderPool::new(
+            vec![make_server_cfg("prio_srv", port, 0, max_conns, 2)],
+            ProxyConfig::default(),
+            2,
+            3,
+            0,
+            &[],
+        ));
+
+        let (bg_tx, bg_rx) = mpsc::channel::<DynamicWorkItem>(128);
+        let (bg_res_tx, mut bg_res_rx) = mpsc::channel::<FetchWorkResult>(128);
+        let bg_control = StreamControl::new();
+
+        for (i, mid) in bg_ids.iter().enumerate() {
+            bg_tx
+                .send(DynamicWorkItem {
+                    item: FetchWorkItem {
+                        id: i,
+                        message_id: mid.clone(),
+                        expected_bytes: 128,
+                    },
+                    group: None,
+                })
+                .await
+                .unwrap();
+        }
+        drop(bg_tx);
+
+        let bg_done_count = Arc::new(AtomicUsize::new(0));
+        let bg_done_counter = Arc::clone(&bg_done_count);
+        let bg_stream = tokio::spawn({
+            let pool = Arc::clone(&pool);
+            async move {
+                pool.fetch_stream_dynamic(
+                    bg_rx,
+                    FetchStreamOptions::default(),
+                    bg_res_tx,
+                    bg_control,
+                )
+                .await
+            }
+        });
+        let bg_consumer = tokio::spawn(async move {
+            let mut got = HashSet::new();
+            while let Some(r) = bg_res_rx.recv().await {
+                assert!(r.outcome.is_ok());
+                got.insert(r.id);
+                bg_done_counter.fetch_add(1, Ordering::SeqCst);
+            }
+            got.len()
+        });
+
+        // Wait until background stream has saturated the provider and delivered a few articles.
+        let wait_start = Instant::now();
+        while bg_done_count.load(Ordering::SeqCst) < 4 {
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(5),
+                "background stream failed to start"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let bg_before_hp = bg_done_count.load(Ordering::SeqCst);
+        assert!(
+            bg_before_hp < bg_ids.len() / 2,
+            "background stream should still be early in its download"
+        );
+
+        // Launch high-priority stream (e.g. on-demand PAR2 recovery volumes) on the SAME pool.
+        let (hp_tx, hp_rx) = mpsc::channel::<DynamicWorkItem>(16);
+        let (hp_res_tx, mut hp_res_rx) = mpsc::channel::<FetchWorkResult>(16);
+        for (i, mid) in hp_ids.iter().enumerate() {
+            hp_tx
+                .send(DynamicWorkItem {
+                    item: FetchWorkItem {
+                        id: i,
+                        message_id: mid.clone(),
+                        expected_bytes: 128,
+                    },
+                    group: None,
+                })
+                .await
+                .unwrap();
+        }
+        drop(hp_tx);
+
+        let hp_opts = FetchStreamOptions {
+            high_priority: true,
+            max_connections: hp_ids.len(),
+            ..FetchStreamOptions::default()
+        };
+        let hp_stream = tokio::spawn({
+            let pool = Arc::clone(&pool);
+            async move {
+                pool.fetch_stream_dynamic(hp_rx, hp_opts, hp_res_tx, StreamControl::new())
+                    .await
+            }
+        });
+
+        let mut hp_got = HashSet::new();
+        while let Some(r) = hp_res_rx.recv().await {
+            assert_eq!(r.outcome.unwrap(), bodies[&hp_ids[r.id]]);
+            hp_got.insert(r.id);
+        }
+        let hp_summary = hp_stream.await.unwrap();
+        assert!(hp_summary.cancelled_items.is_empty());
+        assert_eq!(hp_got.len(), hp_ids.len());
+
+        // High-priority stream MUST complete well before the large background stream finishes!
+        let bg_at_hp_done = bg_done_count.load(Ordering::SeqCst);
+        assert!(
+            bg_at_hp_done < bg_ids.len(),
+            "high-priority stream waited for background stream to finish ({bg_at_hp_done}/{})",
+            bg_ids.len()
+        );
+
+        // Background stream must resume and finish all remaining articles cleanly.
+        let bg_total = bg_consumer.await.unwrap();
+        let bg_summary = bg_stream.await.unwrap();
+        assert!(bg_summary.cancelled_items.is_empty());
+        assert_eq!(bg_total, bg_ids.len());
+        // Warm connections should be reused without exceeding the provider's connection cap.
+        assert!(
+            st.connections_accepted.load(Ordering::SeqCst) <= max_conns,
+            "connection count {} exceeded provider cap {max_conns}",
             st.connections_accepted.load(Ordering::SeqCst)
         );
         srv.abort();
