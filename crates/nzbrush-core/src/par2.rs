@@ -2321,6 +2321,10 @@ fn safe_par2_target_path(work_dir: &Path, filename: &str) -> Result<PathBuf> {
         )));
     }
     let normalized = filename.replace('\\', "/");
+    // Pure slash path (e.g. `/` or `///`) encodes to `%2F` inside `work_dir` (matching par2cmdline).
+    if normalized.bytes().all(|b| b == b'/') {
+        return Ok(work_dir.join("%2F"));
+    }
 
     let mut clean_rel = PathBuf::new();
     for (idx, raw_seg) in normalized.split('/').enumerate() {
@@ -7717,9 +7721,13 @@ mod tests {
             safe_par2_target_path(&work_dir, "..").unwrap(),
             work_dir.join("%2E%2E")
         );
+        assert_eq!(
+            safe_par2_target_path(&work_dir, "/").unwrap(),
+            work_dir.join("%2F")
+        );
 
         // Truly unrepresentable filenames are still rejected cleanly
-        let bad_names = ["bad\0name", ".", "/", ""];
+        let bad_names = ["bad\0name", ".", ""];
         for bad in bad_names {
             assert!(
                 safe_par2_target_path(&work_dir, bad).is_err(),
