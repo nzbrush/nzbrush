@@ -1990,4 +1990,238 @@ async fn test_single_top_level_wrapper_dir_unwrapping_end_to_end() {
             other => panic!("expected Completed for nestzip, got {other:?}"),
         }
     }
+
+    // (d) `wrapbd`: `Wrap/Movie.2024/BDMV/...` + `Wrap/Movie.2024/CERTIFICATE/id.bdmv`
+    //     -> unwraps AT MOST ONE outer wrapper (`Wrap`), preserving `Movie.2024/BDMV/...`
+    {
+        let (cfg, store, mut job) = make_test_env(&tmp.path().join("wrapbd"), "wrapbd", false);
+        let idx = vec![0x81u8; 4096];
+        let cert = vec![0x82u8; 2048];
+        let zbytes = stored_zip_entries(&[
+            ("Wrap/Movie.2024/BDMV/index.bdmv", idx.as_slice()),
+            ("Wrap/Movie.2024/CERTIFICATE/id.bdmv", cert.as_slice()),
+        ]);
+        std::fs::write(job.work_dir.join("wrapbd.zip"), &zbytes).unwrap();
+
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            100,
+            zbytes.len() as u64,
+            None,
+            None,
+            None,
+            &NoopFetcher,
+            &FaultInjector::default(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+        match res {
+            PostProcResult::Completed {
+                final_dir,
+                final_files,
+                ..
+            } => {
+                assert_eq!(final_files.len(), 2);
+                assert_eq!(
+                    std::fs::read(final_dir.join("Movie.2024/BDMV/index.bdmv")).unwrap(),
+                    idx
+                );
+                assert_eq!(
+                    std::fs::read(final_dir.join("Movie.2024/CERTIFICATE/id.bdmv")).unwrap(),
+                    cert
+                );
+                assert!(!final_dir.join("Wrap").exists());
+            }
+            other => panic!("expected Completed for wrapbd, got {other:?}"),
+        }
+    }
+
+    // (e) `wrap2`: `Outer/Inner/ep.bin` -> unwraps ONLY outer `Outer`, keeps `Inner/`
+    {
+        let (cfg, store, mut job) = make_test_env(&tmp.path().join("wrap2"), "wrap2", false);
+        let payload = vec![0x83u8; 70 * 1024];
+        let zbytes = stored_zip_entries(&[("Outer/Inner/ep.bin", payload.as_slice())]);
+        std::fs::write(job.work_dir.join("wrap2.zip"), &zbytes).unwrap();
+
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            100,
+            zbytes.len() as u64,
+            None,
+            None,
+            None,
+            &NoopFetcher,
+            &FaultInjector::default(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+        match res {
+            PostProcResult::Completed {
+                final_dir,
+                final_files,
+                ..
+            } => {
+                assert_eq!(final_files.len(), 1);
+                assert_eq!(
+                    std::fs::read(final_dir.join("Inner/ep.bin")).unwrap(),
+                    payload
+                );
+                assert!(!final_dir.join("Outer").exists());
+            }
+            other => panic!("expected Completed for wrap2, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_stale_unpack_staging_cleaned_on_restart_and_du_drop() {
+    let tmp = tempdir().unwrap();
+    let full_movie: Vec<u8> = (0..80 * 1024u32)
+        .map(|i| ((i.wrapping_mul(37).wrapping_add(11)) & 0xFF) as u8)
+        .collect();
+    let stale_partial = vec![0xDEu8; 1024];
+
+    // (a) Post-processing unpack after simulated crash: stale `_UNPACK_<nzo>/movie.bin` MUST be
+    //     wiped before fresh extraction so `create_new` never publishes stale partial + `movie_1.bin`.
+    {
+        let (cfg, store, mut job) = make_test_env(&tmp.path().join("stale_pp"), "stale_pp", false);
+        create_rar4_volumes_real(
+            &[("movie.bin", full_movie.as_slice())],
+            &job.work_dir,
+            &["rel.part1.rar".to_string(), "rel.part2.rar".to_string()],
+            false,
+            None,
+        )
+        .unwrap();
+
+        let unpack_dir = job.work_dir.join(format!("_UNPACK_{}", job.nzo_id));
+        std::fs::create_dir_all(&unpack_dir).unwrap();
+        std::fs::write(unpack_dir.join("movie.bin"), &stale_partial).unwrap();
+
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            100,
+            full_movie.len() as u64,
+            None,
+            None,
+            None,
+            &NoopFetcher,
+            &FaultInjector::default(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+        match res {
+            PostProcResult::Completed {
+                final_dir,
+                final_files,
+                ..
+            } => {
+                assert_eq!(
+                    final_files.len(),
+                    1,
+                    "stale partial file must not survive postproc restart; got {final_files:?}"
+                );
+                assert_eq!(
+                    std::fs::read(final_dir.join("stale_pp.bin")).unwrap(),
+                    full_movie
+                );
+                assert!(!final_dir.join("movie_1.bin").exists());
+            }
+            other => panic!("expected Completed for stale_pp, got {other:?}"),
+        }
+    }
+
+    // (b) DirectUnpacker graceful Drop cleanup + crash-restart stale `_UNPACK_` cleanup.
+    {
+        let (cfg, store, mut job) = make_test_env(&tmp.path().join("stale_du"), "stale_du", false);
+        let vols = create_rar4_volumes_real(
+            &[("movie.bin", full_movie.as_slice())],
+            &job.work_dir,
+            &["rel.part1.rar".to_string(), "rel.part2.rar".to_string()],
+            false,
+            None,
+        )
+        .unwrap();
+
+        let unpack_dir = job.work_dir.join(format!("_UNPACK_{}", job.nzo_id));
+
+        // 1. Graceful shutdown / drop mid-download removes `_UNPACK_` immediately.
+        {
+            let mut du = nzbrush_core::archive::DirectUnpacker::new(unpack_dir.clone(), false);
+            assert!(du.feed_volume(&vols[0]).unwrap());
+            assert!(unpack_dir.join("movie.bin").exists());
+        }
+        assert!(
+            !unpack_dir.exists(),
+            "dropping unfinished DirectUnpacker must clean up _UNPACK_ staging dir"
+        );
+
+        // 2. Simulated SIGKILL leaves stale partial `movie.bin` in `_UNPACK_`; fresh DirectUnpacker
+        //    clears stale dir before starting and publishes ONLY the complete file.
+        std::fs::create_dir_all(&unpack_dir).unwrap();
+        std::fs::write(unpack_dir.join("movie.bin"), &stale_partial).unwrap();
+
+        let mut du = nzbrush_core::archive::DirectUnpacker::new(unpack_dir.clone(), false);
+        assert!(du.feed_volume(&vols[0]).unwrap());
+        assert!(du.feed_volume(&vols[1]).unwrap());
+        let du_rep = du.finish().expect("fresh DirectUnpacker must finish cleanly");
+        assert_eq!(du_rep.extracted_files.len(), 1);
+        assert_eq!(du_rep.extracted_files[0], unpack_dir.join("movie.bin"));
+
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            100,
+            full_movie.len() as u64,
+            None,
+            Some(du_rep),
+            None,
+            &NoopFetcher,
+            &FaultInjector::default(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+        match res {
+            PostProcResult::Completed {
+                final_dir,
+                final_files,
+                ..
+            } => {
+                assert_eq!(
+                    final_files.len(),
+                    1,
+                    "stale partial file must not survive DirectUnpack restart; got {final_files:?}"
+                );
+                assert_eq!(
+                    std::fs::read(final_dir.join("stale_du.bin")).unwrap(),
+                    full_movie
+                );
+                assert!(!final_dir.join("movie_1.bin").exists());
+            }
+            other => panic!("expected Completed for stale_du, got {other:?}"),
+        }
+    }
 }
