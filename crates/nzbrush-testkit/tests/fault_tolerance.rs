@@ -1,15 +1,18 @@
 use nzbrush_core::archive::{create_rar4_volumes_real, create_rar5_volumes};
-use nzbrush_core::config::{Config, PostProcessLevel, Priority};
+use nzbrush_core::config::{Config, PostProcessLevel, Priority, ServerConfig};
 use nzbrush_core::error::Result;
 use nzbrush_core::nzb::{NzbDocument, NzbMeta};
 use nzbrush_core::par2::create_par2_set;
 use nzbrush_core::rar_recovery::{
-    append_rar4_recovery_record, append_rar5_recovery_record, create_rar5_rev_volumes,
+    append_rar4_recovery_record, append_rar5_recovery_record, create_rar4_rev_volumes,
+    create_rar5_rev_volumes,
 };
 use nzbrush_core::state::{JobRecord, JobSource, JobStatus, StateStore};
+use nzbrush_engine::engine::{AddJobOptions, NzbEngine};
 use nzbrush_engine::fault::FaultInjector;
 use nzbrush_engine::postproc::{run_post_processing, Par2VolumeFetcher, PostProcResult};
-use nzbrush_testkit::fixtures::zip_entries;
+use nzbrush_testkit::fixtures::{build_nzb_for_files, zip_entries};
+use nzbrush_testkit::mock_nntp::{MockNntpServer, MockNntpState};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -138,6 +141,11 @@ async fn test_par2_obfuscated_rename_and_byte_shifted_repair_end_to_end() {
             } => {
                 assert_eq!(par2_repair.len(), 1);
                 assert_eq!(par2_repair[0].repaired_slices, 0);
+                // Pure rename MUST be zero-copy (0 bytes read during repair!)
+                assert_eq!(
+                    par2_repair[0].disk_read_bytes, 0,
+                    "pure obfuscated rename must use zero-copy fs::rename"
+                );
                 assert!(par2_repair[0].repaired_files.contains(&"release.zip".to_string()));
                 assert_eq!(final_files.len(), 1);
                 assert_eq!(
@@ -417,6 +425,9 @@ async fn test_rar_recovery_record_and_rev_volume_repair_end_to_end() {
         assert_eq!(vols.len(), 3);
         let revs = create_rar5_rev_volumes(&vols, 1).unwrap();
         assert_eq!(revs.len(), 1);
+        // Verify official RAR5 `.rev` signature `Rar!\x1aRev`
+        let rev_head = std::fs::read(&revs[0]).unwrap();
+        assert_eq!(&rev_head[..8], b"Rar!\x1aRev");
 
         // Delete part01.rar completely!
         std::fs::remove_file(&vols[0]).unwrap();
@@ -455,6 +466,71 @@ async fn test_rar_recovery_record_and_rev_volume_repair_end_to_end() {
                 }
             }
             other => panic!("expected Completed after RAR5 .rev reconstruction, got {other:?}"),
+        }
+    }
+
+    // (d) Multi-volume RAR4 missing part02.rar reconstructed from official RecVol3 .rev (GF(2^8) + 7-byte footer)
+    {
+        let (cfg, store, mut job) = make_test_env(&tmp.path().join("rar4_rev"), "rar4_rev", false);
+        let payload: Vec<u8> = (0..36_000u32)
+            .map(|i| ((i.wrapping_mul(29).wrapping_add(11)) & 0xFF) as u8)
+            .collect();
+        let vols = create_rar4_volumes_real(
+            &[("album.bin", payload.as_slice())],
+            &job.work_dir,
+            &[
+                "album.part01.rar".to_string(),
+                "album.part02.rar".to_string(),
+                "album.part03.rar".to_string(),
+            ],
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(vols.len(), 3);
+        let revs = create_rar4_rev_volumes(&vols, 1).unwrap();
+        assert_eq!(revs.len(), 1);
+        // Verify official RecVol3 footer `[data_count-1, rec_count-1, rev_idx, crc32_le]`
+        let rev_raw = std::fs::read(&revs[0]).unwrap();
+        let n = rev_raw.len();
+        assert_eq!(rev_raw[n - 7], 2); // 3 data volumes - 1
+        assert_eq!(rev_raw[n - 6], 0); // 1 rev volume - 1
+        assert_eq!(rev_raw[n - 5], 0); // rev index 0
+        let expected_crc = crc32fast::hash(&rev_raw[..n - 4]);
+        assert_eq!(
+            u32::from_le_bytes(rev_raw[n - 4..].try_into().unwrap()),
+            expected_crc
+        );
+
+        std::fs::remove_file(&vols[1]).unwrap();
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            100,
+            payload.len() as u64,
+            None,
+            None,
+            None,
+            &NoopFetcher,
+            &FaultInjector::default(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+        match res {
+            PostProcResult::Completed {
+                final_dir,
+                final_files,
+                ..
+            } => {
+                assert_eq!(final_files.len(), 1);
+                assert_eq!(std::fs::read(final_dir.join("album.bin")).unwrap(), payload);
+            }
+            other => panic!("expected Completed after RAR4 RecVol3 .rev repair, got {other:?}"),
         }
     }
 }
@@ -677,9 +753,29 @@ async fn test_keep_broken_archives_retains_partial_readable_output_end_to_end() 
         assert!(!cfg.complete_dir.join("kb_false").exists());
     }
 
-    // (b) keep_broken_archives = true -> Completed, intact + partial readable files published + warning logged
+    // (b) keep_broken_archives = true -> CompletedPartial, intact files keep names, corrupt file gets `.broken`,
+    //     non-empty fail_message, and post-processing script receives non-zero status!
     {
-        let (cfg, store, mut job) = make_test_env(&tmp.path().join("kb_true"), "kb_true", true);
+        let (mut cfg, store, mut job) = make_test_env(&tmp.path().join("kb_true"), "kb_true", true);
+        let script_dir = tmp.path().join("kb_scripts");
+        std::fs::create_dir_all(&script_dir).unwrap();
+        let marker_out = tmp.path().join("kb_script_env.txt");
+        let script_path = script_dir.join("check_partial.sh");
+        std::fs::write(
+            &script_path,
+            format!(
+                "#!/bin/sh\necho \"PP_STATUS=$NZBRUSH_PP_STATUS STATUS=$NZBRUSH_STATUS FAIL_MSG=$NZBRUSH_FAIL_MSG\" > \"{}\"\nexit 0\n",
+                marker_out.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        cfg.script_dir = Some(script_dir);
+        job.script = "check_partial.sh".into();
         std::fs::write(job.work_dir.join("broken.zip"), &corrupt_zip).unwrap();
 
         let res = run_post_processing(
@@ -701,16 +797,22 @@ async fn test_keep_broken_archives_retains_partial_readable_output_end_to_end() 
         .unwrap();
 
         match res {
-            PostProcResult::Completed {
+            PostProcResult::CompletedPartial {
                 final_dir,
                 final_files,
+                reason,
                 ..
             } => {
+                assert!(!reason.is_empty());
+                assert!(!job.fail_message.is_empty());
                 assert_eq!(final_files.len(), 3);
                 assert_eq!(std::fs::read(final_dir.join("good_1.txt")).unwrap(), good_1);
                 assert_eq!(std::fs::read(final_dir.join("good_2.txt")).unwrap(), good_2);
+                assert!(!final_dir.join("damaged.txt").exists());
                 assert_eq!(
-                    std::fs::read(final_dir.join("damaged.txt")).unwrap().len(),
+                    std::fs::read(final_dir.join("damaged.txt.broken"))
+                        .unwrap()
+                        .len(),
                     damaged_orig.len()
                 );
                 let warnings = store.list_warnings().unwrap();
@@ -718,8 +820,17 @@ async fn test_keep_broken_archives_retains_partial_readable_output_end_to_end() 
                     warnings.iter().any(|w| w.text.contains("keep_broken")),
                     "expected keep_broken warning in store, got {warnings:?}"
                 );
+                let script_env = std::fs::read_to_string(&marker_out).unwrap();
+                assert!(
+                    script_env.contains("PP_STATUS=2")
+                        && script_env.contains("STATUS=Failed")
+                        && script_env.contains("keep_broken_archives"),
+                    "PP script must receive non-zero PP_STATUS=2, STATUS=Failed, and FAIL_MSG for partial output, got: {script_env}"
+                );
             }
-            other => panic!("expected Completed when keep_broken_archives=true, got {other:?}"),
+            other => {
+                panic!("expected CompletedPartial when keep_broken_archives=true, got {other:?}")
+            }
         }
     }
 
@@ -758,23 +869,28 @@ async fn test_keep_broken_archives_retains_partial_readable_output_end_to_end() 
         .unwrap();
 
         match res {
-            PostProcResult::Completed {
+            PostProcResult::CompletedPartial {
                 final_dir,
                 final_files,
+                reason,
                 ..
             } => {
+                assert!(!reason.is_empty());
                 assert_eq!(final_files.len(), 1);
-                let out = std::fs::read(final_dir.join("clip.bin")).unwrap();
+                assert!(!final_dir.join("clip.bin").exists());
+                let out = std::fs::read(final_dir.join("clip.bin.broken")).unwrap();
                 assert!(!out.is_empty() && out.len() < payload.len());
                 assert_eq!(out, &payload[..out.len()]);
                 let warnings = store.list_warnings().unwrap();
                 assert!(warnings.iter().any(|w| w.text.contains("keep_broken")));
             }
-            other => panic!("expected Completed for truncated RAR with keep_broken=true, got {other:?}"),
+            other => panic!(
+                "expected CompletedPartial for truncated RAR with keep_broken=true, got {other:?}"
+            ),
         }
     }
 
-    // (d) Unrepairable PAR2 + corrupt ZIP with keep_broken_archives = true continues to unpack & publishes intact files
+    // (d) Unrepairable PAR2 + corrupt ZIP with keep_broken_archives = true -> CompletedPartial with intact files + damaged.txt.broken
     {
         let (cfg, store, mut job) =
             make_test_env(&tmp.path().join("kb_par2_zip"), "kb_par2_zip", true);
@@ -816,24 +932,391 @@ async fn test_keep_broken_archives_retains_partial_readable_output_end_to_end() 
         .unwrap();
 
         match res {
-            PostProcResult::Completed {
+            PostProcResult::CompletedPartial {
                 final_dir,
                 final_files,
+                reason,
                 ..
             } => {
+                assert!(!reason.is_empty());
+                assert!(!job.fail_message.is_empty());
                 assert_eq!(final_files.len(), 3);
                 assert_eq!(std::fs::read(final_dir.join("good_1.txt")).unwrap(), good_1);
                 assert_eq!(std::fs::read(final_dir.join("good_2.txt")).unwrap(), good_2);
+                assert!(final_dir.join("damaged.txt.broken").exists());
                 let warnings = store.list_warnings().unwrap();
                 assert!(warnings
                     .iter()
                     .any(|w| w.text.contains("PAR2 repair failed")));
                 assert!(warnings.iter().any(|w| w.text.contains("keep_broken")));
-                assert_ne!(job.status, JobStatus::Failed);
             }
             other => {
-                panic!("expected Completed when unrepairable PAR2 + keep_broken=true, got {other:?}")
+                panic!("expected CompletedPartial when unrepairable PAR2 + keep_broken=true, got {other:?}")
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn test_par2_consecutive_dots_and_subdirs_complete_cleanly_end_to_end() {
+    let tmp = tempdir().unwrap();
+
+    // (a) Filename containing `..` (`Show..S01E01.bin`) — intact and damaged both complete cleanly!
+    {
+        let (cfg, store, mut job) = make_test_env(&tmp.path().join("dd_dmg"), "dd_dmg", false);
+        let orig: Vec<u8> = (0..12_288u32)
+            .map(|i| ((i.wrapping_mul(17).wrapping_add(3)) & 0xFF) as u8)
+            .collect();
+        let target = job.work_dir.join("Show..S01E01.bin");
+        std::fs::write(&target, &orig).unwrap();
+        create_par2_set(
+            std::slice::from_ref(&target),
+            &job.work_dir,
+            "show",
+            2048,
+            &[(0, 2)],
+        )
+        .unwrap();
+
+        let mut damaged = orig.clone();
+        damaged[500] ^= 0xFF;
+        std::fs::write(&target, &damaged).unwrap();
+
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            100,
+            orig.len() as u64,
+            None,
+            None,
+            None,
+            &NoopFetcher,
+            &FaultInjector::default(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+        match res {
+            PostProcResult::Completed {
+                final_dir,
+                final_files,
+                ..
+            } => {
+                assert_eq!(final_files.len(), 1);
+                assert_eq!(
+                    std::fs::read(final_dir.join("Show..S01E01.bin")).unwrap(),
+                    orig
+                );
+            }
+            other => panic!("expected Completed for Show..S01E01.bin, got {other:?}"),
+        }
+    }
+
+    // (b) PAR2 referencing relative subdirectory `sub/C.bin` — completes and publishes cleanly!
+    {
+        let (cfg, store, mut job) = make_test_env(&tmp.path().join("subdir"), "subdir", false);
+        let orig: Vec<u8> = (0..10_240u32)
+            .map(|i| ((i.wrapping_mul(23).wrapping_add(9)) & 0xFF) as u8)
+            .collect();
+        let sub_dir = job.work_dir.join("sub");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        let target = sub_dir.join("C.bin");
+        std::fs::write(&target, &orig).unwrap();
+        create_par2_set(
+            std::slice::from_ref(&target),
+            &job.work_dir,
+            "sub_set",
+            2048,
+            &[(0, 2)],
+        )
+        .unwrap();
+
+        let mut damaged = orig.clone();
+        damaged[200] ^= 0xAA;
+        std::fs::write(&target, &damaged).unwrap();
+
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            100,
+            orig.len() as u64,
+            None,
+            None,
+            None,
+            &NoopFetcher,
+            &FaultInjector::default(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+        match res {
+            PostProcResult::Completed { final_files, .. } => {
+                assert_eq!(final_files.len(), 1);
+                assert_eq!(std::fs::read(&final_files[0]).unwrap(), orig);
+            }
+            other => panic!("expected Completed for sub/C.bin PAR2 set, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_multiset_on_demand_recovery_fetch_end_to_end() {
+    let tmp = tempdir().unwrap();
+
+    // (a) 4 PAR2 sets, ONLY set 0 damaged -> Phase 2 MUST NOT scan sets 1..3!
+    {
+        let (cfg, store, mut job) = make_test_env(&tmp.path().join("mset41"), "mset41", false);
+        let payload_len = 65_536usize;
+        let mut origs = Vec::new();
+        for i in 0..4usize {
+            let data: Vec<u8> = (0..payload_len)
+                .map(|j| ((j.wrapping_mul(13 + i * 7).wrapping_add(i * 19)) & 0xFF) as u8)
+                .collect();
+            let p = job.work_dir.join(format!("set{i}_data.bin"));
+            std::fs::write(&p, &data).unwrap();
+            create_par2_set(
+                std::slice::from_ref(&p),
+                &job.work_dir,
+                &format!("set{i}"),
+                4096,
+                &[(0, 2)],
+            )
+            .unwrap();
+            origs.push(data);
+        }
+
+        // Corrupt 1 slice in set0 only
+        let mut dmg = origs[0].clone();
+        dmg[100] ^= 0xFF;
+        std::fs::write(job.work_dir.join("set0_data.bin"), &dmg).unwrap();
+
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            100,
+            (payload_len * 4) as u64,
+            None,
+            None,
+            None,
+            &NoopFetcher,
+            &FaultInjector::default(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+        match res {
+            PostProcResult::Completed {
+                final_dir,
+                par2_verify,
+                ..
+            } => {
+                assert_eq!(par2_verify.len(), 4);
+                let total_reread: u64 = par2_verify.iter().map(|v| v.disk_reread_bytes).sum();
+                // Each file is 64 KiB; without streaming PAR2 Phase 1 reads 4*64 KiB = 256 KiB,
+                // and damaged set0 rescans itself in Phase 2 (~64 KiB) = <= 340 KiB.
+                // Without multi-set exclusion, it would also read sets 1..3 (+192 KiB => >512 KiB).
+                assert!(
+                    total_reread <= (payload_len as u64) * 5 + 16_384,
+                    "multi-set Phase 2 scanned other sets' files! total_reread={total_reread}"
+                );
+                for (i, orig) in origs.iter().enumerate() {
+                    assert_eq!(
+                        std::fs::read(final_dir.join(format!("set{i}_data.bin"))).unwrap(),
+                        *orig
+                    );
+                }
+            }
+            other => panic!("expected Completed for mset41, got {other:?}"),
+        }
+    }
+
+    // (b) Multi-set ALL 4 sets damaged with on-demand recovery volume fetch over NNTP (§7 fix!)
+    {
+        let src_dir = tempdir().unwrap();
+        let run_dir = tempdir().unwrap();
+        let mut file_entries: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut origs: Vec<Vec<u8>> = Vec::new();
+        for i in 0..4usize {
+            let data: Vec<u8> = (0..8192usize)
+                .map(|j| ((j.wrapping_mul(17 + i * 11).wrapping_add(i * 23)) & 0xFF) as u8)
+                .collect();
+            let p = src_dir.path().join(format!("multi{i}.bin"));
+            std::fs::write(&p, &data).unwrap();
+            let par2s = create_par2_set(
+                std::slice::from_ref(&p),
+                src_dir.path(),
+                &format!("multi{i}"),
+                2048,
+                &[(0, 2)],
+            )
+            .unwrap();
+            file_entries.push((format!("multi{i}.bin"), data.clone()));
+            for pp in par2s {
+                file_entries.push((
+                    pp.file_name().unwrap().to_string_lossy().into_owned(),
+                    std::fs::read(pp).unwrap(),
+                ));
+            }
+            origs.push(data);
+        }
+
+        let refs: Vec<(&str, &[u8])> = file_entries
+            .iter()
+            .map(|(n, b)| (n.as_str(), b.as_slice()))
+            .collect();
+        let (nzb_xml, articles) = build_nzb_for_files(
+            "mset4-all-dmg",
+            &refs,
+            2048,
+            NzbMeta::default(),
+            "alt.binaries.test",
+            1_700_000_000,
+        );
+
+        // Drop segment 1 of each of the 4 data files (430 Not Found) so ALL 4 sets require on-demand recovery!
+        let st = Arc::new(MockNntpState::default());
+        st.insert_articles(articles.clone());
+        let doc = nzbrush_core::nzb::parse_nzb(nzb_xml.as_bytes(), false)
+            .unwrap()
+            .document;
+        for f in &doc.files {
+            if f.filename.starts_with("multi") && f.filename.ends_with(".bin") {
+                st.articles.lock().remove(&f.segments[0].message_id);
+            }
+        }
+        let srv = MockNntpServer::start_plain(st.clone()).await;
+
+        let mut cfg = Config::with_base_dir(run_dir.path());
+        cfg.default_pp = PostProcessLevel::Repair;
+        cfg.servers = vec![ServerConfig {
+            name: "local".into(),
+            display_name: "Local".into(),
+            host: srv.addr.ip().to_string(),
+            port: srv.addr.port(),
+            connections: 2,
+            priority: 0,
+            timeout_secs: 5,
+            ..ServerConfig::default()
+        }];
+        let engine = NzbEngine::new(cfg).unwrap();
+        let add = engine
+            .add_nzb_bytes(
+                "mset4-all-dmg.nzb",
+                nzb_xml.as_bytes(),
+                AddJobOptions::default(),
+            )
+            .await
+            .unwrap();
+        engine.run_until_idle().await.unwrap();
+
+        let h = engine
+            .store
+            .get_history_item(&add.nzo_ids[0])
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            h.status, "Completed",
+            "all 4 damaged PAR2 sets must repair via targeted on-demand fetch! fail_msg={}",
+            h.fail_message
+        );
+        let out_dir = PathBuf::from(&h.storage);
+        for (i, orig) in origs.iter().enumerate() {
+            assert_eq!(
+                std::fs::read(out_dir.join(format!("multi{i}.bin"))).unwrap(),
+                *orig
+            );
+        }
+        srv.shutdown();
+    }
+
+    // (c) Full NzbEngine history verification: keep_broken_archives=true records Failed in history
+    //     with non-empty fail_message and storage pointing to the published intact + `.broken` files!
+    {
+        let run_dir = tempdir().unwrap();
+        let good = b"ENGINE_HISTORY_INTACT_CONTENT!".repeat(80);
+        let bad_orig = b"ENGINE_HISTORY_CORRUPT_MARKER!".repeat(80);
+        let mut corrupt_zip = stored_zip_entries(&[
+            ("intact.txt", good.as_slice()),
+            ("bad_file.txt", bad_orig.as_slice()),
+        ]);
+        let marker = b"ENGINE_HISTORY_CORRUPT_MARKER!";
+        let pos = corrupt_zip
+            .windows(marker.len())
+            .position(|w| w == marker)
+            .unwrap();
+        corrupt_zip[pos] ^= 0xFF;
+
+        let refs = vec![("broken_pkg.zip", corrupt_zip.as_slice())];
+        let (nzb_xml, articles) = build_nzb_for_files(
+            "kb-engine-hist",
+            &refs,
+            2048,
+            NzbMeta::default(),
+            "alt.binaries.test",
+            1_700_000_000,
+        );
+        let st = Arc::new(MockNntpState::default());
+        st.insert_articles(articles);
+        let srv = MockNntpServer::start_plain(st).await;
+
+        let mut cfg = Config::with_base_dir(run_dir.path());
+        cfg.keep_broken_archives = true;
+        cfg.servers = vec![ServerConfig {
+            name: "local".into(),
+            display_name: "Local".into(),
+            host: srv.addr.ip().to_string(),
+            port: srv.addr.port(),
+            connections: 2,
+            priority: 0,
+            timeout_secs: 5,
+            ..ServerConfig::default()
+        }];
+        let engine = NzbEngine::new(cfg).unwrap();
+        let add = engine
+            .add_nzb_bytes(
+                "kb-engine-hist.nzb",
+                nzb_xml.as_bytes(),
+                AddJobOptions::default(),
+            )
+            .await
+            .unwrap();
+        engine.run_until_idle().await.unwrap();
+
+        let h = engine
+            .store
+            .get_history_item(&add.nzo_ids[0])
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            h.status, "Failed",
+            "partial broken output must NOT report clean Completed in history"
+        );
+        assert!(
+            h.fail_message.contains("keep_broken_archives"),
+            "history fail_message must explain partial retention, got: {}",
+            h.fail_message
+        );
+        let out_dir = PathBuf::from(&h.storage);
+        assert_eq!(std::fs::read(out_dir.join("intact.txt")).unwrap(), good);
+        assert!(!out_dir.join("bad_file.txt").exists());
+        assert_eq!(
+            std::fs::read(out_dir.join("bad_file.txt.broken"))
+                .unwrap()
+                .len(),
+            bad_orig.len()
+        );
+        srv.shutdown();
     }
 }
