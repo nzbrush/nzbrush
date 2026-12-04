@@ -29,7 +29,10 @@ use nzbrush_core::nzb::{
     extract_braced_password, extract_nzbs_from_container, extract_nzbs_from_container_owned,
     parse_nzb, strip_braced_password,
 };
-use nzbrush_core::par2::{load_par2_files, verify_par2_range_fast, StreamingPar2Verifier};
+use nzbrush_core::par2::{
+    compute_par2_range_crc_fragments, load_par2_files, verify_par2_range_fast, Par2FileSpec,
+    Par2SliceCrcFragment, StreamingPar2Verifier,
+};
 use nzbrush_core::schedule::{due_schedules_at, startup_effective_actions};
 use nzbrush_core::state::{
     HistoryRecord, JobFileRecord, JobRecord, JobSegmentRecord, JobSource, JobStatus,
@@ -207,6 +210,8 @@ pub struct NzbEngine {
 impl NzbEngine {
     pub fn new(mut cfg: Config) -> Result<Arc<Self>> {
         cfg.ensure_dirs()?;
+        // Clean up any leftover upload temp files from an abrupt previous shutdown.
+        let _ = std::fs::remove_dir_all(cfg.admin_dir.join("upload_tmp"));
         if cfg.bandwidth_limit_bps == 0 && cfg.bandwidth_max_bps > 0 {
             cfg.bandwidth_limit_bps = cfg.bandwidth_max_bps;
         }
@@ -3273,7 +3278,50 @@ impl NzbEngine {
         let mut in_flight_budget_bytes: usize = 0;
         let mut in_flight_segments: usize = 0;
 
-        type DecodeTaskOutput = (usize, String, Result<YencFrame>, Vec<(usize, bool)>);
+        enum StreamingPar2Work {
+            None,
+            Verified(Vec<(usize, bool)>),
+            Fragments(Vec<Par2SliceCrcFragment>),
+        }
+        fn compute_streaming_par2_work(
+            decoded: &Result<YencFrame>,
+            spec: Option<&Par2FileSpec>,
+            full_md5: bool,
+        ) -> StreamingPar2Work {
+            match (decoded, spec) {
+                (Ok(frame), Some(spec)) if full_md5 => {
+                    let hits = verify_par2_range_fast(
+                        spec,
+                        frame.offset,
+                        &frame.data,
+                        frame.total_size,
+                        Some(frame.actual_crc32),
+                        true,
+                    );
+                    if hits.is_empty() {
+                        StreamingPar2Work::None
+                    } else {
+                        StreamingPar2Work::Verified(hits)
+                    }
+                }
+                (Ok(frame), Some(spec)) => {
+                    let frags = compute_par2_range_crc_fragments(
+                        spec,
+                        frame.offset,
+                        &frame.data,
+                        frame.total_size,
+                        Some(frame.actual_crc32),
+                    );
+                    if frags.is_empty() {
+                        StreamingPar2Work::None
+                    } else {
+                        StreamingPar2Work::Fragments(frags)
+                    }
+                }
+                _ => StreamingPar2Work::None,
+            }
+        }
+        type DecodeTaskOutput = (usize, String, Result<YencFrame>, StreamingPar2Work);
         let mut decode_tasks: FuturesUnordered<tokio::task::JoinHandle<DecodeTaskOutput>> =
             FuturesUnordered::new();
         let mut rx_closed = false;
@@ -3689,35 +3737,23 @@ impl NzbEngine {
                                             d
                                         }
                                     };
-                                    let par2_hits = match (&decoded, &par2_spec) {
-                                        (Ok(frame), Some(spec)) => verify_par2_range_fast(
-                                            spec,
-                                            frame.offset,
-                                            &frame.data,
-                                            frame.total_size,
-                                            Some(frame.actual_crc32),
-                                            full_md5,
-                                        ),
-                                        _ => Vec::new(),
-                                    };
-                                    (id, provider_id, decoded, par2_hits)
+                                    let par2_work = compute_streaming_par2_work(
+                                        &decoded,
+                                        par2_spec.as_deref(),
+                                        full_md5,
+                                    );
+                                    (id, provider_id, decoded, par2_work)
                                 }));
                             } else if let Some(decoded) = pre_decoded {
-                                // Fast CRC32-first quick verification reuses yEnc's already-verified
-                                // segment CRC32 on aligned slices (nanoseconds) and hardware CRC32
-                                // otherwise, avoiding blocking-pool wakeups and per-slice MD5.
-                                let par2_hits = match (&decoded, &par2_spec) {
-                                    (Ok(frame), Some(spec)) => verify_par2_range_fast(
-                                        spec,
-                                        frame.offset,
-                                        &frame.data,
-                                        frame.total_size,
-                                        Some(frame.actual_crc32),
-                                        false,
-                                    ),
-                                    _ => Vec::new(),
-                                };
-                                ready_decoded = Some((id, provider_id, decoded, par2_hits));
+                                // Fast CRC32-first streaming verification reuses yEnc's already-verified
+                                // segment CRC32 for segments inside a slice and combines partial runs
+                                // across unaligned or multi-article slices with zero disk re-reads.
+                                let par2_work = compute_streaming_par2_work(
+                                    &decoded,
+                                    par2_spec.as_deref(),
+                                    false,
+                                );
+                                ready_decoded = Some((id, provider_id, decoded, par2_work));
                             }
                         }
                         Err(err) => {
@@ -3791,7 +3827,7 @@ impl NzbEngine {
                 }
             }
 
-            if let Some((work_id, first_srv, decoded_res, mut par2_hits)) = ready_decoded {
+            if let Some((work_id, first_srv, decoded_res, mut par2_work)) = ready_decoded {
                     let meta = dispatch_meta[work_id].clone();
                     in_flight_budget_bytes =
                         in_flight_budget_bytes.saturating_sub(meta.budget_bytes);
@@ -3841,21 +3877,15 @@ impl NzbEngine {
                                     Some(Ok((backup_srv, backup_raw))) => {
                                         let spec_clone = failover_spec.clone();
                                         let full_md5 = cfg.par2_full_md5_verify;
-                                        let (dec, hits) = tokio::task::spawn_blocking(move || {
+                                        let (dec, work) = tokio::task::spawn_blocking(move || {
                                             let r = decode_yenc(&backup_raw);
                                             nzbrush_core::storage::release_article_buf(backup_raw);
-                                            let hits = match (&r, &spec_clone) {
-                                                (Ok(frame), Some(spec)) => verify_par2_range_fast(
-                                                    spec,
-                                                    frame.offset,
-                                                    &frame.data,
-                                                    frame.total_size,
-                                                    Some(frame.actual_crc32),
-                                                    full_md5,
-                                                ),
-                                                _ => Vec::new(),
-                                            };
-                                            (r, hits)
+                                            let work = compute_streaming_par2_work(
+                                                &r,
+                                                spec_clone.as_deref(),
+                                                full_md5,
+                                            );
+                                            (r, work)
                                         })
                                         .await
                                         .map_err(|je| {
@@ -3865,7 +3895,7 @@ impl NzbEngine {
                                         })?;
                                         match dec {
                                             Ok(frame) => {
-                                                par2_hits = hits;
+                                                par2_work = work;
                                                 recovered = Some(frame);
                                                 break;
                                             }
@@ -3901,12 +3931,20 @@ impl NzbEngine {
                         match final_decoded {
                             Ok(frame) => {
                                 let decoded_len = frame.data.len() as u64;
-                                if cfg.par2_streaming_verify
-                                    && !af.file.is_par2
-                                    && !par2_hits.is_empty()
-                                {
-                                    streaming_par2
-                                        .record_verified_slices(&af.file.filename, &par2_hits);
+                                if cfg.par2_streaming_verify && !af.file.is_par2 {
+                                    match par2_work {
+                                        StreamingPar2Work::None => {}
+                                        StreamingPar2Work::Verified(hits) => {
+                                            streaming_par2
+                                                .record_verified_slices(&af.file.filename, &hits);
+                                        }
+                                        StreamingPar2Work::Fragments(frags) => {
+                                            streaming_par2.record_slice_crc_fragments(
+                                                &af.file.filename,
+                                                &frags,
+                                            );
+                                        }
+                                    }
                                 }
                                 af.assembler.set_fault(self.faults.current_storage_fault());
                                 match af.assembler.write_segment(
@@ -6339,5 +6377,20 @@ mod tests {
 
         eng2.request_shutdown();
         srv.abort();
+    }
+
+    #[test]
+    fn test_engine_startup_cleans_stale_upload_tmp() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::with_base_dir(dir.path());
+        cfg.ensure_dirs().unwrap();
+        let stale_dir = cfg.admin_dir.join("upload_tmp");
+        std::fs::create_dir_all(&stale_dir).unwrap();
+        let stale_file = stale_dir.join("stale_upload.nzb.tmp");
+        std::fs::write(&stale_file, b"leftover").unwrap();
+        assert!(stale_file.exists());
+
+        let _eng = NzbEngine::new(cfg).unwrap();
+        assert!(!stale_dir.exists(), "stale admin_dir/upload_tmp should be removed on startup");
     }
 }

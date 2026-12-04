@@ -583,8 +583,75 @@ use std::sync::Arc;
 pub struct Par2FileSpec {
     pub set_id: [u8; 16],
     pub file_id: [u8; 16],
+    pub length: u64,
     pub slice_size: u64,
     pub checksums: Vec<Par2SliceChecksum>,
+}
+
+/// Partial or complete CRC32 contribution of a downloaded segment to a single PAR2 slice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Par2SliceCrcFragment {
+    pub slice_idx: usize,
+    /// Byte offset within the slice (`0..slice_data_len`).
+    pub rel_start: usize,
+    /// Number of bytes covered within the slice (`> 0`).
+    pub rel_len: usize,
+    /// Finalized IEEE CRC32 of `slice_bytes[rel_start .. rel_start + rel_len]`.
+    pub crc32: u32,
+}
+
+/// Compute per-slice partial or complete IEEE CRC32 fragments for `[offset, offset + data.len())`.
+///
+/// When a fragment covers the entire segment and `segment_crc32` is provided, the precomputed
+/// CRC32 is reused directly with zero extra hashing; only boundary pieces spanning a slice
+/// boundary are hashed individually.
+pub fn compute_par2_range_crc_fragments(
+    spec: &Par2FileSpec,
+    offset: u64,
+    data: &[u8],
+    total_size: u64,
+    segment_crc32: Option<u32>,
+) -> Vec<Par2SliceCrcFragment> {
+    let slice_sz = spec.slice_size;
+    if slice_sz == 0 || data.is_empty() || total_size != spec.length || spec.checksums.is_empty() {
+        return Vec::new();
+    }
+    let raw_seg_end = offset.saturating_add(data.len() as u64);
+    let seg_end = raw_seg_end.min(spec.length);
+    if seg_end <= offset {
+        return Vec::new();
+    }
+    let first = (offset / slice_sz) as usize;
+    let last = (((seg_end - 1) / slice_sz) as usize).min(spec.checksums.len() - 1);
+    if first > last {
+        return Vec::new();
+    }
+
+    let mut out = Vec::with_capacity(last - first + 1);
+    for s_idx in first..=last {
+        let s_start = (s_idx as u64) * slice_sz;
+        let s_end = s_start.saturating_add(slice_sz).min(spec.length);
+        let ov_start = offset.max(s_start);
+        let ov_end = seg_end.min(s_end);
+        if ov_end <= ov_start {
+            continue;
+        }
+        let rel_start = (ov_start - s_start) as usize;
+        let rel_len = (ov_end - ov_start) as usize;
+        let crc32 = if ov_start == offset && ov_end == raw_seg_end {
+            segment_crc32.unwrap_or_else(|| crc32fast::hash(data))
+        } else {
+            let d0 = (ov_start - offset) as usize;
+            crc32fast::hash(&data[d0..d0 + rel_len])
+        };
+        out.push(Par2SliceCrcFragment {
+            slice_idx: s_idx,
+            rel_start,
+            rel_len,
+            crc32,
+        });
+    }
+    out
 }
 
 /// Lock-free verification of every complete PAR2 slice contained in `[offset, offset + data.len())`.
@@ -667,6 +734,14 @@ pub fn verify_par2_range(
     verify_par2_range_fast(spec, offset, data, file_len, None, false)
 }
 
+#[derive(Debug)]
+enum PartialSliceCrc {
+    /// Sorted, strictly disjoint, non-adjacent `(rel_start, rel_len, crc32)` runs.
+    Runs(Vec<(usize, usize, u32)>),
+    /// Overlapping or conflicting fragments arrived; leave slice unverified for safe disk fallback.
+    Uncombinable,
+}
+
 /// Streaming PAR2 verifier used during download to avoid post-download whole-file re-reads.
 #[derive(Debug, Default)]
 pub struct StreamingPar2Verifier {
@@ -674,6 +749,8 @@ pub struct StreamingPar2Verifier {
     file_specs: HashMap<String, Arc<Par2FileSpec>>,
     /// Verified slices per filename: slice_index -> valid (bool)
     verified: HashMap<String, BTreeMap<usize, bool>>,
+    /// Per-file partial slice CRC32 accumulators for multi-article / unaligned slices.
+    partial_crcs: HashMap<String, HashMap<usize, PartialSliceCrc>>,
     /// Count of slices verified directly from in-memory download stream (0 disk rereads).
     pub streaming_verified_slices: usize,
 }
@@ -690,6 +767,7 @@ impl StreamingPar2Verifier {
                     Arc::new(Par2FileSpec {
                         set_id: set.set_id,
                         file_id: *fid,
+                        length: desc.length,
                         slice_size: set.slice_size,
                         checksums: csums.clone(),
                     }),
@@ -717,6 +795,164 @@ impl StreamingPar2Verifier {
             if let std::collections::btree_map::Entry::Vacant(v) = entry.entry(sidx) {
                 v.insert(ok);
                 self.streaming_verified_slices += 1;
+            }
+        }
+    }
+
+    /// Accumulate partial or complete per-slice CRC32 fragments produced by
+    /// [`compute_par2_range_crc_fragments`], combining adjacent runs via GF(2) CRC32-combine
+    /// as segments arrive in any order. Once a slice's full byte range is covered, its final
+    /// (zero-padded if trailing) CRC32 is verified against the PAR2 slice checksum immediately.
+    pub fn record_slice_crc_fragments(
+        &mut self,
+        filename: &str,
+        fragments: &[Par2SliceCrcFragment],
+    ) {
+        if fragments.is_empty() {
+            return;
+        }
+        let Some(spec) = self.file_specs.get(filename) else {
+            return;
+        };
+        let slice_size = spec.slice_size;
+        if slice_size == 0 || spec.length == 0 {
+            return;
+        }
+        let slice_size_usize = slice_size as usize;
+
+        for frag in fragments {
+            if frag.rel_len == 0 || frag.slice_idx >= spec.checksums.len() {
+                continue;
+            }
+            let s_start = (frag.slice_idx as u64).saturating_mul(slice_size);
+            if s_start >= spec.length {
+                continue;
+            }
+            let expected_data_len = ((spec.length - s_start) as usize).min(slice_size_usize);
+            let Some(frag_end) = frag.rel_start.checked_add(frag.rel_len) else {
+                continue;
+            };
+            if frag_end > expected_data_len {
+                continue;
+            }
+            if self
+                .verified
+                .get(filename)
+                .is_some_and(|m| m.contains_key(&frag.slice_idx))
+            {
+                continue;
+            }
+
+            // Fast path: single fragment covers the entire slice and no partial state exists.
+            let has_partial = self
+                .partial_crcs
+                .get(filename)
+                .is_some_and(|m| m.contains_key(&frag.slice_idx));
+            if frag.rel_start == 0 && frag.rel_len == expected_data_len && !has_partial {
+                let final_crc = if expected_data_len < slice_size_usize {
+                    crc32_pad_zeros(frag.crc32, (slice_size_usize - expected_data_len) as u64)
+                } else {
+                    frag.crc32
+                };
+                let is_valid = final_crc == spec.checksums[frag.slice_idx].crc32;
+                let entry = self.verified.entry(filename.to_string()).or_default();
+                if let std::collections::btree_map::Entry::Vacant(v) = entry.entry(frag.slice_idx) {
+                    v.insert(is_valid);
+                    self.streaming_verified_slices += 1;
+                }
+                continue;
+            }
+
+            // General path: accumulate and merge disjoint runs via GF(2) CRC32-combine.
+            let file_partials = self.partial_crcs.entry(filename.to_string()).or_default();
+            let state = file_partials
+                .entry(frag.slice_idx)
+                .or_insert_with(|| PartialSliceCrc::Runs(Vec::new()));
+
+            let mut mark_uncombinable = false;
+            let mut completed_crc: Option<u32> = None;
+
+            if let PartialSliceCrc::Runs(runs) = state {
+                let pos = runs.partition_point(|&(s, _, _)| s < frag.rel_start);
+                let mut duplicate_subset = false;
+
+                if pos > 0 {
+                    let (ps, pl, pc) = runs[pos - 1];
+                    let pe = ps + pl;
+                    if pe > frag.rel_start {
+                        if ps <= frag.rel_start && frag_end <= pe {
+                            if ps == frag.rel_start && pl == frag.rel_len && pc != frag.crc32 {
+                                mark_uncombinable = true;
+                            } else {
+                                duplicate_subset = true;
+                            }
+                        } else {
+                            mark_uncombinable = true;
+                        }
+                    }
+                }
+                if !mark_uncombinable && !duplicate_subset && pos < runs.len() {
+                    let (ns, nl, nc) = runs[pos];
+                    let ne = ns + nl;
+                    if frag_end > ns {
+                        if ns <= frag.rel_start && frag_end <= ne {
+                            if ns == frag.rel_start && nl == frag.rel_len && nc != frag.crc32 {
+                                mark_uncombinable = true;
+                            } else {
+                                duplicate_subset = true;
+                            }
+                        } else {
+                            mark_uncombinable = true;
+                        }
+                    }
+                }
+
+                if !mark_uncombinable && !duplicate_subset {
+                    runs.insert(pos, (frag.rel_start, frag.rel_len, frag.crc32));
+
+                    if pos + 1 < runs.len() {
+                        let (s1, l1, c1) = runs[pos];
+                        let (s2, l2, c2) = runs[pos + 1];
+                        if s1 + l1 == s2 {
+                            runs[pos] =
+                                (s1, l1 + l2, crate::storage::crc32_combine(c1, c2, l2 as u64));
+                            runs.remove(pos + 1);
+                        }
+                    }
+                    if pos > 0 {
+                        let (s1, l1, c1) = runs[pos - 1];
+                        let (s2, l2, c2) = runs[pos];
+                        if s1 + l1 == s2 {
+                            runs[pos - 1] =
+                                (s1, l1 + l2, crate::storage::crc32_combine(c1, c2, l2 as u64));
+                            runs.remove(pos);
+                        }
+                    }
+
+                    if runs.len() == 1 && runs[0].0 == 0 && runs[0].1 == expected_data_len {
+                        completed_crc = Some(runs[0].2);
+                    }
+                }
+            }
+
+            if mark_uncombinable {
+                *state = PartialSliceCrc::Uncombinable;
+            } else if let Some(combined_crc) = completed_crc {
+                file_partials.remove(&frag.slice_idx);
+                if file_partials.is_empty() {
+                    self.partial_crcs.remove(filename);
+                }
+                let final_crc = if expected_data_len < slice_size_usize {
+                    crc32_pad_zeros(combined_crc, (slice_size_usize - expected_data_len) as u64)
+                } else {
+                    combined_crc
+                };
+                let is_valid = final_crc == spec.checksums[frag.slice_idx].crc32;
+                let entry = self.verified.entry(filename.to_string()).or_default();
+                if let std::collections::btree_map::Entry::Vacant(v) = entry.entry(frag.slice_idx) {
+                    v.insert(is_valid);
+                    self.streaming_verified_slices += 1;
+                }
             }
         }
     }
@@ -2022,5 +2258,328 @@ mod tests {
         assert_eq!(rrep.repaired_slices, 1);
         assert!(rrep.verified_after_repair);
         assert_eq!(std::fs::read(&f1).unwrap(), orig_data);
+    }
+
+    #[test]
+    fn test_crc32_combine_arbitrary_splits_and_orders() {
+        let data: Vec<u8> = (0..13_579).map(|i| ((i * 131 + 17) % 256) as u8).collect();
+        let expected = crc32fast::hash(&data);
+
+        // 2-part split
+        for &cut in &[1usize, 7, 513, 4096, 13_578] {
+            let c1 = crc32fast::hash(&data[..cut]);
+            let c2 = crc32fast::hash(&data[cut..]);
+            assert_eq!(
+                crate::storage::crc32_combine(c1, c2, (data.len() - cut) as u64),
+                expected,
+                "2-part crc32_combine mismatch at cut={cut}"
+            );
+        }
+
+        // 3-part split: left-associative and right-associative
+        let p0 = &data[0..3_111];
+        let p1 = &data[3_111..9_005];
+        let p2 = &data[9_005..];
+        let c0 = crc32fast::hash(p0);
+        let c1 = crc32fast::hash(p1);
+        let c2 = crc32fast::hash(p2);
+        let left_assoc = crate::storage::crc32_combine(
+            crate::storage::crc32_combine(c0, c1, p1.len() as u64),
+            c2,
+            p2.len() as u64,
+        );
+        let right_assoc = crate::storage::crc32_combine(
+            c0,
+            crate::storage::crc32_combine(c1, c2, p2.len() as u64),
+            (p1.len() + p2.len()) as u64,
+        );
+        assert_eq!(left_assoc, expected);
+        assert_eq!(right_assoc, expected);
+
+        // 5-part split combined in arbitrary merge orders (forward, reversed, middle-out)
+        let bounds = [0usize, 1_111, 4_203, 7_777, 11_002, data.len()];
+        let parts: Vec<(usize, usize, u32)> = bounds
+            .windows(2)
+            .map(|w| (w[0], w[1] - w[0], crc32fast::hash(&data[w[0]..w[1]])))
+            .collect();
+
+        for order in [
+            [0usize, 1, 2, 3, 4],
+            [4, 3, 2, 1, 0],
+            [2, 0, 4, 1, 3],
+            [1, 3, 2, 4, 0],
+        ] {
+            let mut runs: Vec<(usize, usize, u32)> = Vec::new();
+            for idx in order {
+                let (rs, rl, rc) = parts[idx];
+                let pos = runs.partition_point(|&(s, _, _)| s < rs);
+                runs.insert(pos, (rs, rl, rc));
+                if pos + 1 < runs.len() {
+                    let (s1, l1, c1) = runs[pos];
+                    let (s2, l2, c2) = runs[pos + 1];
+                    if s1 + l1 == s2 {
+                        runs[pos] =
+                            (s1, l1 + l2, crate::storage::crc32_combine(c1, c2, l2 as u64));
+                        runs.remove(pos + 1);
+                    }
+                }
+                if pos > 0 {
+                    let (s1, l1, c1) = runs[pos - 1];
+                    let (s2, l2, c2) = runs[pos];
+                    if s1 + l1 == s2 {
+                        runs[pos - 1] =
+                            (s1, l1 + l2, crate::storage::crc32_combine(c1, c2, l2 as u64));
+                        runs.remove(pos);
+                    }
+                }
+            }
+            assert_eq!(runs.len(), 1);
+            assert_eq!(runs[0], (0, data.len(), expected));
+        }
+    }
+
+    #[test]
+    fn test_streaming_crc_fragments_k4_out_of_order_zero_reread() {
+        let dir = tempdir().unwrap();
+        let f1 = dir.path().join("k4_payload.bin");
+        let article_size = 4_096usize;
+        let slice_size = (article_size * 4) as u64; // 4 articles per slice (16 KiB)
+        // 3 full slices + 1 short final slice (2.5 articles) = 59,392 bytes
+        let total_len = (slice_size as usize) * 3 + article_size * 2 + 2_048;
+        let data: Vec<u8> = (0..total_len).map(|i| ((i * 73 + 5) % 256) as u8).collect();
+        std::fs::write(&f1, &data).unwrap();
+
+        let par2_paths = create_par2_set(
+            std::slice::from_ref(&f1),
+            dir.path(),
+            "k4_test",
+            slice_size,
+            &[(0, 2)],
+        )
+        .unwrap();
+        let sets = load_par2_files(&par2_paths).unwrap();
+        let set = sets.values().next().unwrap();
+
+        let mut sv = StreamingPar2Verifier::default();
+        sv.register_set(set);
+        let spec = sv.file_spec("k4_payload.bin").unwrap();
+
+        // Build all article segments and deliver in deterministic out-of-order permutation
+        let mut segs: Vec<(u64, &[u8])> = Vec::new();
+        let mut off = 0usize;
+        while off < data.len() {
+            let end = (off + article_size).min(data.len());
+            segs.push((off as u64, &data[off..end]));
+            off = end;
+        }
+        // Reverse odds first, then evens, plus duplicate one segment before & after completion
+        let mut delivery: Vec<usize> = (0..segs.len()).filter(|i| i % 2 == 1).rev().collect();
+        delivery.push(1); // duplicate before completion
+        delivery.extend((0..segs.len()).filter(|i| i % 2 == 0));
+        delivery.push(0); // duplicate after completion
+
+        for idx in delivery {
+            let (seg_off, seg_bytes) = segs[idx];
+            let seg_crc = crc32fast::hash(seg_bytes);
+            let frags = compute_par2_range_crc_fragments(
+                &spec,
+                seg_off,
+                seg_bytes,
+                data.len() as u64,
+                Some(seg_crc),
+            );
+            assert_eq!(frags.len(), 1);
+            sv.record_slice_crc_fragments("k4_payload.bin", &frags);
+        }
+
+        let report = verify_par2_set(set, dir.path(), Some(&sv)).unwrap();
+        assert!(!report.needs_repair);
+        assert_eq!(report.valid_slices, report.total_slices);
+        assert_eq!(report.missing_or_damaged_slices, 0);
+        assert_eq!(report.disk_reread_bytes, 0);
+        assert!(report.files[0].verified_without_reread);
+        assert!(sv.partial_crcs.is_empty());
+    }
+
+    #[test]
+    fn test_streaming_crc_fragments_unaligned_large_slices_out_of_order_zero_reread() {
+        let dir = tempdir().unwrap();
+        let f1 = dir.path().join("unaligned_payload.bin");
+        let slice_size = 1_000_000u64;
+        let article_size = 768_000usize;
+        // 3 full slices (3,000,000) + short final slice (412,345) = 3,412,345 bytes
+        let total_len = 3_412_345usize;
+        let data: Vec<u8> = (0..total_len).map(|i| ((i * 37 + 19) % 256) as u8).collect();
+        std::fs::write(&f1, &data).unwrap();
+
+        let par2_paths = create_par2_set(
+            std::slice::from_ref(&f1),
+            dir.path(),
+            "un_test",
+            slice_size,
+            &[(0, 2)],
+        )
+        .unwrap();
+        let sets = load_par2_files(&par2_paths).unwrap();
+        let set = sets.values().next().unwrap();
+
+        let mut sv = StreamingPar2Verifier::default();
+        sv.register_set(set);
+        let spec = sv.file_spec("unaligned_payload.bin").unwrap();
+
+        let mut segs: Vec<(u64, &[u8])> = Vec::new();
+        let mut off = 0usize;
+        while off < data.len() {
+            let end = (off + article_size).min(data.len());
+            segs.push((off as u64, &data[off..end]));
+            off = end;
+        }
+        assert_eq!(segs.len(), 5);
+
+        // Deliver in scrambled order with duplicate arrival of a boundary-spanning segment
+        for &idx in &[3usize, 1, 4, 1, 0, 2, 4] {
+            let (seg_off, seg_bytes) = segs[idx];
+            let seg_crc = crc32fast::hash(seg_bytes);
+            let frags = compute_par2_range_crc_fragments(
+                &spec,
+                seg_off,
+                seg_bytes,
+                data.len() as u64,
+                Some(seg_crc),
+            );
+            assert!(!frags.is_empty());
+            sv.record_slice_crc_fragments("unaligned_payload.bin", &frags);
+        }
+
+        let report = verify_par2_set(set, dir.path(), Some(&sv)).unwrap();
+        assert!(!report.needs_repair);
+        assert_eq!(report.total_slices, 4);
+        assert_eq!(report.valid_slices, 4);
+        assert_eq!(report.missing_or_damaged_slices, 0);
+        assert_eq!(report.disk_reread_bytes, 0);
+        assert!(report.files[0].verified_without_reread);
+        assert!(sv.partial_crcs.is_empty());
+    }
+
+    #[test]
+    fn test_streaming_crc_fragments_catches_unaligned_corruption_and_repairs() {
+        let dir = tempdir().unwrap();
+        let f1 = dir.path().join("corrupt_unaligned.bin");
+        let slice_size = 1_000_000u64;
+        let article_size = 768_000usize;
+        let total_len = 3_412_345usize;
+        let orig_data: Vec<u8> = (0..total_len).map(|i| ((i * 53 + 29) % 256) as u8).collect();
+        std::fs::write(&f1, &orig_data).unwrap();
+
+        let par2_paths = create_par2_set(
+            std::slice::from_ref(&f1),
+            dir.path(),
+            "un_corrupt",
+            slice_size,
+            &[(0, 2)],
+        )
+        .unwrap();
+        let sets = load_par2_files(&par2_paths).unwrap();
+        let set = sets.values().next().unwrap();
+
+        // Flip 1 byte inside slice 1 (byte 1_535_900 lies inside article 1 which spans slice 0..1)
+        let mut bad_data = orig_data.clone();
+        bad_data[1_535_900] ^= 0x80;
+        std::fs::write(&f1, &bad_data).unwrap();
+
+        let mut sv = StreamingPar2Verifier::default();
+        sv.register_set(set);
+        let spec = sv.file_spec("corrupt_unaligned.bin").unwrap();
+
+        let mut segs: Vec<(u64, &[u8])> = Vec::new();
+        let mut off = 0usize;
+        while off < bad_data.len() {
+            let end = (off + article_size).min(bad_data.len());
+            segs.push((off as u64, &bad_data[off..end]));
+            off = end;
+        }
+        // Every article supplies its own valid yEnc CRC32 matching `bad_data`
+        for &idx in &[2usize, 4, 0, 3, 1] {
+            let (seg_off, seg_bytes) = segs[idx];
+            let seg_crc = crc32fast::hash(seg_bytes);
+            let frags = compute_par2_range_crc_fragments(
+                &spec,
+                seg_off,
+                seg_bytes,
+                bad_data.len() as u64,
+                Some(seg_crc),
+            );
+            sv.record_slice_crc_fragments("corrupt_unaligned.bin", &frags);
+        }
+
+        // Only slice 1 must be marked damaged, with zero disk re-reads during verification
+        let vrep = verify_par2_set(set, dir.path(), Some(&sv)).unwrap();
+        assert!(vrep.needs_repair);
+        assert!(vrep.repairable);
+        assert_eq!(vrep.total_slices, 4);
+        assert_eq!(vrep.valid_slices, 3);
+        assert_eq!(vrep.missing_or_damaged_slices, 1);
+        assert_eq!(vrep.disk_reread_bytes, 0);
+        assert_eq!(vrep.files[0].damaged_slices, vec![1]);
+
+        // Repair restores bit-exact original file
+        let rrep = repair_par2_set(set, dir.path(), &vrep, true).unwrap();
+        assert_eq!(rrep.repaired_slices, 1);
+        assert!(rrep.verified_after_repair);
+        assert_eq!(std::fs::read(&f1).unwrap(), orig_data);
+    }
+
+    #[test]
+    fn test_streaming_crc_fragments_partial_overlap_falls_back_to_single_slice_reread() {
+        let dir = tempdir().unwrap();
+        let f1 = dir.path().join("overlap.bin");
+        let slice_size = 1024u64;
+        let data: Vec<u8> = (0..3072).map(|i| ((i * 19 + 3) % 256) as u8).collect();
+        std::fs::write(&f1, &data).unwrap();
+
+        let par2_paths = create_par2_set(
+            std::slice::from_ref(&f1),
+            dir.path(),
+            "overlap_test",
+            slice_size,
+            &[(0, 1)],
+        )
+        .unwrap();
+        let sets = load_par2_files(&par2_paths).unwrap();
+        let set = sets.values().next().unwrap();
+
+        let mut sv = StreamingPar2Verifier::default();
+        sv.register_set(set);
+        let spec = sv.file_spec("overlap.bin").unwrap();
+        let total = data.len() as u64;
+
+        // Slice 0 and slice 2 arrive cleanly
+        for &(s, e) in &[(0usize, 1024usize), (2048, 3072)] {
+            let frags = compute_par2_range_crc_fragments(
+                &spec,
+                s as u64,
+                &data[s..e],
+                total,
+                Some(crc32fast::hash(&data[s..e])),
+            );
+            sv.record_slice_crc_fragments("overlap.bin", &frags);
+        }
+        // Slice 1 receives two partially overlapping fragments -> marked uncombinable
+        for &(s, e) in &[(1024usize, 1600usize), (1400, 2048)] {
+            let frags = compute_par2_range_crc_fragments(
+                &spec,
+                s as u64,
+                &data[s..e],
+                total,
+                Some(crc32fast::hash(&data[s..e])),
+            );
+            sv.record_slice_crc_fragments("overlap.bin", &frags);
+        }
+
+        // Only slice 1 is re-read from disk (1024 bytes), while slices 0 and 2 stay cached
+        let vrep = verify_par2_set(set, dir.path(), Some(&sv)).unwrap();
+        assert!(!vrep.needs_repair);
+        assert_eq!(vrep.valid_slices, 3);
+        assert_eq!(vrep.disk_reread_bytes, 1024);
     }
 }
