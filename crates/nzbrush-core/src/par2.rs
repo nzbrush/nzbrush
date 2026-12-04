@@ -2239,6 +2239,119 @@ fn compute_slice_checksum(data: &[u8], slice_size: usize) -> Par2SliceChecksum {
     }
 }
 
+/// Standard IEEE 802.3 reversed CRC32 lookup table (polynomial `0xEDB88320`).
+const CRC32_IEEE_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut j = 0;
+        while j < 8 {
+            if (c & 1) != 0 {
+                c = 0xEDB8_8320 ^ (c >> 1);
+            } else {
+                c >>= 1;
+            }
+            j += 1;
+        }
+        table[i] = c;
+        i += 1;
+    }
+    table
+};
+
+/// O(1) per-byte rolling IEEE 802.3 CRC32 over a fixed window length `W`.
+struct RollingCrc32 {
+    remove_table: [u32; 256],
+    window_len: usize,
+    crc: u32,
+}
+
+impl RollingCrc32 {
+    fn new(window_len: usize) -> Self {
+        let mut remove_table = [0u32; 256];
+        for (b, slot) in remove_table.iter_mut().enumerate() {
+            let single = crc32fast::hash(&[b as u8]);
+            *slot = crate::storage::crc32_combine(single, 0, window_len as u64);
+        }
+        Self {
+            remove_table,
+            window_len,
+            crc: 0,
+        }
+    }
+
+    #[inline]
+    fn reset(&mut self, initial_window: &[u8]) {
+        debug_assert_eq!(initial_window.len(), self.window_len);
+        self.crc = crc32fast::hash(initial_window);
+    }
+
+    #[inline(always)]
+    fn value(&self) -> u32 {
+        self.crc
+    }
+
+    /// Slide the window right by one byte: evict `out_byte` from the left and ingest `in_byte` on the right.
+    #[inline(always)]
+    fn roll(&mut self, out_byte: u8, in_byte: u8) -> u32 {
+        let inv = !self.crc;
+        let stepped = !((inv >> 8) ^ CRC32_IEEE_TABLE[((inv as u8) ^ in_byte) as usize]);
+        self.crc = stepped ^ self.remove_table[out_byte as usize];
+        self.crc
+    }
+}
+
+/// Validate that a PAR2 descriptor filename is strictly a single child filename inside `work_dir`.
+fn safe_par2_target_path(work_dir: &Path, filename: &str) -> Result<PathBuf> {
+    if filename.is_empty()
+        || filename == "."
+        || filename.contains('\0')
+        || filename.contains('/')
+        || filename.contains('\\')
+        || filename.contains("..")
+    {
+        return Err(NzbError::Par2(format!(
+            "Unsafe PAR2 filename rejected: {filename:?}"
+        )));
+    }
+    Ok(work_dir.join(filename))
+}
+
+/// Sibling staging temp file path for atomic PAR2 file reconstruction.
+fn par2_temp_path(work_dir: &Path, filename: &str) -> PathBuf {
+    work_dir.join(format!("._nzbrush_par2_tmp_{filename}"))
+}
+
+/// RAII cleanup guard removing any unfinished sibling temp files on early error or cancellation.
+struct TempFileGuard {
+    paths: Vec<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new() -> Self {
+        Self { paths: Vec::new() }
+    }
+
+    fn track(&mut self, path: PathBuf) {
+        if !self.paths.contains(&path) {
+            self.paths.push(path);
+        }
+    }
+
+    fn defuse(&mut self) {
+        self.paths.clear();
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        for p in &self.paths {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
 // Repair streams always provide equally long stripes for all missing slices, including
 // the zero padding of the final slice. Keep those streams in the same lanes until EOF.
 enum RepairMd5 {
@@ -2869,6 +2982,14 @@ impl StreamingPar2Verifier {
     }
 }
 
+/// Source location of a verified PAR2 slice found outside its canonical path or offset.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Par2SliceLocation {
+    pub source_path: PathBuf,
+    pub byte_offset: u64,
+    pub byte_len: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Par2FileVerifyStatus {
     pub filename: String,
@@ -2877,6 +2998,12 @@ pub struct Par2FileVerifyStatus {
     pub valid_slices: usize,
     pub damaged_slices: Vec<usize>,
     pub verified_without_reread: bool,
+    #[serde(default)]
+    pub matched_source_path: Option<PathBuf>,
+    #[serde(default)]
+    pub relocated_slices: BTreeMap<usize, Par2SliceLocation>,
+    #[serde(default)]
+    pub needs_reconstruction: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2956,6 +3083,393 @@ pub fn verify_par2_set_with_mode(
     verify_par2_set_cancellable(set, work_dir, streaming, full_md5_verify, None)
 }
 
+/// Compute MD5 of the first `min(file_len, 16384)` bytes of `path`, returning `(hash_16k, file_len, bytes_read)`.
+fn compute_file_hash_16k(path: &Path) -> Result<([u8; 16], u64, u64)> {
+    let mut f = File::open(path)?;
+    let file_len = f.metadata()?.len();
+    let want = (file_len as usize).min(16_384);
+    let mut buf = [0u8; 16_384];
+    if want > 0 {
+        f.read_exact(&mut buf[..want])?;
+    }
+    let hash: [u8; 16] = Md5::digest(&buf[..want]).into();
+    Ok((hash, file_len, want as u64))
+}
+
+/// Enumerate non-canonical candidate source files in `work_dir` for renamed/obfuscated file recovery.
+fn enumerate_extra_files(
+    work_dir: &Path,
+    canonical_names: &std::collections::HashSet<&str>,
+) -> Vec<(PathBuf, u64)> {
+    let mut extra = Vec::new();
+    let Ok(entries) = std::fs::read_dir(work_dir) else {
+        return extra;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() {
+            continue;
+        }
+        let os_name = entry.file_name();
+        let name = os_name.to_string_lossy();
+        if canonical_names.contains(name.as_ref()) {
+            continue;
+        }
+        if name.starts_with('.') || name.starts_with("_UNPACK_") || name.starts_with("_PUBLISH_") {
+            continue;
+        }
+        let path = entry.path();
+        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+            if ext.eq_ignore_ascii_case("par2") || ext.eq_ignore_ascii_case("rev") {
+                continue;
+            }
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        extra.push((path, meta.len()));
+    }
+    extra.sort_by(|a, b| a.0.cmp(&b.0));
+    extra
+}
+
+struct TailSliceTarget {
+    file_idx: usize,
+    local_idx: usize,
+    byte_len: usize,
+    expected: Par2SliceChecksum,
+}
+
+struct SlidingScanHit {
+    file_idx: usize,
+    local_idx: usize,
+    source_path: PathBuf,
+    byte_offset: u64,
+    byte_len: usize,
+}
+
+type FullSliceCrcMap = HashMap<u32, Vec<(usize, usize, [u8; 16])>>;
+
+struct DamagedByteInterval {
+    start: u64,
+    end: u64,
+    slice_run: Option<(usize, usize)>,
+}
+
+struct SlidingScanContext<'a> {
+    slice_size: usize,
+    full_crc_map: &'a FullSliceCrcMap,
+    still_damaged: &'a mut std::collections::HashSet<(usize, usize)>,
+    hits: &'a mut Vec<SlidingScanHit>,
+    cancel: Option<&'a AtomicBool>,
+}
+
+/// Slide `RollingCrc32` across an in-memory buffer `data` starting at file offset `base_offset`.
+fn scan_buffer_sliding_window(
+    data: &[u8],
+    base_offset: u64,
+    source_path: &Path,
+    roller: &mut RollingCrc32,
+    ctx: &mut SlidingScanContext<'_>,
+    last_match_end: &mut Option<u64>,
+) -> Result<()> {
+    let w = ctx.slice_size;
+    if data.len() < w || ctx.still_damaged.is_empty() || ctx.full_crc_map.is_empty() {
+        return Ok(());
+    }
+    let mut cursor = 0usize;
+    let mut seeded = false;
+    let mut bytes_since_cancel = 0usize;
+
+    while cursor + w <= data.len() {
+        if bytes_since_cancel >= 256 * 1024 {
+            bytes_since_cancel = 0;
+            if ctx.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(NzbError::Cancelled);
+            }
+        }
+        if !seeded {
+            roller.reset(&data[cursor..cursor + w]);
+            seeded = true;
+            bytes_since_cancel += w;
+        }
+        let crc = roller.value();
+        if let Some(cands) = ctx.full_crc_map.get(&crc) {
+            if cands
+                .iter()
+                .any(|&(fi, si, _)| ctx.still_damaged.contains(&(fi, si)))
+            {
+                let md5: [u8; 16] = Md5::digest(&data[cursor..cursor + w]).into();
+                let mut matched_any = false;
+                let file_off = base_offset + cursor as u64;
+                for &(fi, si, expected_md5) in cands {
+                    if expected_md5 == md5 && ctx.still_damaged.remove(&(fi, si)) {
+                        ctx.hits.push(SlidingScanHit {
+                            file_idx: fi,
+                            local_idx: si,
+                            source_path: source_path.to_path_buf(),
+                            byte_offset: file_off,
+                            byte_len: w,
+                        });
+                        matched_any = true;
+                    }
+                }
+                if matched_any {
+                    *last_match_end = Some(file_off + w as u64);
+                    if ctx.still_damaged.is_empty() {
+                        return Ok(());
+                    }
+                    cursor += w;
+                    seeded = false;
+                    continue;
+                }
+            }
+        }
+        if cursor + w < data.len() {
+            roller.roll(data[cursor], data[cursor + w]);
+            cursor += 1;
+            bytes_since_cancel += 1;
+        } else {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Stream `[range_start..range_end)` of `path` using a bounded carryover buffer and `RollingCrc32`.
+#[allow(clippy::too_many_arguments)]
+fn scan_file_range_sliding_window(
+    path: &Path,
+    range_start: u64,
+    range_end: u64,
+    buf: &mut Vec<u8>,
+    roller: &mut RollingCrc32,
+    ctx: &mut SlidingScanContext<'_>,
+    disk_reread_bytes: &mut u64,
+    last_match_end: &mut Option<u64>,
+) -> Result<()> {
+    if ctx.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(NzbError::Cancelled);
+    }
+    let w = ctx.slice_size;
+    if range_end.saturating_sub(range_start) < w as u64
+        || ctx.still_damaged.is_empty()
+        || ctx.full_crc_map.is_empty()
+    {
+        return Ok(());
+    }
+
+    let buf_cap = w
+        .saturating_mul(4)
+        .clamp(256 * 1024, 8 * 1024 * 1024)
+        .max(w);
+    if buf.len() < buf_cap {
+        buf.resize(buf_cap, 0);
+    }
+
+    let mut file = File::open(path)?;
+    file.seek(SeekFrom::Start(range_start))?;
+
+    let mut buf_file_off = range_start;
+    let mut next_read_off = range_start;
+    let mut valid_len = 0usize;
+    let mut cursor = 0usize;
+    let mut seeded = false;
+    let mut bytes_since_cancel = 0usize;
+
+    loop {
+        if ctx.still_damaged.is_empty() {
+            break;
+        }
+        if cursor + w > valid_len {
+            if next_read_off >= range_end {
+                break;
+            }
+            if cursor < valid_len {
+                let carry = valid_len - cursor;
+                buf.copy_within(cursor..valid_len, 0);
+                buf_file_off += cursor as u64;
+                valid_len = carry;
+                cursor = 0;
+            } else {
+                buf_file_off = next_read_off;
+                valid_len = 0;
+                cursor = 0;
+            }
+            seeded = false;
+
+            while valid_len < buf_cap && next_read_off < range_end {
+                if ctx.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    return Err(NzbError::Cancelled);
+                }
+                let want = (buf_cap - valid_len)
+                    .min((range_end - next_read_off) as usize)
+                    .min(256 * 1024);
+                let n = file.read(&mut buf[valid_len..valid_len + want])?;
+                if n == 0 {
+                    next_read_off = range_end;
+                    break;
+                }
+                valid_len += n;
+                next_read_off += n as u64;
+                *disk_reread_bytes += n as u64;
+            }
+
+            if cursor + w > valid_len {
+                break;
+            }
+        }
+
+        while cursor + w <= valid_len {
+            if bytes_since_cancel >= 256 * 1024 {
+                bytes_since_cancel = 0;
+                if ctx.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    return Err(NzbError::Cancelled);
+                }
+            }
+            if !seeded {
+                roller.reset(&buf[cursor..cursor + w]);
+                seeded = true;
+                bytes_since_cancel += w;
+            }
+            let crc = roller.value();
+            if let Some(cands) = ctx.full_crc_map.get(&crc) {
+                if cands
+                    .iter()
+                    .any(|&(fi, si, _)| ctx.still_damaged.contains(&(fi, si)))
+                {
+                    let md5: [u8; 16] = Md5::digest(&buf[cursor..cursor + w]).into();
+                    let mut matched_any = false;
+                    let file_off = buf_file_off + cursor as u64;
+                    for &(fi, si, expected_md5) in cands {
+                        if expected_md5 == md5 && ctx.still_damaged.remove(&(fi, si)) {
+                            ctx.hits.push(SlidingScanHit {
+                                file_idx: fi,
+                                local_idx: si,
+                                source_path: path.to_path_buf(),
+                                byte_offset: file_off,
+                                byte_len: w,
+                            });
+                            matched_any = true;
+                        }
+                    }
+                    if matched_any {
+                        *last_match_end = Some(file_off + w as u64);
+                        if ctx.still_damaged.is_empty() {
+                            return Ok(());
+                        }
+                        cursor += w;
+                        seeded = false;
+                        continue;
+                    }
+                }
+            }
+            if cursor + w < valid_len {
+                roller.roll(buf[cursor], buf[cursor + w]);
+                cursor += 1;
+                bytes_since_cancel += 1;
+            } else {
+                // Keep the trailing `w - 1` bytes so windows spanning the refill boundary are checked.
+                cursor += 1;
+                seeded = false;
+                break;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Check remaining partial tail slice targets at `file_len - tail_len` and `last_match_end`.
+#[allow(clippy::too_many_arguments)]
+fn check_tail_targets_in_file(
+    path: &Path,
+    file_len: u64,
+    canonical_file_idx: Option<usize>,
+    slice_size: usize,
+    tail_targets: &[TailSliceTarget],
+    last_match_end: Option<u64>,
+    still_damaged: &mut std::collections::HashSet<(usize, usize)>,
+    hits: &mut Vec<SlidingScanHit>,
+    disk_reread_bytes: &mut u64,
+    cancel: Option<&AtomicBool>,
+) -> Result<()> {
+    if tail_targets.is_empty() || still_damaged.is_empty() || file_len == 0 {
+        return Ok(());
+    }
+    let mut file: Option<File> = None;
+    let mut tail_buf: Vec<u8> = Vec::new();
+    let mut computed_cache: HashMap<(u64, usize), Par2SliceChecksum> = HashMap::new();
+
+    for target in tail_targets {
+        if !still_damaged.contains(&(target.file_idx, target.local_idx)) {
+            continue;
+        }
+        let tail_len = target.byte_len;
+        if tail_len == 0 || (tail_len as u64) > file_len {
+            continue;
+        }
+
+        let mut offsets = [None; 2];
+        let mut n_off = 0usize;
+        let end_off = file_len.saturating_sub(tail_len as u64);
+        offsets[n_off] = Some(end_off);
+        n_off += 1;
+        if let Some(m_end) = last_match_end {
+            if m_end != end_off && m_end.saturating_add(tail_len as u64) <= file_len {
+                offsets[n_off] = Some(m_end);
+                n_off += 1;
+            }
+        }
+
+        for off in offsets.into_iter().take(n_off).flatten() {
+            if canonical_file_idx == Some(target.file_idx)
+                && off == (target.local_idx as u64) * (slice_size as u64)
+            {
+                // Phase 1 already checked this exact canonical offset for this file.
+                continue;
+            }
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(NzbError::Cancelled);
+            }
+            let csum = if let Some(&cached) = computed_cache.get(&(off, tail_len)) {
+                cached
+            } else {
+                let f = match file.as_mut() {
+                    Some(f) => f,
+                    None => {
+                        file = Some(File::open(path)?);
+                        file.as_mut().unwrap()
+                    }
+                };
+                if tail_buf.len() < tail_len {
+                    tail_buf.resize(tail_len, 0);
+                }
+                f.seek(SeekFrom::Start(off))?;
+                f.read_exact(&mut tail_buf[..tail_len])?;
+                *disk_reread_bytes += tail_len as u64;
+                let c = compute_slice_checksum(&tail_buf[..tail_len], slice_size);
+                computed_cache.insert((off, tail_len), c);
+                c
+            };
+            if csum == target.expected && still_damaged.remove(&(target.file_idx, target.local_idx))
+            {
+                hits.push(SlidingScanHit {
+                    file_idx: target.file_idx,
+                    local_idx: target.local_idx,
+                    source_path: path.to_path_buf(),
+                    byte_offset: off,
+                    byte_len: tail_len,
+                });
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Verify all recovery files in a PAR2 set with optional cooperative cancellation.
 pub fn verify_par2_set_cancellable(
     set: &Par2Set,
@@ -2967,13 +3481,19 @@ pub fn verify_par2_set_cancellable(
     if set.slice_size == 0 {
         return Err(NzbError::Par2("PAR2 set missing Main packet / slice_size".into()));
     }
+    const MAX_PHASE1_DAMAGED_CACHE_BYTES: usize = 4 * 1024 * 1024;
+
     let slice_size = set.slice_size as usize;
     let mut total_slices = 0usize;
     let mut valid_slices = 0usize;
     let mut missing_or_damaged = 0usize;
     let mut disk_reread_bytes = 0u64;
     let mut file_statuses = Vec::new();
+    let mut file_meta: Vec<([u8; 16], PathBuf, u64)> = Vec::new();
+    let mut phase1_damaged_cache: HashMap<(usize, usize), Vec<u8>> = HashMap::new();
+    let mut phase1_cache_bytes = 0usize;
 
+    // Phase 1: Zero-overhead canonical path + StreamingPar2Verifier verification.
     for fid in &set.recovery_file_ids {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return Err(NzbError::Cancelled);
@@ -2981,13 +3501,15 @@ pub fn verify_par2_set_cancellable(
         let Some(desc) = set.files.get(fid) else {
             continue;
         };
+        let fpath = safe_par2_target_path(work_dir, &desc.filename)?;
+        let f_idx = file_statuses.len();
         let expected = set.checksums.get(fid);
         let num_slices = desc.length.div_ceil(set.slice_size) as usize;
         total_slices += num_slices;
 
-        let fpath = work_dir.join(&desc.filename);
         if !fpath.exists() {
             missing_or_damaged += num_slices;
+            file_meta.push((*fid, fpath, 0));
             file_statuses.push(Par2FileVerifyStatus {
                 filename: desc.filename.clone(),
                 present: false,
@@ -2995,6 +3517,9 @@ pub fn verify_par2_set_cancellable(
                 valid_slices: 0,
                 damaged_slices: (0..num_slices).collect(),
                 verified_without_reread: false,
+                matched_source_path: None,
+                relocated_slices: BTreeMap::new(),
+                needs_reconstruction: false,
             });
             continue;
         }
@@ -3017,6 +3542,7 @@ pub fn verify_par2_set_cancellable(
                     }
                     valid_slices += ok_cnt;
                     missing_or_damaged += damaged.len();
+                    file_meta.push((*fid, fpath, meta_len));
                     file_statuses.push(Par2FileVerifyStatus {
                         filename: desc.filename.clone(),
                         present: true,
@@ -3024,6 +3550,9 @@ pub fn verify_par2_set_cancellable(
                         valid_slices: ok_cnt,
                         damaged_slices: damaged,
                         verified_without_reread: true,
+                        matched_source_path: None,
+                        relocated_slices: BTreeMap::new(),
+                        needs_reconstruction: false,
                     });
                     continue;
                 }
@@ -3078,6 +3607,13 @@ pub fn verify_par2_set_cancellable(
                             ok_cnt += 1;
                         } else {
                             damaged.push(sidx + i);
+                            if phase1_cache_bytes + slice_size <= MAX_PHASE1_DAMAGED_CACHE_BYTES {
+                                phase1_damaged_cache.insert(
+                                    (f_idx, sidx + i),
+                                    buf[i * slice_size..(i + 1) * slice_size].to_vec(),
+                                );
+                                phase1_cache_bytes += slice_size;
+                            }
                         }
                     }
                     next_slice += 3;
@@ -3105,6 +3641,10 @@ pub fn verify_par2_set_cancellable(
                         ok_cnt += 1;
                     } else {
                         damaged.push(sidx);
+                        if phase1_cache_bytes + want_len <= MAX_PHASE1_DAMAGED_CACHE_BYTES {
+                            phase1_damaged_cache.insert((f_idx, sidx), buf[..want_len].to_vec());
+                            phase1_cache_bytes += want_len;
+                        }
                     }
                 } else {
                     damaged.push(sidx);
@@ -3137,6 +3677,7 @@ pub fn verify_par2_set_cancellable(
         disk_reread_bytes += file_reread_bytes;
         valid_slices += ok_cnt;
         missing_or_damaged += damaged.len();
+        file_meta.push((*fid, fpath, file_len));
         file_statuses.push(Par2FileVerifyStatus {
             filename: desc.filename.clone(),
             present: true,
@@ -3144,11 +3685,479 @@ pub fn verify_par2_set_cancellable(
             valid_slices: ok_cnt,
             damaged_slices: damaged,
             verified_without_reread: file_reread_bytes == 0,
+            matched_source_path: None,
+            relocated_slices: BTreeMap::new(),
+            needs_reconstruction: false,
         });
     }
 
     let available_recovery_slices = set.recovery_slices.len();
-    let needs_repair = missing_or_damaged > 0;
+
+    // Fast path: all slices verified intact at canonical paths -> zero extra directory scans or reads!
+    if missing_or_damaged == 0 {
+        return Ok(Par2VerifyReport {
+            set_id: set.set_id_hex(),
+            total_slices,
+            valid_slices,
+            missing_or_damaged_slices: 0,
+            available_recovery_slices,
+            repairable: true,
+            needs_repair: false,
+            disk_reread_bytes,
+            files: file_statuses,
+        });
+    }
+
+    // Phase 2: Cross-file rename discovery (`hash_16k`) + O(1) Rolling CRC32 sliding-window scan.
+    let canonical_names: std::collections::HashSet<&str> = set
+        .recovery_file_ids
+        .iter()
+        .filter_map(|fid| set.files.get(fid).map(|d| d.filename.as_str()))
+        .collect();
+    let extra_files = enumerate_extra_files(work_dir, &canonical_names);
+    let mut claimed_extra = vec![false; extra_files.len()];
+    let mut extra_last_match_end: Vec<Option<u64>> = vec![None; extra_files.len()];
+
+    // Step 2a: Fast `hash_16k` rename match for missing canonical target files.
+    let has_missing_file = file_statuses.iter().any(|st| !st.present);
+    if has_missing_file && !extra_files.is_empty() {
+        let mut extra_hashes: Vec<Option<[u8; 16]>> = vec![None; extra_files.len()];
+        let mut scratch_buf: Vec<u8> = Vec::new();
+
+        for (e_idx, (epath, _)) in extra_files.iter().enumerate() {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(NzbError::Cancelled);
+            }
+            if let Ok((h16k, _, read_b)) = compute_file_hash_16k(epath) {
+                disk_reread_bytes += read_b;
+                extra_hashes[e_idx] = Some(h16k);
+            }
+        }
+
+        for f_idx in 0..file_statuses.len() {
+            if file_statuses[f_idx].present {
+                continue;
+            }
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(NzbError::Cancelled);
+            }
+            let fid = file_meta[f_idx].0;
+            let Some(desc) = set.files.get(&fid) else {
+                continue;
+            };
+            let num_slices = file_statuses[f_idx].total_slices;
+
+            // Prefer an unclaimed extra file matching both `hash_16k` and exact length.
+            let candidate_idx = extra_files
+                .iter()
+                .enumerate()
+                .find(|&(i, &(_, elen))| {
+                    !claimed_extra[i]
+                        && extra_hashes[i] == Some(desc.hash_16k)
+                        && elen == desc.length
+                })
+                .or_else(|| {
+                    extra_files
+                        .iter()
+                        .enumerate()
+                        .find(|&(i, _)| !claimed_extra[i] && extra_hashes[i] == Some(desc.hash_16k))
+                })
+                .map(|(i, _)| i);
+
+            let Some(e_idx) = candidate_idx else {
+                continue;
+            };
+            let (ref extra_path, extra_len) = extra_files[e_idx];
+
+            if let Some(csums) = set.checksums.get(&fid) {
+                let Ok(mut ef) = File::open(extra_path) else {
+                    continue;
+                };
+                if scratch_buf.len() < slice_size {
+                    scratch_buf.resize(slice_size, 0);
+                }
+                let mut matched_slices = Vec::new();
+                for (sidx, expected_csum) in csums.iter().enumerate().take(num_slices) {
+                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        return Err(NzbError::Cancelled);
+                    }
+                    let offset = (sidx as u64) * set.slice_size;
+                    let want_len = ((desc.length - offset).min(set.slice_size)) as usize;
+                    if offset >= extra_len || (extra_len - offset) < (want_len as u64) {
+                        continue;
+                    }
+                    if ef.seek(SeekFrom::Start(offset)).is_err()
+                        || ef.read_exact(&mut scratch_buf[..want_len]).is_err()
+                    {
+                        continue;
+                    }
+                    disk_reread_bytes += want_len as u64;
+                    if compute_slice_checksum(&scratch_buf[..want_len], slice_size)
+                        == *expected_csum
+                    {
+                        matched_slices.push((sidx, offset, want_len));
+                    }
+                }
+                if !matched_slices.is_empty() {
+                    let st = &mut file_statuses[f_idx];
+                    let mut matched_set = std::collections::HashSet::with_capacity(matched_slices.len());
+                    for &(sidx, offset, want_len) in &matched_slices {
+                        st.relocated_slices.insert(
+                            sidx,
+                            Par2SliceLocation {
+                                source_path: extra_path.clone(),
+                                byte_offset: offset,
+                                byte_len: want_len,
+                            },
+                        );
+                        matched_set.insert(sidx);
+                        extra_last_match_end[e_idx] = Some(offset + want_len as u64);
+                    }
+                    let before_dmg = st.damaged_slices.len();
+                    st.damaged_slices.retain(|s| !matched_set.contains(s));
+                    let recovered = before_dmg - st.damaged_slices.len();
+                    st.valid_slices += recovered;
+                    valid_slices += recovered;
+                    missing_or_damaged = missing_or_damaged.saturating_sub(recovered);
+                    st.matched_source_path = Some(extra_path.clone());
+                    st.needs_reconstruction = true;
+                    if st.damaged_slices.is_empty() && extra_len == desc.length {
+                        claimed_extra[e_idx] = true;
+                    }
+                }
+            } else if extra_len == desc.length {
+                let (ok, read_b) =
+                    verify_file_md5_streaming(extra_path, desc.length, &desc.hash_full)?;
+                disk_reread_bytes += read_b;
+                if ok {
+                    let st = &mut file_statuses[f_idx];
+                    for sidx in 0..num_slices {
+                        let offset = (sidx as u64) * set.slice_size;
+                        let want_len = ((desc.length - offset).min(set.slice_size)) as usize;
+                        st.relocated_slices.insert(
+                            sidx,
+                            Par2SliceLocation {
+                                source_path: extra_path.clone(),
+                                byte_offset: offset,
+                                byte_len: want_len,
+                            },
+                        );
+                    }
+                    let recovered = st.damaged_slices.len();
+                    st.damaged_slices.clear();
+                    st.valid_slices += recovered;
+                    valid_slices += recovered;
+                    missing_or_damaged = missing_or_damaged.saturating_sub(recovered);
+                    st.matched_source_path = Some(extra_path.clone());
+                    st.needs_reconstruction = true;
+                    claimed_extra[e_idx] = true;
+                }
+            }
+        }
+    }
+
+    // Step 2b: O(1) Rolling CRC32 sliding-window byte scan for shifted or unindexed slices.
+    if missing_or_damaged > 0 && slice_size >= 4 {
+        let mut full_crc_map: FullSliceCrcMap = HashMap::new();
+        let mut tail_targets: Vec<TailSliceTarget> = Vec::new();
+        let mut still_damaged: std::collections::HashSet<(usize, usize)> =
+            std::collections::HashSet::new();
+
+        for f_idx in 0..file_statuses.len() {
+            let fid = file_meta[f_idx].0;
+            let Some(desc) = set.files.get(&fid) else {
+                continue;
+            };
+            let Some(csums) = set.checksums.get(&fid) else {
+                continue;
+            };
+            for &sidx in &file_statuses[f_idx].damaged_slices {
+                if sidx >= csums.len() {
+                    continue;
+                }
+                let offset = (sidx as u64) * set.slice_size;
+                let expected_len = ((desc.length - offset).min(set.slice_size)) as usize;
+                if expected_len == slice_size {
+                    full_crc_map.entry(csums[sidx].crc32).or_default().push((
+                        f_idx,
+                        sidx,
+                        csums[sidx].md5,
+                    ));
+                    still_damaged.insert((f_idx, sidx));
+                } else if expected_len > 0 {
+                    tail_targets.push(TailSliceTarget {
+                        file_idx: f_idx,
+                        local_idx: sidx,
+                        byte_len: expected_len,
+                        expected: csums[sidx],
+                    });
+                    still_damaged.insert((f_idx, sidx));
+                }
+            }
+        }
+
+        if !full_crc_map.is_empty() || !tail_targets.is_empty() {
+            let mut roller = if !full_crc_map.is_empty() {
+                Some(RollingCrc32::new(slice_size))
+            } else {
+                None
+            };
+            let mut scan_buf: Vec<u8> = Vec::new();
+            let mut hits: Vec<SlidingScanHit> = Vec::new();
+
+            // 1. Scan damaged or wrong-length canonical target files across their non-valid intervals.
+            for f_idx in 0..file_statuses.len() {
+                if still_damaged.is_empty() {
+                    break;
+                }
+                if !file_statuses[f_idx].present {
+                    continue;
+                }
+                let (fid, ref canonical_path, on_disk_len) = file_meta[f_idx];
+                let Some(desc) = set.files.get(&fid) else {
+                    continue;
+                };
+                if file_statuses[f_idx].damaged_slices.is_empty() && on_disk_len == desc.length {
+                    continue;
+                }
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    return Err(NzbError::Cancelled);
+                }
+
+                let num_slices = file_statuses[f_idx].total_slices;
+                let mut intervals: Vec<DamagedByteInterval> = Vec::new();
+                if !file_statuses[f_idx].damaged_slices.is_empty() {
+                    let mut sorted_dmg = file_statuses[f_idx].damaged_slices.clone();
+                    sorted_dmg.sort_unstable();
+                    sorted_dmg.dedup();
+                    let mut run_start = sorted_dmg[0];
+                    let mut run_prev = sorted_dmg[0];
+                    for &s in &sorted_dmg[1..] {
+                        if s == run_prev + 1 {
+                            run_prev = s;
+                        } else {
+                            let b_start = (run_start as u64) * set.slice_size;
+                            let b_end = (((run_prev + 1) as u64) * set.slice_size).min(on_disk_len);
+                            if b_end > b_start {
+                                intervals.push(DamagedByteInterval {
+                                    start: b_start,
+                                    end: b_end,
+                                    slice_run: Some((run_start, run_prev + 1)),
+                                });
+                            }
+                            run_start = s;
+                            run_prev = s;
+                        }
+                    }
+                    let b_start = (run_start as u64) * set.slice_size;
+                    let b_end = if run_prev + 1 == num_slices {
+                        on_disk_len
+                    } else {
+                        (((run_prev + 1) as u64) * set.slice_size).min(on_disk_len)
+                    };
+                    if b_end > b_start {
+                        let slice_run = if b_end <= desc.length {
+                            Some((run_start, run_prev + 1))
+                        } else {
+                            None
+                        };
+                        intervals.push(DamagedByteInterval {
+                            start: b_start,
+                            end: b_end,
+                            slice_run,
+                        });
+                    }
+                } else if on_disk_len > desc.length {
+                    intervals.push(DamagedByteInterval {
+                        start: desc.length,
+                        end: on_disk_len,
+                        slice_run: None,
+                    });
+                }
+
+                let mut last_match_end: Option<u64> = None;
+                if let Some(r) = roller.as_mut() {
+                    let mut ctx = SlidingScanContext {
+                        slice_size,
+                        full_crc_map: &full_crc_map,
+                        still_damaged: &mut still_damaged,
+                        hits: &mut hits,
+                        cancel,
+                    };
+                    for interval in intervals {
+                        let DamagedByteInterval {
+                            start: b_start,
+                            end: b_end,
+                            slice_run,
+                        } = interval;
+                        if ctx.still_damaged.is_empty() {
+                            break;
+                        }
+                        let range_len = b_end - b_start;
+                        if range_len < slice_size as u64 {
+                            continue;
+                        }
+                        // A single-slice exact canonical interval `[s*S..(s+1)*S)` was already
+                        // verified for `(f_idx, s)` in Phase 1; skip if no other full target exists.
+                        if let Some((rs, re)) = slice_run {
+                            if re == rs + 1
+                                && range_len == slice_size as u64
+                                && !ctx
+                                    .still_damaged
+                                    .iter()
+                                    .any(|&(tf, ts)| (tf, ts) != (f_idx, rs))
+                            {
+                                continue;
+                            }
+                            // Reuse Phase 1 cached bytes when the whole interval is already in memory.
+                            let all_cached = (rs..re)
+                                .all(|s| phase1_damaged_cache.contains_key(&(f_idx, s)));
+                            if all_cached {
+                                let cached_total: usize = (rs..re)
+                                    .map(|s| phase1_damaged_cache[&(f_idx, s)].len())
+                                    .sum();
+                                if cached_total as u64 == range_len {
+                                    let mut mem_buf = Vec::with_capacity(cached_total);
+                                    for s in rs..re {
+                                        mem_buf.extend_from_slice(&phase1_damaged_cache[&(f_idx, s)]);
+                                    }
+                                    scan_buffer_sliding_window(
+                                        &mem_buf,
+                                        b_start,
+                                        canonical_path,
+                                        r,
+                                        &mut ctx,
+                                        &mut last_match_end,
+                                    )?;
+                                    continue;
+                                }
+                            }
+                        }
+                        scan_file_range_sliding_window(
+                            canonical_path,
+                            b_start,
+                            b_end,
+                            &mut scan_buf,
+                            r,
+                            &mut ctx,
+                            &mut disk_reread_bytes,
+                            &mut last_match_end,
+                        )?;
+                    }
+                }
+
+                check_tail_targets_in_file(
+                    canonical_path,
+                    on_disk_len,
+                    Some(f_idx),
+                    slice_size,
+                    &tail_targets,
+                    last_match_end,
+                    &mut still_damaged,
+                    &mut hits,
+                    &mut disk_reread_bytes,
+                    cancel,
+                )?;
+            }
+
+            // 2. Scan every non-fully-claimed extra file in `work_dir`.
+            for (e_idx, (extra_path, extra_len)) in extra_files.iter().enumerate() {
+                if still_damaged.is_empty() {
+                    break;
+                }
+                if claimed_extra[e_idx] || *extra_len == 0 {
+                    continue;
+                }
+                let mut last_match_end = extra_last_match_end[e_idx];
+                if let Some(r) = roller.as_mut() {
+                    let mut ctx = SlidingScanContext {
+                        slice_size,
+                        full_crc_map: &full_crc_map,
+                        still_damaged: &mut still_damaged,
+                        hits: &mut hits,
+                        cancel,
+                    };
+                    scan_file_range_sliding_window(
+                        extra_path,
+                        0,
+                        *extra_len,
+                        &mut scan_buf,
+                        r,
+                        &mut ctx,
+                        &mut disk_reread_bytes,
+                        &mut last_match_end,
+                    )?;
+                }
+
+                check_tail_targets_in_file(
+                    extra_path,
+                    *extra_len,
+                    None,
+                    slice_size,
+                    &tail_targets,
+                    last_match_end,
+                    &mut still_damaged,
+                    &mut hits,
+                    &mut disk_reread_bytes,
+                    cancel,
+                )?;
+            }
+
+            // Apply all discovered relocated/shifted slices back into `file_statuses`.
+            if !hits.is_empty() {
+                let mut recovered_by_file: HashMap<usize, std::collections::HashSet<usize>> =
+                    HashMap::new();
+                for hit in hits {
+                    let (fid, ref canonical_path, on_disk_len) = file_meta[hit.file_idx];
+                    let desc_len = set.files.get(&fid).map(|d| d.length).unwrap_or(0);
+                    let canonical_off = (hit.local_idx as u64) * set.slice_size;
+                    let st = &mut file_statuses[hit.file_idx];
+
+                    let is_relocated = hit.source_path != *canonical_path
+                        || hit.byte_offset != canonical_off
+                        || !st.present
+                        || on_disk_len != desc_len
+                        || !st.damaged_slices.is_empty();
+                    if is_relocated {
+                        st.relocated_slices.insert(
+                            hit.local_idx,
+                            Par2SliceLocation {
+                                source_path: hit.source_path.clone(),
+                                byte_offset: hit.byte_offset,
+                                byte_len: hit.byte_len,
+                            },
+                        );
+                        st.needs_reconstruction = true;
+                    }
+                    if st.matched_source_path.is_none() && hit.source_path != *canonical_path {
+                        st.matched_source_path = Some(hit.source_path);
+                    }
+                    recovered_by_file
+                        .entry(hit.file_idx)
+                        .or_default()
+                        .insert(hit.local_idx);
+                }
+
+                for (f_idx, rec_set) in recovered_by_file {
+                    let st = &mut file_statuses[f_idx];
+                    let before_dmg = st.damaged_slices.len();
+                    st.damaged_slices.retain(|s| !rec_set.contains(s));
+                    let recovered = before_dmg - st.damaged_slices.len();
+                    st.valid_slices += recovered;
+                    valid_slices += recovered;
+                    missing_or_damaged = missing_or_damaged.saturating_sub(recovered);
+                }
+            }
+        }
+    }
+
+    for st in &mut file_statuses {
+        st.damaged_slices.sort_unstable();
+        st.damaged_slices.dedup();
+    }
+
+    let needs_repair =
+        missing_or_damaged > 0 || file_statuses.iter().any(|f| f.needs_reconstruction);
     let repairable = !needs_repair || available_recovery_slices >= missing_or_damaged;
 
     Ok(Par2VerifyReport {
@@ -3233,6 +4242,13 @@ pub fn repair_par2_set_cancellable(
     max_memory_mb: usize,
     cancel: Option<&AtomicBool>,
 ) -> Result<Par2RepairReport> {
+    let mut canonical_paths: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    for fid in &set.recovery_file_ids {
+        if let Some(desc) = set.files.get(fid) {
+            canonical_paths.insert(safe_par2_target_path(work_dir, &desc.filename)?);
+        }
+    }
+
     if !verify.needs_repair {
         return Ok(Par2RepairReport {
             set_id: set.set_id_hex(),
@@ -3270,6 +4286,8 @@ pub fn repair_par2_set_cancellable(
         file_len: u64,
         local_idx: usize,
         valid: bool,
+        source_path: PathBuf,
+        source_offset: u64,
     }
     let mut global_slices = Vec::new();
     let status_map: HashMap<&str, &Par2FileVerifyStatus> = verify
@@ -3278,28 +4296,55 @@ pub fn repair_par2_set_cancellable(
         .map(|f| (f.filename.as_str(), f))
         .collect();
 
+    let mut reconstruct_files: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut consumed_extra_sources: std::collections::BTreeSet<PathBuf> =
+        std::collections::BTreeSet::new();
+
+    for st in &verify.files {
+        if let Some(ref p) = st.matched_source_path {
+            if !canonical_paths.contains(p) {
+                consumed_extra_sources.insert(p.clone());
+            }
+        }
+        for loc in st.relocated_slices.values() {
+            if !canonical_paths.contains(&loc.source_path) {
+                consumed_extra_sources.insert(loc.source_path.clone());
+            }
+        }
+    }
+
     for fid in &set.recovery_file_ids {
         let Some(desc) = set.files.get(fid) else {
             continue;
         };
+        let canonical_path = safe_par2_target_path(work_dir, &desc.filename)?;
         let num_slices = desc.length.div_ceil(set.slice_size) as usize;
-        let damaged_set: std::collections::HashSet<usize> = status_map
-            .get(desc.filename.as_str())
+        let st_opt = status_map.get(desc.filename.as_str()).copied();
+        if st_opt.is_some_and(|st| st.needs_reconstruction || !st.present) {
+            reconstruct_files.insert(desc.filename.clone());
+        }
+        let damaged_set: std::collections::HashSet<usize> = st_opt
             .map(|st| st.damaged_slices.iter().copied().collect())
             .unwrap_or_default();
         for lidx in 0..num_slices {
+            let (source_path, source_offset) = if let Some(loc) =
+                st_opt.and_then(|st| st.relocated_slices.get(&lidx))
+            {
+                (loc.source_path.clone(), loc.byte_offset)
+            } else {
+                (canonical_path.clone(), (lidx as u64) * set.slice_size)
+            };
             global_slices.push(GlobalSlice {
                 file_id: *fid,
                 filename: desc.filename.clone(),
                 file_len: desc.length,
                 local_idx: lidx,
                 valid: !damaged_set.contains(&lidx),
+                source_path,
+                source_offset,
             });
         }
     }
-
-    let total_input = global_slices.len();
-    let constants = input_slice_constants(total_input);
 
     let missing_indices: Vec<usize> = global_slices
         .iter()
@@ -3308,6 +4353,107 @@ pub fn repair_par2_set_cancellable(
         .map(|(i, _)| i)
         .collect();
     let m = missing_indices.len();
+
+    // Pure rename / byte-shift reconstruction path (0 recovery slices needed).
+    if m == 0 {
+        let mut temp_guard = TempFileGuard::new();
+        let mut open_ro_files: HashMap<PathBuf, File> = HashMap::new();
+        let mut pending_renames: Vec<(PathBuf, PathBuf, String)> = Vec::new();
+        let mut copy_buf = vec![0u8; 256 * 1024];
+        let mut disk_read_bytes = 0u64;
+
+        for fid in &set.recovery_file_ids {
+            let Some(desc) = set.files.get(fid) else {
+                continue;
+            };
+            if !reconstruct_files.contains(&desc.filename) {
+                continue;
+            }
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(NzbError::Cancelled);
+            }
+            let target_path = safe_par2_target_path(work_dir, &desc.filename)?;
+            let tmp_path = par2_temp_path(work_dir, &desc.filename);
+            temp_guard.track(tmp_path.clone());
+
+            let mut tmp_file = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(&tmp_path)?;
+            let mut full_md5 = Md5::new();
+
+            for gs in global_slices.iter().filter(|g| g.file_id == *fid) {
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    return Err(NzbError::Cancelled);
+                }
+                let canonical_off = (gs.local_idx as u64) * set.slice_size;
+                let want_len = gs
+                    .file_len
+                    .saturating_sub(canonical_off)
+                    .min(set.slice_size) as usize;
+                let src_file = match open_ro_files.get_mut(&gs.source_path) {
+                    Some(f) => f,
+                    None => {
+                        let f = File::open(&gs.source_path)?;
+                        open_ro_files.insert(gs.source_path.clone(), f);
+                        open_ro_files.get_mut(&gs.source_path).unwrap()
+                    }
+                };
+                src_file.seek(SeekFrom::Start(gs.source_offset))?;
+                tmp_file.seek(SeekFrom::Start(canonical_off))?;
+                let mut rem = want_len;
+                while rem > 0 {
+                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        return Err(NzbError::Cancelled);
+                    }
+                    let chunk = rem.min(copy_buf.len());
+                    src_file.read_exact(&mut copy_buf[..chunk])?;
+                    tmp_file.write_all(&copy_buf[..chunk])?;
+                    full_md5.update(&copy_buf[..chunk]);
+                    disk_read_bytes += chunk as u64;
+                    rem -= chunk;
+                }
+            }
+
+            tmp_file.set_len(desc.length)?;
+            tmp_file.sync_data()?;
+            drop(tmp_file);
+
+            let actual_full: [u8; 16] = full_md5.finalize().into();
+            if actual_full != desc.hash_full {
+                return Err(NzbError::Par2(
+                    "Post-repair MD5 verification failed".into(),
+                ));
+            }
+            pending_renames.push((tmp_path, target_path, desc.filename.clone()));
+        }
+
+        drop(open_ro_files);
+        temp_guard.defuse();
+        let mut repaired_files = Vec::with_capacity(pending_renames.len());
+        for (tmp_path, target_path, filename) in pending_renames {
+            std::fs::rename(&tmp_path, &target_path)?;
+            repaired_files.push(filename);
+        }
+        repaired_files.sort();
+        for extra in &consumed_extra_sources {
+            let _ = std::fs::remove_file(extra);
+        }
+
+        return Ok(Par2RepairReport {
+            set_id: set.set_id_hex(),
+            repaired_slices: 0,
+            repaired_files,
+            in_place,
+            verified_after_repair: true,
+            disk_read_bytes,
+        });
+    }
+
+    let total_input = global_slices.len();
+    let constants = input_slice_constants(total_input);
 
     let chosen_recovery: Vec<(u32, &Par2RecoverySliceData)> = set
         .recovery_slices
@@ -3396,7 +4542,8 @@ pub fn repair_par2_set_cancellable(
 
     let mut repaired_files_set = std::collections::BTreeSet::new();
     let mut rw_files: HashMap<String, File> = HashMap::new();
-    let mut open_ro_files: HashMap<String, File> = HashMap::new();
+    let mut open_ro_files: HashMap<PathBuf, File> = HashMap::new();
+    let mut temp_guard = TempFileGuard::new();
     let mut disk_read_bytes = 0u64;
 
     // Accumulate exact PAR2 slice checksums (MD5 + CRC32) for every reconstructed slice in memory
@@ -3990,12 +5137,12 @@ pub fn repair_par2_set_cancellable(
                             break;
                         }
                         let gs = &global_slices[gidx];
-                        let file = match open_ro_files.get_mut(&gs.filename) {
+                        let file = match open_ro_files.get_mut(&gs.source_path) {
                             Some(f) => f,
-                            None => match File::open(work_dir.join(&gs.filename)) {
+                            None => match File::open(&gs.source_path) {
                                 Ok(f) => {
-                                    open_ro_files.insert(gs.filename.clone(), f);
-                                    open_ro_files.get_mut(&gs.filename).unwrap()
+                                    open_ro_files.insert(gs.source_path.clone(), f);
+                                    open_ro_files.get_mut(&gs.source_path).unwrap()
                                 }
                                 Err(e) => {
                                     fill_err = Some(e.into());
@@ -4003,12 +5150,17 @@ pub fn repair_par2_set_cancellable(
                                 }
                             },
                         };
-                        let base_off = (gs.local_idx as u64) * set.slice_size + (stripe_off as u64);
+                        let canonical_slice_start = (gs.local_idx as u64) * set.slice_size;
+                        let slice_data_len = gs
+                            .file_len
+                            .saturating_sub(canonical_slice_start)
+                            .min(set.slice_size) as usize;
                         let buf = &mut guard.bufs[slot][..stripe_len];
-                        if base_off < gs.file_len {
-                            let read_len = ((gs.file_len - base_off).min(stripe_len as u64)) as usize;
+                        if stripe_off < slice_data_len {
+                            let read_len = (slice_data_len - stripe_off).min(stripe_len);
+                            let read_off = gs.source_offset + (stripe_off as u64);
                             if let Err(e) = file
-                                .seek(SeekFrom::Start(base_off))
+                                .seek(SeekFrom::Start(read_off))
                                 .and_then(|_| file.read_exact(&mut buf[..read_len]))
                             {
                                 fill_err = Some(e.into());
@@ -4127,19 +5279,30 @@ pub fn repair_par2_set_cancellable(
         for (c, &gidx) in missing_indices.iter().enumerate() {
             let gs = &global_slices[gidx];
 
-            let fpath = work_dir.join(&gs.filename);
             let file = match rw_files.get_mut(&gs.filename) {
                 Some(f) => f,
                 None => {
-                    let f = if in_place && fpath.exists() {
-                        OpenOptions::new().read(true).write(true).open(&fpath)?
-                    } else {
+                    let f = if reconstruct_files.contains(&gs.filename) {
+                        let tmp_path = par2_temp_path(work_dir, &gs.filename);
+                        temp_guard.track(tmp_path.clone());
                         OpenOptions::new()
                             .create(true)
-                            .truncate(false)
+                            .truncate(true)
                             .read(true)
                             .write(true)
-                            .open(&fpath)?
+                            .open(&tmp_path)?
+                    } else {
+                        let fpath = safe_par2_target_path(work_dir, &gs.filename)?;
+                        if in_place && fpath.exists() {
+                            OpenOptions::new().read(true).write(true).open(&fpath)?
+                        } else {
+                            OpenOptions::new()
+                                .create(true)
+                                .truncate(false)
+                                .read(true)
+                                .write(true)
+                                .open(&fpath)?
+                        }
                     };
                     rw_files.insert(gs.filename.clone(), f);
                     rw_files.get_mut(&gs.filename).unwrap()
@@ -4170,6 +5333,70 @@ pub fn repair_par2_set_cancellable(
     #[cfg(unix)]
     drop(rec_files);
     drop(slot_pair);
+
+    // For files requiring atomic reconstruction (renamed, missing, or byte-shifted), copy all
+    // their valid slices from `(source_path, source_offset)` into the sibling staging temp file.
+    if !reconstruct_files.is_empty() {
+        let mut copy_buf = vec![0u8; 256 * 1024];
+        for fid in &set.recovery_file_ids {
+            let Some(desc) = set.files.get(fid) else {
+                continue;
+            };
+            if !reconstruct_files.contains(&desc.filename) {
+                continue;
+            }
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(NzbError::Cancelled);
+            }
+            let dst_file = match rw_files.get_mut(&desc.filename) {
+                Some(f) => f,
+                None => {
+                    let tmp_path = par2_temp_path(work_dir, &desc.filename);
+                    temp_guard.track(tmp_path.clone());
+                    let f = OpenOptions::new()
+                        .create(true)
+                        .truncate(true)
+                        .read(true)
+                        .write(true)
+                        .open(&tmp_path)?;
+                    rw_files.insert(desc.filename.clone(), f);
+                    rw_files.get_mut(&desc.filename).unwrap()
+                }
+            };
+            for gs in global_slices.iter().filter(|g| g.file_id == *fid && g.valid) {
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    return Err(NzbError::Cancelled);
+                }
+                let canonical_off = (gs.local_idx as u64) * set.slice_size;
+                let want_len = gs
+                    .file_len
+                    .saturating_sub(canonical_off)
+                    .min(set.slice_size) as usize;
+                let src_file = match open_ro_files.get_mut(&gs.source_path) {
+                    Some(f) => f,
+                    None => {
+                        let f = File::open(&gs.source_path)?;
+                        open_ro_files.insert(gs.source_path.clone(), f);
+                        open_ro_files.get_mut(&gs.source_path).unwrap()
+                    }
+                };
+                src_file.seek(SeekFrom::Start(gs.source_offset))?;
+                dst_file.seek(SeekFrom::Start(canonical_off))?;
+                let mut rem = want_len;
+                while rem > 0 {
+                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        return Err(NzbError::Cancelled);
+                    }
+                    let chunk = rem.min(copy_buf.len());
+                    src_file.read_exact(&mut copy_buf[..chunk])?;
+                    dst_file.write_all(&copy_buf[..chunk])?;
+                    disk_read_bytes += chunk as u64;
+                    rem -= chunk;
+                }
+            }
+            repaired_files_set.insert(desc.filename.clone());
+        }
+    }
     drop(open_ro_files);
 
     // Ensure exact target lengths & flush
@@ -4185,7 +5412,8 @@ pub fn repair_par2_set_cancellable(
 
     // Post-repair verification:
     // 1. Verify every reconstructed slice's in-memory MD5 + CRC32 against IFSC checksums (0 extra reads!).
-    // 2. For any file lacking complete IFSC checksums, fall back to bounded 256 KiB streaming MD5.
+    // 2. For reconstructed staging temp files or files lacking complete IFSC checksums, verify
+    //    length + bounded 256 KiB streaming MD5 BEFORE atomically renaming onto canonical paths.
     let mut verified_after = true;
     let md5s = md5_groups.into_iter().flat_map(RepairMd5::finish);
     for (c, (md5, crc_h)) in md5s.zip(crc_hashers).enumerate() {
@@ -4207,8 +5435,13 @@ pub fn repair_par2_set_cancellable(
     if verified_after {
         for fid in &set.recovery_file_ids {
             if let Some(desc) = set.files.get(fid) {
-                let fpath = work_dir.join(&desc.filename);
-                if !fpath.exists() {
+                let is_reconstructed = reconstruct_files.contains(&desc.filename);
+                let check_path = if is_reconstructed {
+                    par2_temp_path(work_dir, &desc.filename)
+                } else {
+                    safe_par2_target_path(work_dir, &desc.filename)?
+                };
+                if !check_path.exists() {
                     verified_after = false;
                     break;
                 }
@@ -4218,14 +5451,14 @@ pub fn repair_par2_set_cancellable(
                     .get(fid)
                     .map(|v| v.len() == num_slices)
                     .unwrap_or(false);
-                if has_full_ifsc {
-                    if std::fs::metadata(&fpath)?.len() != desc.length {
+                if has_full_ifsc && !is_reconstructed {
+                    if std::fs::metadata(&check_path)?.len() != desc.length {
                         verified_after = false;
                         break;
                     }
                 } else {
                     let (ok, read_bytes) =
-                        verify_file_md5_streaming(&fpath, desc.length, &desc.hash_full)?;
+                        verify_file_md5_streaming(&check_path, desc.length, &desc.hash_full)?;
                     disk_read_bytes += read_bytes;
                     if !ok {
                         verified_after = false;
@@ -4240,6 +5473,23 @@ pub fn repair_par2_set_cancellable(
         return Err(NzbError::Par2(
             "Post-repair MD5 verification failed".into(),
         ));
+    }
+
+    // Atomically move verified staging temp files onto their canonical target paths.
+    temp_guard.defuse();
+    for fid in &set.recovery_file_ids {
+        if let Some(desc) = set.files.get(fid) {
+            if reconstruct_files.contains(&desc.filename) {
+                let tmp_path = par2_temp_path(work_dir, &desc.filename);
+                let target_path = safe_par2_target_path(work_dir, &desc.filename)?;
+                std::fs::rename(&tmp_path, &target_path)?;
+            }
+        }
+    }
+
+    // Only after all target files are successfully written & verified, remove consumed extra files.
+    for extra in &consumed_extra_sources {
+        let _ = std::fs::remove_file(extra);
     }
 
     Ok(Par2RepairReport {
@@ -5590,5 +6840,353 @@ mod tests {
         let vrep_after = verify_par2_set(&set, dir.path(), None).unwrap();
         assert!(!vrep_after.needs_repair);
         assert_eq!(vrep_after.missing_or_damaged_slices, 0);
+    }
+
+    #[test]
+    fn test_rolling_crc32_matches_crc32fast_every_offset() {
+        let data: Vec<u8> = (0..12_345)
+            .map(|i| ((i * 131 + (i >> 3) * 17 + 29) & 0xFF) as u8)
+            .collect();
+
+        // Small, odd, power-of-two, and large window sizes
+        for &w in &[1usize, 4, 7, 13, 64, 255, 513, 4096, 8193] {
+            let mut roller = RollingCrc32::new(w);
+            roller.reset(&data[..w]);
+            assert_eq!(
+                roller.value(),
+                crc32fast::hash(&data[..w]),
+                "initial window mismatch for w={w}"
+            );
+            for i in 0..(data.len() - w) {
+                let got = roller.roll(data[i], data[i + w]);
+                let expected = crc32fast::hash(&data[i + 1..i + 1 + w]);
+                assert_eq!(
+                    got,
+                    expected,
+                    "rolling CRC32 mismatch for w={w} at offset {}",
+                    i + 1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_par2_recovers_obfuscated_renamed_file_with_zero_recovery_slices() {
+        let dir = tempdir().unwrap();
+        let f1 = dir.path().join("release_movie.mkv");
+        let f2 = dir.path().join("release_notes.nfo");
+        // > 16 KiB with partial tail slice, plus a small file < 16 KiB
+        let data1: Vec<u8> = (0..25_123)
+            .map(|i| ((i * 53 + (i >> 5) * 11 + 7) & 0xFF) as u8)
+            .collect();
+        let data2: Vec<u8> = (0..1_777)
+            .map(|i| ((i * 19 + 41) & 0xFF) as u8)
+            .collect();
+        std::fs::write(&f1, &data1).unwrap();
+        std::fs::write(&f2, &data2).unwrap();
+
+        // Generate index .par2 ONLY (0 recovery slices!)
+        let par2_paths =
+            create_par2_set(&[f1.clone(), f2.clone()], dir.path(), "obf_zero", 2048, &[])
+                .unwrap();
+        let sets = load_par2_files(&par2_paths).unwrap();
+        let set = sets.values().next().unwrap();
+        assert_eq!(set.recovery_slice_count(), 0);
+
+        // Obfuscate filenames on disk
+        let obf1 = dir.path().join("a9f4c2e1b8074d61.bin");
+        let obf2 = dir.path().join("7c11e2a0098410ff.dat");
+        std::fs::rename(&f1, &obf1).unwrap();
+        std::fs::rename(&f2, &obf2).unwrap();
+
+        let vrep = verify_par2_set(set, dir.path(), None).unwrap();
+        assert_eq!(vrep.missing_or_damaged_slices, 0);
+        assert_eq!(vrep.valid_slices, vrep.total_slices);
+        assert!(vrep.needs_repair);
+        assert!(vrep.repairable);
+        assert!(vrep.files.iter().all(|f| f.needs_reconstruction));
+        assert!(vrep.files.iter().all(|f| f.matched_source_path.is_some()));
+
+        let rrep = repair_par2_set(set, dir.path(), &vrep, true).unwrap();
+        assert_eq!(rrep.repaired_slices, 0);
+        assert!(rrep.verified_after_repair);
+        assert_eq!(std::fs::read(&f1).unwrap(), data1);
+        assert_eq!(std::fs::read(&f2).unwrap(), data2);
+        assert!(!obf1.exists(), "obfuscated source file should be removed");
+        assert!(!obf2.exists(), "obfuscated source file should be removed");
+
+        // Subsequent verify should be clean with 0 repair needed
+        let vrep_after = verify_par2_set(set, dir.path(), None).unwrap();
+        assert!(!vrep_after.needs_repair);
+        assert_eq!(vrep_after.missing_or_damaged_slices, 0);
+    }
+
+    #[test]
+    fn test_par2_recovers_renamed_and_damaged_file_with_rs_repair() {
+        let dir = tempdir().unwrap();
+        let f1 = dir.path().join("archive.r00");
+        let f2 = dir.path().join("archive.r01");
+        let slice_size = 2048u64;
+        // 12 full slices (24 KiB) + partial tail slice so `hash_16k` covers slices 0..8
+        // and every slice has distinct non-repeating content.
+        let data1: Vec<u8> = (0..(12 * slice_size as usize + 733))
+            .map(|i| {
+                ((i.wrapping_mul(71) ^ (i >> 8).wrapping_mul(37) ^ (i >> 12).wrapping_mul(19))
+                    & 0xFF) as u8
+            })
+            .collect();
+        let data2: Vec<u8> = (0..(4 * slice_size as usize))
+            .map(|i| ((i.wrapping_mul(29) ^ (i >> 9).wrapping_mul(53) ^ 17) & 0xFF) as u8)
+            .collect();
+        std::fs::write(&f1, &data1).unwrap();
+        std::fs::write(&f2, &data2).unwrap();
+
+        let par2_paths = create_par2_set(
+            &[f1.clone(), f2.clone()],
+            dir.path(),
+            "renamed_dmg",
+            slice_size,
+            &[(0, 2)],
+        )
+        .unwrap();
+        let sets = load_par2_files(&par2_paths).unwrap();
+        let set = sets.values().next().unwrap();
+
+        // Case A: Rename archive.r00 AND corrupt 2 slices beyond 16 KiB (slices 9 and 11)
+        // -> Step 2a `hash_16k` matches immediately, recovers 11 intact slices, RS repairs 2.
+        let mut damaged1 = data1.clone();
+        damaged1[9 * slice_size as usize + 100] ^= 0xFF;
+        damaged1[11 * slice_size as usize + 50] ^= 0xAA;
+        std::fs::remove_file(&f1).unwrap();
+        let obf1 = dir.path().join("deadbeef00112233");
+        std::fs::write(&obf1, &damaged1).unwrap();
+
+        let vrep = verify_par2_set(set, dir.path(), None).unwrap();
+        assert!(vrep.needs_repair);
+        assert!(vrep.repairable);
+        assert_eq!(vrep.missing_or_damaged_slices, 2);
+        let st1 = vrep.files.iter().find(|f| f.filename == "archive.r00").unwrap();
+        assert_eq!(st1.damaged_slices, vec![9, 11]);
+        assert_eq!(st1.matched_source_path.as_ref(), Some(&obf1));
+        assert!(st1.needs_reconstruction);
+
+        let rrep = repair_par2_set(set, dir.path(), &vrep, true).unwrap();
+        assert_eq!(rrep.repaired_slices, 2);
+        assert!(rrep.verified_after_repair);
+        assert_eq!(std::fs::read(&f1).unwrap(), data1);
+        assert_eq!(std::fs::read(&f2).unwrap(), data2);
+        assert!(!obf1.exists(), "consumed obfuscated file should be removed");
+
+        // Case B: Rename archive.r00 AND corrupt slice 0 (breaks `hash_16k`!) + slice 10
+        // -> Step 2b sliding window recovers all 11 intact slices (including tail slice 12), RS repairs 2.
+        let mut damaged_hdr = data1.clone();
+        damaged_hdr[42] ^= 0xFF;
+        damaged_hdr[10 * slice_size as usize + 99] ^= 0x55;
+        std::fs::remove_file(&f1).unwrap();
+        let obf2 = dir.path().join("cafebabe44556677");
+        std::fs::write(&obf2, &damaged_hdr).unwrap();
+
+        let vrep2 = verify_par2_set(set, dir.path(), None).unwrap();
+        assert!(vrep2.needs_repair);
+        assert!(vrep2.repairable);
+        assert_eq!(vrep2.missing_or_damaged_slices, 2);
+        let st2 = vrep2.files.iter().find(|f| f.filename == "archive.r00").unwrap();
+        assert_eq!(st2.damaged_slices, vec![0, 10]);
+        assert_eq!(st2.matched_source_path.as_ref(), Some(&obf2));
+        assert!(st2.needs_reconstruction);
+
+        let rrep2 = repair_par2_set(set, dir.path(), &vrep2, true).unwrap();
+        assert_eq!(rrep2.repaired_slices, 2);
+        assert!(rrep2.verified_after_repair);
+        assert_eq!(std::fs::read(&f1).unwrap(), data1);
+        assert!(!obf2.exists(), "consumed obfuscated file should be removed");
+    }
+
+    #[test]
+    fn test_par2_sliding_window_recovers_byte_inserted_and_deleted_shifted_files() {
+        let dir = tempdir().unwrap();
+        let f_ins = dir.path().join("inserted.bin");
+        let f_del = dir.path().join("deleted.bin");
+        let slice_size = 1024u64;
+        // 8 full slices + partial tail slice in both files
+        let data_ins: Vec<u8> = (0..(8 * slice_size as usize + 317))
+            .map(|i| ((i.wrapping_mul(67) ^ (i >> 6).wrapping_mul(31) ^ 0x5A) & 0xFF) as u8)
+            .collect();
+        let data_del: Vec<u8> = (0..(8 * slice_size as usize + 511))
+            .map(|i| ((i.wrapping_mul(43) ^ (i >> 5).wrapping_mul(19) ^ 0xA5) & 0xFF) as u8)
+            .collect();
+        std::fs::write(&f_ins, &data_ins).unwrap();
+        std::fs::write(&f_del, &data_del).unwrap();
+
+        // Only 2 recovery slices total: 1 for the edited slice in `inserted.bin`, 1 for `deleted.bin`!
+        let par2_paths = create_par2_set(
+            &[f_ins.clone(), f_del.clone()],
+            dir.path(),
+            "shifted",
+            slice_size,
+            &[(0, 2)],
+        )
+        .unwrap();
+        let sets = load_par2_files(&par2_paths).unwrap();
+        let set = sets.values().next().unwrap();
+
+        // Insert 37 bytes in the middle of slice 2 of `inserted.bin` (shifting slices 3..=8 right by +37)
+        let mut shifted_ins = Vec::with_capacity(data_ins.len() + 37);
+        let ins_pos = 2 * slice_size as usize + 213;
+        shifted_ins.extend_from_slice(&data_ins[..ins_pos]);
+        shifted_ins.extend_from_slice(&[0xEEu8; 37]);
+        shifted_ins.extend_from_slice(&data_ins[ins_pos..]);
+        std::fs::write(&f_ins, &shifted_ins).unwrap();
+
+        // Delete 29 bytes in the middle of slice 3 of `deleted.bin` (shifting slices 4..=8 left by -29)
+        let mut shifted_del = Vec::with_capacity(data_del.len() - 29);
+        let del_pos = 3 * slice_size as usize + 400;
+        shifted_del.extend_from_slice(&data_del[..del_pos]);
+        shifted_del.extend_from_slice(&data_del[del_pos + 29..]);
+        std::fs::write(&f_del, &shifted_del).unwrap();
+
+        // Without sliding-window recovery, 7 + 6 = 13 slices would appear damaged (unrepairable with 2 blocks).
+        // With sliding-window recovery, ONLY slice 2 of `inserted.bin` and slice 3 of `deleted.bin` remain damaged!
+        let vrep = verify_par2_set(set, dir.path(), None).unwrap();
+        assert!(vrep.needs_repair);
+        assert!(vrep.repairable);
+        assert_eq!(vrep.missing_or_damaged_slices, 2);
+
+        let st_ins = vrep.files.iter().find(|f| f.filename == "inserted.bin").unwrap();
+        assert_eq!(st_ins.damaged_slices, vec![2]);
+        assert!(st_ins.needs_reconstruction);
+        assert_eq!(st_ins.relocated_slices[&3].byte_offset, 3 * slice_size + 37);
+        assert_eq!(st_ins.relocated_slices[&8].byte_offset, 8 * slice_size + 37);
+
+        let st_del = vrep.files.iter().find(|f| f.filename == "deleted.bin").unwrap();
+        assert_eq!(st_del.damaged_slices, vec![3]);
+        assert!(st_del.needs_reconstruction);
+        assert_eq!(st_del.relocated_slices[&4].byte_offset, 4 * slice_size - 29);
+        assert_eq!(st_del.relocated_slices[&8].byte_offset, 8 * slice_size - 29);
+
+        let rrep = repair_par2_set(set, dir.path(), &vrep, true).unwrap();
+        assert_eq!(rrep.repaired_slices, 2);
+        assert!(rrep.verified_after_repair);
+        assert_eq!(std::fs::read(&f_ins).unwrap(), data_ins);
+        assert_eq!(std::fs::read(&f_del).unwrap(), data_del);
+
+        let vrep_after = verify_par2_set(set, dir.path(), None).unwrap();
+        assert!(!vrep_after.needs_repair);
+        assert_eq!(vrep_after.missing_or_damaged_slices, 0);
+    }
+
+    #[test]
+    fn test_par2_sliding_window_respects_cancellation() {
+        let dir = tempdir().unwrap();
+        let f1 = dir.path().join("cancel_shift.bin");
+        let slice_size = 4096u64;
+        let data: Vec<u8> = (0..(16 * slice_size as usize))
+            .map(|i| ((i.wrapping_mul(37) + 13) & 0xFF) as u8)
+            .collect();
+        std::fs::write(&f1, &data).unwrap();
+
+        let par2_paths = create_par2_set(
+            std::slice::from_ref(&f1),
+            dir.path(),
+            "cancel_slide",
+            slice_size,
+            &[],
+        )
+        .unwrap();
+        let sets = load_par2_files(&par2_paths).unwrap();
+        let set = sets.values().next().unwrap();
+
+        // Direct sliding-window scanner cancellation check
+        let extra = dir.path().join("large_extra.dat");
+        let junk: Vec<u8> = vec![0x42u8; 512 * 1024];
+        std::fs::write(&extra, &junk).unwrap();
+
+        let mut roller = RollingCrc32::new(slice_size as usize);
+        let mut full_crc_map: FullSliceCrcMap = HashMap::new();
+        full_crc_map.insert(0xDEAD_BEEF, vec![(0, 0, [0u8; 16])]);
+        let mut still_damaged = std::collections::HashSet::from([(0usize, 0usize)]);
+        let mut hits = Vec::new();
+        let mut scan_buf = Vec::new();
+        let mut reread_bytes = 0u64;
+        let mut last_match_end = None;
+        let cancel = AtomicBool::new(true);
+        let mut ctx = SlidingScanContext {
+            slice_size: slice_size as usize,
+            full_crc_map: &full_crc_map,
+            still_damaged: &mut still_damaged,
+            hits: &mut hits,
+            cancel: Some(&cancel),
+        };
+        let res = scan_file_range_sliding_window(
+            &extra,
+            0,
+            junk.len() as u64,
+            &mut scan_buf,
+            &mut roller,
+            &mut ctx,
+            &mut reread_bytes,
+            &mut last_match_end,
+        );
+        assert!(matches!(res, Err(NzbError::Cancelled)));
+        assert_eq!(reread_bytes, 0);
+
+        // Also test cancellation during pure-reconstruction (`m == 0`) repair
+        let obf = dir.path().join("obf_cancel.dat");
+        std::fs::rename(&f1, &obf).unwrap();
+        let vrep = verify_par2_set(set, dir.path(), None).unwrap();
+        assert!(vrep.needs_repair);
+        assert_eq!(vrep.missing_or_damaged_slices, 0);
+        let rep_res =
+            repair_par2_set_cancellable(set, dir.path(), &vrep, true, 0, 64, Some(&cancel));
+        assert!(matches!(rep_res, Err(NzbError::Cancelled)));
+        assert!(obf.exists(), "cancelled repair must not remove source file");
+    }
+
+    #[test]
+    fn test_par2_rejects_path_traversal_filenames() {
+        let dir = tempdir().unwrap();
+        let f1 = dir.path().join("safe.bin");
+        let data: Vec<u8> = (0..4096).map(|i| (i * 11) as u8).collect();
+        std::fs::write(&f1, &data).unwrap();
+
+        let par2_paths =
+            create_par2_set(std::slice::from_ref(&f1), dir.path(), "safe", 1024, &[(0, 1)])
+                .unwrap();
+        let mut sets = load_par2_files(&par2_paths).unwrap();
+        let mut set = sets.drain().next().unwrap().1;
+        let fid = set.recovery_file_ids[0];
+
+        let dummy_report = Par2VerifyReport {
+            set_id: set.set_id_hex(),
+            total_slices: 4,
+            valid_slices: 3,
+            missing_or_damaged_slices: 1,
+            available_recovery_slices: 1,
+            repairable: true,
+            needs_repair: true,
+            disk_reread_bytes: 0,
+            files: Vec::new(),
+        };
+
+        for bad_name in [
+            "../escape.bin",
+            "sub/escape.bin",
+            "sub\\escape.bin",
+            "null\0byte.bin",
+            "..",
+            ".",
+            "",
+        ] {
+            set.files.get_mut(&fid).unwrap().filename = bad_name.to_string();
+            assert!(
+                verify_par2_set_cancellable(&set, dir.path(), None, false, None).is_err(),
+                "verify must reject unsafe filename {bad_name:?}"
+            );
+            assert!(
+                repair_par2_set_cancellable(&set, dir.path(), &dummy_report, true, 0, 64, None)
+                    .is_err(),
+                "repair must reject unsafe filename {bad_name:?}"
+            );
+        }
     }
 }
