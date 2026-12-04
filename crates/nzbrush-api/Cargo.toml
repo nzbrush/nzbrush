@@ -12,8 +12,8 @@ nzbrush-engine.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tower-http.workspace = true
+tempfile.workspace = true
 url.workspace = true
 
 [dev-dependencies]
 reqwest.workspace = true
-tempfile.workspace = true

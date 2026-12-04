@@ -72,6 +72,114 @@ impl Drop for UploadMemoryReliefGuard {
     }
 }
 
+/// Spill multipart file uploads larger than 4 MiB to a temporary file while streaming so large
+/// uploads never trigger repeated `Vec` reallocations or multi-hundred-MiB allocator retention.
+const UPLOAD_MEM_SPILL_THRESHOLD: usize = 4 * 1024 * 1024;
+const UPLOAD_HEAD_SNIFF_BYTES: usize = 64 * 1024;
+
+enum StreamedUpload {
+    Mem(Vec<u8>),
+    File {
+        file: tempfile::NamedTempFile,
+        len: usize,
+        head: Vec<u8>,
+    },
+}
+
+impl StreamedUpload {
+    fn new() -> Self {
+        Self::Mem(Vec::new())
+    }
+
+    fn append(&mut self, chunk: &[u8], max_bytes: usize) -> Result<(), String> {
+        use std::io::Write;
+        match self {
+            Self::Mem(buf) => {
+                let new_len = buf
+                    .len()
+                    .checked_add(chunk.len())
+                    .filter(|&n| n <= max_bytes)
+                    .ok_or_else(|| {
+                        format!("File upload exceeds maximum size of {max_bytes} bytes")
+                    })?;
+                if new_len > UPLOAD_MEM_SPILL_THRESHOLD {
+                    let mut tmp = tempfile::NamedTempFile::new()
+                        .map_err(|e| format!("Failed creating upload temp file: {e}"))?;
+                    tmp.write_all(buf)
+                        .and_then(|_| tmp.write_all(chunk))
+                        .map_err(|e| format!("Failed writing upload temp file: {e}"))?;
+                    let head_len = buf.len().min(UPLOAD_HEAD_SNIFF_BYTES);
+                    let mut head = Vec::with_capacity(UPLOAD_HEAD_SNIFF_BYTES);
+                    head.extend_from_slice(&buf[..head_len]);
+                    if head.len() < UPLOAD_HEAD_SNIFF_BYTES {
+                        let rem = (UPLOAD_HEAD_SNIFF_BYTES - head.len()).min(chunk.len());
+                        head.extend_from_slice(&chunk[..rem]);
+                    }
+                    *self = Self::File {
+                        file: tmp,
+                        len: new_len,
+                        head,
+                    };
+                    Ok(())
+                } else {
+                    append_upload_chunk(buf, chunk, max_bytes)
+                }
+            }
+            Self::File { file, len, head } => {
+                let new_len = len
+                    .checked_add(chunk.len())
+                    .filter(|&n| n <= max_bytes)
+                    .ok_or_else(|| {
+                        format!("File upload exceeds maximum size of {max_bytes} bytes")
+                    })?;
+                file.write_all(chunk)
+                    .map_err(|e| format!("Failed writing upload temp file: {e}"))?;
+                if head.len() < UPLOAD_HEAD_SNIFF_BYTES {
+                    let rem = (UPLOAD_HEAD_SNIFF_BYTES - head.len()).min(chunk.len());
+                    head.extend_from_slice(&chunk[..rem]);
+                }
+                *len = new_len;
+                Ok(())
+            }
+        }
+    }
+
+    fn into_bytes(self, filename: &str) -> Result<Vec<u8>, String> {
+        use std::io::{Read, Seek, SeekFrom};
+        match self {
+            Self::Mem(buf) => Ok(buf),
+            Self::File {
+                mut file,
+                len,
+                head,
+            } => {
+                let lower = filename.to_ascii_lowercase();
+                let looks_like_container = head.starts_with(&[0x1f, 0x8b])
+                    || lower.ends_with(".gz")
+                    || head.starts_with(b"BZh")
+                    || lower.ends_with(".bz2")
+                    || head.starts_with(&[0x50, 0x4B, 0x03, 0x04])
+                    || lower.ends_with(".zip")
+                    || head.starts_with(&[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C])
+                    || lower.ends_with(".7z")
+                    || head.starts_with(b"Rar!\x1a\x07")
+                    || lower.ends_with(".rar");
+                // Fast-reject huge non-container, non-XML uploads using the 64 KiB prefix without
+                // ever pulling the full multi-hundred-MiB payload into RAM.
+                if !looks_like_container && (head.contains(&0) || !head.contains(&b'<')) {
+                    return Ok(head);
+                }
+                file.seek(SeekFrom::Start(0))
+                    .map_err(|e| format!("Failed rewinding upload temp file: {e}"))?;
+                let mut out = Vec::with_capacity(len);
+                file.read_to_end(&mut out)
+                    .map_err(|e| format!("Failed reading upload temp file: {e}"))?;
+                Ok(out)
+            }
+        }
+    }
+}
+
 /// Append a streamed chunk into `buf` without exceeding `max_bytes` or doubling past `max_bytes`.
 ///
 /// Once the buffer reaches 1 MiB, capacity grows by at most ~10% per step (minimum 1 MiB) and is
@@ -330,20 +438,18 @@ pub async fn api_post_handler(
                     }
                 }
 
-                let mut buf: Option<Vec<u8>> = None;
+                let mut streamed: Option<StreamedUpload> = None;
                 loop {
                     match field.chunk().await {
                         Ok(Some(chunk)) => {
                             if chunk.is_empty() {
                                 continue;
                             }
-                            let target = buf.get_or_insert_with(|| {
+                            let target = streamed.get_or_insert_with(|| {
                                 uploaded = None;
-                                Vec::new()
+                                StreamedUpload::new()
                             });
-                            if let Err(e) =
-                                append_upload_chunk(target, &chunk, MAX_UPLOAD_FILE_BYTES)
-                            {
+                            if let Err(e) = target.append(&chunk, MAX_UPLOAD_FILE_BYTES) {
                                 return multipart_error_response(
                                     &engine,
                                     &params,
@@ -351,7 +457,6 @@ pub async fn api_post_handler(
                                     authenticated,
                                 );
                             }
-                            relief_guard.note_bytes(target.capacity().max(target.len()));
                         }
                         Ok(None) => break,
                         Err(e) => {
@@ -360,11 +465,18 @@ pub async fn api_post_handler(
                     }
                 }
 
-                if let Some(bytes) = buf {
-                    let fname = file_name.unwrap_or_else(|| "upload.nzb".to_string());
-                    uploaded = Some((fname, bytes));
+                let fname = file_name.unwrap_or_else(|| "upload.nzb".to_string());
+                if let Some(s) = streamed {
+                    match s.into_bytes(&fname) {
+                        Ok(bytes) => {
+                            relief_guard.note_bytes(bytes.capacity().max(bytes.len()));
+                            uploaded = Some((fname, bytes));
+                        }
+                        Err(e) => {
+                            return multipart_error_response(&engine, &params, e, authenticated);
+                        }
+                    }
                 } else if uploaded.is_none() {
-                    let fname = file_name.unwrap_or_else(|| "upload.nzb".to_string());
                     uploaded = Some((fname, Vec::new()));
                 }
             } else {
@@ -673,7 +785,7 @@ async fn handle_addfile(
         );
     };
     let opts = parse_add_opts(params, "upload", &fname);
-    match engine.add_nzb_bytes(&fname, &bytes, opts).await {
+    match engine.add_nzb_bytes_owned(&fname, bytes, opts).await {
         Ok(out) => {
             let safe_warnings: Vec<String> = out
                 .warnings

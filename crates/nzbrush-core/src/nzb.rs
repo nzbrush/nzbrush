@@ -947,6 +947,33 @@ pub fn extract_nzbs_from_container(filename: &str, data: &[u8]) -> Result<Vec<Ex
     }])
 }
 
+/// Owned variant of [`extract_nzbs_from_container`] that moves raw `.nzb` bytes directly
+/// without allocating a second copy on large uploads.
+pub fn extract_nzbs_from_container_owned(
+    filename: &str,
+    data: Vec<u8>,
+) -> Result<Vec<ExtractedNzbEntry>> {
+    let lower = filename.to_ascii_lowercase();
+    let is_container = data.starts_with(&[0x1f, 0x8b])
+        || lower.ends_with(".gz")
+        || data.starts_with(b"BZh")
+        || lower.ends_with(".bz2")
+        || data.starts_with(&[0x50, 0x4B, 0x03, 0x04])
+        || lower.ends_with(".zip")
+        || data.starts_with(&[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C])
+        || lower.ends_with(".7z")
+        || data.starts_with(b"Rar!\x1a\x07")
+        || lower.ends_with(".rar");
+    if is_container {
+        extract_nzbs_from_container(filename, &data)
+    } else {
+        Ok(vec![ExtractedNzbEntry {
+            name: filename.to_string(),
+            bytes: data,
+        }])
+    }
+}
+
 fn xml_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {

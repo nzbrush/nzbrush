@@ -26,7 +26,8 @@ use nzbrush_core::config::{
 use nzbrush_core::dedup::{check_duplicate, smart_dedup_key, DupDecision};
 use nzbrush_core::error::{NzbError, Result};
 use nzbrush_core::nzb::{
-    extract_braced_password, extract_nzbs_from_container, parse_nzb, strip_braced_password,
+    extract_braced_password, extract_nzbs_from_container, extract_nzbs_from_container_owned,
+    parse_nzb, strip_braced_password,
 };
 use nzbrush_core::par2::{load_par2_files, verify_par2_range_fast, StreamingPar2Verifier};
 use nzbrush_core::schedule::{due_schedules_at, startup_effective_actions};
@@ -1384,6 +1385,25 @@ impl NzbEngine {
         opts: AddJobOptions,
     ) -> Result<AddJobOutcome> {
         let entries = extract_nzbs_from_container(filename, raw)?;
+        self.ingest_extracted_nzb_entries(entries, opts).await
+    }
+
+    /// Owned variant of [`Self::add_nzb_bytes`] avoiding an extra full-buffer copy on plain `.nzb` uploads.
+    pub async fn add_nzb_bytes_owned(
+        &self,
+        filename: &str,
+        raw: Vec<u8>,
+        opts: AddJobOptions,
+    ) -> Result<AddJobOutcome> {
+        let entries = extract_nzbs_from_container_owned(filename, raw)?;
+        self.ingest_extracted_nzb_entries(entries, opts).await
+    }
+
+    async fn ingest_extracted_nzb_entries(
+        &self,
+        entries: Vec<nzbrush_core::nzb::ExtractedNzbEntry>,
+        opts: AddJobOptions,
+    ) -> Result<AddJobOutcome> {
         let mut all_ids = Vec::new();
         let mut all_warnings = Vec::new();
         let mut last_rejection = None;
