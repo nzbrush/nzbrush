@@ -40,7 +40,7 @@ const RAR4_MHD_PROTECT: u16 = 0x0040;
 const RAR4_MHD_PASSWORD: u16 = 0x0080;
 const RAR4_LHD_LARGE: u16 = 0x0100;
 const RAR4_LHD_LONG_BLOCK: u16 = 0x8000;
-const RAR4_EARC_DATACRC: u16 = 0x0001;
+const RAR4_EARC_DATACRC: u16 = 0x0002;
 const RAR4_PROTECT_MARK: &[u8; 8] = b"Protect+";
 const RAR4_SECTOR_SIZE: usize = 512;
 
