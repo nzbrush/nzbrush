@@ -284,7 +284,8 @@ impl StateStore {
              PRAGMA synchronous = NORMAL;
              PRAGMA cache_size = -16000;
              PRAGMA temp_store = MEMORY;
-             PRAGMA foreign_keys = ON;",
+             PRAGMA foreign_keys = ON;
+             PRAGMA secure_delete = ON;",
         )
         .map_err(|e| NzbError::Database(e.to_string()))?;
 
@@ -2257,4 +2258,21 @@ fn row_to_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<JobRecord> {
         published: r.get::<_, i32>(28)? != 0,
         stage_log,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn test_state_store_enables_secure_delete() {
+        let dir = tempdir().unwrap();
+        let store = StateStore::open(dir.path().join("state.db")).unwrap();
+        let conn = store.conn.lock();
+        let mode: i64 = conn
+            .query_row("PRAGMA secure_delete;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode, 1);
+    }
 }
