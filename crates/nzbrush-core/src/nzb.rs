@@ -4,8 +4,8 @@ use flate2::read::GzDecoder;
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use regex::Regex;
+use ring::digest;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::sync::OnceLock;
@@ -99,12 +99,12 @@ impl NzbDocument {
             .flat_map(|f| f.segments.iter().map(|s| s.message_id.as_str()))
             .collect();
         ids.sort_unstable();
-        let mut hasher = Sha256::new();
+        let mut hasher = digest::Context::new(&digest::SHA256);
         for id in ids {
             hasher.update(id.as_bytes());
             hasher.update(b"\n");
         }
-        hex::encode(hasher.finalize())
+        hex::encode(hasher.finish().as_ref())
     }
 
     /// Serialize back to valid NZB XML.

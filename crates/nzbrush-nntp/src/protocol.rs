@@ -259,7 +259,7 @@ impl NntpStreamReader {
         let mut searched = 0usize;
         loop {
             let avail = &self.buf[self.pos..self.filled];
-            if let Some(rel_lf) = find_byte(&avail[searched..], b'\n') {
+            if let Some(rel_lf) = memchr::memchr(b'\n', &avail[searched..]) {
                 let lf_pos = searched + rel_lf;
                 let line_end = if lf_pos > 0 && avail[lf_pos - 1] == b'\r' {
                     lf_pos - 1
@@ -293,7 +293,7 @@ impl NntpStreamReader {
         let mut searched = 0usize;
         loop {
             let avail = &self.buf[self.pos..self.filled];
-            if let Some(rel_lf) = find_byte(&avail[searched..], b'\n') {
+            if let Some(rel_lf) = memchr::memchr(b'\n', &avail[searched..]) {
                 let lf_pos = searched + rel_lf;
                 let line_end = if lf_pos > 0 && avail[lf_pos - 1] == b'\r' {
                     lf_pos - 1
@@ -473,7 +473,13 @@ fn find_lf_dot(avail: &[u8]) -> Option<usize> {
     }
     #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
     {
-        find_lf_dot_scalar(avail)
+        // memmem dispatches to the platform vector backend (including SSE2/AVX2).
+        static NEEDLE: std::sync::OnceLock<memchr::memmem::Finder<'static>> =
+            std::sync::OnceLock::new();
+        NEEDLE
+            .get_or_init(|| memchr::memmem::Finder::new(b"\n."))
+            .find(avail)
+            .map(|i| i + 1)
     }
 }
 
@@ -553,59 +559,9 @@ unsafe fn find_lf_dot_neon(avail: &[u8]) -> Option<usize> {
     None
 }
 
-#[cfg_attr(
-    all(target_arch = "aarch64", target_endian = "little"),
-    allow(dead_code)
-)]
-#[inline]
+#[cfg(test)]
 fn find_lf_dot_scalar(avail: &[u8]) -> Option<usize> {
-    let len = avail.len();
-    if len < 2 {
-        return None;
-    }
-    let mut search_from = 0usize;
-    while search_from + 1 < len {
-        let rel = find_byte(&avail[search_from..len - 1], b'\n')?;
-        let lf_idx = search_from + rel;
-        if avail[lf_idx + 1] == b'.' {
-            return Some(lf_idx + 1);
-        }
-        search_from = lf_idx + 1;
-    }
-    None
-}
-
-/// Word-at-a-time (SWAR) byte search without unsafe code.
-#[inline]
-fn find_byte(haystack: &[u8], needle: u8) -> Option<usize> {
-    let mut i = 0;
-    let len = haystack.len();
-    let broadcast = u64::from_ne_bytes([needle; 8]);
-    const LO: u64 = 0x0101_0101_0101_0101;
-    const HI: u64 = 0x8080_8080_8080_8080;
-
-    while i + 8 <= len {
-        let word = u64::from_ne_bytes(haystack[i..i + 8].try_into().unwrap());
-        let xored = word ^ broadcast;
-        let has_zero = xored.wrapping_sub(LO) & !xored & HI;
-        if has_zero != 0 {
-            let offset = if cfg!(target_endian = "little") {
-                (has_zero.trailing_zeros() / 8) as usize
-            } else {
-                (has_zero.leading_zeros() / 8) as usize
-            };
-            return Some(i + offset);
-        }
-        i += 8;
-    }
-
-    while i < len {
-        if haystack[i] == needle {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
+    avail.windows(2).position(|s| s == b"\n.").map(|i| i + 1)
 }
 
 #[cfg(test)]

@@ -15,6 +15,7 @@ edition = "2021"
 license = "MIT"
 
 [workspace.dependencies]
+aes = "0.8"
 anyhow = "1"
 axum = { version = "0.7", features = ["multipart", "macros"] }
 base64 = "0.22"
@@ -23,16 +24,19 @@ bzip2 = { version = "0.5", features = ["static"] }
 jiff = { version = "1", default-features = false, features = ["std", "serde"] }
 clap = { version = "4", features = ["derive"] }
 crc32fast = "1"
-flate2 = "1"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 futures = "0.3"
 globset = "0.4"
 hex = "0.4"
+memchr = "2"
 md-5 = "0.10"
 parking_lot = "0.12"
 proptest = "1"
 quick-xml = { version = "0.37", features = ["serialize"] }
 rcgen = "0.13"
 regex = "1"
+ring = "0.17"
+wide = "0.7"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "json", "multipart", "socks", "stream"] }
 rusqlite = { version = "0.32", features = ["bundled", "backup"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

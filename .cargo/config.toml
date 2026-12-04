@@ -1,0 +1,4 @@
+# RAR, ZIP and 7z share RustCrypto AES 0.8. Enable its opt-in ARM backend.
+# This cfg enables runtime detection without raising the binary's CPU baseline.
+[target.'cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))']
+rustflags = ["--cfg", "aes_armv8"]

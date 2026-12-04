@@ -320,6 +320,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 
 [[package]]
+name = "bytemuck"
+version = "1.25.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797"
+
+[[package]]
 name = "byteorder"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1399,6 +1405,7 @@ dependencies = [
 name = "nzbrush-core"
 version = "0.1.0"
 dependencies = [
+ "aes",
  "bzip2",
  "crc32fast",
  "flate2",
@@ -1406,20 +1413,22 @@ dependencies = [
  "hex",
  "jiff",
  "md-5",
+ "memchr",
  "parking_lot",
  "proptest",
  "quick-xml",
  "regex",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",
  "sevenz-rust",
- "sha2",
  "tar",
  "tempfile",
  "thiserror",
  "toml",
  "uuid",
+ "wide",
  "zip",
 ]
 
@@ -1457,6 +1466,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "jiff",
+ "memchr",
  "nzbrush-core",
  "parking_lot",
  "proptest",
@@ -2018,6 +2028,15 @@ name = "ryu"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
+
+[[package]]
+name = "safe_arch"
+version = "0.7.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "96b02de82ddbe1b636e6170c21be622223aea188ef2e139be0a5b219ec215323"
+dependencies = [
+ "bytemuck",
+]
 
 [[package]]
 name = "scopeguard"
@@ -2838,6 +2857,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
 dependencies = [
  "rustls-pki-types",
+]
+
+[[package]]
+name = "wide"
+version = "0.7.33"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0ce5da8ecb62bcd8ec8b7ea19f69a51275e91299be594ea5cc6ef7819e16cd03"
+dependencies = [
+ "bytemuck",
+ "safe_arch",
 ]
 
 [[package]]

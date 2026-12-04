@@ -158,7 +158,7 @@ fn next_line<'a>(raw: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
         return None;
     }
     let rem = &raw[*pos..];
-    match rem.iter().position(|&b| b == b'\n') {
+    match memchr::memchr(b'\n', rem) {
         Some(nl) => {
             let line = rem[..nl].strip_suffix(b"\r").unwrap_or(&rem[..nl]);
             *pos += nl + 1;
@@ -175,7 +175,7 @@ fn next_line<'a>(raw: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
 #[inline]
 fn extract_line_at(body: &[u8], start: usize) -> &[u8] {
     let rem = &body[start..];
-    match rem.iter().position(|&b| b == b'\n') {
+    match memchr::memchr(b'\n', rem) {
         Some(nl) => rem[..nl].strip_suffix(b"\r").unwrap_or(&rem[..nl]),
         None => rem.strip_suffix(b"\r").unwrap_or(rem),
     }
@@ -185,7 +185,10 @@ fn extract_line_at(body: &[u8], start: usize) -> &[u8] {
 #[allow(dead_code)]
 const FUSED_CRC_CHUNK_BYTES: usize = 32 * 1024;
 
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg(any(
+    all(target_arch = "aarch64", target_endian = "little"),
+    target_arch = "x86_64"
+))]
 const COMPACT_SHUFFLE: [[u8; 8]; 256] = {
     let mut table = [[0u8; 8]; 256];
     let mut mask = 0usize;
@@ -206,7 +209,10 @@ const COMPACT_SHUFFLE: [[u8; 8]; 256] = {
 
 /// Number of kept bytes (8 - popcount(mask)) for each 8-bit skip mask.
 /// Avoids scalar-to-SIMD popcount round-trips on AArch64.
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg(any(
+    all(target_arch = "aarch64", target_endian = "little"),
+    target_arch = "x86_64"
+))]
 const KEEP_COUNT: [u8; 256] = {
     let mut table = [0u8; 256];
     let mut mask = 0usize;
@@ -222,21 +228,33 @@ fn decode_yenc_body_fast<'a>(body: &'a [u8], out: &mut Vec<u8>) -> Result<(Optio
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     {
         // SAFETY: NEON is a mandatory baseline architectural feature on aarch64.
-        unsafe { decode_yenc_body_neon(body, out) }
+        unsafe { decode_yenc_body_simd(body, out) }
     }
     #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
     {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("ssse3") {
+            // SAFETY: SSSE3 was checked above.
+            return unsafe { decode_yenc_body_simd(body, out) };
+        }
         decode_yenc_body_swar(body, out)
     }
 }
 
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-#[target_feature(enable = "neon")]
-unsafe fn decode_yenc_body_neon<'a>(
+#[cfg(any(
+    all(target_arch = "aarch64", target_endian = "little"),
+    target_arch = "x86_64"
+))]
+#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "ssse3"))]
+unsafe fn decode_yenc_body_simd<'a>(
     body: &'a [u8],
     out: &mut Vec<u8>,
 ) -> Result<(Option<&'a [u8]>, u32)> {
+    #[cfg(target_arch = "aarch64")]
     use std::arch::aarch64::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
 
     let body_len = body.len();
     let mut i = 0usize;
@@ -245,14 +263,18 @@ unsafe fn decode_yenc_body_neon<'a>(
         return Ok((Some(extract_line_at(body, 0)), crc32fast::hash(out)));
     }
 
-    let v42 = vdupq_n_u8(42);
-    let v64 = vdupq_n_u8(64);
-    let v_zero = vdupq_n_u8(0);
-    let v_eq = vdupq_n_u8(b'=');
-    let v_cr = vdupq_n_u8(b'\r');
-    let v_lf = vdupq_n_u8(b'\n');
-    const BIT_WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
-    let v_weights = vld1q_u8(BIT_WEIGHTS.as_ptr());
+    #[cfg(target_arch = "aarch64")]
+    let (v42, v64, v_zero, v_eq, v_cr, v_lf, v_weights) = {
+        let v42 = vdupq_n_u8(42);
+        let v64 = vdupq_n_u8(64);
+        let v_zero = vdupq_n_u8(0);
+        let v_eq = vdupq_n_u8(b'=');
+        let v_cr = vdupq_n_u8(b'\r');
+        let v_lf = vdupq_n_u8(b'\n');
+        const BIT_WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+        let v_weights = vld1q_u8(BIT_WEIGHTS.as_ptr());
+        (v42, v64, v_zero, v_eq, v_cr, v_lf, v_weights)
+    };
 
     let start_out_len = out.len();
     let mut out_len = start_out_len;
@@ -273,29 +295,48 @@ unsafe fn decode_yenc_body_neon<'a>(
 
         // SAFETY: i + 16 <= body_len and out_len + 16 <= out_cap.
         unsafe {
-            let v = vld1q_u8(src_ptr.add(i));
-            let m_eq = vceqq_u8(v, v_eq);
-            let m_cr = vceqq_u8(v, v_cr);
-            let m_lf = vceqq_u8(v, v_lf);
+            #[cfg(target_arch = "aarch64")]
+            let (decoded, eq_bits, cr_bits, lf_bits) = {
+                let v = vld1q_u8(src_ptr.add(i));
+                let m_eq = vceqq_u8(v, v_eq);
+                let m_cr = vceqq_u8(v, v_cr);
+                let m_lf = vceqq_u8(v, v_lf);
 
-            // Compute decoded values purely in NEON in parallel with bitmask extraction:
-            // shift m_eq up by 1 lane so bytes immediately after '=' get an extra -64.
-            let m_escaped = vextq_u8(v_zero, m_eq, 15);
-            let decoded = vsubq_u8(vsubq_u8(v, v42), vandq_u8(m_escaped, v64));
+                // Compute decoded values purely in NEON in parallel with bitmask extraction:
+                // shift m_eq up by 1 lane so bytes immediately after '=' get an extra -64.
+                let m_escaped = vextq_u8(v_zero, m_eq, 15);
+                let decoded = vsubq_u8(vsubq_u8(v, v42), vandq_u8(m_escaped, v64));
 
-            // Pack all three 16-bit bitmasks into a single 64-bit lane via pairwise adds.
-            let eq_w = vandq_u8(m_eq, v_weights);
-            let cr_w = vandq_u8(m_cr, v_weights);
-            let lf_w = vandq_u8(m_lf, v_weights);
-            let p0 = vpaddq_u8(eq_w, cr_w);
-            let p1 = vpaddq_u8(lf_w, lf_w);
-            let q0 = vpaddq_u8(p0, p1);
-            let r0 = vpaddq_u8(q0, q0);
-            let packed: u64 = vgetq_lane_u64(vreinterpretq_u64_u8(r0), 0);
+                // Pack all three 16-bit bitmasks into a single 64-bit lane via pairwise adds.
+                let eq_w = vandq_u8(m_eq, v_weights);
+                let cr_w = vandq_u8(m_cr, v_weights);
+                let lf_w = vandq_u8(m_lf, v_weights);
+                let p0 = vpaddq_u8(eq_w, cr_w);
+                let p1 = vpaddq_u8(lf_w, lf_w);
+                let q0 = vpaddq_u8(p0, p1);
+                let r0 = vpaddq_u8(q0, q0);
+                let packed: u64 = vgetq_lane_u64(vreinterpretq_u64_u8(r0), 0);
 
-            let eq_bits = (packed & 0xFFFF) as u16;
-            let cr_bits = ((packed >> 16) & 0xFFFF) as u16;
-            let lf_bits = ((packed >> 32) & 0xFFFF) as u16;
+                let eq_bits = (packed & 0xFFFF) as u16;
+                let cr_bits = ((packed >> 16) & 0xFFFF) as u16;
+                let lf_bits = ((packed >> 32) & 0xFFFF) as u16;
+                (decoded, eq_bits, cr_bits, lf_bits)
+            };
+            #[cfg(target_arch = "x86_64")]
+            let (decoded, eq_bits, cr_bits, lf_bits) = {
+                let v = _mm_loadu_si128(src_ptr.add(i).cast());
+                let eq = _mm_cmpeq_epi8(v, _mm_set1_epi8(b'=' as i8));
+                let cr = _mm_cmpeq_epi8(v, _mm_set1_epi8(13));
+                let lf = _mm_cmpeq_epi8(v, _mm_set1_epi8(10));
+                let escaped = _mm_and_si128(_mm_slli_si128::<1>(eq), _mm_set1_epi8(64));
+                let decoded = _mm_sub_epi8(_mm_sub_epi8(v, _mm_set1_epi8(42)), escaped);
+                (
+                    decoded,
+                    _mm_movemask_epi8(eq) as u16,
+                    _mm_movemask_epi8(cr) as u16,
+                    _mm_movemask_epi8(lf) as u16,
+                )
+            };
 
             // Detect rare chunks that require exact scalar handling:
             // - '=' or '\r' on lane 15 (spans chunk boundary)
@@ -317,15 +358,26 @@ unsafe fn decode_yenc_body_neon<'a>(
                 let lo_skip = (skip & 0xFF) as usize;
                 let hi_skip = (skip >> 8) as usize;
 
-                let lo_idx = vld1_u8(COMPACT_SHUFFLE.as_ptr().add(lo_skip) as *const u8);
-                let lo_out = vtbl1_u8(vget_low_u8(decoded), lo_idx);
-                vst1_u8(dst_ptr.add(out_len), lo_out);
-                out_len += *KEEP_COUNT.get_unchecked(lo_skip) as usize;
-
-                let hi_idx = vld1_u8(COMPACT_SHUFFLE.as_ptr().add(hi_skip) as *const u8);
-                let hi_out = vtbl1_u8(vget_high_u8(decoded), hi_idx);
-                vst1_u8(dst_ptr.add(out_len), hi_out);
-                out_len += *KEEP_COUNT.get_unchecked(hi_skip) as usize;
+                let lo_dst = dst_ptr.add(out_len);
+                let hi_dst = lo_dst.add(KEEP_COUNT[lo_skip] as usize);
+                #[cfg(target_arch = "aarch64")]
+                {
+                    let lo = vld1_u8(COMPACT_SHUFFLE[lo_skip].as_ptr());
+                    let hi = vld1_u8(COMPACT_SHUFFLE[hi_skip].as_ptr());
+                    vst1_u8(lo_dst, vtbl1_u8(vget_low_u8(decoded), lo));
+                    vst1_u8(hi_dst, vtbl1_u8(vget_high_u8(decoded), hi));
+                }
+                #[cfg(target_arch = "x86_64")]
+                {
+                    let lo = _mm_loadl_epi64(COMPACT_SHUFFLE[lo_skip].as_ptr().cast());
+                    let hi = _mm_loadl_epi64(COMPACT_SHUFFLE[hi_skip].as_ptr().cast());
+                    _mm_storel_epi64(lo_dst.cast(), _mm_shuffle_epi8(decoded, lo));
+                    _mm_storel_epi64(
+                        hi_dst.cast(),
+                        _mm_shuffle_epi8(_mm_srli_si128::<8>(decoded), hi),
+                    );
+                }
+                out_len += KEEP_COUNT[lo_skip] as usize + KEEP_COUNT[hi_skip] as usize;
 
                 i += 16;
                 continue;
@@ -425,6 +477,36 @@ fn decode_yenc_body_swar<'a>(body: &'a [u8], out: &mut Vec<u8>) -> Result<(Optio
     }
 
     while i + 8 <= body_len {
+        // Older x86-64 CPUs still have SSE2, even when byte shuffle is unavailable.
+        #[cfg(target_arch = "x86_64")]
+        if let Some(group) = body[i..].first_chunk::<16>() {
+            use std::arch::x86_64::*;
+            // SAFETY: SSE2 is baseline on x86-64 and group has exactly 16 bytes.
+            unsafe {
+                let v = _mm_loadu_si128(group.as_ptr().cast());
+                let control = _mm_or_si128(
+                    _mm_cmpeq_epi8(v, _mm_set1_epi8(61)),
+                    _mm_or_si128(
+                        _mm_cmpeq_epi8(v, _mm_set1_epi8(10)),
+                        _mm_cmpeq_epi8(v, _mm_set1_epi8(13)),
+                    ),
+                );
+                if _mm_movemask_epi8(control) == 0 {
+                    let mut bytes = [0u8; 16];
+                    _mm_storeu_si128(
+                        bytes.as_mut_ptr().cast(),
+                        _mm_sub_epi8(v, _mm_set1_epi8(42)),
+                    );
+                    out.extend_from_slice(&bytes);
+                    i += 16;
+                    if out.len() - hashed_up_to >= FUSED_CRC_CHUNK_BYTES {
+                        hasher.update(&out[hashed_up_to..]);
+                        hashed_up_to = out.len();
+                    }
+                    continue;
+                }
+            }
+        }
         let word = u64::from_le_bytes(body[i..i + 8].try_into().unwrap());
         let mask = has_byte_le(word, b'=') | has_byte_le(word, b'\r') | has_byte_le(word, b'\n');
         let decoded = sub42_le(word).to_le_bytes();

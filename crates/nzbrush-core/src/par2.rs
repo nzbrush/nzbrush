@@ -1,3 +1,4 @@
+mod md5_lanes;
 use crate::error::{NzbError, Result};
 use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
@@ -175,7 +176,7 @@ fn deinterleave_slice(src: &[u8], lo: &mut [u8], hi: &mut [u8]) {
             // SAFETY: SSSE3 support verified via runtime feature detection; slice lengths bounded by `words`.
             unsafe { x86_simd::deinterleave_ssse3(src, lo, hi, words) }
         } else {
-            0
+            unsafe { x86_simd::deinterleave_sse2(src, lo, hi, words) }
         }
     };
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
@@ -218,9 +219,9 @@ fn interleave_slice(lo: &[u8], hi: &[u8], dst: &mut [u8]) {
         if words >= 32 && std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 support verified via runtime feature detection; slice lengths bounded by `words`.
             unsafe { x86_simd::interleave_avx2(lo, hi, dst, words) }
-        } else if words >= 16 && std::arch::is_x86_feature_detected!("ssse3") {
-            // SAFETY: SSSE3 support verified via runtime feature detection; slice lengths bounded by `words`.
-            unsafe { x86_simd::interleave_ssse3(lo, hi, dst, words) }
+        } else if words >= 16 {
+            // SAFETY: SSE2 is baseline on x86-64. All planes contain at least `words` entries.
+            unsafe { x86_simd::interleave_sse2(lo, hi, dst, words) }
         } else {
             0
         }
@@ -287,7 +288,7 @@ fn split_interleaved_to_nibbles(
             // SAFETY: SSSE3 support verified via runtime feature detection; slice lengths bounded by `words`.
             unsafe { x86_simd::split_interleaved_ssse3(src, n0, n1, n2, n3, words) }
         } else {
-            0
+            unsafe { x86_simd::split_interleaved_sse2(src, [n0, n1, n2, n3], words) }
         }
     };
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
@@ -358,9 +359,9 @@ fn split_planar_to_nibbles(
         if words >= 32 && std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 support verified via runtime feature detection; slice lengths bounded by `words`.
             unsafe { x86_simd::split_planar_avx2(lo, hi, n0, n1, n2, n3, words) }
-        } else if words >= 16 && std::arch::is_x86_feature_detected!("ssse3") {
-            // SAFETY: SSSE3 support verified via runtime feature detection; slice lengths bounded by `words`.
-            unsafe { x86_simd::split_planar_ssse3(lo, hi, n0, n1, n2, n3, words) }
+        } else if words >= 16 {
+            // SAFETY: SSE2 is baseline on x86-64. All planes contain at least `words` entries.
+            unsafe { x86_simd::split_planar_sse2(lo, hi, n0, n1, n2, n3, words) }
         } else {
             0
         }
@@ -457,7 +458,7 @@ fn gf_mul_add_planar_1out(
             // SAFETY: SSSE3 support verified via runtime feature detection; slice lengths bounded by `words`.
             unsafe { x86_simd::gf_mul_add_planar_1out_ssse3(dst_lo, dst_hi, n0, n1, n2, n3, tbl, words) }
         } else {
-            0
+            x86_simd::gf_add_sse2(dst_lo, dst_hi, [n0, n1, n2, n3], tbl, words)
         }
     };
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
@@ -606,7 +607,9 @@ fn gf_mul_add_planar_2out(
                 n
             }
         } else {
-            0
+            let planes = [n0, n1, n2, n3];
+            x86_simd::gf_add_sse2(dst0_lo, dst0_hi, planes, tbl0, words);
+            x86_simd::gf_add_sse2(dst1_lo, dst1_hi, planes, tbl1, words)
         }
     };
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
@@ -628,6 +631,86 @@ fn gf_mul_add_planar_2out(
 mod x86_simd {
     use super::Gf16NibbleTable;
     use std::arch::x86_64::*;
+
+    // The caller supplies 32 readable input bytes; each result holds 16 words in planar order.
+    #[inline]
+    unsafe fn load_planes_sse2(src: *const u8) -> (__m128i, __m128i) {
+        let a = _mm_loadu_si128(src.cast());
+        let b = _mm_loadu_si128(src.add(16).cast());
+        let mask = _mm_set1_epi16(255);
+        let lo = _mm_packus_epi16(_mm_and_si128(a, mask), _mm_and_si128(b, mask));
+        let hi = _mm_packus_epi16(_mm_srli_epi16::<8>(a), _mm_srli_epi16::<8>(b));
+        (lo, hi)
+    }
+
+    pub(super) unsafe fn deinterleave_sse2(
+        src: &[u8],
+        lo: &mut [u8],
+        hi: &mut [u8],
+        words: usize,
+    ) -> usize {
+        let end = words & !15;
+        for i in (0..end).step_by(16) {
+            let (l, h) = load_planes_sse2(src.as_ptr().add(2 * i));
+            _mm_storeu_si128(lo.as_mut_ptr().add(i).cast(), l);
+            _mm_storeu_si128(hi.as_mut_ptr().add(i).cast(), h);
+        }
+        end
+    }
+
+    pub(super) unsafe fn split_interleaved_sse2(
+        src: &[u8],
+        planes: [&mut [u8]; 4],
+        words: usize,
+    ) -> usize {
+        let end = words & !15;
+        let [n0, n1, n2, n3] = planes;
+        let mask = _mm_set1_epi8(15);
+        for i in (0..end).step_by(16) {
+            let (lo, hi) = load_planes_sse2(src.as_ptr().add(2 * i));
+            _mm_storeu_si128(n0.as_mut_ptr().add(i).cast(), _mm_and_si128(lo, mask));
+            _mm_storeu_si128(
+                n1.as_mut_ptr().add(i).cast(),
+                _mm_and_si128(_mm_srli_epi16::<4>(lo), mask),
+            );
+            _mm_storeu_si128(n2.as_mut_ptr().add(i).cast(), _mm_and_si128(hi, mask));
+            _mm_storeu_si128(
+                n3.as_mut_ptr().add(i).cast(),
+                _mm_and_si128(_mm_srli_epi16::<4>(hi), mask),
+            );
+        }
+        end
+    }
+
+    // A GF product is linear in its input bits. Machines without PSHUFB can
+    // multiply 16 words at once by selecting the four basis values per nibble.
+    pub(super) fn gf_add_sse2(
+        dst_lo: &mut [u8],
+        dst_hi: &mut [u8],
+        planes: [&[u8]; 4],
+        tbl: &Gf16NibbleTable,
+        words: usize,
+    ) -> usize {
+        use wide::u8x16;
+        let end = words & !15;
+        for i in (0..end).step_by(16) {
+            let range = i..i + 16;
+            let mut lo = u8x16::new(dst_lo[range.clone()].try_into().unwrap());
+            let mut hi = u8x16::new(dst_hi[range.clone()].try_into().unwrap());
+            for (n, plane) in planes.iter().enumerate() {
+                let input = u8x16::new(plane[range.clone()].try_into().unwrap());
+                for bit in [1, 2, 4, 8] {
+                    let value = u8x16::splat(bit);
+                    let mask = (input & value).cmp_eq(value);
+                    lo ^= mask & u8x16::splat(tbl.lo[n][bit as usize]);
+                    hi ^= mask & u8x16::splat(tbl.hi[n][bit as usize]);
+                }
+            }
+            dst_lo[range.clone()].copy_from_slice(&lo.to_array());
+            dst_hi[range].copy_from_slice(&hi.to_array());
+        }
+        end
+    }
 
     #[target_feature(enable = "ssse3")]
     pub(super) unsafe fn deinterleave_ssse3(
@@ -686,8 +769,8 @@ mod x86_simd {
         simd_words
     }
 
-    #[target_feature(enable = "ssse3")]
-    pub(super) unsafe fn interleave_ssse3(
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe fn interleave_sse2(
         lo: &[u8],
         hi: &[u8],
         dst: &mut [u8],
@@ -823,8 +906,8 @@ mod x86_simd {
         simd_words
     }
 
-    #[target_feature(enable = "ssse3")]
-    pub(super) unsafe fn split_planar_ssse3(
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe fn split_planar_sse2(
         lo: &[u8],
         hi: &[u8],
         n0: &mut [u8],
@@ -1058,10 +1141,28 @@ fn gf_mul_add_slice(dst: &mut [u8], src: &[u8], coeff: u16) {
         // SAFETY: NEON is mandatory on aarch64.
         unsafe { gf_mul_add_slice_neon(&mut dst[..len], &src[..len], coeff) }
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
     {
-        gf_mul_add_slice_table(&mut dst[..len], &src[..len], coeff);
+        // Use the repair kernels for recovery volume creation as well. The small
+        // scratch planes stay on the stack and the table is built once per slice.
+        const WORDS: usize = 256;
+        let tbl = build_nibble_table(coeff);
+        let [mut n0, mut n1, mut n2, mut n3] = [[0u8; WORDS]; 4];
+        let [mut lo, mut hi] = [[0u8; WORDS]; 2];
+        for (d, s) in dst[..len]
+            .chunks_mut(2 * WORDS)
+            .zip(src[..len].chunks(2 * WORDS))
+        {
+            let n = d.len() / 2;
+            let (lo, hi) = (&mut lo[..n], &mut hi[..n]);
+            split_interleaved_to_nibbles(s, &mut n0, &mut n1, &mut n2, &mut n3);
+            deinterleave_slice(d, lo, hi);
+            gf_mul_add_planar_1out(lo, hi, &n0, &n1, &n2, &n3, &tbl);
+            interleave_slice(lo, hi, d);
+        }
     }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    gf_mul_add_slice_table(&mut dst[..len], &src[..len], coeff);
 }
 
 #[inline]
@@ -1155,6 +1256,7 @@ unsafe fn gf_mul_add_slice_neon(dst: &mut [u8], src: &[u8], coeff: u16) {
 }
 
 /// 2-table split-byte GF(2^16) multiply-add (1 KiB L1-resident table, zero inner branches).
+#[cfg(any(test, not(target_arch = "x86_64")))]
 fn gf_mul_add_slice_table(dst: &mut [u8], src: &[u8], coeff: u16) {
     let t = gf16_tables();
     let log_c = t.log[coeff as usize] as u32;
@@ -1504,7 +1606,7 @@ pub fn load_recovery_slices_from_files(set: &mut Par2Set, paths: &[PathBuf]) -> 
             let n_threads = std::thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(4)
-                .min(candidates.len())
+                .min(candidates.len().div_ceil(4))
                 .clamp(1, 16);
             let next_idx = std::sync::atomic::AtomicUsize::new(0);
             let data_ref = data.as_slice();
@@ -1516,15 +1618,31 @@ pub fn load_recovery_slices_from_files(set: &mut Par2Set, paths: &[PathBuf]) -> 
                     handles.push(s.spawn(move || {
                         let mut out = Vec::new();
                         loop {
-                            let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                            if idx >= cand_ref.len() {
+                            let i = next_ref.fetch_add(4, Ordering::Relaxed);
+                            if i >= cand_ref.len() {
                                 break;
                             }
-                            let (cpos, clen, exponent, expected_hash) = cand_ref[idx];
-                            let actual_hash: [u8; 16] =
-                                Md5::digest(&data_ref[cpos + 32..cpos + clen]).into();
-                            if actual_hash == expected_hash {
-                                out.push((exponent, data_ref[cpos + 68..cpos + clen].to_vec()));
+                            let group = &cand_ref[i..(i + 4).min(cand_ref.len())];
+                            let packet = |&(pos, len, _, _): &(usize, usize, u32, [u8; 16])| {
+                                &data_ref[pos + 32..pos + len]
+                            };
+                            let hashes =
+                                if group.len() == 4 && group.iter().all(|p| p.1 == group[0].1) {
+                                    Some(md5_lanes::digest4(std::array::from_fn(|j| {
+                                        packet(&group[j])
+                                    })))
+                                } else {
+                                    None
+                                };
+                            for (j, p) in group.iter().enumerate() {
+                                let hash = hashes
+                                    .as_ref()
+                                    .map(|h| h[j])
+                                    .unwrap_or_else(|| Md5::digest(packet(p)).into());
+                                let (pos, len, exponent, expected) = *p;
+                                if hash == expected {
+                                    out.push((exponent, data_ref[pos + 68..pos + len].to_vec()));
+                                }
                             }
                         }
                         out
@@ -1576,7 +1694,7 @@ pub fn refresh_recovery_slices(
 }
 
 fn find_magic(haystack: &[u8]) -> Option<usize> {
-    haystack.windows(8).position(|w| w == PAR2_MAGIC)
+    memchr::memmem::find(haystack, PAR2_MAGIC)
 }
 
 const ZERO_PAD: [u8; 4096] = [0u8; 4096];
@@ -1621,6 +1739,50 @@ fn compute_slice_checksum(data: &[u8], slice_size: usize) -> Par2SliceChecksum {
         md5: md5_hasher.finalize().into(),
         crc32,
     }
+}
+
+// Repair streams always provide equally long stripes for all missing slices, including
+// the zero padding of the final slice. Keep those streams in the same lanes until EOF.
+enum RepairMd5 {
+    Four(Box<md5_lanes::FourMd5>),
+    Tail(Vec<Md5>),
+}
+
+impl RepairMd5 {
+    fn new(count: usize) -> Self {
+        if count == 4 {
+            Self::Four(Box::new(md5_lanes::FourMd5::new()))
+        } else {
+            Self::Tail((0..count).map(|_| Md5::new()).collect())
+        }
+    }
+
+    fn update(&mut self, stripes: &[Vec<u8>]) {
+        match self {
+            Self::Four(h) => h.update(std::array::from_fn(|i| stripes[i].as_slice())),
+            Self::Tail(h) => {
+                for (state, data) in h.iter_mut().zip(stripes) {
+                    state.update(data);
+                }
+            }
+        }
+    }
+
+    fn finish(self) -> Vec<[u8; 16]> {
+        match self {
+            Self::Four(h) => h.finish().into(),
+            Self::Tail(hashers) => hashers.into_iter().map(|h| h.finalize().into()).collect(),
+        }
+    }
+}
+
+/// Verify four full, adjacent equal-sized slices without altering the last-slice zero padding rules.
+fn verify_four_slices(data: &[u8], size: usize, expected: &[Par2SliceChecksum]) -> [bool; 4] {
+    let slices = std::array::from_fn(|i| &data[i * size..(i + 1) * size]);
+    let md5 = md5_lanes::digest4(slices);
+    std::array::from_fn(|i| {
+        md5[i] == expected[i].md5 && crc32fast::hash(slices[i]) == expected[i].crc32
+    })
 }
 
 use std::sync::Arc;
@@ -1732,7 +1894,10 @@ pub fn verify_par2_range_fast(
     };
     let slice_size_usize = slice_size as usize;
     let mut out = Vec::new();
-    for sidx in first_slice..=last_slice {
+    let mut next = first_slice;
+    while next <= last_slice {
+        let sidx = next;
+        next += 1;
         if sidx >= spec.checksums.len() {
             break;
         }
@@ -1745,6 +1910,20 @@ pub fn verify_par2_range_fast(
             let rel_start = (s_start - offset) as usize;
             let rel_end = (s_end - offset) as usize;
             let slice_data = &data[rel_start..rel_end];
+            if full_md5_verify
+                && spec.checksums.len() - sidx >= 4
+                && (total_size - s_start) / slice_size >= 4
+                && (data.len() - rel_start) / slice_size_usize >= 4
+            {
+                let group = verify_four_slices(
+                    &data[rel_start..],
+                    slice_size_usize,
+                    &spec.checksums[sidx..],
+                );
+                out.extend(group.into_iter().enumerate().map(|(i, ok)| (sidx + i, ok)));
+                next += 3;
+                continue;
+            }
             let expected = spec.checksums[sidx];
             let ok = if !full_md5_verify {
                 let actual_crc = if slice_data.len() == data.len() {
@@ -2362,8 +2541,11 @@ pub fn verify_par2_set_cancellable(
         let mut file_reread_bytes = 0u64;
         let mut buf: Vec<u8> = Vec::new();
 
-        for sidx in 0..num_slices {
-            if (sidx & 15) == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        let mut next_slice = 0;
+        while next_slice < num_slices {
+            let sidx = next_slice;
+            next_slice += 1;
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 return Err(NzbError::Cancelled);
             }
             let offset = (sidx as u64) * set.slice_size;
@@ -2375,6 +2557,34 @@ pub fn verify_par2_set_cancellable(
             if cached_map.and_then(|m| m.get(&sidx)) == Some(&true) {
                 ok_cnt += 1;
                 continue;
+            }
+
+            // Bound scratch to 4 MiB and retain sparse-cache and cancellation behavior.
+            if (full_md5_verify || !damaged.is_empty() || file_len != desc.length)
+                && slice_size <= 1024 * 1024
+                && (desc.length - offset) / set.slice_size >= 4
+                && (file_len - offset) / set.slice_size >= 4
+                && (sidx..sidx + 4).all(|i| cached_map.and_then(|m| m.get(&i)) != Some(&true))
+            {
+                if let Some(group) = expected.and_then(|e| e.get(sidx..sidx + 4)) {
+                    let n = 4 * slice_size;
+                    buf.resize(n, 0);
+                    f.seek(SeekFrom::Start(offset))?;
+                    f.read_exact(&mut buf[..n])?;
+                    file_reread_bytes += n as u64;
+                    for (i, ok) in verify_four_slices(&buf, slice_size, group)
+                        .into_iter()
+                        .enumerate()
+                    {
+                        if ok {
+                            ok_cnt += 1;
+                        } else {
+                            damaged.push(sidx + i);
+                        }
+                    }
+                    next_slice += 3;
+                    continue;
+                }
             }
 
             if buf.len() < slice_size {
@@ -2660,9 +2870,11 @@ pub fn repair_par2_set_cancellable(
 
     // Accumulate exact PAR2 slice checksums (MD5 + CRC32) for every reconstructed slice in memory
     // across stripes so post-repair verification requires ZERO extra disk reads when IFSC is present.
-    let mut slice_hashers: Vec<(Md5, crc32fast::Hasher)> = (0..m)
-        .map(|_| (Md5::new(), crc32fast::Hasher::new()))
+    let mut md5_groups: Vec<_> = (0..m)
+        .step_by(4)
+        .map(|i| RepairMd5::new((m - i).min(4)))
         .collect();
+    let mut crc_hashers: Vec<_> = (0..m).map(|_| crc32fast::Hasher::new()).collect();
 
     struct BatchSlot {
         bufs: Vec<Vec<u8>>,
@@ -3239,33 +3451,27 @@ pub fn repair_par2_set_cancellable(
             .into_iter()
             .map(|ch| ch.into_inner().unwrap())
             .collect();
-        let hash_threads = threads.min(m).max(1);
-        let gather_slice_chunk = m.div_ceil(hash_threads).max(1);
+        let groups_per_worker = md5_groups.len().div_ceil(threads.max(1));
+        let per_worker = groups_per_worker * 4;
         std::thread::scope(|s| {
-            let mut rem_stripes = recovered_stripes.as_mut_slice();
-            let mut rem_hashers = slice_hashers.as_mut_slice();
-            let chunks_ro = chunks_done.as_slice();
-            let mut base_c = 0usize;
-            while !rem_stripes.is_empty() {
-                let take = gather_slice_chunk.min(rem_stripes.len());
-                let (st_part, st_rest) = rem_stripes.split_at_mut(take);
-                let (hs_part, hs_rest) = rem_hashers.split_at_mut(take);
-                rem_stripes = st_rest;
-                rem_hashers = hs_rest;
-                let c0 = base_c;
-                base_c += take;
+            let chunks_ro = &chunks_done;
+            for (worker, ((stripes, crcs), hashers)) in recovered_stripes
+                .chunks_mut(per_worker)
+                .zip(crc_hashers.chunks_mut(per_worker))
+                .zip(md5_groups.chunks_mut(groups_per_worker))
+                .enumerate()
+            {
                 s.spawn(move || {
-                    for (local_i, (stripe, hasher)) in
-                        st_part.iter_mut().zip(hs_part.iter_mut()).enumerate()
-                    {
-                        let c = c0 + local_i;
+                    for (i, (stripe, crc)) in stripes.iter_mut().zip(crcs).enumerate() {
+                        let column = worker * per_worker + i;
                         for ch in chunks_ro {
-                            let b0 = ch.w_start * 2;
-                            let b1 = ch.w_end * 2;
-                            stripe[b0..b1].copy_from_slice(&ch.out_interleaved[c]);
+                            stripe[ch.w_start * 2..ch.w_end * 2]
+                                .copy_from_slice(&ch.out_interleaved[column]);
                         }
-                        hasher.0.update(&*stripe);
-                        hasher.1.update(&*stripe);
+                        crc.update(stripe);
+                    }
+                    for (group, stripes) in hashers.iter_mut().zip(stripes.chunks(4)) {
+                        group.update(stripes);
                     }
                 });
             }
@@ -3321,12 +3527,13 @@ pub fn repair_par2_set_cancellable(
     // 1. Verify every reconstructed slice's in-memory MD5 + CRC32 against IFSC checksums (0 extra reads!).
     // 2. For any file lacking complete IFSC checksums, fall back to bounded 256 KiB streaming MD5.
     let mut verified_after = true;
-    for (c, (md5_h, crc_h)) in slice_hashers.into_iter().enumerate() {
+    let md5s = md5_groups.into_iter().flat_map(RepairMd5::finish);
+    for (c, (md5, crc_h)) in md5s.zip(crc_hashers).enumerate() {
         let gs = &global_slices[missing_indices[c]];
         if let Some(csums) = set.checksums.get(&gs.file_id) {
             if let Some(expected) = csums.get(gs.local_idx) {
                 let actual = Par2SliceChecksum {
-                    md5: md5_h.finalize().into(),
+                    md5,
                     crc32: crc_h.finalize(),
                 };
                 if actual != *expected {
@@ -3550,6 +3757,33 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
+    fn strict_range_verify_preserves_slice_indices_and_checks_both_hashes() {
+        let size = 68;
+        let data: Vec<u8> = (0..size * 9 + 17).map(|i| (i * 43) as u8).collect();
+        let mut spec = Par2FileSpec {
+            set_id: [0; 16],
+            file_id: [0; 16],
+            length: data.len() as u64,
+            slice_size: size as u64,
+            checksums: data
+                .chunks(size)
+                .map(|s| compute_slice_checksum(s, size))
+                .collect(),
+        };
+        for lane in 1..=8 {
+            if lane % 2 == 0 {
+                spec.checksums[lane].crc32 ^= 1;
+            } else {
+                spec.checksums[lane].md5[0] ^= 1;
+            }
+            let got = verify_par2_range_fast(&spec, 3, &data[3..], spec.length, None, true);
+            assert_eq!(got, (1..=9).map(|i| (i, i != lane)).collect::<Vec<_>>());
+            spec.checksums[lane] =
+                compute_slice_checksum(&data[lane * size..(lane + 1) * size], size);
+        }
+    }
+
+    #[test]
     fn test_pure_rust_par2_create_verify_and_inplace_repair() {
         let dir = tempdir().unwrap();
         let f1 = dir.path().join("alpha.bin");
@@ -3603,6 +3837,33 @@ mod tests {
         {
             use std::os::unix::fs::MetadataExt;
             assert_eq!(std::fs::metadata(&f1).unwrap().ino(), orig_ino);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn baseline_sse2_gf_matches_field_multiplication() {
+        const N: usize = 47;
+        let src: Vec<u8> = (0..N * 2).map(|k| (k * 53 + 71) as u8).collect();
+        let initial: Vec<u8> = (0..N * 2).map(|k| (k * 41 + 3) as u8).collect();
+        for coeff in [0, 1, 2, 0x1020, 0x8001, 0xffff] {
+            let [mut lo, mut hi] = [[0; N]; 2];
+            let [mut a, mut b, mut c, mut d] = [[0; N]; 4];
+            let mut out = [0; N * 2];
+            let tbl = build_nibble_table(coeff);
+            // SAFETY: x86-64 guarantees SSE2 and every plane contains N words.
+            let n = unsafe {
+                x86_simd::deinterleave_sse2(&initial, &mut lo, &mut hi, N);
+                x86_simd::split_interleaved_sse2(&src, [&mut a, &mut b, &mut c, &mut d], N);
+                x86_simd::gf_add_sse2(&mut lo, &mut hi, [&a, &b, &c, &d], &tbl, N);
+                x86_simd::interleave_sse2(&lo, &hi, &mut out, N)
+            };
+            assert_eq!(n, N / 16 * 16);
+            for i in 0..n {
+                let word = |src: &[u8]| u16::from_le_bytes([src[2 * i], src[2 * i + 1]]);
+                assert_eq!(word(&out), word(&initial) ^ gf_mul(word(&src), coeff));
+            }
+            assert!(out[2 * n..].iter().all(|v| *v == 0));
         }
     }
 
@@ -4501,7 +4762,7 @@ mod tests {
                         d_lo[i] ^= tbl.lo[0][a] ^ tbl.lo[1][b] ^ tbl.lo[2][c] ^ tbl.lo[3][d];
                         d_hi[i] ^= tbl.hi[0][a] ^ tbl.hi[1][b] ^ tbl.hi[2][c] ^ tbl.hi[3][d];
                     }
-                    let k4 = x86_simd::interleave_ssse3(&d_lo, &d_hi, &mut out, words);
+                    let k4 = x86_simd::interleave_sse2(&d_lo, &d_hi, &mut out, words);
                     for i in k4..words {
                         out[i * 2] = d_lo[i];
                         out[i * 2 + 1] = d_hi[i];

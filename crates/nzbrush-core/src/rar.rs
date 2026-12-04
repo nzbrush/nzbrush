@@ -6,218 +6,63 @@ use crate::rar4_lz::{
     compress_rar29_stream, decode_rar4_unicode_name, decompress_rar20_stream, Rar20Decoder,
     Rar29Decoder,
 };
-use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+
+use crate::rar4_lz::{BitSource, CanonHuff as HuffTable, MsbBitReader as BitReader};
+use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
+use ring::{digest, hmac};
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-// ============================================================================
-// Pure-Rust Cryptographic Primitives: FIPS 197 AES-128/256 CBC,
-// RFC 2104/2898 HMAC-SHA256 & PBKDF2-HMAC-SHA256 (RAR5), FIPS 180-4 SHA-1 (RAR4)
-// ============================================================================
-
-const AES_SBOX: [u8; 256] = [
-    0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
-    0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
-    0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f, 0xf7, 0xcc, 0x34, 0xa5, 0xe5, 0xf1, 0x71, 0xd8, 0x31, 0x15,
-    0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a, 0x07, 0x12, 0x80, 0xe2, 0xeb, 0x27, 0xb2, 0x75,
-    0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e, 0x5a, 0xa0, 0x52, 0x3b, 0xd6, 0xb3, 0x29, 0xe3, 0x2f, 0x84,
-    0x53, 0xd1, 0x00, 0xed, 0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb, 0xbe, 0x39, 0x4a, 0x4c, 0x58, 0xcf,
-    0xd0, 0xef, 0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45, 0xf9, 0x02, 0x7f, 0x50, 0x3c, 0x9f, 0xa8,
-    0x51, 0xa3, 0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5, 0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff, 0xf3, 0xd2,
-    0xcd, 0x0c, 0x13, 0xec, 0x5f, 0x97, 0x44, 0x17, 0xc4, 0xa7, 0x7e, 0x3d, 0x64, 0x5d, 0x19, 0x73,
-    0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a, 0x90, 0x88, 0x46, 0xee, 0xb8, 0x14, 0xde, 0x5e, 0x0b, 0xdb,
-    0xe0, 0x32, 0x3a, 0x0a, 0x49, 0x06, 0x24, 0x5c, 0xc2, 0xd3, 0xac, 0x62, 0x91, 0x95, 0xe4, 0x79,
-    0xe7, 0xc8, 0x37, 0x6d, 0x8d, 0xd5, 0x4e, 0xa9, 0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a, 0xae, 0x08,
-    0xba, 0x78, 0x25, 0x2e, 0x1c, 0xa6, 0xb4, 0xc6, 0xe8, 0xdd, 0x74, 0x1f, 0x4b, 0xbd, 0x8b, 0x8a,
-    0x70, 0x3e, 0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e, 0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1, 0x1d, 0x9e,
-    0xe1, 0xf8, 0x98, 0x11, 0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf,
-    0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16,
-];
-
-const AES_INV_SBOX: [u8; 256] = [
-    0x52, 0x09, 0x6a, 0xd5, 0x30, 0x36, 0xa5, 0x38, 0xbf, 0x40, 0xa3, 0x9e, 0x81, 0xf3, 0xd7, 0xfb,
-    0x7c, 0xe3, 0x39, 0x82, 0x9b, 0x2f, 0xff, 0x87, 0x34, 0x8e, 0x43, 0x44, 0xc4, 0xde, 0xe9, 0xcb,
-    0x54, 0x7b, 0x94, 0x32, 0xa6, 0xc2, 0x23, 0x3d, 0xee, 0x4c, 0x95, 0x0b, 0x42, 0xfa, 0xc3, 0x4e,
-    0x08, 0x2e, 0xa1, 0x66, 0x28, 0xd9, 0x24, 0xb2, 0x76, 0x5b, 0xa2, 0x49, 0x6d, 0x8b, 0xd1, 0x25,
-    0x72, 0xf8, 0xf6, 0x64, 0x86, 0x68, 0x98, 0x16, 0xd4, 0xa4, 0x5c, 0xcc, 0x5d, 0x65, 0xb6, 0x92,
-    0x6c, 0x70, 0x48, 0x50, 0xfd, 0xed, 0xb9, 0xda, 0x5e, 0x15, 0x46, 0x57, 0xa7, 0x8d, 0x9d, 0x84,
-    0x90, 0xd8, 0xab, 0x00, 0x8c, 0xbc, 0xd3, 0x0a, 0xf7, 0xe4, 0x58, 0x05, 0xb8, 0xb3, 0x45, 0x06,
-    0xd0, 0x2c, 0x1e, 0x8f, 0xca, 0x3f, 0x0f, 0x02, 0xc1, 0xaf, 0xbd, 0x03, 0x01, 0x13, 0x8a, 0x6b,
-    0x3a, 0x91, 0x11, 0x41, 0x4f, 0x67, 0xdc, 0xea, 0x97, 0xf2, 0xcf, 0xce, 0xf0, 0xb4, 0xe6, 0x73,
-    0x96, 0xac, 0x74, 0x22, 0xe7, 0xad, 0x35, 0x85, 0xe2, 0xf9, 0x37, 0xe8, 0x1c, 0x75, 0xdf, 0x6e,
-    0x47, 0xf1, 0x1a, 0x71, 0x1d, 0x29, 0xc5, 0x89, 0x6f, 0xb7, 0x62, 0x0e, 0xaa, 0x18, 0xbe, 0x1b,
-    0xfc, 0x56, 0x3e, 0x4b, 0xc6, 0xd2, 0x79, 0x20, 0x9a, 0xdb, 0xc0, 0xfe, 0x78, 0xcd, 0x5a, 0xf4,
-    0x1f, 0xdd, 0xa8, 0x33, 0x88, 0x07, 0xc7, 0x31, 0xb1, 0x12, 0x10, 0x59, 0x27, 0x80, 0xec, 0x5f,
-    0x60, 0x51, 0x7f, 0xa9, 0x19, 0xb5, 0x4a, 0x0d, 0x2d, 0xe5, 0x7a, 0x9f, 0x93, 0xc9, 0x9c, 0xef,
-    0xa0, 0xe0, 0x3b, 0x4d, 0xae, 0x2a, 0xf5, 0xb0, 0xc8, 0xeb, 0xbb, 0x3c, 0x83, 0x53, 0x99, 0x61,
-    0x17, 0x2b, 0x04, 0x7e, 0xba, 0x77, 0xd6, 0x26, 0xe1, 0x69, 0x14, 0x63, 0x55, 0x21, 0x0c, 0x7d,
-];
-
-const RCON: [u8; 11] = [0x00, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36];
-
-#[inline]
-fn xtime(x: u8) -> u8 {
-    (x << 1) ^ (if (x & 0x80) != 0 { 0x1b } else { 0 })
-}
-
-#[inline]
-fn gmul_2(x: u8) -> u8 {
-    xtime(x)
-}
-
-#[inline]
-fn gmul_3(x: u8) -> u8 {
-    xtime(x) ^ x
-}
-
-#[inline]
-fn inv_mix_col(a0: u8, a1: u8, a2: u8, a3: u8) -> (u8, u8, u8, u8) {
-    #[inline]
-    fn powers(x: u8) -> (u8, u8, u8) {
-        let x2 = xtime(x);
-        let x4 = xtime(x2);
-        let x8 = xtime(x4);
-        (x2, x4, x8)
-    }
-    let (a0_2, a0_4, a0_8) = powers(a0);
-    let (a1_2, a1_4, a1_8) = powers(a1);
-    let (a2_2, a2_4, a2_8) = powers(a2);
-    let (a3_2, a3_4, a3_8) = powers(a3);
-
-    // 14 = 8^4^2, 11 = 8^2^1, 13 = 8^4^1, 9 = 8^1
-    let r0 = (a0_8 ^ a0_4 ^ a0_2) ^ (a1_8 ^ a1_2 ^ a1) ^ (a2_8 ^ a2_4 ^ a2) ^ (a3_8 ^ a3);
-    let r1 = (a0_8 ^ a0) ^ (a1_8 ^ a1_4 ^ a1_2) ^ (a2_8 ^ a2_2 ^ a2) ^ (a3_8 ^ a3_4 ^ a3);
-    let r2 = (a0_8 ^ a0_4 ^ a0) ^ (a1_8 ^ a1) ^ (a2_8 ^ a2_4 ^ a2_2) ^ (a3_8 ^ a3_2 ^ a3);
-    let r3 = (a0_8 ^ a0_2 ^ a0) ^ (a1_8 ^ a1_4 ^ a1) ^ (a2_8 ^ a2) ^ (a3_8 ^ a3_4 ^ a3_2);
-    (r0, r1, r2, r3)
-}
-
-struct AesKeySchedule {
-    round_keys: Vec<[u8; 16]>,
-    rounds: usize,
+// AES backends dispatch at runtime and support parallel decryption of independent
+// ciphertext blocks. CBC's XOR with the previous ciphertext follows decryption.
+enum AesKeySchedule {
+    Aes128(aes::Aes128),
+    Aes192(aes::Aes192),
+    Aes256(aes::Aes256),
 }
 
 impl AesKeySchedule {
     fn new(key: &[u8]) -> Self {
-        let nk = key.len() / 4; // 4 for AES-128, 8 for AES-256
-        let rounds = nk + 6; // 10 or 14
-        let total_words = 4 * (rounds + 1);
-        let mut w = vec![[0u8; 4]; total_words];
-        for i in 0..nk {
-            w[i] = [key[4 * i], key[4 * i + 1], key[4 * i + 2], key[4 * i + 3]];
+        match key.len() {
+            16 => Self::Aes128(aes::Aes128::new_from_slice(key).unwrap()),
+            24 => Self::Aes192(aes::Aes192::new_from_slice(key).unwrap()),
+            32 => Self::Aes256(aes::Aes256::new_from_slice(key).unwrap()),
+            _ => panic!("invalid AES key length"),
         }
-        for i in nk..total_words {
-            let mut temp = w[i - 1];
-            if i % nk == 0 {
-                temp = [
-                    AES_SBOX[temp[1] as usize] ^ RCON[i / nk],
-                    AES_SBOX[temp[2] as usize],
-                    AES_SBOX[temp[3] as usize],
-                    AES_SBOX[temp[0] as usize],
-                ];
-            } else if nk > 6 && i % nk == 4 {
-                temp = [
-                    AES_SBOX[temp[0] as usize],
-                    AES_SBOX[temp[1] as usize],
-                    AES_SBOX[temp[2] as usize],
-                    AES_SBOX[temp[3] as usize],
-                ];
-            }
-            for j in 0..4 {
-                w[i][j] = w[i - nk][j] ^ temp[j];
-            }
-        }
-        let mut round_keys = Vec::with_capacity(rounds + 1);
-        for r in 0..=rounds {
-            let mut rk = [0u8; 16];
-            for c in 0..4 {
-                rk[4 * c..4 * c + 4].copy_from_slice(&w[4 * r + c]);
-            }
-            round_keys.push(rk);
-        }
-        Self { round_keys, rounds }
     }
 
     fn encrypt_block(&self, input: &[u8; 16]) -> [u8; 16] {
-        let mut s = *input;
-        for i in 0..16 {
-            s[i] ^= self.round_keys[0][i];
+        let mut b = aes::cipher::Block::<aes::Aes128>::from(*input);
+        match self {
+            Self::Aes128(c) => c.encrypt_block(&mut b),
+            Self::Aes192(c) => c.encrypt_block(&mut b),
+            Self::Aes256(c) => c.encrypt_block(&mut b),
         }
-        for rk in &self.round_keys[1..self.rounds] {
-            for b in &mut s {
-                *b = AES_SBOX[*b as usize];
-            }
-            // ShiftRows (column-major state: index = 4*col + row)
-            s = [
-                s[0], s[5], s[10], s[15], s[4], s[9], s[14], s[3], s[8], s[13], s[2], s[7], s[12],
-                s[1], s[6], s[11],
-            ];
-            // MixColumns
-            for c in 0..4 {
-                let i = 4 * c;
-                let (a0, a1, a2, a3) = (s[i], s[i + 1], s[i + 2], s[i + 3]);
-                s[i] = gmul_2(a0) ^ gmul_3(a1) ^ a2 ^ a3;
-                s[i + 1] = a0 ^ gmul_2(a1) ^ gmul_3(a2) ^ a3;
-                s[i + 2] = a0 ^ a1 ^ gmul_2(a2) ^ gmul_3(a3);
-                s[i + 3] = gmul_3(a0) ^ a1 ^ a2 ^ gmul_2(a3);
-            }
-            for i in 0..16 {
-                s[i] ^= rk[i];
-            }
-        }
-        for b in &mut s {
-            *b = AES_SBOX[*b as usize];
-        }
-        s = [
-            s[0], s[5], s[10], s[15], s[4], s[9], s[14], s[3], s[8], s[13], s[2], s[7], s[12],
-            s[1], s[6], s[11],
-        ];
-        for i in 0..16 {
-            s[i] ^= self.round_keys[self.rounds][i];
-        }
-        s
+        b.into()
     }
 
-    fn decrypt_block(&self, input: &[u8; 16]) -> [u8; 16] {
-        let mut s = *input;
-        for i in 0..16 {
-            s[i] ^= self.round_keys[self.rounds][i];
-        }
-        for r in (1..self.rounds).rev() {
-            // InvShiftRows
-            s = [
-                s[0], s[13], s[10], s[7], s[4], s[1], s[14], s[11], s[8], s[5], s[2], s[15], s[12],
-                s[9], s[6], s[3],
-            ];
-            for b in &mut s {
-                *b = AES_INV_SBOX[*b as usize];
+    fn decrypt_cbc(&self, input: &[[u8; 16]], prev: &mut [u8; 16], out: &mut Vec<u8>) {
+        out.reserve(input.len() * 16);
+        for group in input.chunks(8) {
+            let mut scratch = [aes::cipher::Block::<aes::Aes128>::default(); 8];
+            let blocks = &mut scratch[..group.len()];
+            for (dst, src) in blocks.iter_mut().zip(group) {
+                *dst = (*src).into();
             }
-            for i in 0..16 {
-                s[i] ^= self.round_keys[r][i];
+            match self {
+                Self::Aes128(c) => c.decrypt_blocks(blocks),
+                Self::Aes192(c) => c.decrypt_blocks(blocks),
+                Self::Aes256(c) => c.decrypt_blocks(blocks),
             }
-            // InvMixColumns
-            for c in 0..4 {
-                let i = 4 * c;
-                let (r0, r1, r2, r3) = inv_mix_col(s[i], s[i + 1], s[i + 2], s[i + 3]);
-                s[i] = r0;
-                s[i + 1] = r1;
-                s[i + 2] = r2;
-                s[i + 3] = r3;
+            for (plain, encrypted) in blocks.iter_mut().zip(group) {
+                for (byte, iv) in plain.iter_mut().zip(&*prev) {
+                    *byte ^= iv;
+                }
+                out.extend_from_slice(plain);
+                *prev = *encrypted;
             }
         }
-        s = [
-            s[0], s[13], s[10], s[7], s[4], s[1], s[14], s[11], s[8], s[5], s[2], s[15], s[12],
-            s[9], s[6], s[3],
-        ];
-        for b in &mut s {
-            *b = AES_INV_SBOX[*b as usize];
-        }
-        for i in 0..16 {
-            s[i] ^= self.round_keys[0][i];
-        }
-        s
     }
 }
 
@@ -241,16 +86,8 @@ pub fn aes_cbc_encrypt(key: &[u8], iv: &[u8; 16], plain: &[u8]) -> Vec<u8> {
 }
 
 pub fn aes_cbc_decrypt(key: &[u8], iv: &[u8; 16], cipher: &[u8]) -> Vec<u8> {
-    let sched = AesKeySchedule::new(key);
     let mut out = Vec::with_capacity(cipher.len());
-    let mut prev = *iv;
-    for chunk in cipher.as_chunks::<16>().0 {
-        let pt = sched.decrypt_block(chunk);
-        for i in 0..16 {
-            out.push(pt[i] ^ prev[i]);
-        }
-        prev = *chunk;
-    }
+    AesCbcStreamDecryptor::new(key, iv).decrypt_into(cipher, &mut out);
     out
 }
 
@@ -285,29 +122,15 @@ impl AesCbcStreamDecryptor {
                 return;
             }
             self.pending[self.pending_len..16].copy_from_slice(&input[..need]);
-            let blk = self.pending;
-            let pt = self.sched.decrypt_block(&blk);
-            let mut plain = [0u8; 16];
-            for i in 0..16 {
-                plain[i] = pt[i] ^ self.prev[i];
-            }
-            out.extend_from_slice(&plain);
-            self.prev = blk;
+            let block = self.pending;
+            self.sched
+                .decrypt_cbc(std::slice::from_ref(&block), &mut self.prev, out);
             self.pending_len = 0;
             input = &input[need..];
         }
 
         let (chunks, rem) = input.as_chunks::<16>();
-        out.reserve(chunks.len() * 16);
-        for chunk in chunks {
-            let pt = self.sched.decrypt_block(chunk);
-            let mut plain = [0u8; 16];
-            for i in 0..16 {
-                plain[i] = pt[i] ^ self.prev[i];
-            }
-            out.extend_from_slice(&plain);
-            self.prev = *chunk;
-        }
+        self.sched.decrypt_cbc(chunks, &mut self.prev, out);
         if !rem.is_empty() {
             self.pending[..rem.len()].copy_from_slice(rem);
             self.pending_len = rem.len();
@@ -364,41 +187,20 @@ impl<R: Read> Read for AesCbcStreamReader<R> {
     }
 }
 
-fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
-    let mut k_block = [0u8; 64];
-    if key.len() > 64 {
-        let hashed = Sha256::digest(key);
-        k_block[..32].copy_from_slice(&hashed);
-    } else {
-        k_block[..key.len()].copy_from_slice(key);
-    }
-    let mut ipad = [0x36u8; 64];
-    let mut opad = [0x5cu8; 64];
-    for i in 0..64 {
-        ipad[i] ^= k_block[i];
-        opad[i] ^= k_block[i];
-    }
-    let mut inner = Sha256::new();
-    inner.update(ipad);
-    inner.update(msg);
-    let inner_hash = inner.finalize();
-
-    let mut outer = Sha256::new();
-    outer.update(opad);
-    outer.update(inner_hash);
-    outer.finalize().into()
+fn hmac_sha256(key: &hmac::Key, bytes: &[u8]) -> [u8; 32] {
+    hmac::sign(key, bytes).as_ref().try_into().unwrap()
 }
 
 /// RAR5 key derivation using PBKDF2-HMAC-SHA256:
 /// Returns `(aes256_key, hash_key, pw_check[8], pw_check_csum[4])`.
 pub fn rar5_derive_keys(password: &str, salt: &[u8; 16], lg2_count: u8) -> ([u8; 32], [u8; 32], [u8; 8], [u8; 4]) {
     let count = 1u32.checked_shl(lg2_count.min(24) as u32).unwrap_or(32768);
-    let pw = password.as_bytes();
+    let pw = hmac::Key::new(hmac::HMAC_SHA256, password.as_bytes());
     let mut msg = Vec::with_capacity(20);
     msg.extend_from_slice(salt);
     msg.extend_from_slice(&1u32.to_be_bytes());
 
-    let mut u = hmac_sha256(pw, &msg);
+    let mut u = hmac_sha256(&pw, &msg);
     let mut acc = u;
     let mut aes_key = [0u8; 32];
     let mut hash_key = [0u8; 32];
@@ -407,7 +209,7 @@ pub fn rar5_derive_keys(password: &str, salt: &[u8; 16], lg2_count: u8) -> ([u8;
     let total_iters = count + 32;
     for iter in 1..=total_iters {
         if iter > 1 {
-            u = hmac_sha256(pw, &u);
+            u = hmac_sha256(&pw, &u);
             for i in 0..32 {
                 acc[i] ^= u[i];
             }
@@ -426,16 +228,19 @@ pub fn rar5_derive_keys(password: &str, salt: &[u8; 16], lg2_count: u8) -> ([u8;
     for i in 0..32 {
         pw_check[i % 8] ^= pw_check_full[i];
     }
-    let csum_hash = Sha256::digest(pw_check);
+    let csum_hash = digest::digest(&digest::SHA256, &pw_check);
     let mut pw_check_csum = [0u8; 4];
-    pw_check_csum.copy_from_slice(&csum_hash[..4]);
+    pw_check_csum.copy_from_slice(&csum_hash.as_ref()[..4]);
 
     (aes_key, hash_key, pw_check, pw_check_csum)
 }
 
 /// Convert a plain CRC32 into RAR5's HMAC-SHA256 MAC-CRC32 when `RAR5_FHCRYPT_CHKSUM` (0x0002) is set.
 pub fn rar5_mac_crc32(hash_key: &[u8; 32], raw_crc32: u32) -> u32 {
-    let digest = hmac_sha256(hash_key, &raw_crc32.to_le_bytes());
+    let digest = hmac_sha256(
+        &hmac::Key::new(hmac::HMAC_SHA256, hash_key),
+        &raw_crc32.to_le_bytes(),
+    );
     let mut folded = [0u8; 4];
     for (i, &b) in digest.iter().enumerate() {
         folded[i & 3] ^= b;
@@ -443,156 +248,19 @@ pub fn rar5_mac_crc32(hash_key: &[u8; 32], raw_crc32: u32) -> u32 {
     u32::from_le_bytes(folded)
 }
 
-/// Pure-Rust FIPS 180-4 SHA-1 for RAR4 key derivation.
-struct Sha1 {
-    h: [u32; 5],
-    buf: Vec<u8>,
-    total_len: u64,
-}
-
-impl Sha1 {
-    fn new() -> Self {
-        Self {
-            h: [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0],
-            buf: Vec::with_capacity(128),
-            total_len: 0,
-        }
+// Legacy RAR 3.50+ rewrites complete interior SHA-1 blocks of password material
+// with the last 16 schedule words, in little-endian order, for the next iteration.
+fn rewrite_rar29_words(block: &mut [u8]) {
+    let mut words = std::array::from_fn::<_, 16, _>(|i| {
+        u32::from_be_bytes(block[4 * i..4 * i + 4].try_into().unwrap())
+    });
+    for i in 16..80 {
+        words[i % 16] =
+            (words[(i - 3) % 16] ^ words[(i - 8) % 16] ^ words[(i - 14) % 16] ^ words[i % 16])
+                .rotate_left(1);
     }
-
-    fn update(&mut self, data: &[u8]) {
-        self.total_len += data.len() as u64;
-        self.buf.extend_from_slice(data);
-        while self.buf.len() >= 64 {
-            let block: [u8; 64] = self.buf[..64].try_into().unwrap();
-            self.compress(&block);
-            self.buf.drain(..64);
-        }
-    }
-
-    fn update_rar29(&mut self, data: &mut [u8], rar350_mode: bool) {
-        let j = (self.total_len as usize) & 63;
-        let len = data.len();
-        self.total_len += len as u64;
-        if j + len > 63 {
-            let first = 64 - j;
-            self.buf.extend_from_slice(&data[..first]);
-            let blk: [u8; 64] = self.buf[..64].try_into().unwrap();
-            self.compress(&blk);
-            self.buf.clear();
-            let mut i = first;
-            while i + 63 < len {
-                let mut chunk: [u8; 64] = data[i..i + 64].try_into().unwrap();
-                if rar350_mode {
-                    self.compress_rar29_inplace(&mut chunk);
-                    data[i..i + 64].copy_from_slice(&chunk);
-                } else {
-                    self.compress(&chunk);
-                }
-                i += 64;
-            }
-            self.buf.extend_from_slice(&data[i..]);
-        } else {
-            self.buf.extend_from_slice(data);
-        }
-    }
-
-    /// RAR 2.9 / 3.x / 4.x `sha1_process_rar29` block transform: mirrors UnRAR's in-place
-    /// message-schedule transformation (`RawPut4` writeback of the 16 workspace words into `block`).
-    fn compress_rar29_inplace(&mut self, block: &mut [u8; 64]) {
-        let mut w = [0u32; 16];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes(block[4 * i..4 * i + 4].try_into().unwrap());
-        }
-        let [mut a, mut b, mut c, mut d, mut e] = self.h;
-        for i in 0..80 {
-            let wi = if i < 16 {
-                w[i]
-            } else {
-                let v = (w[(i + 13) & 15] ^ w[(i + 8) & 15] ^ w[(i + 2) & 15] ^ w[i & 15])
-                    .rotate_left(1);
-                w[i & 15] = v;
-                v
-            };
-            let (f, k) = match i {
-                0..=19 => ((b & c) | ((!b) & d), 0x5A827999u32),
-                20..=39 => (b ^ c ^ d, 0x6ED9EBA1u32),
-                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDCu32),
-                _ => (b ^ c ^ d, 0xCA62C1D6u32),
-            };
-            let temp = a
-                .rotate_left(5)
-                .wrapping_add(f)
-                .wrapping_add(e)
-                .wrapping_add(k)
-                .wrapping_add(wi);
-            e = d;
-            d = c;
-            c = b.rotate_left(30);
-            b = a;
-            a = temp;
-        }
-        self.h[0] = self.h[0].wrapping_add(a);
-        self.h[1] = self.h[1].wrapping_add(b);
-        self.h[2] = self.h[2].wrapping_add(c);
-        self.h[3] = self.h[3].wrapping_add(d);
-        self.h[4] = self.h[4].wrapping_add(e);
-        for i in 0..16 {
-            block[4 * i..4 * i + 4].copy_from_slice(&w[i].to_le_bytes());
-        }
-    }
-
-    fn compress(&mut self, block: &[u8; 64]) {
-        let mut w = [0u32; 80];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes(block[4 * i..4 * i + 4].try_into().unwrap());
-        }
-        for i in 16..80 {
-            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e] = self.h;
-        for (i, &wi) in w.iter().enumerate() {
-            let (f, k) = match i {
-                0..=19 => ((b & c) | ((!b) & d), 0x5A827999u32),
-                20..=39 => (b ^ c ^ d, 0x6ED9EBA1u32),
-                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDCu32),
-                _ => (b ^ c ^ d, 0xCA62C1D6u32),
-            };
-            let temp = a
-                .rotate_left(5)
-                .wrapping_add(f)
-                .wrapping_add(e)
-                .wrapping_add(k)
-                .wrapping_add(wi);
-            e = d;
-            d = c;
-            c = b.rotate_left(30);
-            b = a;
-            a = temp;
-        }
-        self.h[0] = self.h[0].wrapping_add(a);
-        self.h[1] = self.h[1].wrapping_add(b);
-        self.h[2] = self.h[2].wrapping_add(c);
-        self.h[3] = self.h[3].wrapping_add(d);
-        self.h[4] = self.h[4].wrapping_add(e);
-    }
-
-    fn finalize(mut self) -> [u8; 20] {
-        let bit_len = self.total_len * 8;
-        self.buf.push(0x80);
-        while (self.buf.len() % 64) != 56 {
-            self.buf.push(0);
-        }
-        self.buf.extend_from_slice(&bit_len.to_be_bytes());
-        while self.buf.len() >= 64 {
-            let block: [u8; 64] = self.buf[..64].try_into().unwrap();
-            self.compress(&block);
-            self.buf.drain(..64);
-        }
-        let mut out = [0u8; 20];
-        for i in 0..5 {
-            out[4 * i..4 * i + 4].copy_from_slice(&self.h[i].to_be_bytes());
-        }
-        out
+    for (dst, word) in block.chunks_exact_mut(4).zip(words) {
+        dst.copy_from_slice(&word.to_le_bytes());
     }
 }
 
@@ -618,26 +286,24 @@ pub fn rar4_derive_aes128_key_iv_ex(
     }
 
     const ROUNDS: u32 = 0x40000;
-    let mut sha = Sha1::new();
+    let mut sha = digest::Context::new(&digest::SHA1_FOR_LEGACY_USE_ONLY);
     let mut iv = [0u8; 16];
-
+    let stride = raw.len() + 3;
     for i in 0..ROUNDS {
-        sha.update_rar29(&mut raw, rar350_mode);
-        let p = [i as u8, (i >> 8) as u8, (i >> 16) as u8];
-        sha.update(&p);
+        sha.update(&raw);
+        if rar350_mode && raw.len() > 64 {
+            let first = 64 - ((i as usize * stride) & 63);
+            for block in raw[first..].chunks_exact_mut(64) {
+                rewrite_rar29_words(block);
+            }
+        }
+        sha.update(&i.to_le_bytes()[..3]);
         if i % (ROUNDS / 16) == 0 {
-            let snap = Sha1 {
-                h: sha.h,
-                buf: sha.buf.clone(),
-                total_len: sha.total_len,
-            };
-            let dig = snap.finalize();
-            // RAR4 takes byte 19 of intermediate digest for IV byte i/(ROUNDS/16)
-            iv[(i / (ROUNDS / 16)) as usize] = dig[19];
+            iv[(i / (ROUNDS / 16)) as usize] = sha.clone().finish().as_ref()[19];
         }
     }
-
-    let digest = sha.finalize();
+    let digest = sha.finish();
+    let digest = digest.as_ref();
     let mut key = [0u8; 16];
     // RAR4 stores the 4 32-bit words of SHA-1 digest in little-endian order for the 128-bit AES key
     for i in 0..4 {
@@ -650,35 +316,6 @@ pub fn rar4_derive_aes128_key_iv_ex(
 // ============================================================================
 // Pure-Rust Canonical Huffman & RAR5 Block LZ77 Decompressor / Compressor
 // ============================================================================
-
-struct BitReader<'a> {
-    data: &'a [u8],
-    bit_pos: usize,
-}
-
-impl<'a> BitReader<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self { data, bit_pos: 0 }
-    }
-
-    #[inline]
-    fn read_bits(&mut self, n: usize) -> Result<u32> {
-        if n == 0 {
-            return Ok(0);
-        }
-        if self.bit_pos + n > self.data.len() * 8 {
-            return Err(NzbError::Archive("Unexpected EOF in RAR bitstream".into()));
-        }
-        let mut val = 0u32;
-        for _ in 0..n {
-            let byte = self.data[self.bit_pos >> 3];
-            let bit = (byte >> (7 - (self.bit_pos & 7))) & 1;
-            val = (val << 1) | (bit as u32);
-            self.bit_pos += 1;
-        }
-        Ok(val)
-    }
-}
 
 struct BitWriter {
     data: Vec<u8>,
@@ -721,54 +358,6 @@ impl BitWriter {
     }
 }
 
-#[derive(Clone, Default)]
-struct HuffTable {
-    max_len: usize,
-    /// Map (bit_len, code) -> symbol, indexed cleanly by length buckets
-    by_len: Vec<HashMap<u32, u16>>,
-}
-
-impl HuffTable {
-    fn from_lengths(lengths: &[u8]) -> Result<Self> {
-        let max_len = lengths.iter().copied().max().unwrap_or(0) as usize;
-        if max_len > 15 {
-            return Err(NzbError::Archive("Huffman code length exceeds 15".into()));
-        }
-        let mut bl_count = vec![0u32; max_len + 1];
-        for &l in lengths {
-            if l > 0 {
-                bl_count[l as usize] += 1;
-            }
-        }
-        let mut next_code = vec![0u32; max_len + 1];
-        let mut code = 0u32;
-        for bits in 1..=max_len {
-            code = (code + bl_count[bits - 1]) << 1;
-            next_code[bits] = code;
-        }
-        let mut by_len = vec![HashMap::new(); max_len + 1];
-        for (sym, &l) in lengths.iter().enumerate() {
-            if l > 0 {
-                let c = next_code[l as usize];
-                next_code[l as usize] += 1;
-                by_len[l as usize].insert(c, sym as u16);
-            }
-        }
-        Ok(Self { max_len, by_len })
-    }
-
-    fn decode(&self, br: &mut BitReader<'_>) -> Result<u16> {
-        let mut code = 0u32;
-        for map in self.by_len.iter().take(self.max_len + 1).skip(1) {
-            code = (code << 1) | br.read_bits(1)?;
-            if let Some(&sym) = map.get(&code) {
-                return Ok(sym);
-            }
-        }
-        Err(NzbError::Archive("Invalid Huffman code in RAR stream".into()))
-    }
-}
-
 #[derive(Debug, Clone)]
 struct Rar5Filter {
     block_start: usize,
@@ -786,23 +375,74 @@ fn read_rar5_filter_vint(br: &mut BitReader<'_>) -> Result<usize> {
     Ok(val)
 }
 
+// Decode 16 differential bytes with a vector prefix sum. The last byte carries
+// into the next group, and each interleaved channel has its own carry.
+fn undo_delta(bytes: &mut [u8]) {
+    let mut carry = 0u8;
+    #[cfg(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_feature = "neon")
+    ))]
+    let bytes = {
+        let (groups, tail) = bytes.as_chunks_mut::<16>();
+        for group in groups {
+            // SAFETY: these architectures have baseline SSE2/NEON and group is exactly 16 bytes.
+            unsafe {
+                #[cfg(target_arch = "x86_64")]
+                {
+                    use std::arch::x86_64::*;
+                    let mut sum = _mm_loadu_si128(group.as_ptr().cast());
+                    sum = _mm_add_epi8(sum, _mm_slli_si128::<1>(sum));
+                    sum = _mm_add_epi8(sum, _mm_slli_si128::<2>(sum));
+                    sum = _mm_add_epi8(sum, _mm_slli_si128::<4>(sum));
+                    sum = _mm_add_epi8(sum, _mm_slli_si128::<8>(sum));
+                    _mm_storeu_si128(
+                        group.as_mut_ptr().cast(),
+                        _mm_sub_epi8(_mm_set1_epi8(carry as i8), sum),
+                    );
+                }
+                #[cfg(target_arch = "aarch64")]
+                {
+                    use std::arch::aarch64::*;
+                    let zero = vdupq_n_u8(0);
+                    let mut sum = vld1q_u8(group.as_ptr());
+                    sum = vaddq_u8(sum, vextq_u8::<15>(zero, sum));
+                    sum = vaddq_u8(sum, vextq_u8::<14>(zero, sum));
+                    sum = vaddq_u8(sum, vextq_u8::<12>(zero, sum));
+                    sum = vaddq_u8(sum, vextq_u8::<8>(zero, sum));
+                    vst1q_u8(group.as_mut_ptr(), vsubq_u8(vdupq_n_u8(carry), sum));
+                }
+            }
+            carry = group[15];
+        }
+        tail
+    };
+    for byte in bytes {
+        carry = carry.wrapping_sub(*byte);
+        *byte = carry;
+    }
+}
+
 fn apply_rar5_filter(buf: &mut [u8], f: &Rar5Filter, file_offset: usize) {
     let data_size = buf.len();
     match f.filter_type {
         // FILTER_DELTA (0)
         0 => {
             let channels = f.channels.max(1);
+            if channels == 1 {
+                undo_delta(buf);
+                return;
+            }
             let mut dst = vec![0u8; data_size];
-            let mut src_pos = 0usize;
-            for cur_ch in 0..channels {
-                let mut prev = 0u8;
-                let mut dest_pos = cur_ch;
-                while dest_pos < data_size && src_pos < data_size {
-                    prev = prev.wrapping_sub(buf[src_pos]);
-                    dst[dest_pos] = prev;
-                    src_pos += 1;
-                    dest_pos += channels;
+            let mut rest = &mut *buf;
+            for channel in 0..channels.min(data_size) {
+                let len = (data_size - channel).div_ceil(channels);
+                let (src, next) = rest.split_at_mut(len);
+                undo_delta(src);
+                for (slot, &value) in dst[channel..].iter_mut().step_by(channels).zip(src.iter()) {
+                    *slot = value;
                 }
+                rest = next;
             }
             buf.copy_from_slice(&dst);
         }
@@ -812,41 +452,59 @@ fn apply_rar5_filter(buf: &mut [u8], f: &Rar5Filter, file_offset: usize) {
             let cmp_e9 = f.filter_type == 2;
             let mut cur = 0usize;
             while cur + 4 < data_size {
-                let b = buf[cur];
-                cur += 1;
-                if b == 0xE8 || (cmp_e9 && b == 0xE9) {
-                    let cur_pos = (file_offset + cur) as i32;
-                    let addr = i32::from_le_bytes([buf[cur], buf[cur + 1], buf[cur + 2], buf[cur + 3]]);
-                    let new_addr = if addr < 0 {
-                        if addr + cur_pos >= 0 {
-                            addr + file_size
-                        } else {
-                            addr
-                        }
-                    } else if addr < file_size {
-                        addr - cur_pos
+                let candidates = &buf[cur..data_size - 4];
+                let hit = if cmp_e9 {
+                    memchr::memchr2(0xe8, 0xe9, candidates)
+                } else {
+                    memchr::memchr(0xe8, candidates)
+                };
+                let Some(index) = hit else { break };
+                cur += index + 1;
+                let cur_pos = file_offset.wrapping_add(cur) as i32;
+                let addr = i32::from_le_bytes(buf[cur..cur + 4].try_into().unwrap());
+                let new_addr = if addr < 0 {
+                    if addr.wrapping_add(cur_pos) >= 0 {
+                        addr + file_size
                     } else {
                         addr
-                    };
-                    buf[cur..cur + 4].copy_from_slice(&new_addr.to_le_bytes());
-                    cur += 4;
-                }
+                    }
+                } else if addr < file_size {
+                    addr.wrapping_sub(cur_pos)
+                } else {
+                    addr
+                };
+                buf[cur..cur + 4].copy_from_slice(&new_addr.to_le_bytes());
+                cur += 4;
             }
         }
         // FILTER_ARM (3)
         3 => {
-            let mut cur = 0usize;
-            while cur + 4 <= data_size {
-                if buf[cur + 3] == 0xEB {
-                    let offset = (buf[cur] as u32)
-                        | ((buf[cur + 1] as u32) << 8)
-                        | ((buf[cur + 2] as u32) << 16);
-                    let adj = offset.wrapping_sub(((file_offset + cur) as u32) / 4);
-                    buf[cur] = (adj & 0xFF) as u8;
-                    buf[cur + 1] = ((adj >> 8) & 0xFF) as u8;
-                    buf[cur + 2] = ((adj >> 16) & 0xFF) as u8;
+            use wide::u32x4;
+            let (chunks, tail) = buf.as_chunks_mut::<16>();
+            let tag = u32x4::splat(0xeb000000);
+            let mask = u32x4::splat(0x00ffffff);
+            let mut address = (file_offset as u32) >> 2;
+            for chunk in chunks {
+                let words = u32x4::new(std::array::from_fn(|i| {
+                    u32::from_le_bytes(chunk[4 * i..4 * i + 4].try_into().unwrap())
+                }));
+                let pos =
+                    (u32x4::splat(address) + u32x4::new([0, 1, 2, 3])) & u32x4::splat(0x3fffffff);
+                let filtered = (words & !mask)
+                    .cmp_eq(tag)
+                    .blend(((words - pos) & mask) | tag, words);
+                for (dst, value) in chunk.chunks_exact_mut(4).zip(filtered.to_array()) {
+                    dst.copy_from_slice(&value.to_le_bytes());
                 }
-                cur += 4;
+                address = address.wrapping_add(4) & 0x3fffffff;
+            }
+            for word in tail.chunks_exact_mut(4) {
+                if word[3] == 0xeb {
+                    let value =
+                        u32::from_le_bytes((&*word).try_into().unwrap()).wrapping_sub(address);
+                    word[..3].copy_from_slice(&value.to_le_bytes()[..3]);
+                }
+                address = address.wrapping_add(1) & 0x3fffffff;
             }
         }
         _ => {}
@@ -1262,12 +920,22 @@ fn copy_lz_match(out: &mut Vec<u8>, dist: usize, length: usize, limit: usize) ->
             out.len()
         )));
     }
-    for _ in 0..length {
-        if out.len() >= limit {
-            break;
+    let count = length.min(limit.saturating_sub(out.len()));
+    let start = out.len();
+    let src = start - dist;
+    if dist == 1 {
+        out.resize(start + count, out[src]);
+    } else {
+        // Seed one period; double the initialized run using the platform bulk copy.
+        // This preserves byte-at-a-time LZ overlap even when distance < vector width.
+        out.reserve(count);
+        let mut written = count.min(dist);
+        out.extend_from_within(src..src + written);
+        while written < count {
+            let n = written.min(count - written);
+            out.extend_from_within(start..start + n);
+            written += n;
         }
-        let b = out[out.len() - dist];
-        out.push(b);
     }
     Ok(())
 }
@@ -3785,6 +3453,122 @@ pub enum RarDecodeFailure {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn rar4_key_schedule_matches_legacy_at_block_boundaries() {
+        // Reference values from the original scalar implementation using UTF-16 "x".
+        for (length, legacy, key, iv) in [
+            (
+                28,
+                true,
+                "dee6499a5e3b8ce1fd3246c16db5454c",
+                "3248062a51bdea9c8a84c2ef732017a2",
+            ),
+            (
+                29,
+                false,
+                "dc9b9a47c95f1a9890bdecb7d89012ae",
+                "d525e79256048e091842ee31a757d301",
+            ),
+            (
+                29,
+                true,
+                "3e80eecb09dc24aeb595ae7cbec4288d",
+                "d5ff386583ceed3904719dd2741ad947",
+            ),
+            (
+                61,
+                true,
+                "7f30334b1a2a3d86207483208e4ae792",
+                "5677e8a73ef312ab31306e5078515aa0",
+            ),
+        ] {
+            let got = rar4_derive_aes128_key_iv_ex(&"x".repeat(length), Some(b"12345678"), legacy);
+            assert_eq!(hex::encode(got.0), key);
+            assert_eq!(hex::encode(got.1), iv);
+        }
+    }
+
+    #[test]
+    fn nist_cbc_decryption_with_split_ciphertext() {
+        let iv = std::array::from_fn(|i| i as u8);
+        let plain = hex::decode(concat!(
+            "6bc1bee22e409f96e93d7e117393172a",
+            "ae2d8a571e03ac9c9eb76fac45af8e51"
+        ))
+        .unwrap();
+        // NIST SP 800-38A F.2, first two blocks for each key size used by RAR.
+        let cases = [
+            (
+                "2b7e151628aed2a6abf7158809cf4f3c",
+                "7649abac8119b246cee98e9b12e9197d5086cb9b507219ee95db113a917678b2",
+            ),
+            (
+                "603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4",
+                "f58c4c04d6e5f1ba779eabfb5f7bfbd69cfc4e967edb808d679f777bc6702c7d",
+            ),
+        ];
+        for (key, ciphertext) in cases {
+            let key = hex::decode(key).unwrap();
+            let ciphertext = hex::decode(ciphertext).unwrap();
+            assert_eq!(aes_cbc_decrypt(&key, &iv, &ciphertext), plain);
+            for n in 1..=32 {
+                let mut decoder = AesCbcStreamDecryptor::new(&key, &iv);
+                let mut result = Vec::new();
+                for group in ciphertext.chunks(n) {
+                    decoder.decrypt_into(group, &mut result);
+                }
+                assert_eq!(result, plain);
+            }
+        }
+    }
+
+    #[test]
+    fn delta_and_arm_filters_match_scalar_across_boundaries() {
+        for len in [0, 1, 3, 4, 15, 16, 17, 31, 32, 65, 257] {
+            let input: Vec<u8> = (0..len)
+                .map(|i| if i % 8 == 3 { 0xeb } else { (i * 19) as u8 })
+                .collect();
+            for channels in [1, 2, 3, 7, 32] {
+                let mut want = vec![0; len];
+                let mut iter = input.iter();
+                for ch in 0..channels {
+                    let mut prev = 0u8;
+                    for i in (ch..len).step_by(channels) {
+                        prev = prev.wrapping_sub(*iter.next().unwrap());
+                        want[i] = prev;
+                    }
+                }
+                let mut got = input.clone();
+                let f = Rar5Filter {
+                    block_start: 0,
+                    block_length: len,
+                    filter_type: 0,
+                    channels,
+                };
+                apply_rar5_filter(&mut got, &f, 0);
+                assert_eq!(got, want);
+            }
+            let mut want = input.clone();
+            let start = (u32::MAX - 9) as usize;
+            for (i, w) in want.chunks_exact_mut(4).enumerate() {
+                if w[3] == 0xeb {
+                    let addr = u32::from_le_bytes((&*w).try_into().unwrap());
+                    let n = addr.wrapping_sub((start as u32).wrapping_add(i as u32 * 4) / 4);
+                    w[..3].copy_from_slice(&n.to_le_bytes()[..3]);
+                }
+            }
+            let mut got = input;
+            let f = Rar5Filter {
+                block_start: 0,
+                block_length: len,
+                filter_type: 3,
+                channels: 1,
+            };
+            apply_rar5_filter(&mut got, &f, start);
+            assert_eq!(got, want);
+        }
+    }
 
     #[test]
     fn test_rar5_compressed_and_aes256_pbkdf2_multivolume_roundtrip() {

@@ -12,6 +12,7 @@ const RAR29_WINDOW_SIZE: usize = 1 << 22; // 4 MiB max RAR 2.9 / 3.x / 4.x dicti
 /// Common MSB-first bit source abstraction for slice and streaming readers.
 pub(crate) trait BitSource {
     fn read_bits(&mut self, n: usize) -> Result<u32>;
+    fn peek9(&self) -> Option<usize>;
     fn align_byte(&mut self) -> Result<()>;
 }
 
@@ -30,6 +31,13 @@ impl<'a> MsbBitReader<'a> {
 }
 
 impl BitSource for MsbBitReader<'_> {
+    #[inline]
+    fn peek9(&self) -> Option<usize> {
+        let i = self.bit_pos / 8;
+        let bytes = self.data.get(i..i + 2)?.try_into().ok()?;
+        Some(((u16::from_be_bytes(bytes) >> (7 - self.bit_pos % 8)) & 511) as usize)
+    }
+
     #[inline]
     fn align_byte(&mut self) -> Result<()> {
         let rem = self.bit_pos & 7;
@@ -50,13 +58,13 @@ impl BitSource for MsbBitReader<'_> {
         if self.bit_pos + n > self.data.len() * 8 {
             return Err(NzbError::Archive("Unexpected EOF in RAR bitstream".into()));
         }
-        let mut val = 0u32;
-        for _ in 0..n {
-            let byte = self.data[self.bit_pos >> 3];
-            let bit = (byte >> (7 - (self.bit_pos & 7))) & 1;
-            val = (val << 1) | (bit as u32);
-            self.bit_pos += 1;
-        }
+        let offset = self.bit_pos % 8;
+        let src = &self.data[self.bit_pos / 8..];
+        let mut bytes = [0u8; 8];
+        let len = 8.min(src.len());
+        bytes[..len].copy_from_slice(&src[..len]);
+        let val = (u64::from_be_bytes(bytes) << offset >> (64 - n)) as u32;
+        self.bit_pos += n;
         Ok(val)
     }
 }
@@ -113,6 +121,14 @@ impl<R: Read> StreamingBitReader<R> {
 
 impl<R: Read> BitSource for StreamingBitReader<R> {
     #[inline]
+    fn peek9(&self) -> Option<usize> {
+        if self.bit_cnt >= 9 {
+            return Some(((self.bit_buf >> (self.bit_cnt - 9)) & 511) as usize);
+        }
+        None
+    }
+
+    #[inline]
     fn align_byte(&mut self) -> Result<()> {
         let rem = (self.total_bits & 7) as usize;
         if rem != 0 {
@@ -156,6 +172,7 @@ pub(crate) struct CanonHuff {
     first_code: [u32; 16],
     first_sym: [usize; 16],
     symbols: Vec<u16>,
+    prefixes: Vec<(u16, u8)>,
 }
 
 impl CanonHuff {
@@ -189,17 +206,32 @@ impl CanonHuff {
                 symbols[idx] = sym as u16;
             }
         }
+        let mut prefixes = vec![(0, 0); 512];
+        for bits in 1..=max_len.min(9) {
+            for j in 0..count[bits] as usize {
+                let start = ((first_code[bits] as usize + j) << (9 - bits)).min(512);
+                let end = (start + (1 << (9 - bits))).min(512);
+                prefixes[start..end].fill((symbols[first_sym[bits] + j], bits as u8));
+            }
+        }
         Ok(Self {
             max_len,
             count,
             first_code,
             first_sym,
             symbols,
+            prefixes,
         })
     }
 
     #[inline]
     pub fn decode<B: BitSource>(&self, br: &mut B) -> Result<u16> {
+        if let Some(&(symbol, bits)) = br.peek9().and_then(|idx| self.prefixes.get(idx)) {
+            if bits != 0 {
+                br.read_bits(bits as usize)?;
+                return Ok(symbol);
+            }
+        }
         let mut code = 0u32;
         for len in 1..=self.max_len {
             code = (code << 1) | br.read_bits(1)?;
@@ -300,14 +332,34 @@ impl SlidingWindow {
             )));
         }
         let count = (length as u64).min(remaining) as usize;
-        for _ in 0..count {
-            let src = (self.write_pos + self.size - dist) & self.mask;
-            let b = self.buf[src];
-            self.buf[self.write_pos] = b;
-            self.write_pos = (self.write_pos + 1) & self.mask;
-            self.pending += 1;
-            self.total_written += 1;
-            if self.pending >= WINDOW_FLUSH_THRESHOLD {
+        let mut left = count;
+        while left != 0 {
+            let start = self.write_pos;
+            let n = left
+                .min(self.size - start)
+                .min(WINDOW_FLUSH_THRESHOLD - self.pending);
+            let src = (start + self.size - dist) & self.mask;
+            if dist == 1 {
+                let value = self.buf[src];
+                self.buf[start..start + n].fill(value);
+            } else {
+                let mut written = n.min(dist);
+                let first = written.min(self.size - src);
+                self.buf.copy_within(src..src + first, start);
+                if written > first {
+                    self.buf.copy_within(..written - first, start + first);
+                }
+                while written < n {
+                    let more = written.min(n - written);
+                    self.buf.copy_within(start..start + more, start + written);
+                    written += more;
+                }
+            }
+            self.write_pos = (start + n) & self.mask;
+            self.pending += n;
+            self.total_written += n as u64;
+            left -= n;
+            if self.pending == WINDOW_FLUSH_THRESHOLD {
                 self.flush_to(out)?;
             }
         }
@@ -1176,6 +1228,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn huffman_prefix_long_code_and_truncated_tail() {
+        // Codes 0 (1 bit), 10 (2 bits) and 1100000000 (10 bits).
+        let table = CanonHuff::from_lengths(&[1, 2, 10]).unwrap();
+        let input = [0b01011000, 0, 0];
+        let check = |reader: &mut MsbBitReader<'_>| {
+            assert_eq!(table.decode(reader).unwrap(), 0);
+            assert_eq!(table.decode(reader).unwrap(), 1);
+            assert_eq!(table.decode(reader).unwrap(), 2);
+        };
+        check(&mut MsbBitReader::new(&input));
+        let mut stream = StreamingBitReader::new(&input[..]);
+        for symbol in [0, 1, 2] {
+            assert_eq!(table.decode(&mut stream).unwrap(), symbol);
+        }
+        let mut short = MsbBitReader::new(&[0b11000000]);
+        assert!(table.decode(&mut short).is_err());
+        let mut tail = MsbBitReader::new(&[0]);
+        tail.bit_pos = 7;
+        assert_eq!(table.decode(&mut tail).unwrap(), 0);
+        assert!(table.decode(&mut tail).is_err());
+    }
+
+    #[test]
     fn test_rar20_old_dist_ring_buffer_and_sym256_repeat() {
         // Construct a synthetic RAR 2.0 bitstream that exercises:
         // 1) literal bytes
@@ -1433,5 +1508,37 @@ mod tests {
             .unwrap();
         assert_eq!(produced as usize, data.len());
         assert_eq!(out, data);
+    }
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+
+    #[test]
+    fn matches_scalar_across_window_wrap_and_flush() {
+        let mut window = SlidingWindow::new(2 * WINDOW_FLUSH_THRESHOLD);
+        window.ensure_allocated();
+        let mut sink = Vec::new();
+        let mut want = Vec::new();
+        for i in 0..window.size + 41 {
+            let b = (i ^ (i >> 9)) as u8;
+            window.push_byte(b, &mut sink).unwrap();
+            want.push(b);
+        }
+        for distance in [1, 2, 19, 317, window.size - 2, window.size] {
+            let count = 2 * window.size + 7;
+            for _ in 0..count {
+                want.push(want[want.len() - distance]);
+            }
+            assert_eq!(
+                window
+                    .copy_match(distance, count, u64::MAX, &mut sink)
+                    .unwrap(),
+                count as u64
+            );
+        }
+        window.flush_to(&mut sink).unwrap();
+        assert_eq!(sink, want);
     }
 }
