@@ -108,6 +108,69 @@ pub fn is_payload_file(path: &Path) -> bool {
     !is_auxiliary_file(path)
 }
 
+/// If all candidate `(root_dir, file_path)` pairs lie beneath a single shared top-level wrapper
+/// directory (with no loose files directly in `root_dir`), advance each candidate's `root_dir`
+/// into that wrapper directory so redundant single-folder wrappers (e.g. `Release.Name/ep.bin`,
+/// `Film/VIDEO_TS/...`, `Disc1/inner.bin`) are stripped at publish time.
+///
+/// Stops before unwrapping protected disc-structure roots (`BDMV`, `VIDEO_TS`, `AUDIO_TS`,
+/// `CERTIFICATE`, `HVDVD_TS`), auxiliary folders (`Sample`, `Subs`, `Extras`, ...), or
+/// sanitized traversal directories (`%2E%2E`).
+pub fn unwrap_single_wrapper_dir(candidates: &mut [(PathBuf, PathBuf)]) {
+    if candidates.is_empty() {
+        return;
+    }
+    loop {
+        let mut shared_dir: Option<std::ffi::OsString> = None;
+        let mut can_unwrap = true;
+
+        for (root, path) in candidates.iter() {
+            let Ok(rel) = path.strip_prefix(root) else {
+                can_unwrap = false;
+                break;
+            };
+            let mut comps = rel.components();
+            let first = match comps.next() {
+                Some(std::path::Component::Normal(s)) => s,
+                _ => {
+                    can_unwrap = false;
+                    break;
+                }
+            };
+            if comps.next().is_none() {
+                can_unwrap = false;
+                break;
+            }
+            let first_str = first.to_string_lossy();
+            if is_disc_structure_dir_name(&first_str)
+                || is_auxiliary_dir_name(&first_str)
+                || first_str == "%2E%2E"
+            {
+                can_unwrap = false;
+                break;
+            }
+            match &shared_dir {
+                None => shared_dir = Some(first.to_os_string()),
+                Some(prev) if prev == first => {}
+                Some(_) => {
+                    can_unwrap = false;
+                    break;
+                }
+            }
+        }
+
+        if !can_unwrap {
+            break;
+        }
+        let Some(wrapper) = shared_dir else {
+            break;
+        };
+        for (root, _) in candidates.iter_mut() {
+            *root = root.join(&wrapper);
+        }
+    }
+}
+
 fn is_auxiliary_dir_name(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),

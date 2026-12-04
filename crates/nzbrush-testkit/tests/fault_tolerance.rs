@@ -1668,3 +1668,326 @@ async fn test_publish_preserves_nested_directory_tree_and_bdmv_disc_structure() 
         }
     }
 }
+
+#[tokio::test]
+async fn test_archive_extraction_collision_preserves_all_files_end_to_end() {
+    let tmp = tempdir().unwrap();
+
+    let info_a = b"ARCHIVE_A_INFO_CONTENT_DISTINCT_1111!".repeat(64);
+    let info_b = b"ARCHIVE_B_INFO_CONTENT_DISTINCT_2222!".repeat(64);
+    let a_only = b"ONLY_IN_ARCHIVE_A".repeat(32);
+    let b_only = b"ONLY_IN_ARCHIVE_B".repeat(32);
+
+    // (a) Two ZIPs with identical member path `info.bin` -> both preserved (`info.bin` & `info_1.bin`)
+    {
+        let (cfg, store, mut job) = make_test_env(&tmp.path().join("dupzip"), "dupzip", false);
+        let za = stored_zip_entries(&[
+            ("info.bin", info_a.as_slice()),
+            ("a_only.bin", a_only.as_slice()),
+        ]);
+        let zb = stored_zip_entries(&[
+            ("info.bin", info_b.as_slice()),
+            ("b_only.bin", b_only.as_slice()),
+        ]);
+        std::fs::write(job.work_dir.join("a.zip"), &za).unwrap();
+        std::fs::write(job.work_dir.join("b.zip"), &zb).unwrap();
+
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            100,
+            (za.len() + zb.len()) as u64,
+            None,
+            None,
+            None,
+            &NoopFetcher,
+            &FaultInjector::default(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+        match res {
+            PostProcResult::Completed {
+                final_dir,
+                final_files,
+                ..
+            } => {
+                assert_eq!(final_files.len(), 4, "must retain all 4 files without overwriting");
+                assert_eq!(std::fs::read(final_dir.join("info.bin")).unwrap(), info_a);
+                assert_eq!(std::fs::read(final_dir.join("info_1.bin")).unwrap(), info_b);
+                assert_eq!(std::fs::read(final_dir.join("a_only.bin")).unwrap(), a_only);
+                assert_eq!(std::fs::read(final_dir.join("b_only.bin")).unwrap(), b_only);
+            }
+            other => panic!("expected Completed for dupzip, got {other:?}"),
+        }
+    }
+
+    // (b) Two RAR4 archives with identical member path `info.bin` -> both preserved!
+    {
+        let (cfg, store, mut job) = make_test_env(&tmp.path().join("duprar"), "duprar", false);
+        create_rar4_volumes_real(
+            &[
+                ("info.bin", info_a.as_slice()),
+                ("a_only.bin", a_only.as_slice()),
+            ],
+            &job.work_dir,
+            &["a.rar".to_string()],
+            false,
+            None,
+        )
+        .unwrap();
+        create_rar4_volumes_real(
+            &[
+                ("info.bin", info_b.as_slice()),
+                ("b_only.bin", b_only.as_slice()),
+            ],
+            &job.work_dir,
+            &["b.rar".to_string()],
+            false,
+            None,
+        )
+        .unwrap();
+
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            100,
+            (info_a.len() + info_b.len()) as u64,
+            None,
+            None,
+            None,
+            &NoopFetcher,
+            &FaultInjector::default(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+        match res {
+            PostProcResult::Completed {
+                final_dir,
+                final_files,
+                ..
+            } => {
+                assert_eq!(final_files.len(), 4, "must retain all 4 RAR files without overwriting");
+                assert_eq!(std::fs::read(final_dir.join("info.bin")).unwrap(), info_a);
+                assert_eq!(std::fs::read(final_dir.join("info_1.bin")).unwrap(), info_b);
+                assert_eq!(std::fs::read(final_dir.join("a_only.bin")).unwrap(), a_only);
+                assert_eq!(std::fs::read(final_dir.join("b_only.bin")).unwrap(), b_only);
+            }
+            other => panic!("expected Completed for duprar, got {other:?}"),
+        }
+    }
+
+    // (c) `flat_unpack = true` on a single ZIP and single RAR4 with colliding subdir filenames
+    for use_rar in [false, true] {
+        let tag = if use_rar { "flat_dup_rar" } else { "flat_dup_zip" };
+        let (mut cfg, store, mut job) = make_test_env(&tmp.path().join(tag), tag, false);
+        cfg.flat_unpack = true;
+        if use_rar {
+            create_rar4_volumes_real(
+                &[
+                    ("Season 1/ep.bin", info_a.as_slice()),
+                    ("Season 2/ep.bin", info_b.as_slice()),
+                ],
+                &job.work_dir,
+                &["flat_dup.rar".to_string()],
+                false,
+                None,
+            )
+            .unwrap();
+        } else {
+            let zbytes = stored_zip_entries(&[
+                ("Season 1/ep.bin", info_a.as_slice()),
+                ("Season 2/ep.bin", info_b.as_slice()),
+            ]);
+            std::fs::write(job.work_dir.join("flat_dup.zip"), &zbytes).unwrap();
+        }
+
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            100,
+            (info_a.len() + info_b.len()) as u64,
+            None,
+            None,
+            None,
+            &NoopFetcher,
+            &FaultInjector::default(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+        match res {
+            PostProcResult::Completed {
+                final_dir,
+                final_files,
+                ..
+            } => {
+                assert_eq!(final_files.len(), 2, "{tag}: must preserve both colliding ep.bin files");
+                assert_eq!(std::fs::read(final_dir.join("ep.bin")).unwrap(), info_a);
+                assert_eq!(std::fs::read(final_dir.join("ep_1.bin")).unwrap(), info_b);
+            }
+            other => panic!("expected Completed for {tag}, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_single_top_level_wrapper_dir_unwrapping_end_to_end() {
+    let tmp = tempdir().unwrap();
+
+    // (a) `subsole`: `Some.Folder/ep.bin` (>= 64 KiB) -> unwraps wrapper & deobfuscates to `subsole.bin`
+    {
+        let (cfg, store, mut job) = make_test_env(&tmp.path().join("subsole"), "subsole", false);
+        let payload = vec![0x55u8; 70 * 1024];
+        let zbytes = stored_zip_entries(&[("Some.Folder/ep.bin", payload.as_slice())]);
+        std::fs::write(job.work_dir.join("subsole.zip"), &zbytes).unwrap();
+
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            100,
+            zbytes.len() as u64,
+            None,
+            None,
+            None,
+            &NoopFetcher,
+            &FaultInjector::default(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+        match res {
+            PostProcResult::Completed {
+                final_dir,
+                final_files,
+                ..
+            } => {
+                assert_eq!(final_files.len(), 1);
+                assert_eq!(
+                    std::fs::read(final_dir.join("subsole.bin")).unwrap(),
+                    payload
+                );
+                assert!(!final_dir.join("Some.Folder").exists());
+            }
+            other => panic!("expected Completed for subsole, got {other:?}"),
+        }
+    }
+
+    // (b) `vts`: `Film/VIDEO_TS/...` -> unwraps `Film`, preserves `VIDEO_TS/...`
+    {
+        let (cfg, store, mut job) = make_test_env(&tmp.path().join("vts"), "vts", false);
+        let ifo = vec![0x61u8; 4096];
+        let vob = vec![0x62u8; 70 * 1024];
+        let zbytes = stored_zip_entries(&[
+            ("Film/VIDEO_TS/VIDEO_TS.IFO", ifo.as_slice()),
+            ("Film/VIDEO_TS/VTS_01_1.VOB", vob.as_slice()),
+        ]);
+        std::fs::write(job.work_dir.join("vts.zip"), &zbytes).unwrap();
+
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            100,
+            zbytes.len() as u64,
+            None,
+            None,
+            None,
+            &NoopFetcher,
+            &FaultInjector::default(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+        match res {
+            PostProcResult::Completed {
+                final_dir,
+                final_files,
+                ..
+            } => {
+                assert_eq!(final_files.len(), 2);
+                assert_eq!(
+                    std::fs::read(final_dir.join("VIDEO_TS/VIDEO_TS.IFO")).unwrap(),
+                    ifo
+                );
+                assert_eq!(
+                    std::fs::read(final_dir.join("VIDEO_TS/VTS_01_1.VOB")).unwrap(),
+                    vob
+                );
+                assert!(!final_dir.join("Film").exists());
+            }
+            other => panic!("expected Completed for vts, got {other:?}"),
+        }
+    }
+
+    // (c) `nestzip`: `Disc1/inner.zip` + `Disc1/readme.bin` -> unwraps `Disc1` to job root
+    {
+        let (cfg, store, mut job) = make_test_env(&tmp.path().join("nestzip"), "nestzip", false);
+        let inner_data = vec![0x71u8; 8192];
+        let readme = vec![0x72u8; 2048];
+        let inner_zip = stored_zip_entries(&[("inner.bin", inner_data.as_slice())]);
+        let outer_zip = stored_zip_entries(&[
+            ("Disc1/inner.zip", inner_zip.as_slice()),
+            ("Disc1/readme.bin", readme.as_slice()),
+        ]);
+        std::fs::write(job.work_dir.join("nestzip.zip"), &outer_zip).unwrap();
+
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            100,
+            outer_zip.len() as u64,
+            None,
+            None,
+            None,
+            &NoopFetcher,
+            &FaultInjector::default(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+        match res {
+            PostProcResult::Completed {
+                final_dir,
+                final_files,
+                ..
+            } => {
+                assert_eq!(final_files.len(), 2);
+                assert_eq!(
+                    std::fs::read(final_dir.join("inner.bin")).unwrap(),
+                    inner_data
+                );
+                assert_eq!(
+                    std::fs::read(final_dir.join("readme.bin")).unwrap(),
+                    readme
+                );
+                assert!(!final_dir.join("Disc1").exists());
+            }
+            other => panic!("expected Completed for nestzip, got {other:?}"),
+        }
+    }
+}

@@ -7857,7 +7857,7 @@ mod tests {
             assert!(!parent_dir.path().join("X.bin").exists());
         }
 
-        // Now verify truly unrepresentable filenames (`""`, `"."`, `"/"`, `"bad\0name"`):
+        // Now verify truly unrepresentable filenames (`"bad\0name"`, `"."`, `""`):
         // `verify_par2_set_cancellable` MUST return Ok (non-fatal!) with `unsafe_path == true`
         // and `repairable == false`, and repair MUST refuse to write outside `work_dir`.
         let unsafe_dir = parent_dir.path().join("unsafe_work");

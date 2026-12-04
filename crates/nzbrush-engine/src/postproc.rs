@@ -20,7 +20,7 @@ use nzbrush_core::par2::{
 use nzbrush_core::rar_recovery::{attempt_rar_recovery, is_rar_rev_file, RarRecoveryReport};
 use nzbrush_core::sorting::{
     assert_within_allowed_roots, collect_files_recursive, contains_disc_structure,
-    is_payload_file, plan_file_sort_in_root, run_cleanup_and_checks,
+    is_payload_file, plan_file_sort_in_root, run_cleanup_and_checks, unwrap_single_wrapper_dir,
 };
 use nzbrush_core::state::{JobRecord, JobStatus, ScriptLogRecord, StageLogEntry, StateStore};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -1168,6 +1168,12 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
             }
         }
         candidate_files.push((job.work_dir.clone(), f));
+    }
+
+    // Unwrap redundant single top-level wrapper directory (e.g. `Release.Name/ep.bin` -> `ep.bin`,
+    // `Film/VIDEO_TS/...` -> `VIDEO_TS/...`) when `!cfg.flat_unpack`.
+    if !cfg.flat_unpack {
+        unwrap_single_wrapper_dir(&mut candidate_files);
     }
 
     // Detect DVD/Blu-ray disc trees (`BDMV`, `VIDEO_TS`, `CERTIFICATE`, etc.) and total
