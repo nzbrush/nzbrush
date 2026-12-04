@@ -488,7 +488,7 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
         if let Some(p) = dest.parent() {
             std::fs::create_dir_all(p)?;
         }
-        std::fs::copy(&src, &dest)?;
+        stage_file_hardlink_or_copy(&src, &dest)?;
         staged_files.push(dest);
     }
 
@@ -1202,6 +1202,20 @@ fn find_archive_entrypoints(files: &[PathBuf]) -> Vec<PathBuf> {
     out
 }
 
+/// Stage `src` at `dest` via hard link first (zero data copy and zero extra disk allocation on
+/// same-volume filesystems such as ext4, XFS, NTFS, and APFS while keeping `src` intact for safe
+/// retry if a later post-processing step fails), falling back to `std::fs::copy` only when hard
+/// linking is unsupported (e.g., exFAT/FAT32 or cross-device).
+fn stage_file_hardlink_or_copy(src: &Path, dest: &Path) -> std::io::Result<()> {
+    match std::fs::hard_link(src, dest) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            std::fs::copy(src, dest)?;
+            Ok(())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1252,5 +1266,36 @@ mod tests {
         assert_eq!(clean_fallback_unquoted, "Cannot open part 01.rar: permission denied");
         assert!(!clean_fallback_unquoted.contains("Downloads"));
         assert!(!clean_fallback_unquoted.contains("incomplete"));
+    }
+
+    #[test]
+    fn stage_file_hardlink_or_copy_shares_inode_and_preserves_source_on_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("orig.bin");
+        let staged = dir.path().join("staging").join("dest.bin");
+        let payload = b"hardlink-zero-copy-publish-payload";
+        std::fs::write(&src, payload).unwrap();
+        std::fs::create_dir_all(staged.parent().unwrap()).unwrap();
+
+        stage_file_hardlink_or_copy(&src, &staged).unwrap();
+        assert_eq!(std::fs::read(&staged).unwrap(), payload);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let m_src = std::fs::metadata(&src).unwrap();
+            let m_dst = std::fs::metadata(&staged).unwrap();
+            assert_eq!(m_src.ino(), m_dst.ino(), "staged file should hard-link same inode");
+            assert_eq!(m_dst.nlink(), 2, "hard-linked file should have link count 2");
+        }
+
+        // Removing staging leaves original intact for safe retry.
+        std::fs::remove_dir_all(staged.parent().unwrap()).unwrap();
+        assert_eq!(std::fs::read(&src).unwrap(), payload);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(std::fs::metadata(&src).unwrap().nlink(), 1);
+        }
     }
 }
