@@ -1,7 +1,8 @@
 use crate::fault::FaultInjector;
 use crate::scripts::{run_post_proc_script, PostProcScriptContext};
 use nzbrush_core::archive::{
-    detect_archive_format, extract_archive_set, is_first_rar_volume, resolve_password_candidates,
+    detect_archive_format, extract_archive_set_cancellable, is_first_rar_volume,
+    resolve_password_candidates,
     ArchiveFormat, ExtractOutcome, ExtractReport, PasswordCandidate,
 };
 use nzbrush_core::category::{resolve_category_dir};
@@ -357,6 +358,7 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                 std::fs::create_dir_all(&unpack_staging)?;
                 for arch in first_archives {
                     if cancel.load(Ordering::Relaxed) {
+                        let _ = std::fs::remove_dir_all(&unpack_staging);
                         return Err(NzbError::Cancelled);
                     }
                     let arch_c = arch.clone();
@@ -364,11 +366,27 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                     let staging_c = unpack_staging.clone();
                     let flat = cfg.flat_unpack;
                     let passwords_c = passwords.clone();
-                    let outcome = tokio::task::spawn_blocking(move || {
-                        extract_archive_set(&arch_c, &work_files_c, &staging_c, flat, &passwords_c)
+                    let cancel_ext = Arc::clone(&cancel);
+                    let outcome = match tokio::task::spawn_blocking(move || {
+                        extract_archive_set_cancellable(
+                            &arch_c,
+                            &work_files_c,
+                            &staging_c,
+                            flat,
+                            &passwords_c,
+                            Some(&cancel_ext),
+                        )
                     })
                     .await
-                    .map_err(|je| NzbError::Archive(format!("Unpack worker panicked: {je}")))??;
+                    .map_err(|je| NzbError::Archive(format!("Unpack worker panicked: {je}")))?
+                    {
+                        Ok(o) => o,
+                        Err(NzbError::Cancelled) => {
+                            let _ = std::fs::remove_dir_all(&unpack_staging);
+                            return Err(NzbError::Cancelled);
+                        }
+                        Err(e) => return Err(e),
+                    };
                     match outcome {
                         ExtractOutcome::Success(rep) => {
                             extracted_any = true;
@@ -470,6 +488,7 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                 let mut unpacked_round = false;
                 for arch in nested {
                     if cancel.load(Ordering::Relaxed) {
+                        let _ = std::fs::remove_dir_all(&unpack_staging);
                         return Err(NzbError::Cancelled);
                     }
                     let parent = arch.parent().unwrap_or(&unpack_staging).to_path_buf();
@@ -478,11 +497,27 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                     let parent_c = parent.clone();
                     let flat = cfg.flat_unpack;
                     let passwords_c = passwords.clone();
-                    let outcome = tokio::task::spawn_blocking(move || {
-                        extract_archive_set(&arch_c, &inner_c, &parent_c, flat, &passwords_c)
+                    let cancel_ext = Arc::clone(&cancel);
+                    let outcome = match tokio::task::spawn_blocking(move || {
+                        extract_archive_set_cancellable(
+                            &arch_c,
+                            &inner_c,
+                            &parent_c,
+                            flat,
+                            &passwords_c,
+                            Some(&cancel_ext),
+                        )
                     })
                     .await
-                    .map_err(|je| NzbError::Archive(format!("Unpack worker panicked: {je}")))??;
+                    .map_err(|je| NzbError::Archive(format!("Unpack worker panicked: {je}")))?
+                    {
+                        Ok(o) => o,
+                        Err(NzbError::Cancelled) => {
+                            let _ = std::fs::remove_dir_all(&unpack_staging);
+                            return Err(NzbError::Cancelled);
+                        }
+                        Err(e) => return Err(e),
+                    };
                     if let ExtractOutcome::Success(rep) = outcome {
                         unpacked_round = true;
                         for src in &rep.source_volumes {
