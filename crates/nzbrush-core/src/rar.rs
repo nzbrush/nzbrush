@@ -1843,9 +1843,13 @@ const RAR4_HEAD_MAIN: u8 = 0x73;
 const RAR4_HEAD_FILE: u8 = 0x74;
 const RAR4_HEAD_ENDARC: u8 = 0x7B;
 const RAR4_MHD_VOLUME: u16 = 0x0001;
+const RAR4_MHD_NEWNUMBERING: u16 = 0x0010;
 const RAR4_MHD_PASSWORD: u16 = 0x0080;
 const RAR4_MHD_FIRSTVOLUME: u16 = 0x0100;
 const RAR4_MHD_ENCRYPTVER: u16 = 0x0200;
+const RAR4_EARC_DATACRC: u16 = 0x0001;
+const RAR4_EARC_NEXT_VOLUME: u16 = 0x0002;
+const RAR4_EARC_REVSPACE: u16 = 0x0004;
 const RAR4_HEAD_SUB: u8 = 0x7A;
 const RAR4_LHD_SPLIT_BEFORE: u16 = 0x0001;
 const RAR4_LHD_SPLIT_AFTER: u16 = 0x0002;
@@ -2162,6 +2166,24 @@ pub fn create_rar4_volumes_real(
         }
     }
 
+    let use_new_numbering = is_multi
+        && volume_names.iter().any(|name| {
+            let Some(dot) = name.rfind('.') else {
+                return false;
+            };
+            if !name[dot + 1..].eq_ignore_ascii_case("rar") {
+                return false;
+            }
+            let stem = &name[..dot];
+            let Some(dot2) = stem.rfind('.') else {
+                return false;
+            };
+            let suffix = &stem[dot2 + 1..];
+            suffix.len() > 4
+                && suffix[..4].eq_ignore_ascii_case("part")
+                && suffix[4..].bytes().all(|b| b.is_ascii_digit())
+        });
+
     let mut out_paths = Vec::new();
     for (vidx, vname) in volume_names.iter().enumerate() {
         let mut buf = Vec::new();
@@ -2170,6 +2192,9 @@ pub fn create_rar4_volumes_real(
         let mut mflags: u16 = 0;
         if is_multi {
             mflags |= RAR4_MHD_VOLUME;
+            if use_new_numbering {
+                mflags |= RAR4_MHD_NEWNUMBERING;
+            }
             if vidx == 0 {
                 mflags |= RAR4_MHD_FIRSTVOLUME;
             }
@@ -2224,7 +2249,18 @@ pub fn create_rar4_volumes_real(
             buf.extend_from_slice(&ch.data);
         }
 
-        let mut ehdr = vec![0, 0, RAR4_HEAD_ENDARC, 0, 0, 7, 0];
+        let arc_data_crc = crc32fast::hash(&buf);
+        let mut eflags: u16 = RAR4_EARC_DATACRC | RAR4_EARC_REVSPACE;
+        if vidx + 1 < num_vols {
+            eflags |= RAR4_EARC_NEXT_VOLUME;
+        }
+        let mut ehdr = Vec::with_capacity(18);
+        ehdr.extend_from_slice(&[0u8, 0u8]);
+        ehdr.push(RAR4_HEAD_ENDARC);
+        ehdr.extend_from_slice(&eflags.to_le_bytes());
+        ehdr.extend_from_slice(&18u16.to_le_bytes());
+        ehdr.extend_from_slice(&arc_data_crc.to_le_bytes());
+        ehdr.extend_from_slice(&[0u8; 7]);
         let ecrc = (crc32fast::hash(&ehdr[2..]) & 0xFFFF) as u16;
         ehdr[0..2].copy_from_slice(&ecrc.to_le_bytes());
         buf.extend_from_slice(&ehdr);
