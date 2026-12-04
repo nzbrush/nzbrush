@@ -166,7 +166,19 @@ fn deinterleave_slice(src: &[u8], lo: &mut [u8], hi: &mut [u8]) {
         }
         simd_words
     };
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    let mut i = {
+        if words >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 support verified via runtime feature detection; slice lengths bounded by `words`.
+            unsafe { x86_simd::deinterleave_avx2(src, lo, hi, words) }
+        } else if words >= 16 && std::arch::is_x86_feature_detected!("ssse3") {
+            // SAFETY: SSSE3 support verified via runtime feature detection; slice lengths bounded by `words`.
+            unsafe { x86_simd::deinterleave_ssse3(src, lo, hi, words) }
+        } else {
+            0
+        }
+    };
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     let mut i = 0usize;
     while i < words {
         lo[i] = src[i * 2];
@@ -201,7 +213,19 @@ fn interleave_slice(lo: &[u8], hi: &[u8], dst: &mut [u8]) {
         }
         simd_words
     };
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    let mut i = {
+        if words >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 support verified via runtime feature detection; slice lengths bounded by `words`.
+            unsafe { x86_simd::interleave_avx2(lo, hi, dst, words) }
+        } else if words >= 16 && std::arch::is_x86_feature_detected!("ssse3") {
+            // SAFETY: SSSE3 support verified via runtime feature detection; slice lengths bounded by `words`.
+            unsafe { x86_simd::interleave_ssse3(lo, hi, dst, words) }
+        } else {
+            0
+        }
+    };
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     let mut i = 0usize;
     while i < words {
         dst[i * 2] = lo[i];
@@ -254,7 +278,19 @@ fn split_interleaved_to_nibbles(
         }
         simd_words
     };
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    let mut i = {
+        if words >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 support verified via runtime feature detection; slice lengths bounded by `words`.
+            unsafe { x86_simd::split_interleaved_avx2(src, n0, n1, n2, n3, words) }
+        } else if words >= 16 && std::arch::is_x86_feature_detected!("ssse3") {
+            // SAFETY: SSSE3 support verified via runtime feature detection; slice lengths bounded by `words`.
+            unsafe { x86_simd::split_interleaved_ssse3(src, n0, n1, n2, n3, words) }
+        } else {
+            0
+        }
+    };
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     let mut i = 0usize;
     while i < words {
         let lo = src[i * 2];
@@ -317,7 +353,19 @@ fn split_planar_to_nibbles(
         }
         simd_words
     };
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    let mut i = {
+        if words >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 support verified via runtime feature detection; slice lengths bounded by `words`.
+            unsafe { x86_simd::split_planar_avx2(lo, hi, n0, n1, n2, n3, words) }
+        } else if words >= 16 && std::arch::is_x86_feature_detected!("ssse3") {
+            // SAFETY: SSSE3 support verified via runtime feature detection; slice lengths bounded by `words`.
+            unsafe { x86_simd::split_planar_ssse3(lo, hi, n0, n1, n2, n3, words) }
+        } else {
+            0
+        }
+    };
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     let mut i = 0usize;
     while i < words {
         let l = lo[i];
@@ -400,7 +448,19 @@ fn gf_mul_add_planar_1out(
         }
         simd_words
     };
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    let mut i = {
+        if words >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 support verified via runtime feature detection; slice lengths bounded by `words`.
+            unsafe { x86_simd::gf_mul_add_planar_1out_avx2(dst_lo, dst_hi, n0, n1, n2, n3, tbl, words) }
+        } else if words >= 16 && std::arch::is_x86_feature_detected!("ssse3") {
+            // SAFETY: SSSE3 support verified via runtime feature detection; slice lengths bounded by `words`.
+            unsafe { x86_simd::gf_mul_add_planar_1out_ssse3(dst_lo, dst_hi, n0, n1, n2, n3, tbl, words) }
+        } else {
+            0
+        }
+    };
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     let mut i = 0usize;
     while i < words {
         let a = n0[i] as usize;
@@ -414,7 +474,8 @@ fn gf_mul_add_planar_1out(
 }
 
 /// Fused 2-output split-planar GF(2^16) multiply-add: shares a single load of `(n0, n1, n2, n3)`
-/// across two independent output rows (`dst0`, `dst1`), maximizing NEON execution width and L1 reuse.
+/// across two independent output rows (`dst0`, `dst1`) on 32-register NEON, and dispatches to
+/// zero-spill AVX2/SSSE3 1-output kernels on 16-register x86_64.
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn gf_mul_add_planar_2out(
@@ -518,7 +579,37 @@ fn gf_mul_add_planar_2out(
         }
         simd_words
     };
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    let mut i = {
+        // On 16-register x86_64, executing two zero-spill 1-output passes over L1-resident
+        // nibble planes avoids spilling half of the 16 lookup table registers to the stack.
+        if words >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 support verified via runtime feature detection; slice lengths bounded by `words`.
+            unsafe {
+                let n = x86_simd::gf_mul_add_planar_1out_avx2(
+                    dst0_lo, dst0_hi, n0, n1, n2, n3, tbl0, words,
+                );
+                x86_simd::gf_mul_add_planar_1out_avx2(
+                    dst1_lo, dst1_hi, n0, n1, n2, n3, tbl1, words,
+                );
+                n
+            }
+        } else if words >= 16 && std::arch::is_x86_feature_detected!("ssse3") {
+            // SAFETY: SSSE3 support verified via runtime feature detection; slice lengths bounded by `words`.
+            unsafe {
+                let n = x86_simd::gf_mul_add_planar_1out_ssse3(
+                    dst0_lo, dst0_hi, n0, n1, n2, n3, tbl0, words,
+                );
+                x86_simd::gf_mul_add_planar_1out_ssse3(
+                    dst1_lo, dst1_hi, n0, n1, n2, n3, tbl1, words,
+                );
+                n
+            }
+        } else {
+            0
+        }
+    };
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     let mut i = 0usize;
     while i < words {
         let a = n0[i] as usize;
@@ -530,6 +621,420 @@ fn gf_mul_add_planar_2out(
         dst1_lo[i] ^= tbl1.lo[0][a] ^ tbl1.lo[1][b] ^ tbl1.lo[2][c] ^ tbl1.lo[3][d];
         dst1_hi[i] ^= tbl1.hi[0][a] ^ tbl1.hi[1][b] ^ tbl1.hi[2][c] ^ tbl1.hi[3][d];
         i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod x86_simd {
+    use super::Gf16NibbleTable;
+    use std::arch::x86_64::*;
+
+    #[target_feature(enable = "ssse3")]
+    pub(super) unsafe fn deinterleave_ssse3(
+        src: &[u8],
+        lo: &mut [u8],
+        hi: &mut [u8],
+        words: usize,
+    ) -> usize {
+        let simd_words = words & !15usize;
+        let shuf = _mm_setr_epi8(0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15);
+        let mut sp = src.as_ptr();
+        let mut lp = lo.as_mut_ptr();
+        let mut hp = hi.as_mut_ptr();
+        let end = lp.add(simd_words);
+        while lp < end {
+            let s0 = _mm_loadu_si128(sp as *const __m128i);
+            let s1 = _mm_loadu_si128(sp.add(16) as *const __m128i);
+            let p0 = _mm_shuffle_epi8(s0, shuf);
+            let p1 = _mm_shuffle_epi8(s1, shuf);
+            _mm_storeu_si128(lp as *mut __m128i, _mm_unpacklo_epi64(p0, p1));
+            _mm_storeu_si128(hp as *mut __m128i, _mm_unpackhi_epi64(p0, p1));
+            sp = sp.add(32);
+            lp = lp.add(16);
+            hp = hp.add(16);
+        }
+        simd_words
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn deinterleave_avx2(
+        src: &[u8],
+        lo: &mut [u8],
+        hi: &mut [u8],
+        words: usize,
+    ) -> usize {
+        let simd_words = words & !31usize;
+        let shuf128 = _mm_setr_epi8(0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15);
+        let shuf = _mm256_broadcastsi128_si256(shuf128);
+        let mut sp = src.as_ptr();
+        let mut lp = lo.as_mut_ptr();
+        let mut hp = hi.as_mut_ptr();
+        let end = lp.add(simd_words);
+        while lp < end {
+            let s0 = _mm256_loadu_si256(sp as *const __m256i);
+            let s1 = _mm256_loadu_si256(sp.add(32) as *const __m256i);
+            let p0 = _mm256_shuffle_epi8(s0, shuf);
+            let p1 = _mm256_shuffle_epi8(s1, shuf);
+            let lo_v = _mm256_permute4x64_epi64(_mm256_unpacklo_epi64(p0, p1), 0xD8);
+            let hi_v = _mm256_permute4x64_epi64(_mm256_unpackhi_epi64(p0, p1), 0xD8);
+            _mm256_storeu_si256(lp as *mut __m256i, lo_v);
+            _mm256_storeu_si256(hp as *mut __m256i, hi_v);
+            sp = sp.add(64);
+            lp = lp.add(32);
+            hp = hp.add(32);
+        }
+        simd_words
+    }
+
+    #[target_feature(enable = "ssse3")]
+    pub(super) unsafe fn interleave_ssse3(
+        lo: &[u8],
+        hi: &[u8],
+        dst: &mut [u8],
+        words: usize,
+    ) -> usize {
+        let simd_words = words & !15usize;
+        let mut lp = lo.as_ptr();
+        let mut hp = hi.as_ptr();
+        let mut dp = dst.as_mut_ptr();
+        let end = lp.add(simd_words);
+        while lp < end {
+            let vl = _mm_loadu_si128(lp as *const __m128i);
+            let vh = _mm_loadu_si128(hp as *const __m128i);
+            _mm_storeu_si128(dp as *mut __m128i, _mm_unpacklo_epi8(vl, vh));
+            _mm_storeu_si128(dp.add(16) as *mut __m128i, _mm_unpackhi_epi8(vl, vh));
+            lp = lp.add(16);
+            hp = hp.add(16);
+            dp = dp.add(32);
+        }
+        simd_words
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn interleave_avx2(
+        lo: &[u8],
+        hi: &[u8],
+        dst: &mut [u8],
+        words: usize,
+    ) -> usize {
+        let simd_words = words & !31usize;
+        let mut lp = lo.as_ptr();
+        let mut hp = hi.as_ptr();
+        let mut dp = dst.as_mut_ptr();
+        let end = lp.add(simd_words);
+        while lp < end {
+            let vl = _mm256_permute4x64_epi64(_mm256_loadu_si256(lp as *const __m256i), 0xD8);
+            let vh = _mm256_permute4x64_epi64(_mm256_loadu_si256(hp as *const __m256i), 0xD8);
+            _mm256_storeu_si256(dp as *mut __m256i, _mm256_unpacklo_epi8(vl, vh));
+            _mm256_storeu_si256(dp.add(32) as *mut __m256i, _mm256_unpackhi_epi8(vl, vh));
+            lp = lp.add(32);
+            hp = hp.add(32);
+            dp = dp.add(64);
+        }
+        simd_words
+    }
+
+    #[target_feature(enable = "ssse3")]
+    pub(super) unsafe fn split_interleaved_ssse3(
+        src: &[u8],
+        n0: &mut [u8],
+        n1: &mut [u8],
+        n2: &mut [u8],
+        n3: &mut [u8],
+        words: usize,
+    ) -> usize {
+        let simd_words = words & !15usize;
+        let shuf = _mm_setr_epi8(0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15);
+        let mask_0f = _mm_set1_epi8(0x0F);
+        let mut sp = src.as_ptr();
+        let mut p0 = n0.as_mut_ptr();
+        let mut p1 = n1.as_mut_ptr();
+        let mut p2 = n2.as_mut_ptr();
+        let mut p3 = n3.as_mut_ptr();
+        let end = p0.add(simd_words);
+        while p0 < end {
+            let s0 = _mm_loadu_si128(sp as *const __m128i);
+            let s1 = _mm_loadu_si128(sp.add(16) as *const __m128i);
+            let d0 = _mm_shuffle_epi8(s0, shuf);
+            let d1 = _mm_shuffle_epi8(s1, shuf);
+            let vl = _mm_unpacklo_epi64(d0, d1);
+            let vh = _mm_unpackhi_epi64(d0, d1);
+            _mm_storeu_si128(p0 as *mut __m128i, _mm_and_si128(vl, mask_0f));
+            _mm_storeu_si128(
+                p1 as *mut __m128i,
+                _mm_and_si128(_mm_srli_epi16(vl, 4), mask_0f),
+            );
+            _mm_storeu_si128(p2 as *mut __m128i, _mm_and_si128(vh, mask_0f));
+            _mm_storeu_si128(
+                p3 as *mut __m128i,
+                _mm_and_si128(_mm_srli_epi16(vh, 4), mask_0f),
+            );
+            sp = sp.add(32);
+            p0 = p0.add(16);
+            p1 = p1.add(16);
+            p2 = p2.add(16);
+            p3 = p3.add(16);
+        }
+        simd_words
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn split_interleaved_avx2(
+        src: &[u8],
+        n0: &mut [u8],
+        n1: &mut [u8],
+        n2: &mut [u8],
+        n3: &mut [u8],
+        words: usize,
+    ) -> usize {
+        let simd_words = words & !31usize;
+        let shuf128 = _mm_setr_epi8(0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15);
+        let shuf = _mm256_broadcastsi128_si256(shuf128);
+        let mask_0f = _mm256_set1_epi8(0x0F);
+        let mut sp = src.as_ptr();
+        let mut p0 = n0.as_mut_ptr();
+        let mut p1 = n1.as_mut_ptr();
+        let mut p2 = n2.as_mut_ptr();
+        let mut p3 = n3.as_mut_ptr();
+        let end = p0.add(simd_words);
+        while p0 < end {
+            let s0 = _mm256_loadu_si256(sp as *const __m256i);
+            let s1 = _mm256_loadu_si256(sp.add(32) as *const __m256i);
+            let d0 = _mm256_shuffle_epi8(s0, shuf);
+            let d1 = _mm256_shuffle_epi8(s1, shuf);
+            let vl = _mm256_permute4x64_epi64(_mm256_unpacklo_epi64(d0, d1), 0xD8);
+            let vh = _mm256_permute4x64_epi64(_mm256_unpackhi_epi64(d0, d1), 0xD8);
+            _mm256_storeu_si256(p0 as *mut __m256i, _mm256_and_si256(vl, mask_0f));
+            _mm256_storeu_si256(
+                p1 as *mut __m256i,
+                _mm256_and_si256(_mm256_srli_epi16(vl, 4), mask_0f),
+            );
+            _mm256_storeu_si256(p2 as *mut __m256i, _mm256_and_si256(vh, mask_0f));
+            _mm256_storeu_si256(
+                p3 as *mut __m256i,
+                _mm256_and_si256(_mm256_srli_epi16(vh, 4), mask_0f),
+            );
+            sp = sp.add(64);
+            p0 = p0.add(32);
+            p1 = p1.add(32);
+            p2 = p2.add(32);
+            p3 = p3.add(32);
+        }
+        simd_words
+    }
+
+    #[target_feature(enable = "ssse3")]
+    pub(super) unsafe fn split_planar_ssse3(
+        lo: &[u8],
+        hi: &[u8],
+        n0: &mut [u8],
+        n1: &mut [u8],
+        n2: &mut [u8],
+        n3: &mut [u8],
+        words: usize,
+    ) -> usize {
+        let simd_words = words & !15usize;
+        let mask_0f = _mm_set1_epi8(0x0F);
+        let mut lp = lo.as_ptr();
+        let mut hp = hi.as_ptr();
+        let mut p0 = n0.as_mut_ptr();
+        let mut p1 = n1.as_mut_ptr();
+        let mut p2 = n2.as_mut_ptr();
+        let mut p3 = n3.as_mut_ptr();
+        let end = p0.add(simd_words);
+        while p0 < end {
+            let vl = _mm_loadu_si128(lp as *const __m128i);
+            let vh = _mm_loadu_si128(hp as *const __m128i);
+            _mm_storeu_si128(p0 as *mut __m128i, _mm_and_si128(vl, mask_0f));
+            _mm_storeu_si128(
+                p1 as *mut __m128i,
+                _mm_and_si128(_mm_srli_epi16(vl, 4), mask_0f),
+            );
+            _mm_storeu_si128(p2 as *mut __m128i, _mm_and_si128(vh, mask_0f));
+            _mm_storeu_si128(
+                p3 as *mut __m128i,
+                _mm_and_si128(_mm_srli_epi16(vh, 4), mask_0f),
+            );
+            lp = lp.add(16);
+            hp = hp.add(16);
+            p0 = p0.add(16);
+            p1 = p1.add(16);
+            p2 = p2.add(16);
+            p3 = p3.add(16);
+        }
+        simd_words
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn split_planar_avx2(
+        lo: &[u8],
+        hi: &[u8],
+        n0: &mut [u8],
+        n1: &mut [u8],
+        n2: &mut [u8],
+        n3: &mut [u8],
+        words: usize,
+    ) -> usize {
+        let simd_words = words & !31usize;
+        let mask_0f = _mm256_set1_epi8(0x0F);
+        let mut lp = lo.as_ptr();
+        let mut hp = hi.as_ptr();
+        let mut p0 = n0.as_mut_ptr();
+        let mut p1 = n1.as_mut_ptr();
+        let mut p2 = n2.as_mut_ptr();
+        let mut p3 = n3.as_mut_ptr();
+        let end = p0.add(simd_words);
+        while p0 < end {
+            let vl = _mm256_loadu_si256(lp as *const __m256i);
+            let vh = _mm256_loadu_si256(hp as *const __m256i);
+            _mm256_storeu_si256(p0 as *mut __m256i, _mm256_and_si256(vl, mask_0f));
+            _mm256_storeu_si256(
+                p1 as *mut __m256i,
+                _mm256_and_si256(_mm256_srli_epi16(vl, 4), mask_0f),
+            );
+            _mm256_storeu_si256(p2 as *mut __m256i, _mm256_and_si256(vh, mask_0f));
+            _mm256_storeu_si256(
+                p3 as *mut __m256i,
+                _mm256_and_si256(_mm256_srli_epi16(vh, 4), mask_0f),
+            );
+            lp = lp.add(32);
+            hp = hp.add(32);
+            p0 = p0.add(32);
+            p1 = p1.add(32);
+            p2 = p2.add(32);
+            p3 = p3.add(32);
+        }
+        simd_words
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "ssse3")]
+    pub(super) unsafe fn gf_mul_add_planar_1out_ssse3(
+        dst_lo: &mut [u8],
+        dst_hi: &mut [u8],
+        n0: &[u8],
+        n1: &[u8],
+        n2: &[u8],
+        n3: &[u8],
+        tbl: &Gf16NibbleTable,
+        words: usize,
+    ) -> usize {
+        let simd_words = words & !15usize;
+        let t0_lo = _mm_loadu_si128(tbl.lo[0].as_ptr() as *const __m128i);
+        let t1_lo = _mm_loadu_si128(tbl.lo[1].as_ptr() as *const __m128i);
+        let t2_lo = _mm_loadu_si128(tbl.lo[2].as_ptr() as *const __m128i);
+        let t3_lo = _mm_loadu_si128(tbl.lo[3].as_ptr() as *const __m128i);
+        let t0_hi = _mm_loadu_si128(tbl.hi[0].as_ptr() as *const __m128i);
+        let t1_hi = _mm_loadu_si128(tbl.hi[1].as_ptr() as *const __m128i);
+        let t2_hi = _mm_loadu_si128(tbl.hi[2].as_ptr() as *const __m128i);
+        let t3_hi = _mm_loadu_si128(tbl.hi[3].as_ptr() as *const __m128i);
+
+        let mut p0 = n0.as_ptr();
+        let mut p1 = n1.as_ptr();
+        let mut p2 = n2.as_ptr();
+        let mut p3 = n3.as_ptr();
+        let mut dl = dst_lo.as_mut_ptr();
+        let mut dh = dst_hi.as_mut_ptr();
+        let end = p0.add(simd_words);
+        while p0 < end {
+            let v0 = _mm_loadu_si128(p0 as *const __m128i);
+            let mut acc_lo = _mm_xor_si128(
+                _mm_loadu_si128(dl as *const __m128i),
+                _mm_shuffle_epi8(t0_lo, v0),
+            );
+            let mut acc_hi = _mm_xor_si128(
+                _mm_loadu_si128(dh as *const __m128i),
+                _mm_shuffle_epi8(t0_hi, v0),
+            );
+
+            let v1 = _mm_loadu_si128(p1 as *const __m128i);
+            acc_lo = _mm_xor_si128(acc_lo, _mm_shuffle_epi8(t1_lo, v1));
+            acc_hi = _mm_xor_si128(acc_hi, _mm_shuffle_epi8(t1_hi, v1));
+
+            let v2 = _mm_loadu_si128(p2 as *const __m128i);
+            acc_lo = _mm_xor_si128(acc_lo, _mm_shuffle_epi8(t2_lo, v2));
+            acc_hi = _mm_xor_si128(acc_hi, _mm_shuffle_epi8(t2_hi, v2));
+
+            let v3 = _mm_loadu_si128(p3 as *const __m128i);
+            acc_lo = _mm_xor_si128(acc_lo, _mm_shuffle_epi8(t3_lo, v3));
+            acc_hi = _mm_xor_si128(acc_hi, _mm_shuffle_epi8(t3_hi, v3));
+
+            _mm_storeu_si128(dl as *mut __m128i, acc_lo);
+            _mm_storeu_si128(dh as *mut __m128i, acc_hi);
+
+            p0 = p0.add(16);
+            p1 = p1.add(16);
+            p2 = p2.add(16);
+            p3 = p3.add(16);
+            dl = dl.add(16);
+            dh = dh.add(16);
+        }
+        simd_words
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn gf_mul_add_planar_1out_avx2(
+        dst_lo: &mut [u8],
+        dst_hi: &mut [u8],
+        n0: &[u8],
+        n1: &[u8],
+        n2: &[u8],
+        n3: &[u8],
+        tbl: &Gf16NibbleTable,
+        words: usize,
+    ) -> usize {
+        let simd_words = words & !31usize;
+        let t0_lo = _mm256_broadcastsi128_si256(_mm_loadu_si128(tbl.lo[0].as_ptr() as *const __m128i));
+        let t1_lo = _mm256_broadcastsi128_si256(_mm_loadu_si128(tbl.lo[1].as_ptr() as *const __m128i));
+        let t2_lo = _mm256_broadcastsi128_si256(_mm_loadu_si128(tbl.lo[2].as_ptr() as *const __m128i));
+        let t3_lo = _mm256_broadcastsi128_si256(_mm_loadu_si128(tbl.lo[3].as_ptr() as *const __m128i));
+        let t0_hi = _mm256_broadcastsi128_si256(_mm_loadu_si128(tbl.hi[0].as_ptr() as *const __m128i));
+        let t1_hi = _mm256_broadcastsi128_si256(_mm_loadu_si128(tbl.hi[1].as_ptr() as *const __m128i));
+        let t2_hi = _mm256_broadcastsi128_si256(_mm_loadu_si128(tbl.hi[2].as_ptr() as *const __m128i));
+        let t3_hi = _mm256_broadcastsi128_si256(_mm_loadu_si128(tbl.hi[3].as_ptr() as *const __m128i));
+
+        let mut p0 = n0.as_ptr();
+        let mut p1 = n1.as_ptr();
+        let mut p2 = n2.as_ptr();
+        let mut p3 = n3.as_ptr();
+        let mut dl = dst_lo.as_mut_ptr();
+        let mut dh = dst_hi.as_mut_ptr();
+        let end = p0.add(simd_words);
+        while p0 < end {
+            let v0 = _mm256_loadu_si256(p0 as *const __m256i);
+            let mut acc_lo = _mm256_xor_si256(
+                _mm256_loadu_si256(dl as *const __m256i),
+                _mm256_shuffle_epi8(t0_lo, v0),
+            );
+            let mut acc_hi = _mm256_xor_si256(
+                _mm256_loadu_si256(dh as *const __m256i),
+                _mm256_shuffle_epi8(t0_hi, v0),
+            );
+
+            let v1 = _mm256_loadu_si256(p1 as *const __m256i);
+            acc_lo = _mm256_xor_si256(acc_lo, _mm256_shuffle_epi8(t1_lo, v1));
+            acc_hi = _mm256_xor_si256(acc_hi, _mm256_shuffle_epi8(t1_hi, v1));
+
+            let v2 = _mm256_loadu_si256(p2 as *const __m256i);
+            acc_lo = _mm256_xor_si256(acc_lo, _mm256_shuffle_epi8(t2_lo, v2));
+            acc_hi = _mm256_xor_si256(acc_hi, _mm256_shuffle_epi8(t2_hi, v2));
+
+            let v3 = _mm256_loadu_si256(p3 as *const __m256i);
+            acc_lo = _mm256_xor_si256(acc_lo, _mm256_shuffle_epi8(t3_lo, v3));
+            acc_hi = _mm256_xor_si256(acc_hi, _mm256_shuffle_epi8(t3_hi, v3));
+
+            _mm256_storeu_si256(dl as *mut __m256i, acc_lo);
+            _mm256_storeu_si256(dh as *mut __m256i, acc_hi);
+
+            p0 = p0.add(32);
+            p1 = p1.add(32);
+            p2 = p2.add(32);
+            p3 = p3.add(32);
+            dl = dl.add(32);
+            dh = dh.add(32);
+        }
+        simd_words
     }
 }
 
@@ -3949,5 +4454,102 @@ mod tests {
             repair_par2_set_cancellable(set, dir.path(), &vrep, true, 0, 64, Some(&cancel)),
             Err(NzbError::Cancelled)
         ));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_x86_ssse3_and_avx2_planar_kernels_match_reference() {
+        for &words in &[16usize, 31, 32, 33, 64, 129, 1024, 1025] {
+            let byte_len = words * 2;
+            let src: Vec<u8> = (0..byte_len).map(|i| ((i * 73 + 19) & 0xFF) as u8).collect();
+            let init: Vec<u8> = (0..byte_len).map(|i| ((i * 41 + 7) & 0xFF) as u8).collect();
+            let coeff = 0x9E37u16;
+            let tbl = build_nibble_table(coeff);
+
+            let mut expected = init.clone();
+            gf_mul_add_slice_table(&mut expected, &src, coeff);
+
+            if std::arch::is_x86_feature_detected!("ssse3") {
+                let mut d_lo = vec![0u8; words];
+                let mut d_hi = vec![0u8; words];
+                let mut n0 = vec![0u8; words];
+                let mut n1 = vec![0u8; words];
+                let mut n2 = vec![0u8; words];
+                let mut n3 = vec![0u8; words];
+                let mut out = vec![0u8; byte_len];
+                // SAFETY: SSSE3 feature checked above; buffers have `words` elements.
+                unsafe {
+                    let k = x86_simd::deinterleave_ssse3(&init, &mut d_lo, &mut d_hi, words);
+                    for i in k..words {
+                        d_lo[i] = init[i * 2];
+                        d_hi[i] = init[i * 2 + 1];
+                    }
+                    let k2 = x86_simd::split_interleaved_ssse3(
+                        &src, &mut n0, &mut n1, &mut n2, &mut n3, words,
+                    );
+                    for i in k2..words {
+                        n0[i] = src[i * 2] & 0x0F;
+                        n1[i] = src[i * 2] >> 4;
+                        n2[i] = src[i * 2 + 1] & 0x0F;
+                        n3[i] = src[i * 2 + 1] >> 4;
+                    }
+                    let k3 = x86_simd::gf_mul_add_planar_1out_ssse3(
+                        &mut d_lo, &mut d_hi, &n0, &n1, &n2, &n3, &tbl, words,
+                    );
+                    for i in k3..words {
+                        let (a, b, c, d) = (n0[i] as usize, n1[i] as usize, n2[i] as usize, n3[i] as usize);
+                        d_lo[i] ^= tbl.lo[0][a] ^ tbl.lo[1][b] ^ tbl.lo[2][c] ^ tbl.lo[3][d];
+                        d_hi[i] ^= tbl.hi[0][a] ^ tbl.hi[1][b] ^ tbl.hi[2][c] ^ tbl.hi[3][d];
+                    }
+                    let k4 = x86_simd::interleave_ssse3(&d_lo, &d_hi, &mut out, words);
+                    for i in k4..words {
+                        out[i * 2] = d_lo[i];
+                        out[i * 2 + 1] = d_hi[i];
+                    }
+                }
+                assert_eq!(out, expected, "SSSE3 mismatch for words={words}");
+            }
+
+            if words >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+                let mut d_lo = vec![0u8; words];
+                let mut d_hi = vec![0u8; words];
+                let mut n0 = vec![0u8; words];
+                let mut n1 = vec![0u8; words];
+                let mut n2 = vec![0u8; words];
+                let mut n3 = vec![0u8; words];
+                let mut out = vec![0u8; byte_len];
+                // SAFETY: AVX2 feature checked above; buffers have `words` elements.
+                unsafe {
+                    let k = x86_simd::deinterleave_avx2(&init, &mut d_lo, &mut d_hi, words);
+                    for i in k..words {
+                        d_lo[i] = init[i * 2];
+                        d_hi[i] = init[i * 2 + 1];
+                    }
+                    let k2 = x86_simd::split_interleaved_avx2(
+                        &src, &mut n0, &mut n1, &mut n2, &mut n3, words,
+                    );
+                    for i in k2..words {
+                        n0[i] = src[i * 2] & 0x0F;
+                        n1[i] = src[i * 2] >> 4;
+                        n2[i] = src[i * 2 + 1] & 0x0F;
+                        n3[i] = src[i * 2 + 1] >> 4;
+                    }
+                    let k3 = x86_simd::gf_mul_add_planar_1out_avx2(
+                        &mut d_lo, &mut d_hi, &n0, &n1, &n2, &n3, &tbl, words,
+                    );
+                    for i in k3..words {
+                        let (a, b, c, d) = (n0[i] as usize, n1[i] as usize, n2[i] as usize, n3[i] as usize);
+                        d_lo[i] ^= tbl.lo[0][a] ^ tbl.lo[1][b] ^ tbl.lo[2][c] ^ tbl.lo[3][d];
+                        d_hi[i] ^= tbl.hi[0][a] ^ tbl.hi[1][b] ^ tbl.hi[2][c] ^ tbl.hi[3][d];
+                    }
+                    let k4 = x86_simd::interleave_avx2(&d_lo, &d_hi, &mut out, words);
+                    for i in k4..words {
+                        out[i * 2] = d_lo[i];
+                        out[i * 2 + 1] = d_hi[i];
+                    }
+                }
+                assert_eq!(out, expected, "AVX2 mismatch for words={words}");
+            }
+        }
     }
 }
