@@ -673,29 +673,41 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
     let pre_publish_stages = std::mem::take(&mut stages);
 
     let publish_res = tokio::task::spawn_blocking(move || {
-        let pub_outcome = if omit_subdir {
-            let r = move_dir_contents(&staging_c, &dest_c, force_cross, &cancel_pub);
+        let published_files_opt: Result<Option<Vec<PathBuf>>> = if omit_subdir {
+            let r = move_dir_contents(
+                &staging_c,
+                &dest_c,
+                &job_snap.nzo_id,
+                force_cross,
+                &cancel_pub,
+            );
             if r.is_ok() {
                 let _ = std::fs::remove_dir_all(&staging_c);
             }
-            r
+            r.map(Some)
         } else {
-            publish_directory(&staging_c, &dest_c, force_cross, &cancel_pub)
+            publish_directory(&staging_c, &dest_c, force_cross, &cancel_pub).map(|()| None)
         };
 
-        if let Err(err) = pub_outcome {
-            if matches!(err, NzbError::Cancelled) {
-                let _ = std::fs::remove_dir_all(&staging_c);
+        let published_files_opt = match published_files_opt {
+            Ok(v) => v,
+            Err(err) => {
+                if matches!(err, NzbError::Cancelled) {
+                    let _ = std::fs::remove_dir_all(&staging_c);
+                }
+                return Err(err);
             }
-            return Err(err);
-        }
+        };
 
         if fail_after_publish {
             // Preserve fault-injection point between publish and DB commit.
             return Ok((dest_c, Vec::new(), job_snap, true));
         }
 
-        let final_files = collect_files_recursive(&dest_c)?;
+        let final_files = match published_files_opt {
+            Some(files) => files,
+            None => collect_files_recursive(&dest_c)?,
+        };
         let mut all_stages = pre_publish_stages;
         all_stages.push(StageLogEntry {
             name: "Move".into(),
@@ -1132,16 +1144,50 @@ fn publish_directory(
     Ok(())
 }
 
+fn collect_empty_subdirs(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    let mut has_entries = false;
+    for entry in std::fs::read_dir(dir)? {
+        has_entries = true;
+        let p = entry?.path();
+        if p.is_dir() && !p.is_symlink() {
+            collect_empty_subdirs(root, &p, out)?;
+        }
+    }
+    if !has_entries && dir != root {
+        if let Ok(rel) = dir.strip_prefix(root) {
+            out.push(rel.to_path_buf());
+        }
+    }
+    Ok(())
+}
+
 fn move_dir_contents(
     src_dir: &Path,
     dest_dir: &Path,
+    nzo_id: &str,
     force_cross_fs: bool,
     cancel: &AtomicBool,
-) -> Result<()> {
+) -> Result<Vec<PathBuf>> {
     if cancel.load(Ordering::Relaxed) {
         return Err(NzbError::Cancelled);
     }
+
+    let tmp_root = dest_dir.join(format!(
+        "._nzbrush_tmp_flat_{}",
+        nzbrush_core::nzb::sanitize_filename(nzo_id)
+    ));
+    if tmp_root.exists() {
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
     let files = collect_files_recursive(src_dir)?;
+    let mut empty_dirs = Vec::new();
+    collect_empty_subdirs(src_dir, src_dir, &mut empty_dirs)?;
+
+    let mut published: Vec<PathBuf> = Vec::with_capacity(files.len());
     let mut cross_fs_files: Vec<(PathBuf, PathBuf)> = Vec::new();
 
     for src in files {
@@ -1155,49 +1201,67 @@ fn move_dir_contents(
                 std::fs::create_dir_all(p)?;
             }
             if std::fs::rename(&src, &target).is_ok() {
+                published.push(target);
                 continue;
             }
         }
         cross_fs_files.push((src, rel));
     }
 
-    if cross_fs_files.is_empty() {
-        return Ok(());
+    if !cross_fs_files.is_empty() {
+        // Stage all cross-volume files into a deterministic job-scoped hidden temp directory
+        // inside `dest_dir` first so a mid-copy shutdown cleans up completely with zero partial
+        // files in `dest_dir`, and any leftover temp dir from a hard crash is purged on retry.
+        if tmp_root.exists() {
+            let _ = std::fs::remove_dir_all(&tmp_root);
+        }
+        std::fs::create_dir_all(&tmp_root)?;
+        let mut staged: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::with_capacity(cross_fs_files.len());
+        for (src, rel) in cross_fs_files {
+            let tmp_path = tmp_root.join(&rel);
+            if let Some(p) = tmp_path.parent() {
+                if let Err(e) = std::fs::create_dir_all(p) {
+                    let _ = std::fs::remove_dir_all(&tmp_root);
+                    return Err(e.into());
+                }
+            }
+            if let Err(err) = copy_file_cancellable(&src, &tmp_path, cancel) {
+                let _ = std::fs::remove_dir_all(&tmp_root);
+                return Err(err);
+            }
+            staged.push((src, tmp_path, rel));
+        }
+        if cancel.load(Ordering::Relaxed) {
+            let _ = std::fs::remove_dir_all(&tmp_root);
+            return Err(NzbError::Cancelled);
+        }
+        for (src, tmp_path, rel) in staged {
+            let target = unique_file_path(&dest_dir.join(&rel));
+            if let Some(p) = target.parent() {
+                if let Err(err) = std::fs::create_dir_all(p) {
+                    let _ = std::fs::remove_dir_all(&tmp_root);
+                    return Err(err.into());
+                }
+            }
+            if let Err(err) = std::fs::rename(&tmp_path, &target) {
+                let _ = std::fs::remove_dir_all(&tmp_root);
+                return Err(err.into());
+            }
+            let _ = std::fs::remove_file(&src);
+            published.push(target);
+        }
+        let _ = std::fs::remove_dir_all(&tmp_root);
     }
 
-    // Stage all cross-volume files into a hidden temp directory inside `dest_dir` first so a
-    // mid-copy shutdown cleans up completely with zero partial files in `dest_dir`.
-    let tmp_root = dest_dir.join(format!("._nzbrush_tmp_flat_{}", uuid::Uuid::new_v4().simple()));
-    std::fs::create_dir_all(&tmp_root)?;
-    let mut staged: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::with_capacity(cross_fs_files.len());
-    for (src, rel) in cross_fs_files {
-        let tmp_path = tmp_root.join(&rel);
-        if let Some(p) = tmp_path.parent() {
-            if let Err(e) = std::fs::create_dir_all(p) {
-                let _ = std::fs::remove_dir_all(&tmp_root);
-                return Err(e.into());
-            }
+    for rel_dir in empty_dirs {
+        let target_dir = dest_dir.join(&rel_dir);
+        if !target_dir.exists() {
+            std::fs::create_dir_all(&target_dir)?;
         }
-        if let Err(err) = copy_file_cancellable(&src, &tmp_path, cancel) {
-            let _ = std::fs::remove_dir_all(&tmp_root);
-            return Err(err);
-        }
-        staged.push((src, tmp_path, rel));
     }
-    if cancel.load(Ordering::Relaxed) {
-        let _ = std::fs::remove_dir_all(&tmp_root);
-        return Err(NzbError::Cancelled);
-    }
-    for (src, tmp_path, rel) in staged {
-        let target = unique_file_path(&dest_dir.join(&rel));
-        if let Some(p) = target.parent() {
-            std::fs::create_dir_all(p)?;
-        }
-        std::fs::rename(&tmp_path, &target)?;
-        let _ = std::fs::remove_file(&src);
-    }
-    let _ = std::fs::remove_dir_all(&tmp_root);
-    Ok(())
+
+    published.sort();
+    Ok(published)
 }
 
 fn copy_file_cancellable(src: &Path, dst: &Path, cancel: &AtomicBool) -> Result<()> {
@@ -1207,6 +1271,7 @@ fn copy_file_cancellable(src: &Path, dst: &Path, cancel: &AtomicBool) -> Result<
         return Err(NzbError::Cancelled);
     }
     let mut reader = std::fs::File::open(src)?;
+    let src_meta = reader.metadata().ok();
     let mut writer = std::fs::File::create(dst)?;
     let mut buf = vec![0u8; 4 * 1024 * 1024];
     loop {
@@ -1220,6 +1285,12 @@ fn copy_file_cancellable(src: &Path, dst: &Path, cancel: &AtomicBool) -> Result<
             break;
         }
         writer.write_all(&buf[..n])?;
+    }
+    if let Some(ref meta) = src_meta {
+        let _ = writer.set_permissions(meta.permissions());
+    }
+    if let Some(mtime) = src_meta.as_ref().and_then(|m| m.modified().ok()) {
+        let _ = writer.set_modified(mtime);
     }
     Ok(())
 }
@@ -1534,5 +1605,146 @@ mod tests {
         assert!(dest.join("big.bin").exists());
         assert!(!complete.join("xdev_job.1").exists());
         assert_eq!(std::fs::read(dest.join("big.bin")).unwrap().len(), payload.len());
+    }
+
+    #[test]
+    fn move_dir_contents_removes_orphaned_job_temp_dir_from_prior_crash() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let dest = dir.path().join("complete_flat");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dest).unwrap();
+
+        let nzo_id = "nzo_crash_retry_43";
+        let orphan_tmp = dest.join(format!("._nzbrush_tmp_flat_{nzo_id}"));
+        std::fs::create_dir_all(&orphan_tmp).unwrap();
+        std::fs::write(orphan_tmp.join("partial.bin"), b"stale-partial-data").unwrap();
+        assert!(orphan_tmp.exists());
+
+        std::fs::write(src.join("movie.mkv"), b"complete-payload").unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let published = move_dir_contents(&src, &dest, nzo_id, true, &cancel).unwrap();
+        assert!(
+            !orphan_tmp.exists(),
+            "stale deterministic flat temp dir must be cleaned up on retry"
+        );
+        assert_eq!(published, vec![dest.join("movie.mkv")]);
+        assert_eq!(std::fs::read(dest.join("movie.mkv")).unwrap(), b"complete-payload");
+    }
+
+    #[test]
+    fn move_dir_contents_cleans_temp_dir_on_rename_error_and_preserves_empty_subdirs() {
+        // 1) Error during final rename loop cleans up temp dir cleanly.
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src_err");
+        let dest = dir.path().join("dest_err");
+        std::fs::create_dir_all(src.join("blocked")).unwrap();
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(src.join("blocked").join("item.bin"), b"payload").unwrap();
+        // Regular file at `dest/blocked` forces `create_dir_all(dest/blocked)` to fail.
+        std::fs::write(dest.join("blocked"), b"not-a-dir").unwrap();
+
+        let nzo_id = "nzo_err_44";
+        let cancel = AtomicBool::new(false);
+        let res = move_dir_contents(&src, &dest, nzo_id, true, &cancel);
+        assert!(res.is_err());
+        assert!(
+            !dest.join(format!("._nzbrush_tmp_flat_{nzo_id}")).exists(),
+            "temp dir must be removed on final-loop failure"
+        );
+
+        // 2) Empty subdirectories in `src` are preserved in `dest` without polluting file list.
+        let src2 = dir.path().join("src_empty_sub");
+        let dest2 = dir.path().join("dest_empty_sub");
+        std::fs::create_dir_all(src2.join("extras").join("empty_leaf")).unwrap();
+        std::fs::create_dir_all(&dest2).unwrap();
+        std::fs::write(src2.join("main.bin"), b"data").unwrap();
+
+        let published = move_dir_contents(&src2, &dest2, "nzo_empty_44", true, &cancel).unwrap();
+        assert_eq!(published, vec![dest2.join("main.bin")]);
+        assert!(dest2.join("extras").join("empty_leaf").is_dir());
+    }
+
+    #[test]
+    fn move_dir_contents_returns_only_newly_published_files_excluding_existing() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("shared_category");
+        std::fs::create_dir_all(dest.join("prior_job")).unwrap();
+        std::fs::write(dest.join("unrelated.mkv"), b"other-job").unwrap();
+        std::fs::write(dest.join("prior_job").join("old.nfo"), b"old-nfo").unwrap();
+        std::fs::write(dest.join("dup.txt"), b"existing-dup").unwrap();
+
+        // Cross-device mode (`force_cross_fs = true`)
+        let src_xdev = dir.path().join("src_xdev");
+        std::fs::create_dir_all(src_xdev.join("subs")).unwrap();
+        std::fs::write(src_xdev.join("new_ep.mkv"), b"new-video").unwrap();
+        std::fs::write(src_xdev.join("subs").join("en.srt"), b"subtitles").unwrap();
+        std::fs::write(src_xdev.join("dup.txt"), b"incoming-dup").unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let published = move_dir_contents(&src_xdev, &dest, "nzo_flat_45a", true, &cancel).unwrap();
+        let mut expected = vec![
+            dest.join("dup.1.txt"),
+            dest.join("new_ep.mkv"),
+            dest.join("subs").join("en.srt"),
+        ];
+        expected.sort();
+        assert_eq!(published, expected);
+        assert_eq!(std::fs::read(dest.join("unrelated.mkv")).unwrap(), b"other-job");
+        assert_eq!(std::fs::read(dest.join("dup.txt")).unwrap(), b"existing-dup");
+        assert_eq!(std::fs::read(dest.join("dup.1.txt")).unwrap(), b"incoming-dup");
+
+        // Same-filesystem mode (`force_cross_fs = false`)
+        let src_same = dir.path().join("src_same");
+        std::fs::create_dir_all(&src_same).unwrap();
+        std::fs::write(src_same.join("same_fs.mkv"), b"same-fs-video").unwrap();
+
+        let published_same =
+            move_dir_contents(&src_same, &dest, "nzo_flat_45b", false, &cancel).unwrap();
+        assert_eq!(published_same, vec![dest.join("same_fs.mkv")]);
+    }
+
+    #[test]
+    fn copy_file_cancellable_preserves_permissions_and_mtime() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("source.sh");
+        let dst = dir.path().join("copied.sh");
+        std::fs::write(&src, b"#!/bin/sh\necho ok\n").unwrap();
+
+        let target_mtime = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        {
+            let f = std::fs::OpenOptions::new().write(true).open(&src).unwrap();
+            f.set_modified(target_mtime).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                f.set_permissions(std::fs::Permissions::from_mode(0o751))
+                    .unwrap();
+            }
+        }
+
+        let cancel = AtomicBool::new(false);
+        copy_file_cancellable(&src, &dst, &cancel).unwrap();
+
+        assert_eq!(std::fs::read(&dst).unwrap(), b"#!/bin/sh\necho ok\n");
+        let dst_meta = std::fs::metadata(&dst).unwrap();
+        let dst_mtime = dst_meta.modified().unwrap();
+        assert_eq!(
+            dst_mtime.duration_since(UNIX_EPOCH).unwrap().as_secs(),
+            target_mtime.duration_since(UNIX_EPOCH).unwrap().as_secs(),
+            "copied file must preserve modification time"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                dst_meta.permissions().mode() & 0o777,
+                0o751,
+                "copied file must preserve unix mode bits"
+            );
+        }
     }
 }
