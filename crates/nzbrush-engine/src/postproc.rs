@@ -12,15 +12,17 @@ use nzbrush_core::config::{
 use nzbrush_core::error::{NzbError, Result};
 use nzbrush_core::nzb::extract_braced_password;
 use nzbrush_core::par2::{
-    load_par2_files, refresh_recovery_slices, repair_par2_set_cancellable,
-    verify_par2_set_cancellable, Par2RepairReport, Par2VerifyReport, StreamingPar2Verifier,
+    load_par2_files, par2_report_owned_paths, refresh_recovery_slices, repair_par2_set_cancellable,
+    verify_par2_set_cancellable, verify_par2_set_phase1_cancellable,
+    verify_par2_set_phase2_cancellable, verify_par2_set_with_exclusions_cancellable,
+    Par2RepairReport, Par2Set, Par2VerifyReport, StreamingPar2Verifier,
 };
 use nzbrush_core::rar_recovery::{attempt_rar_recovery, is_rar_rev_file, RarRecoveryReport};
 use nzbrush_core::sorting::{
     assert_within_allowed_roots, collect_files_recursive, plan_file_sort, run_cleanup_and_checks,
 };
 use nzbrush_core::state::{JobRecord, JobStatus, ScriptLogRecord, StageLogEntry, StateStore};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -34,6 +36,19 @@ pub enum PostProcResult {
         par2_verify: Vec<Par2VerifyReport>,
         par2_repair: Vec<Par2RepairReport>,
         used_direct_unpack: bool,
+        stages: Vec<StageLogEntry>,
+        script_log: Option<ScriptLogRecord>,
+    },
+    /// Partial/broken output was published because `keep_broken_archives` is enabled.
+    /// Broken/truncated files are marked with `.broken`, `fail_message` is populated,
+    /// and post-processing scripts received a non-zero failure status.
+    CompletedPartial {
+        final_dir: PathBuf,
+        final_files: Vec<PathBuf>,
+        par2_verify: Vec<Par2VerifyReport>,
+        par2_repair: Vec<Par2RepairReport>,
+        used_direct_unpack: bool,
+        reason: String,
         stages: Vec<StageLogEntry>,
         script_log: Option<ScriptLogRecord>,
     },
@@ -84,6 +99,9 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
     let mut verified_ok = false;
     let mut outer_rar_recovery_attempted = false;
     let mut had_rar_repair = false;
+    let mut partial_broken_reasons: Vec<String> = Vec::new();
+    let mut partial_broken_pp_status: i32 = 0;
+    let mut broken_output_files: HashSet<PathBuf> = HashSet::new();
     let mut script_ctx = PostProcScriptContext {
         download_time,
         download_duration_ms,
@@ -103,28 +121,97 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
             let mut set_ids: Vec<[u8; 16]> = sets.keys().copied().collect();
             set_ids.sort();
 
+            let full_md5 = cfg.par2_full_md5_verify;
+            let multi_set = set_ids.len() > 1;
+
+            // For multi-set jobs, run Phase 1 across ALL sets first so we know which canonical
+            // files are already owned by other sets and never scan them during Phase 2.
+            let mut prepared_sets: Vec<([u8; 16], Par2Set, Par2VerifyReport)> =
+                Vec::with_capacity(set_ids.len());
+            let mut owned_by_set: HashMap<[u8; 16], Vec<PathBuf>> = HashMap::new();
+
+            if multi_set {
+                for &sid in &set_ids {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(NzbError::Cancelled);
+                    }
+                    let set = sets.remove(&sid).unwrap();
+                    let work_dir_v = job.work_dir.clone();
+                    let sv_v = streaming_par2.clone();
+                    let cancel_v = Arc::clone(&cancel);
+                    let (set, vrep) = tokio::task::spawn_blocking(move || {
+                        let vrep = verify_par2_set_phase1_cancellable(
+                            &set,
+                            &work_dir_v,
+                            sv_v.as_deref(),
+                            full_md5,
+                            Some(&cancel_v),
+                        )?;
+                        Ok::<_, NzbError>((set, vrep))
+                    })
+                    .await
+                    .map_err(|je| NzbError::Par2(format!("PAR2 verify worker panicked: {je}")))??;
+                    let owned = par2_report_owned_paths(&job.work_dir, &vrep);
+                    if !owned.is_empty() {
+                        owned_by_set.insert(sid, owned);
+                    }
+                    prepared_sets.push((sid, set, vrep));
+                }
+            } else {
+                for &sid in &set_ids {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(NzbError::Cancelled);
+                    }
+                    let set = sets.remove(&sid).unwrap();
+                    let work_dir_v = job.work_dir.clone();
+                    let sv_v = streaming_par2.clone();
+                    let cancel_v = Arc::clone(&cancel);
+                    let (set, vrep) = tokio::task::spawn_blocking(move || {
+                        let vrep = verify_par2_set_cancellable(
+                            &set,
+                            &work_dir_v,
+                            sv_v.as_deref(),
+                            full_md5,
+                            Some(&cancel_v),
+                        )?;
+                        Ok::<_, NzbError>((set, vrep))
+                    })
+                    .await
+                    .map_err(|je| NzbError::Par2(format!("PAR2 verify worker panicked: {je}")))??;
+                    prepared_sets.push((sid, set, vrep));
+                }
+            }
+
             let mut all_sets_ok = true;
-            for sid in set_ids {
+            let mut any_recovery_fetched = false;
+            for (sid, mut set, mut vrep) in prepared_sets {
                 if cancel.load(Ordering::Relaxed) {
                     return Err(NzbError::Cancelled);
                 }
-                let set = sets.remove(&sid).unwrap();
-                let work_dir_v = job.work_dir.clone();
-                let sv_v = streaming_par2.clone();
-                let full_md5 = cfg.par2_full_md5_verify;
-                let cancel_v = Arc::clone(&cancel);
-                let (mut set, mut vrep) = tokio::task::spawn_blocking(move || {
-                    let vrep = verify_par2_set_cancellable(
-                        &set,
-                        &work_dir_v,
-                        sv_v.as_deref(),
-                        full_md5,
-                        Some(&cancel_v),
-                    )?;
-                    Ok::<_, NzbError>((set, vrep))
-                })
-                .await
-                .map_err(|je| NzbError::Par2(format!("PAR2 verify worker panicked: {je}")))??;
+                if multi_set && vrep.needs_repair {
+                    let mut exclude_extra: HashSet<PathBuf> = HashSet::new();
+                    for (other_sid, paths) in &owned_by_set {
+                        if *other_sid != sid {
+                            exclude_extra.extend(paths.iter().cloned());
+                        }
+                    }
+                    let work_dir_v = job.work_dir.clone();
+                    let cancel_v = Arc::clone(&cancel);
+                    let (s2, v2) = tokio::task::spawn_blocking(move || {
+                        verify_par2_set_phase2_cancellable(
+                            &set,
+                            &work_dir_v,
+                            &mut vrep,
+                            &exclude_extra,
+                            Some(&cancel_v),
+                        )?;
+                        Ok::<_, NzbError>((set, vrep))
+                    })
+                    .await
+                    .map_err(|je| NzbError::Par2(format!("PAR2 Phase 2 worker panicked: {je}")))??;
+                    set = s2;
+                    vrep = v2;
+                }
                 verify_actions.push(format!(
                     "PAR2 set {}: {}/{} slices valid (reread={}B)",
                     &vrep.set_id[..8],
@@ -134,6 +221,23 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                 ));
 
                 if vrep.needs_repair {
+                    // If an earlier set in this multi-set job already fetched extra `.par2` volumes
+                    // into `work_dir`, merge any recovery slices for `sid` on disk BEFORE fetching more.
+                    if !vrep.repairable && any_recovery_fetched {
+                        let work_dir_r = job.work_dir.clone();
+                        let (refreshed_set, refreshed_vrep) =
+                            tokio::task::spawn_blocking(move || {
+                                let _ = refresh_recovery_slices(&mut set, &mut vrep, &work_dir_r)?;
+                                Ok::<_, NzbError>((set, vrep))
+                            })
+                            .await
+                            .map_err(|je| {
+                                NzbError::Par2(format!("PAR2 refresh worker panicked: {je}"))
+                            })??;
+                        set = refreshed_set;
+                        vrep = refreshed_vrep;
+                    }
+
                     // On-demand recovery volume fetch if we don't have enough recovery blocks yet
                     if !vrep.repairable {
                         let shortage = vrep
@@ -148,6 +252,7 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                                 script_ctx.bytes_tried.saturating_add(fetched_bytes);
                         }
                         if fetched > 0 {
+                            any_recovery_fetched = true;
                             verify_actions.push(format!(
                                 "Fetched {fetched} additional PAR2 recovery volume(s) on demand"
                             ));
@@ -196,14 +301,21 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                                     verify_actions
                                         .push(sanitize_error_paths_for_config(act, cfg));
                                 }
+                                let mut exclude_extra: HashSet<PathBuf> = HashSet::new();
+                                for (other_sid, paths) in &owned_by_set {
+                                    if *other_sid != sid {
+                                        exclude_extra.extend(paths.iter().cloned());
+                                    }
+                                }
                                 let work_dir_v2 = job.work_dir.clone();
                                 let cancel_v2 = Arc::clone(&cancel);
                                 let (re_set, re_vrep) = tokio::task::spawn_blocking(move || {
-                                    let rv = verify_par2_set_cancellable(
+                                    let rv = verify_par2_set_with_exclusions_cancellable(
                                         &set,
                                         &work_dir_v2,
                                         None,
                                         full_md5,
+                                        &exclude_extra,
                                         Some(&cancel_v2),
                                     )?;
                                     Ok::<_, NzbError>((set, rv))
@@ -241,6 +353,9 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                             let warn_msg = format!("{msg}; continuing due to keep_broken_archives");
                             verify_actions.push(warn_msg.clone());
                             let _ = store.record_warning("WARNING", &warn_msg);
+                            partial_broken_reasons.push(msg);
+                            partial_broken_pp_status = partial_broken_pp_status.max(1);
+                            collect_damaged_par2_paths(&job.work_dir, &vrep, &mut broken_output_files);
                             par2_verify_reports.push(vrep);
                             all_sets_ok = false;
                             continue;
@@ -588,11 +703,17 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                             for src in &report.source_volumes {
                                 archive_source_files.insert(src.clone());
                             }
+                            for cf in &report.corrupt_files {
+                                broken_output_files.insert(cf.clone());
+                            }
                             let clean_reason = sanitize_error_paths_for_config(&reason, cfg);
                             let warn_msg = format!(
-                                "Unpack partial (keep_broken): {clean_reason}; retained {} file(s)",
-                                report.extracted_files.len()
+                                "Unpack partial (keep_broken): {clean_reason}; retained {} file(s) ({} marked broken)",
+                                report.extracted_files.len(),
+                                report.corrupt_files.len()
                             );
+                            partial_broken_reasons.push(clean_reason);
+                            partial_broken_pp_status = 2;
                             unpack_actions.push(warn_msg.clone());
                             let _ = store.record_warning("WARNING", &warn_msg);
                         }
@@ -679,6 +800,9 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                 &mut par2_verify_reports,
                 &mut par2_repair_reports,
                 &mut stages,
+                &mut partial_broken_reasons,
+                &mut partial_broken_pp_status,
+                &mut broken_output_files,
                 &cancel,
             )
             .await
@@ -892,12 +1016,18 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                             for src in &report.source_volumes {
                                 let _ = std::fs::remove_file(src);
                             }
+                            for cf in &report.corrupt_files {
+                                broken_output_files.insert(cf.clone());
+                            }
                             let clean_reason = sanitize_error_paths_for_config(&reason, cfg);
                             let warn_msg = format!(
-                                "Recursive unpack depth {} partial (keep_broken): {clean_reason}; retained {} file(s)",
+                                "Recursive unpack depth {} partial (keep_broken): {clean_reason}; retained {} file(s) ({} marked broken)",
                                 depth + 1,
-                                report.extracted_files.len()
+                                report.extracted_files.len(),
+                                report.corrupt_files.len()
                             );
+                            partial_broken_reasons.push(clean_reason);
+                            partial_broken_pp_status = 2;
                             unpack_actions.push(warn_msg.clone());
                             let _ = store.record_warning("WARNING", &warn_msg);
                         }
@@ -907,6 +1037,9 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                                 "Recursive unpack depth {} corrupt (keep_broken): {clean_err}",
                                 depth + 1
                             );
+                            partial_broken_reasons.push(clean_err);
+                            partial_broken_pp_status = 2;
+                            broken_output_files.insert(arch.clone());
                             unpack_actions.push(warn_msg.clone());
                             let _ = store.record_warning("WARNING", &warn_msg);
                         }
@@ -927,6 +1060,9 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                     &mut par2_verify_reports,
                     &mut par2_repair_reports,
                     &mut stages,
+                    &mut partial_broken_reasons,
+                    &mut partial_broken_pp_status,
+                    &mut broken_output_files,
                     &cancel,
                 )
                 .await
@@ -1025,7 +1161,12 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
         }
         let fsize = std::fs::metadata(&src).map(|m| m.len()).unwrap_or(0);
         let plan = plan_file_sort(&job.name, &job.category, &src, fsize, cfg);
-        let dest = unique_file_path(&publish_staging.join(&plan.relative_output_path));
+        let rel_out = if broken_output_files.contains(&src) {
+            append_broken_suffix(&plan.relative_output_path)
+        } else {
+            plan.relative_output_path
+        };
+        let dest = unique_file_path(&publish_staging.join(&rel_out));
         if let Some(p) = dest.parent() {
             std::fs::create_dir_all(p)?;
         }
@@ -1136,6 +1277,18 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
     //     before `store.update_job` persists `published = true` and `final_dir`, so even an
     //     aborted outer future can never leave an uncommitted published directory that would
     //     duplicate into `<name>.1` on restart.
+    let partial_reason: Option<String> = if partial_broken_reasons.is_empty() {
+        None
+    } else {
+        Some(sanitize_error_paths_for_config(
+            &format!(
+                "Partial/broken output retained (keep_broken_archives): {}",
+                partial_broken_reasons.join("; ")
+            ),
+            cfg,
+        ))
+    };
+
     let staging_c = publish_staging.clone();
     let dest_c = dest_for_publish.clone();
     let unpack_c = unpack_staging.clone();
@@ -1143,6 +1296,10 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
     let cancel_pub = Arc::clone(&cancel);
     let store_pub = Arc::clone(store);
     let mut job_snap = job.clone();
+    if let Some(ref reason) = partial_reason {
+        job_snap.fail_message = reason.clone();
+        job_snap.warnings.push(reason.clone());
+    }
     let pre_publish_stages = std::mem::take(&mut stages);
 
     let publish_res = tokio::task::spawn_blocking(move || {
@@ -1220,12 +1377,18 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
     *job = updated_job;
 
     // Step 6: Post-Processing Script via `NZBRUSH_*` env vars
+    let is_partial = partial_reason.is_some();
+    let script_pp_status = if is_partial {
+        partial_broken_pp_status.max(1)
+    } else {
+        0
+    };
     let script_log = maybe_run_pp_script(
         cfg,
         job,
         &final_dir,
-        0,
-        true,
+        script_pp_status,
+        !is_partial,
         &final_files,
         primary_group,
         &script_ctx,
@@ -1241,7 +1404,7 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                 sl.script_name, sl.exit_code
             )],
         });
-        if cfg.script_can_fail && sl.exit_code != 0 {
+        if !is_partial && cfg.script_can_fail && sl.exit_code != 0 {
             return Ok(PostProcResult::Failed {
                 reason: format!(
                     "Post-processing script '{}' failed with exit code {}",
@@ -1251,6 +1414,19 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                 script_log,
             });
         }
+    }
+
+    if let Some(reason) = partial_reason {
+        return Ok(PostProcResult::CompletedPartial {
+            final_dir,
+            final_files,
+            par2_verify: par2_verify_reports,
+            par2_repair: par2_repair_reports,
+            used_direct_unpack,
+            reason,
+            stages,
+            script_log,
+        });
     }
 
     Ok(PostProcResult::Completed {
@@ -1911,22 +2087,75 @@ fn list_non_meta_files(dir: &Path) -> Result<Vec<PathBuf>> {
     if !dir.exists() {
         return Ok(out);
     }
-    for entry in std::fs::read_dir(dir)? {
-        let p = entry?.path();
-        if !p.is_file() {
-            continue;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        for entry in std::fs::read_dir(&cur)? {
+            let entry = entry?;
+            let p = entry.path();
+            let ft = entry.file_type()?;
+            if ft.is_symlink() {
+                continue;
+            }
+            let name = p
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if name.starts_with("__nzbrush_")
+                || name.starts_with("._nzbrush_")
+                || name.starts_with("_UNPACK_")
+                || name.starts_with("_PUBLISH_")
+            {
+                continue;
+            }
+            if ft.is_dir() {
+                if !name.starts_with('.') {
+                    stack.push(p);
+                }
+                continue;
+            }
+            if ft.is_file() {
+                out.push(p);
+            }
         }
-        let name = p
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        if name.starts_with("__nzbrush_") {
-            continue;
-        }
-        out.push(p);
     }
     out.sort();
     Ok(out)
+}
+
+fn append_broken_suffix(rel: &Path) -> PathBuf {
+    let mut s = rel.as_os_str().to_os_string();
+    if !rel
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("broken"))
+    {
+        s.push(".broken");
+    }
+    PathBuf::from(s)
+}
+
+fn collect_damaged_par2_paths(
+    base_dir: &Path,
+    vrep: &Par2VerifyReport,
+    out: &mut HashSet<PathBuf>,
+) {
+    for f in &vrep.files {
+        if f.unsafe_path {
+            continue;
+        }
+        if f.valid_slices < f.total_slices {
+            if let Some(ref src) = f.matched_source_path {
+                if src.is_file() {
+                    out.insert(src.clone());
+                }
+            }
+            let normalized = f.filename.replace('\\', "/");
+            let candidate = base_dir.join(&normalized);
+            if candidate.is_file() {
+                out.insert(candidate);
+            }
+        }
+    }
 }
 
 enum NestedPar2Outcome {
@@ -1947,6 +2176,9 @@ async fn run_nested_par2_verify_and_repair(
     par2_verify_reports: &mut Vec<Par2VerifyReport>,
     par2_repair_reports: &mut Vec<Par2RepairReport>,
     stages: &mut Vec<StageLogEntry>,
+    partial_broken_reasons: &mut Vec<String>,
+    partial_broken_pp_status: &mut i32,
+    broken_output_files: &mut HashSet<PathBuf>,
     cancel: &Arc<AtomicBool>,
 ) -> Result<NestedPar2Outcome> {
     if cancel.load(Ordering::Relaxed) {
@@ -1991,6 +2223,8 @@ async fn run_nested_par2_verify_and_repair(
                     let warn_msg = format!("{msg}; continuing due to keep_broken_archives");
                     nested_actions.push(warn_msg.clone());
                     let _ = store.record_warning("WARNING", &warn_msg);
+                    partial_broken_reasons.push(msg);
+                    *partial_broken_pp_status = (*partial_broken_pp_status).max(1);
                     continue;
                 }
                 nested_actions.push(msg.clone());
@@ -2014,28 +2248,94 @@ async fn run_nested_par2_verify_and_repair(
 
         let mut all_dir_sets_ok = true;
         let mut dir_rar_recovery_attempted = false;
+        let full_md5 = cfg.par2_full_md5_verify;
+        let multi_set = set_ids.len() > 1;
+        let mut prepared_inner: Vec<([u8; 16], Par2Set, Par2VerifyReport)> =
+            Vec::with_capacity(set_ids.len());
+        let mut owned_by_set: HashMap<[u8; 16], Vec<PathBuf>> = HashMap::new();
 
-        for sid in set_ids {
+        if multi_set {
+            for &sid in &set_ids {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(NzbError::Cancelled);
+                }
+                processed_sets.insert((dir.clone(), sid));
+                let set = sets.remove(&sid).unwrap();
+                let dir_v = dir.clone();
+                let cancel_v = Arc::clone(cancel);
+                let (set, vrep) = tokio::task::spawn_blocking(move || {
+                    let vrep = verify_par2_set_phase1_cancellable(
+                        &set,
+                        &dir_v,
+                        None,
+                        full_md5,
+                        Some(&cancel_v),
+                    )?;
+                    Ok::<_, NzbError>((set, vrep))
+                })
+                .await
+                .map_err(|je| NzbError::Par2(format!("Nested PAR2 verify worker panicked: {je}")))??;
+                let owned = par2_report_owned_paths(&dir, &vrep);
+                if !owned.is_empty() {
+                    owned_by_set.insert(sid, owned);
+                }
+                prepared_inner.push((sid, set, vrep));
+            }
+        } else {
+            for &sid in &set_ids {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(NzbError::Cancelled);
+                }
+                processed_sets.insert((dir.clone(), sid));
+                let set = sets.remove(&sid).unwrap();
+                let dir_v = dir.clone();
+                let cancel_v = Arc::clone(cancel);
+                let (set, vrep) = tokio::task::spawn_blocking(move || {
+                    let vrep = verify_par2_set_cancellable(
+                        &set,
+                        &dir_v,
+                        None,
+                        full_md5,
+                        Some(&cancel_v),
+                    )?;
+                    Ok::<_, NzbError>((set, vrep))
+                })
+                .await
+                .map_err(|je| NzbError::Par2(format!("Nested PAR2 verify worker panicked: {je}")))??;
+                prepared_inner.push((sid, set, vrep));
+            }
+        }
+
+        for (sid, mut set, mut vrep) in prepared_inner {
             if cancel.load(Ordering::Relaxed) {
                 return Err(NzbError::Cancelled);
             }
-            processed_sets.insert((dir.clone(), sid));
-            let set = sets.remove(&sid).unwrap();
-            let dir_v = dir.clone();
-            let full_md5 = cfg.par2_full_md5_verify;
-            let cancel_v = Arc::clone(cancel);
-            let (mut set, mut vrep) = tokio::task::spawn_blocking(move || {
-                let vrep = verify_par2_set_cancellable(
-                    &set,
-                    &dir_v,
-                    None,
-                    full_md5,
-                    Some(&cancel_v),
-                )?;
-                Ok::<_, NzbError>((set, vrep))
-            })
-            .await
-            .map_err(|je| NzbError::Par2(format!("Nested PAR2 verify worker panicked: {je}")))??;
+            if multi_set && vrep.needs_repair {
+                let mut exclude_extra: HashSet<PathBuf> = HashSet::new();
+                for (other_sid, paths) in &owned_by_set {
+                    if *other_sid != sid {
+                        exclude_extra.extend(paths.iter().cloned());
+                    }
+                }
+                let dir_v = dir.clone();
+                let cancel_v = Arc::clone(cancel);
+                let (s2, v2) = tokio::task::spawn_blocking(move || {
+                    verify_par2_set_phase2_cancellable(
+                        &set,
+                        &dir_v,
+                        &mut vrep,
+                        &exclude_extra,
+                        Some(&cancel_v),
+                    )?;
+                    Ok::<_, NzbError>((set, vrep))
+                })
+                .await
+                .map_err(|je| {
+                    NzbError::Par2(format!("Nested PAR2 Phase 2 worker panicked: {je}"))
+                })??;
+                set = s2;
+                vrep = v2;
+            }
 
             nested_actions.push(format!(
                 "Nested PAR2 set {}: {}/{} slices valid (reread={}B)",
@@ -2058,14 +2358,21 @@ async fn run_nested_par2_verify_and_repair(
                             for act in &rrep.actions {
                                 nested_actions.push(sanitize_error_paths_for_config(act, cfg));
                             }
+                            let mut exclude_extra: HashSet<PathBuf> = HashSet::new();
+                            for (other_sid, paths) in &owned_by_set {
+                                if *other_sid != sid {
+                                    exclude_extra.extend(paths.iter().cloned());
+                                }
+                            }
                             let dir_v2 = dir.clone();
                             let cancel_v2 = Arc::clone(cancel);
                             let (re_set, re_vrep) = tokio::task::spawn_blocking(move || {
-                                let rv = verify_par2_set_cancellable(
+                                let rv = verify_par2_set_with_exclusions_cancellable(
                                     &set,
                                     &dir_v2,
                                     None,
                                     full_md5,
+                                    &exclude_extra,
                                     Some(&cancel_v2),
                                 )?;
                                 Ok::<_, NzbError>((set, rv))
@@ -2091,6 +2398,9 @@ async fn run_nested_par2_verify_and_repair(
                         let warn_msg = format!("{msg}; continuing due to keep_broken_archives");
                         nested_actions.push(warn_msg.clone());
                         let _ = store.record_warning("WARNING", &warn_msg);
+                        partial_broken_reasons.push(msg);
+                        *partial_broken_pp_status = (*partial_broken_pp_status).max(1);
+                        collect_damaged_par2_paths(&dir, &vrep, broken_output_files);
                         par2_verify_reports.push(vrep);
                         all_dir_sets_ok = false;
                         continue;

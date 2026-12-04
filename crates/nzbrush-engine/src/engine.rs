@@ -3166,8 +3166,8 @@ impl NzbEngine {
                 self.pending_postproc.lock().insert(
                     job.nzo_id.clone(),
                     PendingPostProcData {
-                        streaming_par2: Arc::new(streaming_par2),
-                        direct_unpack_report,
+                        streaming_par2: Arc::new(*streaming_par2),
+                        direct_unpack_report: direct_unpack_report.map(|r| *r),
                         download_time,
                         download_duration_ms,
                         bytes_tried,
@@ -3316,6 +3316,40 @@ impl NzbEngine {
                         NotifyEvent::Complete,
                         &format!("Completed: {}", job.name),
                         &format!("Published to {}", final_dir.display()),
+                        Some(&job.category),
+                        Some(&job.nzo_id),
+                    )
+                    .await;
+            }
+            Ok(PostProcResult::CompletedPartial {
+                final_dir,
+                reason,
+                stages,
+                script_log,
+                ..
+            }) => {
+                let pp_time = pp_start.elapsed().as_secs();
+                if let Some(ref sl) = script_log {
+                    let _ = self.store.insert_script_log(sl);
+                }
+                let clean_reason = sanitize_error_paths_for_config(&reason, &pp_cfg);
+                job.final_dir = Some(final_dir.clone());
+                job.published = true;
+                job.status = JobStatus::Failed;
+                job.fail_message = clean_reason.clone();
+                job.completed_at = Some(Timestamp::now().as_second());
+                job.stage_log.extend(stages);
+                self.store.update_job(&job)?;
+                self.clear_clean_resume_cache_for_job(&job.nzo_id);
+                self.record_history_entry(&job, download_time, pp_time)?;
+                self.processed_since_idle.fetch_add(1, Ordering::SeqCst);
+
+                self.notifier
+                    .dispatch(
+                        &pp_cfg,
+                        NotifyEvent::Failed,
+                        &format!("Partial/Broken: {}", job.name),
+                        &format!("{clean_reason} (published to {})", final_dir.display()),
                         Some(&job.category),
                         Some(&job.nzo_id),
                     )
@@ -3590,8 +3624,8 @@ impl NzbEngine {
             self.clear_clean_resume_cache_for_job(&job.nzo_id);
             let du_report = direct_unpacker.and_then(|du| du.finish());
             return Ok(DownloadPhaseOutcome::ReadyForPostProc {
-                streaming_par2,
-                direct_unpack_report: du_report,
+                streaming_par2: Box::new(streaming_par2),
+                direct_unpack_report: du_report.map(Box::new),
                 bytes_tried: job.bytes_downloaded,
             });
         }
@@ -4693,8 +4727,8 @@ impl NzbEngine {
 
         let du_report = direct_unpacker.and_then(|du| du.finish());
         Ok(DownloadPhaseOutcome::ReadyForPostProc {
-            streaming_par2,
-            direct_unpack_report: du_report,
+            streaming_par2: Box::new(streaming_par2),
+            direct_unpack_report: du_report.map(Box::new),
             bytes_tried: total_bytes_tried.max(job.bytes_downloaded),
         })
     }
@@ -4831,8 +4865,8 @@ enum DownloadPhaseOutcome {
     InterruptedForRecovery(String),
     Failed(String),
     ReadyForPostProc {
-        streaming_par2: StreamingPar2Verifier,
-        direct_unpack_report: Option<nzbrush_core::archive::ExtractReport>,
+        streaming_par2: Box<StreamingPar2Verifier>,
+        direct_unpack_report: Option<Box<nzbrush_core::archive::ExtractReport>>,
         bytes_tried: u64,
     },
 }
@@ -4930,6 +4964,56 @@ struct EnginePar2Fetcher<'a> {
     post_date: Option<i64>,
 }
 
+/// Extract normalized base stem of a PAR2 filename (stripping `.par2` and optional `.volN+M`).
+fn par2_base_stem(filename: &str) -> Option<String> {
+    let lower = filename.to_ascii_lowercase();
+    let without_ext = lower.strip_suffix(".par2")?;
+    if let Some((base, vol_part)) = without_ext.rsplit_once(".vol") {
+        if let Some((start, count)) = vol_part.split_once('+') {
+            if !start.is_empty()
+                && !count.is_empty()
+                && start.bytes().all(|b| b.is_ascii_digit())
+                && count.bytes().all(|b| b.is_ascii_digit())
+            {
+                return Some(base.to_string());
+            }
+        }
+    }
+    Some(without_ext.to_string())
+}
+
+/// Inspect the first 48 bytes of already-downloaded `.par2` files in `work_dir` to find the
+/// base stem(s) belonging to `target_set_id` (enabling targeted multi-set recovery fetches).
+fn find_par2_stems_for_set(work_dir: &Path, target_set_id: [u8; 16]) -> HashSet<String> {
+    use std::io::Read;
+    let mut stems = HashSet::new();
+    let Ok(rd) = std::fs::read_dir(work_dir) else {
+        return stems;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Some(stem) = par2_base_stem(fname) else {
+            continue;
+        };
+        if let Ok(mut f) = std::fs::File::open(&p) {
+            let mut hdr = [0u8; 48];
+            if f.read_exact(&mut hdr).is_ok()
+                && &hdr[0..8] == b"PAR2\0PKT"
+                && hdr[32..48] == target_set_id
+            {
+                stems.insert(stem);
+            }
+        }
+    }
+    stems
+}
+
 impl<'a> Par2VolumeFetcher for EnginePar2Fetcher<'a> {
     async fn fetch_recovery_volumes(
         &self,
@@ -4938,18 +5022,34 @@ impl<'a> Par2VolumeFetcher for EnginePar2Fetcher<'a> {
     ) -> Result<(usize, u64)> {
         let cfg = self.engine.config_snapshot();
         let files = self.engine.store.get_job_files(&self.nzo_id)?;
-        let mut remaining_vols: Vec<JobFileRecord> = files
+        let all_remaining: Vec<JobFileRecord> = files
             .into_iter()
             .filter(|f| !f.deleted && f.is_par2_recovery && !f.completed)
             .collect();
-        // Sort smallest recovery volumes first to minimize wasted transfer
-        remaining_vols.sort_by_key(|f| f.declared_bytes);
+
+        // Prioritize recovery volumes whose base stem matches an already-downloaded `.par2`
+        // file belonging to `target_set_id` so multi-set jobs fetch only the needed set first.
+        let target_stems = find_par2_stems_for_set(&self.work_dir, target_set_id);
+        let mut matching_vols: Vec<JobFileRecord> = Vec::new();
+        let mut fallback_vols: Vec<JobFileRecord> = Vec::new();
+        for vol in all_remaining {
+            let matches_stem = par2_base_stem(&vol.filename)
+                .is_some_and(|s| target_stems.contains(&s));
+            if matches_stem {
+                matching_vols.push(vol);
+            } else {
+                fallback_vols.push(vol);
+            }
+        }
+        // Sort smallest recovery volumes first within each tier to minimize wasted transfer
+        matching_vols.sort_by_key(|f| f.declared_bytes);
+        fallback_vols.sort_by_key(|f| f.declared_bytes);
 
         let mut downloaded_files = 0usize;
         let mut total_fetched_bytes = 0u64;
         let mut fetched_slices_for_target = 0usize;
 
-        while !remaining_vols.is_empty() {
+        while !matching_vols.is_empty() || !fallback_vols.is_empty() {
             if fetched_slices_for_target >= needed_slices && downloaded_files > 0 {
                 break;
             }
@@ -4960,7 +5060,12 @@ impl<'a> Par2VolumeFetcher for EnginePar2Fetcher<'a> {
             let want_slices = needed_slices
                 .saturating_sub(fetched_slices_for_target)
                 .max(1);
-            let batch_vols = select_recovery_volume_batch(&mut remaining_vols, want_slices);
+            let active_pool = if !matching_vols.is_empty() {
+                &mut matching_vols
+            } else {
+                &mut fallback_vols
+            };
+            let batch_vols = select_recovery_volume_batch(active_pool, want_slices);
             if batch_vols.is_empty() {
                 break;
             }
