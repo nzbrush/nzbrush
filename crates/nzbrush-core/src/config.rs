@@ -981,7 +981,7 @@ fn default_schedule_poll_ms() -> u64 {
     1000
 }
 fn default_par2_threads() -> usize {
-    4
+    0
 }
 fn default_par2_mem() -> usize {
     256

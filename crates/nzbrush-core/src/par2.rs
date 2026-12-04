@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
 
 const PAR2_MAGIC: &[u8; 8] = b"PAR2\0PKT";
 const TYPE_MAIN: &[u8; 16] = b"PAR 2.0\0Main\0\0\0\0";
@@ -94,8 +95,447 @@ fn input_slice_constants(count: usize) -> Vec<u16> {
     out
 }
 
+/// 16-byte aligned 4-nibble GF(2^16) lookup table (128 bytes total -> 8 NEON registers).
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+struct Gf16NibbleTable {
+    lo: [[u8; 16]; 4],
+    hi: [[u8; 16]; 4],
+}
+
+/// Build a 4-nibble GF(2^16) lookup table using only 4 `gf_mul` calls per nibble + XORs.
+#[inline]
+fn build_nibble_table(coeff: u16) -> Gf16NibbleTable {
+    let mut lo = [[0u8; 16]; 4];
+    let mut hi = [[0u8; 16]; 4];
+    if coeff == 0 {
+        return Gf16NibbleTable { lo, hi };
+    }
+    for nib in 0..4usize {
+        let shift = nib * 4;
+        let p1 = gf_mul(coeff, 1u16 << shift);
+        let p2 = gf_mul(coeff, 2u16 << shift);
+        let p4 = gf_mul(coeff, 4u16 << shift);
+        let p8 = gf_mul(coeff, 8u16 << shift);
+        let p3 = p1 ^ p2;
+        let p5 = p1 ^ p4;
+        let p6 = p2 ^ p4;
+        let p7 = p3 ^ p4;
+        let p9 = p1 ^ p8;
+        let p10 = p2 ^ p8;
+        let p11 = p3 ^ p8;
+        let p12 = p4 ^ p8;
+        let p13 = p5 ^ p8;
+        let p14 = p6 ^ p8;
+        let p15 = p7 ^ p8;
+        let vals = [
+            0u16, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14, p15,
+        ];
+        for (i, &v) in vals.iter().enumerate() {
+            lo[nib][i] = v as u8;
+            hi[nib][i] = (v >> 8) as u8;
+        }
+    }
+    Gf16NibbleTable { lo, hi }
+}
+
+/// Deinterleave little-endian 16-bit words in `src` into separate `lo` and `hi` byte planes.
+#[inline]
+fn deinterleave_slice(src: &[u8], lo: &mut [u8], hi: &mut [u8]) {
+    let words = (src.len() / 2).min(lo.len()).min(hi.len());
+    #[cfg(target_arch = "aarch64")]
+    let mut i = {
+        use std::arch::aarch64::*;
+        let simd_words = words & !15usize;
+        if simd_words > 0 {
+            // SAFETY: NEON is mandatory on aarch64 and `simd_words * 2 <= src.len()`, `simd_words <= lo/hi.len()`.
+            unsafe {
+                let mut sp = src.as_ptr();
+                let mut lp = lo.as_mut_ptr();
+                let mut hp = hi.as_mut_ptr();
+                let end = lp.add(simd_words);
+                while lp < end {
+                    let s = vld2q_u8(sp);
+                    vst1q_u8(lp, s.0);
+                    vst1q_u8(hp, s.1);
+                    sp = sp.add(32);
+                    lp = lp.add(16);
+                    hp = hp.add(16);
+                }
+            }
+        }
+        simd_words
+    };
+    #[cfg(not(target_arch = "aarch64"))]
+    let mut i = 0usize;
+    while i < words {
+        lo[i] = src[i * 2];
+        hi[i] = src[i * 2 + 1];
+        i += 1;
+    }
+}
+
+/// Interleave separate `lo` and `hi` byte planes back into little-endian 16-bit words in `dst`.
+#[inline]
+fn interleave_slice(lo: &[u8], hi: &[u8], dst: &mut [u8]) {
+    let words = (dst.len() / 2).min(lo.len()).min(hi.len());
+    #[cfg(target_arch = "aarch64")]
+    let mut i = {
+        use std::arch::aarch64::*;
+        let simd_words = words & !15usize;
+        if simd_words > 0 {
+            // SAFETY: NEON is mandatory on aarch64 and `simd_words * 2 <= dst.len()`, `simd_words <= lo/hi.len()`.
+            unsafe {
+                let mut lp = lo.as_ptr();
+                let mut hp = hi.as_ptr();
+                let mut dp = dst.as_mut_ptr();
+                let end = lp.add(simd_words);
+                while lp < end {
+                    let pair = uint8x16x2_t(vld1q_u8(lp), vld1q_u8(hp));
+                    vst2q_u8(dp, pair);
+                    lp = lp.add(16);
+                    hp = hp.add(16);
+                    dp = dp.add(32);
+                }
+            }
+        }
+        simd_words
+    };
+    #[cfg(not(target_arch = "aarch64"))]
+    let mut i = 0usize;
+    while i < words {
+        dst[i * 2] = lo[i];
+        dst[i * 2 + 1] = hi[i];
+        i += 1;
+    }
+}
+
+/// Extract 4 nibble planes `(n0, n1, n2, n3)` from interleaved little-endian 16-bit words in `src`.
+#[inline]
+fn split_interleaved_to_nibbles(
+    src: &[u8],
+    n0: &mut [u8],
+    n1: &mut [u8],
+    n2: &mut [u8],
+    n3: &mut [u8],
+) {
+    let words = (src.len() / 2)
+        .min(n0.len())
+        .min(n1.len())
+        .min(n2.len())
+        .min(n3.len());
+    #[cfg(target_arch = "aarch64")]
+    let mut i = {
+        use std::arch::aarch64::*;
+        let simd_words = words & !15usize;
+        if simd_words > 0 {
+            // SAFETY: NEON is mandatory on aarch64 and all buffers hold at least `simd_words` bytes.
+            unsafe {
+                let mask_0f = vdupq_n_u8(0x0F);
+                let mut sp = src.as_ptr();
+                let mut p0 = n0.as_mut_ptr();
+                let mut p1 = n1.as_mut_ptr();
+                let mut p2 = n2.as_mut_ptr();
+                let mut p3 = n3.as_mut_ptr();
+                let end = p0.add(simd_words);
+                while p0 < end {
+                    let s = vld2q_u8(sp);
+                    vst1q_u8(p0, vandq_u8(s.0, mask_0f));
+                    vst1q_u8(p1, vshrq_n_u8(s.0, 4));
+                    vst1q_u8(p2, vandq_u8(s.1, mask_0f));
+                    vst1q_u8(p3, vshrq_n_u8(s.1, 4));
+                    sp = sp.add(32);
+                    p0 = p0.add(16);
+                    p1 = p1.add(16);
+                    p2 = p2.add(16);
+                    p3 = p3.add(16);
+                }
+            }
+        }
+        simd_words
+    };
+    #[cfg(not(target_arch = "aarch64"))]
+    let mut i = 0usize;
+    while i < words {
+        let lo = src[i * 2];
+        let hi = src[i * 2 + 1];
+        n0[i] = lo & 0x0F;
+        n1[i] = lo >> 4;
+        n2[i] = hi & 0x0F;
+        n3[i] = hi >> 4;
+        i += 1;
+    }
+}
+
+/// Extract 4 nibble planes `(n0, n1, n2, n3)` from already split-planar `(lo, hi)` byte slices.
+#[inline]
+fn split_planar_to_nibbles(
+    lo: &[u8],
+    hi: &[u8],
+    n0: &mut [u8],
+    n1: &mut [u8],
+    n2: &mut [u8],
+    n3: &mut [u8],
+) {
+    let words = lo
+        .len()
+        .min(hi.len())
+        .min(n0.len())
+        .min(n1.len())
+        .min(n2.len())
+        .min(n3.len());
+    #[cfg(target_arch = "aarch64")]
+    let mut i = {
+        use std::arch::aarch64::*;
+        let simd_words = words & !15usize;
+        if simd_words > 0 {
+            // SAFETY: NEON is mandatory on aarch64 and all buffers hold at least `simd_words` bytes.
+            unsafe {
+                let mask_0f = vdupq_n_u8(0x0F);
+                let mut lp = lo.as_ptr();
+                let mut hp = hi.as_ptr();
+                let mut p0 = n0.as_mut_ptr();
+                let mut p1 = n1.as_mut_ptr();
+                let mut p2 = n2.as_mut_ptr();
+                let mut p3 = n3.as_mut_ptr();
+                let end = p0.add(simd_words);
+                while p0 < end {
+                    let vl = vld1q_u8(lp);
+                    let vh = vld1q_u8(hp);
+                    vst1q_u8(p0, vandq_u8(vl, mask_0f));
+                    vst1q_u8(p1, vshrq_n_u8(vl, 4));
+                    vst1q_u8(p2, vandq_u8(vh, mask_0f));
+                    vst1q_u8(p3, vshrq_n_u8(vh, 4));
+                    lp = lp.add(16);
+                    hp = hp.add(16);
+                    p0 = p0.add(16);
+                    p1 = p1.add(16);
+                    p2 = p2.add(16);
+                    p3 = p3.add(16);
+                }
+            }
+        }
+        simd_words
+    };
+    #[cfg(not(target_arch = "aarch64"))]
+    let mut i = 0usize;
+    while i < words {
+        let l = lo[i];
+        let h = hi[i];
+        n0[i] = l & 0x0F;
+        n1[i] = l >> 4;
+        n2[i] = h & 0x0F;
+        n3[i] = h >> 4;
+        i += 1;
+    }
+}
+
+/// Accumulate `dst += src * coeff` on split-planar `(dst_lo, dst_hi)` from pre-extracted nibble
+/// planes `(n0, n1, n2, n3)` and prebuilt `Gf16NibbleTable`.
+#[inline]
+fn gf_mul_add_planar_1out(
+    dst_lo: &mut [u8],
+    dst_hi: &mut [u8],
+    n0: &[u8],
+    n1: &[u8],
+    n2: &[u8],
+    n3: &[u8],
+    tbl: &Gf16NibbleTable,
+) {
+    let words = dst_lo
+        .len()
+        .min(dst_hi.len())
+        .min(n0.len())
+        .min(n1.len())
+        .min(n2.len())
+        .min(n3.len());
+    #[cfg(target_arch = "aarch64")]
+    let mut i = {
+        use std::arch::aarch64::*;
+        let simd_words = words & !15usize;
+        if simd_words > 0 {
+            // SAFETY: NEON is mandatory on aarch64 and pointers advance by 16 up to `simd_words`.
+            unsafe {
+                let t0_lo = vld1q_u8(tbl.lo[0].as_ptr());
+                let t1_lo = vld1q_u8(tbl.lo[1].as_ptr());
+                let t2_lo = vld1q_u8(tbl.lo[2].as_ptr());
+                let t3_lo = vld1q_u8(tbl.lo[3].as_ptr());
+                let t0_hi = vld1q_u8(tbl.hi[0].as_ptr());
+                let t1_hi = vld1q_u8(tbl.hi[1].as_ptr());
+                let t2_hi = vld1q_u8(tbl.hi[2].as_ptr());
+                let t3_hi = vld1q_u8(tbl.hi[3].as_ptr());
+
+                let mut p0 = n0.as_ptr();
+                let mut p1 = n1.as_ptr();
+                let mut p2 = n2.as_ptr();
+                let mut p3 = n3.as_ptr();
+                let mut dl = dst_lo.as_mut_ptr();
+                let mut dh = dst_hi.as_mut_ptr();
+                let end = p0.add(simd_words);
+                while p0 < end {
+                    let v0 = vld1q_u8(p0);
+                    let v1 = vld1q_u8(p1);
+                    let v2 = vld1q_u8(p2);
+                    let v3 = vld1q_u8(p3);
+                    let cur_lo = vld1q_u8(dl);
+                    let cur_hi = vld1q_u8(dh);
+                    let acc_lo = veorq_u8(
+                        veorq_u8(vqtbl1q_u8(t0_lo, v0), vqtbl1q_u8(t1_lo, v1)),
+                        veorq_u8(vqtbl1q_u8(t2_lo, v2), vqtbl1q_u8(t3_lo, v3)),
+                    );
+                    let acc_hi = veorq_u8(
+                        veorq_u8(vqtbl1q_u8(t0_hi, v0), vqtbl1q_u8(t1_hi, v1)),
+                        veorq_u8(vqtbl1q_u8(t2_hi, v2), vqtbl1q_u8(t3_hi, v3)),
+                    );
+                    vst1q_u8(dl, veorq_u8(cur_lo, acc_lo));
+                    vst1q_u8(dh, veorq_u8(cur_hi, acc_hi));
+                    p0 = p0.add(16);
+                    p1 = p1.add(16);
+                    p2 = p2.add(16);
+                    p3 = p3.add(16);
+                    dl = dl.add(16);
+                    dh = dh.add(16);
+                }
+            }
+        }
+        simd_words
+    };
+    #[cfg(not(target_arch = "aarch64"))]
+    let mut i = 0usize;
+    while i < words {
+        let a = n0[i] as usize;
+        let b = n1[i] as usize;
+        let c = n2[i] as usize;
+        let d = n3[i] as usize;
+        dst_lo[i] ^= tbl.lo[0][a] ^ tbl.lo[1][b] ^ tbl.lo[2][c] ^ tbl.lo[3][d];
+        dst_hi[i] ^= tbl.hi[0][a] ^ tbl.hi[1][b] ^ tbl.hi[2][c] ^ tbl.hi[3][d];
+        i += 1;
+    }
+}
+
+/// Fused 2-output split-planar GF(2^16) multiply-add: shares a single load of `(n0, n1, n2, n3)`
+/// across two independent output rows (`dst0`, `dst1`), maximizing NEON execution width and L1 reuse.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn gf_mul_add_planar_2out(
+    dst0_lo: &mut [u8],
+    dst0_hi: &mut [u8],
+    dst1_lo: &mut [u8],
+    dst1_hi: &mut [u8],
+    n0: &[u8],
+    n1: &[u8],
+    n2: &[u8],
+    n3: &[u8],
+    tbl0: &Gf16NibbleTable,
+    tbl1: &Gf16NibbleTable,
+) {
+    let words = dst0_lo
+        .len()
+        .min(dst0_hi.len())
+        .min(dst1_lo.len())
+        .min(dst1_hi.len())
+        .min(n0.len())
+        .min(n1.len())
+        .min(n2.len())
+        .min(n3.len());
+    #[cfg(target_arch = "aarch64")]
+    let mut i = {
+        use std::arch::aarch64::*;
+        let simd_words = words & !15usize;
+        if simd_words > 0 {
+            // SAFETY: NEON is mandatory on aarch64 and all slices have at least `simd_words` bytes.
+            unsafe {
+                let a0_lo = vld1q_u8(tbl0.lo[0].as_ptr());
+                let a1_lo = vld1q_u8(tbl0.lo[1].as_ptr());
+                let a2_lo = vld1q_u8(tbl0.lo[2].as_ptr());
+                let a3_lo = vld1q_u8(tbl0.lo[3].as_ptr());
+                let a0_hi = vld1q_u8(tbl0.hi[0].as_ptr());
+                let a1_hi = vld1q_u8(tbl0.hi[1].as_ptr());
+                let a2_hi = vld1q_u8(tbl0.hi[2].as_ptr());
+                let a3_hi = vld1q_u8(tbl0.hi[3].as_ptr());
+
+                let b0_lo = vld1q_u8(tbl1.lo[0].as_ptr());
+                let b1_lo = vld1q_u8(tbl1.lo[1].as_ptr());
+                let b2_lo = vld1q_u8(tbl1.lo[2].as_ptr());
+                let b3_lo = vld1q_u8(tbl1.lo[3].as_ptr());
+                let b0_hi = vld1q_u8(tbl1.hi[0].as_ptr());
+                let b1_hi = vld1q_u8(tbl1.hi[1].as_ptr());
+                let b2_hi = vld1q_u8(tbl1.hi[2].as_ptr());
+                let b3_hi = vld1q_u8(tbl1.hi[3].as_ptr());
+
+                let mut p0 = n0.as_ptr();
+                let mut p1 = n1.as_ptr();
+                let mut p2 = n2.as_ptr();
+                let mut p3 = n3.as_ptr();
+                let mut d0l = dst0_lo.as_mut_ptr();
+                let mut d0h = dst0_hi.as_mut_ptr();
+                let mut d1l = dst1_lo.as_mut_ptr();
+                let mut d1h = dst1_hi.as_mut_ptr();
+                let end = p0.add(simd_words);
+                while p0 < end {
+                    let v0 = vld1q_u8(p0);
+                    let v1 = vld1q_u8(p1);
+                    let v2 = vld1q_u8(p2);
+                    let v3 = vld1q_u8(p3);
+
+                    let c0l = vld1q_u8(d0l);
+                    let c0h = vld1q_u8(d0h);
+                    let c1l = vld1q_u8(d1l);
+                    let c1h = vld1q_u8(d1h);
+
+                    let p0_lo = veorq_u8(
+                        veorq_u8(vqtbl1q_u8(a0_lo, v0), vqtbl1q_u8(a1_lo, v1)),
+                        veorq_u8(vqtbl1q_u8(a2_lo, v2), vqtbl1q_u8(a3_lo, v3)),
+                    );
+                    let p0_hi = veorq_u8(
+                        veorq_u8(vqtbl1q_u8(a0_hi, v0), vqtbl1q_u8(a1_hi, v1)),
+                        veorq_u8(vqtbl1q_u8(a2_hi, v2), vqtbl1q_u8(a3_hi, v3)),
+                    );
+                    let p1_lo = veorq_u8(
+                        veorq_u8(vqtbl1q_u8(b0_lo, v0), vqtbl1q_u8(b1_lo, v1)),
+                        veorq_u8(vqtbl1q_u8(b2_lo, v2), vqtbl1q_u8(b3_lo, v3)),
+                    );
+                    let p1_hi = veorq_u8(
+                        veorq_u8(vqtbl1q_u8(b0_hi, v0), vqtbl1q_u8(b1_hi, v1)),
+                        veorq_u8(vqtbl1q_u8(b2_hi, v2), vqtbl1q_u8(b3_hi, v3)),
+                    );
+
+                    vst1q_u8(d0l, veorq_u8(c0l, p0_lo));
+                    vst1q_u8(d0h, veorq_u8(c0h, p0_hi));
+                    vst1q_u8(d1l, veorq_u8(c1l, p1_lo));
+                    vst1q_u8(d1h, veorq_u8(c1h, p1_hi));
+
+                    p0 = p0.add(16);
+                    p1 = p1.add(16);
+                    p2 = p2.add(16);
+                    p3 = p3.add(16);
+                    d0l = d0l.add(16);
+                    d0h = d0h.add(16);
+                    d1l = d1l.add(16);
+                    d1h = d1h.add(16);
+                }
+            }
+        }
+        simd_words
+    };
+    #[cfg(not(target_arch = "aarch64"))]
+    let mut i = 0usize;
+    while i < words {
+        let a = n0[i] as usize;
+        let b = n1[i] as usize;
+        let c = n2[i] as usize;
+        let d = n3[i] as usize;
+        dst0_lo[i] ^= tbl0.lo[0][a] ^ tbl0.lo[1][b] ^ tbl0.lo[2][c] ^ tbl0.lo[3][d];
+        dst0_hi[i] ^= tbl0.hi[0][a] ^ tbl0.hi[1][b] ^ tbl0.hi[2][c] ^ tbl0.hi[3][d];
+        dst1_lo[i] ^= tbl1.lo[0][a] ^ tbl1.lo[1][b] ^ tbl1.lo[2][c] ^ tbl1.lo[3][d];
+        dst1_hi[i] ^= tbl1.hi[0][a] ^ tbl1.hi[1][b] ^ tbl1.hi[2][c] ^ tbl1.hi[3][d];
+        i += 1;
+    }
+}
+
 /// Multiply-accumulate slice `src` by GF(2^16) factor `coeff` into `dst` (little-endian u16 words).
 #[inline]
+#[allow(dead_code)]
 fn gf_mul_add_slice(dst: &mut [u8], src: &[u8], coeff: u16) {
     if coeff == 0 {
         return;
@@ -1229,6 +1669,17 @@ pub fn verify_par2_set_with_mode(
     streaming: Option<&StreamingPar2Verifier>,
     full_md5_verify: bool,
 ) -> Result<Par2VerifyReport> {
+    verify_par2_set_cancellable(set, work_dir, streaming, full_md5_verify, None)
+}
+
+/// Verify all recovery files in a PAR2 set with optional cooperative cancellation.
+pub fn verify_par2_set_cancellable(
+    set: &Par2Set,
+    work_dir: &Path,
+    streaming: Option<&StreamingPar2Verifier>,
+    full_md5_verify: bool,
+    cancel: Option<&AtomicBool>,
+) -> Result<Par2VerifyReport> {
     if set.slice_size == 0 {
         return Err(NzbError::Par2("PAR2 set missing Main packet / slice_size".into()));
     }
@@ -1240,6 +1691,9 @@ pub fn verify_par2_set_with_mode(
     let mut file_statuses = Vec::new();
 
     for fid in &set.recovery_file_ids {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(NzbError::Cancelled);
+        }
         let Some(desc) = set.files.get(fid) else {
             continue;
         };
@@ -1302,6 +1756,9 @@ pub fn verify_par2_set_with_mode(
         let mut buf: Vec<u8> = Vec::new();
 
         for sidx in 0..num_slices {
+            if (sidx & 15) == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(NzbError::Cancelled);
+            }
             let offset = (sidx as u64) * set.slice_size;
             let want_len = ((desc.length - offset).min(set.slice_size)) as usize;
             if offset >= file_len || (file_len - offset) < (want_len as u64) {
@@ -1400,11 +1857,11 @@ pub fn repair_par2_set(
     verify: &Par2VerifyReport,
     in_place: bool,
 ) -> Result<Par2RepairReport> {
-    repair_par2_set_with_limits(set, work_dir, verify, in_place, 4, 256)
+    repair_par2_set_cancellable(set, work_dir, verify, in_place, 0, 256, None)
 }
 
 /// Repair damaged or missing slices in a PAR2 set honoring configured `max_threads`
-/// and `max_memory_mb` stripe bounds.
+/// (`0` = auto-detect available CPU cores) and `max_memory_mb` stripe bounds.
 pub fn repair_par2_set_with_limits(
     set: &Par2Set,
     work_dir: &Path,
@@ -1412,6 +1869,29 @@ pub fn repair_par2_set_with_limits(
     in_place: bool,
     max_threads: usize,
     max_memory_mb: usize,
+) -> Result<Par2RepairReport> {
+    repair_par2_set_cancellable(
+        set,
+        work_dir,
+        verify,
+        in_place,
+        max_threads,
+        max_memory_mb,
+        None,
+    )
+}
+
+/// Repair damaged or missing slices in a PAR2 set with L1-tiled split-planar SIMD GF(2^16)
+/// multiply-accumulate, double-buffered disk I/O overlapped with persistent scoped workers,
+/// and cooperative cancellation support.
+pub fn repair_par2_set_cancellable(
+    set: &Par2Set,
+    work_dir: &Path,
+    verify: &Par2VerifyReport,
+    in_place: bool,
+    max_threads: usize,
+    max_memory_mb: usize,
+    cancel: Option<&AtomicBool>,
 ) -> Result<Par2RepairReport> {
     if !verify.needs_repair {
         return Ok(Par2RepairReport {
@@ -1429,9 +1909,19 @@ pub fn repair_par2_set_with_limits(
             verify.missing_or_damaged_slices, verify.available_recovery_slices
         )));
     }
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(NzbError::Cancelled);
+    }
 
     let slice_size = set.slice_size as usize;
-    let threads = max_threads.max(1);
+    let threads = if max_threads == 0 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 16)
+    } else {
+        max_threads
+    };
     let mem_budget = (max_memory_mb.max(1)) * 1024 * 1024;
 
     struct GlobalSlice {
@@ -1531,18 +2021,27 @@ pub fn repair_par2_set_with_limits(
     let max_stripe = (mem_budget / (m.max(1) * 2 + 1)).clamp(4096, 1024 * 1024) & !1usize;
     let stripe_size = slice_size.min(max_stripe).max(2);
 
-    // Batch input slices into reusable <= 1 MiB buffers so threads are spawned per batch (~32 slices)
-    // instead of once per input slice.
-    let batch_mem_budget = (mem_budget / 8).clamp(2 * 1024 * 1024, 16 * 1024 * 1024);
-    let batch_cap = (batch_mem_budget / stripe_size.max(1)).clamp(1, 32);
+    // Double-buffer input slice batches so disk I/O runs concurrently with persistent SIMD workers.
+    let batch_mem_budget = (mem_budget / 12).clamp(2 * 1024 * 1024, 12 * 1024 * 1024);
+    let batch_cap = (batch_mem_budget / stripe_size.max(1)).clamp(1, 16);
 
-    let mut batch_bufs: Vec<Vec<u8>> = (0..batch_cap).map(|_| vec![0u8; stripe_size]).collect();
-    let mut batch_bases: Vec<u16> = Vec::with_capacity(batch_cap);
     let valid_slice_indices: Vec<usize> = global_slices
         .iter()
         .enumerate()
         .filter(|(_, gs)| gs.valid)
         .map(|(i, _)| i)
+        .collect();
+
+    // Precompute inverse matrix nibble tables once for all stripes (m x m).
+    let inv_tables: Vec<Vec<Gf16NibbleTable>> = (0..m)
+        .map(|c| {
+            (0..m)
+                .map(|r| build_nibble_table(mat[c][m + r]))
+                .collect()
+        })
+        .collect();
+    let inv_coeffs: Vec<Vec<u16>> = (0..m)
+        .map(|c| (0..m).map(|r| mat[c][m + r]).collect())
         .collect();
 
     let mut repaired_files_set = std::collections::BTreeSet::new();
@@ -1556,137 +2055,503 @@ pub fn repair_par2_set_with_limits(
         .map(|_| (Md5::new(), crc32fast::Hasher::new()))
         .collect();
 
-    let mut stripe_off = 0usize;
-    while stripe_off < slice_size {
-        let stripe_len = (slice_size - stripe_off).min(stripe_size);
-        let mut rhs: Vec<Vec<u8>> = chosen_recovery
-            .iter()
-            .map(|(_, data)| {
-                let mut v = vec![0u8; stripe_len];
-                if stripe_off < data.len() {
-                    let take = (data.len() - stripe_off).min(stripe_len);
-                    v[..take].copy_from_slice(&data[stripe_off..stripe_off + take]);
-                }
-                v
-            })
-            .collect();
-
-        for batch_indices in valid_slice_indices.chunks(batch_cap) {
-            batch_bases.clear();
-            for (slot, &gidx) in batch_indices.iter().enumerate() {
-                let gs = &global_slices[gidx];
-                let file = match open_ro_files.get_mut(&gs.filename) {
-                    Some(f) => f,
-                    None => {
-                        let f = File::open(work_dir.join(&gs.filename))?;
-                        open_ro_files.insert(gs.filename.clone(), f);
-                        open_ro_files.get_mut(&gs.filename).unwrap()
-                    }
-                };
-                let base_off = (gs.local_idx as u64) * set.slice_size + (stripe_off as u64);
-                let buf = &mut batch_bufs[slot][..stripe_len];
-                if base_off < gs.file_len {
-                    let read_len = ((gs.file_len - base_off).min(stripe_len as u64)) as usize;
-                    file.seek(SeekFrom::Start(base_off))?;
-                    file.read_exact(&mut buf[..read_len])?;
-                    disk_read_bytes += read_len as u64;
-                    if read_len < stripe_len {
-                        buf[read_len..].fill(0);
-                    }
-                } else {
-                    buf.fill(0);
-                }
-                batch_bases.push(constants[gidx]);
-            }
-
-            let n_in_batch = batch_bases.len();
-            if threads > 1 && m >= 2 {
-                let chunk_rows = m.div_ceil(threads);
-                let bufs_ref = &batch_bufs[..n_in_batch];
-                let bases_ref = &batch_bases;
-                let rec_ref = &chosen_recovery;
-                std::thread::scope(|s| {
-                    for (t_idx, rhs_chunk) in rhs.chunks_mut(chunk_rows).enumerate() {
-                        let start_r = t_idx * chunk_rows;
-                        s.spawn(move || {
-                            for (slot, &base) in bases_ref.iter().enumerate() {
-                                let sb = &bufs_ref[slot][..stripe_len];
-                                for (k, dst) in rhs_chunk.iter_mut().enumerate() {
-                                    let exp = rec_ref[start_r + k].0;
-                                    let coeff = gf_pow(base, exp);
-                                    gf_mul_add_slice(dst, sb, coeff);
-                                }
-                            }
-                        });
-                    }
-                });
-            } else if threads > 1 && m == 1 && stripe_len >= 4096 {
-                let chunk_bytes = (stripe_len.div_ceil(threads) + 1) & !1usize;
-                let exp = chosen_recovery[0].0;
-                let coeffs: Vec<u16> = batch_bases.iter().map(|&b| gf_pow(b, exp)).collect();
-                let bufs_ref = &batch_bufs[..n_in_batch];
-                let coeffs_ref = &coeffs;
-                std::thread::scope(|s| {
-                    for (t_idx, dst_chunk) in rhs[0].chunks_mut(chunk_bytes).enumerate() {
-                        let start_b = t_idx * chunk_bytes;
-                        let end_b = start_b + dst_chunk.len();
-                        s.spawn(move || {
-                            for (slot, &coeff) in coeffs_ref.iter().enumerate() {
-                                gf_mul_add_slice(dst_chunk, &bufs_ref[slot][start_b..end_b], coeff);
-                            }
-                        });
-                    }
-                });
-            } else {
-                for (slot, &base) in batch_bases.iter().enumerate() {
-                    let sb = &batch_bufs[slot][..stripe_len];
-                    for (r, (exp, _)) in chosen_recovery.iter().enumerate() {
-                        let coeff = gf_pow(base, *exp);
-                        gf_mul_add_slice(&mut rhs[r], sb, coeff);
-                    }
-                }
+    struct BatchSlot {
+        bufs: Vec<Vec<u8>>,
+        n_in_batch: usize,
+        /// Flat `(slot * m + r)` precomputed nibble tables and raw coeffs for this batch.
+        tables: Vec<Gf16NibbleTable>,
+        coeffs: Vec<u16>,
+    }
+    impl BatchSlot {
+        fn new(batch_cap: usize, stripe_size: usize, m: usize) -> Self {
+            Self {
+                bufs: (0..batch_cap).map(|_| vec![0u8; stripe_size]).collect(),
+                n_in_batch: 0,
+                tables: Vec::with_capacity(batch_cap * m),
+                coeffs: Vec::with_capacity(batch_cap * m),
             }
         }
+    }
 
-        // Reconstruct each missing slice stripe in parallel across `threads`
+    let slot_pair = [
+        std::sync::RwLock::new(BatchSlot::new(batch_cap, stripe_size, m)),
+        std::sync::RwLock::new(BatchSlot::new(batch_cap, stripe_size, m)),
+    ];
+
+    const TILE_WORDS: usize = 2048;
+
+    let mut stripe_off = 0usize;
+    while stripe_off < slice_size {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(NzbError::Cancelled);
+        }
+        let stripe_len = (slice_size - stripe_off).min(stripe_size);
+        let half_len = stripe_len / 2;
+
+        // Partition `[0, half_len)` into disjoint 16-word-aligned ranges across workers so every
+        // input byte is split into nibbles exactly once across all cores and all `m >= 1` cases
+        // scale cleanly across all available threads.
+        let num_workers = if half_len < 64 {
+            1
+        } else {
+            threads.min(half_len.div_ceil(64)).max(1)
+        };
+        let mut word_ranges: Vec<(usize, usize)> = Vec::with_capacity(num_workers);
+        let base_step = ((half_len.div_ceil(num_workers) + 15) & !15usize).max(16);
+        let mut w_cur = 0usize;
+        for w_idx in 0..num_workers {
+            let w_end = if w_idx + 1 == num_workers {
+                half_len
+            } else {
+                (w_cur + base_step).min(half_len)
+            };
+            if w_cur < w_end {
+                word_ranges.push((w_cur, w_end));
+            }
+            w_cur = w_end;
+        }
+        let active_workers = word_ranges.len();
+
+        #[derive(Default)]
+        struct BatchSync {
+            gen: usize,
+            active_slot: usize,
+            done_workers: usize,
+            finished: bool,
+            cancelled: bool,
+        }
+        let sync_mu = Mutex::new(BatchSync {
+            gen: 0,
+            active_slot: 0,
+            done_workers: active_workers,
+            finished: false,
+            cancelled: false,
+        });
+        let sync_cv = Condvar::new();
+
+        let rec_ref = &chosen_recovery;
+        let inv_tables_ref = &inv_tables;
+        let inv_coeffs_ref = &inv_coeffs;
+        let slot_pair_ref = &slot_pair;
+        let sync_mu_ref = &sync_mu;
+        let sync_cv_ref = &sync_cv;
+
         let mut recovered_stripes = vec![vec![0u8; stripe_len]; m];
-        if threads > 1 && m >= 2 {
-            let chunk_cols = m.div_ceil(threads);
-            let rhs_ref = &rhs;
-            let mat_ref = &mat;
-            std::thread::scope(|s| {
-                for (t_idx, rec_chunk) in recovered_stripes.chunks_mut(chunk_cols).enumerate() {
-                    let start_c = t_idx * chunk_cols;
-                    s.spawn(move || {
-                        for (k, dst) in rec_chunk.iter_mut().enumerate() {
-                            let c = start_c + k;
-                            for r in 0..m {
-                                let inv_coeff = mat_ref[c][m + r];
-                                gf_mul_add_slice(dst, &rhs_ref[r], inv_coeff);
+        let mut io_error: Option<NzbError> = None;
+
+        let worker_outputs: Vec<(usize, usize, Vec<Vec<u8>>)> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(active_workers);
+            for &(w_start, w_end) in &word_ranges {
+                let my_words = w_end - w_start;
+                handles.push(s.spawn(move || {
+                    // Initialize this worker's split-planar slice of `rhs` from recovery slices.
+                    let mut rhs_lo: Vec<Vec<u8>> = (0..m).map(|_| vec![0u8; my_words]).collect();
+                    let mut rhs_hi: Vec<Vec<u8>> = (0..m).map(|_| vec![0u8; my_words]).collect();
+                    let byte_start = stripe_off + w_start * 2;
+                    let byte_len = my_words * 2;
+                    let mut tmp_in = Vec::new();
+                    for (r, (_, data)) in rec_ref.iter().enumerate() {
+                        if byte_start < data.len() {
+                            let avail = (data.len() - byte_start).min(byte_len);
+                            if avail == byte_len {
+                                deinterleave_slice(
+                                    &data[byte_start..byte_start + byte_len],
+                                    &mut rhs_lo[r],
+                                    &mut rhs_hi[r],
+                                );
+                            } else {
+                                tmp_in.resize(byte_len, 0);
+                                tmp_in[..avail]
+                                    .copy_from_slice(&data[byte_start..byte_start + avail]);
+                                tmp_in[avail..].fill(0);
+                                deinterleave_slice(&tmp_in, &mut rhs_lo[r], &mut rhs_hi[r]);
                             }
                         }
-                    });
+                    }
+
+                    // Reusable L1-resident nibble scratch for up to `batch_cap` slices of a tile.
+                    let mut nib_n0: Vec<Vec<u8>> =
+                        (0..batch_cap).map(|_| vec![0u8; TILE_WORDS]).collect();
+                    let mut nib_n1: Vec<Vec<u8>> =
+                        (0..batch_cap).map(|_| vec![0u8; TILE_WORDS]).collect();
+                    let mut nib_n2: Vec<Vec<u8>> =
+                        (0..batch_cap).map(|_| vec![0u8; TILE_WORDS]).collect();
+                    let mut nib_n3: Vec<Vec<u8>> =
+                        (0..batch_cap).map(|_| vec![0u8; TILE_WORDS]).collect();
+
+                    let mut seen_gen = 0usize;
+                    let mut aborted = false;
+
+                    loop {
+                        let slot_idx = {
+                            let mut st = sync_mu_ref.lock().unwrap();
+                            while st.gen == seen_gen && !st.finished {
+                                st = sync_cv_ref.wait(st).unwrap();
+                            }
+                            if st.cancelled {
+                                aborted = true;
+                                break;
+                            }
+                            if st.gen == seen_gen && st.finished {
+                                break;
+                            }
+                            seen_gen = st.gen;
+                            st.active_slot
+                        };
+
+                        {
+                            let guard = slot_pair_ref[slot_idx].read().unwrap();
+                            let n_in = guard.n_in_batch;
+                            let tables = &guard.tables;
+                            let coeffs = &guard.coeffs;
+
+                            let mut tw0 = 0usize;
+                            while tw0 < my_words {
+                                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                                    aborted = true;
+                                    break;
+                                }
+                                let tw_len = (my_words - tw0).min(TILE_WORDS);
+                                let abs_b0 = (w_start + tw0) * 2;
+                                let abs_b1 = abs_b0 + tw_len * 2;
+
+                                // Split all `n_in` input slices in this tile into nibble planes ONCE.
+                                for sl in 0..n_in {
+                                    split_interleaved_to_nibbles(
+                                        &guard.bufs[sl][abs_b0..abs_b1],
+                                        &mut nib_n0[sl][..tw_len],
+                                        &mut nib_n1[sl][..tw_len],
+                                        &mut nib_n2[sl][..tw_len],
+                                        &mut nib_n3[sl][..tw_len],
+                                    );
+                                }
+
+                                // Accumulate 2 outputs at a time so each output pair stays pinned
+                                // in L1 cache across all `n_in` input slices in the batch.
+                                let mut r = 0usize;
+                                while r + 1 < m {
+                                    let (lo_left, lo_right) = rhs_lo.split_at_mut(r + 1);
+                                    let (hi_left, hi_right) = rhs_hi.split_at_mut(r + 1);
+                                    let d0_lo = &mut lo_left[r][tw0..tw0 + tw_len];
+                                    let d0_hi = &mut hi_left[r][tw0..tw0 + tw_len];
+                                    let d1_lo = &mut lo_right[0][tw0..tw0 + tw_len];
+                                    let d1_hi = &mut hi_right[0][tw0..tw0 + tw_len];
+
+                                    for sl in 0..n_in {
+                                        let base_idx = sl * m + r;
+                                        let c0 = coeffs[base_idx];
+                                        let c1 = coeffs[base_idx + 1];
+                                        let n0 = &nib_n0[sl][..tw_len];
+                                        let n1 = &nib_n1[sl][..tw_len];
+                                        let n2 = &nib_n2[sl][..tw_len];
+                                        let n3 = &nib_n3[sl][..tw_len];
+                                        if c0 != 0 && c1 != 0 {
+                                            gf_mul_add_planar_2out(
+                                                d0_lo,
+                                                d0_hi,
+                                                d1_lo,
+                                                d1_hi,
+                                                n0,
+                                                n1,
+                                                n2,
+                                                n3,
+                                                &tables[base_idx],
+                                                &tables[base_idx + 1],
+                                            );
+                                        } else if c0 != 0 {
+                                            gf_mul_add_planar_1out(
+                                                d0_lo,
+                                                d0_hi,
+                                                n0,
+                                                n1,
+                                                n2,
+                                                n3,
+                                                &tables[base_idx],
+                                            );
+                                        } else if c1 != 0 {
+                                            gf_mul_add_planar_1out(
+                                                d1_lo,
+                                                d1_hi,
+                                                n0,
+                                                n1,
+                                                n2,
+                                                n3,
+                                                &tables[base_idx + 1],
+                                            );
+                                        }
+                                    }
+                                    r += 2;
+                                }
+                                if r < m {
+                                    let d0_lo = &mut rhs_lo[r][tw0..tw0 + tw_len];
+                                    let d0_hi = &mut rhs_hi[r][tw0..tw0 + tw_len];
+                                    for sl in 0..n_in {
+                                        let base_idx = sl * m + r;
+                                        if coeffs[base_idx] != 0 {
+                                            gf_mul_add_planar_1out(
+                                                d0_lo,
+                                                d0_hi,
+                                                &nib_n0[sl][..tw_len],
+                                                &nib_n1[sl][..tw_len],
+                                                &nib_n2[sl][..tw_len],
+                                                &nib_n3[sl][..tw_len],
+                                                &tables[base_idx],
+                                            );
+                                        }
+                                    }
+                                }
+
+                                tw0 += tw_len;
+                            }
+                        }
+
+                        {
+                            let mut st = sync_mu_ref.lock().unwrap();
+                            st.done_workers += 1;
+                            if aborted {
+                                st.cancelled = true;
+                            }
+                            if st.done_workers == active_workers {
+                                sync_cv_ref.notify_all();
+                            }
+                        }
+                        if aborted {
+                            break;
+                        }
+                    }
+
+                    if aborted || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        return (w_start, w_end, Vec::new());
+                    }
+
+                    // Final m x m multiply `recovered = mat_inv * rhs` on this worker's word range
+                    // using the same L1-tiled split-planar 2-output NEON kernel.
+                    let mut out_interleaved: Vec<Vec<u8>> =
+                        (0..m).map(|_| vec![0u8; my_words * 2]).collect();
+                    let mut rec_lo = vec![vec![0u8; TILE_WORDS]; m];
+                    let mut rec_hi = vec![vec![0u8; TILE_WORDS]; m];
+                    let mut r_n0 = vec![0u8; TILE_WORDS];
+                    let mut r_n1 = vec![0u8; TILE_WORDS];
+                    let mut r_n2 = vec![0u8; TILE_WORDS];
+                    let mut r_n3 = vec![0u8; TILE_WORDS];
+
+                    let mut tw0 = 0usize;
+                    while tw0 < my_words {
+                        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                            return (w_start, w_end, Vec::new());
+                        }
+                        let tw_len = (my_words - tw0).min(TILE_WORDS);
+                        for c in 0..m {
+                            rec_lo[c][..tw_len].fill(0);
+                            rec_hi[c][..tw_len].fill(0);
+                        }
+                        for r in 0..m {
+                            split_planar_to_nibbles(
+                                &rhs_lo[r][tw0..tw0 + tw_len],
+                                &rhs_hi[r][tw0..tw0 + tw_len],
+                                &mut r_n0[..tw_len],
+                                &mut r_n1[..tw_len],
+                                &mut r_n2[..tw_len],
+                                &mut r_n3[..tw_len],
+                            );
+                            let mut c = 0usize;
+                            while c + 1 < m {
+                                let (lo_left, lo_right) = rec_lo.split_at_mut(c + 1);
+                                let (hi_left, hi_right) = rec_hi.split_at_mut(c + 1);
+                                let d0_lo = &mut lo_left[c][..tw_len];
+                                let d0_hi = &mut hi_left[c][..tw_len];
+                                let d1_lo = &mut lo_right[0][..tw_len];
+                                let d1_hi = &mut hi_right[0][..tw_len];
+                                let k0 = inv_coeffs_ref[c][r];
+                                let k1 = inv_coeffs_ref[c + 1][r];
+                                if k0 != 0 && k1 != 0 {
+                                    gf_mul_add_planar_2out(
+                                        d0_lo,
+                                        d0_hi,
+                                        d1_lo,
+                                        d1_hi,
+                                        &r_n0[..tw_len],
+                                        &r_n1[..tw_len],
+                                        &r_n2[..tw_len],
+                                        &r_n3[..tw_len],
+                                        &inv_tables_ref[c][r],
+                                        &inv_tables_ref[c + 1][r],
+                                    );
+                                } else if k0 != 0 {
+                                    gf_mul_add_planar_1out(
+                                        d0_lo,
+                                        d0_hi,
+                                        &r_n0[..tw_len],
+                                        &r_n1[..tw_len],
+                                        &r_n2[..tw_len],
+                                        &r_n3[..tw_len],
+                                        &inv_tables_ref[c][r],
+                                    );
+                                } else if k1 != 0 {
+                                    gf_mul_add_planar_1out(
+                                        d1_lo,
+                                        d1_hi,
+                                        &r_n0[..tw_len],
+                                        &r_n1[..tw_len],
+                                        &r_n2[..tw_len],
+                                        &r_n3[..tw_len],
+                                        &inv_tables_ref[c + 1][r],
+                                    );
+                                }
+                                c += 2;
+                            }
+                            if c < m && inv_coeffs_ref[c][r] != 0 {
+                                gf_mul_add_planar_1out(
+                                    &mut rec_lo[c][..tw_len],
+                                    &mut rec_hi[c][..tw_len],
+                                    &r_n0[..tw_len],
+                                    &r_n1[..tw_len],
+                                    &r_n2[..tw_len],
+                                    &r_n3[..tw_len],
+                                    &inv_tables_ref[c][r],
+                                );
+                            }
+                        }
+                        let b0 = tw0 * 2;
+                        let b1 = b0 + tw_len * 2;
+                        for c in 0..m {
+                            interleave_slice(
+                                &rec_lo[c][..tw_len],
+                                &rec_hi[c][..tw_len],
+                                &mut out_interleaved[c][b0..b1],
+                            );
+                        }
+                        tw0 += tw_len;
+                    }
+
+                    (w_start, w_end, out_interleaved)
+                }));
+            }
+
+            // Producer loop on current thread: read next batch into inactive slot concurrently
+            // while workers crunch the active slot.
+            let mut next_write_slot = 0usize;
+            for batch_indices in valid_slice_indices.chunks(batch_cap) {
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    let mut st = sync_mu_ref.lock().unwrap();
+                    st.cancelled = true;
+                    st.finished = true;
+                    sync_cv_ref.notify_all();
+                    break;
                 }
-            });
-        } else if threads > 1 && m == 1 && stripe_len >= 4096 {
-            let chunk_bytes = (stripe_len.div_ceil(threads) + 1) & !1usize;
-            let rhs_ref = &rhs[0];
-            let inv_coeff = mat[0][1];
-            std::thread::scope(|s| {
-                for (t_idx, dst_chunk) in recovered_stripes[0].chunks_mut(chunk_bytes).enumerate() {
-                    let start_b = t_idx * chunk_bytes;
-                    let end_b = start_b + dst_chunk.len();
-                    s.spawn(move || {
-                        gf_mul_add_slice(dst_chunk, &rhs_ref[start_b..end_b], inv_coeff);
-                    });
+
+                // Fill `next_write_slot` while workers are busy on `1 - next_write_slot`.
+                let mut fill_err: Option<NzbError> = None;
+                {
+                    let mut guard = slot_pair_ref[next_write_slot].write().unwrap();
+                    guard.n_in_batch = 0;
+                    guard.tables.clear();
+                    guard.coeffs.clear();
+                    for (slot, &gidx) in batch_indices.iter().enumerate() {
+                        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                            fill_err = Some(NzbError::Cancelled);
+                            break;
+                        }
+                        let gs = &global_slices[gidx];
+                        let file = match open_ro_files.get_mut(&gs.filename) {
+                            Some(f) => f,
+                            None => match File::open(work_dir.join(&gs.filename)) {
+                                Ok(f) => {
+                                    open_ro_files.insert(gs.filename.clone(), f);
+                                    open_ro_files.get_mut(&gs.filename).unwrap()
+                                }
+                                Err(e) => {
+                                    fill_err = Some(e.into());
+                                    break;
+                                }
+                            },
+                        };
+                        let base_off = (gs.local_idx as u64) * set.slice_size + (stripe_off as u64);
+                        let buf = &mut guard.bufs[slot][..stripe_len];
+                        if base_off < gs.file_len {
+                            let read_len = ((gs.file_len - base_off).min(stripe_len as u64)) as usize;
+                            if let Err(e) = file
+                                .seek(SeekFrom::Start(base_off))
+                                .and_then(|_| file.read_exact(&mut buf[..read_len]))
+                            {
+                                fill_err = Some(e.into());
+                                break;
+                            }
+                            disk_read_bytes += read_len as u64;
+                            if read_len < stripe_len {
+                                buf[read_len..].fill(0);
+                            }
+                        } else {
+                            buf.fill(0);
+                        }
+                        let base = constants[gidx];
+                        for &(exp, _) in rec_ref {
+                            let coeff = gf_pow(base, exp);
+                            guard.coeffs.push(coeff);
+                            guard.tables.push(build_nibble_table(coeff));
+                        }
+                        guard.n_in_batch += 1;
+                    }
                 }
-            });
-        } else {
+
+                if let Some(err) = fill_err {
+                    io_error = Some(err);
+                    let mut st = sync_mu_ref.lock().unwrap();
+                    st.cancelled = true;
+                    st.finished = true;
+                    sync_cv_ref.notify_all();
+                    break;
+                }
+
+                // Wait for workers to finish the previous batch before publishing this slot.
+                {
+                    let mut st = sync_mu_ref.lock().unwrap();
+                    while st.done_workers < active_workers && !st.cancelled {
+                        st = sync_cv_ref.wait(st).unwrap();
+                    }
+                    if st.cancelled {
+                        st.finished = true;
+                        sync_cv_ref.notify_all();
+                        break;
+                    }
+                    st.active_slot = next_write_slot;
+                    st.done_workers = 0;
+                    st.gen += 1;
+                    sync_cv_ref.notify_all();
+                }
+                next_write_slot ^= 1;
+            }
+
+            // Signal completion once final batch finishes.
+            {
+                let mut st = sync_mu_ref.lock().unwrap();
+                while st.done_workers < active_workers && !st.cancelled {
+                    st = sync_cv_ref.wait(st).unwrap();
+                }
+                st.finished = true;
+                sync_cv_ref.notify_all();
+            }
+
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("PAR2 repair worker panicked"))
+                .collect()
+        });
+
+        if let Some(err) = io_error {
+            return Err(err);
+        }
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+            || sync_mu.lock().unwrap().cancelled
+        {
+            return Err(NzbError::Cancelled);
+        }
+
+        for (w_start, w_end, piece) in worker_outputs {
+            let b0 = w_start * 2;
+            let b1 = w_end * 2;
             for c in 0..m {
-                for r in 0..m {
-                    let inv_coeff = mat[c][m + r];
-                    gf_mul_add_slice(&mut recovered_stripes[c], &rhs[r], inv_coeff);
-                }
+                recovered_stripes[c][b0..b1].copy_from_slice(&piece[c]);
             }
         }
 
@@ -2768,5 +3633,113 @@ mod tests {
         assert!(!vrep2.needs_repair);
         assert_eq!(vrep2.valid_slices, 5);
         assert_eq!(vrep2.disk_reread_bytes, data2.len() as u64);
+    }
+
+    #[test]
+    fn test_split_planar_neon_kernels_match_reference() {
+        for &byte_len in &[2usize, 14, 30, 32, 34, 128, 4126] {
+            let words = byte_len / 2;
+            let src: Vec<u8> = (0..byte_len)
+                .map(|i| ((i * 71 + 19) & 0xFF) as u8)
+                .collect();
+            let init0: Vec<u8> = (0..byte_len)
+                .map(|i| ((i * 43 + 7) & 0xFF) as u8)
+                .collect();
+            let init1: Vec<u8> = (0..byte_len)
+                .map(|i| ((i * 29 + 53) & 0xFF) as u8)
+                .collect();
+
+            for &(c0, c1) in &[(0u16, 1u16), (1, 0xFFFF), (0x1234, 0xABCD), (0x8001, 0x0002)] {
+                let mut ref0 = init0.clone();
+                let mut ref1 = init1.clone();
+                if c0 != 0 {
+                    gf_mul_add_slice_table(&mut ref0, &src, c0);
+                }
+                if c1 != 0 {
+                    gf_mul_add_slice_table(&mut ref1, &src, c1);
+                }
+
+                let mut d0_lo = vec![0u8; words];
+                let mut d0_hi = vec![0u8; words];
+                let mut d1_lo = vec![0u8; words];
+                let mut d1_hi = vec![0u8; words];
+                deinterleave_slice(&init0, &mut d0_lo, &mut d0_hi);
+                deinterleave_slice(&init1, &mut d1_lo, &mut d1_hi);
+
+                let mut n0 = vec![0u8; words];
+                let mut n1 = vec![0u8; words];
+                let mut n2 = vec![0u8; words];
+                let mut n3 = vec![0u8; words];
+                split_interleaved_to_nibbles(&src, &mut n0, &mut n1, &mut n2, &mut n3);
+
+                let t0 = build_nibble_table(c0);
+                let t1 = build_nibble_table(c1);
+                gf_mul_add_planar_2out(
+                    &mut d0_lo,
+                    &mut d0_hi,
+                    &mut d1_lo,
+                    &mut d1_hi,
+                    &n0,
+                    &n1,
+                    &n2,
+                    &n3,
+                    &t0,
+                    &t1,
+                );
+
+                let mut out0 = vec![0u8; byte_len];
+                let mut out1 = vec![0u8; byte_len];
+                interleave_slice(&d0_lo, &d0_hi, &mut out0);
+                interleave_slice(&d1_lo, &d1_hi, &mut out1);
+                assert_eq!(out0, ref0, "2out lane 0 mismatch for len={byte_len} c0={c0:#x}");
+                assert_eq!(out1, ref1, "2out lane 1 mismatch for len={byte_len} c1={c1:#x}");
+
+                // Also verify 1out path directly
+                let mut s0_lo = vec![0u8; words];
+                let mut s0_hi = vec![0u8; words];
+                deinterleave_slice(&init0, &mut s0_lo, &mut s0_hi);
+                gf_mul_add_planar_1out(&mut s0_lo, &mut s0_hi, &n0, &n1, &n2, &n3, &t0);
+                let mut single0 = vec![0u8; byte_len];
+                interleave_slice(&s0_lo, &s0_hi, &mut single0);
+                assert_eq!(single0, ref0, "1out mismatch for len={byte_len} c0={c0:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_repair_and_verify_cancellable_abort_immediately() {
+        let dir = tempdir().unwrap();
+        let f1 = dir.path().join("cancel.bin");
+        let data: Vec<u8> = (0..16_384).map(|i| ((i * 13 + 5) & 0xFF) as u8).collect();
+        std::fs::write(&f1, &data).unwrap();
+
+        let par2_paths = create_par2_set(
+            std::slice::from_ref(&f1),
+            dir.path(),
+            "cancel_test",
+            2048,
+            &[(0, 2)],
+        )
+        .unwrap();
+        let sets = load_par2_files(&par2_paths).unwrap();
+        let set = sets.values().next().unwrap();
+
+        // Corrupt slice 0 on disk
+        let mut corrupt = data.clone();
+        corrupt[0..64].fill(0xAA);
+        std::fs::write(&f1, &corrupt).unwrap();
+
+        let cancel = AtomicBool::new(true);
+        assert!(matches!(
+            verify_par2_set_cancellable(set, dir.path(), None, false, Some(&cancel)),
+            Err(NzbError::Cancelled)
+        ));
+
+        let vrep = verify_par2_set(set, dir.path(), None).unwrap();
+        assert!(vrep.needs_repair);
+        assert!(matches!(
+            repair_par2_set_cancellable(set, dir.path(), &vrep, true, 0, 64, Some(&cancel)),
+            Err(NzbError::Cancelled)
+        ));
     }
 }
