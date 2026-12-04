@@ -1477,6 +1477,15 @@ async fn handle_queue(
     )
 }
 
+fn api_status_label(status: JobStatus) -> &'static str {
+    match status {
+        JobStatus::Fetching => "Grabbing",
+        JobStatus::Unpacking => "Extracting",
+        JobStatus::RunningScript => "Running",
+        other => other.as_str(),
+    }
+}
+
 fn job_to_queue_slot(index: usize, j: &JobRecord, engine: &NzbEngine) -> Value {
     let left = j.bytes_total.saturating_sub(j.bytes_downloaded);
     let pct = (j.bytes_downloaded * 100)
@@ -1491,10 +1500,7 @@ fn job_to_queue_slot(index: usize, j: &JobRecord, engine: &NzbEngine) -> Value {
     if j.duplicate_of.is_some() {
         labels.push("DUPLICATE".to_string());
     }
-    let status_label = match j.status {
-        JobStatus::Fetching => "Grabbing",
-        other => other.as_str(),
-    };
+    let status_label = api_status_label(j.status);
     json!({
         "index": index,
         "nzo_id": j.nzo_id,
@@ -5981,5 +5987,40 @@ mod tests {
         assert_eq!(parsed["error"], "Upload timed out");
 
         handle.abort();
+    }
+
+    #[test]
+    fn test_api_status_labels_match_standard_vocabulary() {
+        use nzbrush_core::state::JobStatus;
+        let allowed = [
+            "Queued",
+            "Downloading",
+            "Paused",
+            "Grabbing",
+            "Verifying",
+            "Repairing",
+            "Extracting",
+            "Moving",
+            "Running",
+            "Completed",
+            "Failed",
+        ];
+        for (status, expected) in [
+            (JobStatus::Queued, "Queued"),
+            (JobStatus::Downloading, "Downloading"),
+            (JobStatus::Paused, "Paused"),
+            (JobStatus::Fetching, "Grabbing"),
+            (JobStatus::Verifying, "Verifying"),
+            (JobStatus::Repairing, "Repairing"),
+            (JobStatus::Unpacking, "Extracting"),
+            (JobStatus::Moving, "Moving"),
+            (JobStatus::RunningScript, "Running"),
+            (JobStatus::Completed, "Completed"),
+            (JobStatus::Failed, "Failed"),
+        ] {
+            let label = super::api_status_label(status);
+            assert_eq!(label, expected);
+            assert!(allowed.contains(&label));
+        }
     }
 }
