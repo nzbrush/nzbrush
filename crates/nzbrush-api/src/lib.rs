@@ -3,7 +3,10 @@ pub mod format;
 pub mod handlers;
 pub mod ui;
 
-use crate::handlers::{api_get_handler, api_post_handler, MAX_CONCURRENT_UPLOADS};
+use crate::handlers::{
+    api_get_handler, api_post_handler, MAX_CONCURRENT_UPLOADS, MAX_CONCURRENT_UPLOAD_STREAMS,
+    UPLOAD_CHUNK_IDLE_TIMEOUT, UPLOAD_PERMIT_WAIT_TIMEOUT, UPLOAD_TOTAL_TIMEOUT,
+};
 use crate::ui::{normalize_url_base, ui_index_handler};
 use axum::extract::{DefaultBodyLimit, FromRef};
 use axum::routing::get;
@@ -11,6 +14,7 @@ use axum::Router;
 use nzbrush_engine::engine::NzbEngine;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tower_http::cors::CorsLayer;
@@ -20,6 +24,10 @@ use tower_http::cors::CorsLayer;
 pub struct ApiState {
     pub engine: Arc<NzbEngine>,
     pub upload_semaphore: Arc<Semaphore>,
+    pub upload_stream_semaphore: Arc<Semaphore>,
+    pub upload_chunk_idle_timeout: Duration,
+    pub upload_total_timeout: Duration,
+    pub upload_permit_wait_timeout: Duration,
 }
 
 impl ApiState {
@@ -27,6 +35,10 @@ impl ApiState {
         Self {
             engine,
             upload_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_UPLOADS)),
+            upload_stream_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_UPLOAD_STREAMS)),
+            upload_chunk_idle_timeout: UPLOAD_CHUNK_IDLE_TIMEOUT,
+            upload_total_timeout: UPLOAD_TOTAL_TIMEOUT,
+            upload_permit_wait_timeout: UPLOAD_PERMIT_WAIT_TIMEOUT,
         }
     }
 }
@@ -46,11 +58,9 @@ pub const MAX_FORM_TEXT_BYTES: usize = 64 * 1024;
 /// Maximum HTTP request body size accepted by the API (260 MiB: 256 MiB max NZB + 4 MiB multipart overhead).
 pub const MAX_API_BODY_BYTES: usize = MAX_UPLOAD_FILE_BYTES + 4 * 1024 * 1024;
 
-/// Build the Axum router mounted at `cfg.url_base` (supporting non-root reverse proxy prefixes).
-pub fn build_router(engine: Arc<NzbEngine>) -> Router {
-    let url_base = normalize_url_base(&engine.config_snapshot().url_base);
-
-    let state = ApiState::new(engine);
+/// Build the Axum router from an explicit `ApiState` mounted at `cfg.url_base`.
+pub fn build_router_with_state(state: ApiState) -> Router {
+    let url_base = normalize_url_base(&state.engine.config_snapshot().url_base);
 
     let inner = Router::new()
         .route("/", get(ui_index_handler))
@@ -65,6 +75,11 @@ pub fn build_router(engine: Arc<NzbEngine>) -> Router {
 
     app.layer(DefaultBodyLimit::max(MAX_API_BODY_BYTES))
         .layer(CorsLayer::permissive())
+}
+
+/// Build the Axum router mounted at `cfg.url_base` (supporting non-root reverse proxy prefixes).
+pub fn build_router(engine: Arc<NzbEngine>) -> Router {
+    build_router_with_state(ApiState::new(engine))
 }
 
 /// Bind and serve the HTTP API server on `addr`, returning the bound `SocketAddr` and server handle.

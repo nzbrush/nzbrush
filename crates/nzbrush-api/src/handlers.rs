@@ -20,12 +20,24 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub const API_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Maximum number of concurrent multipart file uploads allowed in flight.
+/// Maximum number of concurrent uploads allowed in the in-memory materialization and parse phase.
 pub const MAX_CONCURRENT_UPLOADS: usize = 2;
+
+/// Maximum number of concurrent multipart file upload streams accepted in flight.
+pub const MAX_CONCURRENT_UPLOAD_STREAMS: usize = 32;
+
+/// Maximum idle duration allowed between consecutive chunks or fields while streaming a POST body.
+pub const UPLOAD_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Maximum total wall-clock duration allowed to stream a single multipart upload body.
+pub const UPLOAD_TOTAL_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Maximum time an upload waits in queue for a streaming or parse concurrency permit before 503.
+pub const UPLOAD_PERMIT_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Minimum peak upload buffer size (16 MiB) that triggers OS malloc pressure relief on drop.
 const MALLOC_RELIEF_THRESHOLD_BYTES: usize = 16 * 1024 * 1024;
@@ -72,9 +84,10 @@ impl Drop for UploadMemoryReliefGuard {
     }
 }
 
-/// Spill multipart file uploads larger than 4 MiB to a temporary file while streaming so large
-/// uploads never trigger repeated `Vec` reallocations or multi-hundred-MiB allocator retention.
-const UPLOAD_MEM_SPILL_THRESHOLD: usize = 4 * 1024 * 1024;
+/// Spill multipart file uploads larger than 2 MiB to a temporary file inside
+/// `<admin_dir>/upload_tmp` while streaming so concurrent uploads keep bounded in-memory buffers
+/// and never trigger repeated `Vec` reallocations or multi-hundred-MiB allocator retention.
+const UPLOAD_MEM_SPILL_THRESHOLD: usize = 2 * 1024 * 1024;
 const UPLOAD_HEAD_SNIFF_BYTES: usize = 64 * 1024;
 
 enum StreamedUpload {
@@ -91,7 +104,7 @@ impl StreamedUpload {
         Self::Mem(Vec::new())
     }
 
-    fn append(&mut self, chunk: &[u8], max_bytes: usize) -> Result<(), String> {
+    fn append(&mut self, chunk: &[u8], max_bytes: usize, tmp_dir: &Path) -> Result<(), String> {
         use std::io::Write;
         match self {
             Self::Mem(buf) => {
@@ -103,7 +116,9 @@ impl StreamedUpload {
                         format!("File upload exceeds maximum size of {max_bytes} bytes")
                     })?;
                 if new_len > UPLOAD_MEM_SPILL_THRESHOLD {
-                    let mut tmp = tempfile::NamedTempFile::new()
+                    std::fs::create_dir_all(tmp_dir)
+                        .map_err(|e| format!("Failed creating upload temp directory: {e}"))?;
+                    let mut tmp = tempfile::NamedTempFile::new_in(tmp_dir)
                         .map_err(|e| format!("Failed creating upload temp file: {e}"))?;
                     tmp.write_all(buf)
                         .and_then(|_| tmp.write_all(chunk))
@@ -209,10 +224,43 @@ fn append_upload_chunk(
     Ok(())
 }
 
-fn try_acquire_upload_permit(
+async fn acquire_upload_permit(
     semaphore: &tokio::sync::Semaphore,
-) -> Result<tokio::sync::SemaphorePermit<'_>, tokio::sync::TryAcquireError> {
-    semaphore.try_acquire()
+    wait_timeout: Duration,
+) -> Result<tokio::sync::SemaphorePermit<'_>, ()> {
+    match tokio::time::timeout(wait_timeout, semaphore.acquire()).await {
+        Ok(Ok(permit)) => Ok(permit),
+        Ok(Err(_)) | Err(_) => Err(()),
+    }
+}
+
+fn next_read_timeout(
+    chunk_idle_timeout: Duration,
+    deadline: tokio::time::Instant,
+) -> Option<Duration> {
+    let remaining = deadline.checked_duration_since(tokio::time::Instant::now())?;
+    if remaining.is_zero() {
+        return None;
+    }
+    Some(chunk_idle_timeout.min(remaining))
+}
+
+fn has_nonempty_apikey(params: &HashMap<String, String>) -> bool {
+    params
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("apikey") && !v.trim().is_empty())
+}
+
+fn merge_form_param(
+    params: &mut HashMap<String, String>,
+    key: String,
+    value: String,
+    query_has_apikey: bool,
+) {
+    if key.eq_ignore_ascii_case("apikey") && query_has_apikey {
+        return;
+    }
+    params.insert(key, value);
 }
 
 /// Scan arbitrary text (such as HTTP/proxy error or warning messages) and redact userinfo
@@ -346,16 +394,54 @@ fn multipart_error_response(
     )
 }
 
+fn upload_timeout_response(params: &HashMap<String, String>) -> Response {
+    let output_fmt = params
+        .get("output")
+        .map(|s| s.as_str())
+        .unwrap_or("json");
+    format_api_response(
+        StatusCode::REQUEST_TIMEOUT,
+        output_fmt,
+        json!({
+            "status": false,
+            "error": "Upload timed out",
+        }),
+    )
+}
+
+fn too_many_uploads_response(params: &HashMap<String, String>) -> Response {
+    let output_fmt = params
+        .get("output")
+        .map(|s| s.as_str())
+        .unwrap_or("json");
+    format_api_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        output_fmt,
+        json!({
+            "status": false,
+            "error": "Too many concurrent uploads",
+        }),
+    )
+}
+
 /// Unified POST `/api` handler supporting three request body modes:
 ///
 /// 1. `multipart/form-data` (case-insensitive): validates query/`X-Api-Key` credentials before
-///    consuming the body, streams non-file form fields up to `MAX_FORM_TEXT_BYTES` (64 KiB
-///    cumulative), re-validates authorization before reading any file field (`name`, `nzbfile`,
-///    or any field with a filename), enforces `MAX_CONCURRENT_UPLOADS` via a semaphore, and
-///    streams file bytes into a single bounded buffer (`<= MAX_UPLOAD_FILE_BYTES`).
+///    consuming the body, enforces a 30s per-chunk/per-field idle read timeout
+///    (`UPLOAD_CHUNK_IDLE_TIMEOUT`) and 600s total upload timeout (`UPLOAD_TOTAL_TIMEOUT`,
+///    returning HTTP 408 on expiration), streams non-file form fields up to `MAX_FORM_TEXT_BYTES`
+///    (64 KiB cumulative) with form parameters overriding query parameters (except a non-empty
+///    query `apikey`), re-validates authorization before reading any file field (`name`,
+///    `nzbfile`, or any field with a filename), bounds concurrent in-flight streams via
+///    `MAX_CONCURRENT_UPLOAD_STREAMS` (32), streams file bytes up to `MAX_UPLOAD_FILE_BYTES`
+///    (256 MiB) keeping payloads `<= 2 MiB` in memory and spilling larger files to temporary
+///    files inside `<admin_dir>/upload_tmp`, and acquires a queued parse-phase concurrency permit
+///    (`MAX_CONCURRENT_UPLOADS` = 2, waiting up to 60s before returning HTTP 503) only after
+///    streaming finishes and right before materialization and dispatch.
 /// 2. `application/x-www-form-urlencoded` (case-insensitive): validates any query/`X-Api-Key`
-///    credentials early, streams the body up to `MAX_FORM_TEXT_BYTES` (64 KiB), parses form
-///    parameters, merges missing keys into the query map (query parameters take precedence), and
+///    credentials early, reads the body up to `MAX_FORM_TEXT_BYTES` (64 KiB) within
+///    `UPLOAD_CHUNK_IDLE_TIMEOUT` (30s, returning HTTP 408 on timeout), parses form parameters
+///    so form fields override query parameters (except a non-empty query `apikey`), and
 ///    dispatches.
 /// 3. Any other `Content-Type`, empty body, or missing `Content-Type` (e.g., `application/json`
 ///    or query-only POST such as `POST /api?mode=pause&apikey=...`): dispatches directly using
@@ -383,24 +469,33 @@ pub async fn api_post_handler(
             Err((code, msg)) => return auth_error_response(&params, code, msg),
         };
 
+        let query_has_apikey = has_nonempty_apikey(&params);
+        let upload_tmp_dir = cfg.admin_dir.join("upload_tmp");
+        let upload_deadline = tokio::time::Instant::now() + state.upload_total_timeout;
+
         let mut multipart = match Multipart::from_request(req, &state).await {
             Ok(mp) => mp,
             Err(e) => return multipart_error_response(&engine, &params, e, authenticated),
         };
 
-        // Drop order (reverse of declaration): `uploaded` is moved into `dispatch_api` and
-        // dropped before `relief_guard` runs OS memory relief, and `_upload_permit` is released
-        // last so concurrent upload memory remains bounded.
-        let mut _upload_permit: Option<tokio::sync::SemaphorePermit<'_>> = None;
-        let mut relief_guard = UploadMemoryReliefGuard::new();
-        let mut uploaded: Option<(String, Vec<u8>)> = None;
+        let mut _stream_permit: Option<tokio::sync::SemaphorePermit<'_>> = None;
+        let mut streamed_file: Option<(String, StreamedUpload)> = None;
         let mut text_bytes_total: usize = 0;
 
         loop {
-            let mut field = match multipart.next_field().await {
-                Ok(Some(f)) => f,
-                Ok(None) => break,
-                Err(e) => return multipart_error_response(&engine, &params, e, authenticated),
+            let Some(wait) = next_read_timeout(state.upload_chunk_idle_timeout, upload_deadline)
+            else {
+                drop(streamed_file);
+                return upload_timeout_response(&params);
+            };
+            let mut field = match tokio::time::timeout(wait, multipart.next_field()).await {
+                Err(_) => {
+                    drop(streamed_file);
+                    return upload_timeout_response(&params);
+                }
+                Ok(Ok(Some(f))) => f,
+                Ok(Ok(None)) => break,
+                Ok(Err(e)) => return multipart_error_response(&engine, &params, e, authenticated),
             };
             let field_name = field.name().unwrap_or("").to_string();
             let file_name = field.file_name().map(String::from);
@@ -418,38 +513,49 @@ pub async fn api_post_handler(
                 }
                 authenticated = true;
 
-                if _upload_permit.is_none() {
-                    match try_acquire_upload_permit(&state.upload_semaphore) {
-                        Ok(permit) => _upload_permit = Some(permit),
-                        Err(_) => {
-                            let output_fmt = params
-                                .get("output")
-                                .map(|s| s.as_str())
-                                .unwrap_or("json");
-                            return format_api_response(
-                                StatusCode::SERVICE_UNAVAILABLE,
-                                output_fmt,
-                                json!({
-                                    "status": false,
-                                    "error": "Too many concurrent uploads",
-                                }),
-                            );
+                if _stream_permit.is_none() {
+                    match acquire_upload_permit(
+                        &state.upload_stream_semaphore,
+                        state.upload_permit_wait_timeout,
+                    )
+                    .await
+                    {
+                        Ok(permit) => _stream_permit = Some(permit),
+                        Err(()) => {
+                            drop(streamed_file);
+                            return too_many_uploads_response(&params);
                         }
                     }
                 }
 
                 let mut streamed: Option<StreamedUpload> = None;
                 loop {
-                    match field.chunk().await {
-                        Ok(Some(chunk)) => {
+                    let Some(wait) =
+                        next_read_timeout(state.upload_chunk_idle_timeout, upload_deadline)
+                    else {
+                        drop(streamed);
+                        drop(streamed_file);
+                        return upload_timeout_response(&params);
+                    };
+                    match tokio::time::timeout(wait, field.chunk()).await {
+                        Err(_) => {
+                            drop(streamed);
+                            drop(streamed_file);
+                            return upload_timeout_response(&params);
+                        }
+                        Ok(Ok(Some(chunk))) => {
                             if chunk.is_empty() {
                                 continue;
                             }
                             let target = streamed.get_or_insert_with(|| {
-                                uploaded = None;
+                                streamed_file = None;
                                 StreamedUpload::new()
                             });
-                            if let Err(e) = target.append(&chunk, MAX_UPLOAD_FILE_BYTES) {
+                            if let Err(e) =
+                                target.append(&chunk, MAX_UPLOAD_FILE_BYTES, &upload_tmp_dir)
+                            {
+                                drop(streamed);
+                                drop(streamed_file);
                                 return multipart_error_response(
                                     &engine,
                                     &params,
@@ -458,8 +564,10 @@ pub async fn api_post_handler(
                                 );
                             }
                         }
-                        Ok(None) => break,
-                        Err(e) => {
+                        Ok(Ok(None)) => break,
+                        Ok(Err(e)) => {
+                            drop(streamed);
+                            drop(streamed_file);
                             return multipart_error_response(&engine, &params, e, authenticated);
                         }
                     }
@@ -467,26 +575,29 @@ pub async fn api_post_handler(
 
                 let fname = file_name.unwrap_or_else(|| "upload.nzb".to_string());
                 if let Some(s) = streamed {
-                    match s.into_bytes(&fname) {
-                        Ok(bytes) => {
-                            relief_guard.note_bytes(bytes.capacity().max(bytes.len()));
-                            uploaded = Some((fname, bytes));
-                        }
-                        Err(e) => {
-                            return multipart_error_response(&engine, &params, e, authenticated);
-                        }
-                    }
-                } else if uploaded.is_none() {
-                    uploaded = Some((fname, Vec::new()));
+                    streamed_file = Some((fname, s));
+                } else if streamed_file.is_none() {
+                    streamed_file = Some((fname, StreamedUpload::new()));
                 }
             } else {
                 let mut text_buf = Vec::new();
                 loop {
-                    match field.chunk().await {
-                        Ok(Some(chunk)) => {
+                    let Some(wait) =
+                        next_read_timeout(state.upload_chunk_idle_timeout, upload_deadline)
+                    else {
+                        drop(streamed_file);
+                        return upload_timeout_response(&params);
+                    };
+                    match tokio::time::timeout(wait, field.chunk()).await {
+                        Err(_) => {
+                            drop(streamed_file);
+                            return upload_timeout_response(&params);
+                        }
+                        Ok(Ok(Some(chunk))) => {
                             text_bytes_total = match text_bytes_total.checked_add(chunk.len()) {
                                 Some(n) if n <= MAX_FORM_TEXT_BYTES => n,
                                 _ => {
+                                    drop(streamed_file);
                                     return multipart_error_response(
                                         &engine,
                                         &params,
@@ -499,23 +610,59 @@ pub async fn api_post_handler(
                             };
                             text_buf.extend_from_slice(&chunk);
                         }
-                        Ok(None) => break,
-                        Err(e) => {
+                        Ok(Ok(None)) => break,
+                        Ok(Err(e)) => {
+                            drop(streamed_file);
                             return multipart_error_response(&engine, &params, e, authenticated);
                         }
                     }
                 }
                 let text = match String::from_utf8(text_buf) {
                     Ok(s) => s,
-                    Err(e) => return multipart_error_response(&engine, &params, e, authenticated),
+                    Err(e) => {
+                        drop(streamed_file);
+                        return multipart_error_response(&engine, &params, e, authenticated);
+                    }
                 };
-                params.entry(field_name).or_insert(text);
+                merge_form_param(&mut params, field_name, text, query_has_apikey);
                 if !authenticated && authorize_file_upload(&cfg, &params, &headers, &client).is_ok()
                 {
                     authenticated = true;
                 }
             }
         }
+
+        // Drop order (reverse of declaration): `uploaded` is moved into `dispatch_api` and
+        // dropped before `relief_guard` runs OS memory relief, and `_parse_permit` is released
+        // last so concurrent parse-phase memory remains bounded.
+        let _parse_permit: Option<tokio::sync::SemaphorePermit<'_>>;
+        let mut relief_guard = UploadMemoryReliefGuard::new();
+        let uploaded = if let Some((fname, streamed)) = streamed_file {
+            match acquire_upload_permit(&state.upload_semaphore, state.upload_permit_wait_timeout)
+                .await
+            {
+                Ok(permit) => _parse_permit = Some(permit),
+                Err(()) => {
+                    drop(streamed);
+                    return too_many_uploads_response(&params);
+                }
+            }
+            let bytes = match streamed.into_bytes(&fname) {
+                Ok(bytes) => {
+                    relief_guard.note_bytes(bytes.capacity().max(bytes.len()));
+                    bytes
+                }
+                Err(e) => {
+                    return multipart_error_response(&engine, &params, e, authenticated);
+                }
+            };
+            drop(_stream_permit);
+            Some((fname, bytes))
+        } else {
+            _parse_permit = None;
+            drop(_stream_permit);
+            None
+        };
 
         return dispatch_api(engine, peer, headers, params, uploaded).await;
     }
@@ -527,9 +674,16 @@ pub async fn api_post_handler(
             return auth_error_response(&params, code, msg);
         }
 
-        let body_bytes = match to_bytes(req.into_body(), MAX_FORM_TEXT_BYTES).await {
-            Ok(b) => b,
-            Err(e) => {
+        let query_has_apikey = has_nonempty_apikey(&params);
+
+        let body_bytes = match tokio::time::timeout(
+            state.upload_chunk_idle_timeout,
+            to_bytes(req.into_body(), MAX_FORM_TEXT_BYTES),
+        )
+        .await
+        {
+            Ok(Ok(b)) => b,
+            Ok(Err(e)) => {
                 let err_str = redact_urls_in_text(&e.to_string());
                 let status = if err_str.contains("length limit exceeded") {
                     StatusCode::PAYLOAD_TOO_LARGE
@@ -549,12 +703,11 @@ pub async fn api_post_handler(
                     }),
                 );
             }
+            Err(_) => return upload_timeout_response(&params),
         };
 
         for (k, v) in url::form_urlencoded::parse(&body_bytes) {
-            params
-                .entry(k.into_owned())
-                .or_insert_with(|| v.into_owned());
+            merge_form_param(&mut params, k.into_owned(), v.into_owned(), query_has_apikey);
         }
 
         return dispatch_api(engine, peer, headers, params, None).await;
@@ -5131,20 +5284,20 @@ mod tests {
         let q_body: Value = r_queue.json().await.unwrap();
         assert!(q_body["queue"].is_object());
 
-        // 3. Query parameters take precedence over urlencoded body keys
+        // 3. Form body keys override query parameters (except a non-empty query apikey)
         let r_prec = client
-            .post(format!("{base}?mode=version"))
+            .post(format!("{base}?mode=version&apikey=test-api-key"))
             .header(
                 reqwest::header::CONTENT_TYPE,
                 "application/x-www-form-urlencoded",
             )
-            .body("mode=queue")
+            .body("mode=queue&apikey=ignored-body-key")
             .send()
             .await
             .unwrap();
         assert_eq!(r_prec.status(), 200);
         let p_body: Value = r_prec.json().await.unwrap();
-        assert_eq!(p_body["version"], super::API_VERSION);
+        assert!(p_body["queue"].is_object());
 
         // 4. Query-only empty-body POST: pause
         let r_pause = client
@@ -5173,8 +5326,51 @@ mod tests {
         handle.abort();
     }
 
-    #[test]
-    fn test_upload_buffer_growth_and_concurrency_permit() {
+    async fn setup_test_api_with_custom_state(
+        customize: impl FnOnce(&mut crate::ApiState),
+    ) -> (
+        TempDir,
+        crate::ApiState,
+        String,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let tmp = TempDir::new().unwrap();
+        let cfg_path = tmp.path().join("nzbrush.toml");
+        let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+        cfg.api_key = "test-api-key".into();
+        cfg.servers = vec![ServerConfig {
+            name: "sim1".into(),
+            display_name: "sim1".into(),
+            host: "127.0.0.1".into(),
+            port: 1190,
+            connections: 2,
+            priority: 0,
+            enabled: true,
+            timeout_secs: 60,
+            ..Default::default()
+        }];
+        cfg.save_toml(&cfg_path).unwrap();
+        let engine = NzbEngine::new(cfg).unwrap();
+        engine.set_config_path(cfg_path);
+
+        let mut state = crate::ApiState::new(engine);
+        customize(&mut state);
+        let router = crate::build_router_with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await;
+        });
+        let base = format!("http://{addr}/api");
+        (tmp, state, base, handle)
+    }
+
+    #[tokio::test]
+    async fn test_upload_buffer_growth_and_concurrency_permit() {
         // Verify bounded growth never exceeds max_bytes and stays <= 1.1x once >= 10 MiB.
         let max_bytes = 24 * 1024 * 1024;
         let chunk = vec![0xABu8; 64 * 1024];
@@ -5195,77 +5391,331 @@ mod tests {
         assert_eq!(buf.capacity(), max_bytes);
         assert!(super::append_upload_chunk(&mut buf, &[1], max_bytes).is_err());
 
-        // Verify concurrency permit helper enforces MAX_CONCURRENT_UPLOADS.
+        // Verify queued concurrency permit helper enforces MAX_CONCURRENT_UPLOADS and times out.
         let sem = tokio::sync::Semaphore::new(super::MAX_CONCURRENT_UPLOADS);
-        let p1 = super::try_acquire_upload_permit(&sem).unwrap();
-        let p2 = super::try_acquire_upload_permit(&sem).unwrap();
-        assert!(super::try_acquire_upload_permit(&sem).is_err());
+        let wait = std::time::Duration::from_millis(50);
+        let p1 = super::acquire_upload_permit(&sem, wait).await.unwrap();
+        let p2 = super::acquire_upload_permit(&sem, wait).await.unwrap();
+        assert!(super::acquire_upload_permit(&sem, wait).await.is_err());
         drop(p1);
-        let _p3 = super::try_acquire_upload_permit(&sem).unwrap();
+        let _p3 = super::acquire_upload_permit(&sem, wait).await.unwrap();
         drop(p2);
     }
 
     #[tokio::test]
     async fn test_concurrent_upload_limit_returns_503() {
+        let (_tmp, state, base, handle) = setup_test_api_with_custom_state(|s| {
+            s.upload_permit_wait_timeout = std::time::Duration::from_millis(150);
+        })
+        .await;
+        state.engine.pause_global(None).await;
+        let client = reqwest::Client::new();
+
+        // Hold all parse-phase permits so an upload finishes streaming and waits in queue.
+        let p1 = state.upload_semaphore.clone().acquire_owned().await.unwrap();
+        let p2 = state.upload_semaphore.clone().acquire_owned().await.unwrap();
+
+        // 1. If permits remain exhausted past the wait timeout, return HTTP 503.
+        let form_timeout = multipart::Form::new().part(
+            "name",
+            multipart::Part::bytes(sample_nzb().into_bytes()).file_name("queued_timeout.nzb"),
+        );
+        let resp_503 = client
+            .post(format!("{base}?mode=addfile&apikey=test-api-key"))
+            .multipart(form_timeout)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_503.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        let parsed: Value = resp_503.json().await.unwrap();
+        assert_eq!(parsed["status"], false);
+        assert_eq!(parsed["error"], "Too many concurrent uploads");
+
+        // 2. If a permit frees before the wait timeout expires, the queued upload succeeds with 200.
+        let release_task = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            drop(p1);
+        });
+        let form_ok = multipart::Form::new().part(
+            "name",
+            multipart::Part::bytes(sample_nzb().into_bytes()).file_name("queued_ok.nzb"),
+        );
+        let resp_200 = client
+            .post(format!("{base}?mode=addfile&apikey=test-api-key"))
+            .multipart(form_ok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_200.status(), reqwest::StatusCode::OK);
+        let ok_body: Value = resp_200.json().await.unwrap();
+        assert_eq!(ok_body["status"], true);
+        assert_eq!(ok_body["nzo_ids"].as_array().unwrap().len(), 1);
+
+        release_task.await.unwrap();
+        drop(p2);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_eight_concurrent_authenticated_uploads_all_succeed() {
+        let (_tmp, engine, base, handle) = setup_test_api(false).await;
+        engine.pause_global(None).await;
+        let client = reqwest::Client::new();
+
+        let mut tasks = Vec::new();
+        for idx in 0..8 {
+            let client = client.clone();
+            let url = format!("{base}?mode=addfile&apikey=test-api-key");
+            tasks.push(tokio::spawn(async move {
+                let form = multipart::Form::new().part(
+                    "name",
+                    multipart::Part::bytes(sample_nzb().into_bytes())
+                        .file_name(format!("concurrent_{idx}.nzb")),
+                );
+                let resp = client.post(url).multipart(form).send().await.unwrap();
+                let status = resp.status();
+                let body: Value = resp.json().await.unwrap();
+                (status, body)
+            }));
+        }
+
+        let mut nzo_ids = std::collections::HashSet::new();
+        for task in tasks {
+            let (status, body) = task.await.unwrap();
+            assert_eq!(status, reqwest::StatusCode::OK, "upload failed: {body}");
+            assert_eq!(body["status"], true);
+            let id = body["nzo_ids"][0].as_str().unwrap().to_string();
+            nzo_ids.insert(id);
+        }
+        assert_eq!(nzo_ids.len(), 8);
+
+        let q: Value = client
+            .get(format!("{base}?mode=queue&apikey=test-api-key"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(q["queue"]["noofslots_total"], 8);
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_stalled_upload_returns_408_without_blocking_concurrent_uploads() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpStream;
 
-        let (_tmp, _engine, base, handle) = setup_test_api(false).await;
+        let (_tmp, state, base, handle) = setup_test_api_with_custom_state(|s| {
+            s.upload_chunk_idle_timeout = std::time::Duration::from_millis(200);
+            s.upload_total_timeout = std::time::Duration::from_secs(5);
+        })
+        .await;
+        state.engine.pause_global(None).await;
         let host_port = base
             .strip_prefix("http://")
             .unwrap()
             .split('/')
             .next()
-            .unwrap();
+            .unwrap()
+            .to_string();
 
-        let partial_req = format!(
-            "POST /api?mode=addfile&apikey=test-api-key HTTP/1.1\r\n\
-             Host: {host_port}\r\n\
-             Content-Type: multipart/form-data; boundary=boundary123\r\n\
-             Content-Length: 1048576\r\n\
-             Connection: close\r\n\r\n\
-             --boundary123\r\n\
-             Content-Disposition: form-data; name=\"name\"; filename=\"in_flight.nzb\"\r\n\
-             Content-Type: application/octet-stream\r\n\r\n\
-             <nzb>"
-        );
+        // Launch 3 stalled authenticated uploads (more than MAX_CONCURRENT_UPLOADS = 2).
+        // They must NOT hold parse permits while streaming and must time out with HTTP 408.
+        let mut stalled_tasks = Vec::new();
+        for idx in 0..3 {
+            let hp = host_port.clone();
+            stalled_tasks.push(tokio::spawn(async move {
+                let mut stream = TcpStream::connect(&hp).await.unwrap();
+                let partial_req = format!(
+                    "POST /api?mode=addfile&apikey=test-api-key HTTP/1.1\r\n\
+                     Host: {hp}\r\n\
+                     Content-Type: multipart/form-data; boundary=boundary123\r\n\
+                     Content-Length: 1048576\r\n\
+                     Connection: close\r\n\r\n\
+                     --boundary123\r\n\
+                     Content-Disposition: form-data; name=\"name\"; filename=\"stalled_{idx}.nzb\"\r\n\
+                     Content-Type: application/octet-stream\r\n\r\n\
+                     <nzb>"
+                );
+                stream.write_all(partial_req.as_bytes()).await.unwrap();
+                stream.flush().await.unwrap();
 
-        // Hold MAX_CONCURRENT_UPLOADS (2) authenticated uploads in flight.
-        let mut held = Vec::new();
-        for _ in 0..super::MAX_CONCURRENT_UPLOADS {
-            let mut s = TcpStream::connect(host_port).await.unwrap();
-            s.write_all(partial_req.as_bytes()).await.unwrap();
-            s.flush().await.unwrap();
-            held.push(s);
+                let mut raw_resp = Vec::new();
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    stream.read_to_end(&mut raw_resp),
+                )
+                .await
+                .expect("stalled upload must time out promptly with 408")
+                .unwrap();
+                String::from_utf8_lossy(&raw_resp).into_owned()
+            }));
         }
-        // Give the server tasks a brief moment to enter the file field loop and acquire permits.
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
-        // A 3rd concurrent upload must receive HTTP 503 immediately without reading its file body.
-        let mut third = TcpStream::connect(host_port).await.unwrap();
-        third.write_all(partial_req.as_bytes()).await.unwrap();
-        third.flush().await.unwrap();
+        // Give stalled streams a brief moment to enter field.chunk().await.
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
 
-        let mut raw_resp = Vec::new();
-        tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            third.read_to_end(&mut raw_resp),
+        // While all 3 stalled uploads are in flight, a normal authenticated upload must succeed
+        // immediately with HTTP 200 without being blocked by the stalled streams.
+        let client = reqwest::Client::new();
+        let form = multipart::Form::new().part(
+            "name",
+            multipart::Part::bytes(sample_nzb().into_bytes()).file_name("fast_upload.nzb"),
+        );
+        let fast_resp = tokio::time::timeout(
+            std::time::Duration::from_millis(150),
+            client
+                .post(format!("{base}?mode=addfile&apikey=test-api-key"))
+                .multipart(form)
+                .send(),
         )
         .await
-        .expect("3rd concurrent upload must return 503 immediately")
+        .expect("normal upload must not be blocked by stalled uploads")
         .unwrap();
+        assert_eq!(fast_resp.status(), reqwest::StatusCode::OK);
+        let fast_body: Value = fast_resp.json().await.unwrap();
+        assert_eq!(fast_body["status"], true);
 
-        let resp_text = String::from_utf8_lossy(&raw_resp);
-        assert!(
-            resp_text.starts_with("HTTP/1.1 503"),
-            "expected HTTP 503, got: {resp_text}"
+        // Verify all 3 stalled uploads receive HTTP 408 Request Timeout.
+        for task in stalled_tasks {
+            let resp_text = task.await.unwrap();
+            assert!(
+                resp_text.starts_with("HTTP/1.1 408"),
+                "expected HTTP 408, got: {resp_text}"
+            );
+            let (_, json_body) = resp_text.split_once("\r\n\r\n").unwrap();
+            let parsed: Value = serde_json::from_str(json_body).unwrap();
+            assert_eq!(parsed["status"], false);
+            assert_eq!(parsed["error"], "Upload timed out");
+        }
+
+        // Also verify a stalled application/x-www-form-urlencoded POST returns HTTP 408.
+        let mut form_stream = TcpStream::connect(&host_port).await.unwrap();
+        let stalled_form = format!(
+            "POST /api?apikey=test-api-key HTTP/1.1\r\n\
+             Host: {host_port}\r\n\
+             Content-Type: application/x-www-form-urlencoded\r\n\
+             Content-Length: 1024\r\n\
+             Connection: close\r\n\r\n\
+             mode=que"
         );
-        let (_, json_body) = resp_text.split_once("\r\n\r\n").unwrap();
-        let parsed: Value = serde_json::from_str(json_body).unwrap();
-        assert_eq!(parsed["status"], false);
-        assert_eq!(parsed["error"], "Too many concurrent uploads");
+        form_stream.write_all(stalled_form.as_bytes()).await.unwrap();
+        form_stream.flush().await.unwrap();
+        let mut form_raw = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            form_stream.read_to_end(&mut form_raw),
+        )
+        .await
+        .expect("stalled urlencoded POST must time out with 408")
+        .unwrap();
+        let form_resp = String::from_utf8_lossy(&form_raw);
+        assert!(
+            form_resp.starts_with("HTTP/1.1 408"),
+            "expected HTTP 408 for stalled urlencoded body, got: {form_resp}"
+        );
 
-        drop(held);
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_form_params_override_query_except_apikey() {
+        let (_tmp, engine, base, handle) = setup_test_api(false).await;
+        engine.pause_global(None).await;
+        let client = reqwest::Client::new();
+
+        // 1. Multipart form fields override query params (`cat`, `nzbname`), while a valid query
+        // `apikey` cannot be clobbered by a form `apikey` field.
+        let form = multipart::Form::new()
+            .text("apikey", "wrong-form-key")
+            .text("cat", "tv")
+            .text("nzbname", "FromFormName")
+            .part(
+                "name",
+                multipart::Part::bytes(sample_nzb().into_bytes()).file_name("orig.nzb"),
+            );
+        let resp = client
+            .post(format!(
+                "{base}?mode=addfile&apikey=test-api-key&cat=movies&nzbname=FromQueryName"
+            ))
+            .multipart(form)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["status"], true);
+        let nzo_id = body["nzo_ids"][0].as_str().unwrap();
+
+        let job = engine.store.get_job(nzo_id).unwrap().unwrap();
+        assert_eq!(job.category, "tv");
+        assert_eq!(job.name, "FromFormName");
+
+        // 2. When query has no `apikey`, form `apikey` is accepted normally.
+        let form2 = multipart::Form::new()
+            .text("apikey", "test-api-key")
+            .text("mode", "addfile")
+            .text("cat", "music")
+            .part(
+                "name",
+                multipart::Part::bytes(sample_nzb().into_bytes()).file_name("second.nzb"),
+            );
+        let resp2 = client
+            .post(format!("{base}?cat=ignored_query_cat"))
+            .multipart(form2)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp2.status(), reqwest::StatusCode::OK);
+        let body2: Value = resp2.json().await.unwrap();
+        assert_eq!(body2["status"], true);
+        let nzo_id2 = body2["nzo_ids"][0].as_str().unwrap();
+        let job2 = engine.store.get_job(nzo_id2).unwrap().unwrap();
+        assert_eq!(job2.category, "music");
+
+        handle.abort();
+    }
+
+    #[test]
+    fn test_spill_temp_file_uses_admin_upload_tmp_and_cleans_up_on_drop() {
+        let tmp = TempDir::new().unwrap();
+        let upload_tmp_dir = tmp.path().join("admin").join("upload_tmp");
+        assert!(!upload_tmp_dir.exists());
+
+        let mut upload = super::StreamedUpload::new();
+        // Stay under 2 MiB threshold -> remains in memory and does not create upload_tmp.
+        let half_meg = vec![b'A'; 512 * 1024];
+        for _ in 0..4 {
+            upload
+                .append(&half_meg, crate::MAX_UPLOAD_FILE_BYTES, &upload_tmp_dir)
+                .unwrap();
+        }
+        assert!(matches!(upload, super::StreamedUpload::Mem(_)));
+        assert!(!upload_tmp_dir.exists());
+
+        // Cross the 2 MiB spill threshold -> creates temp file inside admin_dir/upload_tmp.
+        upload
+            .append(&[b'B'; 1024], crate::MAX_UPLOAD_FILE_BYTES, &upload_tmp_dir)
+            .unwrap();
+        assert!(upload_tmp_dir.exists());
+        let spilled_path = match &upload {
+            super::StreamedUpload::File { file, len, .. } => {
+                assert_eq!(*len, 2 * 1024 * 1024 + 1024);
+                let p = file.path().to_path_buf();
+                assert_eq!(p.parent(), Some(upload_tmp_dir.as_path()));
+                assert!(p.exists());
+                p
+            }
+            super::StreamedUpload::Mem(_) => panic!("expected upload to spill to disk past 2 MiB"),
+        };
+
+        // Dropping StreamedUpload deletes the temp file immediately.
+        drop(upload);
+        assert!(
+            !spilled_path.exists(),
+            "spilled temp file must be deleted on drop"
+        );
     }
 }
