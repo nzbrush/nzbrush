@@ -354,7 +354,7 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                             verify_actions.push(warn_msg.clone());
                             let _ = store.record_warning("WARNING", &warn_msg);
                             partial_broken_reasons.push(msg);
-                            partial_broken_pp_status = partial_broken_pp_status.max(1);
+                            partial_broken_pp_status |= 1;
                             collect_damaged_par2_paths(&job.work_dir, &vrep, &mut broken_output_files);
                             par2_verify_reports.push(vrep);
                             all_sets_ok = false;
@@ -713,7 +713,7 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                                 report.corrupt_files.len()
                             );
                             partial_broken_reasons.push(clean_reason);
-                            partial_broken_pp_status = 2;
+                            partial_broken_pp_status |= 2;
                             unpack_actions.push(warn_msg.clone());
                             let _ = store.record_warning("WARNING", &warn_msg);
                         }
@@ -1027,7 +1027,7 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                                 report.corrupt_files.len()
                             );
                             partial_broken_reasons.push(clean_reason);
-                            partial_broken_pp_status = 2;
+                            partial_broken_pp_status |= 2;
                             unpack_actions.push(warn_msg.clone());
                             let _ = store.record_warning("WARNING", &warn_msg);
                         }
@@ -1038,7 +1038,7 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                                 depth + 1
                             );
                             partial_broken_reasons.push(clean_err);
-                            partial_broken_pp_status = 2;
+                            partial_broken_pp_status |= 2;
                             broken_output_files.insert(arch.clone());
                             unpack_actions.push(warn_msg.clone());
                             let _ = store.record_warning("WARNING", &warn_msg);
@@ -2224,7 +2224,7 @@ async fn run_nested_par2_verify_and_repair(
                     nested_actions.push(warn_msg.clone());
                     let _ = store.record_warning("WARNING", &warn_msg);
                     partial_broken_reasons.push(msg);
-                    *partial_broken_pp_status = (*partial_broken_pp_status).max(1);
+                    *partial_broken_pp_status |= 1;
                     continue;
                 }
                 nested_actions.push(msg.clone());
@@ -2399,7 +2399,7 @@ async fn run_nested_par2_verify_and_repair(
                         nested_actions.push(warn_msg.clone());
                         let _ = store.record_warning("WARNING", &warn_msg);
                         partial_broken_reasons.push(msg);
-                        *partial_broken_pp_status = (*partial_broken_pp_status).max(1);
+                        *partial_broken_pp_status |= 1;
                         collect_damaged_par2_paths(&dir, &vrep, broken_output_files);
                         par2_verify_reports.push(vrep);
                         all_dir_sets_ok = false;

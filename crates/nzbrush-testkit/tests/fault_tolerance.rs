@@ -533,6 +533,82 @@ async fn test_rar_recovery_record_and_rev_volume_repair_end_to_end() {
             other => panic!("expected Completed after RAR4 RecVol3 .rev repair, got {other:?}"),
         }
     }
+
+    // (e) RAR4 final volume has HEAD_ENDARC flags 0x0006 (DATACRC|REVSPACE, NO NEXT_VOLUME 0x0001),
+    //     and payload corruption inside the FINAL volume is detected via DATACRC and repaired via `.rev`!
+    {
+        let (cfg, store, mut job) =
+            make_test_env(&tmp.path().join("rar4_rev_last"), "rar4_rev_last", false);
+        let payload: Vec<u8> = (0..36_000u32)
+            .map(|i| ((i.wrapping_mul(41).wrapping_add(5)) & 0xFF) as u8)
+            .collect();
+        let vols = create_rar4_volumes_real(
+            &[("final_vol.bin", payload.as_slice())],
+            &job.work_dir,
+            &[
+                "final_vol.part01.rar".to_string(),
+                "final_vol.part02.rar".to_string(),
+                "final_vol.part03.rar".to_string(),
+            ],
+            false,
+            None,
+        )
+        .unwrap();
+        let revs = create_rar4_rev_volumes(&vols, 1).unwrap();
+        assert_eq!(revs.len(), 1);
+
+        // Verify HEAD_ENDARC flag bits: non-final = 0x0007, final = 0x0006 (no NEXT_VOLUME 0x0001)
+        let v1_bytes = std::fs::read(&vols[0]).unwrap();
+        let v3_bytes = std::fs::read(&vols[2]).unwrap();
+        let v1_eflags =
+            u16::from_le_bytes([v1_bytes[v1_bytes.len() - 15], v1_bytes[v1_bytes.len() - 14]]);
+        let v3_eflags =
+            u16::from_le_bytes([v3_bytes[v3_bytes.len() - 15], v3_bytes[v3_bytes.len() - 14]]);
+        assert_eq!(v1_eflags, 0x0007, "non-final RAR4 volume must set NEXT_VOLUME|DATACRC|REVSPACE");
+        assert_eq!(v3_eflags, 0x0006, "final RAR4 volume must set DATACRC|REVSPACE without NEXT_VOLUME");
+
+        // Corrupt payload bytes inside the FINAL volume (keeping headers valid!)
+        let mut dmg_last = v3_bytes;
+        let mid = dmg_last.len() / 2;
+        dmg_last[mid] ^= 0xFF;
+        dmg_last[mid + 1] ^= 0xAA;
+        std::fs::write(&vols[2], &dmg_last).unwrap();
+
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            100,
+            payload.len() as u64,
+            None,
+            None,
+            None,
+            &NoopFetcher,
+            &FaultInjector::default(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+        match res {
+            PostProcResult::Completed {
+                final_dir,
+                final_files,
+                ..
+            } => {
+                assert_eq!(final_files.len(), 1);
+                assert_eq!(
+                    std::fs::read(final_dir.join("final_vol.bin")).unwrap(),
+                    payload
+                );
+            }
+            other => {
+                panic!("expected Completed after repairing damaged FINAL RAR4 volume via .rev, got {other:?}")
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -890,10 +966,31 @@ async fn test_keep_broken_archives_retains_partial_readable_output_end_to_end() 
         }
     }
 
-    // (d) Unrepairable PAR2 + corrupt ZIP with keep_broken_archives = true -> CompletedPartial with intact files + damaged.txt.broken
+    // (d) Unrepairable PAR2 + corrupt ZIP with keep_broken_archives = true -> CompletedPartial with
+    //     intact files + damaged.txt.broken AND PP_STATUS=3 (1 | 2: both verify & unpack failed)!
     {
-        let (cfg, store, mut job) =
+        let (mut cfg, store, mut job) =
             make_test_env(&tmp.path().join("kb_par2_zip"), "kb_par2_zip", true);
+        let script_dir = tmp.path().join("kb_par_scripts");
+        std::fs::create_dir_all(&script_dir).unwrap();
+        let marker_out = tmp.path().join("kb_par_script_env.txt");
+        let script_path = script_dir.join("check_both.sh");
+        std::fs::write(
+            &script_path,
+            format!(
+                "#!/bin/sh\necho \"PP_STATUS=$NZBRUSH_PP_STATUS STATUS=$NZBRUSH_STATUS\" > \"{}\"\nexit 0\n",
+                marker_out.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        cfg.script_dir = Some(script_dir);
+        job.script = "check_both.sh".into();
+
         let orig_zip = stored_zip_entries(&[
             ("good_1.txt", good_1.as_slice()),
             ("damaged.txt", damaged_orig.as_slice()),
@@ -949,6 +1046,11 @@ async fn test_keep_broken_archives_retains_partial_readable_output_end_to_end() 
                     .iter()
                     .any(|w| w.text.contains("PAR2 repair failed")));
                 assert!(warnings.iter().any(|w| w.text.contains("keep_broken")));
+                let script_env = std::fs::read_to_string(&marker_out).unwrap();
+                assert!(
+                    script_env.contains("PP_STATUS=3") && script_env.contains("STATUS=Failed"),
+                    "PP script must receive PP_STATUS=3 (1|2) when both PAR2 and unpack fail, got: {script_env}"
+                );
             }
             other => {
                 panic!("expected CompletedPartial when unrepairable PAR2 + keep_broken=true, got {other:?}")
