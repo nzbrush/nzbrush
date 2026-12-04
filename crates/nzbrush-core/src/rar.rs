@@ -250,7 +250,7 @@ pub fn rar5_mac_crc32(hash_key: &[u8; 32], raw_crc32: u32) -> u32 {
 
 // Legacy RAR 3.50+ rewrites complete interior SHA-1 blocks of password material
 // with the last 16 schedule words, in little-endian order, for the next iteration.
-fn rewrite_rar29_words(block: &mut [u8]) {
+fn rewrite_rar29_words(block: &mut [u8; 64]) {
     let mut words = std::array::from_fn::<_, 16, _>(|i| {
         u32::from_be_bytes(block[4 * i..4 * i + 4].try_into().unwrap())
     });
@@ -259,8 +259,8 @@ fn rewrite_rar29_words(block: &mut [u8]) {
             (words[(i - 3) % 16] ^ words[(i - 8) % 16] ^ words[(i - 14) % 16] ^ words[i % 16])
                 .rotate_left(1);
     }
-    for (dst, word) in block.chunks_exact_mut(4).zip(words) {
-        dst.copy_from_slice(&word.to_le_bytes());
+    for (dst, word) in block.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+        *dst = word.to_le_bytes();
     }
 }
 
@@ -293,7 +293,7 @@ pub fn rar4_derive_aes128_key_iv_ex(
         sha.update(&raw);
         if rar350_mode && raw.len() > 64 {
             let first = 64 - ((i as usize * stride) & 63);
-            for block in raw[first..].chunks_exact_mut(64) {
+            for block in raw[first..].as_chunks_mut::<64>().0 {
                 rewrite_rar29_words(block);
             }
         }
@@ -493,15 +493,14 @@ fn apply_rar5_filter(buf: &mut [u8], f: &Rar5Filter, file_offset: usize) {
                 let filtered = (words & !mask)
                     .cmp_eq(tag)
                     .blend(((words - pos) & mask) | tag, words);
-                for (dst, value) in chunk.chunks_exact_mut(4).zip(filtered.to_array()) {
-                    dst.copy_from_slice(&value.to_le_bytes());
+                for (dst, value) in chunk.as_chunks_mut::<4>().0.iter_mut().zip(filtered.to_array()) {
+                    *dst = value.to_le_bytes();
                 }
                 address = address.wrapping_add(4) & 0x3fffffff;
             }
-            for word in tail.chunks_exact_mut(4) {
+            for word in tail.as_chunks_mut::<4>().0 {
                 if word[3] == 0xeb {
-                    let value =
-                        u32::from_le_bytes((&*word).try_into().unwrap()).wrapping_sub(address);
+                    let value = u32::from_le_bytes(*word).wrapping_sub(address);
                     word[..3].copy_from_slice(&value.to_le_bytes()[..3]);
                 }
                 address = address.wrapping_add(1) & 0x3fffffff;
@@ -3551,9 +3550,9 @@ mod tests {
             }
             let mut want = input.clone();
             let start = (u32::MAX - 9) as usize;
-            for (i, w) in want.chunks_exact_mut(4).enumerate() {
+            for (i, w) in want.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 if w[3] == 0xeb {
-                    let addr = u32::from_le_bytes((&*w).try_into().unwrap());
+                    let addr = u32::from_le_bytes(*w);
                     let n = addr.wrapping_sub((start as u32).wrapping_add(i as u32 * 4) / 4);
                     w[..3].copy_from_slice(&n.to_le_bytes()[..3]);
                 }
