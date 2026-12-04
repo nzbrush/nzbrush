@@ -15,6 +15,7 @@ use nzbrush_core::par2::{
     load_par2_files, refresh_recovery_slices, repair_par2_set_cancellable,
     verify_par2_set_cancellable, Par2RepairReport, Par2VerifyReport, StreamingPar2Verifier,
 };
+use nzbrush_core::rar_recovery::{attempt_rar_recovery, is_rar_rev_file, RarRecoveryReport};
 use nzbrush_core::sorting::{
     assert_within_allowed_roots, collect_files_recursive, plan_file_sort, run_cleanup_and_checks,
 };
@@ -81,6 +82,8 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
     let mut par2_verify_reports = Vec::new();
     let mut par2_repair_reports = Vec::new();
     let mut verified_ok = false;
+    let mut outer_rar_recovery_attempted = false;
+    let mut had_rar_repair = false;
     let mut script_ctx = PostProcScriptContext {
         download_time,
         download_duration_ms,
@@ -173,6 +176,60 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                         return Err(NzbError::Cancelled);
                     }
 
+                    // If PAR2 alone does not have enough recovery blocks, try RAR Recovery Record / `.rev`
+                    // volumes when RAR candidates or `.rev` files are present, then re-verify PAR2.
+                    if !vrep.repairable && !outer_rar_recovery_attempted {
+                        let work_files_rr = list_non_meta_files(&job.work_dir)?;
+                        let rar_cands = collect_rar_candidates(&work_files_rr);
+                        let has_rev = work_files_rr.iter().any(|p| is_rar_rev_file(p));
+                        if has_rev || !rar_cands.is_empty() {
+                            outer_rar_recovery_attempted = true;
+                            if job.status != JobStatus::Repairing {
+                                job.status = JobStatus::Repairing;
+                                let _ = store.update_job(job);
+                            }
+                            let rrep =
+                                run_rar_recovery_in_dir(&job.work_dir, rar_cands, &cancel).await?;
+                            if rrep.did_repair() {
+                                had_rar_repair = true;
+                                for act in &rrep.actions {
+                                    verify_actions
+                                        .push(sanitize_error_paths_for_config(act, cfg));
+                                }
+                                let work_dir_v2 = job.work_dir.clone();
+                                let cancel_v2 = Arc::clone(&cancel);
+                                let (re_set, re_vrep) = tokio::task::spawn_blocking(move || {
+                                    let rv = verify_par2_set_cancellable(
+                                        &set,
+                                        &work_dir_v2,
+                                        None,
+                                        full_md5,
+                                        Some(&cancel_v2),
+                                    )?;
+                                    Ok::<_, NzbError>((set, rv))
+                                })
+                                .await
+                                .map_err(|je| {
+                                    NzbError::Par2(format!("PAR2 verify worker panicked: {je}"))
+                                })??;
+                                set = re_set;
+                                vrep = re_vrep;
+                                verify_actions.push(format!(
+                                    "PAR2 re-verify after RAR recovery ({}): {}/{} slices valid",
+                                    &vrep.set_id[..8],
+                                    vrep.valid_slices,
+                                    vrep.total_slices
+                                ));
+                            }
+                        }
+                    }
+
+                    if !vrep.needs_repair {
+                        par2_verify_reports.push(vrep);
+                        all_sets_ok &= true;
+                        continue;
+                    }
+
                     if !vrep.repairable {
                         let msg = format!(
                             "PAR2 repair failed for set {}: need {} blocks, only {} available",
@@ -240,14 +297,23 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                     vrep = repaired_vrep;
                     let total_read_bytes =
                         vrep.disk_reread_bytes.saturating_add(rrep.disk_read_bytes);
-                    verify_actions.push(format!(
-                        "Repaired {} slice(s) in-place={} across {:?} (repair_read={}B, total_reread={}B)",
-                        rrep.repaired_slices,
-                        rrep.in_place,
-                        rrep.repaired_files,
-                        rrep.disk_read_bytes,
-                        total_read_bytes
-                    ));
+                    if rrep.repaired_slices == 0 && !rrep.repaired_files.is_empty() {
+                        verify_actions.push(format!(
+                            "Reconstructed/realigned {:?} (0 recovery slices needed, repair_read={}B, total_reread={}B)",
+                            rrep.repaired_files,
+                            rrep.disk_read_bytes,
+                            total_read_bytes
+                        ));
+                    } else {
+                        verify_actions.push(format!(
+                            "Repaired {} slice(s) in-place={} across {:?} (repair_read={}B, total_reread={}B)",
+                            rrep.repaired_slices,
+                            rrep.in_place,
+                            rrep.repaired_files,
+                            rrep.disk_read_bytes,
+                            total_read_bytes
+                        ));
+                    }
                     par2_repair_reports.push(rrep);
                 }
 
@@ -337,7 +403,7 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
             cfg.password_file.as_deref(),
         );
 
-        let had_repair = !par2_repair_reports.is_empty();
+        let had_repair = !par2_repair_reports.is_empty() || had_rar_repair;
         // Reuse Direct Unpack results ONLY if no PAR2 repair occurred and Direct Unpack succeeded cleanly
         if !had_repair {
             if let Some(du_rep) = direct_unpack_report {
@@ -359,8 +425,40 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
         }
 
         if !used_direct_unpack {
-            let work_files = list_non_meta_files(&job.work_dir)?;
-            let first_archives = find_archive_entrypoints(&work_files);
+            let mut work_files = list_non_meta_files(&job.work_dir)?;
+            let mut first_archives = find_archive_entrypoints(&work_files);
+
+            // Pre-unpack RAR recovery when `.rev` volumes can reconstruct a missing first volume
+            // or a `.rar` volume has a corrupted header signature repairable via embedded RR / `.rev`.
+            if !outer_rar_recovery_attempted
+                && needs_pre_unpack_rar_recovery(&work_files, &first_archives)
+            {
+                outer_rar_recovery_attempted = true;
+                let rar_cands = collect_rar_candidates(&work_files);
+                if job.status != JobStatus::Repairing {
+                    job.status = JobStatus::Repairing;
+                    let _ = store.update_job(job);
+                }
+                let rrep = run_rar_recovery_in_dir(&job.work_dir, rar_cands, &cancel).await?;
+                if rrep.did_repair() {
+                    let sanitized: Vec<String> = rrep
+                        .actions
+                        .iter()
+                        .map(|a| sanitize_error_paths_for_config(a, cfg))
+                        .collect();
+                    unpack_actions.extend(sanitized.iter().cloned());
+                    stages.push(StageLogEntry {
+                        name: "Repair".into(),
+                        actions: sanitized,
+                    });
+                    work_files = list_non_meta_files(&job.work_dir)?;
+                    first_archives = find_archive_entrypoints(&work_files);
+                }
+                if job.status != JobStatus::Unpacking {
+                    job.status = JobStatus::Unpacking;
+                    let _ = store.update_job(job);
+                }
+            }
 
             if !first_archives.is_empty() {
                 std::fs::create_dir_all(&unpack_staging)?;
@@ -369,27 +467,23 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                         let _ = std::fs::remove_dir_all(&unpack_staging);
                         return Err(NzbError::Cancelled);
                     }
-                    let arch_c = arch.clone();
-                    let work_files_c = work_files.clone();
-                    let staging_c = unpack_staging.clone();
+                    let is_rar = matches!(
+                        detect_archive_format(&arch),
+                        Some(ArchiveFormat::Rar4 | ArchiveFormat::Rar5)
+                    );
                     let extract_opts = ExtractOptions {
                         flat: cfg.flat_unpack,
                         keep_broken: cfg.keep_broken_archives,
                     };
-                    let passwords_c = passwords.clone();
-                    let cancel_ext = Arc::clone(&cancel);
-                    let outcome = match tokio::task::spawn_blocking(move || {
-                        extract_archive_set_with_options(
-                            &arch_c,
-                            &work_files_c,
-                            &staging_c,
-                            extract_opts,
-                            &passwords_c,
-                            Some(&cancel_ext),
-                        )
-                    })
+                    let mut outcome = match run_extract_in_blocking(
+                        &arch,
+                        &work_files,
+                        &unpack_staging,
+                        extract_opts,
+                        &passwords,
+                        &cancel,
+                    )
                     .await
-                    .map_err(|je| NzbError::Archive(format!("Unpack worker panicked: {je}")))?
                     {
                         Ok(o) => o,
                         Err(NzbError::Cancelled) => {
@@ -398,6 +492,72 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                         }
                         Err(e) => return Err(e),
                     };
+
+                    // On RAR corruption or partial extraction, attempt RAR Recovery Record / `.rev` repair once
+                    // before failing or settling for partial output.
+                    if is_rar
+                        && !outer_rar_recovery_attempted
+                        && matches!(
+                            outcome,
+                            ExtractOutcome::Corrupt(_) | ExtractOutcome::PartialCorrupt { .. }
+                        )
+                    {
+                        outer_rar_recovery_attempted = true;
+                        let rar_cands = collect_rar_candidates(&work_files);
+                        if job.status != JobStatus::Repairing {
+                            job.status = JobStatus::Repairing;
+                            let _ = store.update_job(job);
+                        }
+                        let rrep =
+                            match run_rar_recovery_in_dir(&job.work_dir, rar_cands, &cancel).await {
+                                Ok(r) => r,
+                                Err(NzbError::Cancelled) => {
+                                    let _ = std::fs::remove_dir_all(&unpack_staging);
+                                    return Err(NzbError::Cancelled);
+                                }
+                                Err(e) => return Err(e),
+                            };
+                        if job.status != JobStatus::Unpacking {
+                            job.status = JobStatus::Unpacking;
+                            let _ = store.update_job(job);
+                        }
+                        if rrep.did_repair() {
+                            if let ExtractOutcome::PartialCorrupt { ref report, .. } = outcome {
+                                for f in &report.extracted_files {
+                                    let _ = std::fs::remove_file(f);
+                                }
+                            }
+                            let sanitized: Vec<String> = rrep
+                                .actions
+                                .iter()
+                                .map(|a| sanitize_error_paths_for_config(a, cfg))
+                                .collect();
+                            unpack_actions.extend(sanitized.iter().cloned());
+                            stages.push(StageLogEntry {
+                                name: "Repair".into(),
+                                actions: sanitized,
+                            });
+                            work_files = list_non_meta_files(&job.work_dir)?;
+                            outcome = match run_extract_in_blocking(
+                                &arch,
+                                &work_files,
+                                &unpack_staging,
+                                extract_opts,
+                                &passwords,
+                                &cancel,
+                            )
+                            .await
+                            {
+                                Ok(o) => o,
+                                Err(NzbError::Cancelled) => {
+                                    let _ = std::fs::remove_dir_all(&unpack_staging);
+                                    return Err(NzbError::Cancelled);
+                                }
+                                Err(e) => return Err(e),
+                            };
+                        }
+                    }
+
                     match outcome {
                         ExtractOutcome::Success(rep) => {
                             extracted_any = true;
@@ -510,8 +670,59 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
         // Recursive unpack of nested archives inside `_UNPACK_`
         if extracted_any && cfg.recursive_unpack && unpack_staging.exists() {
             let mut attempted_nested: HashSet<PathBuf> = HashSet::new();
+            let mut rar_recovery_attempted_dirs: HashSet<PathBuf> = HashSet::new();
             for depth in 0..8 {
-                let inner_files = collect_files_recursive(&unpack_staging)?;
+                let mut inner_files = collect_files_recursive(&unpack_staging)?;
+
+                // Check if any nested directory needs pre-unpack RAR recovery (e.g., missing part01.rar + .rev
+                // or corrupted .rar header with embedded RR).
+                let mut nested_dirs: Vec<PathBuf> = inner_files
+                    .iter()
+                    .filter_map(|p| p.parent().map(Path::to_path_buf))
+                    .collect();
+                nested_dirs.sort();
+                nested_dirs.dedup();
+                let mut recovered_nested_pre = false;
+                for ndir in nested_dirs {
+                    if rar_recovery_attempted_dirs.contains(&ndir) {
+                        continue;
+                    }
+                    let dir_files: Vec<PathBuf> = inner_files
+                        .iter()
+                        .filter(|p| p.parent() == Some(ndir.as_path()))
+                        .cloned()
+                        .collect();
+                    let dir_eps = find_archive_entrypoints(&dir_files);
+                    if needs_pre_unpack_rar_recovery(&dir_files, &dir_eps) {
+                        rar_recovery_attempted_dirs.insert(ndir.clone());
+                        let rar_cands = collect_rar_candidates(&dir_files);
+                        let rrep = match run_rar_recovery_in_dir(&ndir, rar_cands, &cancel).await {
+                            Ok(r) => r,
+                            Err(NzbError::Cancelled) => {
+                                let _ = std::fs::remove_dir_all(&unpack_staging);
+                                return Err(NzbError::Cancelled);
+                            }
+                            Err(e) => return Err(e),
+                        };
+                        if rrep.did_repair() {
+                            recovered_nested_pre = true;
+                            let sanitized: Vec<String> = rrep
+                                .actions
+                                .iter()
+                                .map(|a| sanitize_error_paths_for_config(a, cfg))
+                                .collect();
+                            unpack_actions.extend(sanitized.iter().cloned());
+                            stages.push(StageLogEntry {
+                                name: "Repair".into(),
+                                actions: sanitized,
+                            });
+                        }
+                    }
+                }
+                if recovered_nested_pre {
+                    inner_files = collect_files_recursive(&unpack_staging)?;
+                }
+
                 let nested: Vec<PathBuf> = find_archive_entrypoints(&inner_files)
                     .into_iter()
                     .filter(|p| attempted_nested.insert(p.clone()))
@@ -526,27 +737,23 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                         return Err(NzbError::Cancelled);
                     }
                     let parent = arch.parent().unwrap_or(&unpack_staging).to_path_buf();
-                    let arch_c = arch.clone();
-                    let inner_c = inner_files.clone();
-                    let parent_c = parent.clone();
+                    let is_rar = matches!(
+                        detect_archive_format(&arch),
+                        Some(ArchiveFormat::Rar4 | ArchiveFormat::Rar5)
+                    );
                     let extract_opts = ExtractOptions {
                         flat: cfg.flat_unpack,
                         keep_broken: cfg.keep_broken_archives,
                     };
-                    let passwords_c = passwords.clone();
-                    let cancel_ext = Arc::clone(&cancel);
-                    let outcome = match tokio::task::spawn_blocking(move || {
-                        extract_archive_set_with_options(
-                            &arch_c,
-                            &inner_c,
-                            &parent_c,
-                            extract_opts,
-                            &passwords_c,
-                            Some(&cancel_ext),
-                        )
-                    })
+                    let mut outcome = match run_extract_in_blocking(
+                        &arch,
+                        &inner_files,
+                        &parent,
+                        extract_opts,
+                        &passwords,
+                        &cancel,
+                    )
                     .await
-                    .map_err(|je| NzbError::Archive(format!("Unpack worker panicked: {je}")))?
                     {
                         Ok(o) => o,
                         Err(NzbError::Cancelled) => {
@@ -555,6 +762,67 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                         }
                         Err(e) => return Err(e),
                     };
+
+                    if is_rar
+                        && !rar_recovery_attempted_dirs.contains(&parent)
+                        && matches!(
+                            outcome,
+                            ExtractOutcome::Corrupt(_) | ExtractOutcome::PartialCorrupt { .. }
+                        )
+                    {
+                        rar_recovery_attempted_dirs.insert(parent.clone());
+                        let dir_files: Vec<PathBuf> = inner_files
+                            .iter()
+                            .filter(|p| p.parent() == Some(parent.as_path()))
+                            .cloned()
+                            .collect();
+                        let rar_cands = collect_rar_candidates(&dir_files);
+                        let rrep =
+                            match run_rar_recovery_in_dir(&parent, rar_cands, &cancel).await {
+                                Ok(r) => r,
+                                Err(NzbError::Cancelled) => {
+                                    let _ = std::fs::remove_dir_all(&unpack_staging);
+                                    return Err(NzbError::Cancelled);
+                                }
+                                Err(e) => return Err(e),
+                            };
+                        if rrep.did_repair() {
+                            if let ExtractOutcome::PartialCorrupt { ref report, .. } = outcome {
+                                for f in &report.extracted_files {
+                                    let _ = std::fs::remove_file(f);
+                                }
+                            }
+                            let sanitized: Vec<String> = rrep
+                                .actions
+                                .iter()
+                                .map(|a| sanitize_error_paths_for_config(a, cfg))
+                                .collect();
+                            unpack_actions.extend(sanitized.iter().cloned());
+                            stages.push(StageLogEntry {
+                                name: "Repair".into(),
+                                actions: sanitized,
+                            });
+                            inner_files = collect_files_recursive(&unpack_staging)?;
+                            outcome = match run_extract_in_blocking(
+                                &arch,
+                                &inner_files,
+                                &parent,
+                                extract_opts,
+                                &passwords,
+                                &cancel,
+                            )
+                            .await
+                            {
+                                Ok(o) => o,
+                                Err(NzbError::Cancelled) => {
+                                    let _ = std::fs::remove_dir_all(&unpack_staging);
+                                    return Err(NzbError::Cancelled);
+                                }
+                                Err(e) => return Err(e),
+                            };
+                        }
+                    }
+
                     match outcome {
                         ExtractOutcome::Success(rep) => {
                             unpacked_round = true;
@@ -617,7 +885,12 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
     // Gather files to publish
     let mut candidate_files: Vec<PathBuf> = Vec::new();
     if extracted_any && unpack_staging.exists() {
-        candidate_files.extend(collect_files_recursive(&unpack_staging)?);
+        for f in collect_files_recursive(&unpack_staging)? {
+            if job.pp_level.as_i32() >= PostProcessLevel::Unpack.as_i32() && is_rar_rev_file(&f) {
+                continue;
+            }
+            candidate_files.push(f);
+        }
     }
 
     let work_files = list_non_meta_files(&job.work_dir)?;
@@ -627,15 +900,16 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
             .map(|s| s.to_string_lossy().to_ascii_lowercase())
             .unwrap_or_default();
         let is_par2 = fname.ends_with(".par2");
+        let is_rev = is_rar_rev_file(&f);
         let is_archive = archive_source_files.contains(&f);
 
         if job.pp_level == PostProcessLevel::Delete {
-            if is_par2 || is_archive {
+            if is_par2 || is_rev || is_archive {
                 continue;
             }
         } else if job.pp_level == PostProcessLevel::Unpack {
             // Keep source archives in Level 2
-            if is_par2 {
+            if is_par2 || is_rev {
                 continue;
             }
         }
@@ -1552,6 +1826,156 @@ fn list_non_meta_files(dir: &Path) -> Result<Vec<PathBuf>> {
     }
     out.sort();
     Ok(out)
+}
+
+async fn run_extract_in_blocking(
+    arch: &Path,
+    all_files: &[PathBuf],
+    dest_dir: &Path,
+    extract_opts: ExtractOptions,
+    passwords: &[PasswordCandidate],
+    cancel: &Arc<AtomicBool>,
+) -> Result<ExtractOutcome> {
+    let arch_c = arch.to_path_buf();
+    let files_c = all_files.to_vec();
+    let dest_c = dest_dir.to_path_buf();
+    let passwords_c = passwords.to_vec();
+    let cancel_c = Arc::clone(cancel);
+    tokio::task::spawn_blocking(move || {
+        extract_archive_set_with_options(
+            &arch_c,
+            &files_c,
+            &dest_c,
+            extract_opts,
+            &passwords_c,
+            Some(&cancel_c),
+        )
+    })
+    .await
+    .map_err(|je| NzbError::Archive(format!("Unpack worker panicked: {je}")))?
+}
+
+async fn run_rar_recovery_in_dir(
+    dir: &Path,
+    candidate_files: Vec<PathBuf>,
+    cancel: &Arc<AtomicBool>,
+) -> Result<RarRecoveryReport> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(NzbError::Cancelled);
+    }
+    let dir_c = dir.to_path_buf();
+    let cancel_c = Arc::clone(cancel);
+    tokio::task::spawn_blocking(move || {
+        attempt_rar_recovery(&dir_c, &candidate_files, Some(&cancel_c))
+    })
+    .await
+    .map_err(|je| NzbError::Archive(format!("RAR recovery worker panicked: {je}")))?
+}
+
+fn is_rar_candidate_file(path: &Path) -> bool {
+    if is_rar_rev_file(path) {
+        return false;
+    }
+    let lower = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if lower.ends_with(".rar") {
+        return true;
+    }
+    if lower.len() > 4 {
+        let b = lower.as_bytes();
+        let dot = lower.len() - 4;
+        if b[dot] == b'.'
+            && b[dot + 1] == b'r'
+            && b[dot + 2].is_ascii_digit()
+            && b[dot + 3].is_ascii_digit()
+        {
+            return true;
+        }
+    }
+    matches!(
+        detect_archive_format(path),
+        Some(ArchiveFormat::Rar4 | ArchiveFormat::Rar5)
+    )
+}
+
+fn collect_rar_candidates(files: &[PathBuf]) -> Vec<PathBuf> {
+    files
+        .iter()
+        .filter(|p| is_rar_candidate_file(p))
+        .cloned()
+        .collect()
+}
+
+fn extract_rev_base_stem(path: &Path) -> Option<String> {
+    if !is_rar_rev_file(path) {
+        return None;
+    }
+    let lower = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let without_rev = lower.strip_suffix(".rev")?;
+    if let Some(idx) = without_rev.rfind(".part") {
+        let num = &without_rev[idx + 5..];
+        if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) {
+            return Some(without_rev[..idx].to_string());
+        }
+    }
+    if let Some(idx) = without_rev.rfind('.') {
+        let num = &without_rev[idx + 1..];
+        if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) {
+            return Some(without_rev[..idx].to_string());
+        }
+    }
+    Some(without_rev.to_string())
+}
+
+fn extract_rar_entrypoint_stem(path: &Path) -> Option<String> {
+    let lower = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let without_rar = lower.strip_suffix(".rar")?;
+    if let Some(idx) = without_rar.rfind(".part") {
+        let num = &without_rar[idx + 5..];
+        if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) {
+            return Some(without_rar[..idx].to_string());
+        }
+    }
+    Some(without_rar.to_string())
+}
+
+fn needs_pre_unpack_rar_recovery(files: &[PathBuf], entrypoints: &[PathBuf]) -> bool {
+    // 1. Any `.rar` file whose magic signature itself is corrupted (unrecognized by magic probe).
+    let has_corrupt_header_rar = files.iter().any(|p| {
+        let lower = p
+            .file_name()
+            .map(|s| s.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        lower.ends_with(".rar") && detect_archive_format(p).is_none()
+    });
+    if has_corrupt_header_rar {
+        return true;
+    }
+
+    // 2. Any `.rev` volume whose archive set is missing its first `.rar` entrypoint.
+    let ep_stems: HashSet<String> = entrypoints
+        .iter()
+        .filter(|p| {
+            matches!(
+                detect_archive_format(p),
+                Some(ArchiveFormat::Rar4 | ArchiveFormat::Rar5)
+            )
+        })
+        .filter_map(|p| extract_rar_entrypoint_stem(p))
+        .collect();
+
+    files
+        .iter()
+        .filter_map(|p| extract_rev_base_stem(p))
+        .any(|stem| !ep_stems.contains(&stem))
 }
 
 /// Find archive entrypoints (skipping non-first RAR volumes so each multi-volume set is unpacked once).

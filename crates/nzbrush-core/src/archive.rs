@@ -219,6 +219,10 @@ pub fn resolve_password_candidates(
 
 /// Detect archive format from magic bytes first, falling back to extension.
 pub fn detect_archive_format(path: &Path) -> Option<ArchiveFormat> {
+    // RAR recovery volumes (`.rev`) may begin with the RAR5 signature; never treat them as data archives.
+    if crate::rar_recovery::is_rar_rev_file(path) {
+        return None;
+    }
     let mut header = [0u8; 8];
     if let Ok(mut f) = File::open(path) {
         let n = f.read(&mut header).unwrap_or(0);
@@ -1073,6 +1077,9 @@ pub fn rar_volume_order(lower_name: &str) -> usize {
 
 /// Returns true if `path` is the first volume of a RAR4 or RAR5 archive set.
 pub fn is_first_rar_volume(path: &Path) -> bool {
+    if crate::rar_recovery::is_rar_rev_file(path) {
+        return false;
+    }
     let lower = path
         .file_name()
         .map(|s| s.to_string_lossy().to_ascii_lowercase())
