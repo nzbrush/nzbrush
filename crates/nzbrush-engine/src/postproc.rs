@@ -17,7 +17,7 @@ use nzbrush_core::par2::{
 use nzbrush_core::sorting::{
     assert_within_allowed_roots, collect_files_recursive, plan_file_sort, run_cleanup_and_checks,
 };
-use nzbrush_core::state::{JobRecord, ScriptLogRecord, StageLogEntry};
+use nzbrush_core::state::{JobRecord, JobStatus, ScriptLogRecord, StageLogEntry, StateStore};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -62,6 +62,7 @@ pub trait Par2VolumeFetcher {
 #[allow(clippy::too_many_arguments)]
 pub async fn run_post_processing<F: Par2VolumeFetcher>(
     cfg: &Config,
+    store: &StateStore,
     job: &mut JobRecord,
     primary_group: &str,
     download_time: u64,
@@ -168,6 +169,10 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                         });
                     }
 
+                    if job.status != JobStatus::Repairing {
+                        job.status = JobStatus::Repairing;
+                        let _ = store.update_job(job);
+                    }
                     let rrep = repair_par2_set_with_limits(
                         &set,
                         &job.work_dir,
@@ -254,6 +259,10 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
     let mut extracted_any = false;
 
     if !skip_unpack && job.pp_level.as_i32() >= PostProcessLevel::Unpack.as_i32() {
+        if job.status != JobStatus::Unpacking {
+            job.status = JobStatus::Unpacking;
+            let _ = store.update_job(job);
+        }
         let mut unpack_actions = Vec::new();
         let name_pw = extract_braced_password(&job.name)
             .or_else(|| job.source.original_filename.as_deref().and_then(extract_braced_password));
@@ -539,6 +548,10 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
     }
 
     // Step 5: Atomic / Cross-Volume Publish to Category Target Directory
+    if job.status != JobStatus::Moving {
+        job.status = JobStatus::Moving;
+        let _ = store.update_job(job);
+    }
     let (target_base, omit_subdir) = resolve_job_target_dir(cfg, &job.category);
     assert_within_allowed_roots(&target_base, &cfg.effective_root_dirs())?;
 
@@ -595,6 +608,21 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
             final_dir.display()
         )],
     });
+
+    // Persist `published = true`, `final_dir`, and pre-script stages immediately BEFORE removing
+    // `work_dir` or running any post-processing script so a shutdown or crash during script
+    // execution never resets the job to `Queued`, re-downloads it, or duplicates output.
+    job.final_dir = Some(final_dir.clone());
+    job.published = true;
+    job.stage_log.extend(std::mem::take(&mut stages));
+    let has_script = {
+        let s = job.script.trim();
+        !s.is_empty() && !s.eq_ignore_ascii_case("none") && !s.eq_ignore_ascii_case("default")
+    };
+    if has_script {
+        job.status = JobStatus::RunningScript;
+    }
+    store.update_job(job)?;
 
     // Clean up temporary staging & work directory on success
     let _ = std::fs::remove_dir_all(&unpack_staging);

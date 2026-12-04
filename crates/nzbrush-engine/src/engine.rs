@@ -105,7 +105,7 @@ pub struct EngineDiagnostics {
 
 /// Hand-off payload passed from Download worker to concurrent Post-Processing worker.
 struct PendingPostProcData {
-    streaming_par2: StreamingPar2Verifier,
+    streaming_par2: Arc<StreamingPar2Verifier>,
     direct_unpack_report: Option<ExtractReport>,
     download_time: u64,
     download_duration_ms: u64,
@@ -260,6 +260,9 @@ pub struct NzbEngine {
     open_handles_sem: Arc<Semaphore>,
     /// Handoff map between Download worker and concurrent Post-Processing worker.
     pending_postproc: Mutex<HashMap<String, PendingPostProcData>>,
+    /// In-flight post-processing jobs' streaming PAR2 verifiers so pre-publish shutdown can still
+    /// persist clean-restart checkpoints without full-job disk re-reads.
+    active_postproc_par2: Mutex<HashMap<String, Arc<StreamingPar2Verifier>>>,
     /// In-process clean pause/resume cache avoiding full-file disk re-reads on pause -> resume.
     clean_resume_cache: Mutex<HashMap<(String, usize), CleanFileResumeState>>,
     /// In-process clean pause/resume streaming PAR2 state keyed by `nzo_id`.
@@ -333,6 +336,7 @@ impl NzbEngine {
             watch_scanner: WatchScanner::new(),
             open_handles_sem,
             pending_postproc: Mutex::new(HashMap::new()),
+            active_postproc_par2: Mutex::new(HashMap::new()),
             clean_resume_cache: Mutex::new(HashMap::new()),
             clean_par2_cache: Mutex::new(HashMap::new()),
             queue_notify: Arc::new(tokio::sync::Notify::new()),
@@ -1483,6 +1487,12 @@ impl NzbEngine {
     pub fn queue_repair(&self) -> Result<QueueRepairReport> {
         let dl_dir = self.config.lock().download_dir.clone();
         let report = self.store.queue_repair(&dl_dir)?;
+        for nzo_id in &report.finalized_published_ids {
+            self.clear_clean_resume_cache_for_job(nzo_id);
+            if let Ok(Some(job)) = self.store.get_job(nzo_id) {
+                let _ = self.record_history_entry(&job, 0, 0);
+            }
+        }
         self.notify_queue();
         Ok(report)
     }
@@ -1511,13 +1521,22 @@ impl NzbEngine {
         self.wait_for_restart().await;
     }
 
-    /// Persist in-memory clean-resume caches and pending post-processing streaming PAR2 state to
-    /// SQLite during graceful shutdown so restarts avoid full-job disk re-reads.
+    /// Persist in-memory clean-resume caches and pending/in-flight pre-publish post-processing
+    /// streaming PAR2 state to SQLite during graceful shutdown so restarts avoid full-job disk re-reads.
     fn persist_in_memory_clean_caches(&self) {
         let paused_files = std::mem::take(&mut *self.clean_resume_cache.lock());
-        let mut paused_par2 = std::mem::take(&mut *self.clean_par2_cache.lock());
+        let mut paused_par2: HashMap<String, Arc<StreamingPar2Verifier>> =
+            std::mem::take(&mut *self.clean_par2_cache.lock())
+                .into_iter()
+                .map(|(k, v)| (k, Arc::new(v)))
+                .collect();
         for (nzo_id, pending) in std::mem::take(&mut *self.pending_postproc.lock()) {
             paused_par2.entry(nzo_id).or_insert(pending.streaming_par2);
+        }
+        for (nzo_id, sv) in self.active_postproc_par2.lock().iter() {
+            paused_par2
+                .entry(nzo_id.clone())
+                .or_insert_with(|| Arc::clone(sv));
         }
         if paused_files.is_empty() && paused_par2.is_empty() {
             return;
@@ -1537,7 +1556,11 @@ impl NzbEngine {
             let Ok(Some(job)) = self.store.get_job(&nzo_id) else {
                 continue;
             };
-            let mut sv = paused_par2.remove(&nzo_id).unwrap_or_default();
+            if job.published {
+                continue;
+            }
+            let sv_opt = paused_par2.remove(&nzo_id);
+            let mut cleared_files: HashSet<String> = HashSet::new();
             let mut records_by_idx: HashMap<usize, CleanRestartFileRecord> = HashMap::new();
             for (file_idx, mut st) in entries {
                 if let Some(mut asm) = st.assembler.take() {
@@ -1547,11 +1570,11 @@ impl NzbEngine {
                 let fpath = job.work_dir.join(&st.filename);
                 // Verify file was not modified on disk while paused before trusting cached state.
                 if !cached_resume_matches_disk(&fpath, &st) {
-                    sv.clear_file_state(&st.filename);
+                    cleared_files.insert(st.filename);
                     continue;
                 }
                 let Some(sig) = capture_disk_file_signature(&fpath) else {
-                    sv.clear_file_state(&st.filename);
+                    cleared_files.insert(st.filename);
                     continue;
                 };
                 records_by_idx.insert(
@@ -1604,18 +1627,25 @@ impl NzbEngine {
                             },
                         );
                     } else {
-                        sv.clear_file_state(&f.filename);
+                        cleared_files.insert(f.filename);
                     }
                 }
             }
             let records: Vec<CleanRestartFileRecord> = records_by_idx.into_values().collect();
             let snap_json = if par2_streaming_verify {
-                let snap = sv.export_snapshot(full_md5_verify);
-                if snap.is_empty() {
-                    None
-                } else {
-                    serde_json::to_string(&snap).ok()
-                }
+                sv_opt.and_then(|sv| {
+                    let mut snap = sv.export_snapshot(full_md5_verify);
+                    for fname in &cleared_files {
+                        snap.verified.remove(fname);
+                        snap.partial_runs.remove(fname);
+                        snap.uncombinable.remove(fname);
+                    }
+                    if snap.is_empty() {
+                        None
+                    } else {
+                        serde_json::to_string(&snap).ok()
+                    }
+                })
             } else {
                 None
             };
@@ -3135,7 +3165,7 @@ impl NzbEngine {
                 self.pending_postproc.lock().insert(
                     job.nzo_id.clone(),
                     PendingPostProcData {
-                        streaming_par2,
+                        streaming_par2: Arc::new(streaming_par2),
                         direct_unpack_report,
                         download_time,
                         download_duration_ms,
@@ -3189,6 +3219,24 @@ impl NzbEngine {
                 ),
                 None => (None, None, 0, 0, job.bytes_downloaded.max(job.bytes_total)),
             };
+        struct ActivePostProcPar2Guard<'a> {
+            map: &'a Mutex<HashMap<String, Arc<StreamingPar2Verifier>>>,
+            nzo_id: String,
+        }
+        impl Drop for ActivePostProcPar2Guard<'_> {
+            fn drop(&mut self) {
+                self.map.lock().remove(&self.nzo_id);
+            }
+        }
+        if let Some(ref sv) = streaming_par2 {
+            self.active_postproc_par2
+                .lock()
+                .insert(job.nzo_id.clone(), Arc::clone(sv));
+        }
+        let _active_pp_par2_guard = ActivePostProcPar2Guard {
+            map: &self.active_postproc_par2,
+            nzo_id: job.nzo_id.clone(),
+        };
 
         let pp_start = Instant::now();
         let cfg = self.config_snapshot();
@@ -3225,12 +3273,13 @@ impl NzbEngine {
             .unwrap_or_default();
         match run_post_processing(
             &pp_cfg,
+            &self.store,
             &mut job,
             &primary_group,
             download_time,
             download_duration_ms,
             bytes_tried,
-            streaming_par2.as_ref(),
+            streaming_par2.as_deref(),
             direct_unpack_report,
             idx_pw.as_deref(),
             &fetcher,
@@ -7290,5 +7339,243 @@ mod tests {
 
         run_pp_case(false).await;
         run_pp_case(true).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_during_postproc_script_does_not_redownload_or_duplicate_publish() {
+        use nzbrush_core::par2::create_par2_set;
+        use nzbrush_core::yenc::encode_yenc;
+        use nzbrush_nntp::protocol::dot_stuff_body;
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        let scripts_dir = tmp.path().join("scripts");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&scripts_dir).unwrap();
+
+        let marker = tmp.path().join("busy.marker");
+        let script_path = scripts_dir.join("busy.sh");
+        std::fs::write(
+            &script_path,
+            format!("#!/bin/sh\ntouch '{}'\nsleep 15\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let full_data: Vec<u8> = (0..24_576).map(|i| ((i * 37 + 11) & 0xFF) as u8).collect();
+        let orig_path = src_dir.join("ppbusy.bin");
+        std::fs::write(&orig_path, &full_data).unwrap();
+        let par2_paths = create_par2_set(
+            std::slice::from_ref(&orig_path),
+            &src_dir,
+            "ppbusy",
+            8192,
+            &[(0, 1)],
+        )
+        .unwrap();
+
+        let mut bodies: HashMap<String, Vec<u8>> = HashMap::new();
+        let mut nzb_files_xml = String::new();
+        for (idx, p) in par2_paths.iter().enumerate() {
+            let pdata = std::fs::read(p).unwrap();
+            let pname = p.file_name().unwrap().to_str().unwrap();
+            let mid = format!("ppb_par2_{idx}@u7.test");
+            let yenc = encode_yenc(
+                &pdata,
+                pname,
+                128,
+                Some((
+                    1,
+                    1,
+                    1,
+                    pdata.len() as u64,
+                    pdata.len() as u64,
+                    Some(crc32fast::hash(&pdata)),
+                )),
+            );
+            bodies.insert(format!("<{mid}>"), yenc);
+            nzb_files_xml.push_str(&format!(
+                "  <file poster=\"t@u7.test\" date=\"1700000000\" subject=\"u7 - &quot;{pname}&quot; yEnc (1/1)\">\n\
+                 <groups><group>alt.binaries.test</group></groups>\n\
+                 <segments><segment bytes=\"{}\" number=\"1\">{mid}</segment></segments>\n\
+                 </file>\n",
+                pdata.len()
+            ));
+        }
+        let mid_data = "ppb_data_0@u7.test";
+        let yenc_data = encode_yenc(
+            &full_data,
+            "ppbusy.bin",
+            128,
+            Some((
+                1,
+                1,
+                1,
+                full_data.len() as u64,
+                full_data.len() as u64,
+                Some(crc32fast::hash(&full_data)),
+            )),
+        );
+        bodies.insert(format!("<{mid_data}>"), yenc_data);
+        nzb_files_xml.push_str(&format!(
+            "  <file poster=\"t@u7.test\" date=\"1700000000\" subject=\"u7 - &quot;ppbusy.bin&quot; yEnc (1/1)\">\n\
+             <groups><group>alt.binaries.test</group></groups>\n\
+             <segments><segment bytes=\"{}\" number=\"1\">{mid_data}</segment></segments>\n\
+             </file>\n",
+            full_data.len()
+        ));
+        let nzb_xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n{nzb_files_xml}</nzb>"
+        );
+
+        let body_requests = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv_bodies = Arc::new(bodies);
+        let srv = tokio::spawn({
+            let srv_bodies = Arc::clone(&srv_bodies);
+            let body_requests = Arc::clone(&body_requests);
+            async move {
+                loop {
+                    let Ok((socket, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let srv_bodies = Arc::clone(&srv_bodies);
+                    let body_requests = Arc::clone(&body_requests);
+                    tokio::spawn(async move {
+                        let (r, mut w) = socket.into_split();
+                        let mut br = BufReader::new(r);
+                        let _ = w.write_all(b"200 ready\r\n").await;
+                        let mut line = String::new();
+                        loop {
+                            line.clear();
+                            let Ok(n) = br.read_line(&mut line).await else {
+                                break;
+                            };
+                            if n == 0 {
+                                break;
+                            }
+                            let trimmed = line.trim();
+                            let upper = trimmed.to_ascii_uppercase();
+                            if upper == "QUIT" {
+                                let _ = w.write_all(b"205 bye\r\n").await;
+                                break;
+                            } else if upper.starts_with("BODY ") || upper.starts_with("ARTICLE ") {
+                                body_requests.fetch_add(1, Ordering::SeqCst);
+                                let mid = trimmed.split_whitespace().nth(1).unwrap_or("");
+                                if let Some(raw) = srv_bodies.get(mid) {
+                                    let mut resp = format!("222 0 {mid}\r\n").into_bytes();
+                                    resp.extend_from_slice(&dot_stuff_body(raw));
+                                    let _ = w.write_all(&resp).await;
+                                    let _ = w.flush().await;
+                                } else {
+                                    let _ = w.write_all(b"430 missing\r\n").await;
+                                    let _ = w.flush().await;
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+        });
+
+        let data_dir = tmp.path().join("data");
+        let make_cfg = || {
+            let mut cfg = Config::with_base_dir(&data_dir);
+            cfg.script_dir = Some(scripts_dir.clone());
+            cfg.direct_write = true;
+            cfg.par2_streaming_verify = true;
+            cfg.servers = vec![ServerConfig {
+                name: "sim".into(),
+                display_name: "sim".into(),
+                host: "127.0.0.1".into(),
+                port,
+                connections: 2,
+                priority: 0,
+                enabled: true,
+                timeout_secs: 10,
+                ..Default::default()
+            }];
+            cfg
+        };
+
+        // Phase 1: run job with slow script; interrupt & abort worker while script is running.
+        let nzo_id = {
+            let eng1 = NzbEngine::new(make_cfg()).unwrap();
+            let add = eng1
+                .add_nzb_bytes(
+                    "ppbusy_job.nzb",
+                    nzb_xml.as_bytes(),
+                    AddJobOptions {
+                        script: Some("busy.sh".into()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let nzo_id = add.nzo_ids[0].clone();
+            let worker = tokio::spawn({
+                let eng1 = Arc::clone(&eng1);
+                async move {
+                    let _ = eng1.process_next_job().await;
+                }
+            });
+
+            // Wait until post-processing script has started (file already published + DB persisted).
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !marker.exists() && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            assert!(marker.exists(), "post-processing script must start");
+
+            let mid_job = eng1.store.get_job(&nzo_id).unwrap().unwrap();
+            assert!(mid_job.published, "published flag must be persisted before script runs");
+            assert_eq!(mid_job.status, JobStatus::RunningScript);
+
+            eng1.request_shutdown();
+            worker.abort();
+            let _ = worker.await;
+            nzo_id
+        };
+
+        let requests_before_restart = body_requests.load(Ordering::SeqCst);
+        assert!(requests_before_restart > 0);
+
+        // Phase 2: fresh engine restarts, runs queue_repair, and must finalize without re-downloading.
+        let eng2 = NzbEngine::new(make_cfg()).unwrap();
+        let rep = eng2.queue_repair().unwrap();
+        assert_eq!(rep.finalized_published_jobs, 1);
+        assert_eq!(eng2.run_until_idle().await.unwrap(), 0);
+        assert_eq!(
+            body_requests.load(Ordering::SeqCst),
+            requests_before_restart,
+            "restart after publish must issue zero NNTP re-download requests"
+        );
+
+        let hist = eng2.store.list_history(false, false, None, None).unwrap();
+        assert_eq!(hist.len(), 1);
+        assert_eq!(hist[0].nzo_id, nzo_id);
+        assert_eq!(hist[0].status, "Completed");
+        assert_eq!(std::fs::read(&hist[0].storage).unwrap(), full_data);
+
+        let complete_dir = data_dir.join("complete");
+        let entries: Vec<String> = std::fs::read_dir(&complete_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            entries.len(),
+            1,
+            "complete directory must contain exactly one published copy, got: {entries:?}"
+        );
+
+        eng2.request_shutdown();
+        srv.abort();
     }
 }

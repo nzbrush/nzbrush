@@ -2122,11 +2122,21 @@ impl StateStore {
 
         for mut job in active {
             if job.published {
-                // Already published before crash: finalize as Completed without re-publishing!
+                // Already published before crash/shutdown: finalize as Completed without re-publishing!
+                if job.status == JobStatus::RunningScript {
+                    job.stage_log.push(StageLogEntry {
+                        name: "Script".into(),
+                        actions: vec![
+                            "Post-processing script interrupted before shutdown; published output preserved"
+                                .into(),
+                        ],
+                    });
+                }
                 job.status = JobStatus::Completed;
                 job.completed_at = Some(Timestamp::now().as_second());
                 self.update_job(&job)?;
                 report.finalized_published_jobs += 1;
+                report.finalized_published_ids.push(job.nzo_id.clone());
                 continue;
             }
             if matches!(
@@ -2459,6 +2469,7 @@ impl StateStore {
 pub struct QueueRepairReport {
     pub reset_jobs: usize,
     pub finalized_published_jobs: usize,
+    pub finalized_published_ids: Vec<String>,
     pub recovered_orphans: Vec<String>,
     pub unrecoverable_orphans: Vec<PathBuf>,
 }
