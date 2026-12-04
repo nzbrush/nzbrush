@@ -1422,3 +1422,249 @@ async fn test_multiset_on_demand_recovery_fetch_end_to_end() {
         srv.shutdown();
     }
 }
+
+#[tokio::test]
+async fn test_publish_preserves_nested_directory_tree_and_bdmv_disc_structure() {
+    let tmp = tempdir().unwrap();
+
+    let s1_ep = vec![0x11u8; 70 * 1024];
+    let s2_ep = vec![0x22u8; 70 * 1024];
+    let extras = vec![0x33u8; 4096];
+    let top = vec![0x44u8; 8192];
+
+    // (a) Multi-season ZIP with default `flat_unpack = false` preserves exact subdirectories
+    //     and does NOT rename sole files inside subdirectories to the job name!
+    {
+        let (cfg, store, mut job) = make_test_env(&tmp.path().join("tree_zip"), "tree", false);
+        let zbytes = stored_zip_entries(&[
+            ("Season 1/ep.bin", s1_ep.as_slice()),
+            ("Season 2/ep.bin", s2_ep.as_slice()),
+            ("Extras/notes.bin", extras.as_slice()),
+            ("top.bin", top.as_slice()),
+        ]);
+        std::fs::write(job.work_dir.join("tree.zip"), &zbytes).unwrap();
+
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            100,
+            zbytes.len() as u64,
+            None,
+            None,
+            None,
+            &NoopFetcher,
+            &FaultInjector::default(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+        match res {
+            PostProcResult::Completed {
+                final_dir,
+                final_files,
+                ..
+            } => {
+                assert_eq!(final_files.len(), 4);
+                assert_eq!(
+                    std::fs::read(final_dir.join("Season 1/ep.bin")).unwrap(),
+                    s1_ep
+                );
+                assert_eq!(
+                    std::fs::read(final_dir.join("Season 2/ep.bin")).unwrap(),
+                    s2_ep
+                );
+                assert_eq!(
+                    std::fs::read(final_dir.join("Extras/notes.bin")).unwrap(),
+                    extras
+                );
+                assert_eq!(std::fs::read(final_dir.join("top.bin")).unwrap(), top);
+                assert!(!final_dir.join("tree.bin").exists());
+                assert!(!final_dir.join("tree.1.bin").exists());
+            }
+            other => panic!("expected Completed for tree_zip, got {other:?}"),
+        }
+    }
+
+    // (b) Multi-season RAR4 with default `flat_unpack = false` preserves exact subdirectories
+    {
+        let (cfg, store, mut job) = make_test_env(&tmp.path().join("tree_rar"), "treerar", false);
+        create_rar4_volumes_real(
+            &[
+                ("Season 1/ep.bin", s1_ep.as_slice()),
+                ("Season 2/ep.bin", s2_ep.as_slice()),
+                ("Extras/notes.bin", extras.as_slice()),
+                ("top.bin", top.as_slice()),
+            ],
+            &job.work_dir,
+            &["treerar.rar".to_string()],
+            false,
+            None,
+        )
+        .unwrap();
+
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            100,
+            (s1_ep.len() + s2_ep.len()) as u64,
+            None,
+            None,
+            None,
+            &NoopFetcher,
+            &FaultInjector::default(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+        match res {
+            PostProcResult::Completed {
+                final_dir,
+                final_files,
+                ..
+            } => {
+                assert_eq!(final_files.len(), 4);
+                assert_eq!(
+                    std::fs::read(final_dir.join("Season 1/ep.bin")).unwrap(),
+                    s1_ep
+                );
+                assert_eq!(
+                    std::fs::read(final_dir.join("Season 2/ep.bin")).unwrap(),
+                    s2_ep
+                );
+                assert_eq!(
+                    std::fs::read(final_dir.join("Extras/notes.bin")).unwrap(),
+                    extras
+                );
+                assert_eq!(std::fs::read(final_dir.join("top.bin")).unwrap(), top);
+            }
+            other => panic!("expected Completed for tree_rar, got {other:?}"),
+        }
+    }
+
+    // (c) Blu-ray BDMV/CERTIFICATE + multi-disc album tree preserves exact paths & filenames
+    //     and skips deobfuscation so `id.bdmv` is never renamed to the job name!
+    {
+        let (cfg, store, mut job) = make_test_env(&tmp.path().join("tree_bd"), "treebd", false);
+        let idx_bdmv = vec![0xA1u8; 4096];
+        let m2ts_0 = vec![0xA2u8; 70 * 1024];
+        let m2ts_1 = vec![0xA3u8; 70 * 1024];
+        let id_bdmv = vec![0xA4u8; 70 * 1024];
+        let cd1 = vec![0xB1u8; 8192];
+        let cd2 = vec![0xB2u8; 8192];
+        let zbytes = stored_zip_entries(&[
+            ("Movie.2024/BDMV/index.bdmv", idx_bdmv.as_slice()),
+            ("Movie.2024/BDMV/STREAM/00000.m2ts", m2ts_0.as_slice()),
+            ("Movie.2024/BDMV/STREAM/00001.m2ts", m2ts_1.as_slice()),
+            ("Movie.2024/CERTIFICATE/id.bdmv", id_bdmv.as_slice()),
+            ("Album/CD1/01 - Intro.flac", cd1.as_slice()),
+            ("Album/CD2/01 - Intro.flac", cd2.as_slice()),
+        ]);
+        std::fs::write(job.work_dir.join("treebd.zip"), &zbytes).unwrap();
+
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            100,
+            zbytes.len() as u64,
+            None,
+            None,
+            None,
+            &NoopFetcher,
+            &FaultInjector::default(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+        match res {
+            PostProcResult::Completed {
+                final_dir,
+                final_files,
+                ..
+            } => {
+                assert_eq!(final_files.len(), 6);
+                assert_eq!(
+                    std::fs::read(final_dir.join("Movie.2024/BDMV/index.bdmv")).unwrap(),
+                    idx_bdmv
+                );
+                assert_eq!(
+                    std::fs::read(final_dir.join("Movie.2024/BDMV/STREAM/00000.m2ts")).unwrap(),
+                    m2ts_0
+                );
+                assert_eq!(
+                    std::fs::read(final_dir.join("Movie.2024/BDMV/STREAM/00001.m2ts")).unwrap(),
+                    m2ts_1
+                );
+                assert_eq!(
+                    std::fs::read(final_dir.join("Movie.2024/CERTIFICATE/id.bdmv")).unwrap(),
+                    id_bdmv
+                );
+                assert_eq!(
+                    std::fs::read(final_dir.join("Album/CD1/01 - Intro.flac")).unwrap(),
+                    cd1
+                );
+                assert_eq!(
+                    std::fs::read(final_dir.join("Album/CD2/01 - Intro.flac")).unwrap(),
+                    cd2
+                );
+                assert!(!final_dir.join("treebd.bdmv").exists());
+            }
+            other => panic!("expected Completed for tree_bd, got {other:?}"),
+        }
+    }
+
+    // (d) When `flat_unpack = true`, flattening still works as configured
+    {
+        let (mut cfg, store, mut job) =
+            make_test_env(&tmp.path().join("tree_flat"), "treeflat", false);
+        cfg.flat_unpack = true;
+        let zbytes = stored_zip_entries(&[
+            ("Season 1/ep1.bin", s1_ep.as_slice()),
+            ("Season 2/ep2.bin", s2_ep.as_slice()),
+        ]);
+        std::fs::write(job.work_dir.join("treeflat.zip"), &zbytes).unwrap();
+
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            100,
+            zbytes.len() as u64,
+            None,
+            None,
+            None,
+            &NoopFetcher,
+            &FaultInjector::default(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+        match res {
+            PostProcResult::Completed {
+                final_dir,
+                final_files,
+                ..
+            } => {
+                assert_eq!(final_files.len(), 2);
+                assert_eq!(std::fs::read(final_dir.join("ep1.bin")).unwrap(), s1_ep);
+                assert_eq!(std::fs::read(final_dir.join("ep2.bin")).unwrap(), s2_ep);
+                assert!(!final_dir.join("Season 1").exists());
+            }
+            other => panic!("expected Completed for tree_flat, got {other:?}"),
+        }
+    }
+}

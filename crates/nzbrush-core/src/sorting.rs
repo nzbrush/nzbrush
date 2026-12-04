@@ -63,6 +63,51 @@ fn is_archive_or_aux_extension(ext: &str) -> bool {
         && lower[1..].chars().all(|c| c.is_ascii_digit())
 }
 
+fn is_disc_structure_dir_name(name: &str) -> bool {
+    matches!(
+        name.to_ascii_uppercase().as_str(),
+        "BDMV" | "VIDEO_TS" | "AUDIO_TS" | "CERTIFICATE" | "HVDVD_TS"
+    )
+}
+
+/// Returns `true` if `root_dir` contains a DVD/Blu-ray disc directory structure
+/// (`BDMV`, `VIDEO_TS`, `AUDIO_TS`, `CERTIFICATE`, or `HVDVD_TS`).
+pub fn contains_disc_structure(root_dir: &Path) -> bool {
+    if !root_dir.is_dir() {
+        return false;
+    }
+    let mut stack = vec![root_dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() || !ft.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') || name.starts_with("__") {
+                continue;
+            }
+            if is_disc_structure_dir_name(&name) {
+                return true;
+            }
+            stack.push(p);
+        }
+    }
+    false
+}
+
+/// Returns `true` if `path` is a non-auxiliary payload file (used to determine whether a job
+/// has a single top-level payload eligible for sole-file deobfuscation).
+pub fn is_payload_file(path: &Path) -> bool {
+    !is_auxiliary_file(path)
+}
+
 fn is_auxiliary_dir_name(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
@@ -382,10 +427,55 @@ pub fn plan_file_sort(
     file_size: u64,
     cfg: &Config,
 ) -> SortPlan {
+    plan_file_sort_in_root(job_name, category, None, file_path, file_size, false, None, cfg)
+}
+
+/// Compute sorted/deobfuscated relative output path for a file inside a job rooted at `root_dir`.
+///
+/// - Preserves relative subdirectory structure under `root_dir` whenever no sorting rule matches
+///   and `!cfg.flat_unpack`.
+/// - When `skip_deobfuscate` is `true` (e.g., DVD/Blu-ray `BDMV`/`VIDEO_TS`/`CERTIFICATE` trees),
+///   skips deobfuscation completely so disc structure filenames remain intact.
+/// - When `sole_payload_override` is `Some(is_sole)`, uses that job-wide payload count instead of
+///   only inspecting `file_path.parent()`; additionally, sole-file generic-word deobfuscation only
+///   applies to top-level files (files inside nested subdirectories are not renamed to `job_name`).
+#[allow(clippy::too_many_arguments)]
+pub fn plan_file_sort_in_root(
+    job_name: &str,
+    category: &str,
+    root_dir: Option<&Path>,
+    file_path: &Path,
+    file_size: u64,
+    skip_deobfuscate: bool,
+    sole_payload_override: Option<bool>,
+    cfg: &Config,
+) -> SortPlan {
     let orig_name = file_path
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "file.bin".into());
+
+    // Extract relative parent directory beneath `root_dir` (e.g. `Season 1`, `Movie/BDMV/STREAM`).
+    let rel_parent_dir: Option<PathBuf> = root_dir.and_then(|root| {
+        let rel = file_path.strip_prefix(root).ok()?;
+        let parent = rel.parent()?;
+        if parent.as_os_str().is_empty() {
+            None
+        } else {
+            let clean: PathBuf = parent
+                .components()
+                .filter_map(|c| match c {
+                    std::path::Component::Normal(s) => Some(s),
+                    _ => None,
+                })
+                .collect();
+            if clean.as_os_str().is_empty() {
+                None
+            } else {
+                Some(clean)
+            }
+        }
+    });
 
     let mut stem = file_path
         .file_stem()
@@ -397,7 +487,7 @@ pub fn plan_file_sort(
         .unwrap_or_default();
 
     let mut recovered_extension = None;
-    if ext.is_empty() {
+    if ext.is_empty() && !skip_deobfuscate {
         if let Some(magic_ext) = detect_extension_by_magic(file_path) {
             ext = magic_ext.to_string();
             recovered_extension = Some(ext.clone());
@@ -406,11 +496,25 @@ pub fn plan_file_sort(
 
     let mut deobfuscated = false;
     let candidate_stem = job_name.trim();
+    let is_in_nested_subdir = rel_parent_dir.is_some();
+    let allow_single_file_deobf = if is_in_nested_subdir {
+        false
+    } else if let Some(is_sole) = sole_payload_override {
+        is_sole
+            && file_size >= SINGLE_FILE_DEOBF_MIN_BYTES
+            && !is_in_auxiliary_dir(file_path)
+            && !is_auxiliary_stem(&stem)
+            && (ext.is_empty() || !is_archive_or_aux_extension(&ext))
+            && is_meaningless_single_word(&stem, job_name)
+    } else {
+        should_deobfuscate_single_file(job_name, &stem, &ext, file_path, file_size)
+    };
+
     if cfg.deobfuscate_final_filenames
+        && !skip_deobfuscate
         && !candidate_stem.is_empty()
         && !is_in_auxiliary_dir(file_path)
-        && (is_obfuscated_filename(&stem)
-            || should_deobfuscate_single_file(job_name, &stem, &ext, file_path, file_size))
+        && (is_obfuscated_filename(&stem) || allow_single_file_deobf)
     {
         let candidate_name = if ext.is_empty() {
             candidate_stem.to_string()
@@ -474,9 +578,36 @@ pub fn plan_file_sort(
         }
     }
 
-    let final_name = normalize_name(&effective_filename, cfg);
+    let final_name = if skip_deobfuscate {
+        effective_filename
+    } else {
+        normalize_name(&effective_filename, cfg)
+    };
+    let relative_output_path = if !cfg.flat_unpack {
+        if let Some(parent_rel) = rel_parent_dir {
+            if skip_deobfuscate {
+                parent_rel.join(&final_name)
+            } else {
+                let norm_parent: PathBuf = parent_rel
+                    .components()
+                    .filter_map(|c| match c {
+                        std::path::Component::Normal(s) => {
+                            Some(normalize_name(&s.to_string_lossy(), cfg))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                norm_parent.join(&final_name)
+            }
+        } else {
+            PathBuf::from(final_name)
+        }
+    } else {
+        PathBuf::from(final_name)
+    };
+
     SortPlan {
-        relative_output_path: PathBuf::from(final_name),
+        relative_output_path,
         matched_rule: None,
         deobfuscated,
         recovered_extension,

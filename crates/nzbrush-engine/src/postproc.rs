@@ -19,7 +19,8 @@ use nzbrush_core::par2::{
 };
 use nzbrush_core::rar_recovery::{attempt_rar_recovery, is_rar_rev_file, RarRecoveryReport};
 use nzbrush_core::sorting::{
-    assert_within_allowed_roots, collect_files_recursive, plan_file_sort, run_cleanup_and_checks,
+    assert_within_allowed_roots, collect_files_recursive, contains_disc_structure,
+    is_payload_file, plan_file_sort_in_root, run_cleanup_and_checks,
 };
 use nzbrush_core::state::{JobRecord, JobStatus, ScriptLogRecord, StageLogEntry, StateStore};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -221,9 +222,10 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                 ));
 
                 if vrep.needs_repair {
+                    let has_unsafe_entries = vrep.files.iter().any(|f| f.unsafe_path);
                     // If an earlier set in this multi-set job already fetched extra `.par2` volumes
                     // into `work_dir`, merge any recovery slices for `sid` on disk BEFORE fetching more.
-                    if !vrep.repairable && any_recovery_fetched {
+                    if !vrep.repairable && !has_unsafe_entries && any_recovery_fetched {
                         let work_dir_r = job.work_dir.clone();
                         let (refreshed_set, refreshed_vrep) =
                             tokio::task::spawn_blocking(move || {
@@ -239,7 +241,7 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                     }
 
                     // On-demand recovery volume fetch if we don't have enough recovery blocks yet
-                    if !vrep.repairable {
+                    if !vrep.repairable && !has_unsafe_entries {
                         let shortage = vrep
                             .missing_or_damaged_slices
                             .saturating_sub(vrep.available_recovery_slices);
@@ -343,12 +345,26 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                     }
 
                     if !vrep.repairable {
-                        let msg = format!(
-                            "PAR2 repair failed for set {}: need {} blocks, only {} available",
-                            &vrep.set_id[..8],
-                            vrep.missing_or_damaged_slices,
-                            vrep.available_recovery_slices
-                        );
+                        let unsafe_names: Vec<&str> = vrep
+                            .files
+                            .iter()
+                            .filter(|f| f.unsafe_path)
+                            .map(|f| f.filename.as_str())
+                            .collect();
+                        let msg = if !unsafe_names.is_empty() {
+                            format!(
+                                "PAR2 verification failed for set {}: unrepresentable filename(s): {:?}",
+                                &vrep.set_id[..8],
+                                unsafe_names
+                            )
+                        } else {
+                            format!(
+                                "PAR2 repair failed for set {}: need {} blocks, only {} available",
+                                &vrep.set_id[..8],
+                                vrep.missing_or_damaged_slices,
+                                vrep.available_recovery_slices
+                            )
+                        };
                         if cfg.keep_broken_archives {
                             let warn_msg = format!("{msg}; continuing due to keep_broken_archives");
                             verify_actions.push(warn_msg.clone());
@@ -1119,14 +1135,15 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
     }
     std::fs::create_dir_all(&publish_staging)?;
 
-    // Gather files to publish
-    let mut candidate_files: Vec<PathBuf> = Vec::new();
+    // Gather files to publish alongside their source root so relative subdirectory structure
+    // is preserved whenever `flat_unpack == false`.
+    let mut candidate_files: Vec<(PathBuf, PathBuf)> = Vec::new();
     if extracted_any && unpack_staging.exists() {
         for f in collect_files_recursive(&unpack_staging)? {
             if job.pp_level.as_i32() >= PostProcessLevel::Unpack.as_i32() && is_rar_rev_file(&f) {
                 continue;
             }
-            candidate_files.push(f);
+            candidate_files.push((unpack_staging.clone(), f));
         }
     }
 
@@ -1150,17 +1167,39 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                 continue;
             }
         }
-        candidate_files.push(f);
+        candidate_files.push((job.work_dir.clone(), f));
     }
+
+    // Detect DVD/Blu-ray disc trees (`BDMV`, `VIDEO_TS`, `CERTIFICATE`, etc.) and total
+    // job-wide payload count so deobfuscation never renames disc files or files inside
+    // multi-file / nested-subdirectory releases.
+    let skip_deobfuscate = (extracted_any
+        && unpack_staging.exists()
+        && contains_disc_structure(&unpack_staging))
+        || contains_disc_structure(&job.work_dir);
+    let total_payload_files = candidate_files
+        .iter()
+        .filter(|(_, p)| p.is_file() && is_payload_file(p))
+        .count();
+    let is_sole_job_payload = total_payload_files == 1;
 
     // Apply Sorting, Deobfuscation & Magic-byte extension recovery
     let mut staged_files = Vec::new();
-    for src in candidate_files {
+    for (root_dir, src) in candidate_files {
         if !src.is_file() {
             continue;
         }
         let fsize = std::fs::metadata(&src).map(|m| m.len()).unwrap_or(0);
-        let plan = plan_file_sort(&job.name, &job.category, &src, fsize, cfg);
+        let plan = plan_file_sort_in_root(
+            &job.name,
+            &job.category,
+            Some(&root_dir),
+            &src,
+            fsize,
+            skip_deobfuscate,
+            Some(is_sole_job_payload),
+            cfg,
+        );
         let rel_out = if broken_output_files.contains(&src) {
             append_broken_suffix(&plan.relative_output_path)
         } else {
