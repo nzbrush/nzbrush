@@ -1,8 +1,9 @@
 use crate::error::{NzbError, Result};
 pub use crate::rar::{create_rar4_volumes_real, create_rar5_volumes};
 use crate::rar::{
-    decode_rar_file_payload_ex, decode_rar_file_to_file, parse_any_rar_volume,
-    parse_rar_volume_headers_from_file, rar4_derive_aes128_key_iv_ex, rar5_derive_keys,
+    decode_rar_file_payload_ex, decode_rar_file_to_file, decode_rar_file_to_file_cancellable,
+    parse_any_rar_volume, parse_rar_volume_headers_from_file,
+    parse_rar_volume_headers_from_file_cancellable, rar4_derive_aes128_key_iv_ex, rar5_derive_keys,
     rar5_mac_crc32, AesCbcStreamDecryptor, Rar5EncryptionInfo, Rar5StreamDecoder,
     RarArchiveDecoderState, RarChunkDiskSlice, RarDecodeFailure, RarFileStreamSpec,
     RarVolumeHeaderInfo,
@@ -14,6 +15,103 @@ use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+const COPY_CHUNK_BYTES: usize = 1024 * 1024;
+
+#[inline]
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+}
+
+#[inline]
+fn check_cancelled(cancel: Option<&AtomicBool>) -> Result<()> {
+    if is_cancelled(cancel) {
+        Err(NzbError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+struct CancellableReader<'a, R> {
+    inner: R,
+    cancel: Option<&'a AtomicBool>,
+}
+
+impl<'a, R> CancellableReader<'a, R> {
+    fn new(inner: R, cancel: Option<&'a AtomicBool>) -> Self {
+        Self { inner, cancel }
+    }
+}
+
+impl<R: Read> Read for CancellableReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if is_cancelled(self.cancel) {
+            return Err(std::io::Error::other("cancelled"));
+        }
+        self.inner.read(buf)
+    }
+}
+
+impl<R: Seek> Seek for CancellableReader<'_, R> {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        if is_cancelled(self.cancel) {
+            return Err(std::io::Error::other("cancelled"));
+        }
+        self.inner.seek(pos)
+    }
+}
+
+struct CancellableWriter<'a, W> {
+    inner: W,
+    cancel: Option<&'a AtomicBool>,
+}
+
+impl<'a, W> CancellableWriter<'a, W> {
+    fn new(inner: W, cancel: Option<&'a AtomicBool>) -> Self {
+        Self { inner, cancel }
+    }
+}
+
+impl<W: Write> Write for CancellableWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if is_cancelled(self.cancel) {
+            return Err(std::io::Error::other("cancelled"));
+        }
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if is_cancelled(self.cancel) {
+            return Err(std::io::Error::other("cancelled"));
+        }
+        self.inner.flush()
+    }
+}
+
+fn copy_cancellable<R: Read + ?Sized, W: Write + ?Sized>(
+    reader: &mut R,
+    writer: &mut W,
+    buf: &mut [u8],
+    cancel: Option<&AtomicBool>,
+) -> std::io::Result<u64> {
+    let mut total = 0u64;
+    loop {
+        if is_cancelled(cancel) {
+            return Err(std::io::Error::other("cancelled"));
+        }
+        let n = reader.read(buf)?;
+        if n == 0 {
+            break;
+        }
+        if is_cancelled(cancel) {
+            return Err(std::io::Error::other("cancelled"));
+        }
+        writer.write_all(&buf[..n])?;
+        total += n as u64;
+    }
+    Ok(total)
+}
 
 /// Supported self-contained archive formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -190,25 +288,46 @@ pub fn extract_archive_set(
     flat: bool,
     passwords: &[PasswordCandidate],
 ) -> Result<ExtractOutcome> {
+    extract_archive_set_cancellable(first_volume, all_dir_files, dest_dir, flat, passwords, None)
+}
+
+/// Extract an archive with cooperative cancellation via `cancel`.
+/// Returns `Err(NzbError::Cancelled)` promptly when `cancel` becomes `true`.
+pub fn extract_archive_set_cancellable(
+    first_volume: &Path,
+    all_dir_files: &[PathBuf],
+    dest_dir: &Path,
+    flat: bool,
+    passwords: &[PasswordCandidate],
+    cancel: Option<&AtomicBool>,
+) -> Result<ExtractOutcome> {
+    check_cancelled(cancel)?;
     std::fs::create_dir_all(dest_dir)?;
     let fmt = detect_archive_format(first_volume)
         .ok_or_else(|| NzbError::Archive(format!("Unrecognized archive: {}", first_volume.display())))?;
 
     match fmt {
-        ArchiveFormat::Tar => extract_tar(File::open(first_volume)?, first_volume, dest_dir, flat, fmt),
+        ArchiveFormat::Tar => extract_tar(
+            CancellableReader::new(File::open(first_volume)?, cancel),
+            first_volume,
+            dest_dir,
+            flat,
+            fmt,
+            cancel,
+        ),
         ArchiveFormat::TarGz => {
-            let dec = GzDecoder::new(File::open(first_volume)?);
-            extract_tar(dec, first_volume, dest_dir, flat, fmt)
+            let dec = GzDecoder::new(CancellableReader::new(File::open(first_volume)?, cancel));
+            extract_tar(dec, first_volume, dest_dir, flat, fmt, cancel)
         }
         ArchiveFormat::TarBz2 => {
-            let dec = BzDecoder::new(File::open(first_volume)?);
-            extract_tar(dec, first_volume, dest_dir, flat, fmt)
+            let dec = BzDecoder::new(CancellableReader::new(File::open(first_volume)?, cancel));
+            extract_tar(dec, first_volume, dest_dir, flat, fmt, cancel)
         }
-        ArchiveFormat::Zip => extract_zip(first_volume, dest_dir, flat, passwords),
-        ArchiveFormat::SevenZ => extract_7z(first_volume, dest_dir, flat, passwords),
+        ArchiveFormat::Zip => extract_zip(first_volume, dest_dir, flat, passwords, cancel),
+        ArchiveFormat::SevenZ => extract_7z(first_volume, dest_dir, flat, passwords, cancel),
         ArchiveFormat::Rar4 | ArchiveFormat::Rar5 => {
-            let volumes = discover_rar_volumes(first_volume, all_dir_files)?;
-            extract_rar_volumes(&volumes, dest_dir, flat, passwords, fmt)
+            let volumes = discover_rar_volumes_cancellable(first_volume, all_dir_files, cancel)?;
+            extract_rar_volumes(&volumes, dest_dir, flat, passwords, fmt, cancel)
         }
     }
 }
@@ -219,17 +338,39 @@ fn extract_tar<R: Read>(
     dest_dir: &Path,
     flat: bool,
     fmt: ArchiveFormat,
+    cancel: Option<&AtomicBool>,
 ) -> Result<ExtractOutcome> {
-    let mut ar = tar::Archive::new(reader);
+    check_cancelled(cancel)?;
+    let mut ar = tar::Archive::new(CancellableReader::new(reader, cancel));
     let mut extracted = Vec::new();
     let entries = match ar.entries() {
         Ok(e) => e,
-        Err(e) => return Ok(ExtractOutcome::Corrupt(format!("TAR read error: {e}"))),
+        Err(e) => {
+            if is_cancelled(cancel) {
+                return Err(NzbError::Cancelled);
+            }
+            return Ok(ExtractOutcome::Corrupt(format!("TAR read error: {e}")));
+        }
     };
+    let mut copy_buf = vec![0u8; COPY_CHUNK_BYTES];
     for entry_res in entries {
+        if is_cancelled(cancel) {
+            for p in extracted {
+                let _ = std::fs::remove_file(p);
+            }
+            return Err(NzbError::Cancelled);
+        }
         let mut entry = match entry_res {
             Ok(e) => e,
-            Err(e) => return Ok(ExtractOutcome::Corrupt(format!("TAR entry error: {e}"))),
+            Err(e) => {
+                if is_cancelled(cancel) {
+                    for p in extracted {
+                        let _ = std::fs::remove_file(p);
+                    }
+                    return Err(NzbError::Cancelled);
+                }
+                return Ok(ExtractOutcome::Corrupt(format!("TAR entry error: {e}")));
+            }
         };
         if entry.header().entry_type().is_dir() {
             continue;
@@ -249,7 +390,17 @@ fn extract_tar<R: Read>(
             std::fs::create_dir_all(p)?;
         }
         let mut out = File::create(&target)?;
-        std::io::copy(&mut entry, &mut out)?;
+        if let Err(e) = copy_cancellable(&mut entry, &mut out, &mut copy_buf, cancel) {
+            drop(out);
+            let _ = std::fs::remove_file(&target);
+            if is_cancelled(cancel) {
+                for p in extracted {
+                    let _ = std::fs::remove_file(p);
+                }
+                return Err(NzbError::Cancelled);
+            }
+            return Err(e.into());
+        }
         extracted.push(target);
     }
     Ok(ExtractOutcome::Success(ExtractReport {
@@ -266,16 +417,24 @@ fn extract_zip(
     dest_dir: &Path,
     flat: bool,
     passwords: &[PasswordCandidate],
+    cancel: Option<&AtomicBool>,
 ) -> Result<ExtractOutcome> {
+    check_cancelled(cancel)?;
     let f = File::open(path)?;
-    let mut archive = match zip::ZipArchive::new(f) {
+    let mut archive = match zip::ZipArchive::new(CancellableReader::new(f, cancel)) {
         Ok(a) => a,
-        Err(e) => return Ok(ExtractOutcome::Corrupt(format!("ZIP open error: {e}"))),
+        Err(e) => {
+            if is_cancelled(cancel) {
+                return Err(NzbError::Cancelled);
+            }
+            return Ok(ExtractOutcome::Corrupt(format!("ZIP open error: {e}")));
+        }
     };
 
     // Detect whether any entry is encrypted
     let mut is_encrypted = false;
     for i in 0..archive.len() {
+        check_cancelled(cancel)?;
         if let Ok(e) = archive.by_index_raw(i) {
             if e.encrypted() {
                 is_encrypted = true;
@@ -296,17 +455,31 @@ fn extract_zip(
         }
     }
 
+    let mut copy_buf = vec![0u8; COPY_CHUNK_BYTES];
     for pw_opt in try_list {
+        check_cancelled(cancel)?;
         let mut extracted = Vec::new();
         let mut pw_failed = false;
 
         for i in 0..archive.len() {
+            if is_cancelled(cancel) {
+                for p in extracted {
+                    let _ = std::fs::remove_file(p);
+                }
+                return Err(NzbError::Cancelled);
+            }
             let entry_res = match pw_opt {
                 Some(pw) => archive.by_index_decrypt(i, pw.value.as_bytes()),
                 None => archive.by_index(i),
             };
             let mut entry = match entry_res {
                 Ok(e) => e,
+                Err(_) if is_cancelled(cancel) => {
+                    for p in extracted {
+                        let _ = std::fs::remove_file(p);
+                    }
+                    return Err(NzbError::Cancelled);
+                }
                 Err(zip::result::ZipError::InvalidPassword) => {
                     pw_failed = true;
                     break;
@@ -327,10 +500,17 @@ fn extract_zip(
                 std::fs::create_dir_all(p)?;
             }
             let mut out = File::create(&target)?;
-            if let Err(e) = std::io::copy(&mut entry, &mut out) {
+            if let Err(e) = copy_cancellable(&mut entry, &mut out, &mut copy_buf, cancel) {
+                drop(out);
+                let _ = std::fs::remove_file(&target);
+                if is_cancelled(cancel) {
+                    for p in extracted {
+                        let _ = std::fs::remove_file(p);
+                    }
+                    return Err(NzbError::Cancelled);
+                }
                 if is_encrypted {
                     pw_failed = true;
-                    let _ = std::fs::remove_file(&target);
                     break;
                 }
                 return Ok(ExtractOutcome::Corrupt(format!("ZIP extract IO error: {e}")));
@@ -361,18 +541,27 @@ fn extract_7z(
     dest_dir: &Path,
     flat: bool,
     passwords: &[PasswordCandidate],
+    cancel: Option<&AtomicBool>,
 ) -> Result<ExtractOutcome> {
-    let run_extract = |pw: sevenz_rust::Password| -> std::result::Result<Vec<PathBuf>, (String, Vec<PathBuf>)> {
+    check_cancelled(cancel)?;
+    let run_extract = |pw: sevenz_rust::Password| -> std::result::Result<Vec<PathBuf>, (String, bool, Vec<PathBuf>)> {
+        if is_cancelled(cancel) {
+            return Err(("cancelled".to_string(), true, Vec::new()));
+        }
         let file = match File::open(path) {
             Ok(f) => f,
-            Err(e) => return Err((e.to_string(), Vec::new())),
+            Err(e) => return Err((e.to_string(), false, Vec::new())),
         };
         let mut extracted = Vec::new();
+        let mut copy_buf = vec![0u8; COPY_CHUNK_BYTES];
         let res = sevenz_rust::decompress_with_extract_fn_and_password(
-            BufReader::with_capacity(64 * 1024, file),
+            BufReader::with_capacity(64 * 1024, CancellableReader::new(file, cancel)),
             dest_dir,
             pw,
             |entry, reader, _| {
+                if is_cancelled(cancel) {
+                    return Err(std::io::Error::other("cancelled").into());
+                }
                 if entry.is_directory() {
                     return Ok(true);
                 }
@@ -381,16 +570,27 @@ fn extract_7z(
                 if let Some(p) = target.parent() {
                     std::fs::create_dir_all(p)?;
                 }
-                let mut out = BufWriter::with_capacity(64 * 1024, File::create(&target)?);
-                std::io::copy(reader, &mut out)?;
-                out.flush()?;
+                let mut out = CancellableWriter::new(
+                    BufWriter::with_capacity(64 * 1024, File::create(&target)?),
+                    cancel,
+                );
+                if let Err(e) = copy_cancellable(reader, &mut out, &mut copy_buf, cancel) {
+                    drop(out);
+                    let _ = std::fs::remove_file(&target);
+                    return Err(e.into());
+                }
+                if let Err(e) = out.flush() {
+                    drop(out);
+                    let _ = std::fs::remove_file(&target);
+                    return Err(e.into());
+                }
                 extracted.push(target);
                 Ok(true)
             },
         );
         match res {
             Ok(()) => Ok(extracted),
-            Err(e) => Err((e.to_string(), extracted)),
+            Err(e) => Err((e.to_string(), is_cancelled(cancel), extracted)),
         }
     };
 
@@ -405,9 +605,12 @@ fn extract_7z(
                 encrypted: false,
             }));
         }
-        Err((msg, partial)) => {
+        Err((msg, cancelled, partial)) => {
             for p in partial {
                 let _ = std::fs::remove_file(p);
+            }
+            if cancelled || is_cancelled(cancel) {
+                return Err(NzbError::Cancelled);
             }
             msg
         }
@@ -422,6 +625,7 @@ fn extract_7z(
 
     // 2. Try candidate passwords via AES256SHA256 decryption
     for cand in passwords {
+        check_cancelled(cancel)?;
         match run_extract(sevenz_rust::Password::from(cand.value.as_str())) {
             Ok(extracted) => {
                 return Ok(ExtractOutcome::Success(ExtractReport {
@@ -432,9 +636,12 @@ fn extract_7z(
                     encrypted: true,
                 }));
             }
-            Err((_msg, partial)) => {
+            Err((_msg, cancelled, partial)) => {
                 for p in partial {
                     let _ = std::fs::remove_file(p);
+                }
+                if cancelled || is_cancelled(cancel) {
+                    return Err(NzbError::Cancelled);
                 }
             }
         }
@@ -488,6 +695,7 @@ pub fn read_rar_stored_entries(data: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
         .map_err(|e| match e {
             RarDecodeFailure::WrongPassword => NzbError::Archive("Encrypted RAR entry".into()),
             RarDecodeFailure::Corrupt(m) => NzbError::Archive(m),
+            RarDecodeFailure::Cancelled => NzbError::Cancelled,
         })?;
         out.push((ch.filename, plain));
     }
@@ -506,6 +714,15 @@ pub fn create_rar4_volumes(
 
 /// Discover and order RAR4/RAR5 volumes belonging to the same set, including obfuscated names.
 pub fn discover_rar_volumes(first_volume: &Path, all_files: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    discover_rar_volumes_cancellable(first_volume, all_files, None)
+}
+
+fn discover_rar_volumes_cancellable(
+    first_volume: &Path,
+    all_files: &[PathBuf],
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<PathBuf>> {
+    check_cancelled(cancel)?;
     let mut candidates: Vec<(usize, String, PathBuf)> = Vec::new();
     let first_name = first_volume
         .file_name()
@@ -515,6 +732,7 @@ pub fn discover_rar_volumes(first_volume: &Path, all_files: &[PathBuf]) -> Resul
     let stem_prefix = extract_rar_set_prefix(&first_name);
 
     for p in all_files {
+        check_cancelled(cancel)?;
         if !p.exists() {
             continue;
         }
@@ -538,10 +756,15 @@ pub fn discover_rar_volumes(first_volume: &Path, all_files: &[PathBuf]) -> Resul
         if p == first_volume {
             candidates.push((0, fname, p.clone()));
         } else if stem_prefix.is_none() {
-            if let (Ok(i1), Ok(i2)) = (
-                parse_rar_volume_headers_from_file(first_volume, None),
-                parse_rar_volume_headers_from_file(p, None),
-            ) {
+            let r1 = parse_rar_volume_headers_from_file_cancellable(first_volume, None, cancel);
+            if matches!(r1, Err(NzbError::Cancelled)) {
+                return Err(NzbError::Cancelled);
+            }
+            let r2 = parse_rar_volume_headers_from_file_cancellable(p, None, cancel);
+            if matches!(r2, Err(NzbError::Cancelled)) {
+                return Err(NzbError::Cancelled);
+            }
+            if let (Ok(i1), Ok(i2)) = (r1, r2) {
                 let n1 = i1.chunks.first().map(|c| c.filename.as_str());
                 let n2 = i2.chunks.first().map(|c| c.filename.as_str());
                 if n1.is_some() && n1 == n2 {
@@ -648,14 +871,17 @@ fn extract_rar_volumes(
     flat: bool,
     passwords: &[PasswordCandidate],
     fmt: ArchiveFormat,
+    cancel: Option<&AtomicBool>,
 ) -> Result<ExtractOutcome> {
+    check_cancelled(cancel)?;
     if volumes.is_empty() {
         return Ok(ExtractOutcome::Corrupt("No RAR volumes provided".into()));
     }
 
     // Probe volume 0 headers only from disk (never loads payloads into RAM)
-    let probe = match parse_rar_volume_headers_from_file(&volumes[0], None) {
+    let probe = match parse_rar_volume_headers_from_file_cancellable(&volumes[0], None, cancel) {
         Ok(i) => i,
+        Err(NzbError::Cancelled) => return Err(NzbError::Cancelled),
         Err(e) => return Ok(ExtractOutcome::Corrupt(e.to_string())),
     };
 
@@ -670,8 +896,12 @@ fn extract_rar_volumes(
         }
         let mut unlocked = false;
         for cand in passwords {
-            let first_info = match parse_rar_volume_headers_from_file(&volumes[0], Some(&cand.value))
-            {
+            check_cancelled(cancel)?;
+            let first_info = match parse_rar_volume_headers_from_file_cancellable(
+                &volumes[0],
+                Some(&cand.value),
+                cancel,
+            ) {
                 Ok(info)
                     if info.header_decrypted_ok
                         || !info.chunks.is_empty()
@@ -679,6 +909,7 @@ fn extract_rar_volumes(
                 {
                     info
                 }
+                Err(NzbError::Cancelled) => return Err(NzbError::Cancelled),
                 _ => continue,
             };
             let mode_hint = first_info.confirmed_rar350_mode;
@@ -686,7 +917,8 @@ fn extract_rar_volumes(
             attempt_vols.push(first_info);
             let mut ok = true;
             for v in &volumes[1..] {
-                match parse_rar_volume_headers_from_file(v, Some(&cand.value)) {
+                check_cancelled(cancel)?;
+                match parse_rar_volume_headers_from_file_cancellable(v, Some(&cand.value), cancel) {
                     Ok(info)
                         if info.header_decrypted_ok
                             || !info.chunks.is_empty()
@@ -694,6 +926,7 @@ fn extract_rar_volumes(
                     {
                         attempt_vols.push(info);
                     }
+                    Err(NzbError::Cancelled) => return Err(NzbError::Cancelled),
                     _ => {
                         ok = false;
                         break;
@@ -717,7 +950,8 @@ fn extract_rar_volumes(
         }
         parsed_vols.push(probe);
         for v in &volumes[1..] {
-            match parse_rar_volume_headers_from_file(v, None) {
+            check_cancelled(cancel)?;
+            match parse_rar_volume_headers_from_file_cancellable(v, None, cancel) {
                 Ok(info) => {
                     if info.header_encrypted {
                         return Ok(ExtractOutcome::WrongPassword { encrypted: true });
@@ -727,6 +961,7 @@ fn extract_rar_volumes(
                     }
                     parsed_vols.push(info);
                 }
+                Err(NzbError::Cancelled) => return Err(NzbError::Cancelled),
                 Err(e) => return Ok(ExtractOutcome::Corrupt(e.to_string())),
             }
         }
@@ -738,7 +973,9 @@ fn extract_rar_volumes(
     let mut expected_continuation = false;
 
     for info in &parsed_vols {
+        check_cancelled(cancel)?;
         for ch in &info.chunks {
+            check_cancelled(cancel)?;
             if !file_entries.contains_key(&ch.filename) {
                 if ch.split_before {
                     return Ok(ExtractOutcome::Corrupt(format!(
@@ -806,11 +1043,18 @@ fn extract_rar_volumes(
     }
 
     for pw_opt in try_pws {
+        check_cancelled(cancel)?;
         let mut all_ok = true;
         let mut extracted: Vec<PathBuf> = Vec::new();
         let mut dec_state = RarArchiveDecoderState::new();
 
         for fname in &file_order {
+            if is_cancelled(cancel) {
+                for p in extracted.drain(..) {
+                    let _ = std::fs::remove_file(p);
+                }
+                return Err(NzbError::Cancelled);
+            }
             let entry = &file_entries[fname];
             let target = safe_join_extract_path(dest_dir, fname, flat)?;
             let spec = RarFileStreamSpec {
@@ -829,15 +1073,22 @@ fn extract_rar_volumes(
                 confirmed_rar350_mode,
             };
 
-            match decode_rar_file_to_file(
+            match decode_rar_file_to_file_cancellable(
                 &entry.slices,
                 &spec,
                 pw_opt.map(|p| p.value.as_str()),
                 &target,
                 &mut dec_state,
+                cancel,
             ) {
                 Ok(()) => {
                     extracted.push(target);
+                }
+                Err(RarDecodeFailure::Cancelled) => {
+                    for p in extracted.drain(..) {
+                        let _ = std::fs::remove_file(p);
+                    }
+                    return Err(NzbError::Cancelled);
                 }
                 Err(RarDecodeFailure::WrongPassword) => {
                     for p in extracted.drain(..) {
@@ -1765,5 +2016,276 @@ mod tests {
         assert!(rep.encrypted);
         assert_eq!(rep.used_password_source.as_deref(), Some("nzb_meta"));
         assert_eq!(std::fs::read(&rep.extracted_files[0]).unwrap(), payload);
+    }
+
+    #[test]
+    fn test_extract_zip_cancellable() {
+        let dir = tempdir().unwrap();
+        let zip_path = dir.path().join("sample.zip");
+        let payload = b"cancellable zip archive payload ".repeat(128);
+        {
+            let f = File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zw.start_file("hello.txt", opts).unwrap();
+            zw.write_all(&payload).unwrap();
+            zw.finish().unwrap();
+        }
+
+        // Cancelled flag set -> returns Err(NzbError::Cancelled) immediately
+        let cancel_true = AtomicBool::new(true);
+        let out_cancelled = dir.path().join("out_cancelled");
+        let res = extract_archive_set_cancellable(
+            &zip_path,
+            std::slice::from_ref(&zip_path),
+            &out_cancelled,
+            false,
+            &[],
+            Some(&cancel_true),
+        );
+        assert!(
+            matches!(res, Err(NzbError::Cancelled)),
+            "expected Err(NzbError::Cancelled), got {res:?}"
+        );
+
+        // Cancelled flag false -> extracts normally
+        let cancel_false = AtomicBool::new(false);
+        let out_ok = dir.path().join("out_ok");
+        match extract_archive_set_cancellable(
+            &zip_path,
+            std::slice::from_ref(&zip_path),
+            &out_ok,
+            false,
+            &[],
+            Some(&cancel_false),
+        )
+        .unwrap()
+        {
+            ExtractOutcome::Success(r) => {
+                assert_eq!(r.format, ArchiveFormat::Zip);
+                assert_eq!(r.extracted_files.len(), 1);
+                assert_eq!(std::fs::read(&r.extracted_files[0]).unwrap(), payload);
+            }
+            other => panic!("expected Success, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_extract_rar_cancellable() {
+        let dir = tempdir().unwrap();
+        let payload = b"cancellable rar4 and rar5 archive payload data! ".repeat(256);
+
+        // 1. RAR4 encrypted compressed multi-volume
+        let r4_vols = create_rar4_volumes_real(
+            &[("r4_item.bin", &payload)],
+            &dir.path().join("r4"),
+            &["set4.part1.rar".into(), "set4.part2.rar".into()],
+            true,
+            Some("Rar4CancelPass"),
+        )
+        .unwrap();
+        let r4_pws = vec![PasswordCandidate {
+            source: "manual".into(),
+            value: "Rar4CancelPass".into(),
+        }];
+
+        let cancel_true = AtomicBool::new(true);
+        let res_r4_cancel = extract_archive_set_cancellable(
+            &r4_vols[0],
+            &r4_vols,
+            &dir.path().join("out_r4_cancel"),
+            false,
+            &r4_pws,
+            Some(&cancel_true),
+        );
+        assert!(
+            matches!(res_r4_cancel, Err(NzbError::Cancelled)),
+            "expected RAR4 Err(NzbError::Cancelled), got {res_r4_cancel:?}"
+        );
+
+        let cancel_false = AtomicBool::new(false);
+        match extract_archive_set_cancellable(
+            &r4_vols[0],
+            &r4_vols,
+            &dir.path().join("out_r4_ok"),
+            false,
+            &r4_pws,
+            Some(&cancel_false),
+        )
+        .unwrap()
+        {
+            ExtractOutcome::Success(r) => {
+                assert_eq!(r.format, ArchiveFormat::Rar4);
+                assert_eq!(std::fs::read(&r.extracted_files[0]).unwrap(), payload);
+            }
+            other => panic!("expected RAR4 Success, got {other:?}"),
+        }
+
+        // 2. RAR5 encrypted compressed multi-volume
+        let r5_vols = create_rar5_volumes(
+            &[("r5_item.bin", &payload)],
+            &dir.path().join("r5"),
+            &["set5.part1.rar".into(), "set5.part2.rar".into()],
+            true,
+            Some("Rar5CancelPass"),
+        )
+        .unwrap();
+        let r5_pws = vec![PasswordCandidate {
+            source: "manual".into(),
+            value: "Rar5CancelPass".into(),
+        }];
+
+        let res_r5_cancel = extract_archive_set_cancellable(
+            &r5_vols[0],
+            &r5_vols,
+            &dir.path().join("out_r5_cancel"),
+            false,
+            &r5_pws,
+            Some(&cancel_true),
+        );
+        assert!(
+            matches!(res_r5_cancel, Err(NzbError::Cancelled)),
+            "expected RAR5 Err(NzbError::Cancelled), got {res_r5_cancel:?}"
+        );
+
+        match extract_archive_set_cancellable(
+            &r5_vols[0],
+            &r5_vols,
+            &dir.path().join("out_r5_ok"),
+            false,
+            &r5_pws,
+            Some(&cancel_false),
+        )
+        .unwrap()
+        {
+            ExtractOutcome::Success(r) => {
+                assert_eq!(r.format, ArchiveFormat::Rar5);
+                assert_eq!(std::fs::read(&r.extracted_files[0]).unwrap(), payload);
+            }
+            other => panic!("expected RAR5 Success, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_extract_tar_and_midstream_cancellation() {
+        let dir = tempdir().unwrap();
+        let tar_path = dir.path().join("sample.tar");
+        let payload = b"cancellable tar payload data ".repeat(100);
+        {
+            let mut builder = tar::Builder::new(File::create(&tar_path).unwrap());
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_size(payload.len() as u64);
+            hdr.set_mode(0o644);
+            hdr.set_cksum();
+            builder
+                .append_data(&mut hdr, "file.txt", &payload[..])
+                .unwrap();
+            builder.finish().unwrap();
+        }
+
+        let cancel_true = AtomicBool::new(true);
+        let res = extract_archive_set_cancellable(
+            &tar_path,
+            std::slice::from_ref(&tar_path),
+            &dir.path().join("tar_cancel"),
+            false,
+            &[],
+            Some(&cancel_true),
+        );
+        assert!(matches!(res, Err(NzbError::Cancelled)));
+
+        let cancel_false = AtomicBool::new(false);
+        match extract_archive_set_cancellable(
+            &tar_path,
+            std::slice::from_ref(&tar_path),
+            &dir.path().join("tar_ok"),
+            false,
+            &[],
+            Some(&cancel_false),
+        )
+        .unwrap()
+        {
+            ExtractOutcome::Success(r) => {
+                assert_eq!(r.format, ArchiveFormat::Tar);
+                assert_eq!(std::fs::read(&r.extracted_files[0]).unwrap(), payload);
+            }
+            other => panic!("expected TAR Success, got {other:?}"),
+        }
+
+        // Verify mid-stream abort via copy_cancellable + CancellableWriter
+        struct FlipAfterOneRead<'a> {
+            cancel: &'a AtomicBool,
+            reads: usize,
+        }
+        impl Read for FlipAfterOneRead<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.reads += 1;
+                if self.reads == 1 {
+                    buf[..16].fill(0xAB);
+                    self.cancel.store(true, Ordering::Relaxed);
+                    Ok(16)
+                } else {
+                    buf[..16].fill(0xCD);
+                    Ok(16)
+                }
+            }
+        }
+
+        let mid_cancel = AtomicBool::new(false);
+        let mut src = FlipAfterOneRead {
+            cancel: &mid_cancel,
+            reads: 0,
+        };
+        let mut sink = CancellableWriter::new(Vec::new(), Some(&mid_cancel));
+        let mut buf = [0u8; 32];
+        let err = copy_cancellable(&mut src, &mut sink, &mut buf, Some(&mid_cancel)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::Other);
+        assert!(sink.inner.is_empty());
+    }
+
+    #[test]
+    fn test_extract_7z_cancellable() {
+        let dir = tempdir().unwrap();
+        let src_dir = dir.path().join("src_7z");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let payload = b"cancellable 7z payload content ".repeat(128);
+        std::fs::write(src_dir.join("doc.txt"), &payload).unwrap();
+
+        let sz_path = dir.path().join("sample.7z");
+        sevenz_rust::compress_to_path(&src_dir, &sz_path).unwrap();
+
+        let cancel_true = AtomicBool::new(true);
+        let res = extract_archive_set_cancellable(
+            &sz_path,
+            std::slice::from_ref(&sz_path),
+            &dir.path().join("out_7z_cancel"),
+            false,
+            &[],
+            Some(&cancel_true),
+        );
+        assert!(
+            matches!(res, Err(NzbError::Cancelled)),
+            "expected 7z Err(NzbError::Cancelled), got {res:?}"
+        );
+
+        let cancel_false = AtomicBool::new(false);
+        match extract_archive_set_cancellable(
+            &sz_path,
+            std::slice::from_ref(&sz_path),
+            &dir.path().join("out_7z_ok"),
+            false,
+            &[],
+            Some(&cancel_false),
+        )
+        .unwrap()
+        {
+            ExtractOutcome::Success(r) => {
+                assert_eq!(r.format, ArchiveFormat::SevenZ);
+                assert_eq!(r.extracted_files.len(), 1);
+                assert_eq!(std::fs::read(&r.extracted_files[0]).unwrap(), payload);
+            }
+            other => panic!("expected 7z Success, got {other:?}"),
+        }
     }
 }
