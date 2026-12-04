@@ -166,7 +166,7 @@ pub fn authorize_file_upload(
     params: &HashMap<String, String>,
     headers: &HeaderMap,
     client: &ClientAccess,
-) -> Result<(), (StatusCode, &'static str)> {
+) -> Result<KeyScope, (StatusCode, &'static str)> {
     let mode = params
         .get("mode")
         .map(|s| s.to_ascii_lowercase())
@@ -179,6 +179,7 @@ pub fn authorize_file_upload(
     let provided = extract_provided_key(params, headers);
     let scope = evaluate_key(cfg, provided);
     authorize_api_call(cfg, effective_mode, scope, client)
+        .map(|()| scope)
         .map_err(|msg| (auth_failure_status(scope), msg))
 }
 
@@ -367,7 +368,7 @@ mod tests {
         );
         assert_eq!(
             authorize_file_upload(&cfg, &empty_params, &good_headers, &local),
-            Ok(())
+            Ok(KeyScope::NzbKey)
         );
 
         // nzb_key cannot upload to non-add modes like retry -> 403 Forbidden.

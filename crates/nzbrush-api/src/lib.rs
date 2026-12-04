@@ -4,8 +4,9 @@ pub mod handlers;
 pub mod ui;
 
 use crate::handlers::{
-    api_get_handler, api_post_handler, MAX_CONCURRENT_UPLOADS, MAX_CONCURRENT_UPLOAD_STREAMS,
-    UPLOAD_CHUNK_IDLE_TIMEOUT, UPLOAD_PERMIT_WAIT_TIMEOUT, UPLOAD_TOTAL_TIMEOUT,
+    api_get_handler, api_post_handler, MAX_CONCURRENT_NZB_UPLOAD_STREAMS, MAX_CONCURRENT_UPLOADS,
+    MAX_CONCURRENT_UPLOAD_STREAMS, UPLOAD_CHUNK_IDLE_TIMEOUT, UPLOAD_MIN_RATE_BYTES,
+    UPLOAD_MIN_RATE_WINDOW, UPLOAD_PERMIT_WAIT_TIMEOUT, UPLOAD_TOTAL_TIMEOUT,
 };
 use crate::ui::{normalize_url_base, ui_index_handler};
 use axum::extract::{DefaultBodyLimit, FromRef};
@@ -25,9 +26,12 @@ pub struct ApiState {
     pub engine: Arc<NzbEngine>,
     pub upload_semaphore: Arc<Semaphore>,
     pub upload_stream_semaphore: Arc<Semaphore>,
+    pub nzb_upload_stream_semaphore: Arc<Semaphore>,
     pub upload_chunk_idle_timeout: Duration,
     pub upload_total_timeout: Duration,
     pub upload_permit_wait_timeout: Duration,
+    pub upload_min_rate_window: Duration,
+    pub upload_min_rate_bytes: usize,
 }
 
 impl ApiState {
@@ -36,9 +40,14 @@ impl ApiState {
             engine,
             upload_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_UPLOADS)),
             upload_stream_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_UPLOAD_STREAMS)),
+            nzb_upload_stream_semaphore: Arc::new(Semaphore::new(
+                MAX_CONCURRENT_NZB_UPLOAD_STREAMS,
+            )),
             upload_chunk_idle_timeout: UPLOAD_CHUNK_IDLE_TIMEOUT,
             upload_total_timeout: UPLOAD_TOTAL_TIMEOUT,
             upload_permit_wait_timeout: UPLOAD_PERMIT_WAIT_TIMEOUT,
+            upload_min_rate_window: UPLOAD_MIN_RATE_WINDOW,
+            upload_min_rate_bytes: UPLOAD_MIN_RATE_BYTES,
         }
     }
 }

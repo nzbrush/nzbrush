@@ -1,6 +1,6 @@
 use crate::auth::{
     auth_failure_status, authorize_api_call, authorize_file_upload, evaluate_key,
-    extract_provided_key, resolve_client_access, validate_early_request_auth,
+    extract_provided_key, resolve_client_access, validate_early_request_auth, KeyScope,
 };
 use crate::format::format_api_response;
 use crate::{ApiState, MAX_FORM_TEXT_BYTES, MAX_UPLOAD_FILE_BYTES};
@@ -27,14 +27,25 @@ pub const API_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Maximum number of concurrent uploads allowed in the in-memory materialization and parse phase.
 pub const MAX_CONCURRENT_UPLOADS: usize = 2;
 
-/// Maximum number of concurrent multipart file upload streams accepted in flight.
-pub const MAX_CONCURRENT_UPLOAD_STREAMS: usize = 32;
+/// Maximum number of concurrent full-API-key / UI multipart file upload streams in flight.
+pub const MAX_CONCURRENT_UPLOAD_STREAMS: usize = 24;
+
+/// Maximum number of concurrent NZB-key multipart file upload streams in flight.
+/// Isolated from `MAX_CONCURRENT_UPLOAD_STREAMS` so low-privilege NZB-key callers cannot starve
+/// full API key or UI uploads.
+pub const MAX_CONCURRENT_NZB_UPLOAD_STREAMS: usize = 8;
 
 /// Maximum idle duration allowed between consecutive chunks or fields while streaming a POST body.
 pub const UPLOAD_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Maximum total wall-clock duration allowed to stream a single multipart upload body.
-pub const UPLOAD_TOTAL_TIMEOUT: Duration = Duration::from_secs(600);
+/// Window over which minimum upload throughput is enforced while streaming a multipart body.
+pub const UPLOAD_MIN_RATE_WINDOW: Duration = Duration::from_secs(30);
+
+/// Minimum number of bytes that must arrive during each `UPLOAD_MIN_RATE_WINDOW` (64 KiB / 30s).
+pub const UPLOAD_MIN_RATE_BYTES: usize = 64 * 1024;
+
+/// Maximum total wall-clock duration allowed to stream a single multipart upload body (30 min).
+pub const UPLOAD_TOTAL_TIMEOUT: Duration = Duration::from_secs(1800);
 
 /// Maximum time an upload waits in queue for a streaming or parse concurrency permit before 503.
 pub const UPLOAD_PERMIT_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -234,15 +245,79 @@ async fn acquire_upload_permit(
     }
 }
 
-fn next_read_timeout(
-    chunk_idle_timeout: Duration,
-    deadline: tokio::time::Instant,
-) -> Option<Duration> {
-    let remaining = deadline.checked_duration_since(tokio::time::Instant::now())?;
-    if remaining.is_zero() {
-        return None;
+struct UploadRateTracker {
+    window: Duration,
+    min_bytes: usize,
+    window_start: tokio::time::Instant,
+    window_bytes: usize,
+}
+
+impl UploadRateTracker {
+    fn new(window: Duration, min_bytes: usize, now: tokio::time::Instant) -> Self {
+        Self {
+            window,
+            min_bytes,
+            window_start: now,
+            window_bytes: 0,
+        }
     }
-    Some(chunk_idle_timeout.min(remaining))
+
+    fn reset(&mut self, now: tokio::time::Instant) {
+        self.window_start = now;
+        self.window_bytes = 0;
+    }
+
+    fn record_bytes(&mut self, bytes: usize, now: tokio::time::Instant) -> bool {
+        if !self.window.is_zero() && self.min_bytes > 0 {
+            let window_end = self.window_start + self.window;
+            if now >= window_end {
+                if self.window_bytes < self.min_bytes {
+                    return false;
+                }
+                self.window_start = window_end;
+                self.window_bytes = 0;
+                if now >= self.window_start + self.window {
+                    return false;
+                }
+            }
+        }
+        self.window_bytes = self.window_bytes.saturating_add(bytes);
+        true
+    }
+
+    fn next_read_timeout(
+        &mut self,
+        chunk_idle_timeout: Duration,
+        deadline: tokio::time::Instant,
+    ) -> Option<Duration> {
+        let now = tokio::time::Instant::now();
+        let remaining = deadline.checked_duration_since(now)?;
+        if remaining.is_zero() {
+            return None;
+        }
+        let mut wait = chunk_idle_timeout.min(remaining);
+        if !self.window.is_zero() && self.min_bytes > 0 {
+            let window_end = self.window_start + self.window;
+            if now >= window_end {
+                if self.window_bytes < self.min_bytes {
+                    return None;
+                }
+                self.window_start = window_end;
+                self.window_bytes = 0;
+                if now >= self.window_start + self.window {
+                    return None;
+                }
+            }
+            if self.window_bytes < self.min_bytes {
+                let rate_remaining = (self.window_start + self.window).checked_duration_since(now)?;
+                if rate_remaining.is_zero() {
+                    return None;
+                }
+                wait = wait.min(rate_remaining);
+            }
+        }
+        Some(wait)
+    }
 }
 
 fn has_nonempty_apikey(params: &HashMap<String, String>) -> bool {
@@ -428,16 +503,19 @@ fn too_many_uploads_response(params: &HashMap<String, String>) -> Response {
 ///
 /// 1. `multipart/form-data` (case-insensitive): validates query/`X-Api-Key` credentials before
 ///    consuming the body, enforces a 30s per-chunk/per-field idle read timeout
-///    (`UPLOAD_CHUNK_IDLE_TIMEOUT`) and 600s total upload timeout (`UPLOAD_TOTAL_TIMEOUT`,
-///    returning HTTP 408 on expiration), streams non-file form fields up to `MAX_FORM_TEXT_BYTES`
-///    (64 KiB cumulative) with form parameters overriding query parameters (except a non-empty
-///    query `apikey`), re-validates authorization before reading any file field (`name`,
-///    `nzbfile`, or any field with a filename), bounds concurrent in-flight streams via
-///    `MAX_CONCURRENT_UPLOAD_STREAMS` (32), streams file bytes up to `MAX_UPLOAD_FILE_BYTES`
-///    (256 MiB) keeping payloads `<= 2 MiB` in memory and spilling larger files to temporary
-///    files inside `<admin_dir>/upload_tmp`, and acquires a queued parse-phase concurrency permit
-///    (`MAX_CONCURRENT_UPLOADS` = 2, waiting up to 60s before returning HTTP 503) only after
-///    streaming finishes and right before materialization and dispatch.
+///    (`UPLOAD_CHUNK_IDLE_TIMEOUT`), a minimum sustained transfer rate of 64 KiB per 30s window
+///    (`UPLOAD_MIN_RATE_BYTES` / `UPLOAD_MIN_RATE_WINDOW`), and an 1800s total upload timeout
+///    (`UPLOAD_TOTAL_TIMEOUT`, returning HTTP 408 on expiration), streams non-file form fields up
+///    to `MAX_FORM_TEXT_BYTES` (64 KiB cumulative) with form parameters overriding query
+///    parameters (except a non-empty query `apikey`), re-validates authorization before reading
+///    any file field (`name`, `nzbfile`, or any field with a filename), bounds concurrent
+///    in-flight streams via privilege-isolated pools (`MAX_CONCURRENT_UPLOAD_STREAMS` = 24 for
+///    full API key / UI and `MAX_CONCURRENT_NZB_UPLOAD_STREAMS` = 8 for NZB key), streams file
+///    bytes up to `MAX_UPLOAD_FILE_BYTES` (256 MiB) keeping payloads `<= 2 MiB` in memory and
+///    spilling larger files to temporary files inside `<admin_dir>/upload_tmp`, and acquires a
+///    queued parse-phase concurrency permit (`MAX_CONCURRENT_UPLOADS` = 2, waiting up to 60s
+///    before returning HTTP 503) only after streaming finishes and right before materialization
+///    and dispatch.
 /// 2. `application/x-www-form-urlencoded` (case-insensitive): validates any query/`X-Api-Key`
 ///    credentials early, reads the body up to `MAX_FORM_TEXT_BYTES` (64 KiB) within
 ///    `UPLOAD_CHUNK_IDLE_TIMEOUT` (30s, returning HTTP 408 on timeout), parses form parameters
@@ -471,7 +549,13 @@ pub async fn api_post_handler(
 
         let query_has_apikey = has_nonempty_apikey(&params);
         let upload_tmp_dir = cfg.admin_dir.join("upload_tmp");
-        let upload_deadline = tokio::time::Instant::now() + state.upload_total_timeout;
+        let upload_start = tokio::time::Instant::now();
+        let upload_deadline = upload_start + state.upload_total_timeout;
+        let mut rate_tracker = UploadRateTracker::new(
+            state.upload_min_rate_window,
+            state.upload_min_rate_bytes,
+            upload_start,
+        );
 
         let mut multipart = match Multipart::from_request(req, &state).await {
             Ok(mp) => mp,
@@ -483,7 +567,8 @@ pub async fn api_post_handler(
         let mut text_bytes_total: usize = 0;
 
         loop {
-            let Some(wait) = next_read_timeout(state.upload_chunk_idle_timeout, upload_deadline)
+            let Some(wait) = rate_tracker
+                .next_read_timeout(state.upload_chunk_idle_timeout, upload_deadline)
             else {
                 drop(streamed_file);
                 return upload_timeout_response(&params);
@@ -508,19 +593,23 @@ pub async fn api_post_handler(
                         .unwrap_or(false));
 
             if is_file_field {
-                if let Err((code, msg)) = authorize_file_upload(&cfg, &params, &headers, &client) {
-                    return auth_error_response(&params, code, msg);
-                }
+                let key_scope = match authorize_file_upload(&cfg, &params, &headers, &client) {
+                    Ok(scope) => scope,
+                    Err((code, msg)) => return auth_error_response(&params, code, msg),
+                };
                 authenticated = true;
 
                 if _stream_permit.is_none() {
-                    match acquire_upload_permit(
-                        &state.upload_stream_semaphore,
-                        state.upload_permit_wait_timeout,
-                    )
-                    .await
+                    let stream_sem = match key_scope {
+                        KeyScope::NzbKey => &state.nzb_upload_stream_semaphore,
+                        _ => &state.upload_stream_semaphore,
+                    };
+                    match acquire_upload_permit(stream_sem, state.upload_permit_wait_timeout).await
                     {
-                        Ok(permit) => _stream_permit = Some(permit),
+                        Ok(permit) => {
+                            _stream_permit = Some(permit);
+                            rate_tracker.reset(tokio::time::Instant::now());
+                        }
                         Err(()) => {
                             drop(streamed_file);
                             return too_many_uploads_response(&params);
@@ -530,8 +619,8 @@ pub async fn api_post_handler(
 
                 let mut streamed: Option<StreamedUpload> = None;
                 loop {
-                    let Some(wait) =
-                        next_read_timeout(state.upload_chunk_idle_timeout, upload_deadline)
+                    let Some(wait) = rate_tracker
+                        .next_read_timeout(state.upload_chunk_idle_timeout, upload_deadline)
                     else {
                         drop(streamed);
                         drop(streamed_file);
@@ -546,6 +635,12 @@ pub async fn api_post_handler(
                         Ok(Ok(Some(chunk))) => {
                             if chunk.is_empty() {
                                 continue;
+                            }
+                            if !rate_tracker.record_bytes(chunk.len(), tokio::time::Instant::now())
+                            {
+                                drop(streamed);
+                                drop(streamed_file);
+                                return upload_timeout_response(&params);
                             }
                             let target = streamed.get_or_insert_with(|| {
                                 streamed_file = None;
@@ -582,8 +677,8 @@ pub async fn api_post_handler(
             } else {
                 let mut text_buf = Vec::new();
                 loop {
-                    let Some(wait) =
-                        next_read_timeout(state.upload_chunk_idle_timeout, upload_deadline)
+                    let Some(wait) = rate_tracker
+                        .next_read_timeout(state.upload_chunk_idle_timeout, upload_deadline)
                     else {
                         drop(streamed_file);
                         return upload_timeout_response(&params);
@@ -594,6 +689,13 @@ pub async fn api_post_handler(
                             return upload_timeout_response(&params);
                         }
                         Ok(Ok(Some(chunk))) => {
+                            if !chunk.is_empty()
+                                && !rate_tracker
+                                    .record_bytes(chunk.len(), tokio::time::Instant::now())
+                            {
+                                drop(streamed_file);
+                                return upload_timeout_response(&params);
+                            }
                             text_bytes_total = match text_bytes_total.checked_add(chunk.len()) {
                                 Some(n) if n <= MAX_FORM_TEXT_BYTES => n,
                                 _ => {
@@ -5338,6 +5440,7 @@ mod tests {
         let cfg_path = tmp.path().join("nzbrush.toml");
         let mut cfg = Config::with_base_dir(tmp.path().join("data"));
         cfg.api_key = "test-api-key".into();
+        cfg.nzb_key = "test-nzb-key".into();
         cfg.servers = vec![ServerConfig {
             name: "sim1".into(),
             display_name: "sim1".into(),
@@ -5717,5 +5820,166 @@ mod tests {
             !spilled_path.exists(),
             "spilled temp file must be deleted on drop"
         );
+    }
+
+    #[tokio::test]
+    async fn test_nzb_key_stream_pool_cannot_starve_full_api_key_uploads() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        let (_tmp, state, base, handle) = setup_test_api_with_custom_state(|s| {
+            s.nzb_upload_stream_semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
+            s.upload_chunk_idle_timeout = std::time::Duration::from_millis(500);
+            s.upload_min_rate_window = std::time::Duration::from_millis(400);
+            s.upload_min_rate_bytes = 64 * 1024;
+            s.upload_total_timeout = std::time::Duration::from_secs(5);
+        })
+        .await;
+        state.engine.pause_global(None).await;
+        let host_port = base
+            .strip_prefix("http://")
+            .unwrap()
+            .split('/')
+            .next()
+            .unwrap()
+            .to_string();
+
+        // Saturate the dedicated NZB-key stream pool (2 permits) with 4 slow NZB-key uploads.
+        let mut nzb_tasks = Vec::new();
+        for idx in 0..4 {
+            let hp = host_port.clone();
+            nzb_tasks.push(tokio::spawn(async move {
+                let mut stream = TcpStream::connect(&hp).await.unwrap();
+                let req = format!(
+                    "POST /api?mode=addfile&apikey=test-nzb-key HTTP/1.1\r\n\
+                     Host: {hp}\r\n\
+                     Content-Type: multipart/form-data; boundary=dripbound\r\n\
+                     Content-Length: 1048576\r\n\
+                     Connection: close\r\n\r\n\
+                     --dripbound\r\n\
+                     Content-Disposition: form-data; name=\"name\"; filename=\"drip_{idx}.nzb\"\r\n\
+                     Content-Type: application/octet-stream\r\n\r\n\
+                     <nzb>"
+                );
+                stream.write_all(req.as_bytes()).await.unwrap();
+                stream.flush().await.unwrap();
+                let mut raw = Vec::new();
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    stream.read_to_end(&mut raw),
+                )
+                .await;
+                String::from_utf8_lossy(&raw).into_owned()
+            }));
+        }
+
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        assert_eq!(
+            state.nzb_upload_stream_semaphore.available_permits(),
+            0,
+            "NZB-key stream pool should be fully saturated by the 4 slow NZB-key uploads"
+        );
+        assert_eq!(
+            state.upload_stream_semaphore.available_permits(),
+            super::MAX_CONCURRENT_UPLOAD_STREAMS,
+            "full API key stream pool must remain completely untouched by NZB-key uploads"
+        );
+
+        // A full API key upload must succeed immediately using its own isolated stream pool.
+        let client = reqwest::Client::new();
+        let form = multipart::Form::new().part(
+            "name",
+            multipart::Part::bytes(sample_nzb().into_bytes()).file_name("full_key.nzb"),
+        );
+        let resp = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            client
+                .post(format!("{base}?mode=addfile&apikey=test-api-key"))
+                .multipart(form)
+                .send(),
+        )
+        .await
+        .expect("full API key upload must not wait on NZB-key stream pool")
+        .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["status"], true);
+
+        for task in nzb_tasks {
+            let _ = task.await;
+        }
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_slow_drip_upload_below_min_rate_returns_408() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        let (_tmp, state, base, handle) = setup_test_api_with_custom_state(|s| {
+            // Chunk idle timeout is longer than the rate window so ONLY the minimum rate check
+            // can terminate a client dripping small chunks every 80ms.
+            s.upload_chunk_idle_timeout = std::time::Duration::from_secs(2);
+            s.upload_min_rate_window = std::time::Duration::from_millis(300);
+            s.upload_min_rate_bytes = 64 * 1024;
+            s.upload_total_timeout = std::time::Duration::from_secs(10);
+        })
+        .await;
+        state.engine.pause_global(None).await;
+        let host_port = base
+            .strip_prefix("http://")
+            .unwrap()
+            .split('/')
+            .next()
+            .unwrap()
+            .to_string();
+
+        let mut stream = TcpStream::connect(&host_port).await.unwrap();
+        let req = format!(
+            "POST /api?mode=addfile&apikey=test-nzb-key HTTP/1.1\r\n\
+             Host: {host_port}\r\n\
+             Content-Type: multipart/form-data; boundary=slowdrip\r\n\
+             Content-Length: 1048576\r\n\
+             Connection: close\r\n\r\n\
+             --slowdrip\r\n\
+             Content-Disposition: form-data; name=\"name\"; filename=\"drip.nzb\"\r\n\
+             Content-Type: application/octet-stream\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+
+        let (mut reader, mut writer) = stream.into_split();
+        let dripper = tokio::spawn(async move {
+            let chunk = vec![b'A'; 512];
+            for _ in 0..20 {
+                if writer.write_all(&chunk).await.is_err() {
+                    break;
+                }
+                let _ = writer.flush().await;
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            }
+        });
+
+        let mut raw_resp = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            reader.read_to_end(&mut raw_resp),
+        )
+        .await
+        .expect("slow-drip upload below min rate must time out promptly")
+        .unwrap();
+        dripper.abort();
+
+        let resp_text = String::from_utf8_lossy(&raw_resp);
+        assert!(
+            resp_text.starts_with("HTTP/1.1 408"),
+            "expected HTTP 408 for slow-drip upload, got: {resp_text}"
+        );
+        let (_, json_body) = resp_text.split_once("\r\n\r\n").unwrap();
+        let parsed: Value = serde_json::from_str(json_body).unwrap();
+        assert_eq!(parsed["status"], false);
+        assert_eq!(parsed["error"], "Upload timed out");
+
+        handle.abort();
     }
 }
