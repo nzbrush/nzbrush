@@ -31,12 +31,12 @@ use nzbrush_core::nzb::{
 };
 use nzbrush_core::par2::{
     compute_par2_range_crc_fragments, load_par2_files, verify_par2_range_fast, Par2FileSpec,
-    Par2SliceCrcFragment, StreamingPar2Verifier,
+    Par2SliceCrcFragment, StreamingPar2Snapshot, StreamingPar2Verifier,
 };
 use nzbrush_core::schedule::{due_schedules_at, startup_effective_actions};
 use nzbrush_core::state::{
-    HistoryRecord, JobFileRecord, JobRecord, JobSegmentRecord, JobSource, JobStatus,
-    QueueRepairReport, RssItemRecord, SegmentState, StageLogEntry, StateStore,
+    CleanRestartFileRecord, HistoryRecord, JobFileRecord, JobRecord, JobSegmentRecord, JobSource,
+    JobStatus, QueueRepairReport, RssItemRecord, SegmentState, StageLogEntry, StateStore,
 };
 use nzbrush_core::storage::{FileAssembler, ResourceLimiter};
 use nzbrush_core::yenc::{decode_yenc, YencFrame};
@@ -114,6 +114,7 @@ struct PendingPostProcData {
 
 /// In-process snapshot of a cleanly flushed partial file for zero-reread pause/resume.
 struct CleanFileResumeState {
+    filename: String,
     assembler: Option<FileAssembler>,
     ranges: Vec<(u64, u64)>,
     verified_segment_count: usize,
@@ -125,6 +126,55 @@ struct CleanFileResumeState {
     declared_crc32: Option<u32>,
     direct_write: bool,
     cache_limit_bytes: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DiskFileSignature {
+    file_len: u64,
+    mtime_sec: Option<i64>,
+    mtime_nsec: Option<u32>,
+    dev: Option<i64>,
+    ino: Option<i64>,
+}
+
+fn system_time_to_unix_parts(st: Option<SystemTime>) -> (Option<i64>, Option<u32>) {
+    let Some(t) = st else {
+        return (None, None);
+    };
+    match t.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => (Some(d.as_secs() as i64), Some(d.subsec_nanos())),
+        Err(_) => (None, None),
+    }
+}
+
+fn capture_disk_file_signature(path: &Path) -> Option<DiskFileSignature> {
+    let meta = std::fs::metadata(path).ok()?;
+    let (mtime_sec, mtime_nsec) = system_time_to_unix_parts(meta.modified().ok());
+    #[cfg(unix)]
+    let (dev, ino) = {
+        use std::os::unix::fs::MetadataExt;
+        (Some(meta.dev() as i64), Some(meta.ino() as i64))
+    };
+    #[cfg(not(unix))]
+    let (dev, ino) = (None, None);
+    Some(DiskFileSignature {
+        file_len: meta.len(),
+        mtime_sec,
+        mtime_nsec,
+        dev,
+        ino,
+    })
+}
+
+fn disk_signature_matches(path: &Path, rec: &CleanRestartFileRecord) -> bool {
+    let Some(sig) = capture_disk_file_signature(path) else {
+        return false;
+    };
+    sig.file_len == rec.file_len
+        && sig.mtime_sec == rec.mtime_sec
+        && sig.mtime_nsec == rec.mtime_nsec
+        && sig.dev == rec.dev
+        && sig.ino == rec.ino
 }
 
 /// Active streaming download control entry registered on `NzbEngine` so pause/cancel/shutdown
@@ -339,6 +389,133 @@ impl NzbEngine {
             .lock()
             .retain(|(id, _), _| id != nzo_id);
         self.clean_par2_cache.lock().remove(nzo_id);
+        let _ = self.store.clear_clean_restart_state(nzo_id);
+    }
+
+    fn persist_clean_restart_checkpoint(
+        &self,
+        job: &JobRecord,
+        cfg: &Config,
+        active_files: &mut HashMap<usize, ActiveFileState>,
+        mut leftover_clean_files: HashMap<usize, CleanRestartFileRecord>,
+        streaming_par2: &mut StreamingPar2Verifier,
+    ) {
+        let nzo_id = &job.nzo_id;
+        let work_dir = &job.work_dir;
+        let mut records_by_idx: HashMap<usize, CleanRestartFileRecord> = HashMap::new();
+
+        // 1. Flush and close every active partial file, capturing exact post-flush disk signatures.
+        let keys: Vec<usize> = active_files.keys().copied().collect();
+        for file_idx in keys {
+            if let Some(mut af) = active_files.remove(&file_idx) {
+                leftover_clean_files.remove(&file_idx);
+                let flush_ok =
+                    af.assembler.flush_all().is_ok() && af.assembler.cached_bytes() == 0;
+                af.assembler.close_open_file();
+                if !flush_ok {
+                    streaming_par2.clear_file_state(&af.file.filename);
+                    continue;
+                }
+                if af.verified_segment_count == 0
+                    || af.assembler.written_ranges().covered_bytes() == 0
+                {
+                    continue;
+                }
+                let Some(sig) = capture_disk_file_signature(&af.fpath) else {
+                    streaming_par2.clear_file_state(&af.file.filename);
+                    continue;
+                };
+                let ranges: Vec<(u64, u64)> = af
+                    .assembler
+                    .written_ranges()
+                    .intervals()
+                    .into_iter()
+                    .map(|r| (r.start, r.end - r.start))
+                    .collect();
+                let total_size = af.assembler.total_size().or(af.last_total_size);
+                let declared_crc32 = af
+                    .assembler
+                    .declared_file_crc32()
+                    .or(af.last_declared_crc32);
+                records_by_idx.insert(
+                    file_idx,
+                    CleanRestartFileRecord {
+                        file_index: file_idx,
+                        filename: af.file.filename.clone(),
+                        completed: false,
+                        file_len: sig.file_len,
+                        mtime_sec: sig.mtime_sec,
+                        mtime_nsec: sig.mtime_nsec,
+                        dev: sig.dev,
+                        ino: sig.ino,
+                        verified_segment_count: af.verified_segment_count,
+                        total_size,
+                        declared_crc32,
+                        ranges,
+                    },
+                );
+            }
+        }
+
+        // 2. Preserve any unadmitted clean partial file checkpoints from an earlier clean shutdown.
+        for (file_idx, rec) in leftover_clean_files {
+            if !rec.completed {
+                records_by_idx.entry(file_idx).or_insert(rec);
+            }
+        }
+
+        // 3. Record disk signatures for already-completed data files so restart trusts their
+        //    persisted PAR2 slice conclusions only if untouched on disk.
+        if let Ok(job_files) = self.store.get_job_files(nzo_id) {
+            for f in job_files {
+                if f.deleted || !f.completed || f.is_par2 || f.is_par2_recovery {
+                    continue;
+                }
+                if records_by_idx.contains_key(&f.file_index) {
+                    continue;
+                }
+                let fpath = work_dir.join(&f.filename);
+                if let Some(sig) = capture_disk_file_signature(&fpath) {
+                    records_by_idx.insert(
+                        f.file_index,
+                        CleanRestartFileRecord {
+                            file_index: f.file_index,
+                            filename: f.filename,
+                            completed: true,
+                            file_len: sig.file_len,
+                            mtime_sec: sig.mtime_sec,
+                            mtime_nsec: sig.mtime_nsec,
+                            dev: sig.dev,
+                            ino: sig.ino,
+                            verified_segment_count: 0,
+                            total_size: f.actual_total_size,
+                            declared_crc32: f.declared_crc32,
+                            ranges: Vec::new(),
+                        },
+                    );
+                } else {
+                    streaming_par2.clear_file_state(&f.filename);
+                }
+            }
+        }
+
+        let records: Vec<CleanRestartFileRecord> = records_by_idx.into_values().collect();
+        let snap_json = if cfg.par2_streaming_verify {
+            let snap = streaming_par2.export_snapshot(cfg.par2_full_md5_verify);
+            if snap.is_empty() {
+                None
+            } else {
+                serde_json::to_string(&snap).ok()
+            }
+        } else {
+            None
+        };
+
+        if !records.is_empty() || snap_json.is_some() {
+            let _ = self
+                .store
+                .save_clean_restart_state(nzo_id, &records, snap_json.as_deref());
+        }
     }
 
     fn save_clean_resume_state(
@@ -386,6 +563,7 @@ impl NzbEngine {
                 cache.insert(
                     (nzo_id.to_string(), file_idx),
                     CleanFileResumeState {
+                        filename: af.file.filename.clone(),
                         assembler: keep_assembler,
                         ranges,
                         verified_segment_count: af.verified_segment_count,
@@ -1289,8 +1467,106 @@ impl NzbEngine {
     pub fn request_shutdown(&self) {
         self.shutdown_requested.store(true, Ordering::SeqCst);
         self.stop_all_active_streams();
-        self.clean_resume_cache.lock().clear();
-        self.clean_par2_cache.lock().clear();
+        let paused_files = std::mem::take(&mut *self.clean_resume_cache.lock());
+        let mut paused_par2 = std::mem::take(&mut *self.clean_par2_cache.lock());
+        if !paused_files.is_empty() || !paused_par2.is_empty() {
+            let (par2_streaming_verify, full_md5_verify) = {
+                let cfg = self.config.lock();
+                (cfg.par2_streaming_verify, cfg.par2_full_md5_verify)
+            };
+            let mut per_job: HashMap<String, Vec<(usize, CleanFileResumeState)>> = HashMap::new();
+            for ((nzo_id, file_idx), st) in paused_files {
+                per_job.entry(nzo_id).or_default().push((file_idx, st));
+            }
+            for nzo_id in paused_par2.keys().cloned().collect::<Vec<_>>() {
+                per_job.entry(nzo_id).or_default();
+            }
+            for (nzo_id, entries) in per_job {
+                let Ok(Some(job)) = self.store.get_job(&nzo_id) else {
+                    continue;
+                };
+                let mut sv = paused_par2.remove(&nzo_id).unwrap_or_default();
+                let mut records_by_idx: HashMap<usize, CleanRestartFileRecord> = HashMap::new();
+                for (file_idx, mut st) in entries {
+                    if let Some(mut asm) = st.assembler.take() {
+                        let _ = asm.flush_all();
+                        asm.close_open_file();
+                    }
+                    let fpath = job.work_dir.join(&st.filename);
+                    let Some(sig) = capture_disk_file_signature(&fpath) else {
+                        sv.clear_file_state(&st.filename);
+                        continue;
+                    };
+                    records_by_idx.insert(
+                        file_idx,
+                        CleanRestartFileRecord {
+                            file_index: file_idx,
+                            filename: st.filename,
+                            completed: false,
+                            file_len: sig.file_len,
+                            mtime_sec: sig.mtime_sec,
+                            mtime_nsec: sig.mtime_nsec,
+                            dev: sig.dev,
+                            ino: sig.ino,
+                            verified_segment_count: st.verified_segment_count,
+                            total_size: st.total_size,
+                            declared_crc32: st.declared_crc32,
+                            ranges: st.ranges,
+                        },
+                    );
+                }
+                if let Ok(job_files) = self.store.get_job_files(&nzo_id) {
+                    for f in job_files {
+                        if f.deleted || !f.completed || f.is_par2 || f.is_par2_recovery {
+                            continue;
+                        }
+                        if records_by_idx.contains_key(&f.file_index) {
+                            continue;
+                        }
+                        let fpath = job.work_dir.join(&f.filename);
+                        if let Some(sig) = capture_disk_file_signature(&fpath) {
+                            records_by_idx.insert(
+                                f.file_index,
+                                CleanRestartFileRecord {
+                                    file_index: f.file_index,
+                                    filename: f.filename,
+                                    completed: true,
+                                    file_len: sig.file_len,
+                                    mtime_sec: sig.mtime_sec,
+                                    mtime_nsec: sig.mtime_nsec,
+                                    dev: sig.dev,
+                                    ino: sig.ino,
+                                    verified_segment_count: 0,
+                                    total_size: f.actual_total_size,
+                                    declared_crc32: f.declared_crc32,
+                                    ranges: Vec::new(),
+                                },
+                            );
+                        } else {
+                            sv.clear_file_state(&f.filename);
+                        }
+                    }
+                }
+                let records: Vec<CleanRestartFileRecord> = records_by_idx.into_values().collect();
+                let snap_json = if par2_streaming_verify {
+                    let snap = sv.export_snapshot(full_md5_verify);
+                    if snap.is_empty() {
+                        None
+                    } else {
+                        serde_json::to_string(&snap).ok()
+                    }
+                } else {
+                    None
+                };
+                if !records.is_empty() || snap_json.is_some() {
+                    let _ = self.store.save_clean_restart_state(
+                        &nzo_id,
+                        &records,
+                        snap_json.as_deref(),
+                    );
+                }
+            }
+        }
         self.shutdown_notify.notify_waiters();
     }
 
@@ -3099,11 +3375,22 @@ impl NzbEngine {
         }
         ordered_files.sort_by_key(|f| (!f.is_par2, f.file_index));
 
-        let mut streaming_par2 = self
-            .clean_par2_cache
-            .lock()
-            .remove(&job.nzo_id)
-            .unwrap_or_default();
+        let (mut streaming_par2, from_in_memory_cache) =
+            match self.clean_par2_cache.lock().remove(&job.nzo_id) {
+                Some(sv) => (sv, true),
+                None => (StreamingPar2Verifier::default(), false),
+            };
+        let (mut persisted_clean_files, persisted_par2_json) =
+            self.store.take_clean_restart_state(&job.nzo_id)?;
+        if !from_in_memory_cache && cfg.par2_streaming_verify {
+            if let Some(ref snap_json) = persisted_par2_json {
+                if let Ok(snap) = serde_json::from_str::<StreamingPar2Snapshot>(snap_json) {
+                    if !cfg.par2_full_md5_verify || snap.full_md5_verified {
+                        streaming_par2.restore_snapshot(&snap);
+                    }
+                }
+            }
+        }
         let mut direct_unpacker: Option<DirectUnpacker> = if cfg.direct_unpack
             && job.pp_level.as_i32() >= PostProcessLevel::Unpack.as_i32()
         {
@@ -3154,6 +3441,13 @@ impl NzbEngine {
                                 streaming_par2.register_set(set);
                             }
                         }
+                    } else if !file.is_par2 && !from_in_memory_cache {
+                        let clean_match = persisted_clean_files
+                            .remove(&file.file_index)
+                            .is_some_and(|rec| rec.completed && disk_signature_matches(&fpath, &rec));
+                        if !clean_match {
+                            streaming_par2.clear_file_state(&file.filename);
+                        }
                     }
                     completed_for_du.insert(order_idx, Some(fpath));
                     drain_direct_unpack_ordered(
@@ -3201,7 +3495,14 @@ impl NzbEngine {
         }
         if self.is_shutdown_requested() {
             control.request_stop_sending();
-            self.clear_clean_resume_cache_for_job(&job.nzo_id);
+            let mut empty_active = HashMap::new();
+            self.persist_clean_restart_checkpoint(
+                job,
+                &cfg,
+                &mut empty_active,
+                persisted_clean_files,
+                &mut streaming_par2,
+            );
             self.store.update_job(job)?;
             return Ok(DownloadPhaseOutcome::PausedByShutdown);
         }
@@ -3404,6 +3705,7 @@ impl NzbEngine {
                         .clean_resume_cache
                         .lock()
                         .remove(&(job.nzo_id.clone(), file.file_index));
+                    let persisted_clean = persisted_clean_files.remove(&file.file_index);
                     if !persisted_verified.is_empty() {
                         let mut restored_clean = false;
                         if untracked_verified.is_empty() {
@@ -3436,6 +3738,7 @@ impl NzbEngine {
                                         }
                                     }
                                     if !restored_clean {
+                                        assembler.restore_verified_segments(persisted_verified.clone());
                                         assembler.mark_preexisting_ranges(&cached.ranges);
                                         assembler.set_expected_meta(
                                             cached.total_size.or(file.actual_total_size),
@@ -3444,30 +3747,39 @@ impl NzbEngine {
                                         restored_clean = true;
                                     }
                                 }
+                            } else if let Some(rec) = persisted_clean {
+                                if !rec.completed
+                                    && persisted_verified.len() == rec.verified_segment_count
+                                    && disk_signature_matches(&fpath, &rec)
+                                {
+                                    assembler.restore_verified_segments(persisted_verified.clone());
+                                    assembler.mark_preexisting_ranges(&rec.ranges);
+                                    assembler.set_expected_meta(
+                                        rec.total_size.or(file.actual_total_size),
+                                        rec.declared_crc32.or(file.declared_crc32),
+                                    );
+                                    restored_clean = true;
+                                }
                             }
                         }
                         if !restored_clean {
                             if cfg.par2_streaming_verify {
-                                streaming_par2 = StreamingPar2Verifier::default();
-                                for f in all_files
-                                    .iter()
-                                    .filter(|f| !f.deleted && f.is_par2 && f.completed)
-                                {
-                                    let ppath = job.work_dir.join(&f.filename);
-                                    if let Ok(sets) = load_par2_files(std::slice::from_ref(&ppath)) {
-                                        for set in sets.values() {
-                                            streaming_par2.register_set(set);
-                                        }
-                                    }
-                                }
+                                streaming_par2.clear_file_state(&file.filename);
                             }
+                            let reconcile_par2_spec =
+                                if cfg.par2_streaming_verify && !cfg.par2_full_md5_verify {
+                                    streaming_par2.file_spec(&file.filename)
+                                } else {
+                                    None
+                                };
                             let file_total_size = file.actual_total_size;
                             let file_declared_crc32 = file.declared_crc32;
                             let (reconciled_assembler, rep) = tokio::task::spawn_blocking(move || {
-                                let rep = assembler.reconcile_from_disk(
+                                let rep = assembler.reconcile_from_disk_with_par2(
                                     file_total_size,
                                     file_declared_crc32,
                                     persisted_verified,
+                                    reconcile_par2_spec.as_deref(),
                                 );
                                 rep.map(|r| (assembler, r))
                             })
@@ -3477,6 +3789,13 @@ impl NzbEngine {
                             })??;
                             assembler = reconciled_assembler;
                             verified_segment_count = rep.kept_segments.len();
+                            if cfg.par2_streaming_verify
+                                && !cfg.par2_full_md5_verify
+                                && !rep.par2_fragments.is_empty()
+                            {
+                                streaming_par2
+                                    .record_slice_crc_fragments(&file.filename, &rep.par2_fragments);
+                            }
                             if !rep.invalidated_segments.is_empty() {
                                 let reset_batch: Vec<(u32, SegmentState, u32)> = rep
                                     .invalidated_segments
@@ -4200,10 +4519,13 @@ impl NzbEngine {
         }
 
         if self.is_shutdown_requested() {
-            for af in active_files.values_mut() {
-                let _ = af.assembler.flush_all();
-            }
-            self.clear_clean_resume_cache_for_job(&job.nzo_id);
+            self.persist_clean_restart_checkpoint(
+                job,
+                &cfg,
+                &mut active_files,
+                persisted_clean_files,
+                &mut streaming_par2,
+            );
             self.store.update_job(job)?;
             return Ok(DownloadPhaseOutcome::PausedByShutdown);
         }
@@ -6392,5 +6714,295 @@ mod tests {
 
         let _eng = NzbEngine::new(cfg).unwrap();
         assert!(!stale_dir.exists(), "stale admin_dir/upload_tmp should be removed on startup");
+    }
+
+    #[tokio::test]
+    async fn par2_restart_graceful_zero_reread_and_crash_single_pass_reconcile() {
+        use nzbrush_core::par2::create_par2_set;
+        use nzbrush_core::yenc::encode_yenc;
+        use nzbrush_nntp::protocol::dot_stuff_body;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        // Helper that builds an unaligned PAR2 job (data 36 KiB, 6 segments x 6 KiB, slice 10 KiB)
+        // and runs either:
+        // - `graceful = true`: clean shutdown at segment 3 -> restart -> 0 data disk reads & reread=0B
+        // - `graceful = false, tamper_seg2 = false`: simulated crash -> 1-pass reconcile & reread=0B
+        // - `graceful = false, tamper_seg2 = true`: crash with tampered seg2 (matching yEnc CRC) ->
+        //   detects bad slice, fetches recovery volume on demand, repairs to exact original bytes
+        async fn run_case(graceful: bool, tamper_seg2: bool) {
+            let tmp = tempfile::tempdir().unwrap();
+            let src_dir = tmp.path().join("src");
+            std::fs::create_dir_all(&src_dir).unwrap();
+
+            let seg_len = 6144usize;
+            let num_segs = 6usize;
+            let full_data: Vec<u8> = (0..(seg_len * num_segs))
+                .map(|i| ((i * 73 + 29) & 0xFF) as u8)
+                .collect();
+            let orig_path = src_dir.join("unaligned.bin");
+            std::fs::write(&orig_path, &full_data).unwrap();
+
+            // Unaligned slice size (10 KiB vs 6 KiB segments -> every slice spans multiple segments)
+            let par2_paths = create_par2_set(
+                std::slice::from_ref(&orig_path),
+                &src_dir,
+                "unaligned",
+                10_240,
+                &[(0, 2)],
+            )
+            .unwrap();
+
+            let mut bodies: HashMap<String, Vec<u8>> = HashMap::new();
+            let mut nzb_files_xml = String::new();
+
+            // Include .par2 index and recovery volume in NZB
+            for (idx, p) in par2_paths.iter().enumerate() {
+                let pdata = std::fs::read(p).unwrap();
+                let pname = p.file_name().unwrap().to_str().unwrap();
+                let mid = format!("par2_{idx}@u5.test");
+                let yenc = encode_yenc(
+                    &pdata,
+                    pname,
+                    128,
+                    Some((
+                        1,
+                        1,
+                        1,
+                        pdata.len() as u64,
+                        pdata.len() as u64,
+                        Some(crc32fast::hash(&pdata)),
+                    )),
+                );
+                bodies.insert(format!("<{mid}>"), yenc);
+                nzb_files_xml.push_str(&format!(
+                    "  <file poster=\"t@u5.test\" date=\"1700000000\" subject=\"u5 - &quot;{pname}&quot; yEnc (1/1)\">\n\
+                     <groups><group>alt.binaries.test</group></groups>\n\
+                     <segments><segment bytes=\"{}\" number=\"1\">{mid}</segment></segments>\n\
+                     </file>\n",
+                    pdata.len()
+                ));
+            }
+
+            // Build 6 segments for unaligned.bin (optionally tampering segment 2 with matching yEnc CRC)
+            let mut wire_data = full_data.clone();
+            if tamper_seg2 {
+                for b in &mut wire_data[seg_len..seg_len + 64] {
+                    *b ^= 0x5A;
+                }
+            }
+            let wire_crc = crc32fast::hash(&wire_data);
+            let mut data_seg_xml = String::new();
+            for s in 0..num_segs {
+                let start = s * seg_len;
+                let end = start + seg_len;
+                let mid = format!("dataseg{s}@u5.test");
+                let yenc = encode_yenc(
+                    &wire_data[start..end],
+                    "unaligned.bin",
+                    128,
+                    Some((
+                        (s + 1) as u32,
+                        num_segs as u32,
+                        (start + 1) as u64,
+                        end as u64,
+                        wire_data.len() as u64,
+                        if s + 1 == num_segs {
+                            Some(wire_crc)
+                        } else {
+                            None
+                        },
+                    )),
+                );
+                bodies.insert(format!("<{mid}>"), yenc);
+                data_seg_xml.push_str(&format!(
+                    "      <segment bytes=\"{seg_len}\" number=\"{}\">{mid}</segment>\n",
+                    s + 1
+                ));
+            }
+            nzb_files_xml.push_str(&format!(
+                "  <file poster=\"t@u5.test\" date=\"1700000000\" subject=\"u5 - &quot;unaligned.bin&quot; yEnc (1/{num_segs})\">\n\
+                 <groups><group>alt.binaries.test</group></groups>\n\
+                 <segments>\n{data_seg_xml}    </segments>\n  </file>\n"
+            ));
+            let nzb_xml = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+                 <nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n{nzb_files_xml}</nzb>"
+            );
+
+            let arrived = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            let hold_mid = Arc::new(Mutex::new(Some("<dataseg3@u5.test>".to_string())));
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let srv_bodies = Arc::new(bodies);
+            let srv = tokio::spawn({
+                let arrived = Arc::clone(&arrived);
+                let release = Arc::clone(&release);
+                let hold_mid = Arc::clone(&hold_mid);
+                let srv_bodies = Arc::clone(&srv_bodies);
+                async move {
+                    loop {
+                        let Ok((socket, _)) = listener.accept().await else {
+                            break;
+                        };
+                        let arrived = Arc::clone(&arrived);
+                        let release = Arc::clone(&release);
+                        let hold_mid = Arc::clone(&hold_mid);
+                        let srv_bodies = Arc::clone(&srv_bodies);
+                        tokio::spawn(async move {
+                            let (r, mut w) = socket.into_split();
+                            let mut br = BufReader::new(r);
+                            let _ = w.write_all(b"200 ready\r\n").await;
+                            let mut line = String::new();
+                            loop {
+                                line.clear();
+                                let Ok(n) = br.read_line(&mut line).await else {
+                                    break;
+                                };
+                                if n == 0 {
+                                    break;
+                                }
+                                let trimmed = line.trim();
+                                let upper = trimmed.to_ascii_uppercase();
+                                if upper == "QUIT" {
+                                    let _ = w.write_all(b"205 bye\r\n").await;
+                                    break;
+                                } else if upper.starts_with("GROUP ") {
+                                    let _ = w.write_all(b"211 1 1 1 alt.binaries.test\r\n").await;
+                                } else if upper.starts_with("BODY ") || upper.starts_with("ARTICLE ") {
+                                    let mid = trimmed.split_whitespace().nth(1).unwrap_or("").to_string();
+                                    let should_hold = hold_mid.lock().as_deref() == Some(mid.as_str());
+                                    if should_hold {
+                                        arrived.notify_one();
+                                        release.notified().await;
+                                    }
+                                    if let Some(raw) = srv_bodies.get(&mid) {
+                                        let mut resp = format!("222 0 {mid}\r\n").into_bytes();
+                                        resp.extend_from_slice(&dot_stuff_body(raw));
+                                        let _ = w.write_all(&resp).await;
+                                        let _ = w.flush().await;
+                                    } else {
+                                        let _ = w.write_all(b"430 no such article\r\n").await;
+                                        let _ = w.flush().await;
+                                    }
+                                } else {
+                                    let _ = w.write_all(b"500 unknown\r\n").await;
+                                }
+                            }
+                        });
+                    }
+                }
+            });
+
+            let data_dir = tmp.path().join("data");
+            let make_cfg = || {
+                let mut cfg = Config::with_base_dir(&data_dir);
+                cfg.articles_per_request = 1;
+                cfg.max_inflight_articles = 1;
+                cfg.direct_write = true;
+                cfg.par2_streaming_verify = true;
+                cfg.par2_full_md5_verify = false;
+                cfg.servers = vec![ServerConfig {
+                    name: "sim".into(),
+                    display_name: "sim".into(),
+                    host: "127.0.0.1".into(),
+                    port,
+                    connections: 1,
+                    priority: 0,
+                    enabled: true,
+                    timeout_secs: 10,
+                    ..Default::default()
+                }];
+                cfg
+            };
+
+            // Phase 1: start engine 1, download segments 0..=2, hold at segment 3, then shut down.
+            let nzo_id = {
+                let eng1 = NzbEngine::new(make_cfg()).unwrap();
+                let add = eng1
+                    .add_nzb_bytes("u5.nzb", nzb_xml.as_bytes(), AddJobOptions::default())
+                    .await
+                    .unwrap();
+                let nzo_id = add.nzo_ids[0].clone();
+                let dl_task = tokio::spawn({
+                    let eng1 = Arc::clone(&eng1);
+                    async move {
+                        let _ = eng1.process_next_job().await;
+                    }
+                });
+
+                tokio::time::timeout(Duration::from_secs(5), arrived.notified())
+                    .await
+                    .expect("engine 1 must reach segment 3");
+
+                eng1.request_shutdown();
+                *hold_mid.lock() = None;
+                release.notify_waiters();
+                dl_task.await.unwrap();
+                if !graceful {
+                    // Simulate SIGKILL by removing clean-shutdown checkpoint records while leaving
+                    // the persisted partial file and SQLite verified segment rows intact.
+                    eng1.store.clear_clean_restart_state(&nzo_id).unwrap();
+                }
+                nzo_id
+            };
+
+            // Phase 2: fresh engine restarts on the same state directory and finishes the job.
+            let eng2 = NzbEngine::new(make_cfg()).unwrap();
+            let processed = eng2.run_until_idle().await.unwrap();
+            assert!(processed > 0, "restarted engine must complete the queued job");
+
+            let hist = eng2.store.list_history(false, false, None, None).unwrap();
+            let rec = hist
+                .iter()
+                .find(|h| h.nzo_id == nzo_id)
+                .expect("job must enter history");
+            assert_eq!(rec.status, "Completed");
+
+            let delivered = std::fs::read(&rec.storage).unwrap();
+            assert_eq!(delivered, full_data, "delivered file must match original bytes");
+
+            let par2_actions: Vec<&str> = rec
+                .stage_log
+                .iter()
+                .flat_map(|s| s.actions.iter().map(String::as_str))
+                .collect();
+            assert!(
+                par2_actions.iter().any(|a| a.contains("reread=0B")),
+                "PAR2 verification after restart must have reread=0B; stage_log={par2_actions:?}"
+            );
+
+            let bytes_read = eng2
+                .limiter
+                .metrics
+                .total_bytes_read
+                .load(Ordering::Relaxed);
+            if graceful {
+                assert_eq!(
+                    bytes_read, 0,
+                    "graceful restart must perform zero FileAssembler/reconcile disk reads"
+                );
+            } else if !tamper_seg2 {
+                // Single reconcile pass over segments 0..=3 (at most 4 * seg_len), zero second pass.
+                assert!(
+                    bytes_read > 0 && bytes_read <= (4 * seg_len) as u64,
+                    "crash restart should read persisted segments once during reconcile; got {bytes_read}"
+                );
+            } else {
+                assert!(
+                    par2_actions.iter().any(|a| a.contains("Repaired")),
+                    "tampered segment after crash restart must trigger PAR2 repair; stage_log={par2_actions:?}"
+                );
+            }
+
+            eng2.request_shutdown();
+            srv.abort();
+        }
+
+        run_case(true, false).await;
+        run_case(false, false).await;
+        run_case(false, true).await;
     }
 }

@@ -380,6 +380,27 @@ impl FileAssembler {
         }
     }
 
+    /// Restore persisted verified segment records after a clean restart without re-reading disk,
+    /// enabling zero-reread whole-file CRC32 combination on [`Self::finalize`].
+    pub fn restore_verified_segments(&mut self, persisted_segments: Vec<VerifiedSegmentRecord>) {
+        for seg in persisted_segments {
+            if seg.len == 0 {
+                continue;
+            }
+            let end = seg.offset.saturating_add(seg.len);
+            self.written_ranges.insert(seg.offset, end);
+            self.verified_ranges.insert(seg.offset, end);
+            self.verified_segments.insert(seg.seg_number, seg);
+        }
+        self.seq_cursor = self.written_ranges.contiguous_prefix();
+    }
+
+    /// Release the persistent open file handle after flushing so on-disk metadata (`len`, `mtime`)
+    /// is finalized before recording a clean-shutdown checkpoint.
+    pub fn close_open_file(&mut self) {
+        self.open_file = None;
+    }
+
     /// Set expected file metadata (useful when resuming pre-existing partial files on disk).
     pub fn set_expected_meta(
         &mut self,
@@ -803,6 +824,19 @@ impl FileAssembler {
         declared_crc32: Option<u32>,
         persisted_segments: Vec<VerifiedSegmentRecord>,
     ) -> Result<ReconcileReport> {
+        self.reconcile_from_disk_with_par2(total_size, declared_crc32, persisted_segments, None)
+    }
+
+    /// Reconcile persisted segment records against actual bytes on disk after crash/restart while
+    /// simultaneously computing PAR2 slice CRC32 fragments from the read bytes so delivery does
+    /// not need a second pass over the same data.
+    pub fn reconcile_from_disk_with_par2(
+        &mut self,
+        total_size: Option<u64>,
+        declared_crc32: Option<u32>,
+        persisted_segments: Vec<VerifiedSegmentRecord>,
+        par2_spec: Option<&crate::par2::Par2FileSpec>,
+    ) -> Result<ReconcileReport> {
         self.open_file = None;
         self.total_size = total_size;
         self.declared_file_crc32 = declared_crc32;
@@ -812,6 +846,7 @@ impl FileAssembler {
 
         let mut kept = Vec::new();
         let mut invalidated = Vec::new();
+        let mut par2_fragments = Vec::new();
 
         if !self.path.exists() {
             for seg in persisted_segments {
@@ -820,6 +855,7 @@ impl FileAssembler {
             return Ok(ReconcileReport {
                 kept_segments: kept,
                 invalidated_segments: invalidated,
+                par2_fragments,
             });
         }
 
@@ -849,6 +885,16 @@ impl FileAssembler {
                 invalidated.push(seg.seg_number);
                 continue;
             }
+            if let (Some(spec), Some(ts)) = (par2_spec, total_size) {
+                let frags = crate::par2::compute_par2_range_crc_fragments(
+                    spec,
+                    seg.offset,
+                    &buf[..seg_len],
+                    ts,
+                    Some(actual_crc),
+                );
+                par2_fragments.extend(frags);
+            }
             self.written_ranges.insert(seg.offset, end);
             self.verified_ranges.insert(seg.offset, end);
             kept.push(seg.seg_number);
@@ -860,6 +906,7 @@ impl FileAssembler {
         Ok(ReconcileReport {
             kept_segments: kept,
             invalidated_segments: invalidated,
+            par2_fragments,
         })
     }
 
@@ -991,6 +1038,7 @@ pub struct FileFinalizeReport {
 pub struct ReconcileReport {
     pub kept_segments: Vec<u32>,
     pub invalidated_segments: Vec<u32>,
+    pub par2_fragments: Vec<crate::par2::Par2SliceCrcFragment>,
 }
 
 pub fn compute_file_crc32(path: &Path, metrics: &StorageMetrics) -> Result<u32> {
@@ -1326,5 +1374,96 @@ mod tests {
 
         // Clean up after test
         ARTICLE_BUF_POOL.lock().clear();
+    }
+
+    #[test]
+    fn test_reconcile_with_par2_fragments_and_zero_reread_restore() {
+        use crate::par2::{create_par2_set, load_par2_files, verify_par2_set, StreamingPar2Verifier};
+        use tempfile::tempdir;
+
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("payload.bin");
+        let total = 7500usize;
+        let data: Vec<u8> = (0..total).map(|i| ((i * 29 + 11) % 256) as u8).collect();
+        std::fs::write(&file_path, &data).unwrap();
+
+        let par2_paths = create_par2_set(
+            std::slice::from_ref(&file_path),
+            dir.path(),
+            "reconcile_par2",
+            3000,
+            &[(0, 1)],
+        )
+        .unwrap();
+        let sets = load_par2_files(&par2_paths).unwrap();
+        let set = sets.values().next().unwrap();
+
+        let mut sv = StreamingPar2Verifier::default();
+        sv.register_set(set);
+        let spec = sv.file_spec("payload.bin").unwrap();
+
+        let persisted = vec![
+            VerifiedSegmentRecord {
+                seg_number: 1,
+                offset: 0,
+                len: 2000,
+                crc32: crc32fast::hash(&data[0..2000]),
+            },
+            VerifiedSegmentRecord {
+                seg_number: 2,
+                offset: 2000,
+                len: 2500,
+                crc32: crc32fast::hash(&data[2000..4500]),
+            },
+        ];
+
+        // 1. Reconcile reads persisted segments once and emits PAR2 slice fragments.
+        let metrics = Arc::new(StorageMetrics::default());
+        let mut asm = FileAssembler::new(file_path.clone(), true, 1024 * 1024, metrics.clone());
+        let rep = asm
+            .reconcile_from_disk_with_par2(
+                Some(total as u64),
+                Some(crc32fast::hash(&data)),
+                persisted.clone(),
+                Some(&spec),
+            )
+            .unwrap();
+        assert_eq!(rep.kept_segments, vec![1, 2]);
+        assert!(rep.invalidated_segments.is_empty());
+        assert_eq!(metrics.total_bytes_read.load(Ordering::Relaxed), 4500);
+
+        sv.record_slice_crc_fragments("payload.bin", &rep.par2_fragments);
+        // Feed remaining tail segment as if downloaded post-restart
+        let tail_frags = crate::par2::compute_par2_range_crc_fragments(
+            &spec,
+            4500,
+            &data[4500..],
+            total as u64,
+            Some(crc32fast::hash(&data[4500..])),
+        );
+        sv.record_slice_crc_fragments("payload.bin", &tail_frags);
+
+        let vrep = verify_par2_set(set, dir.path(), Some(&sv)).unwrap();
+        assert!(!vrep.needs_repair);
+        assert_eq!(vrep.valid_slices, 3);
+        assert_eq!(vrep.disk_reread_bytes, 0);
+
+        // 2. Restoring persisted segments cleanly lets finalize() verify whole-file CRC with 0 reads.
+        let metrics2 = Arc::new(StorageMetrics::default());
+        let mut asm2 = FileAssembler::new(file_path.clone(), true, 1024 * 1024, metrics2.clone());
+        asm2.restore_verified_segments(persisted);
+        asm2.set_expected_meta(Some(total as u64), Some(crc32fast::hash(&data)));
+        asm2.write_segment(
+            3,
+            4500,
+            data[4500..].to_vec(),
+            crc32fast::hash(&data[4500..]),
+            total as u64,
+            Some(crc32fast::hash(&data)),
+        )
+        .unwrap();
+        let fin = asm2.finalize().unwrap();
+        assert_eq!(fin.computed_crc32, Some(crc32fast::hash(&data)));
+        assert_eq!(metrics2.total_bytes_read.load(Ordering::Relaxed), 0);
     }
 }

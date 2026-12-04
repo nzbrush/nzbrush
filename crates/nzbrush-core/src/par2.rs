@@ -734,6 +734,27 @@ pub fn verify_par2_range(
     verify_par2_range_fast(spec, offset, data, file_len, None, false)
 }
 
+/// Persisted partial CRC32 runs for a single PAR2 slice: `(slice_idx, [(rel_start, rel_len, crc32)])`.
+pub type SlicePartialCrcRuns = (usize, Vec<(usize, usize, u32)>);
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StreamingPar2Snapshot {
+    /// Whether verified slice decisions in this snapshot used full MD5 + CRC32 verification.
+    pub full_md5_verified: bool,
+    /// Per-file verified slice outcomes: `(slice_idx, is_valid)`.
+    pub verified: HashMap<String, Vec<(usize, bool)>>,
+    /// Per-file in-progress partial slice CRC32 runs.
+    pub partial_runs: HashMap<String, Vec<SlicePartialCrcRuns>>,
+    /// Per-file slices marked uncombinable (must fall back to disk verification).
+    pub uncombinable: HashMap<String, Vec<usize>>,
+}
+
+impl StreamingPar2Snapshot {
+    pub fn is_empty(&self) -> bool {
+        self.verified.is_empty() && self.partial_runs.is_empty() && self.uncombinable.is_empty()
+    }
+}
+
 #[derive(Debug)]
 enum PartialSliceCrc {
     /// Sorted, strictly disjoint, non-adjacent `(rel_start, rel_len, crc32)` runs.
@@ -783,6 +804,93 @@ impl StreamingPar2Verifier {
     /// Return a cheap `Arc` handle to the immutable slice spec for lock-free worker-thread verification.
     pub fn file_spec(&self, filename: &str) -> Option<Arc<Par2FileSpec>> {
         self.file_specs.get(filename).cloned()
+    }
+
+    /// Drop cached verified and partial slice state for a single file without discarding
+    /// registered PAR2 sets or verification state for other files in the job.
+    pub fn clear_file_state(&mut self, filename: &str) {
+        if let Some(removed) = self.verified.remove(filename) {
+            self.streaming_verified_slices = self
+                .streaming_verified_slices
+                .saturating_sub(removed.len());
+        }
+        self.partial_crcs.remove(filename);
+    }
+
+    /// Export all verified slice conclusions and in-progress partial CRC32 runs for clean-shutdown
+    /// persistence across restarts.
+    pub fn export_snapshot(&self, full_md5_verified: bool) -> StreamingPar2Snapshot {
+        let mut verified = HashMap::new();
+        for (fname, slices) in &self.verified {
+            if !slices.is_empty() {
+                verified.insert(
+                    fname.clone(),
+                    slices.iter().map(|(&idx, &ok)| (idx, ok)).collect(),
+                );
+            }
+        }
+        let mut partial_runs = HashMap::new();
+        let mut uncombinable = HashMap::new();
+        for (fname, partials) in &self.partial_crcs {
+            let mut runs_vec = Vec::new();
+            let mut uncomb_vec = Vec::new();
+            for (&sidx, st) in partials {
+                match st {
+                    PartialSliceCrc::Runs(runs) if !runs.is_empty() => {
+                        runs_vec.push((sidx, runs.clone()));
+                    }
+                    PartialSliceCrc::Runs(_) => {}
+                    PartialSliceCrc::Uncombinable => uncomb_vec.push(sidx),
+                }
+            }
+            if !runs_vec.is_empty() {
+                partial_runs.insert(fname.clone(), runs_vec);
+            }
+            if !uncomb_vec.is_empty() {
+                uncombinable.insert(fname.clone(), uncomb_vec);
+            }
+        }
+        StreamingPar2Snapshot {
+            full_md5_verified,
+            verified,
+            partial_runs,
+            uncombinable,
+        }
+    }
+
+    /// Restore verified slice conclusions and in-progress partial CRC32 runs from a clean-shutdown
+    /// snapshot. Registered PAR2 file specs are preserved.
+    pub fn restore_snapshot(&mut self, snap: &StreamingPar2Snapshot) {
+        for (fname, slices) in &snap.verified {
+            let entry = self.verified.entry(fname.clone()).or_default();
+            for &(sidx, ok) in slices {
+                if let std::collections::btree_map::Entry::Vacant(v) = entry.entry(sidx) {
+                    v.insert(ok);
+                    self.streaming_verified_slices += 1;
+                }
+            }
+        }
+        for (fname, partials) in &snap.partial_runs {
+            let file_partials = self.partial_crcs.entry(fname.clone()).or_default();
+            for (sidx, runs) in partials {
+                if !runs.is_empty()
+                    && !self
+                        .verified
+                        .get(fname)
+                        .is_some_and(|m| m.contains_key(sidx))
+                {
+                    file_partials
+                        .entry(*sidx)
+                        .or_insert_with(|| PartialSliceCrc::Runs(runs.clone()));
+                }
+            }
+        }
+        for (fname, uncomb) in &snap.uncombinable {
+            let file_partials = self.partial_crcs.entry(fname.clone()).or_default();
+            for &sidx in uncomb {
+                file_partials.insert(sidx, PartialSliceCrc::Uncombinable);
+            }
+        }
     }
 
     /// Record pre-computed slice verification results produced off-thread by [`verify_par2_range`].
@@ -2581,5 +2689,84 @@ mod tests {
         assert!(!vrep.needs_repair);
         assert_eq!(vrep.valid_slices, 3);
         assert_eq!(vrep.disk_reread_bytes, 1024);
+    }
+
+    #[test]
+    fn test_streaming_par2_snapshot_roundtrip_and_clear_file_state() {
+        let dir = tempdir().unwrap();
+        let f1 = dir.path().join("alpha.bin");
+        let f2 = dir.path().join("beta.bin");
+        let slice_size = 3000u64;
+        let data1: Vec<u8> = (0..7500).map(|i| ((i * 31 + 7) % 256) as u8).collect();
+        let data2: Vec<u8> = (0..4500).map(|i| ((i * 17 + 13) % 256) as u8).collect();
+        std::fs::write(&f1, &data1).unwrap();
+        std::fs::write(&f2, &data2).unwrap();
+
+        let par2_paths = create_par2_set(
+            &[f1.clone(), f2.clone()],
+            dir.path(),
+            "snap_test",
+            slice_size,
+            &[(0, 1)],
+        )
+        .unwrap();
+        let sets = load_par2_files(&par2_paths).unwrap();
+        let set = sets.values().next().unwrap();
+
+        let mut sv1 = StreamingPar2Verifier::default();
+        sv1.register_set(set);
+        let spec1 = sv1.file_spec("alpha.bin").unwrap();
+        let spec2 = sv1.file_spec("beta.bin").unwrap();
+
+        // Feed full alpha.bin (all 3 slices verified) and first 2000 bytes of beta.bin (partial slice 0)
+        for &(s, e) in &[(0usize, 1400usize), (1400, 4000), (4000, 7500)] {
+            let frags = compute_par2_range_crc_fragments(
+                &spec1,
+                s as u64,
+                &data1[s..e],
+                data1.len() as u64,
+                Some(crc32fast::hash(&data1[s..e])),
+            );
+            sv1.record_slice_crc_fragments("alpha.bin", &frags);
+        }
+        let beta_first = compute_par2_range_crc_fragments(
+            &spec2,
+            0,
+            &data2[..2000],
+            data2.len() as u64,
+            Some(crc32fast::hash(&data2[..2000])),
+        );
+        sv1.record_slice_crc_fragments("beta.bin", &beta_first);
+
+        let snap = sv1.export_snapshot(false);
+        assert!(!snap.is_empty());
+        let json = serde_json::to_string(&snap).unwrap();
+        let decoded: StreamingPar2Snapshot = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, snap);
+
+        // Restore into a fresh verifier and feed the remaining bytes of beta.bin
+        let mut sv2 = StreamingPar2Verifier::default();
+        sv2.register_set(set);
+        sv2.restore_snapshot(&decoded);
+        let beta_rest = compute_par2_range_crc_fragments(
+            &spec2,
+            2000,
+            &data2[2000..],
+            data2.len() as u64,
+            Some(crc32fast::hash(&data2[2000..])),
+        );
+        sv2.record_slice_crc_fragments("beta.bin", &beta_rest);
+
+        let vrep = verify_par2_set(set, dir.path(), Some(&sv2)).unwrap();
+        assert!(!vrep.needs_repair);
+        assert_eq!(vrep.valid_slices, 5);
+        assert_eq!(vrep.disk_reread_bytes, 0);
+
+        // Clearing only beta.bin preserves alpha.bin's cached slices (only beta.bin is re-read)
+        sv2.clear_file_state("beta.bin");
+        let vrep2 = verify_par2_set(set, dir.path(), Some(&sv2)).unwrap();
+        assert!(!vrep2.needs_repair);
+        assert_eq!(vrep2.valid_slices, 5);
+        assert_eq!(vrep2.disk_reread_bytes, data2.len() as u64);
     }
 }

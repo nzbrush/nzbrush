@@ -267,6 +267,22 @@ pub struct PendingFetch {
     pub opts_json: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CleanRestartFileRecord {
+    pub file_index: usize,
+    pub filename: String,
+    pub completed: bool,
+    pub file_len: u64,
+    pub mtime_sec: Option<i64>,
+    pub mtime_nsec: Option<u32>,
+    pub dev: Option<i64>,
+    pub ino: Option<i64>,
+    pub verified_segment_count: usize,
+    pub total_size: Option<u64>,
+    pub declared_crc32: Option<u32>,
+    pub ranges: Vec<(u64, u64)>,
+}
+
 pub struct StateStore {
     db_path: PathBuf,
     conn: Mutex<Connection>,
@@ -406,6 +422,30 @@ impl StateStore {
                 output TEXT NOT NULL,
                 started_at INTEGER NOT NULL,
                 finished_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS clean_restart_files (
+                nzo_id TEXT NOT NULL,
+                file_index INTEGER NOT NULL,
+                filename TEXT NOT NULL,
+                completed INTEGER NOT NULL DEFAULT 0,
+                file_len INTEGER NOT NULL,
+                mtime_sec INTEGER,
+                mtime_nsec INTEGER,
+                dev INTEGER,
+                ino INTEGER,
+                verified_segment_count INTEGER NOT NULL,
+                total_size INTEGER,
+                declared_crc32 INTEGER,
+                ranges_json TEXT NOT NULL,
+                PRIMARY KEY (nzo_id, file_index),
+                FOREIGN KEY (nzo_id) REFERENCES jobs(nzo_id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS clean_restart_par2 (
+                nzo_id TEXT PRIMARY KEY,
+                snapshot_json TEXT NOT NULL,
+                FOREIGN KEY (nzo_id) REFERENCES jobs(nzo_id) ON DELETE CASCADE
             );
 
             CREATE TABLE IF NOT EXISTS server_stats (
@@ -2171,6 +2211,181 @@ impl StateStore {
         Ok(())
     }
 
+    /// Persist clean-shutdown file checkpoints and streaming PAR2 snapshot for a job atomically.
+    pub fn save_clean_restart_state(
+        &self,
+        nzo_id: &str,
+        files: &[CleanRestartFileRecord],
+        par2_snapshot_json: Option<&str>,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction()
+            .map_err(|e| NzbError::Database(e.to_string()))?;
+        tx.execute(
+            "DELETE FROM clean_restart_files WHERE nzo_id = ?1",
+            params![nzo_id],
+        )
+        .map_err(|e| NzbError::Database(e.to_string()))?;
+        tx.execute(
+            "DELETE FROM clean_restart_par2 WHERE nzo_id = ?1",
+            params![nzo_id],
+        )
+        .map_err(|e| NzbError::Database(e.to_string()))?;
+
+        if !files.is_empty() {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO clean_restart_files (
+                        nzo_id, file_index, filename, completed, file_len,
+                        mtime_sec, mtime_nsec, dev, ino,
+                        verified_segment_count, total_size, declared_crc32, ranges_json
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                )
+                .map_err(|e| NzbError::Database(e.to_string()))?;
+            for rec in files {
+                let ranges_json = serde_json::to_string(&rec.ranges)
+                    .map_err(|e| NzbError::Database(e.to_string()))?;
+                stmt.execute(params![
+                    nzo_id,
+                    rec.file_index as i64,
+                    rec.filename,
+                    i32::from(rec.completed),
+                    rec.file_len as i64,
+                    rec.mtime_sec,
+                    rec.mtime_nsec.map(|v| v as i64),
+                    rec.dev,
+                    rec.ino,
+                    rec.verified_segment_count as i64,
+                    rec.total_size.map(|v| v as i64),
+                    rec.declared_crc32.map(|v| v as i64),
+                    ranges_json,
+                ])
+                .map_err(|e| NzbError::Database(e.to_string()))?;
+            }
+        }
+
+        if let Some(snap_json) = par2_snapshot_json {
+            tx.execute(
+                "INSERT INTO clean_restart_par2 (nzo_id, snapshot_json) VALUES (?1, ?2)",
+                params![nzo_id, snap_json],
+            )
+            .map_err(|e| NzbError::Database(e.to_string()))?;
+        }
+
+        tx.commit().map_err(|e| NzbError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Atomically load and consume (delete) any persisted clean-shutdown state for `nzo_id`.
+    /// When no checkpoint exists, performs read-only queries with zero SQLite writes.
+    pub fn take_clean_restart_state(
+        &self,
+        nzo_id: &str,
+    ) -> Result<(
+        std::collections::HashMap<usize, CleanRestartFileRecord>,
+        Option<String>,
+    )> {
+        let mut conn = self.conn.lock();
+        let mut files = std::collections::HashMap::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT file_index, filename, completed, file_len,
+                            mtime_sec, mtime_nsec, dev, ino,
+                            verified_segment_count, total_size, declared_crc32, ranges_json
+                     FROM clean_restart_files WHERE nzo_id = ?1",
+                )
+                .map_err(|e| NzbError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![nzo_id], |r| {
+                    let ranges_s: String = r.get(11)?;
+                    let ranges: Vec<(u64, u64)> =
+                        serde_json::from_str(&ranges_s).unwrap_or_default();
+                    Ok(CleanRestartFileRecord {
+                        file_index: r.get::<_, i64>(0)? as usize,
+                        filename: r.get(1)?,
+                        completed: r.get::<_, i32>(2)? != 0,
+                        file_len: r.get::<_, i64>(3)? as u64,
+                        mtime_sec: r.get(4)?,
+                        mtime_nsec: r.get::<_, Option<i64>>(5)?.map(|v| v as u32),
+                        dev: r.get(6)?,
+                        ino: r.get(7)?,
+                        verified_segment_count: r.get::<_, i64>(8)? as usize,
+                        total_size: r.get::<_, Option<i64>>(9)?.map(|v| v as u64),
+                        declared_crc32: r.get::<_, Option<i64>>(10)?.map(|v| v as u32),
+                        ranges,
+                    })
+                })
+                .map_err(|e| NzbError::Database(e.to_string()))?;
+            for row in rows {
+                let rec = row.map_err(|e| NzbError::Database(e.to_string()))?;
+                files.insert(rec.file_index, rec);
+            }
+        }
+        let snapshot_json: Option<String> = conn
+            .query_row(
+                "SELECT snapshot_json FROM clean_restart_par2 WHERE nzo_id = ?1",
+                params![nzo_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| NzbError::Database(e.to_string()))?;
+
+        if files.is_empty() && snapshot_json.is_none() {
+            return Ok((files, None));
+        }
+
+        let tx = conn
+            .transaction()
+            .map_err(|e| NzbError::Database(e.to_string()))?;
+        tx.execute(
+            "DELETE FROM clean_restart_files WHERE nzo_id = ?1",
+            params![nzo_id],
+        )
+        .map_err(|e| NzbError::Database(e.to_string()))?;
+        tx.execute(
+            "DELETE FROM clean_restart_par2 WHERE nzo_id = ?1",
+            params![nzo_id],
+        )
+        .map_err(|e| NzbError::Database(e.to_string()))?;
+        tx.commit().map_err(|e| NzbError::Database(e.to_string()))?;
+
+        Ok((files, snapshot_json))
+    }
+
+    /// Delete any persisted clean-shutdown state for `nzo_id`. Performs zero SQLite writes when
+    /// no checkpoint exists.
+    pub fn clear_clean_restart_state(&self, nzo_id: &str) -> Result<()> {
+        let mut conn = self.conn.lock();
+        let has_any: i64 = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM clean_restart_files WHERE nzo_id = ?1)
+                 OR EXISTS(SELECT 1 FROM clean_restart_par2 WHERE nzo_id = ?1)",
+                params![nzo_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| NzbError::Database(e.to_string()))?;
+        if has_any == 0 {
+            return Ok(());
+        }
+        let tx = conn
+            .transaction()
+            .map_err(|e| NzbError::Database(e.to_string()))?;
+        tx.execute(
+            "DELETE FROM clean_restart_files WHERE nzo_id = ?1",
+            params![nzo_id],
+        )
+        .map_err(|e| NzbError::Database(e.to_string()))?;
+        tx.execute(
+            "DELETE FROM clean_restart_par2 WHERE nzo_id = ?1",
+            params![nzo_id],
+        )
+        .map_err(|e| NzbError::Database(e.to_string()))?;
+        tx.commit().map_err(|e| NzbError::Database(e.to_string()))?;
+        Ok(())
+    }
+
     /// Check for duplicate jobs by title or content_hash in active queue or history.
     pub fn find_duplicate_by_title_or_hash(
         &self,
@@ -2274,5 +2489,81 @@ mod tests {
             .query_row("PRAGMA secure_delete;", [], |r| r.get(0))
             .unwrap();
         assert_eq!(mode, 1);
+    }
+
+    #[test]
+    fn test_clean_restart_state_roundtrip_is_one_shot() {
+        let dir = tempdir().unwrap();
+        let store = StateStore::open(dir.path().join("state.db")).unwrap();
+        let job = JobRecord {
+            nzo_id: "nzo_clean_restart".into(),
+            name: "CleanRestartJob".into(),
+            source: JobSource {
+                kind: "file".into(),
+                origin: "test.nzb".into(),
+                original_filename: Some("test.nzb".into()),
+            },
+            category: "Default".into(),
+            priority: Priority::Normal,
+            pp_level: PostProcessLevel::Delete,
+            script: "None".into(),
+            password: None,
+            status: JobStatus::Queued,
+            paused: false,
+            fail_message: String::new(),
+            recovered_incomplete: false,
+            recovered_files: 0,
+            recovered_segments: 0,
+            warnings: Vec::new(),
+            content_hash: String::new(),
+            failure_url: None,
+            work_dir: dir.path().join("work"),
+            final_dir: None,
+            queue_order: 1,
+            created_at: 1_700_000_000,
+            completed_at: None,
+            bytes_total: 1024,
+            bytes_downloaded: 512,
+            post_date: None,
+            retry_count: 0,
+            pre_check_done: false,
+            duplicate_of: None,
+            published: false,
+            stage_log: Vec::new(),
+        };
+        let empty_nzb = crate::nzb::NzbDocument {
+            files: Vec::new(),
+            meta: Default::default(),
+            content_hash: String::new(),
+        };
+        store.insert_job(&job, &empty_nzb).unwrap();
+
+        let rec = CleanRestartFileRecord {
+            file_index: 1,
+            filename: "A.bin".into(),
+            completed: false,
+            file_len: 512,
+            mtime_sec: Some(1_700_000_123),
+            mtime_nsec: Some(456_789),
+            dev: Some(10),
+            ino: Some(20),
+            verified_segment_count: 2,
+            total_size: Some(1024),
+            declared_crc32: Some(0x1234_5678),
+            ranges: vec![(0, 512)],
+        };
+        store
+            .save_clean_restart_state(&job.nzo_id, std::slice::from_ref(&rec), Some("{\"ok\":1}"))
+            .unwrap();
+
+        let (files, snap) = store.take_clean_restart_state(&job.nzo_id).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files.get(&1), Some(&rec));
+        assert_eq!(snap.as_deref(), Some("{\"ok\":1}"));
+
+        // One-shot consumption: a second take returns empty so a subsequent crash won't reuse it.
+        let (files2, snap2) = store.take_clean_restart_state(&job.nzo_id).unwrap();
+        assert!(files2.is_empty());
+        assert!(snap2.is_none());
     }
 }
