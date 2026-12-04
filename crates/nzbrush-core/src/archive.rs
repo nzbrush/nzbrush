@@ -158,26 +158,55 @@ fn copy_cancellable<R: Read + ?Sized, W: Write + ?Sized>(
     })
 }
 
-fn collect_non_empty_files(dir: &Path) -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(cur) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&cur) else {
-            continue;
-        };
-        for entry in rd.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                stack.push(p);
-            } else if let Ok(meta) = entry.metadata() {
-                if meta.is_file() && meta.len() > 0 {
-                    files.push(p);
-                }
-            }
+/// Atomically create a new extraction output file without overwriting any existing file.
+///
+/// Opens with `create_new(true)` (`O_CREAT | O_EXCL`). If `desired` already exists (e.g., two
+/// archives in the same job contain identical member paths, or `flat_unpack` extracts files with
+/// the same filename from different subdirectories), appends `_1`, `_2`, ... before the extension
+/// and returns `(actual_path, file)`.
+fn create_unique_extract_file(desired: &Path) -> std::io::Result<(PathBuf, File)> {
+    if let Some(parent) = desired.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(desired)
+    {
+        Ok(f) => return Ok((desired.to_path_buf(), f)),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+
+    let parent = desired.parent().unwrap_or_else(|| Path::new("."));
+    let stem = desired
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_string());
+    let ext = desired
+        .extension()
+        .map(|s| format!(".{}", s.to_string_lossy()))
+        .unwrap_or_default();
+
+    for i in 1..100_000u32 {
+        let cand = parent.join(format!("{stem}_{i}{ext}"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&cand)
+        {
+            Ok(f) => return Ok((cand, f)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
         }
     }
-    files.sort();
-    files
+
+    let fallback = parent.join(format!("{stem}_{}{ext}", uuid::Uuid::new_v4().simple()));
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&fallback)?;
+    Ok((fallback, f))
 }
 
 /// Supported self-contained archive formats.
@@ -459,7 +488,7 @@ fn extract_tar<R: Read>(
     cancel: Option<&AtomicBool>,
 ) -> Result<ExtractOutcome> {
     extract_tar_with_creator(reader, source, dest_dir, options, fmt, cancel, |target| {
-        File::create(target)
+        create_unique_extract_file(target)
     })
 }
 
@@ -475,7 +504,7 @@ fn extract_tar_with_creator<R, W, F>(
 where
     R: Read,
     W: Write,
-    F: FnMut(&Path) -> std::io::Result<W>,
+    F: FnMut(&Path) -> std::io::Result<(PathBuf, W)>,
 {
     check_cancelled(cancel)?;
     let mut ar = tar::Archive::new(CancellableReader::new(reader, cancel));
@@ -541,11 +570,8 @@ where
             .to_string_lossy()
             .into_owned();
         let expected_size = entry.size();
-        let target = safe_join_extract_path(dest_dir, &path_str, options.flat)?;
-        if let Some(p) = target.parent() {
-            std::fs::create_dir_all(p).map_err(map_write_io_error)?;
-        }
-        let mut out = create_writer(&target).map_err(map_write_io_error)?;
+        let desired_target = safe_join_extract_path(dest_dir, &path_str, options.flat)?;
+        let (target, mut out) = create_writer(&desired_target).map_err(map_write_io_error)?;
         match copy_cancellable_tracked(&mut entry, &mut out, &mut copy_buf, cancel) {
             Ok(written) => {
                 if let Err(e) = out.flush() {
@@ -747,11 +773,9 @@ fn extract_zip(
             if entry.is_dir() {
                 continue;
             }
-            let target = safe_join_extract_path(dest_dir, entry.name(), options.flat)?;
-            if let Some(p) = target.parent() {
-                std::fs::create_dir_all(p).map_err(map_write_io_error)?;
-            }
-            let mut out = File::create(&target).map_err(map_write_io_error)?;
+            let desired_target = safe_join_extract_path(dest_dir, entry.name(), options.flat)?;
+            let (target, mut out) =
+                create_unique_extract_file(&desired_target).map_err(map_write_io_error)?;
             match copy_cancellable_tracked(&mut entry, &mut out, &mut copy_buf, cancel) {
                 Ok(_) => {
                     if let Err(e) = out.flush() {
@@ -901,17 +925,10 @@ fn extract_7z(
                 if entry.is_directory() {
                     return Ok(true);
                 }
-                let target = safe_join_extract_path(dest_dir, entry.name(), options.flat)
+                let desired_target = safe_join_extract_path(dest_dir, entry.name(), options.flat)
                     .map_err(|e| sevenz_rust::Error::other(e.to_string()))?;
-                if let Some(p) = target.parent() {
-                    if let Err(e) = std::fs::create_dir_all(p) {
-                        let msg = e.to_string();
-                        write_err = Some(e);
-                        return Err(sevenz_rust::Error::other(msg));
-                    }
-                }
-                let out_file = match File::create(&target) {
-                    Ok(f) => f,
+                let (target, out_file) = match create_unique_extract_file(&desired_target) {
+                    Ok(v) => v,
                     Err(e) => {
                         let msg = e.to_string();
                         write_err = Some(e);
@@ -1010,16 +1027,18 @@ fn extract_7z(
         || lower_err.contains("maybe");
 
     if !looks_encrypted && options.keep_broken {
-        let kept = collect_non_empty_files(dest_dir);
-        if !kept.is_empty() {
-            // Remove any 0-byte leftover entries so only readable non-empty files remain
-            for p in &first_partial {
-                if let Ok(m) = std::fs::metadata(p) {
-                    if m.len() == 0 {
-                        let _ = std::fs::remove_file(p);
-                    }
+        let mut kept: Vec<PathBuf> = Vec::new();
+        for p in &first_partial {
+            if let Ok(m) = std::fs::metadata(p) {
+                if m.is_file() && m.len() > 0 {
+                    kept.push(p.clone());
+                } else if m.len() == 0 {
+                    let _ = std::fs::remove_file(p);
                 }
             }
+        }
+        kept.sort();
+        if !kept.is_empty() {
             let corrupt_files: Vec<PathBuf> = kept
                 .iter()
                 .filter(|p| !first_completed.contains(*p))
@@ -1536,7 +1555,12 @@ fn extract_rar_volumes(
             if solid_chain_broken && entry.is_solid {
                 continue;
             }
-            let target = safe_join_extract_path(dest_dir, fname, options.flat)?;
+            let desired_target = safe_join_extract_path(dest_dir, fname, options.flat)?;
+            // Atomically reserve a unique output path via `create_new(true)` so we never
+            // overwrite an existing file from an earlier archive or flat_unpack collision.
+            let (target, reserved_handle) =
+                create_unique_extract_file(&desired_target).map_err(map_write_io_error)?;
+            drop(reserved_handle);
             let spec = RarFileStreamSpec {
                 is_rar5: entry.is_rar5,
                 unpacked_size: entry.unpacked_size,
@@ -1573,12 +1597,14 @@ fn extract_rar_volumes(
                     solid_chain_broken = false;
                 }
                 Err(RarDecodeFailure::Cancelled) => {
+                    let _ = std::fs::remove_file(&target);
                     for p in extracted.drain(..) {
                         let _ = std::fs::remove_file(p);
                     }
                     return Err(NzbError::Cancelled);
                 }
                 Err(RarDecodeFailure::WrongPassword) => {
+                    let _ = std::fs::remove_file(&target);
                     for p in extracted.drain(..) {
                         let _ = std::fs::remove_file(p);
                     }
@@ -1592,6 +1618,7 @@ fn extract_rar_volumes(
                     solid_chain_broken = true;
                 }
                 Err(RarDecodeFailure::Corrupt(msg)) => {
+                    let _ = std::fs::remove_file(&target);
                     if options.keep_broken {
                         first_error.get_or_insert(msg);
                         solid_chain_broken = true;
@@ -1941,12 +1968,11 @@ impl DirectUnpacker {
                     }
                 }
 
-                if let Some(p) = target.parent() {
-                    std::fs::create_dir_all(p)?;
-                }
+                let (target, reserved_file) = create_unique_extract_file(&target)?;
                 let out_file = if is_stored || ch.is_rar5 {
-                    Some(BufWriter::with_capacity(64 * 1024, File::create(&target)?))
+                    Some(BufWriter::with_capacity(64 * 1024, reserved_file))
                 } else {
+                    drop(reserved_file);
                     None
                 };
                 let rar5_stream = if ch.is_rar5 && !is_stored {
@@ -3313,18 +3339,21 @@ mod tests {
             ArchiveFormat::Tar,
             None,
             |target| {
-                let f = File::create(target)?;
-                let limit = if target.file_name().and_then(|s| s.to_str()) == Some("second.txt") {
+                let (actual, f) = create_unique_extract_file(target)?;
+                let limit = if actual.file_name().and_then(|s| s.to_str()) == Some("second.txt") {
                     128
                 } else {
                     usize::MAX
                 };
-                Ok(FailAfterBytesWriter {
-                    inner: f,
-                    remaining_ok: limit,
-                    err_kind: std::io::ErrorKind::StorageFull,
-                    err_msg: "simulated no space left on device",
-                })
+                Ok((
+                    actual,
+                    FailAfterBytesWriter {
+                        inner: f,
+                        remaining_ok: limit,
+                        err_kind: std::io::ErrorKind::StorageFull,
+                        err_msg: "simulated no space left on device",
+                    },
+                ))
             },
         );
         assert!(
@@ -3350,18 +3379,21 @@ mod tests {
             ArchiveFormat::Tar,
             None,
             |target| {
-                let f = File::create(target)?;
-                let limit = if target.file_name().and_then(|s| s.to_str()) == Some("second.txt") {
+                let (actual, f) = create_unique_extract_file(target)?;
+                let limit = if actual.file_name().and_then(|s| s.to_str()) == Some("second.txt") {
                     64
                 } else {
                     usize::MAX
                 };
-                Ok(FailAfterBytesWriter {
-                    inner: f,
-                    remaining_ok: limit,
-                    err_kind: std::io::ErrorKind::PermissionDenied,
-                    err_msg: "simulated write permission error",
-                })
+                Ok((
+                    actual,
+                    FailAfterBytesWriter {
+                        inner: f,
+                        remaining_ok: limit,
+                        err_kind: std::io::ErrorKind::PermissionDenied,
+                        err_msg: "simulated write permission error",
+                    },
+                ))
             },
         );
         match res_perm {
