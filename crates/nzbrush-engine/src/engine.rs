@@ -121,6 +121,8 @@ struct CleanFileResumeState {
     file_len: u64,
     modified: Option<SystemTime>,
     #[cfg(unix)]
+    ctime: Option<(i64, u32)>,
+    #[cfg(unix)]
     dev_ino: Option<(u64, u64)>,
     total_size: Option<u64>,
     declared_crc32: Option<u32>,
@@ -133,6 +135,8 @@ struct DiskFileSignature {
     file_len: u64,
     mtime_sec: Option<i64>,
     mtime_nsec: Option<u32>,
+    ctime_sec: Option<i64>,
+    ctime_nsec: Option<u32>,
     dev: Option<i64>,
     ino: Option<i64>,
 }
@@ -151,16 +155,23 @@ fn capture_disk_file_signature(path: &Path) -> Option<DiskFileSignature> {
     let meta = std::fs::metadata(path).ok()?;
     let (mtime_sec, mtime_nsec) = system_time_to_unix_parts(meta.modified().ok());
     #[cfg(unix)]
-    let (dev, ino) = {
+    let (ctime_sec, ctime_nsec, dev, ino) = {
         use std::os::unix::fs::MetadataExt;
-        (Some(meta.dev() as i64), Some(meta.ino() as i64))
+        (
+            Some(meta.ctime()),
+            u32::try_from(meta.ctime_nsec()).ok(),
+            Some(meta.dev() as i64),
+            Some(meta.ino() as i64),
+        )
     };
     #[cfg(not(unix))]
-    let (dev, ino) = (None, None);
+    let (ctime_sec, ctime_nsec, dev, ino) = (None, None, None, None);
     Some(DiskFileSignature {
         file_len: meta.len(),
         mtime_sec,
         mtime_nsec,
+        ctime_sec,
+        ctime_nsec,
         dev,
         ino,
     })
@@ -170,11 +181,38 @@ fn disk_signature_matches(path: &Path, rec: &CleanRestartFileRecord) -> bool {
     let Some(sig) = capture_disk_file_signature(path) else {
         return false;
     };
+    let ctime_ok = match (rec.ctime_sec, rec.ctime_nsec) {
+        (Some(cs), Some(cn)) => sig.ctime_sec == Some(cs) && sig.ctime_nsec == Some(cn),
+        (Some(cs), None) => sig.ctime_sec == Some(cs),
+        (None, _) => true,
+    };
     sig.file_len == rec.file_len
         && sig.mtime_sec == rec.mtime_sec
         && sig.mtime_nsec == rec.mtime_nsec
+        && ctime_ok
         && sig.dev == rec.dev
         && sig.ino == rec.ino
+}
+
+fn cached_resume_matches_disk(path: &Path, cached: &CleanFileResumeState) -> bool {
+    std::fs::metadata(path)
+        .map(|meta| {
+            let base_ok = meta.len() == cached.file_len && meta.modified().ok() == cached.modified;
+            #[cfg(unix)]
+            let unix_ok = {
+                use std::os::unix::fs::MetadataExt;
+                let ino_ok = cached.dev_ino == Some((meta.dev(), meta.ino()));
+                let ctime_ok = u32::try_from(meta.ctime_nsec())
+                    .ok()
+                    .map(|ns| cached.ctime == Some((meta.ctime(), ns)))
+                    .unwrap_or(false);
+                ino_ok && ctime_ok
+            };
+            #[cfg(not(unix))]
+            let unix_ok = true;
+            base_ok && unix_ok
+        })
+        .unwrap_or(false)
 }
 
 /// Active streaming download control entry registered on `NzbEngine` so pause/cancel/shutdown
@@ -446,6 +484,8 @@ impl NzbEngine {
                         file_len: sig.file_len,
                         mtime_sec: sig.mtime_sec,
                         mtime_nsec: sig.mtime_nsec,
+                        ctime_sec: sig.ctime_sec,
+                        ctime_nsec: sig.ctime_nsec,
                         dev: sig.dev,
                         ino: sig.ino,
                         verified_segment_count: af.verified_segment_count,
@@ -485,6 +525,8 @@ impl NzbEngine {
                             file_len: sig.file_len,
                             mtime_sec: sig.mtime_sec,
                             mtime_nsec: sig.mtime_nsec,
+                            ctime_sec: sig.ctime_sec,
+                            ctime_nsec: sig.ctime_nsec,
                             dev: sig.dev,
                             ino: sig.ino,
                             verified_segment_count: 0,
@@ -569,6 +611,13 @@ impl NzbEngine {
                         verified_segment_count: af.verified_segment_count,
                         file_len: meta.len(),
                         modified: meta.modified().ok(),
+                        #[cfg(unix)]
+                        ctime: {
+                            use std::os::unix::fs::MetadataExt;
+                            u32::try_from(meta.ctime_nsec())
+                                .ok()
+                                .map(|ns| (meta.ctime(), ns))
+                        },
                         #[cfg(unix)]
                         dev_ino: {
                             use std::os::unix::fs::MetadataExt;
@@ -1462,111 +1511,128 @@ impl NzbEngine {
         self.wait_for_restart().await;
     }
 
+    /// Persist in-memory clean-resume caches and pending post-processing streaming PAR2 state to
+    /// SQLite during graceful shutdown so restarts avoid full-job disk re-reads.
+    fn persist_in_memory_clean_caches(&self) {
+        let paused_files = std::mem::take(&mut *self.clean_resume_cache.lock());
+        let mut paused_par2 = std::mem::take(&mut *self.clean_par2_cache.lock());
+        for (nzo_id, pending) in std::mem::take(&mut *self.pending_postproc.lock()) {
+            paused_par2.entry(nzo_id).or_insert(pending.streaming_par2);
+        }
+        if paused_files.is_empty() && paused_par2.is_empty() {
+            return;
+        }
+        let (par2_streaming_verify, full_md5_verify) = {
+            let cfg = self.config.lock();
+            (cfg.par2_streaming_verify, cfg.par2_full_md5_verify)
+        };
+        let mut per_job: HashMap<String, Vec<(usize, CleanFileResumeState)>> = HashMap::new();
+        for ((nzo_id, file_idx), st) in paused_files {
+            per_job.entry(nzo_id).or_default().push((file_idx, st));
+        }
+        for nzo_id in paused_par2.keys().cloned().collect::<Vec<_>>() {
+            per_job.entry(nzo_id).or_default();
+        }
+        for (nzo_id, entries) in per_job {
+            let Ok(Some(job)) = self.store.get_job(&nzo_id) else {
+                continue;
+            };
+            let mut sv = paused_par2.remove(&nzo_id).unwrap_or_default();
+            let mut records_by_idx: HashMap<usize, CleanRestartFileRecord> = HashMap::new();
+            for (file_idx, mut st) in entries {
+                if let Some(mut asm) = st.assembler.take() {
+                    let _ = asm.flush_all();
+                    asm.close_open_file();
+                }
+                let fpath = job.work_dir.join(&st.filename);
+                // Verify file was not modified on disk while paused before trusting cached state.
+                if !cached_resume_matches_disk(&fpath, &st) {
+                    sv.clear_file_state(&st.filename);
+                    continue;
+                }
+                let Some(sig) = capture_disk_file_signature(&fpath) else {
+                    sv.clear_file_state(&st.filename);
+                    continue;
+                };
+                records_by_idx.insert(
+                    file_idx,
+                    CleanRestartFileRecord {
+                        file_index: file_idx,
+                        filename: st.filename,
+                        completed: false,
+                        file_len: sig.file_len,
+                        mtime_sec: sig.mtime_sec,
+                        mtime_nsec: sig.mtime_nsec,
+                        ctime_sec: sig.ctime_sec,
+                        ctime_nsec: sig.ctime_nsec,
+                        dev: sig.dev,
+                        ino: sig.ino,
+                        verified_segment_count: st.verified_segment_count,
+                        total_size: st.total_size,
+                        declared_crc32: st.declared_crc32,
+                        ranges: st.ranges,
+                    },
+                );
+            }
+            if let Ok(job_files) = self.store.get_job_files(&nzo_id) {
+                for f in job_files {
+                    if f.deleted || !f.completed || f.is_par2 || f.is_par2_recovery {
+                        continue;
+                    }
+                    if records_by_idx.contains_key(&f.file_index) {
+                        continue;
+                    }
+                    let fpath = job.work_dir.join(&f.filename);
+                    if let Some(sig) = capture_disk_file_signature(&fpath) {
+                        records_by_idx.insert(
+                            f.file_index,
+                            CleanRestartFileRecord {
+                                file_index: f.file_index,
+                                filename: f.filename,
+                                completed: true,
+                                file_len: sig.file_len,
+                                mtime_sec: sig.mtime_sec,
+                                mtime_nsec: sig.mtime_nsec,
+                                ctime_sec: sig.ctime_sec,
+                                ctime_nsec: sig.ctime_nsec,
+                                dev: sig.dev,
+                                ino: sig.ino,
+                                verified_segment_count: 0,
+                                total_size: f.actual_total_size,
+                                declared_crc32: f.declared_crc32,
+                                ranges: Vec::new(),
+                            },
+                        );
+                    } else {
+                        sv.clear_file_state(&f.filename);
+                    }
+                }
+            }
+            let records: Vec<CleanRestartFileRecord> = records_by_idx.into_values().collect();
+            let snap_json = if par2_streaming_verify {
+                let snap = sv.export_snapshot(full_md5_verify);
+                if snap.is_empty() {
+                    None
+                } else {
+                    serde_json::to_string(&snap).ok()
+                }
+            } else {
+                None
+            };
+            if !records.is_empty() || snap_json.is_some() {
+                let _ = self
+                    .store
+                    .save_clean_restart_state(&nzo_id, &records, snap_json.as_deref());
+            }
+        }
+    }
+
     /// Signal all active download and post-processing workers to stop starting new work,
     /// flush their in-memory article cache to disk, commit pending SQLite updates, and exit cleanly.
     pub fn request_shutdown(&self) {
         self.shutdown_requested.store(true, Ordering::SeqCst);
         self.stop_all_active_streams();
-        let paused_files = std::mem::take(&mut *self.clean_resume_cache.lock());
-        let mut paused_par2 = std::mem::take(&mut *self.clean_par2_cache.lock());
-        if !paused_files.is_empty() || !paused_par2.is_empty() {
-            let (par2_streaming_verify, full_md5_verify) = {
-                let cfg = self.config.lock();
-                (cfg.par2_streaming_verify, cfg.par2_full_md5_verify)
-            };
-            let mut per_job: HashMap<String, Vec<(usize, CleanFileResumeState)>> = HashMap::new();
-            for ((nzo_id, file_idx), st) in paused_files {
-                per_job.entry(nzo_id).or_default().push((file_idx, st));
-            }
-            for nzo_id in paused_par2.keys().cloned().collect::<Vec<_>>() {
-                per_job.entry(nzo_id).or_default();
-            }
-            for (nzo_id, entries) in per_job {
-                let Ok(Some(job)) = self.store.get_job(&nzo_id) else {
-                    continue;
-                };
-                let mut sv = paused_par2.remove(&nzo_id).unwrap_or_default();
-                let mut records_by_idx: HashMap<usize, CleanRestartFileRecord> = HashMap::new();
-                for (file_idx, mut st) in entries {
-                    if let Some(mut asm) = st.assembler.take() {
-                        let _ = asm.flush_all();
-                        asm.close_open_file();
-                    }
-                    let fpath = job.work_dir.join(&st.filename);
-                    let Some(sig) = capture_disk_file_signature(&fpath) else {
-                        sv.clear_file_state(&st.filename);
-                        continue;
-                    };
-                    records_by_idx.insert(
-                        file_idx,
-                        CleanRestartFileRecord {
-                            file_index: file_idx,
-                            filename: st.filename,
-                            completed: false,
-                            file_len: sig.file_len,
-                            mtime_sec: sig.mtime_sec,
-                            mtime_nsec: sig.mtime_nsec,
-                            dev: sig.dev,
-                            ino: sig.ino,
-                            verified_segment_count: st.verified_segment_count,
-                            total_size: st.total_size,
-                            declared_crc32: st.declared_crc32,
-                            ranges: st.ranges,
-                        },
-                    );
-                }
-                if let Ok(job_files) = self.store.get_job_files(&nzo_id) {
-                    for f in job_files {
-                        if f.deleted || !f.completed || f.is_par2 || f.is_par2_recovery {
-                            continue;
-                        }
-                        if records_by_idx.contains_key(&f.file_index) {
-                            continue;
-                        }
-                        let fpath = job.work_dir.join(&f.filename);
-                        if let Some(sig) = capture_disk_file_signature(&fpath) {
-                            records_by_idx.insert(
-                                f.file_index,
-                                CleanRestartFileRecord {
-                                    file_index: f.file_index,
-                                    filename: f.filename,
-                                    completed: true,
-                                    file_len: sig.file_len,
-                                    mtime_sec: sig.mtime_sec,
-                                    mtime_nsec: sig.mtime_nsec,
-                                    dev: sig.dev,
-                                    ino: sig.ino,
-                                    verified_segment_count: 0,
-                                    total_size: f.actual_total_size,
-                                    declared_crc32: f.declared_crc32,
-                                    ranges: Vec::new(),
-                                },
-                            );
-                        } else {
-                            sv.clear_file_state(&f.filename);
-                        }
-                    }
-                }
-                let records: Vec<CleanRestartFileRecord> = records_by_idx.into_values().collect();
-                let snap_json = if par2_streaming_verify {
-                    let snap = sv.export_snapshot(full_md5_verify);
-                    if snap.is_empty() {
-                        None
-                    } else {
-                        serde_json::to_string(&snap).ok()
-                    }
-                } else {
-                    None
-                };
-                if !records.is_empty() || snap_json.is_some() {
-                    let _ = self.store.save_clean_restart_state(
-                        &nzo_id,
-                        &records,
-                        snap_json.as_deref(),
-                    );
-                }
-            }
-        }
+        self.persist_in_memory_clean_caches();
         self.shutdown_notify.notify_waiters();
     }
 
@@ -1607,6 +1673,8 @@ impl NzbEngine {
             }
             let _ = tokio::time::timeout(remaining.min(Duration::from_millis(50)), notified).await;
         }
+        // Persist any jobs that finished downloading into `pending_postproc` while shutting down.
+        self.persist_in_memory_clean_caches();
     }
 
     /// Dispatch a daemon startup notification across configured channels.
@@ -3710,22 +3778,9 @@ impl NzbEngine {
                         let mut restored_clean = false;
                         if untracked_verified.is_empty() {
                             if let Some(mut cached) = cached_resume {
-                                let meta_matches = std::fs::metadata(&fpath)
-                                    .map(|meta| {
-                                        let base_ok = meta.len() == cached.file_len
-                                            && meta.modified().ok() == cached.modified
-                                            && persisted_verified.len()
-                                                == cached.verified_segment_count;
-                                        #[cfg(unix)]
-                                        let ino_ok = {
-                                            use std::os::unix::fs::MetadataExt;
-                                            cached.dev_ino == Some((meta.dev(), meta.ino()))
-                                        };
-                                        #[cfg(not(unix))]
-                                        let ino_ok = true;
-                                        base_ok && ino_ok
-                                    })
-                                    .unwrap_or(false);
+                                let meta_matches = persisted_verified.len()
+                                    == cached.verified_segment_count
+                                    && cached_resume_matches_disk(&fpath, &cached);
                                 if meta_matches {
                                     if cached.direct_write == cfg.direct_write
                                         && cached.cache_limit_bytes == cfg.article_cache_limit_bytes
@@ -7004,5 +7059,236 @@ mod tests {
         run_case(true, false).await;
         run_case(false, false).await;
         run_case(false, true).await;
+    }
+
+    #[tokio::test]
+    async fn pending_postproc_graceful_shutdown_zero_reread_and_tamper_detection() {
+        use nzbrush_core::par2::create_par2_set;
+        use nzbrush_core::yenc::encode_yenc;
+        use nzbrush_nntp::protocol::dot_stuff_body;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        async fn run_pp_case(tamper_while_stopped: bool) {
+            let tmp = tempfile::tempdir().unwrap();
+            let src_dir = tmp.path().join("src");
+            std::fs::create_dir_all(&src_dir).unwrap();
+
+            let seg_len = 6144usize;
+            let num_segs = 6usize;
+            let full_data: Vec<u8> = (0..(seg_len * num_segs))
+                .map(|i| ((i * 41 + 19) & 0xFF) as u8)
+                .collect();
+            let orig_path = src_dir.join("ppwait.bin");
+            std::fs::write(&orig_path, &full_data).unwrap();
+
+            let par2_paths = create_par2_set(
+                std::slice::from_ref(&orig_path),
+                &src_dir,
+                "ppwait",
+                10_240,
+                &[(0, 2)],
+            )
+            .unwrap();
+
+            let mut bodies: HashMap<String, Vec<u8>> = HashMap::new();
+            let mut nzb_files_xml = String::new();
+            for (idx, p) in par2_paths.iter().enumerate() {
+                let pdata = std::fs::read(p).unwrap();
+                let pname = p.file_name().unwrap().to_str().unwrap();
+                let mid = format!("pp_par2_{idx}@u6.test");
+                let yenc = encode_yenc(
+                    &pdata,
+                    pname,
+                    128,
+                    Some((
+                        1,
+                        1,
+                        1,
+                        pdata.len() as u64,
+                        pdata.len() as u64,
+                        Some(crc32fast::hash(&pdata)),
+                    )),
+                );
+                bodies.insert(format!("<{mid}>"), yenc);
+                nzb_files_xml.push_str(&format!(
+                    "  <file poster=\"t@u6.test\" date=\"1700000000\" subject=\"u6 - &quot;{pname}&quot; yEnc (1/1)\">\n\
+                     <groups><group>alt.binaries.test</group></groups>\n\
+                     <segments><segment bytes=\"{}\" number=\"1\">{mid}</segment></segments>\n\
+                     </file>\n",
+                    pdata.len()
+                ));
+            }
+            let file_crc = crc32fast::hash(&full_data);
+            let mut data_seg_xml = String::new();
+            for s in 0..num_segs {
+                let start = s * seg_len;
+                let end = start + seg_len;
+                let mid = format!("pp_data_{s}@u6.test");
+                let yenc = encode_yenc(
+                    &full_data[start..end],
+                    "ppwait.bin",
+                    128,
+                    Some((
+                        (s + 1) as u32,
+                        num_segs as u32,
+                        (start + 1) as u64,
+                        end as u64,
+                        full_data.len() as u64,
+                        if s + 1 == num_segs {
+                            Some(file_crc)
+                        } else {
+                            None
+                        },
+                    )),
+                );
+                bodies.insert(format!("<{mid}>"), yenc);
+                data_seg_xml.push_str(&format!(
+                    "      <segment bytes=\"{seg_len}\" number=\"{}\">{mid}</segment>\n",
+                    s + 1
+                ));
+            }
+            nzb_files_xml.push_str(&format!(
+                "  <file poster=\"t@u6.test\" date=\"1700000000\" subject=\"u6 - &quot;ppwait.bin&quot; yEnc (1/{num_segs})\">\n\
+                 <groups><group>alt.binaries.test</group></groups>\n\
+                 <segments>\n{data_seg_xml}    </segments>\n  </file>\n"
+            ));
+            let nzb_xml = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+                 <nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n{nzb_files_xml}</nzb>"
+            );
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let srv_bodies = Arc::new(bodies);
+            let srv = tokio::spawn({
+                let srv_bodies = Arc::clone(&srv_bodies);
+                async move {
+                    loop {
+                        let Ok((socket, _)) = listener.accept().await else {
+                            break;
+                        };
+                        let srv_bodies = Arc::clone(&srv_bodies);
+                        tokio::spawn(async move {
+                            let (r, mut w) = socket.into_split();
+                            let mut br = BufReader::new(r);
+                            let _ = w.write_all(b"200 ready\r\n").await;
+                            let mut line = String::new();
+                            loop {
+                                line.clear();
+                                let Ok(n) = br.read_line(&mut line).await else {
+                                    break;
+                                };
+                                if n == 0 {
+                                    break;
+                                }
+                                let trimmed = line.trim();
+                                let upper = trimmed.to_ascii_uppercase();
+                                if upper == "QUIT" {
+                                    let _ = w.write_all(b"205 bye\r\n").await;
+                                    break;
+                                } else if upper.starts_with("BODY ") || upper.starts_with("ARTICLE ") {
+                                    let mid = trimmed.split_whitespace().nth(1).unwrap_or("");
+                                    if let Some(raw) = srv_bodies.get(mid) {
+                                        let mut resp = format!("222 0 {mid}\r\n").into_bytes();
+                                        resp.extend_from_slice(&dot_stuff_body(raw));
+                                        let _ = w.write_all(&resp).await;
+                                        let _ = w.flush().await;
+                                    } else {
+                                        let _ = w.write_all(b"430 missing\r\n").await;
+                                        let _ = w.flush().await;
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
+            });
+
+            let data_dir = tmp.path().join("data");
+            let make_cfg = || {
+                let mut cfg = Config::with_base_dir(&data_dir);
+                cfg.direct_write = true;
+                cfg.par2_streaming_verify = true;
+                cfg.par2_full_md5_verify = false;
+                cfg.servers = vec![ServerConfig {
+                    name: "sim".into(),
+                    display_name: "sim".into(),
+                    host: "127.0.0.1".into(),
+                    port,
+                    connections: 2,
+                    priority: 0,
+                    enabled: true,
+                    timeout_secs: 10,
+                    ..Default::default()
+                }];
+                cfg
+            };
+
+            // Phase 1: pause post-processing, download entire job into `pending_postproc`, then shut down cleanly.
+            let (nzo_id, work_dir) = {
+                let eng1 = NzbEngine::new(make_cfg()).unwrap();
+                eng1.pause_pp();
+                let add = eng1
+                    .add_nzb_bytes("u6.nzb", nzb_xml.as_bytes(), AddJobOptions::default())
+                    .await
+                    .unwrap();
+                let nzo_id = add.nzo_ids[0].clone();
+                assert!(eng1.download_next_job().await.unwrap());
+                let job = eng1.store.get_job(&nzo_id).unwrap().unwrap();
+                assert_eq!(job.status, JobStatus::Verifying);
+                let work_dir = job.work_dir.clone();
+
+                eng1.request_shutdown();
+                eng1.wait_for_active_flush(Duration::from_secs(2)).await;
+                (nzo_id, work_dir)
+            };
+
+            if tamper_while_stopped {
+                // Corrupt bytes in the completed file while stopped; restart must detect mismatch and repair.
+                let target = work_dir.join("ppwait.bin");
+                let mut bytes = std::fs::read(&target).unwrap();
+                for b in &mut bytes[1200..1232] {
+                    *b ^= 0xFF;
+                }
+                std::fs::write(&target, &bytes).unwrap();
+            }
+
+            // Phase 2: restart fresh engine, reset Verifying -> Queued like daemon startup, and finish.
+            let eng2 = NzbEngine::new(make_cfg()).unwrap();
+            eng2.queue_repair().unwrap();
+            assert!(eng2.run_until_idle().await.unwrap() > 0);
+
+            let hist = eng2.store.list_history(false, false, None, None).unwrap();
+            let rec = hist
+                .iter()
+                .find(|h| h.nzo_id == nzo_id)
+                .expect("job must enter history");
+            assert_eq!(rec.status, "Completed");
+            assert_eq!(std::fs::read(&rec.storage).unwrap(), full_data);
+
+            let par2_actions: Vec<&str> = rec
+                .stage_log
+                .iter()
+                .flat_map(|s| s.actions.iter().map(String::as_str))
+                .collect();
+            if !tamper_while_stopped {
+                assert!(
+                    par2_actions.iter().any(|a| a.contains("reread=0B")),
+                    "clean pending_postproc restart must verify with reread=0B; stage_log={par2_actions:?}"
+                );
+            } else {
+                assert!(
+                    par2_actions.iter().any(|a| a.contains("Repaired")),
+                    "tampered file while stopped must trigger PAR2 repair; stage_log={par2_actions:?}"
+                );
+            }
+
+            eng2.request_shutdown();
+            srv.abort();
+        }
+
+        run_pp_case(false).await;
+        run_pp_case(true).await;
     }
 }

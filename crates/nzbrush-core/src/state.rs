@@ -275,6 +275,8 @@ pub struct CleanRestartFileRecord {
     pub file_len: u64,
     pub mtime_sec: Option<i64>,
     pub mtime_nsec: Option<u32>,
+    pub ctime_sec: Option<i64>,
+    pub ctime_nsec: Option<u32>,
     pub dev: Option<i64>,
     pub ino: Option<i64>,
     pub verified_segment_count: usize,
@@ -432,6 +434,8 @@ impl StateStore {
                 file_len INTEGER NOT NULL,
                 mtime_sec INTEGER,
                 mtime_nsec INTEGER,
+                ctime_sec INTEGER,
+                ctime_nsec INTEGER,
                 dev INTEGER,
                 ino INTEGER,
                 verified_segment_count INTEGER NOT NULL,
@@ -488,6 +492,34 @@ impl StateStore {
             "#,
         )
         .map_err(|e| NzbError::Database(e.to_string()))?;
+
+        // Idempotent schema upgrade for pre-existing databases lacking ctime columns.
+        let mut existing_cols = std::collections::HashSet::new();
+        {
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(clean_restart_files)")
+                .map_err(|e| NzbError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .map_err(|e| NzbError::Database(e.to_string()))?;
+            for row in rows {
+                existing_cols.insert(row.map_err(|e| NzbError::Database(e.to_string()))?);
+            }
+        }
+        if !existing_cols.contains("ctime_sec") {
+            conn.execute(
+                "ALTER TABLE clean_restart_files ADD COLUMN ctime_sec INTEGER",
+                [],
+            )
+            .map_err(|e| NzbError::Database(e.to_string()))?;
+        }
+        if !existing_cols.contains("ctime_nsec") {
+            conn.execute(
+                "ALTER TABLE clean_restart_files ADD COLUMN ctime_nsec INTEGER",
+                [],
+            )
+            .map_err(|e| NzbError::Database(e.to_string()))?;
+        }
         Ok(())
     }
 
@@ -2238,9 +2270,9 @@ impl StateStore {
                 .prepare(
                     "INSERT INTO clean_restart_files (
                         nzo_id, file_index, filename, completed, file_len,
-                        mtime_sec, mtime_nsec, dev, ino,
+                        mtime_sec, mtime_nsec, ctime_sec, ctime_nsec, dev, ino,
                         verified_segment_count, total_size, declared_crc32, ranges_json
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                 )
                 .map_err(|e| NzbError::Database(e.to_string()))?;
             for rec in files {
@@ -2254,6 +2286,8 @@ impl StateStore {
                     rec.file_len as i64,
                     rec.mtime_sec,
                     rec.mtime_nsec.map(|v| v as i64),
+                    rec.ctime_sec,
+                    rec.ctime_nsec.map(|v| v as i64),
                     rec.dev,
                     rec.ino,
                     rec.verified_segment_count as i64,
@@ -2292,14 +2326,14 @@ impl StateStore {
             let mut stmt = conn
                 .prepare(
                     "SELECT file_index, filename, completed, file_len,
-                            mtime_sec, mtime_nsec, dev, ino,
+                            mtime_sec, mtime_nsec, ctime_sec, ctime_nsec, dev, ino,
                             verified_segment_count, total_size, declared_crc32, ranges_json
                      FROM clean_restart_files WHERE nzo_id = ?1",
                 )
                 .map_err(|e| NzbError::Database(e.to_string()))?;
             let rows = stmt
                 .query_map(params![nzo_id], |r| {
-                    let ranges_s: String = r.get(11)?;
+                    let ranges_s: String = r.get(13)?;
                     let ranges: Vec<(u64, u64)> =
                         serde_json::from_str(&ranges_s).unwrap_or_default();
                     Ok(CleanRestartFileRecord {
@@ -2309,11 +2343,13 @@ impl StateStore {
                         file_len: r.get::<_, i64>(3)? as u64,
                         mtime_sec: r.get(4)?,
                         mtime_nsec: r.get::<_, Option<i64>>(5)?.map(|v| v as u32),
-                        dev: r.get(6)?,
-                        ino: r.get(7)?,
-                        verified_segment_count: r.get::<_, i64>(8)? as usize,
-                        total_size: r.get::<_, Option<i64>>(9)?.map(|v| v as u64),
-                        declared_crc32: r.get::<_, Option<i64>>(10)?.map(|v| v as u32),
+                        ctime_sec: r.get(6)?,
+                        ctime_nsec: r.get::<_, Option<i64>>(7)?.map(|v| v as u32),
+                        dev: r.get(8)?,
+                        ino: r.get(9)?,
+                        verified_segment_count: r.get::<_, i64>(10)? as usize,
+                        total_size: r.get::<_, Option<i64>>(11)?.map(|v| v as u64),
+                        declared_crc32: r.get::<_, Option<i64>>(12)?.map(|v| v as u32),
                         ranges,
                     })
                 })
@@ -2545,6 +2581,8 @@ mod tests {
             file_len: 512,
             mtime_sec: Some(1_700_000_123),
             mtime_nsec: Some(456_789),
+            ctime_sec: Some(1_700_000_124),
+            ctime_nsec: Some(111_222),
             dev: Some(10),
             ino: Some(20),
             verified_segment_count: 2,
