@@ -63,7 +63,7 @@ pub trait Par2VolumeFetcher {
 #[allow(clippy::too_many_arguments)]
 pub async fn run_post_processing<F: Par2VolumeFetcher>(
     cfg: &Config,
-    store: &StateStore,
+    store: &Arc<StateStore>,
     job: &mut JobRecord,
     primary_group: &str,
     download_time: u64,
@@ -643,30 +643,88 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
     std::fs::create_dir_all(&target_base)?;
 
     let force_cross = faults.force_cross_device_copy.load(Ordering::SeqCst);
-    let final_dir = if omit_subdir {
-        // Trailing `*` in category dir: publish files directly into target_base
-        let staging_c = publish_staging.clone();
-        let target_c = target_base.clone();
-        tokio::task::spawn_blocking(move || {
-            move_dir_contents(&staging_c, &target_c, force_cross)?;
-            let _ = std::fs::remove_dir_all(&staging_c);
-            Ok::<_, NzbError>(())
-        })
-        .await
-        .map_err(|je| NzbError::Storage(format!("Publish worker panicked: {je}")))??;
-        target_base
+    let fail_after_publish = faults.fail_after_publish_before_commit.load(Ordering::SeqCst);
+    let has_script = {
+        let s = job.script.trim();
+        !s.is_empty() && !s.eq_ignore_ascii_case("none") && !s.eq_ignore_ascii_case("default")
+    };
+    let dest_for_publish = if omit_subdir {
+        target_base.clone()
     } else {
         let desired = target_base.join(nzbrush_core::nzb::sanitize_filename(&job.name));
-        let dest_dir = unique_dir_path(&desired);
-        let staging_c = publish_staging.clone();
-        let dest_c = dest_dir.clone();
-        tokio::task::spawn_blocking(move || publish_directory(&staging_c, &dest_c, force_cross))
-            .await
-            .map_err(|je| NzbError::Storage(format!("Publish worker panicked: {je}")))??;
-        dest_dir
+        unique_dir_path(&desired)
     };
 
-    if faults.fail_after_publish_before_commit.load(Ordering::SeqCst) {
+    // Execute publish AND atomic `published = true` persistence synchronously inside the SAME
+    // `spawn_blocking` closure so:
+    //  1. A shutdown during a slow cross-device copy cancels within ~4 MiB, cleans up the
+    //     staging temp dir, leaves `work_dir` intact, and exits well within the shutdown window.
+    //  2. Once the atomic rename into `complete_dir` succeeds, there is ZERO `.await` point
+    //     before `store.update_job` persists `published = true` and `final_dir`, so even an
+    //     aborted outer future can never leave an uncommitted published directory that would
+    //     duplicate into `<name>.1` on restart.
+    let staging_c = publish_staging.clone();
+    let dest_c = dest_for_publish.clone();
+    let unpack_c = unpack_staging.clone();
+    let work_dir_c = job.work_dir.clone();
+    let cancel_pub = Arc::clone(&cancel);
+    let store_pub = Arc::clone(store);
+    let mut job_snap = job.clone();
+    let pre_publish_stages = std::mem::take(&mut stages);
+
+    let publish_res = tokio::task::spawn_blocking(move || {
+        let pub_outcome = if omit_subdir {
+            let r = move_dir_contents(&staging_c, &dest_c, force_cross, &cancel_pub);
+            if r.is_ok() {
+                let _ = std::fs::remove_dir_all(&staging_c);
+            }
+            r
+        } else {
+            publish_directory(&staging_c, &dest_c, force_cross, &cancel_pub)
+        };
+
+        if let Err(err) = pub_outcome {
+            if matches!(err, NzbError::Cancelled) {
+                let _ = std::fs::remove_dir_all(&staging_c);
+            }
+            return Err(err);
+        }
+
+        if fail_after_publish {
+            // Preserve fault-injection point between publish and DB commit.
+            return Ok((dest_c, Vec::new(), job_snap, true));
+        }
+
+        let final_files = collect_files_recursive(&dest_c)?;
+        let mut all_stages = pre_publish_stages;
+        all_stages.push(StageLogEntry {
+            name: "Move".into(),
+            actions: vec![format!(
+                "Published {} file(s) to {}",
+                final_files.len(),
+                dest_c.display()
+            )],
+        });
+
+        job_snap.final_dir = Some(dest_c.clone());
+        job_snap.published = true;
+        job_snap.stage_log.extend(all_stages);
+        if has_script {
+            job_snap.status = JobStatus::RunningScript;
+        }
+        store_pub.update_job(&job_snap)?;
+
+        // Clean up temporary staging & work directory only AFTER `published = true` is durable.
+        let _ = std::fs::remove_dir_all(&unpack_c);
+        let _ = std::fs::remove_dir_all(&work_dir_c);
+
+        Ok::<_, NzbError>((dest_c, final_files, job_snap, false))
+    })
+    .await
+    .map_err(|je| NzbError::Storage(format!("Publish worker panicked: {je}")))??;
+
+    let (final_dir, final_files, updated_job, injected_commit_fault) = publish_res;
+    if injected_commit_fault {
         // Record final_dir on job so caller can test crash between publish and DB commit
         job.final_dir = Some(final_dir);
         job.published = true;
@@ -674,35 +732,7 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
             "Injected fault: crash after publish before DB commit".into(),
         ));
     }
-
-    let final_files = collect_files_recursive(&final_dir)?;
-    stages.push(StageLogEntry {
-        name: "Move".into(),
-        actions: vec![format!(
-            "Published {} file(s) to {}",
-            final_files.len(),
-            final_dir.display()
-        )],
-    });
-
-    // Persist `published = true`, `final_dir`, and pre-script stages immediately BEFORE removing
-    // `work_dir` or running any post-processing script so a shutdown or crash during script
-    // execution never resets the job to `Queued`, re-downloads it, or duplicates output.
-    job.final_dir = Some(final_dir.clone());
-    job.published = true;
-    job.stage_log.extend(std::mem::take(&mut stages));
-    let has_script = {
-        let s = job.script.trim();
-        !s.is_empty() && !s.eq_ignore_ascii_case("none") && !s.eq_ignore_ascii_case("default")
-    };
-    if has_script {
-        job.status = JobStatus::RunningScript;
-    }
-    store.update_job(job)?;
-
-    // Clean up temporary staging & work directory on success
-    let _ = std::fs::remove_dir_all(&unpack_staging);
-    let _ = std::fs::remove_dir_all(&job.work_dir);
+    *job = updated_job;
 
     // Step 6: Post-Processing Script via `NZBRUSH_*` env vars
     let script_log = maybe_run_pp_script(
@@ -1059,7 +1089,17 @@ fn resolve_job_target_dir(cfg: &Config, category: &str) -> (PathBuf, bool) {
 }
 
 /// Publish directory atomically on same FS, or copy-to-temp-then-rename across filesystems.
-fn publish_directory(src_dir: &Path, dest_dir: &Path, force_cross_fs: bool) -> Result<()> {
+/// Checks `cancel` between 4 MiB copy chunks and right before final rename; cleans up the sibling
+/// temporary directory on cancellation or error so `dest_dir` is never partially created.
+fn publish_directory(
+    src_dir: &Path,
+    dest_dir: &Path,
+    force_cross_fs: bool,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(NzbError::Cancelled);
+    }
     if !force_cross_fs && std::fs::rename(src_dir, dest_dir).is_ok() {
         return Ok(());
     }
@@ -1076,40 +1116,130 @@ fn publish_directory(src_dir: &Path, dest_dir: &Path, force_cross_fs: bool) -> R
     if tmp_dest.exists() {
         let _ = std::fs::remove_dir_all(&tmp_dest);
     }
-    copy_dir_recursive(src_dir, &tmp_dest)?;
-    std::fs::rename(&tmp_dest, dest_dir)?;
+    if let Err(err) = copy_dir_recursive_cancellable(src_dir, &tmp_dest, cancel) {
+        let _ = std::fs::remove_dir_all(&tmp_dest);
+        return Err(err);
+    }
+    if cancel.load(Ordering::Relaxed) {
+        let _ = std::fs::remove_dir_all(&tmp_dest);
+        return Err(NzbError::Cancelled);
+    }
+    if let Err(err) = std::fs::rename(&tmp_dest, dest_dir) {
+        let _ = std::fs::remove_dir_all(&tmp_dest);
+        return Err(err.into());
+    }
     let _ = std::fs::remove_dir_all(src_dir);
     Ok(())
 }
 
-fn move_dir_contents(src_dir: &Path, dest_dir: &Path, force_cross_fs: bool) -> Result<()> {
-    for src in collect_files_recursive(src_dir)? {
-        let rel = src.strip_prefix(src_dir).unwrap_or(&src);
-        let target = unique_file_path(&dest_dir.join(rel));
+fn move_dir_contents(
+    src_dir: &Path,
+    dest_dir: &Path,
+    force_cross_fs: bool,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(NzbError::Cancelled);
+    }
+    let files = collect_files_recursive(src_dir)?;
+    let mut cross_fs_files: Vec<(PathBuf, PathBuf)> = Vec::new();
+
+    for src in files {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(NzbError::Cancelled);
+        }
+        let rel = src.strip_prefix(src_dir).unwrap_or(&src).to_path_buf();
+        if !force_cross_fs {
+            let target = unique_file_path(&dest_dir.join(&rel));
+            if let Some(p) = target.parent() {
+                std::fs::create_dir_all(p)?;
+            }
+            if std::fs::rename(&src, &target).is_ok() {
+                continue;
+            }
+        }
+        cross_fs_files.push((src, rel));
+    }
+
+    if cross_fs_files.is_empty() {
+        return Ok(());
+    }
+
+    // Stage all cross-volume files into a hidden temp directory inside `dest_dir` first so a
+    // mid-copy shutdown cleans up completely with zero partial files in `dest_dir`.
+    let tmp_root = dest_dir.join(format!("._nzbrush_tmp_flat_{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp_root)?;
+    let mut staged: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::with_capacity(cross_fs_files.len());
+    for (src, rel) in cross_fs_files {
+        let tmp_path = tmp_root.join(&rel);
+        if let Some(p) = tmp_path.parent() {
+            if let Err(e) = std::fs::create_dir_all(p) {
+                let _ = std::fs::remove_dir_all(&tmp_root);
+                return Err(e.into());
+            }
+        }
+        if let Err(err) = copy_file_cancellable(&src, &tmp_path, cancel) {
+            let _ = std::fs::remove_dir_all(&tmp_root);
+            return Err(err);
+        }
+        staged.push((src, tmp_path, rel));
+    }
+    if cancel.load(Ordering::Relaxed) {
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        return Err(NzbError::Cancelled);
+    }
+    for (src, tmp_path, rel) in staged {
+        let target = unique_file_path(&dest_dir.join(&rel));
         if let Some(p) = target.parent() {
             std::fs::create_dir_all(p)?;
         }
-        if !force_cross_fs && std::fs::rename(&src, &target).is_ok() {
-            continue;
-        }
-        let tmp = target.with_extension("nzbrush_part");
-        std::fs::copy(&src, &tmp)?;
-        std::fs::rename(&tmp, &target)?;
+        std::fs::rename(&tmp_path, &target)?;
         let _ = std::fs::remove_file(&src);
+    }
+    let _ = std::fs::remove_dir_all(&tmp_root);
+    Ok(())
+}
+
+fn copy_file_cancellable(src: &Path, dst: &Path, cancel: &AtomicBool) -> Result<()> {
+    use std::io::{Read, Write};
+
+    if cancel.load(Ordering::Relaxed) {
+        return Err(NzbError::Cancelled);
+    }
+    let mut reader = std::fs::File::open(src)?;
+    let mut writer = std::fs::File::create(dst)?;
+    let mut buf = vec![0u8; 4 * 1024 * 1024];
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            drop(writer);
+            let _ = std::fs::remove_file(dst);
+            return Err(NzbError::Cancelled);
+        }
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        writer.write_all(&buf[..n])?;
     }
     Ok(())
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
+fn copy_dir_recursive_cancellable(src: &Path, dst: &Path, cancel: &AtomicBool) -> Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(NzbError::Cancelled);
+    }
     std::fs::create_dir_all(dst)?;
     for entry in std::fs::read_dir(src)? {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(NzbError::Cancelled);
+        }
         let entry = entry?;
         let sp = entry.path();
         let dp = dst.join(entry.file_name());
         if sp.is_dir() {
-            copy_dir_recursive(&sp, &dp)?;
+            copy_dir_recursive_cancellable(&sp, &dp, cancel)?;
         } else {
-            std::fs::copy(&sp, &dp)?;
+            copy_file_cancellable(&sp, &dp, cancel)?;
         }
     }
     Ok(())
@@ -1373,5 +1503,36 @@ mod tests {
             use std::os::unix::fs::MetadataExt;
             assert_eq!(std::fs::metadata(&src).unwrap().nlink(), 1);
         }
+    }
+
+    #[test]
+    fn cross_device_publish_cancels_cleanly_without_partial_or_duplicate_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let complete = dir.path().join("complete");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&complete).unwrap();
+
+        let payload = vec![0x5Au8; 16 * 1024 * 1024];
+        std::fs::write(src.join("big.bin"), &payload).unwrap();
+
+        // 1) Pre-cancelled cross-device publish must abort immediately and leave zero artifacts.
+        let cancel = AtomicBool::new(true);
+        let dest = complete.join("xdev_job");
+        let err = publish_directory(&src, &dest, true, &cancel).unwrap_err();
+        assert!(matches!(err, NzbError::Cancelled));
+        assert!(!dest.exists(), "cancelled publish must not create dest");
+        assert!(
+            !complete.join("._nzbrush_tmp_xdev_job").exists(),
+            "cancelled publish must remove sibling temp dir"
+        );
+        assert!(src.join("big.bin").exists(), "source must remain intact for retry");
+
+        // 2) Subsequent uncancelled publish succeeds cleanly to the exact original name (no `.1`).
+        cancel.store(false, Ordering::Relaxed);
+        publish_directory(&src, &dest, true, &cancel).unwrap();
+        assert!(dest.join("big.bin").exists());
+        assert!(!complete.join("xdev_job.1").exists());
+        assert_eq!(std::fs::read(dest.join("big.bin")).unwrap().len(), payload.len());
     }
 }
