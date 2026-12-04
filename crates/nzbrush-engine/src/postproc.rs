@@ -556,6 +556,11 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
         }
 
         if !used_direct_unpack {
+            // Clear any stale `_UNPACK_` staging directory left behind by a prior crashed or
+            // interrupted run so `create_new` extraction never collides with stale partial files.
+            if unpack_staging.exists() {
+                let _ = std::fs::remove_dir_all(&unpack_staging);
+            }
             let mut work_files = list_non_meta_files(&job.work_dir)?;
             let mut first_archives = find_archive_entrypoints(&work_files);
 

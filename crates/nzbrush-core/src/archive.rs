@@ -1709,6 +1709,7 @@ pub struct DirectUnpacker {
     active_files: std::collections::HashMap<String, DirectUnpackActiveFile>,
     finished_files: Vec<PathBuf>,
     expecting_more_volumes: bool,
+    committed: bool,
 }
 
 impl DirectUnpacker {
@@ -1737,6 +1738,7 @@ impl DirectUnpacker {
             active_files: std::collections::HashMap::new(),
             finished_files: Vec::new(),
             expecting_more_volumes: false,
+            committed: false,
         }
     }
 
@@ -1864,6 +1866,10 @@ impl DirectUnpacker {
                 self.abort("First volume arrived out of order or obfuscated");
                 return Ok(false);
             }
+            // Remove any stale partial staging directory left behind by a prior crashed run.
+            if self.unpack_dir.exists() {
+                let _ = std::fs::remove_dir_all(&self.unpack_dir);
+            }
             std::fs::create_dir_all(&self.unpack_dir)?;
             self.format = if info.is_rar5 {
                 ArchiveFormat::Rar5
@@ -1968,7 +1974,15 @@ impl DirectUnpacker {
                     }
                 }
 
-                let (target, reserved_file) = create_unique_extract_file(&target)?;
+                let (target, reserved_file) = match create_unique_extract_file(&target) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        self.abort(&format!(
+                            "Direct Unpack failed to create output file: {e}"
+                        ));
+                        return Err(e.into());
+                    }
+                };
                 let out_file = if is_stored || ch.is_rar5 {
                     Some(BufWriter::with_capacity(64 * 1024, reserved_file))
                 } else {
@@ -2231,21 +2245,32 @@ impl DirectUnpacker {
         let _ = std::fs::remove_dir_all(&self.unpack_dir);
     }
 
-    pub fn finish(self) -> Option<ExtractReport> {
+    pub fn finish(mut self) -> Option<ExtractReport> {
         if !self.started || self.aborted || self.expecting_more_volumes || !self.active_files.is_empty() {
+            self.active_files.clear();
             if self.unpack_dir.exists() {
                 let _ = std::fs::remove_dir_all(&self.unpack_dir);
             }
             return None;
         }
+        self.committed = true;
         Some(ExtractReport {
             format: self.format,
-            extracted_files: self.finished_files,
+            extracted_files: std::mem::take(&mut self.finished_files),
             corrupt_files: Vec::new(),
-            source_volumes: self.consumed_volumes,
-            used_password_source: self.used_password.map(|p| p.source),
+            source_volumes: std::mem::take(&mut self.consumed_volumes),
+            used_password_source: self.used_password.take().map(|p| p.source),
             encrypted: self.any_encrypted,
         })
+    }
+}
+
+impl Drop for DirectUnpacker {
+    fn drop(&mut self) {
+        if !self.committed && self.started {
+            self.active_files.clear();
+            let _ = std::fs::remove_dir_all(&self.unpack_dir);
+        }
     }
 }
 

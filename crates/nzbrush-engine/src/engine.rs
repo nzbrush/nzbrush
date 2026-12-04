@@ -3567,8 +3567,12 @@ impl NzbEngine {
                 idx_pw.as_deref(),
                 cfg.password_file.as_deref(),
             );
+            let du_unpack_dir = job.work_dir.join(format!("_UNPACK_{}", job.nzo_id));
+            if du_unpack_dir.exists() {
+                let _ = std::fs::remove_dir_all(&du_unpack_dir);
+            }
             Some(DirectUnpacker::with_passwords(
-                job.work_dir.join(format!("_UNPACK_{}", job.nzo_id)),
+                du_unpack_dir,
                 cfg.flat_unpack,
                 candidates,
             ))
