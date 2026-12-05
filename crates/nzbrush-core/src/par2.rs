@@ -102,6 +102,31 @@ fn input_slice_constants(count: usize) -> Vec<u16> {
 struct Gf16NibbleTable {
     lo: [[u8; 16]; 4],
     hi: [[u8; 16]; 4],
+    /// `gf2p8affineqb` matrices of the same product on split `(lo, hi)` byte planes:
+    /// `[lo<-lo, lo<-hi, hi<-lo, hi<-hi]` (GFNI kernels).
+    #[cfg(target_arch = "x86_64")]
+    affine: [u64; 4],
+}
+
+impl Gf16NibbleTable {
+    fn new(lo: [[u8; 16]; 4], hi: [[u8; 16]; 4]) -> Self {
+        // Column j of the 16x16 bit matrix is coeff * 2^j: nibble j / 4, value 1 << (j % 4).
+        #[cfg(target_arch = "x86_64")]
+        let affine = {
+            let col_lo = |j: usize| lo[j / 4][1 << (j % 4)];
+            let col_hi = |j: usize| hi[j / 4][1 << (j % 4)];
+            let m = |f: &dyn Fn(usize) -> u8, base: usize| {
+                crate::simd::gf2p8_affine_from_cols(std::array::from_fn(|j| f(base + j)))
+            };
+            [m(&col_lo, 0), m(&col_lo, 8), m(&col_hi, 0), m(&col_hi, 8)]
+        };
+        Self {
+            lo,
+            hi,
+            #[cfg(target_arch = "x86_64")]
+            affine,
+        }
+    }
 }
 
 /// Build a 4-nibble GF(2^16) lookup table using only 4 `gf_mul` calls per nibble + XORs.
@@ -110,7 +135,7 @@ fn build_nibble_table(coeff: u16) -> Gf16NibbleTable {
     let mut lo = [[0u8; 16]; 4];
     let mut hi = [[0u8; 16]; 4];
     if coeff == 0 {
-        return Gf16NibbleTable { lo, hi };
+        return Gf16NibbleTable::new(lo, hi);
     }
     for nib in 0..4usize {
         let shift = nib * 4;
@@ -137,7 +162,7 @@ fn build_nibble_table(coeff: u16) -> Gf16NibbleTable {
             hi[nib][i] = (v >> 8) as u8;
         }
     }
-    Gf16NibbleTable { lo, hi }
+    Gf16NibbleTable::new(lo, hi)
 }
 
 /// Deinterleave little-endian 16-bit words in `src` into separate `lo` and `hi` byte planes.
@@ -451,10 +476,24 @@ fn gf_mul_add_planar_1out(
     };
     #[cfg(target_arch = "x86_64")]
     let mut i = {
-        if words >= 32 && crate::simd::x86_avx2() {
+        let caps = crate::simd::caps();
+        if words >= 64 && caps.avx512() {
+            // SAFETY: AVX-512 F/BW/VL (+GFNI) verified via the shared SIMD dispatch; slice
+            // lengths bounded by `words`.
+            unsafe {
+                if caps.gfni() {
+                    x86_simd::gf_mul_add_planar_1out_gfni512(dst_lo, dst_hi, n0, n1, n2, n3, tbl, words)
+                } else {
+                    x86_simd::gf_mul_add_planar_1out_avx512(dst_lo, dst_hi, n0, n1, n2, n3, tbl, words)
+                }
+            }
+        } else if words >= 32 && caps.gfni() {
+            // SAFETY: AVX2 + GFNI verified via the shared SIMD dispatch; lengths bounded by `words`.
+            unsafe { x86_simd::gf_mul_add_planar_1out_gfni256(dst_lo, dst_hi, n0, n1, n2, n3, tbl, words) }
+        } else if words >= 32 && caps.avx2() {
             // SAFETY: AVX2 support verified via runtime feature detection; slice lengths bounded by `words`.
             unsafe { x86_simd::gf_mul_add_planar_1out_avx2(dst_lo, dst_hi, n0, n1, n2, n3, tbl, words) }
-        } else if words >= 16 && crate::simd::x86_ssse3() {
+        } else if words >= 16 && caps.ssse3() {
             // SAFETY: SSSE3 support verified via runtime feature detection; slice lengths bounded by `words`.
             unsafe { x86_simd::gf_mul_add_planar_1out_ssse3(dst_lo, dst_hi, n0, n1, n2, n3, tbl, words) }
         } else {
@@ -582,9 +621,33 @@ fn gf_mul_add_planar_2out(
     };
     #[cfg(target_arch = "x86_64")]
     let mut i = {
-        // On 16-register x86_64, executing two zero-spill 1-output passes over L1-resident
-        // nibble planes avoids spilling half of the 16 lookup table registers to the stack.
-        if words >= 32 && crate::simd::x86_avx2() {
+        // AVX-512 (32 zmm) and GFNI (8 matrices) keep both outputs in registers and fuse them.
+        // The 16-register AVX2/SSSE3 paths instead run two zero-spill 1-output passes over
+        // L1-resident nibble planes rather than spilling half of the 16 lookup tables.
+        let caps = crate::simd::caps();
+        if words >= 64 && caps.avx512() {
+            // SAFETY: AVX-512 F/BW/VL (+GFNI) verified via the shared SIMD dispatch; 32 zmm
+            // registers hold both tables, so the two outputs share one pass over the planes.
+            unsafe {
+                if caps.gfni() {
+                    x86_simd::gf_mul_add_planar_2out_gfni512(
+                        [dst0_lo, dst0_hi, dst1_lo, dst1_hi], [n0, n1, n2, n3], [tbl0, tbl1], words,
+                    )
+                } else {
+                    x86_simd::gf_mul_add_planar_2out_avx512(
+                        [dst0_lo, dst0_hi, dst1_lo, dst1_hi], [n0, n1, n2, n3], [tbl0, tbl1], words,
+                    )
+                }
+            }
+        } else if words >= 32 && caps.gfni() {
+            // SAFETY: AVX2 + GFNI verified via the shared SIMD dispatch; the 8 matrices fit in
+            // registers, so both outputs share one pass.
+            unsafe {
+                x86_simd::gf_mul_add_planar_2out_gfni256(
+                    [dst0_lo, dst0_hi, dst1_lo, dst1_hi], [n0, n1, n2, n3], [tbl0, tbl1], words,
+                )
+            }
+        } else if words >= 32 && caps.avx2() {
             // SAFETY: AVX2 support verified via runtime feature detection; slice lengths bounded by `words`.
             unsafe {
                 let n = x86_simd::gf_mul_add_planar_1out_avx2(
@@ -595,7 +658,7 @@ fn gf_mul_add_planar_2out(
                 );
                 n
             }
-        } else if words >= 16 && crate::simd::x86_ssse3() {
+        } else if words >= 16 && caps.ssse3() {
             // SAFETY: SSSE3 support verified via runtime feature detection; slice lengths bounded by `words`.
             unsafe {
                 let n = x86_simd::gf_mul_add_planar_1out_ssse3(
@@ -1119,6 +1182,187 @@ mod x86_simd {
         }
         simd_words
     }
+
+    // ---- AVX-512BW nibble-shuffle kernels (64 words per step) -------------------------
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx2")]
+    unsafe fn bcast512(t: &[u8; 16]) -> __m512i {
+        _mm512_broadcast_i32x4(_mm_loadu_si128(t.as_ptr().cast()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx2")]
+    pub(super) unsafe fn gf_mul_add_planar_1out_avx512(
+        dst_lo: &mut [u8],
+        dst_hi: &mut [u8],
+        n0: &[u8],
+        n1: &[u8],
+        n2: &[u8],
+        n3: &[u8],
+        tbl: &Gf16NibbleTable,
+        words: usize,
+    ) -> usize {
+        let simd_words = words & !63usize;
+        let tl: [__m512i; 4] = std::array::from_fn(|k| bcast512(&tbl.lo[k]));
+        let th: [__m512i; 4] = std::array::from_fn(|k| bcast512(&tbl.hi[k]));
+        let p = [n0.as_ptr(), n1.as_ptr(), n2.as_ptr(), n3.as_ptr()];
+        let (dl, dh) = (dst_lo.as_mut_ptr(), dst_hi.as_mut_ptr());
+        let mut i = 0;
+        while i < simd_words {
+            let v: [__m512i; 4] = std::array::from_fn(|k| _mm512_loadu_si512(p[k].add(i).cast()));
+            // 0x96 = a ^ b ^ c.
+            let lo = _mm512_ternarylogic_epi32::<0x96>(
+                _mm512_loadu_si512(dl.add(i).cast()),
+                _mm512_shuffle_epi8(tl[0], v[0]),
+                _mm512_shuffle_epi8(tl[1], v[1]),
+            );
+            let lo = _mm512_ternarylogic_epi32::<0x96>(
+                lo,
+                _mm512_shuffle_epi8(tl[2], v[2]),
+                _mm512_shuffle_epi8(tl[3], v[3]),
+            );
+            let hi = _mm512_ternarylogic_epi32::<0x96>(
+                _mm512_loadu_si512(dh.add(i).cast()),
+                _mm512_shuffle_epi8(th[0], v[0]),
+                _mm512_shuffle_epi8(th[1], v[1]),
+            );
+            let hi = _mm512_ternarylogic_epi32::<0x96>(
+                hi,
+                _mm512_shuffle_epi8(th[2], v[2]),
+                _mm512_shuffle_epi8(th[3], v[3]),
+            );
+            _mm512_storeu_si512(dl.add(i).cast(), lo);
+            _mm512_storeu_si512(dh.add(i).cast(), hi);
+            i += 64;
+        }
+        simd_words
+    }
+
+    /// `dsts = [d0_lo, d0_hi, d1_lo, d1_hi]`, one pass over the nibble planes for both tables.
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx2")]
+    pub(super) unsafe fn gf_mul_add_planar_2out_avx512(
+        dsts: [&mut [u8]; 4],
+        planes: [&[u8]; 4],
+        tbls: [&Gf16NibbleTable; 2],
+        words: usize,
+    ) -> usize {
+        let simd_words = words & !63usize;
+        // t[o][half][k]: output o, half 0 = lo / 1 = hi, nibble plane k.
+        let t: [[[__m512i; 4]; 2]; 2] = std::array::from_fn(|o| {
+            [
+                std::array::from_fn(|k| bcast512(&tbls[o].lo[k])),
+                std::array::from_fn(|k| bcast512(&tbls[o].hi[k])),
+            ]
+        });
+        let d: [*mut u8; 4] = dsts.map(|x| x.as_mut_ptr());
+        let p: [*const u8; 4] = planes.map(|x| x.as_ptr());
+        let mut i = 0;
+        while i < simd_words {
+            let v: [__m512i; 4] = std::array::from_fn(|k| _mm512_loadu_si512(p[k].add(i).cast()));
+            for o in 0..2 {
+                for h in 0..2 {
+                    let dp = d[2 * o + h].add(i);
+                    let tt = &t[o][h];
+                    let acc = _mm512_ternarylogic_epi32::<0x96>(
+                        _mm512_loadu_si512(dp.cast()),
+                        _mm512_shuffle_epi8(tt[0], v[0]),
+                        _mm512_shuffle_epi8(tt[1], v[1]),
+                    );
+                    let acc = _mm512_ternarylogic_epi32::<0x96>(
+                        acc,
+                        _mm512_shuffle_epi8(tt[2], v[2]),
+                        _mm512_shuffle_epi8(tt[3], v[3]),
+                    );
+                    _mm512_storeu_si512(dp.cast(), acc);
+                }
+            }
+            i += 64;
+        }
+        simd_words
+    }
+
+    // ---- GFNI affine kernels ------------------------------------------------------------
+    //
+    // Multiplication by a constant is a 16x16 GF(2) matrix; on split byte planes it is four
+    // 8x8 blocks, each one `gf2p8affineqb`: lo' = Ll*lo ^ Lh*hi, hi' = Hl*lo ^ Hh*hi.
+    // Source bytes are rebuilt from the nibble planes (`n0 | n1 << 4`, `n2 | n3 << 4`);
+    // the planes hold values < 16, so the 16-bit shift never carries across bytes.
+
+    macro_rules! gfni_kernels {
+        (
+            $one:ident, $two:ident, $feat:literal, $w:literal, $vec:ty,
+            $load:ident, $store:ident, $set1:ident, $slli:ident, $or:ident, $xor:ident, $affine:ident
+        ) => {
+            #[allow(clippy::too_many_arguments)]
+            #[target_feature(enable = $feat)]
+            pub(super) unsafe fn $one(
+                dst_lo: &mut [u8],
+                dst_hi: &mut [u8],
+                n0: &[u8],
+                n1: &[u8],
+                n2: &[u8],
+                n3: &[u8],
+                tbl: &Gf16NibbleTable,
+                words: usize,
+            ) -> usize {
+                let simd_words = words & !($w - 1usize);
+                let m: [$vec; 4] = tbl.affine.map(|x| $set1(x as i64));
+                let p = [n0.as_ptr(), n1.as_ptr(), n2.as_ptr(), n3.as_ptr()];
+                let (dl, dh) = (dst_lo.as_mut_ptr(), dst_hi.as_mut_ptr());
+                let mut i = 0;
+                while i < simd_words {
+                    let lo = $or($load(p[0].add(i).cast()), $slli::<4>($load(p[1].add(i).cast())));
+                    let hi = $or($load(p[2].add(i).cast()), $slli::<4>($load(p[3].add(i).cast())));
+                    let pl = $xor($affine::<0>(lo, m[0]), $affine::<0>(hi, m[1]));
+                    let ph = $xor($affine::<0>(lo, m[2]), $affine::<0>(hi, m[3]));
+                    $store(dl.add(i).cast(), $xor($load(dl.add(i).cast()), pl));
+                    $store(dh.add(i).cast(), $xor($load(dh.add(i).cast()), ph));
+                    i += $w;
+                }
+                simd_words
+            }
+
+            /// `dsts = [d0_lo, d0_hi, d1_lo, d1_hi]`, one pass over the planes for both tables.
+            #[target_feature(enable = $feat)]
+            pub(super) unsafe fn $two(
+                dsts: [&mut [u8]; 4],
+                planes: [&[u8]; 4],
+                tbls: [&Gf16NibbleTable; 2],
+                words: usize,
+            ) -> usize {
+                let simd_words = words & !($w - 1usize);
+                let m: [[$vec; 4]; 2] = tbls.map(|t| t.affine.map(|x| $set1(x as i64)));
+                let d: [*mut u8; 4] = dsts.map(|x| x.as_mut_ptr());
+                let p: [*const u8; 4] = planes.map(|x| x.as_ptr());
+                let mut i = 0;
+                while i < simd_words {
+                    let lo = $or($load(p[0].add(i).cast()), $slli::<4>($load(p[1].add(i).cast())));
+                    let hi = $or($load(p[2].add(i).cast()), $slli::<4>($load(p[3].add(i).cast())));
+                    for o in 0..2 {
+                        for h in 0..2 {
+                            let dp = d[2 * o + h].add(i);
+                            let prod = $xor($affine::<0>(lo, m[o][2 * h]), $affine::<0>(hi, m[o][2 * h + 1]));
+                            $store(dp.cast(), $xor($load(dp.cast()), prod));
+                        }
+                    }
+                    i += $w;
+                }
+                simd_words
+            }
+        };
+    }
+
+    gfni_kernels!(
+        gf_mul_add_planar_1out_gfni256, gf_mul_add_planar_2out_gfni256, "gfni,avx2", 32, __m256i,
+        _mm256_loadu_si256, _mm256_storeu_si256, _mm256_set1_epi64x, _mm256_slli_epi16,
+        _mm256_or_si256, _mm256_xor_si256, _mm256_gf2p8affine_epi64_epi8
+    );
+    gfni_kernels!(
+        gf_mul_add_planar_1out_gfni512, gf_mul_add_planar_2out_gfni512,
+        "gfni,avx512f,avx512bw,avx512vl,avx2", 64, __m512i,
+        _mm512_loadu_si512, _mm512_storeu_si512, _mm512_set1_epi64, _mm512_slli_epi16,
+        _mm512_or_si512, _mm512_xor_si512, _mm512_gf2p8affine_epi64_epi8
+    );
 }
 
 /// Multiply-accumulate slice `src` by GF(2^16) factor `coeff` into `dst` (little-endian u16 words).
@@ -6237,6 +6481,67 @@ pub fn create_par2_set(
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn gf16_affine_matrices_reproduce_field_multiplication() {
+        use crate::simd::gf2p8_affine_model as aff;
+        for coeff in [0u16, 1, 2, 3, 0x100, 0x8000, 0x1234, 0xABCD, 0xFFFF] {
+            let m = build_nibble_table(coeff).affine;
+            for x in [0u16, 1, 0x80, 0x100, 0x8000, 0x00FF, 0xFF00, 0x5A3C, 0xFFFF] {
+                let (lo, hi) = (x as u8, (x >> 8) as u8);
+                let want = gf_mul(coeff, x);
+                let got_lo = aff(lo, m[0]) ^ aff(hi, m[1]);
+                let got_hi = aff(lo, m[2]) ^ aff(hi, m[3]);
+                assert_eq!(u16::from_le_bytes([got_lo, got_hi]), want, "coeff={coeff:#x} x={x:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn gf16_planar_and_slice_kernels_match_scalar_at_every_simd_level() {
+        let coeffs = [1u16, 2, 0x100B, 0x8001, 0xBEEF];
+        // Word counts straddling every kernel width (16 / 32 / 64) and their tails.
+        for words in [0usize, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 200, 1000] {
+            let src: Vec<u16> = (0..words).map(|i| (i as u16).wrapping_mul(0x9E37) ^ 0x5AC3).collect();
+            let planes: [Vec<u8>; 4] =
+                std::array::from_fn(|k| src.iter().map(|w| ((w >> (4 * k)) & 0xF) as u8).collect());
+            let init: Vec<u16> = (0..words).map(|i| (i as u16).wrapping_mul(0x3141)).collect();
+            let expect = |c: u16| -> Vec<u16> { init.iter().zip(&src).map(|(d, s)| d ^ gf_mul(c, *s)).collect() };
+            let split = |v: &[u16]| -> (Vec<u8>, Vec<u8>) {
+                (v.iter().map(|w| *w as u8).collect(), v.iter().map(|w| (w >> 8) as u8).collect())
+            };
+            let join = |lo: &[u8], hi: &[u8]| -> Vec<u16> {
+                lo.iter().zip(hi).map(|(l, h)| u16::from_le_bytes([*l, *h])).collect()
+            };
+            let src_bytes: Vec<u8> = src.iter().flat_map(|w| w.to_le_bytes()).collect();
+            for caps in crate::simd::all_supported() {
+                crate::simd::with_caps(caps, || {
+                    for (ci, &c0) in coeffs.iter().enumerate() {
+                        let c1 = coeffs[(ci + 1) % coeffs.len()];
+                        let (t0, t1) = (build_nibble_table(c0), build_nibble_table(c1));
+                        let [n0, n1, n2, n3] = &planes;
+
+                        let (mut lo, mut hi) = split(&init);
+                        gf_mul_add_planar_1out(&mut lo, &mut hi, n0, n1, n2, n3, &t0);
+                        assert_eq!(join(&lo, &hi), expect(c0), "1out {caps:?} words={words} c={c0:#x}");
+
+                        let (mut l0, mut h0) = split(&init);
+                        let (mut l1, mut h1) = split(&init);
+                        gf_mul_add_planar_2out(&mut l0, &mut h0, &mut l1, &mut h1, n0, n1, n2, n3, &t0, &t1);
+                        assert_eq!(join(&l0, &h0), expect(c0), "2out[0] {caps:?} words={words}");
+                        assert_eq!(join(&l1, &h1), expect(c1), "2out[1] {caps:?} words={words}");
+
+                        let mut dst: Vec<u8> = init.iter().flat_map(|w| w.to_le_bytes()).collect();
+                        gf_mul_add_slice(&mut dst, &src_bytes, c0);
+                        assert_eq!(join(&dst.iter().step_by(2).copied().collect::<Vec<_>>(),
+                                        &dst.iter().skip(1).step_by(2).copied().collect::<Vec<_>>()),
+                                   expect(c0), "slice {caps:?} words={words} c={c0:#x}");
+                    }
+                });
+            }
+        }
+    }
 
     #[test]
     fn strict_range_verify_preserves_slice_indices_and_checks_both_hashes() {
