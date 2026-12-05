@@ -18,6 +18,7 @@ pub struct ClientAccess {
     pub peer_ip: IpAddr,
     pub effective_ip: IpAddr,
     pub via_trusted_proxy: bool,
+    pub peer_is_trusted_proxy: bool,
     pub is_local: bool,
 }
 
@@ -53,6 +54,7 @@ pub fn resolve_client_access(
         peer_ip,
         effective_ip,
         via_trusted_proxy,
+        peer_is_trusted_proxy: trusted_proxy,
         is_local,
     }
 }
@@ -92,7 +94,10 @@ pub fn extract_session_id(headers: &HeaderMap) -> Option<&str> {
     None
 }
 
-/// Returns true if the mode modifies daemon configuration or lifecycle state.
+/// Returns true if the mode modifies daemon configuration, touches sensitive filesystem/backup
+/// paths, or triggers outbound diagnostic probes using stored configuration.
+/// Note: `revoke_session` is intentionally excluded from `config_lock` so an administrator can
+/// still revoke compromised sessions while configuration is locked.
 pub fn is_config_write_mode(mode: &str) -> bool {
     matches!(
         mode,
@@ -101,6 +106,7 @@ pub fn is_config_write_mode(mode: &str) -> bool {
             | "config"
             | "set_server"
             | "del_server"
+            | "test_server"
             | "set_category"
             | "del_category"
             | "set_sorting"
@@ -108,25 +114,141 @@ pub fn is_config_write_mode(mode: &str) -> bool {
             | "reorder_sorting"
             | "set_notification"
             | "del_notification"
+            | "test_notification"
             | "set_schedule"
             | "del_schedule"
             | "set_rss"
             | "del_rss"
             | "set_indexer"
             | "del_indexer"
+            | "test_indexer"
             | "set_proxy"
+            | "proxy_test"
             | "set_special"
             | "reset_special"
             | "set_loglevel"
             | "set_ui_prefs"
             | "reset_server_stats"
             | "orphan_action"
+            | "browse_dir"
+            | "benchmark"
             | "restart"
             | "shutdown"
+            | "backup"
+            | "backup_config"
             | "restore"
             | "restore_config"
-            | "revoke_session"
     )
+}
+
+/// Returns true if the API request is strictly read-only and safe to serve over HTTP GET
+/// under cookie-based web session authentication.
+pub fn is_session_readonly_mode(mode: &str, params: &HashMap<String, String>) -> bool {
+    match mode {
+        "version"
+        | "auth"
+        | "sessions"
+        | "get_files"
+        | "scriptlog"
+        | "status"
+        | "fullstatus"
+        | "server_stats"
+        | "get_cats"
+        | "get_scripts"
+        | "get_config"
+        | "get_rss"
+        | "get_schedules"
+        | "search_indexers"
+        | "orphans"
+        | "get_logs"
+        | "get_ui_prefs"
+        | "special_meta"
+        | "proxy_explain"
+        | "preview_sorting"
+        | "rss_items"
+        | "notification_records"
+        | "browse_dir" => true,
+        "queue" | "history" => params
+            .get("name")
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true),
+        "warnings" => !params
+            .get("name")
+            .map(|s| s.trim().eq_ignore_ascii_case("clear"))
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
+/// Verify CSRF protections for cookie-authenticated state-changing POST requests:
+/// 1. `Sec-Fetch-Site` (when present) must be `same-origin` or `none` (rejects both `cross-site`
+///    and same-host different-port `same-site` requests).
+/// 2. `Origin` (when present) must match the request `Host` authority (exact host + port).
+/// 3. `X-CSRF-Token` header must match the active session's per-session CSRF token.
+pub fn verify_session_csrf(
+    headers: &HeaderMap,
+    expected_csrf_token: &str,
+) -> Result<(), &'static str> {
+    if let Some(sfs) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+        let sfs_l = sfs.trim().to_ascii_lowercase();
+        if !matches!(sfs_l.as_str(), "same-origin" | "none") {
+            return Err("Cross-origin or cross-port session request rejected");
+        }
+    }
+
+    if let Some(origin) = headers.get(axum::http::header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        let origin_trimmed = origin.trim();
+        if origin_trimmed.eq_ignore_ascii_case("null") {
+            return Err("Opaque Origin rejected for session request");
+        }
+        let parsed = url::Url::parse(origin_trimmed)
+            .map_err(|_| "Malformed Origin header for session request")?;
+        let origin_host = parsed
+            .host_str()
+            .ok_or("Missing Origin host for session request")?;
+        let origin_authority = match parsed.port() {
+            Some(port) => format!("{origin_host}:{port}"),
+            None => origin_host.to_string(),
+        };
+        let req_host = headers
+            .get(axum::http::header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty());
+        if let Some(host_hdr) = req_host {
+            let norm_host = strip_default_port(host_hdr, parsed.scheme());
+            let norm_origin = strip_default_port(&origin_authority, parsed.scheme());
+            if !norm_host.eq_ignore_ascii_case(&norm_origin) {
+                return Err("Origin does not match Host for session request");
+            }
+        }
+    }
+
+    let provided = headers
+        .get("x-csrf-token")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim())
+        .unwrap_or("");
+    if provided.is_empty()
+        || !constant_time_eq(provided.as_bytes(), expected_csrf_token.as_bytes())
+    {
+        return Err("Missing or invalid X-CSRF-Token header");
+    }
+
+    Ok(())
+}
+
+fn strip_default_port(authority: &str, scheme: &str) -> String {
+    if scheme.eq_ignore_ascii_case("http") {
+        if let Some(h) = authority.strip_suffix(":80") {
+            return h.to_string();
+        }
+    } else if scheme.eq_ignore_ascii_case("https") {
+        if let Some(h) = authority.strip_suffix(":443") {
+            return h.to_string();
+        }
+    }
+    authority.to_string()
 }
 
 /// Extract the API key from parameters (`apikey`) or the `X-Api-Key` header.
@@ -260,7 +382,7 @@ pub fn authorize_api_call(
                 }
             }
             InetExposure::ApiOnly | InetExposure::FullApi | InetExposure::FullWebNoConfig => {
-                if is_config_write_mode(mode) {
+                if is_config_write_mode(mode) || mode == "revoke_session" {
                     return Err("External configuration modification denied");
                 }
             }
@@ -359,6 +481,7 @@ mod tests {
             peer_ip: IpAddr::from([127, 0, 0, 1]),
             effective_ip: IpAddr::from([127, 0, 0, 1]),
             via_trusted_proxy: false,
+            peer_is_trusted_proxy: false,
             is_local: true,
         };
 

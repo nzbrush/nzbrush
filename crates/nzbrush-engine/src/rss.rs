@@ -477,21 +477,24 @@ async fn fetch_single_rss_url(
     url: &str,
 ) -> Result<Vec<ParsedRssEntry>> {
     let client = build_http_client(&cfg.proxy, url, 20)?;
-    let resp = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| NzbError::Storage(format!("RSS fetch '{feed_name}' failed: {e}")))?;
+    let resp = client.get(url).send().await.map_err(|e| {
+        NzbError::Storage(format!(
+            "RSS fetch '{feed_name}' failed: {}",
+            nzbrush_core::config::redact_urls_in_text(&e.without_url().to_string())
+        ))
+    })?;
     if !resp.status().is_success() {
         return Err(NzbError::Storage(format!(
             "RSS feed '{feed_name}' returned HTTP {}",
             resp.status()
         )));
     }
-    let text = resp
-        .text()
-        .await
-        .map_err(|e| NzbError::Storage(format!("RSS read '{feed_name}' failed: {e}")))?;
+    let text = resp.text().await.map_err(|e| {
+        NzbError::Storage(format!(
+            "RSS read '{feed_name}' failed: {}",
+            nzbrush_core::config::redact_urls_in_text(&e.without_url().to_string())
+        ))
+    })?;
     parse_rss_xml(&text)
 }
 

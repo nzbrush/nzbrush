@@ -279,6 +279,7 @@
         }
         APP.clearAllSensitiveState();
         APP.state.apiKey = "";
+        APP.state.csrfToken = (res.data && res.data.csrf_token) || "";
         localStorage.removeItem("nzbrush_apikey");
         await APP.checkAuthAndBoot();
       });
@@ -648,10 +649,11 @@
   }
 
   /* Queue Delete Confirmation Modal */
-  function confirmQueueDelete(ids, names, triggerEl) {
+  function confirmQueueDelete(ids, names, triggerEl, paths = []) {
     const idList = Array.from(ids);
     if (!idList.length) return;
     const previewNames = names.slice(0, 8);
+    const pathPreview = (paths || []).filter(Boolean).slice(0, 4);
     const wrap = document.createElement("div");
     wrap.className = "stack";
     wrap.innerHTML = `
@@ -660,6 +662,7 @@
         ${previewNames.map((n) => `<li>${esc(n)}</li>`).join("")}
         ${idList.length > previewNames.length ? `<li>...and ${idList.length - previewNames.length} more</li>` : ""}
       </ul>
+      ${pathPreview.length ? `<div class="muted"><strong>Working directory path(s) deleted if <code>del_files=1</code>:</strong><br><span class="mono">${pathPreview.map(esc).join("<br>")}</span></div>` : ""}
       <div class="detail-box stack">
         <label class="check">
           <input type="radio" name="q-del-mode" value="0" checked />
@@ -893,7 +896,7 @@
       resultsHost.innerHTML = `<div class="muted">Uploading ${files.length} file(s)...</div>`;
       const shared = collectSharedAddParams();
       const cards = [];
-      let anyFailed = false;
+      const failedFiles = [];
       for (const f of files) {
         const fd = new FormData();
         fd.append("nzbfile", f, f.name);
@@ -907,7 +910,7 @@
         if (res.ok && ids.length) {
           cards.push(`<div class="banner ok"><span><strong>${esc(f.name)}</strong>: Enqueued (${esc(ids.join(", "))})</span>${APP.state.authStatus === "authenticated" ? `<button type="button" class="sm secondary" data-jump-queue="${esc(ids[0])}">View in Queue</button>` : ""}</div>`);
         } else {
-          anyFailed = true;
+          failedFiles.push(f);
           cards.push(`<div class="banner danger" role="alert"><span><strong>${esc(f.name)}</strong>: Rejected — ${esc(res.error || "Invalid NZB")}</span></div>`);
         }
       }
@@ -915,10 +918,8 @@
       resultsHost.querySelectorAll("[data-jump-queue]").forEach((b) => {
         b.addEventListener("click", () => APP.navigate("queue"));
       });
-      if (!anyFailed) {
-        fileInput.value = "";
-        updatePickedFiles([]);
-      }
+      fileInput.value = "";
+      updatePickedFiles(failedFiles);
       btn.disabled = false;
       if (APP.state.authStatus === "authenticated") await APP.refreshActiveView(true);
     });
@@ -1090,7 +1091,7 @@
               let scriptHtml = `<div class="muted">Loading script log...</div>`;
               if (slCache) {
                 if (slCache.error) {
-                  scriptHtml = `<div class="banner danger"><span>Script log unavailable: ${esc(slCache.error)}</span></div>`;
+                  scriptHtml = `<div class="banner danger"><span>Script log unavailable: ${esc(slCache.error)}</span><button type="button" class="secondary sm" data-retry-scriptlog="${esc(item.nzo_id)}">Retry</button></div>`;
                 } else if (!slCache.entries || !slCache.entries.length) {
                   scriptHtml = `<div class="muted">${item.script && item.script !== "None" ? "Script produced no output (empty log)." : "No post-processing script ran for this job."}</div>`;
                 } else {
@@ -1187,8 +1188,8 @@
     wrap.innerHTML = `
       <p>Retry failed job <strong>${esc(item.name)}</strong> with an archive password and/or replacement NZB file.</p>
       <label class="field">
-        <span>Archive Password (optional)</span>
-        <input id="retry-pw-input" type="text" value="${esc(item.password || "")}" placeholder="Enter decryption password" />
+        <span>Archive Password (optional — leave blank to keep existing)</span>
+        <input id="retry-pw-input" type="password" value="" autocomplete="new-password" placeholder="${item.password ? "Existing password set (leave blank to keep)" : "Enter decryption password"}" />
       </label>
       <label class="field">
         <span>Replacement NZB File (optional)</span>
@@ -1638,7 +1639,11 @@
         const s = slots.find((x) => x.nzo_id === id);
         return s ? `${s.filename} (${id})` : id;
       });
-      confirmQueueDelete(ids, names, ev.currentTarget);
+      const paths = ids.map((id) => {
+        const s = slots.find((x) => x.nzo_id === id);
+        return s ? s.work_dir || "" : "";
+      });
+      confirmQueueDelete(ids, names, ev.currentTarget, paths);
     });
     document.getElementById("btn-q-clear-sel").addEventListener("click", () => {
       APP.state.selectedQueueIds.clear();
@@ -1707,7 +1712,7 @@
         if (!r.ok) APP.showToast(r.error, "danger", true);
         await APP.refreshActiveView(true);
       } else if (act === "delete") {
-        confirmQueueDelete([id], [slot ? `${slot.filename} (${id})` : id], btn);
+        confirmQueueDelete([id], [slot ? `${slot.filename} (${id})` : id], btn, [slot ? slot.work_dir || "" : ""]);
       }
     });
 
@@ -1878,6 +1883,15 @@
         return;
       }
 
+      const retryLogBtn = ev.target.closest("button[data-retry-scriptlog]");
+      if (retryLogBtn) {
+        const logId = retryLogBtn.dataset.retryScriptlog;
+        APP.state.scriptLogCache.delete(logId);
+        renderHistory();
+        await loadScriptLog(logId);
+        return;
+      }
+
       const btn = ev.target.closest("button[data-h-act]");
       if (!btn) return;
       const act = btn.dataset.hAct;
@@ -1890,6 +1904,10 @@
           renderHistory();
         } else {
           APP.state.expandedHistoryIds.add(id);
+          const cached = APP.state.scriptLogCache.get(id);
+          if (cached && cached.error) {
+            APP.state.scriptLogCache.delete(id);
+          }
           renderHistory();
           if (!APP.state.scriptLogCache.has(id)) {
             await loadScriptLog(id);

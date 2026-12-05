@@ -461,6 +461,41 @@ pub fn redact_url_secrets(raw: &str) -> String {
     out
 }
 
+/// Redact credentials and sensitive query parameters from every URL embedded anywhere in `text`,
+/// including URLs wrapped in parentheses, quotes, or trailing punctuation (e.g. HTTP client errors).
+pub fn redact_urls_in_text(text: &str) -> String {
+    if !text.contains("://") {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(scheme_pos) = rest.find("://") {
+        let prefix = &rest[..scheme_pos];
+        let scheme_start = prefix
+            .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        out.push_str(&prefix[..scheme_start]);
+        let url_and_after = &rest[scheme_start..];
+        let mut url_end = url_and_after
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')'))
+            .unwrap_or(url_and_after.len());
+        while url_end > 0
+            && matches!(
+                url_and_after.as_bytes()[url_end - 1],
+                b'.' | b',' | b';' | b':' | b']'
+            )
+        {
+            url_end -= 1;
+        }
+        let raw_url = &url_and_after[..url_end];
+        out.push_str(&redact_url_secrets(raw_url));
+        rest = &url_and_after[url_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Notification event types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

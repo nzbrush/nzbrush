@@ -111,17 +111,21 @@ async fn query_single_indexer(
         pairs.append_pair("limit", &limit.to_string());
     }
     let url_str = url.to_string();
-    let client = build_http_client(&cfg.proxy, &url_str, 20).map_err(|e| e.to_string())?;
+    let client = build_http_client(&cfg.proxy, &url_str, 20)
+        .map_err(|e| nzbrush_core::config::redact_urls_in_text(&e.to_string()))?;
     let http_resp = client
         .get(&url_str)
         .send()
         .await
-        .map_err(|e| format!("Request failed: {e}"))?;
+        .map_err(|e| format!("Request failed: {}", nzbrush_core::config::redact_urls_in_text(&e.without_url().to_string())))?;
     if !http_resp.status().is_success() {
         return Err(format!("HTTP {}", http_resp.status()));
     }
-    let body = http_resp.text().await.map_err(|e| e.to_string())?;
-    let parsed = parse_rss_xml(&body).map_err(|e| e.to_string())?;
+    let body = http_resp
+        .text()
+        .await
+        .map_err(|e| nzbrush_core::config::redact_urls_in_text(&e.without_url().to_string()))?;
+    let parsed = parse_rss_xml(&body).map_err(|e| nzbrush_core::config::redact_urls_in_text(&e.to_string()))?;
     Ok(parsed
         .into_iter()
         .map(|e| IndexerSearchItem {

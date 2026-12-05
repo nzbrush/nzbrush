@@ -1,7 +1,9 @@
 use axum::extract::State;
-use axum::response::Html;
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue};
+use axum::response::{Html, IntoResponse, Response};
 use nzbrush_engine::engine::NzbEngine;
 use std::sync::Arc;
+use uuid::Uuid;
 
 const INDEX_HTML: &str = include_str!("../ui/index.html");
 const STYLES_CSS: &str = include_str!("../ui/styles.css");
@@ -11,13 +13,16 @@ const MAIN_JS: &str = include_str!("../ui/views-main.js");
 const CONFIG_JS: &str = include_str!("../ui/views-config.js");
 const STATUS_JS: &str = include_str!("../ui/views-status.js");
 
-/// Self-contained embedded Web UI honoring reverse-proxy `url_base` prefix.
-pub async fn ui_index_handler(State(engine): State<Arc<NzbEngine>>) -> Html<String> {
+/// Self-contained embedded Web UI honoring reverse-proxy `url_base` prefix,
+/// served with strict nonce-based CSP and framing/MIME-sniffing protections.
+pub async fn ui_index_handler(State(engine): State<Arc<NzbEngine>>) -> Response {
     let cfg = engine.config_snapshot();
     let base = normalize_url_base(&cfg.url_base);
     let base_json = serde_json::to_string(&base).unwrap_or_else(|_| "\"\"".to_string());
+    let nonce = Uuid::new_v4().simple().to_string();
 
     let html = INDEX_HTML
+        .replace("__CSP_NONCE__", &nonce)
         .replace("/*__CSS__*/", STYLES_CSS)
         .replace("__BASE_JSON__", &base_json)
         .replace("__BASE__", &base)
@@ -27,7 +32,31 @@ pub async fn ui_index_handler(State(engine): State<Arc<NzbEngine>>) -> Html<Stri
         .replace("/*__CONFIG_JS__*/", CONFIG_JS)
         .replace("/*__STATUS_JS__*/", STATUS_JS);
 
-    Html(html)
+    let csp = format!(
+        "default-src 'self'; script-src 'nonce-{nonce}'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'self'; base-uri 'self'; form-action 'self'"
+    );
+    let mut headers = HeaderMap::new();
+    if let Ok(val) = HeaderValue::from_str(&csp) {
+        headers.insert(HeaderName::from_static("content-security-policy"), val);
+    }
+    headers.insert(
+        HeaderName::from_static("x-frame-options"),
+        HeaderValue::from_static("SAMEORIGIN"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("same-origin"),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+
+    (headers, Html(html)).into_response()
 }
 
 pub fn normalize_url_base(raw: &str) -> String {

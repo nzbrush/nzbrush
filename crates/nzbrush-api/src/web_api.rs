@@ -4,10 +4,10 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::Response;
 use jiff::Timestamp;
 use nzbrush_core::config::{
-    mask_secret, redact_url_secrets, Config, IndexerConfig, IpVersion, NotificationChannel,
-    NotificationChannelKind, NotifyEvent, PostProcessLevel, Priority, ProxyConfig, RssFeedConfig,
-    RssFilterAction, RssFilterRule, ScheduleAction, ScheduleItem, ServerConfig, SmtpTlsMode,
-    SortType, SortingRule, TlsVerifyLevel, SECRET_MASK,
+    mask_secret, redact_url_secrets, redact_urls_in_text, Config, IndexerConfig, IpVersion,
+    NotificationChannel, NotificationChannelKind, NotifyEvent, PostProcessLevel, Priority,
+    ProxyConfig, RssFeedConfig, RssFilterAction, RssFilterRule, ScheduleAction, ScheduleItem,
+    ServerConfig, SmtpTlsMode, SortType, SortingRule, TlsVerifyLevel, SECRET_MASK,
 };
 use nzbrush_core::sorting::{parse_media_name, plan_file_sort, ParsedMedia};
 use nzbrush_core::state::{HistoryRecord, JobRecord};
@@ -132,7 +132,40 @@ pub fn matches_history_search(h: &HistoryRecord, raw_query: &str) -> bool {
     true
 }
 
-/// Optional username/password web login creating an HttpOnly session cookie.
+pub const SESSION_TTL_SECS: i64 = 7 * 24 * 3600;
+const LOGIN_MAX_FAILURES: u32 = 5;
+const LOGIN_WINDOW_SECS: i64 = 300;
+const LOGIN_LOCKOUT_SECS: i64 = 300;
+
+fn is_https_request(headers: &HeaderMap, client: &ClientAccess) -> bool {
+    if client.peer_is_trusted_proxy {
+        if let Some(proto) = headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+        {
+            if proto
+                .split(',')
+                .next()
+                .map(|s| s.trim().eq_ignore_ascii_case("https"))
+                .unwrap_or(false)
+            {
+                return true;
+            }
+        }
+        if let Some(fwd) = headers.get("forwarded").and_then(|v| v.to_str().ok()) {
+            if fwd.to_ascii_lowercase().contains("proto=https") {
+                return true;
+            }
+        }
+    }
+    headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(|o| o.trim().to_ascii_lowercase().starts_with("https://"))
+        .unwrap_or(false)
+}
+
+/// Optional username/password web login creating an HttpOnly SameSite=Strict session cookie.
 pub fn handle_login(
     state: &ApiState,
     params: &HashMap<String, String>,
@@ -150,22 +183,55 @@ pub fn handle_login(
             None,
         );
     }
-    let user = params
-        .get("username")
-        .map(|s| s.trim())
-        .unwrap_or("");
+
+    let now = Timestamp::now().as_second();
+    {
+        let mut failures = state.login_failures.lock();
+        if failures.len() > 1024 {
+            failures.retain(|_, (_, ts)| now.saturating_sub(*ts) < LOGIN_LOCKOUT_SECS);
+        }
+        if let Some(&(count, last_ts)) = failures.get(&client.effective_ip) {
+            let elapsed = now.saturating_sub(last_ts);
+            if count >= LOGIN_MAX_FAILURES && elapsed < LOGIN_LOCKOUT_SECS {
+                let retry_after = LOGIN_LOCKOUT_SECS - elapsed;
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    json!({
+                        "status": false,
+                        "error": format!("Too many failed login attempts; retry after {retry_after}s"),
+                        "retry_after_secs": retry_after,
+                    }),
+                    None,
+                );
+            }
+        }
+    }
+
+    let user = params.get("username").map(|s| s.trim()).unwrap_or("");
     let pass = params.get("password").map(|s| s.as_str()).unwrap_or("");
     let ok = constant_time_eq(user.as_bytes(), cfg.web_username.trim().as_bytes())
         && constant_time_eq(pass.as_bytes(), cfg.web_password.as_bytes());
     if !ok {
+        let mut failures = state.login_failures.lock();
+        let entry = failures.entry(client.effective_ip).or_insert((0, now));
+        if now.saturating_sub(entry.1) >= LOGIN_WINDOW_SECS {
+            entry.0 = 1;
+        } else {
+            entry.0 = entry.0.saturating_add(1);
+        }
+        entry.1 = now;
         return (
             StatusCode::UNAUTHORIZED,
             json!({ "status": false, "error": "Invalid username or password" }),
             None,
         );
     }
+
+    state.login_failures.lock().remove(&client.effective_ip);
+
     let sid = format!("nzbs_{}", Uuid::new_v4().simple());
-    let now = Timestamp::now().as_second();
+    let revoke_id = format!("sid_{}", &Uuid::new_v4().simple().to_string()[..16]);
+    let csrf_token = format!("csrf_{}", Uuid::new_v4().simple());
     let ua = headers
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
@@ -173,38 +239,55 @@ pub fn handle_login(
         .chars()
         .take(120)
         .collect();
-    state.sessions.lock().insert(
-        sid.clone(),
-        WebSession {
-            id: sid.clone(),
-            username: cfg.web_username.clone(),
-            created_at: now,
-            last_seen: now,
-            remote_ip: client.effective_ip.to_string(),
-            user_agent: ua,
-        },
-    );
+    {
+        let mut sessions = state.sessions.lock();
+        sessions.retain(|_, s| now < s.expires_at);
+        sessions.insert(
+            sid.clone(),
+            WebSession {
+                id: sid.clone(),
+                revoke_id: revoke_id.clone(),
+                csrf_token: csrf_token.clone(),
+                username: cfg.web_username.clone(),
+                created_at: now,
+                last_seen: now,
+                expires_at: now.saturating_add(SESSION_TTL_SECS),
+                remote_ip: client.effective_ip.to_string(),
+                user_agent: ua,
+            },
+        );
+    }
     let base = crate::ui::normalize_url_base(&cfg.url_base);
     let cookie_path = if base.is_empty() {
         "/".to_string()
     } else {
         base
     };
+    let secure_attr = if is_https_request(headers, client) {
+        "; Secure"
+    } else {
+        ""
+    };
     let cookie = format!(
-        "nzbrush_session={sid}; Path={cookie_path}; HttpOnly; SameSite=Lax; Max-Age=604800"
+        "nzbrush_session={sid}; Path={cookie_path}; HttpOnly; SameSite=Strict; Max-Age={SESSION_TTL_SECS}{secure_attr}"
     );
     (
         StatusCode::OK,
         json!({
             "status": true,
             "username": cfg.web_username,
-            "session_id": &sid[..12.min(sid.len())],
+            "session_id": revoke_id,
+            "csrf_token": csrf_token,
         }),
         Some(cookie),
     )
 }
 
-pub fn handle_logout(state: &ApiState, headers: &HeaderMap) -> (StatusCode, Value, Option<String>) {
+pub fn handle_logout(
+    state: &ApiState,
+    headers: &HeaderMap,
+    client: &ClientAccess,
+) -> (StatusCode, Value, Option<String>) {
     if let Some(sid) = extract_session_id(headers) {
         state.sessions.lock().remove(sid);
     }
@@ -215,7 +298,14 @@ pub fn handle_logout(state: &ApiState, headers: &HeaderMap) -> (StatusCode, Valu
     } else {
         base
     };
-    let clear = format!("nzbrush_session=; Path={cookie_path}; HttpOnly; SameSite=Lax; Max-Age=0");
+    let secure_attr = if is_https_request(headers, client) {
+        "; Secure"
+    } else {
+        ""
+    };
+    let clear = format!(
+        "nzbrush_session=; Path={cookie_path}; HttpOnly; SameSite=Strict; Max-Age=0{secure_attr}"
+    );
     (StatusCode::OK, json!({ "status": true }), Some(clear))
 }
 
@@ -230,17 +320,19 @@ pub fn attach_set_cookie(mut resp: Response, cookie: Option<String>) -> Response
 
 pub fn handle_list_sessions(state: &ApiState, headers: &HeaderMap) -> (StatusCode, Value) {
     let current_sid = extract_session_id(headers);
-    let sessions: Vec<Value> = state
-        .sessions
-        .lock()
+    let now = Timestamp::now().as_second();
+    let mut guard = state.sessions.lock();
+    guard.retain(|_, s| now < s.expires_at);
+    let sessions: Vec<Value> = guard
         .values()
         .map(|s| {
             json!({
-                "id": s.id,
-                "id_short": &s.id[..12.min(s.id.len())],
+                "id": s.revoke_id,
+                "id_short": &s.revoke_id[..12.min(s.revoke_id.len())],
                 "username": s.username,
                 "created_at": s.created_at,
                 "last_seen": s.last_seen,
+                "expires_at": s.expires_at,
                 "remote_ip": s.remote_ip,
                 "user_agent": s.user_agent,
                 "current": current_sid == Some(s.id.as_str()),
@@ -271,11 +363,20 @@ pub fn handle_revoke_session(
             json!({ "status": true, "revoked": count }),
         );
     }
-    let removed = state.sessions.lock().remove(target).is_some();
+    let mut guard = state.sessions.lock();
+    let key_to_remove = guard
+        .iter()
+        .find(|(_, s)| s.revoke_id == target)
+        .map(|(k, _)| k.clone());
+    let removed = key_to_remove
+        .and_then(|k| guard.remove(&k))
+        .is_some();
     (StatusCode::OK, json!({ "status": removed }))
 }
 
 /// Test NNTP server connectivity without modifying saved config.
+/// Prevents credential exfiltration: if `host`, `port`, or `ssl` differs from the stored server,
+/// stored username/password are never reused automatically.
 pub async fn handle_test_server(
     engine: &NzbEngine,
     params: &HashMap<String, String>,
@@ -313,22 +414,43 @@ pub async fn handle_test_server(
     if let Some(p) = params.get("port").and_then(|s| s.trim().parse::<u16>().ok()) {
         candidate.port = p;
     }
+    if let Some(ssl) = parse_bool_opt(params.get("ssl")) {
+        candidate.ssl = ssl;
+    }
+
+    let target_changed = existing.is_some_and(|ex| {
+        !candidate.host.trim().eq_ignore_ascii_case(ex.host.trim())
+            || candidate.port != ex.port
+            || candidate.ssl != ex.ssl
+    });
+
+    if target_changed {
+        if params.get("password").map(|p| p.as_str()) == Some(SECRET_MASK) {
+            return (
+                StatusCode::BAD_REQUEST,
+                json!({
+                    "status": false,
+                    "error": "Cannot reuse stored server password when testing a different host, port, or TLS setting; provide explicit credentials"
+                }),
+            );
+        }
+        candidate.username.clear();
+        candidate.password.clear();
+    }
+
     if parse_bool_opt(params.get("clear_username")).unwrap_or(false) {
         candidate.username.clear();
     } else if let Some(u) = params.get("username") {
-        if existing.is_none() || !u.is_empty() {
+        if existing.is_none() || target_changed || !u.is_empty() {
             candidate.username = u.clone();
         }
     }
     if parse_bool_opt(params.get("clear_password")).unwrap_or(false) {
         candidate.password.clear();
     } else if let Some(pw) = params.get("password") {
-        if pw != SECRET_MASK && (existing.is_none() || !pw.is_empty()) {
+        if pw != SECRET_MASK && (existing.is_none() || target_changed || !pw.is_empty()) {
             candidate.password = pw.clone();
         }
-    }
-    if let Some(ssl) = parse_bool_opt(params.get("ssl")) {
-        candidate.ssl = ssl;
     }
     if let Some(v) = params
         .get("ssl_verify")
@@ -629,7 +751,7 @@ pub fn handle_set_notification(
     engine: &NzbEngine,
     params: &HashMap<String, String>,
 ) -> (StatusCode, Value) {
-    match parse_notification_channel_from_params(engine, params) {
+    match handle_set_notification_inner(engine, params) {
         Ok(ch) => {
             engine.upsert_notification(ch.clone());
             (StatusCode::OK, json!({ "status": true, "name": ch.name }))
@@ -680,7 +802,7 @@ pub async fn handle_test_notification(
             }
         }
     } else {
-        match parse_notification_channel_from_params(engine, params) {
+        match parse_notification_channel_from_params(engine, params, true) {
             Ok(draft) => draft,
             Err(msg) => {
                 return (
@@ -691,7 +813,8 @@ pub async fn handle_test_notification(
         }
     };
 
-    let rec = engine.test_notification(&ch).await;
+    let mut rec = engine.test_notification(&ch).await;
+    rec.error = rec.error.map(|e| redact_urls_in_text(&e));
     (
         StatusCode::OK,
         json!({
@@ -702,9 +825,17 @@ pub async fn handle_test_notification(
     )
 }
 
+pub fn handle_set_notification_inner(
+    engine: &NzbEngine,
+    params: &HashMap<String, String>,
+) -> std::result::Result<NotificationChannel, String> {
+    parse_notification_channel_from_params(engine, params, false)
+}
+
 fn parse_notification_channel_from_params(
     engine: &NzbEngine,
     params: &HashMap<String, String>,
+    for_test: bool,
 ) -> std::result::Result<NotificationChannel, String> {
     let name = params
         .get("name")
@@ -724,14 +855,21 @@ fn parse_notification_channel_from_params(
         .unwrap_or_else(|| "webhook".into());
 
     let enabled = parse_bool_opt(params.get("enabled")).unwrap_or(true);
-    let events: Vec<NotifyEvent> = params
-        .get("events")
-        .map(|s| {
-            s.split(',')
-                .filter_map(|tok| parse_notify_event(tok.trim()))
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut events: Vec<NotifyEvent> = Vec::new();
+    if let Some(ev_str) = params.get("events") {
+        for raw_tok in ev_str.split(',') {
+            let tok = raw_tok.trim();
+            if tok.is_empty() {
+                continue;
+            }
+            match parse_notify_event(tok) {
+                Some(ev) => events.push(ev),
+                None => {
+                    return Err(format!("Unknown notification event '{tok}'"));
+                }
+            }
+        }
+    }
     let categories: Vec<String> = params
         .get("categories")
         .map(|s| {
@@ -746,10 +884,13 @@ fn parse_notification_channel_from_params(
         "smtp" | "email" => {
             let prev = existing.and_then(|c| match &c.kind {
                 NotificationChannelKind::Smtp {
+                    host,
+                    port,
                     password,
+                    tls_mode,
                     custom_ca_pem,
                     ..
-                } => Some((password.clone(), custom_ca_pem.clone())),
+                } => Some((host.clone(), *port, password.clone(), *tls_mode, custom_ca_pem.clone())),
                 _ => None,
             });
             let host = params
@@ -761,16 +902,37 @@ fn parse_notification_channel_from_params(
                 .get("port")
                 .and_then(|s| s.trim().parse::<u16>().ok())
                 .unwrap_or(25);
+            let tls_mode = match params
+                .get("tls_mode")
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("starttls") => SmtpTlsMode::StartTls,
+                Some("implicit_tls") => SmtpTlsMode::ImplicitTls,
+                _ => SmtpTlsMode::Plain,
+            };
+            let target_changed = for_test
+                && prev.as_ref().is_some_and(|(ph, pp, _, pt, _)| {
+                    !ph.trim().eq_ignore_ascii_case(host.trim()) || *pp != port || *pt != tls_mode
+                });
             let username = params.get("username").cloned().unwrap_or_default();
             let password = if parse_bool_opt(params.get("clear_password")).unwrap_or(false) {
                 String::new()
+            } else if target_changed {
+                match params.get("password") {
+                    Some(pw) if pw == SECRET_MASK => {
+                        return Err("Cannot reuse stored SMTP password when testing a different host, port, or TLS mode".into());
+                    }
+                    Some(pw) => pw.clone(),
+                    None => String::new(),
+                }
             } else {
                 match params.get("password") {
                     Some(pw) if pw == SECRET_MASK || (pw.is_empty() && prev.is_some()) => {
-                        prev.as_ref().map(|(p, _)| p.clone()).unwrap_or_default()
+                        prev.as_ref().map(|(_, _, p, _, _)| p.clone()).unwrap_or_default()
                     }
                     Some(pw) => pw.clone(),
-                    None => prev.as_ref().map(|(p, _)| p.clone()).unwrap_or_default(),
+                    None => prev.as_ref().map(|(_, _, p, _, _)| p.clone()).unwrap_or_default(),
                 }
             };
             let from = params
@@ -790,15 +952,6 @@ fn parse_notification_channel_from_params(
             if to.is_empty() {
                 return Err("SMTP recipient ('to') is required".into());
             }
-            let tls_mode = match params
-                .get("tls_mode")
-                .map(|s| s.trim().to_ascii_lowercase())
-                .as_deref()
-            {
-                Some("starttls") => SmtpTlsMode::StartTls,
-                Some("implicit_tls") => SmtpTlsMode::ImplicitTls,
-                _ => SmtpTlsMode::Plain,
-            };
             NotificationChannelKind::Smtp {
                 host,
                 port,
@@ -808,22 +961,26 @@ fn parse_notification_channel_from_params(
                 to,
                 template: params.get("template").cloned().filter(|s| !s.is_empty()),
                 tls_mode,
-                custom_ca_pem: prev.and_then(|(_, ca)| ca),
+                custom_ca_pem: prev.and_then(|(_, _, _, _, ca)| ca),
             }
         }
         "apprise" => {
-            let prev_urls = existing.and_then(|c| match &c.kind {
-                NotificationChannelKind::Apprise { urls } => Some(urls.clone()),
-                _ => None,
-            });
+            let prev_urls = existing
+                .and_then(|c| match &c.kind {
+                    NotificationChannelKind::Apprise { urls } => Some(urls.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default();
             let raw = params.get("urls").map(|s| s.trim()).unwrap_or("");
-            let urls: Vec<String> = if raw.is_empty() || raw.contains(SECRET_MASK) {
-                prev_urls.unwrap_or_default()
+            let urls: Vec<String> = if raw.is_empty() {
+                prev_urls
             } else {
-                raw.split(['\n', ','])
+                let submitted: Vec<String> = raw
+                    .split(['\n', ','])
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
-                    .collect()
+                    .collect();
+                rehydrate_masked_url_list(&submitted, &prev_urls, for_test)?
             };
             if urls.is_empty() {
                 return Err("At least one Apprise URL is required".into());
@@ -846,8 +1003,10 @@ fn parse_notification_channel_from_params(
                 _ => None,
             });
             let raw_url = params.get("url").map(|s| s.trim()).unwrap_or("");
-            let url = if raw_url.is_empty() || raw_url.contains(SECRET_MASK) {
+            let url = if raw_url.is_empty() {
                 prev_url.unwrap_or_default()
+            } else if raw_url.contains(SECRET_MASK) {
+                rehydrate_masked_url(raw_url, prev_url.as_deref(), for_test)?
             } else {
                 raw_url.to_string()
             };
@@ -1012,7 +1171,7 @@ pub fn handle_set_rss(
     engine: &NzbEngine,
     params: &HashMap<String, String>,
 ) -> (StatusCode, Value) {
-    match parse_rss_feed_from_params(engine, params) {
+    match parse_rss_feed_from_params(engine, params, false) {
         Ok(feed) => {
             engine.upsert_rss_feed(feed.clone());
             (
@@ -1055,8 +1214,11 @@ pub async fn handle_rss_preview(
     engine: &NzbEngine,
     params: &HashMap<String, String>,
 ) -> (StatusCode, Value) {
-    let feed = if params.contains_key("uri") || params.contains_key("filters_json") {
-        match parse_rss_feed_from_params(engine, params) {
+    let feed = if params.contains_key("uri")
+        || params.contains_key("uris")
+        || params.contains_key("filters_json")
+    {
+        match parse_rss_feed_from_params(engine, params, true) {
             Ok(f) => f,
             Err(msg) => {
                 return (
@@ -1088,10 +1250,17 @@ pub async fn handle_rss_preview(
     };
 
     match engine.preview_rss_feed(&feed).await {
-        Ok(report) => (StatusCode::OK, json!({ "status": true, "preview": report })),
+        Ok(mut report) => {
+            report.url_errors = report
+                .url_errors
+                .into_iter()
+                .map(|(u, e)| (redact_url_secrets(&u), redact_urls_in_text(&e)))
+                .collect();
+            (StatusCode::OK, json!({ "status": true, "preview": report }))
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            json!({ "status": false, "error": e.to_string() }),
+            json!({ "status": false, "error": redact_urls_in_text(&e.to_string()) }),
         ),
     }
 }
@@ -1113,10 +1282,22 @@ pub async fn handle_rss_read(
         );
     }
     match engine.poll_single_rss_feed(name, force_download).await {
-        Ok(rep) => (StatusCode::OK, json!({ "status": true, "report": rep })),
+        Ok(mut rep) => {
+            rep.feeds_failed = rep
+                .feeds_failed
+                .into_iter()
+                .map(|(n, e)| (n, redact_urls_in_text(&e)))
+                .collect();
+            rep.warnings = rep
+                .warnings
+                .into_iter()
+                .map(|w| redact_urls_in_text(&w))
+                .collect();
+            (StatusCode::OK, json!({ "status": true, "report": rep }))
+        }
         Err(e) => (
             StatusCode::BAD_REQUEST,
-            json!({ "status": false, "error": e.to_string() }),
+            json!({ "status": false, "error": redact_urls_in_text(&e.to_string()) }),
         ),
     }
 }
@@ -1181,6 +1362,7 @@ pub fn handle_rss_items(
 fn parse_rss_feed_from_params(
     engine: &NzbEngine,
     params: &HashMap<String, String>,
+    for_test: bool,
 ) -> std::result::Result<RssFeedConfig, String> {
     let name = params
         .get("name")
@@ -1192,20 +1374,22 @@ fn parse_rss_feed_from_params(
         .rss_feeds
         .iter()
         .find(|f| f.name.eq_ignore_ascii_case(name));
+    let prev_uris: Vec<String> = existing.map(|f| f.effective_uris()).unwrap_or_default();
 
     let raw_uris = params
         .get("uris")
         .or_else(|| params.get("uri"))
         .map(|s| s.trim())
         .unwrap_or("");
-    let mut url_list: Vec<String> = if raw_uris.is_empty() || raw_uris.contains(SECRET_MASK) {
-        existing.map(|f| f.effective_uris()).unwrap_or_default()
+    let mut url_list: Vec<String> = if raw_uris.is_empty() {
+        prev_uris
     } else {
-        raw_uris
+        let submitted: Vec<String> = raw_uris
             .split('\n')
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .collect()
+            .collect();
+        rehydrate_masked_url_list(&submitted, &prev_uris, for_test)?
     };
     if url_list.is_empty() {
         return Err("At least one RSS feed URL is required".into());
@@ -1218,10 +1402,11 @@ fn parse_rss_feed_from_params(
         } else {
             let parsed: Vec<Value> =
                 serde_json::from_str(fj).map_err(|e| format!("Invalid filters_json: {e}"))?;
-            parsed
-                .into_iter()
-                .filter_map(|v| parse_rss_filter_value(&v))
-                .collect()
+            let mut rules = Vec::with_capacity(parsed.len());
+            for v in &parsed {
+                rules.push(parse_rss_filter_value(v)?);
+            }
+            rules
         }
     } else {
         existing.map(|f| f.filters.clone()).unwrap_or_default()
@@ -1286,8 +1471,13 @@ fn parse_rss_feed_from_params(
     })
 }
 
-fn parse_rss_filter_value(v: &Value) -> Option<RssFilterRule> {
-    let action_s = v.get("action")?.as_str()?.to_ascii_lowercase();
+fn parse_rss_filter_value(v: &Value) -> std::result::Result<RssFilterRule, String> {
+    let action_s = v
+        .get("action")
+        .and_then(|x| x.as_str())
+        .ok_or_else(|| "RSS filter rule missing string 'action'".to_string())?
+        .trim()
+        .to_ascii_lowercase();
     let action = match action_s.as_str() {
         "accept" => RssFilterAction::Accept,
         "reject" => RssFilterAction::Reject,
@@ -1297,10 +1487,18 @@ fn parse_rss_filter_value(v: &Value) -> Option<RssFilterRule> {
         "max_size" => RssFilterAction::MaxSize,
         "max_age" => RssFilterAction::MaxAge,
         "from_season_episode" => RssFilterAction::FromSeasonEpisode,
-        _ => return None,
+        _ => {
+            return Err(format!(
+                "Unknown RSS filter action '{action_s}' (expected accept, reject, requires, requires_cat, min_size, max_size, max_age, or from_season_episode)"
+            ));
+        }
     };
-    let pattern = v.get("pattern")?.as_str()?.to_string();
-    Some(RssFilterRule {
+    let pattern = v
+        .get("pattern")
+        .and_then(|x| x.as_str())
+        .ok_or_else(|| "RSS filter rule missing string 'pattern'".to_string())?
+        .to_string();
+    Ok(RssFilterRule {
         action,
         pattern,
         category: v
@@ -1329,7 +1527,7 @@ pub fn handle_set_indexer(
     engine: &NzbEngine,
     params: &HashMap<String, String>,
 ) -> (StatusCode, Value) {
-    match parse_indexer_from_params(engine, params) {
+    match parse_indexer_from_params(engine, params, false) {
         Ok(idx) => {
             engine.upsert_indexer(idx.clone());
             (
@@ -1370,7 +1568,7 @@ pub async fn handle_test_indexer(
     engine: &NzbEngine,
     params: &HashMap<String, String>,
 ) -> (StatusCode, Value) {
-    let idx = match parse_indexer_from_params(engine, params) {
+    let idx = match parse_indexer_from_params(engine, params, true) {
         Ok(i) => i,
         Err(msg) => {
             return (
@@ -1393,7 +1591,7 @@ pub async fn handle_test_indexer(
             StatusCode::OK,
             json!({
                 "status": false,
-                "error": err,
+                "error": redact_urls_in_text(&err),
             }),
         ),
     }
@@ -1402,6 +1600,7 @@ pub async fn handle_test_indexer(
 fn parse_indexer_from_params(
     engine: &NzbEngine,
     params: &HashMap<String, String>,
+    for_test: bool,
 ) -> std::result::Result<IndexerConfig, String> {
     let name = params
         .get("name")
@@ -1414,16 +1613,33 @@ fn parse_indexer_from_params(
         .iter()
         .find(|i| i.name.eq_ignore_ascii_case(name));
     let raw_url = params.get("url").map(|s| s.trim()).unwrap_or("");
-    let url = if raw_url.is_empty() || raw_url.contains(SECRET_MASK) {
+    let url = if raw_url.is_empty() {
         existing.map(|i| i.url.clone()).unwrap_or_default()
+    } else if raw_url.contains(SECRET_MASK) {
+        rehydrate_masked_url(raw_url, existing.map(|i| i.url.as_str()), for_test)?
     } else {
         raw_url.to_string()
     };
     if url.is_empty() {
         return Err("Indexer URL is required".into());
     }
+
+    let url_target_changed = for_test
+        && existing.is_some_and(|ex| url_target_identity(&url) != url_target_identity(&ex.url));
+
     let api_key = if parse_bool_opt(params.get("clear_api_key")).unwrap_or(false) {
         String::new()
+    } else if url_target_changed {
+        match params.get("api_key").or_else(|| params.get("key")) {
+            Some(k) if k == SECRET_MASK => {
+                return Err(
+                    "Cannot reuse stored indexer API key when testing a different URL; provide explicit api_key"
+                        .into(),
+                );
+            }
+            Some(k) => k.trim().to_string(),
+            None => String::new(),
+        }
     } else {
         match params.get("api_key").or_else(|| params.get("key")) {
             Some(k) if k == SECRET_MASK || (k.is_empty() && existing.is_some()) => {
@@ -1473,7 +1689,11 @@ pub fn handle_set_proxy(
                 if t.is_empty() {
                     *slot = None;
                 } else if t.contains(SECRET_MASK) {
-                    // Preserve existing secret-bearing URL untouched
+                    let rehydrated = rehydrate_masked_url(t, slot.as_deref(), false)?;
+                    if !rehydrated.contains("://") {
+                        return Err(format!("Invalid proxy URL for '{key}': missing scheme"));
+                    }
+                    *slot = Some(rehydrated);
                 } else {
                     if !t.contains("://") {
                         return Err(format!("Invalid proxy URL for '{key}': missing scheme"));
@@ -1593,7 +1813,7 @@ pub async fn handle_proxy_test(
                 StatusCode::OK,
                 json!({
                     "status": false,
-                    "error": e.without_url().to_string(),
+                    "error": redact_urls_in_text(&e.without_url().to_string()),
                     "latency_ms": started.elapsed().as_millis() as u64,
                     "route": route["routes"]["nzb_fetch"],
                 }),
@@ -1603,7 +1823,7 @@ pub async fn handle_proxy_test(
             StatusCode::OK,
             json!({
                 "status": false,
-                "error": e.to_string(),
+                "error": redact_urls_in_text(&e.to_string()),
                 "route": route["routes"]["nzb_fetch"],
             }),
         ),
@@ -1704,12 +1924,24 @@ pub fn handle_reset_special(
     }
 }
 
-/// Browse directories on the server filesystem for the Folders picker.
+/// Browse directories strictly within the server's configured allowed root directories.
 pub fn handle_browse_dir(
     engine: &NzbEngine,
     params: &HashMap<String, String>,
 ) -> (StatusCode, Value) {
     let cfg = engine.config_snapshot();
+    let allowed_roots = cfg.effective_root_dirs();
+    let canon_roots: Vec<PathBuf> = allowed_roots
+        .iter()
+        .filter_map(|r| std::fs::canonicalize(r).ok())
+        .collect();
+    if canon_roots.is_empty() {
+        return (
+            StatusCode::FORBIDDEN,
+            json!({ "status": false, "error": "No existing allowed root directories available to browse" }),
+        );
+    }
+
     let requested = params
         .get("path")
         .or_else(|| params.get("value"))
@@ -1717,31 +1949,45 @@ pub fn handle_browse_dir(
         .filter(|s| !s.is_empty());
     let target = match requested {
         Some(p) => PathBuf::from(p),
-        None => cfg
-            .complete_dir
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| cfg.complete_dir.clone()),
+        None => std::fs::canonicalize(&cfg.complete_dir)
+            .ok()
+            .unwrap_or_else(|| canon_roots[0].clone()),
     };
-    let canonical = std::fs::canonicalize(&target).unwrap_or(target.clone());
-    if !canonical.exists() || !canonical.is_dir() {
+    let canonical = match resolve_path_within_roots(&target, &allowed_roots, true) {
+        Ok(p) => p,
+        Err(e) => {
+            return (
+                StatusCode::FORBIDDEN,
+                json!({ "status": false, "error": e }),
+            );
+        }
+    };
+    if !canonical.is_dir() {
         return (
             StatusCode::BAD_REQUEST,
             json!({ "status": false, "error": format!("Directory '{}' does not exist", canonical.display()) }),
         );
     }
-    let parent = canonical.parent().map(|p| p.to_string_lossy().into_owned());
+    let parent = canonical
+        .parent()
+        .filter(|p| canon_roots.iter().any(|r| p.starts_with(r)))
+        .map(|p| p.to_string_lossy().into_owned());
     let mut dirs = Vec::new();
     match std::fs::read_dir(&canonical) {
         Ok(rd) => {
             for entry in rd.flatten() {
                 let p = entry.path();
                 if p.is_dir() {
-                    let name = entry.file_name().to_string_lossy().into_owned();
-                    dirs.push(json!({
-                        "name": name,
-                        "path": p.to_string_lossy().into_owned(),
-                    }));
+                    if let Ok(canon_child) = std::fs::canonicalize(&p) {
+                        if !canon_roots.iter().any(|r| canon_child.starts_with(r)) {
+                            continue;
+                        }
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        dirs.push(json!({
+                            "name": name,
+                            "path": canon_child.to_string_lossy().into_owned(),
+                        }));
+                    }
                 }
             }
         }
@@ -1758,39 +2004,65 @@ pub fn handle_browse_dir(
             .unwrap_or("")
             .cmp(b["name"].as_str().unwrap_or(""))
     });
+    let root_strings: Vec<String> = canon_roots
+        .iter()
+        .map(|r| r.to_string_lossy().into_owned())
+        .collect();
     (
         StatusCode::OK,
         json!({
             "status": true,
             "current": canonical.to_string_lossy(),
             "parent": parent,
+            "roots": root_strings,
             "directories": dirs,
         }),
     )
 }
 
-/// Backup TOML configuration file (separate from SQLite state DB backup) with clear scope metadata.
+/// Backup TOML configuration file strictly inside `admin_dir` with `0600` permissions on Unix.
 pub fn handle_backup_config(
     engine: &NzbEngine,
     params: &HashMap<String, String>,
 ) -> (StatusCode, Value) {
     let cfg = engine.config_snapshot();
-    let dest = params
+    let _ = std::fs::create_dir_all(&cfg.admin_dir);
+    let raw_dest = params
         .get("value")
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            let p = PathBuf::from(s);
+            if p.is_relative() {
+                cfg.admin_dir.join(p)
+            } else {
+                p
+            }
+        })
         .unwrap_or_else(|| cfg.admin_dir.join("nzbrush_config_backup.toml"));
+    let dest = match resolve_path_within_roots(&raw_dest, std::slice::from_ref(&cfg.admin_dir), false) {
+        Ok(p) => p,
+        Err(e) => {
+            return (
+                StatusCode::FORBIDDEN,
+                json!({ "status": false, "error": format!("Config backup path rejected: {e}") }),
+            );
+        }
+    };
     match cfg.save_toml(&dest) {
-        Ok(()) => (
-            StatusCode::OK,
-            json!({
-                "status": true,
-                "scope": "config_toml",
-                "path": dest.to_string_lossy(),
-                "timestamp": Timestamp::now().as_second(),
-                "note": "Contains NZBrush TOML configuration (servers, categories, sorting, RSS, schedules, notifications, indexers, proxy, keys). Queue and history records are backed up separately via mode=backup (SQLite state database).",
-            }),
-        ),
+        Ok(()) => {
+            set_private_file_permissions(&dest);
+            (
+                StatusCode::OK,
+                json!({
+                    "status": true,
+                    "scope": "config_toml",
+                    "path": dest.to_string_lossy(),
+                    "timestamp": Timestamp::now().as_second(),
+                    "note": "Contains NZBrush TOML configuration (servers, categories, sorting, RSS, schedules, notifications, indexers, proxy, keys). Queue and history records are backed up separately via mode=backup (SQLite state database).",
+                }),
+            )
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             json!({ "status": false, "error": e.to_string() }),
@@ -1798,17 +2070,35 @@ pub fn handle_backup_config(
     }
 }
 
-/// Restore TOML configuration file, optionally preserving current API/NZB/web credentials.
+/// Restore TOML configuration file strictly from `admin_dir`, optionally preserving current credentials.
 pub fn handle_restore_config(
-    engine: &NzbEngine,
+    state: &ApiState,
     params: &HashMap<String, String>,
 ) -> (StatusCode, Value) {
+    let engine = &state.engine;
     let cfg = engine.config_snapshot();
-    let src = params
+    let raw_src = params
         .get("value")
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            let p = PathBuf::from(s);
+            if p.is_relative() {
+                cfg.admin_dir.join(p)
+            } else {
+                p
+            }
+        })
         .unwrap_or_else(|| cfg.admin_dir.join("nzbrush_config_backup.toml"));
+    let src = match resolve_path_within_roots(&raw_src, std::slice::from_ref(&cfg.admin_dir), true) {
+        Ok(p) => p,
+        Err(e) => {
+            return (
+                StatusCode::FORBIDDEN,
+                json!({ "status": false, "error": format!("Config restore path rejected: {e}") }),
+            );
+        }
+    };
     let preserve_keys = parse_bool_opt(params.get("preserve_keys")).unwrap_or(true);
     match Config::load_toml(&src) {
         Ok(mut loaded) => {
@@ -1818,10 +2108,15 @@ pub fn handle_restore_config(
                 loaded.web_username = cfg.web_username.clone();
                 loaded.web_password = cfg.web_password.clone();
             }
+            let web_creds_changed = loaded.web_username != cfg.web_username
+                || loaded.web_password != cfg.web_password;
             let restart_needed = loaded.host != cfg.host
                 || loaded.port != cfg.port
                 || loaded.url_base != cfg.url_base;
             engine.update_config(|c| *c = loaded);
+            if web_creds_changed {
+                state.sessions.lock().clear();
+            }
             (
                 StatusCode::OK,
                 json!({
@@ -1837,6 +2132,247 @@ pub fn handle_restore_config(
             StatusCode::BAD_REQUEST,
             json!({ "status": false, "error": e.to_string() }),
         ),
+    }
+}
+
+/// Normalize a URL to `(scheme, host, effective_port, path)` for comparing whether a test request
+/// changed the destination away from a previously stored endpoint.
+pub fn url_target_identity(raw: &str) -> String {
+    if let Ok(u) = url::Url::parse(raw.trim()) {
+        let scheme = u.scheme().to_ascii_lowercase();
+        let host = u.host_str().unwrap_or("").to_ascii_lowercase();
+        let port = u.port_or_known_default().unwrap_or(0);
+        let path = u.path().trim_end_matches('/');
+        format!("{scheme}://{host}:{port}{path}")
+    } else {
+        raw.trim().to_ascii_lowercase()
+    }
+}
+
+/// Rehydrate masked secret placeholders (`SECRET_MASK`) inside a submitted URL using the
+/// previously stored URL's userinfo password and/or sensitive query parameter values.
+///
+/// When `for_test` is true, refuses to rehydrate secrets into a URL targeting a different
+/// scheme/host/port/path than `existing` (preventing credential exfiltration during draft tests).
+pub fn rehydrate_masked_url(
+    submitted: &str,
+    existing: Option<&str>,
+    for_test: bool,
+) -> std::result::Result<String, String> {
+    let sub = submitted.trim();
+    if !sub.contains(SECRET_MASK) {
+        return Ok(sub.to_string());
+    }
+    let Some(ex) = existing.map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+        return Err(
+            "Masked secret placeholder cannot be used without an existing stored URL; enter the full URL"
+                .into(),
+        );
+    };
+    if sub == SECRET_MASK {
+        return Ok(ex.to_string());
+    }
+    if redact_url_secrets(ex) == sub {
+        return Ok(ex.to_string());
+    }
+
+    let mut sub_url = url::Url::parse(sub)
+        .map_err(|_| "Invalid URL containing masked secret placeholder; enter the full URL".to_string())?;
+    let ex_url = url::Url::parse(ex)
+        .map_err(|_| "Stored URL cannot be parsed to restore masked secret; enter the full URL".to_string())?;
+
+    if for_test && url_target_identity(sub) != url_target_identity(ex) {
+        return Err(
+            "Cannot reuse stored URL credentials when testing a different host, port, or path; provide the full URL"
+                .into(),
+        );
+    }
+
+    if sub_url.password() == Some(SECRET_MASK) {
+        match ex_url.password() {
+            Some(real_pw) if !real_pw.is_empty() => {
+                let _ = sub_url.set_password(Some(real_pw));
+            }
+            _ => {
+                return Err("No stored password available to restore masked URL password".into());
+            }
+        }
+    }
+
+    if sub_url.query().map(|q| q.contains(SECRET_MASK)).unwrap_or(false) {
+        let mut stored_q: HashMap<String, Vec<String>> = HashMap::new();
+        for (k, v) in ex_url.query_pairs() {
+            stored_q
+                .entry(k.to_ascii_lowercase())
+                .or_default()
+                .push(v.into_owned());
+        }
+        let mut used_idx: HashMap<String, usize> = HashMap::new();
+        let pairs: Vec<(String, String)> = sub_url
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        let mut rebuilt: Vec<(String, String)> = Vec::with_capacity(pairs.len());
+        for (k, v) in pairs {
+            if v == SECRET_MASK {
+                let kl = k.to_ascii_lowercase();
+                let idx = used_idx.entry(kl.clone()).or_insert(0);
+                let real_val = stored_q
+                    .get(&kl)
+                    .and_then(|vals| vals.get(*idx).or_else(|| vals.first()))
+                    .cloned();
+                *idx += 1;
+                match real_val {
+                    Some(rv) => rebuilt.push((k, rv)),
+                    None => {
+                        return Err(format!(
+                            "No stored secret found for query parameter '{k}'; enter the full URL"
+                        ));
+                    }
+                }
+            } else {
+                rebuilt.push((k, v));
+            }
+        }
+        {
+            let mut qp = sub_url.query_pairs_mut();
+            qp.clear();
+            for (k, v) in &rebuilt {
+                qp.append_pair(k, v);
+            }
+        }
+    }
+
+    let result = sub_url.to_string();
+    if result.contains(SECRET_MASK) {
+        return Err(
+            "Unable to resolve masked secret placeholder in URL; enter the full URL without masks"
+                .into(),
+        );
+    }
+    Ok(result)
+}
+
+/// Rehydrate a list of submitted URLs line-by-line against previously stored URLs so users can
+/// append new URLs or edit non-secret parts without losing stored secrets or silently dropping lines.
+pub fn rehydrate_masked_url_list(
+    submitted: &[String],
+    existing: &[String],
+    for_test: bool,
+) -> std::result::Result<Vec<String>, String> {
+    let mut out = Vec::with_capacity(submitted.len());
+    for (idx, line) in submitted.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !trimmed.contains(SECRET_MASK) {
+            out.push(trimmed.to_string());
+            continue;
+        }
+        if let Some(exact) = existing.iter().find(|ex| redact_url_secrets(ex) == trimmed) {
+            out.push(exact.clone());
+            continue;
+        }
+        if let Some(same_pos) = existing.get(idx) {
+            if let Ok(rehydrated) = rehydrate_masked_url(trimmed, Some(same_pos), for_test) {
+                out.push(rehydrated);
+                continue;
+            }
+        }
+        let mut matched = None;
+        for ex in existing {
+            if let Ok(rehydrated) = rehydrate_masked_url(trimmed, Some(ex), for_test) {
+                matched = Some(rehydrated);
+                break;
+            }
+        }
+        match matched {
+            Some(m) => out.push(m),
+            None => {
+                return Err(format!(
+                    "Unable to restore masked secret for URL on line {}; enter the full URL",
+                    idx + 1
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Resolve and validate that `raw_path` resides strictly within one of `roots`.
+/// Rejects `..` components, symlink escapes, and paths outside the allowed roots.
+pub fn resolve_path_within_roots(
+    raw_path: &Path,
+    roots: &[PathBuf],
+    must_exist: bool,
+) -> std::result::Result<PathBuf, String> {
+    use std::path::Component;
+    if raw_path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err("Path traversal ('..') is not allowed".into());
+    }
+    let canon_roots: Vec<PathBuf> = roots
+        .iter()
+        .filter_map(|r| std::fs::canonicalize(r).ok())
+        .collect();
+    if canon_roots.is_empty() {
+        return Err("No valid allowed root directories configured".into());
+    }
+
+    if must_exist {
+        let canon = std::fs::canonicalize(raw_path)
+            .map_err(|_| format!("Path '{}' does not exist", raw_path.display()))?;
+        if canon_roots.iter().any(|r| canon.starts_with(r)) {
+            Ok(canon)
+        } else {
+            Err(format!(
+                "Path '{}' is outside allowed root directories",
+                raw_path.display()
+            ))
+        }
+    } else {
+        let fname = raw_path
+            .file_name()
+            .filter(|n| *n != "." && *n != "..")
+            .ok_or_else(|| "Target path must include a valid file name".to_string())?;
+        let parent = raw_path
+            .parent()
+            .ok_or_else(|| "Target path must include a parent directory".to_string())?;
+        let canon_parent = std::fs::canonicalize(parent).map_err(|_| {
+            format!(
+                "Parent directory '{}' does not exist",
+                parent.display()
+            )
+        })?;
+        if !canon_roots.iter().any(|r| canon_parent.starts_with(r)) {
+            return Err(format!(
+                "Path '{}' is outside allowed root directories",
+                raw_path.display()
+            ));
+        }
+        let target = canon_parent.join(fname);
+        if let Ok(meta) = std::fs::symlink_metadata(&target) {
+            if meta.file_type().is_symlink() {
+                return Err("Refusing to write through a symbolic link".into());
+            }
+        }
+        Ok(target)
+    }
+}
+
+/// Restrict file permissions to owner read/write (`0o600`) on Unix systems.
+pub fn set_private_file_permissions(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
     }
 }
 

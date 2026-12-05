@@ -80,6 +80,7 @@
     base: BASE,
     api: API,
     apiKey: localStorage.getItem(KEY_STORAGE) || "",
+    csrfToken: "",
     authStatus: "loading", // loading | unauthenticated | invalid_key | scoped_nzb_only | network_error | authenticated
     authInfo: null,
     authError: "",
@@ -240,6 +241,8 @@
     const headers = {};
     if (state.apiKey) {
       headers["X-Api-Key"] = state.apiKey;
+    } else if (method !== "GET" && state.csrfToken) {
+      headers["X-CSRF-Token"] = state.csrfToken;
     }
     let url = buildUrl(mode, method === "GET" ? params : {});
     let fetchBody = body;
@@ -344,6 +347,7 @@
     state.searchError = "";
     state.lastSyncAt = null;
     state.lastSyncError = "";
+    state.csrfToken = "";
     state.dirtyForms.clear();
 
     // Immediately wipe sensitive DOM regions so no stale data from previous identity remains
@@ -603,6 +607,7 @@
 
     const info = authRes.data || {};
     state.authInfo = info;
+    state.csrfToken = info.csrf_token || "";
 
     // Sync server default language/theme only if user has no explicit local override yet
     if (!localStorage.getItem(PREFS_KEY)) {
@@ -633,9 +638,13 @@
       state.authStatus = "scoped_nzb_only";
       state.authError = "";
       stopPolling();
-      // NZB-only key can add NZBs; default to Add tab if on queue/config
+      // NZB-only key can add NZBs; default to Add tab if on queue/config and sync URL bar
       if (state.route.tab === "queue") {
         state.route = { tab: "add", configSection: "general" };
+        const addUrl = routeToPath(state.route);
+        if (window.location.pathname !== addUrl) {
+          window.history.replaceState(state.route, "", addUrl);
+        }
       }
       renderAll();
       return;

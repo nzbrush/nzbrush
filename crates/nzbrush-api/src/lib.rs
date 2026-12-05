@@ -16,7 +16,7 @@ use axum::Router;
 use nzbrush_engine::engine::NzbEngine;
 use parking_lot::Mutex;
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
@@ -27,9 +27,12 @@ use tower_http::cors::CorsLayer;
 #[derive(Debug, Clone)]
 pub struct WebSession {
     pub id: String,
+    pub revoke_id: String,
+    pub csrf_token: String,
     pub username: String,
     pub created_at: i64,
     pub last_seen: i64,
+    pub expires_at: i64,
     pub remote_ip: String,
     pub user_agent: String,
 }
@@ -48,6 +51,8 @@ pub struct ApiState {
     pub upload_min_rate_bytes: usize,
     pub sessions: Arc<Mutex<HashMap<String, WebSession>>>,
     pub search_tokens: Arc<Mutex<HashMap<String, (String, i64)>>>,
+    /// Per-client-IP login failure tracking `(consecutive_failures, last_failure_unix_ts)`.
+    pub login_failures: Arc<Mutex<HashMap<IpAddr, (u32, i64)>>>,
 }
 
 impl ApiState {
@@ -66,6 +71,7 @@ impl ApiState {
             upload_min_rate_bytes: UPLOAD_MIN_RATE_BYTES,
             sessions: Arc::new(Mutex::new(HashMap::new())),
             search_tokens: Arc::new(Mutex::new(HashMap::new())),
+            login_failures: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 }
@@ -88,28 +94,52 @@ pub const MAX_API_BODY_BYTES: usize = MAX_UPLOAD_FILE_BYTES + 4 * 1024 * 1024;
 /// Build the Axum router from an explicit `ApiState` mounted at `cfg.url_base`.
 pub fn build_router_with_state(state: ApiState) -> Router {
     let url_base = normalize_url_base(&state.engine.config_snapshot().url_base);
-
-    let inner = Router::new()
-        .route("/", get(ui_index_handler))
-        .route("/queue", get(ui_index_handler))
-        .route("/history", get(ui_index_handler))
-        .route("/add", get(ui_index_handler))
-        .route("/search", get(ui_index_handler))
-        .route("/status", get(ui_index_handler))
-        .route("/wizard", get(ui_index_handler))
-        .route("/config", get(ui_index_handler))
-        .route("/config/:section", get(ui_index_handler))
-        .route("/api", get(api_get_handler).post(api_post_handler))
-        .with_state(state);
-
-    let app = if url_base.is_empty() {
-        inner
-    } else {
-        Router::new().nest(&url_base, inner)
+    let p = |sub: &str| {
+        if url_base.is_empty() {
+            sub.to_string()
+        } else {
+            format!("{url_base}{sub}")
+        }
     };
 
-    app.layer(DefaultBodyLimit::max(MAX_API_BODY_BYTES))
-        .layer(CorsLayer::permissive())
+    let mut ui_routes = Router::new();
+    if url_base.is_empty() {
+        ui_routes = ui_routes.route("/", get(ui_index_handler));
+    } else {
+        ui_routes = ui_routes
+            .route(&url_base, get(ui_index_handler))
+            .route(&format!("{url_base}/"), get(ui_index_handler));
+    }
+
+    for sub in [
+        "/queue",
+        "/queue/",
+        "/history",
+        "/history/",
+        "/add",
+        "/add/",
+        "/search",
+        "/search/",
+        "/status",
+        "/status/",
+        "/wizard",
+        "/wizard/",
+        "/config",
+        "/config/",
+        "/config/:section",
+        "/config/:section/",
+    ] {
+        ui_routes = ui_routes.route(&p(sub), get(ui_index_handler));
+    }
+
+    let api_routes = Router::new()
+        .route(&p("/api"), get(api_get_handler).post(api_post_handler))
+        .layer(CorsLayer::permissive());
+
+    ui_routes
+        .merge(api_routes)
+        .with_state(state)
+        .layer(DefaultBodyLimit::max(MAX_API_BODY_BYTES))
 }
 
 /// Build the Axum router mounted at `cfg.url_base` (supporting non-root reverse proxy prefixes).

@@ -1,7 +1,7 @@
 use crate::auth::{
     auth_failure_status, authorize_api_call, authorize_file_upload, evaluate_key,
-    extract_provided_key, extract_session_id, is_auth_enabled, resolve_client_access,
-    validate_early_request_auth, KeyScope,
+    extract_provided_key, extract_session_id, is_auth_enabled, is_session_readonly_mode,
+    resolve_client_access, validate_early_request_auth, verify_session_csrf, KeyScope,
 };
 use crate::format::format_api_response;
 use crate::web_api;
@@ -12,10 +12,10 @@ use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use nzbrush_core::config::{
-    mask_secret, redact_url_secrets, CategoryConfig, Config, DupAction, EncryptedArchivePolicy,
-    IndexerConfig, InetExposure, IpVersion, NotificationChannel, NotificationChannelKind,
-    PostProcessLevel, Priority, QuotaPeriod, ServerConfig, TlsVerifyLevel, UnwantedExtAction,
-    SECRET_MASK,
+    mask_secret, redact_url_secrets, redact_urls_in_text, CategoryConfig, Config, DupAction,
+    EncryptedArchivePolicy, IndexerConfig, InetExposure, IpVersion, NotificationChannel,
+    NotificationChannelKind, PostProcessLevel, Priority, QuotaPeriod, ServerConfig, TlsVerifyLevel,
+    UnwantedExtAction, SECRET_MASK,
 };
 use nzbrush_core::state::{HistoryRecord, JobRecord, JobStatus, StageLogEntry};
 use nzbrush_engine::engine::{AddJobOptions, DeleteItemReport, NzbEngine};
@@ -343,60 +343,6 @@ fn merge_form_param(
     params.insert(key, value);
 }
 
-/// Scan arbitrary text (such as HTTP/proxy error or warning messages) and redact userinfo
-/// credentials and sensitive query parameters in every embedded URL while preserving
-/// surrounding punctuation.
-fn redact_urls_in_text(text: &str) -> String {
-    const SCHEMES: [&str; 5] = [
-        "http://",
-        "https://",
-        "socks4://",
-        "socks5://",
-        "socks5h://",
-    ];
-    let lower = text.to_ascii_lowercase();
-    let mut out = String::with_capacity(text.len());
-    let mut pos = 0usize;
-
-    while pos < text.len() {
-        let next_match = SCHEMES
-            .iter()
-            .filter_map(|scheme| lower[pos..].find(scheme).map(|rel| (pos + rel, scheme.len())))
-            .min_by_key(|&(idx, _)| idx);
-
-        let Some((start, scheme_len)) = next_match else {
-            out.push_str(&text[pos..]);
-            break;
-        };
-
-        out.push_str(&text[pos..start]);
-
-        let rest = &text[start..];
-        let mut end = start
-            + rest
-                .find(|c: char| {
-                    c.is_whitespace()
-                        || matches!(c, '"' | '\'' | '`' | '<' | '>' | '(' | ')' | '[' | ']')
-                })
-                .unwrap_or(rest.len());
-
-        while end > start + scheme_len
-            && matches!(
-                text.as_bytes()[end - 1],
-                b')' | b',' | b';' | b'\'' | b'"' | b':' | b']' | b'>'
-            )
-        {
-            end -= 1;
-        }
-
-        let token = &text[start..end];
-        out.push_str(&redact_url_secrets(token));
-        pos = end.max(start + scheme_len);
-    }
-
-    out
-}
-
 fn process_uptime() -> String {
     let start = PROCESS_START.get_or_init(Instant::now);
     let secs = start.elapsed().as_secs();
@@ -425,6 +371,7 @@ pub async fn api_get_handler(
         headers,
         params,
         None,
+        false,
     )
     .await
 }
@@ -547,7 +494,18 @@ pub async fn api_post_handler(
     if content_type_lower.starts_with("multipart/form-data") {
         let cfg = engine.config_snapshot();
         let client = resolve_client_access(&cfg, peer, &headers);
-        let session_authed = resolve_session_scope(&state, &cfg, &headers).is_some();
+        let has_explicit_key = extract_provided_key(&params, &headers).is_some();
+        let session_info = if has_explicit_key {
+            None
+        } else {
+            resolve_session_scope(&state, &cfg, &headers)
+        };
+        let session_authed = session_info.is_some();
+        if let Some((_, ref csrf_tok)) = session_info {
+            if let Err(msg) = verify_session_csrf(&headers, csrf_tok) {
+                return auth_error_response(&params, StatusCode::FORBIDDEN, msg);
+            }
+        }
         let mut authenticated = if session_authed {
             true
         } else {
@@ -788,7 +746,7 @@ pub async fn api_post_handler(
             None
         };
 
-        return dispatch_api(state.clone(), peer, headers, params, uploaded).await;
+        return dispatch_api(state.clone(), peer, headers, params, uploaded, true).await;
     }
 
     if content_type_lower.starts_with("application/x-www-form-urlencoded") {
@@ -834,23 +792,34 @@ pub async fn api_post_handler(
             merge_form_param(&mut params, k.into_owned(), v.into_owned(), query_has_apikey);
         }
 
-        return dispatch_api(state, peer, headers, params, None).await;
+        return dispatch_api(state, peer, headers, params, None, true).await;
     }
 
     // Any other Content-Type, empty body, or missing Content-Type: do not read the body.
     drop(req);
-    dispatch_api(state, peer, headers, params, None).await
+    dispatch_api(state, peer, headers, params, None, true).await
 }
 
-fn resolve_session_scope(state: &ApiState, cfg: &Config, headers: &HeaderMap) -> Option<String> {
+fn resolve_session_scope(
+    state: &ApiState,
+    cfg: &Config,
+    headers: &HeaderMap,
+) -> Option<(String, String)> {
     if cfg.web_username.trim().is_empty() || cfg.web_password.is_empty() {
         return None;
     }
     let sid = extract_session_id(headers)?;
+    let now = jiff::Timestamp::now().as_second();
     let mut guard = state.sessions.lock();
+    if let Some(sess) = guard.get(sid) {
+        if now >= sess.expires_at {
+            guard.remove(sid);
+            return None;
+        }
+    }
     let sess = guard.get_mut(sid)?;
-    sess.last_seen = jiff::Timestamp::now().as_second();
-    Some(sess.username.clone())
+    sess.last_seen = now;
+    Some((sess.username.clone(), sess.csrf_token.clone()))
 }
 
 async fn dispatch_api(
@@ -859,6 +828,7 @@ async fn dispatch_api(
     headers: HeaderMap,
     mut params: HashMap<String, String>,
     uploaded: Option<(String, Vec<u8>)>,
+    is_post: bool,
 ) -> Response {
     let engine = state.engine.clone();
     let output_fmt = params
@@ -874,10 +844,14 @@ async fn dispatch_api(
     let client = resolve_client_access(&cfg, peer, &headers);
     let provided_key = extract_provided_key(&params, &headers);
     let key_scope = evaluate_key(&cfg, provided_key);
-    let session_user = if key_scope == KeyScope::None {
+    let session_info = if key_scope == KeyScope::None {
         resolve_session_scope(&state, &cfg, &headers)
     } else {
         None
+    };
+    let (session_user, session_csrf) = match session_info {
+        Some((u, c)) => (Some(u), Some(c)),
+        None => (None, None),
     };
     let (scope, auth_via) = if session_user.is_some() {
         (KeyScope::ApiKey, "session")
@@ -891,14 +865,48 @@ async fn dispatch_api(
     };
 
     if mode == "login" {
+        if !is_post {
+            return auth_error_response(
+                &params,
+                StatusCode::METHOD_NOT_ALLOWED,
+                "Web login requires HTTP POST",
+            );
+        }
         let (st, payload, cookie) = web_api::handle_login(&state, &params, &headers, &client);
         let resp = format_api_response(st, &output_fmt, payload);
         return web_api::attach_set_cookie(resp, cookie);
     }
     if mode == "logout" {
-        let (st, payload, cookie) = web_api::handle_logout(&state, &headers);
+        if let Some(ref csrf_tok) = session_csrf {
+            if !is_post {
+                return auth_error_response(
+                    &params,
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    "Session logout requires HTTP POST",
+                );
+            }
+            if let Err(msg) = verify_session_csrf(&headers, csrf_tok) {
+                return auth_error_response(&params, StatusCode::FORBIDDEN, msg);
+            }
+        }
+        let (st, payload, cookie) = web_api::handle_logout(&state, &headers, &client);
         let resp = format_api_response(st, &output_fmt, payload);
         return web_api::attach_set_cookie(resp, cookie);
+    }
+
+    // Enforce method + CSRF protection for cookie-authenticated web sessions on all non-readonly modes.
+    if auth_via == "session" && !is_session_readonly_mode(&mode, &params) {
+        if !is_post {
+            return auth_error_response(
+                &params,
+                StatusCode::METHOD_NOT_ALLOWED,
+                "Session-authenticated state-changing requests require HTTP POST",
+            );
+        }
+        let csrf_tok = session_csrf.as_deref().unwrap_or("");
+        if let Err(msg) = verify_session_csrf(&headers, csrf_tok) {
+            return auth_error_response(&params, StatusCode::FORBIDDEN, msg);
+        }
     }
 
     if let Err(err_msg) = authorize_api_call(&cfg, &mode, scope, &client) {
@@ -927,6 +935,7 @@ async fn dispatch_api(
                     "scope": scope_label,
                     "authenticated_via": auth_via,
                     "username": session_user,
+                    "csrf_token": session_csrf,
                     "client_local": client.is_local,
                     "via_trusted_proxy": client.via_trusted_proxy,
                     "config_lock": cfg.config_lock,
@@ -949,7 +958,21 @@ async fn dispatch_api(
         "addfile" => handle_addfile(&engine, &params, uploaded).await,
         "addurl" => {
             if let Some(tok) = params.get("download_token").cloned().filter(|s| !s.trim().is_empty()) {
-                let resolved = state.search_tokens.lock().get(&tok).map(|(u, _)| u.clone());
+                if scope != KeyScope::ApiKey {
+                    return auth_error_response(
+                        &params,
+                        StatusCode::FORBIDDEN,
+                        "download_token requires full API key or web session",
+                    );
+                }
+                let now_ts = jiff::Timestamp::now().as_second();
+                let resolved = {
+                    let mut guard = state.search_tokens.lock();
+                    guard
+                        .remove(&tok)
+                        .filter(|(_, ts)| now_ts.saturating_sub(*ts) < 3600)
+                        .map(|(u, _)| u)
+                };
                 match resolved {
                     Some(real_url) => {
                         params.insert("name".into(), real_url);
@@ -958,7 +981,7 @@ async fn dispatch_api(
                         return format_api_response(
                             StatusCode::BAD_REQUEST,
                             &output_fmt,
-                            json!({ "status": false, "error": "Expired or unknown search download_token; run search again" }),
+                            json!({ "status": false, "error": "Expired, used, or unknown search download_token; run search again" }),
                         );
                     }
                 }
@@ -970,16 +993,20 @@ async fn dispatch_api(
         "get_files" => handle_get_files(&engine, &params),
         "move_nzf_bulk" => handle_move_nzf_bulk(&engine, &params),
         "switch" => handle_switch(&engine, &params),
-        "pause" => {
-            if let Some(secs) = parse_pause_duration_secs(params.get("value")) {
-                engine
-                    .pause_global_for(secs, Some(format!("Timed pause ({}m)", secs.div_ceil(60))))
-                    .await;
-            } else {
-                engine.pause_global(Some("Manual pause".into())).await;
+        "pause" => match parse_pause_duration_secs(params.get("value")) {
+            Ok(Some(secs)) => {
+                engine.pause_global_for(secs, None).await;
+                (StatusCode::OK, json!({ "status": true, "pause_secs": secs }))
             }
-            (StatusCode::OK, json!({ "status": true }))
-        }
+            Ok(None) => {
+                engine.pause_global(Some("Manual pause".into())).await;
+                (StatusCode::OK, json!({ "status": true }))
+            }
+            Err(msg) => (
+                StatusCode::BAD_REQUEST,
+                json!({ "status": false, "error": msg }),
+            ),
+        },
         "resume" => {
             engine.resume_global().await;
             (StatusCode::OK, json!({ "status": true }))
@@ -1030,7 +1057,7 @@ async fn dispatch_api(
             (StatusCode::OK, json!({ "scripts": scripts }))
         }
         "get_config" => handle_get_config(&engine, &cfg, &params),
-        "set_config" | "config" => handle_set_config(&engine, &params),
+        "set_config" | "config" => handle_set_config(&state, &params),
         "del_config" => handle_del_config(&engine, &params),
         "set_server" => handle_set_server(&engine, &params),
         "del_server" => handle_del_server(&engine, &params),
@@ -1043,10 +1070,13 @@ async fn dispatch_api(
         "set_notification" => web_api::handle_set_notification(&engine, &params),
         "del_notification" => web_api::handle_del_notification(&engine, &params),
         "test_notification" => web_api::handle_test_notification(&engine, &params).await,
-        "notification_records" => (
-            StatusCode::OK,
-            json!({ "status": true, "records": engine.notification_records() }),
-        ),
+        "notification_records" => {
+            let mut records = engine.notification_records();
+            for r in &mut records {
+                r.error = r.error.as_deref().map(redact_urls_in_text);
+            }
+            (StatusCode::OK, json!({ "status": true, "records": records }))
+        }
         "set_schedule" => web_api::handle_set_schedule(&engine, &params),
         "del_schedule" => web_api::handle_del_schedule(&engine, &params),
         "get_rss" => {
@@ -1191,7 +1221,19 @@ async fn dispatch_api(
             (StatusCode::OK, json!({ "status": true }))
         }
         "rss_now" => match engine.poll_rss(false).await {
-            Ok(rep) => (StatusCode::OK, json!({ "status": true, "report": rep })),
+            Ok(mut rep) => {
+                rep.feeds_failed = rep
+                    .feeds_failed
+                    .into_iter()
+                    .map(|(n, e)| (n, redact_urls_in_text(&e)))
+                    .collect();
+                rep.warnings = rep
+                    .warnings
+                    .into_iter()
+                    .map(|w| redact_urls_in_text(&w))
+                    .collect();
+                (StatusCode::OK, json!({ "status": true, "report": rep }))
+            }
             Err(e) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 json!({ "status": false, "error": redact_urls_in_text(&e.to_string()) }),
@@ -1219,10 +1261,20 @@ async fn dispatch_api(
             let res = engine.search_indexers(q, cat, offset, limit).await;
             let now_ts = jiff::Timestamp::now().as_second();
             let mut token_map = state.search_tokens.lock();
-            // Prune stale tokens older than 1 hour and cap size
+            // Prune stale tokens older than 1 hour and evict oldest FIFO if cap exceeded
             token_map.retain(|_, (_, ts)| now_ts.saturating_sub(*ts) < 3600);
-            if token_map.len() > 2000 {
-                token_map.clear();
+            const MAX_SEARCH_TOKENS: usize = 2000;
+            if token_map.len().saturating_add(res.items.len()) > MAX_SEARCH_TOKENS {
+                let target_len = MAX_SEARCH_TOKENS.saturating_sub(res.items.len());
+                let mut by_age: Vec<(String, i64)> = token_map
+                    .iter()
+                    .map(|(k, (_, ts))| (k.clone(), *ts))
+                    .collect();
+                by_age.sort_by_key(|(_, ts)| *ts);
+                let to_evict = token_map.len().saturating_sub(target_len);
+                for (k, _) in by_age.into_iter().take(to_evict) {
+                    token_map.remove(&k);
+                }
             }
             let safe_items: Vec<Value> = res
                 .items
@@ -1262,52 +1314,88 @@ async fn dispatch_api(
             )
         }
         "backup" => {
-            let dest = params
+            let _ = std::fs::create_dir_all(&cfg.admin_dir);
+            let mut roots = vec![cfg.admin_dir.clone()];
+            roots.extend(cfg.allowed_root_dirs.iter().cloned());
+            let raw_dest = params
                 .get("value")
-                .filter(|s| !s.trim().is_empty())
-                .map(PathBuf::from)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    let p = PathBuf::from(s);
+                    if p.is_relative() {
+                        cfg.admin_dir.join(p)
+                    } else {
+                        p
+                    }
+                })
                 .unwrap_or_else(|| cfg.admin_dir.join("manual_backup.db"));
-            match engine.store.backup_to(&dest) {
-                Ok(()) => (
-                    StatusCode::OK,
-                    json!({
-                        "status": true,
-                        "scope": "state_database",
-                        "path": dest.to_string_lossy(),
-                        "timestamp": jiff::Timestamp::now().as_second(),
-                        "note": "Contains SQLite queue, history, server stats, RSS seen items, and warnings. Configuration TOML is backed up separately via mode=backup_config.",
-                    }),
-                ),
+            match web_api::resolve_path_within_roots(&raw_dest, &roots, false) {
                 Err(e) => (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    json!({ "status": false, "error": e.to_string() }),
+                    StatusCode::FORBIDDEN,
+                    json!({ "status": false, "error": format!("Backup path rejected: {e}") }),
                 ),
+                Ok(dest) => match engine.store.backup_to(&dest) {
+                    Ok(()) => {
+                        web_api::set_private_file_permissions(&dest);
+                        (
+                            StatusCode::OK,
+                            json!({
+                                "status": true,
+                                "scope": "state_database",
+                                "path": dest.to_string_lossy(),
+                                "timestamp": jiff::Timestamp::now().as_second(),
+                                "note": "Contains SQLite queue, history, server stats, RSS seen items, and warnings. Configuration TOML is backed up separately via mode=backup_config.",
+                            }),
+                        )
+                    }
+                    Err(e) => (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({ "status": false, "error": e.to_string() }),
+                    ),
+                },
             }
         }
         "restore" => {
-            let src = params
+            let mut roots = vec![cfg.admin_dir.clone()];
+            roots.extend(cfg.allowed_root_dirs.iter().cloned());
+            let raw_src = params
                 .get("value")
-                .filter(|s| !s.trim().is_empty())
-                .map(PathBuf::from)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    let p = PathBuf::from(s);
+                    if p.is_relative() {
+                        cfg.admin_dir.join(p)
+                    } else {
+                        p
+                    }
+                })
                 .unwrap_or_else(|| cfg.admin_dir.join("manual_backup.db"));
-            match engine.store.restore_from(&src) {
-                Ok(()) => (
-                    StatusCode::OK,
-                    json!({
-                        "status": true,
-                        "scope": "state_database",
-                        "path": src.to_string_lossy(),
-                        "restart_required": false,
-                    }),
-                ),
+            match web_api::resolve_path_within_roots(&raw_src, &roots, true) {
                 Err(e) => (
-                    StatusCode::BAD_REQUEST,
-                    json!({ "status": false, "error": e.to_string() }),
+                    StatusCode::FORBIDDEN,
+                    json!({ "status": false, "error": format!("Restore path rejected: {e}") }),
                 ),
+                Ok(src) => match engine.store.restore_from(&src) {
+                    Ok(()) => (
+                        StatusCode::OK,
+                        json!({
+                            "status": true,
+                            "scope": "state_database",
+                            "path": src.to_string_lossy(),
+                            "restart_required": false,
+                        }),
+                    ),
+                    Err(e) => (
+                        StatusCode::BAD_REQUEST,
+                        json!({ "status": false, "error": e.to_string() }),
+                    ),
+                },
             }
         }
         "backup_config" => web_api::handle_backup_config(&engine, &params),
-        "restore_config" => web_api::handle_restore_config(&engine, &params),
+        "restore_config" => web_api::handle_restore_config(&state, &params),
         _ => (
             StatusCode::BAD_REQUEST,
             json!({ "status": false, "error": format!("not implemented: '{mode}'") }),
@@ -1317,22 +1405,37 @@ async fn dispatch_api(
     format_api_response(status, &output_fmt, payload)
 }
 
-fn parse_pause_duration_secs(raw: Option<&String>) -> Option<u64> {
-    let s = raw?.trim().to_ascii_lowercase();
+fn parse_pause_duration_secs(raw: Option<&String>) -> Result<Option<u64>, String> {
+    const MAX_PAUSE_SECS: u64 = 365 * 24 * 3600;
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    let s = val.trim().to_ascii_lowercase();
     if s.is_empty() {
-        return None;
+        return Ok(None);
     }
-    if let Some(num) = s.strip_suffix('s') {
-        return num.trim().parse::<u64>().ok().filter(|&v| v > 0);
+    let parsed: Option<u64> = if let Some(num) = s.strip_suffix('s') {
+        num.trim().parse::<u64>().ok()
+    } else if let Some(num) = s.strip_suffix('m') {
+        num.trim()
+            .parse::<u64>()
+            .ok()
+            .and_then(|m| m.checked_mul(60))
+    } else if let Some(num) = s.strip_suffix('h') {
+        num.trim()
+            .parse::<u64>()
+            .ok()
+            .and_then(|h| h.checked_mul(3600))
+    } else {
+        // Plain number follows minutes convention
+        s.parse::<u64>().ok().and_then(|m| m.checked_mul(60))
+    };
+    match parsed {
+        Some(secs) if secs > 0 && secs <= MAX_PAUSE_SECS => Ok(Some(secs)),
+        _ => Err(format!(
+            "Invalid pause duration '{val}' (use positive minutes or suffix s/m/h, e.g. 15, 30s, 2h)"
+        )),
     }
-    if let Some(num) = s.strip_suffix('m') {
-        return num.trim().parse::<u64>().ok().filter(|&v| v > 0).map(|m| m.saturating_mul(60));
-    }
-    if let Some(num) = s.strip_suffix('h') {
-        return num.trim().parse::<u64>().ok().filter(|&v| v > 0).map(|h| h.saturating_mul(3600));
-    }
-    // Plain number follows minutes convention
-    s.parse::<u64>().ok().filter(|&v| v > 0).map(|m| m.saturating_mul(60))
 }
 
 fn format_pause_int(remaining_secs: u64) -> String {
@@ -1696,15 +1799,22 @@ async fn handle_queue(
                 return (StatusCode::OK, json!({ "status": ok }));
             }
             "pause_for" => {
-                let Some(secs) = parse_pause_duration_secs(Some(&value.to_string())) else {
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        json!({ "status": false, "error": "Invalid pause duration" }),
-                    );
+                let secs = match parse_pause_duration_secs(Some(&value.to_string())) {
+                    Ok(Some(s)) => s,
+                    Ok(None) => {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            json!({ "status": false, "error": "Missing pause duration" }),
+                        );
+                    }
+                    Err(msg) => {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            json!({ "status": false, "error": msg }),
+                        );
+                    }
                 };
-                engine
-                    .pause_global_for(secs, Some(format!("Timed pause ({}m)", secs.div_ceil(60))))
-                    .await;
+                engine.pause_global_for(secs, None).await;
                 return (StatusCode::OK, json!({ "status": true, "pause_secs": secs }));
             }
             "cancel_timed_pause" => {
@@ -1984,6 +2094,7 @@ fn job_to_queue_slot(index: usize, j: &JobRecord, engine: &NzbEngine) -> Value {
         "timeleft": engine.format_timeleft(left),
         "avg_age": avg_age,
         "time_added": j.created_at,
+        "work_dir": j.work_dir.to_string_lossy(),
         "recovered_incomplete": j.recovered_incomplete,
         "recovered_files": j.recovered_files,
         "recovered_segments": j.recovered_segments,
@@ -3411,7 +3522,8 @@ fn handle_get_config(
     (StatusCode::OK, json!({ "config": root }))
 }
 
-fn handle_set_config(engine: &NzbEngine, params: &HashMap<String, String>) -> (StatusCode, Value) {
+fn handle_set_config(state: &ApiState, params: &HashMap<String, String>) -> (StatusCode, Value) {
+    let engine = &state.engine;
     let section = params
         .get("section")
         .map(|s| s.trim().to_ascii_lowercase())
@@ -3731,14 +3843,24 @@ fn handle_set_config(engine: &NzbEngine, params: &HashMap<String, String>) -> (S
         }
         "socks5_proxy_url" => {
             let v = value.trim();
-            if v != SECRET_MASK {
-                engine.update_config(|c| {
-                    c.proxy.socks5_url = if v.is_empty() {
-                        None
-                    } else {
-                        Some(v.to_string())
-                    };
-                });
+            let current = engine.config_snapshot().proxy.socks5_url;
+            let resolved = if v.is_empty() {
+                Ok(None)
+            } else if v.contains(SECRET_MASK) {
+                web_api::rehydrate_masked_url(v, current.as_deref(), false).map(Some)
+            } else {
+                Ok(Some(v.to_string()))
+            };
+            match resolved {
+                Ok(next) => {
+                    engine.update_config(|c| c.proxy.socks5_url = next);
+                }
+                Err(msg) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        json!({ "status": false, "error": msg }),
+                    );
+                }
             }
             let effective = engine
                 .config_snapshot()
@@ -3871,7 +3993,11 @@ fn handle_set_config(engine: &NzbEngine, params: &HashMap<String, String>) -> (S
         }
         "web_username" => {
             let u = value.trim().to_string();
+            let changed = engine.config_snapshot().web_username != u;
             engine.update_config(|c| c.web_username = u.clone());
+            if changed {
+                state.sessions.lock().clear();
+            }
             return (
                 StatusCode::OK,
                 json!({ "status": true, "config": { "misc": { "web_username": u } } }),
@@ -3880,7 +4006,11 @@ fn handle_set_config(engine: &NzbEngine, params: &HashMap<String, String>) -> (S
         "web_password" => {
             if value != SECRET_MASK {
                 let pw = value.to_string();
+                let changed = engine.config_snapshot().web_password != pw;
                 engine.update_config(|c| c.web_password = pw);
+                if changed {
+                    state.sessions.lock().clear();
+                }
             }
             let snap = engine.config_snapshot();
             return (
@@ -7273,6 +7403,845 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(full_misc["config"]["misc"]["keep_broken_archives"], false);
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_session_csrf_and_method_enforcement() {
+        let (_tmp, engine, base, handle) = setup_test_api(false).await;
+        engine.update_config(|c| {
+            c.web_username = "admin".into();
+            c.web_password = "pw-secret-1".into();
+        });
+        let client = reqwest::Client::new();
+        let host_port = base
+            .strip_prefix("http://")
+            .unwrap()
+            .split('/')
+            .next()
+            .unwrap()
+            .to_string();
+
+        // Login via GET must be rejected (405).
+        let get_login = client
+            .get(format!("{base}?mode=login&username=admin&password=pw-secret-1"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(get_login.status(), reqwest::StatusCode::METHOD_NOT_ALLOWED);
+
+        // Login via POST succeeds, sets SameSite=Strict, returns csrf_token and non-raw session_id.
+        let login_resp = client
+            .post(format!("{base}?mode=login"))
+            .form(&[("username", "admin"), ("password", "pw-secret-1")])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(login_resp.status(), reqwest::StatusCode::OK);
+        let set_cookie = login_resp
+            .headers()
+            .get(reqwest::header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(set_cookie.contains("HttpOnly"), "cookie={set_cookie}");
+        assert!(set_cookie.contains("SameSite=Strict"), "cookie={set_cookie}");
+        let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
+        let login_json: Value = login_resp.json().await.unwrap();
+        let csrf = login_json["csrf_token"].as_str().unwrap().to_string();
+        assert!(!csrf.is_empty());
+        assert!(login_json["session_id"].as_str().unwrap().starts_with("sid_"));
+
+        // Cookie-authenticated GET mutation must be rejected with 405.
+        let get_mut = client
+            .get(format!("{base}?mode=pause_pp"))
+            .header(reqwest::header::COOKIE, &cookie_pair)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(get_mut.status(), reqwest::StatusCode::METHOD_NOT_ALLOWED);
+        assert!(!engine.diagnostics().pp_paused);
+
+        // Cookie-authenticated POST without X-CSRF-Token must be rejected with 403.
+        let no_csrf = client
+            .post(format!("{base}?mode=pause_pp"))
+            .header(reqwest::header::COOKIE, &cookie_pair)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(no_csrf.status(), reqwest::StatusCode::FORBIDDEN);
+        assert!(!engine.diagnostics().pp_paused);
+
+        // Cross-site or same-site (cross-port) Sec-Fetch-Site must be rejected even with CSRF token.
+        for sfs in ["cross-site", "same-site"] {
+            let bad_sfs = client
+                .post(format!("{base}?mode=pause_pp"))
+                .header(reqwest::header::COOKIE, &cookie_pair)
+                .header("x-csrf-token", &csrf)
+                .header("sec-fetch-site", sfs)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(bad_sfs.status(), reqwest::StatusCode::FORBIDDEN);
+        }
+
+        // Mismatched Origin (different port on 127.0.0.1) must be rejected with 403.
+        let bad_origin = client
+            .post(format!("{base}?mode=pause_pp"))
+            .header(reqwest::header::COOKIE, &cookie_pair)
+            .header("x-csrf-token", &csrf)
+            .header(reqwest::header::ORIGIN, "http://127.0.0.1:65432")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_origin.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // Valid same-origin POST with matching X-CSRF-Token succeeds.
+        let ok_post = client
+            .post(format!("{base}?mode=pause_pp"))
+            .header(reqwest::header::COOKIE, &cookie_pair)
+            .header("x-csrf-token", &csrf)
+            .header("sec-fetch-site", "same-origin")
+            .header(reqwest::header::ORIGIN, format!("http://{host_port}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_post.status(), reqwest::StatusCode::OK);
+        assert!(engine.diagnostics().pp_paused);
+
+        // Read-only GET with session cookie continues to work.
+        let get_queue = client
+            .get(format!("{base}?mode=queue"))
+            .header(reqwest::header::COOKIE, &cookie_pair)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(get_queue.status(), reqwest::StatusCode::OK);
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_session_lifecycle_rate_limit_and_config_lock_revoke() {
+        let (_tmp, engine, base, handle) = setup_test_api(false).await;
+        engine.update_config(|c| {
+            c.web_username = "admin".into();
+            c.web_password = "pw1".into();
+            c.xff_trusted_hosts = vec!["127.0.0.1".into()];
+        });
+        let client = reqwest::Client::new();
+
+        // Login via trusted HTTPS proxy sets Secure cookie flag.
+        let login_resp = client
+            .post(format!("{base}?mode=login"))
+            .header("x-forwarded-proto", "https")
+            .form(&[("username", "admin"), ("password", "pw1")])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(login_resp.status(), reqwest::StatusCode::OK);
+        let set_cookie = login_resp
+            .headers()
+            .get(reqwest::header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(set_cookie.contains("; Secure"), "cookie={set_cookie}");
+        let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
+        let raw_sid = cookie_pair.strip_prefix("nzbrush_session=").unwrap();
+
+        // mode=sessions must NEVER expose raw cookie session id.
+        let sess_list: Value = client
+            .get(format!("{base}?mode=sessions&apikey=test-api-key"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let list_txt = serde_json::to_string(&sess_list).unwrap();
+        assert!(!list_txt.contains(raw_sid), "raw session id leaked: {list_txt}");
+        let revoke_id = sess_list["sessions"][0]["id"].as_str().unwrap().to_string();
+
+        // Changing web_password invalidates existing session cookies.
+        let chg = client
+            .post(format!("{base}?mode=set_config&apikey=test-api-key"))
+            .form(&[("section", "misc"), ("keyword", "web_password"), ("value", "pw2")])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(chg.status(), reqwest::StatusCode::OK);
+        let after_pw = client
+            .get(format!("{base}?mode=queue"))
+            .header(reqwest::header::COOKIE, &cookie_pair)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(after_pw.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // Log in with new password, lock config, and verify revoke_session STILL works under config_lock.
+        let login2 = client
+            .post(format!("{base}?mode=login"))
+            .form(&[("username", "admin"), ("password", "pw2")])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(login2.status(), reqwest::StatusCode::OK);
+        let sess2: Value = login2.json().await.unwrap();
+        let rev2 = sess2["session_id"].as_str().unwrap().to_string();
+        assert_ne!(rev2, revoke_id);
+
+        engine.update_config(|c| c.config_lock = true);
+        let rev_resp = client
+            .post(format!("{base}?mode=revoke_session&apikey=test-api-key"))
+            .form(&[("id", rev2.as_str())])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rev_resp.status(), reqwest::StatusCode::OK);
+        let rev_json: Value = rev_resp.json().await.unwrap();
+        assert_eq!(rev_json["status"], true);
+        engine.update_config(|c| c.config_lock = false);
+
+        // 5 consecutive failed logins trigger HTTP 429 Too Many Requests.
+        for _ in 0..5 {
+            let r = client
+                .post(format!("{base}?mode=login"))
+                .form(&[("username", "admin"), ("password", "wrong")])
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), reqwest::StatusCode::UNAUTHORIZED);
+        }
+        let limited = client
+            .post(format!("{base}?mode=login"))
+            .form(&[("username", "admin"), ("password", "pw2")])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(limited.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_server_and_indexer_test_never_exfiltrates_stored_credentials() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (_tmp, engine, base, handle) = setup_test_api(false).await;
+        engine.update_config(|c| {
+            c.servers.push(nzbrush_core::config::ServerConfig {
+                name: "srvA".into(),
+                host: "news.original.invalid".into(),
+                port: 563,
+                ssl: true,
+                username: "u1".into(),
+                password: "stored-secret-xyz".into(),
+                connections: 2,
+                enabled: true,
+                ..Default::default()
+            });
+            c.indexers.push(nzbrush_core::config::IndexerConfig {
+                name: "idxA".into(),
+                url: "http://127.0.0.1:1/original".into(),
+                api_key: "IDX-SECRET-999".into(),
+                enabled: true,
+                categories: vec![],
+            });
+        });
+
+        // Start a local TCP trap server that sends NNTP greeting and captures everything sent.
+        let trap_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let trap_port = trap_listener.local_addr().unwrap().port();
+        let captured = std::sync::Arc::new(parking_lot::Mutex::new(String::new()));
+        let captured_bg = captured.clone();
+        let trap_handle = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = trap_listener.accept().await {
+                let _ = sock.write_all(b"200 Trap NNTP Ready\r\n").await;
+                let mut buf = [0u8; 4096];
+                if let Ok(Ok(n)) = tokio::time::timeout(
+                    std::time::Duration::from_millis(600),
+                    sock.read(&mut buf),
+                )
+                .await
+                {
+                    captured_bg
+                        .lock()
+                        .push_str(&String::from_utf8_lossy(&buf[..n]));
+                }
+            }
+        });
+
+        let client = reqwest::Client::new();
+        // Calling test_server with modified host/port/ssl must NOT forward stored credentials.
+        let r = client
+            .get(format!(
+                "{base}?mode=test_server&name=srvA&host=127.0.0.1&port={trap_port}&ssl=0&apikey=test-api-key"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), reqwest::StatusCode::OK);
+        let _ = trap_handle.await;
+        let seen = captured.lock().clone();
+        assert!(
+            !seen.contains("stored-secret-xyz") && !seen.contains("AUTHINFO"),
+            "stored credentials leaked to trap server: {seen}"
+        );
+
+        // Masked password with changed host/port must return HTTP 400.
+        let masked_r = client
+            .post(format!("{base}?mode=test_server&apikey=test-api-key"))
+            .form(&[
+                ("name", "srvA"),
+                ("host", "127.0.0.1"),
+                ("port", &trap_port.to_string()),
+                ("ssl", "0"),
+                ("password", nzbrush_core::config::SECRET_MASK),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(masked_r.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        // test_indexer with changed URL and masked api_key must return HTTP 400.
+        let masked_idx = client
+            .post(format!("{base}?mode=test_indexer&apikey=test-api-key"))
+            .form(&[
+                ("name", "idxA"),
+                ("url", &format!("http://127.0.0.1:{trap_port}/steal")),
+                ("api_key", nzbrush_core::config::SECRET_MASK),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(masked_idx.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        // config_lock must block test_server, test_indexer, test_notification, proxy_test, backup, backup_config, browse_dir, benchmark.
+        engine.update_config(|c| c.config_lock = true);
+        for mode in [
+            "test_server",
+            "test_indexer",
+            "test_notification",
+            "proxy_test",
+            "backup",
+            "backup_config",
+            "browse_dir",
+            "benchmark",
+        ] {
+            let locked = client
+                .get(format!("{base}?mode={mode}&apikey=test-api-key"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                locked.status(),
+                reqwest::StatusCode::FORBIDDEN,
+                "mode={mode} should be blocked by config_lock"
+            );
+        }
+
+        // External FullWebNoConfig must also block these modes.
+        engine.update_config(|c| {
+            c.config_lock = false;
+            c.inet_exposure = nzbrush_core::config::InetExposure::FullWebNoConfig;
+            c.xff_trusted_hosts = vec!["127.0.0.1".into()];
+        });
+        for mode in ["test_server", "backup_config", "browse_dir", "revoke_session"] {
+            let ext = client
+                .get(format!("{base}?mode={mode}&apikey=test-api-key"))
+                .header("x-forwarded-for", "203.0.113.42")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                ext.status(),
+                reqwest::StatusCode::FORBIDDEN,
+                "mode={mode} should be blocked for external FullWebNoConfig"
+            );
+        }
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_backup_restore_and_browse_dir_path_boundaries() {
+        let (tmp, engine, base, handle) = setup_test_api(false).await;
+        let outside = tempfile::tempdir().unwrap();
+        let client = reqwest::Client::new();
+
+        // backup_config outside admin_dir must return 403.
+        let outside_toml = outside.path().join("escaped.toml");
+        let r_bad_cfg = client
+            .post(format!("{base}?mode=backup_config&apikey=test-api-key"))
+            .form(&[("value", outside_toml.to_string_lossy().as_ref())])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_bad_cfg.status(), reqwest::StatusCode::FORBIDDEN);
+        assert!(!outside_toml.exists());
+
+        // backup_config inside admin_dir succeeds and writes 0600 on Unix.
+        let admin_dir = engine.config_snapshot().admin_dir;
+        let inside_toml = admin_dir.join("safe_cfg.toml");
+        let r_ok_cfg = client
+            .post(format!("{base}?mode=backup_config&apikey=test-api-key"))
+            .form(&[("value", inside_toml.to_string_lossy().as_ref())])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_ok_cfg.status(), reqwest::StatusCode::OK);
+        assert!(inside_toml.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&inside_toml).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "config backup must have 0600 permissions");
+        }
+
+        // backup outside admin_dir / allowed_root_dirs must return 403.
+        let outside_db = outside.path().join("escaped.db");
+        let r_bad_db = client
+            .post(format!("{base}?mode=backup&apikey=test-api-key"))
+            .form(&[("value", outside_db.to_string_lossy().as_ref())])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_bad_db.status(), reqwest::StatusCode::FORBIDDEN);
+        assert!(!outside_db.exists());
+
+        // browse_dir on /etc (or outside temp dir) must return 403.
+        let r_bad_browse = client
+            .get(format!(
+                "{base}?mode=browse_dir&path={}&apikey=test-api-key",
+                outside.path().to_string_lossy()
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_bad_browse.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // browse_dir inside complete_dir succeeds.
+        let comp = engine.config_snapshot().complete_dir;
+        let _ = std::fs::create_dir_all(&comp);
+        let r_ok_browse = client
+            .get(format!("{base}?mode=browse_dir&apikey=test-api-key"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_ok_browse.status(), reqwest::StatusCode::OK);
+        let _ = tmp;
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_history_del_files_protects_shared_omit_subdir_dir() {
+        let (_tmp, engine, base, handle) = setup_test_api(false).await;
+        let comp = engine.config_snapshot().complete_dir;
+        let shared_tv = comp.join("tvdir");
+        std::fs::create_dir_all(&shared_tv).unwrap();
+        std::fs::write(shared_tv.join("ep1.mkv"), b"video1").unwrap();
+        std::fs::write(shared_tv.join("ep2.mkv"), b"video2").unwrap();
+
+        engine.update_config(|c| {
+            c.categories.push(nzbrush_core::config::CategoryConfig {
+                name: "tv".into(),
+                dir: "tvdir*".into(),
+                ..Default::default()
+            });
+        });
+
+        let now = jiff::Timestamp::now().as_second();
+        for (id, name) in [("h_tv_1", "Show.S01E01"), ("h_tv_2", "Show.S01E02")] {
+            engine
+                .store
+                .upsert_history(&HistoryRecord {
+                    nzo_id: id.into(),
+                    name: name.into(),
+                    nzb_name: format!("{name}.nzb"),
+                    category: "tv".into(),
+                    pp: "D".into(),
+                    script: String::new(),
+                    status: "Completed".into(),
+                    fail_message: String::new(),
+                    bytes: 6,
+                    storage: shared_tv.to_string_lossy().into_owned(),
+                    path: shared_tv.to_string_lossy().into_owned(),
+                    completed: now,
+                    download_time: 1,
+                    postproc_time: 1,
+                    archived: false,
+                    stage_log: vec![],
+                    retry_count: 0,
+                    password: None,
+                    failure_url: None,
+                    content_hash: String::new(),
+                })
+                .unwrap();
+        }
+
+        // Remove the category so tvdir is no longer listed in current categories.
+        engine.update_config(|c| c.categories.retain(|cat| cat.name != "tv"));
+
+        let client = reqwest::Client::new();
+        let resp: Value = client
+            .post(format!(
+                "{base}?mode=history&name=delete&value=h_tv_1&del_files=1&apikey=test-api-key"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(resp["status"], false, "shared directory delete must be refused: {resp}");
+        assert!(shared_tv.exists(), "shared category dir must NOT be deleted");
+        assert!(shared_tv.join("ep2.mkv").exists(), "sibling job file must survive");
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_timed_pause_strict_validation_and_cancel_reason() {
+        let (_tmp, engine, base, handle) = setup_test_api(false).await;
+        let client = reqwest::Client::new();
+
+        for bad in ["abc", "-5", "0", "1d", "999999999999999999999"] {
+            let r = client
+                .post(format!("{base}?mode=pause&apikey=test-api-key"))
+                .form(&[("value", bad)])
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), reqwest::StatusCode::BAD_REQUEST, "bad={bad}");
+            assert!(!engine.diagnostics().global_paused, "bad={bad} must not pause");
+        }
+
+        // 3s timed pause formats accurately as "Timed pause (3s)".
+        let r_ok = client
+            .post(format!("{base}?mode=pause&apikey=test-api-key"))
+            .form(&[("value", "3s")])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_ok.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            engine.diagnostics().last_pause_reason.as_deref(),
+            Some("Timed pause (3s)")
+        );
+
+        // cancel_timed_pause clears stale timed-pause reason.
+        let r_cancel = client
+            .post(format!(
+                "{base}?mode=queue&name=cancel_timed_pause&apikey=test-api-key"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_cancel.status(), reqwest::StatusCode::OK);
+        let reason = engine.diagnostics().last_pause_reason.unwrap_or_default();
+        assert!(
+            !reason.starts_with("Timed pause"),
+            "stale timed pause reason remained: {reason}"
+        );
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_url_base_trailing_slashes_and_ui_security_headers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::with_base_dir(tmp.path());
+        cfg.api_key = "test-api-key".into();
+        cfg.url_base = "/nzb".into();
+        let engine = NzbEngine::new(cfg).unwrap();
+        let (addr, handle) = crate::spawn_http_server(engine, "127.0.0.1:0")
+            .await
+            .unwrap();
+        let client = reqwest::Client::new();
+
+        for path in [
+            "/nzb",
+            "/nzb/",
+            "/nzb/queue",
+            "/nzb/queue/",
+            "/nzb/history/",
+            "/nzb/config",
+            "/nzb/config/",
+            "/nzb/config/server",
+            "/nzb/config/server/",
+        ] {
+            let r = client
+                .get(format!("http://{addr}{path}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), reqwest::StatusCode::OK, "path={path}");
+            let csp = r
+                .headers()
+                .get("content-security-policy")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            assert!(csp.contains("script-src 'nonce-"), "csp={csp}");
+            assert!(csp.contains("frame-ancestors 'self'"), "csp={csp}");
+            assert_eq!(
+                r.headers().get("x-frame-options").and_then(|v| v.to_str().ok()),
+                Some("SAMEORIGIN")
+            );
+            assert_eq!(
+                r.headers()
+                    .get("x-content-type-options")
+                    .and_then(|v| v.to_str().ok()),
+                Some("nosniff")
+            );
+            assert!(
+                r.headers().get("access-control-allow-origin").is_none(),
+                "HTML UI must not emit ACAO:*"
+            );
+        }
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_error_redaction_masked_url_rehydration_and_validation() {
+        let (_tmp, engine, base, handle) = setup_test_api(false).await;
+        // Bind and drop a listener to guarantee an unreachable local port for instant connection refused.
+        let dead_port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        engine.update_config(|c| {
+            c.proxy.socks5_url = Some(format!("socks5://pu:PROXYSECRET@127.0.0.1:{dead_port}"));
+            c.indexers.push(nzbrush_core::config::IndexerConfig {
+                name: "fast".into(),
+                url: format!("http://127.0.0.1:{dead_port}/fast/api"),
+                api_key: "IDXSECRET999".into(),
+                enabled: true,
+                categories: vec![],
+            });
+            c.rss_feeds.push(nzbrush_core::config::RssFeedConfig {
+                name: "feed1".into(),
+                uri: format!("http://127.0.0.1:{dead_port}/rss?apikey=RSSSECRET999"),
+                uris: vec![],
+                enabled: true,
+                category: None,
+                pp: None,
+                script: None,
+                priority: None,
+                filters: vec![],
+                is_cart: false,
+                allow_duplicates: false,
+            });
+            c.notifications.push(nzbrush_core::config::NotificationChannel {
+                name: "hook1".into(),
+                enabled: true,
+                kind: nzbrush_core::config::NotificationChannelKind::Webhook {
+                    url: format!("http://127.0.0.1:{dead_port}/hook?token=HOOKSECRET123"),
+                    headers: std::collections::HashMap::new(),
+                },
+                events: vec![],
+                categories: vec![],
+            });
+        });
+
+        let client = reqwest::Client::new();
+
+        // None of test_indexer, rss_preview, rss_now, test_notification, notification_records may leak secrets.
+        let idx_err = client
+            .post(format!("{base}?mode=test_indexer&name=fast&apikey=test-api-key"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(!idx_err.contains("IDXSECRET999"), "test_indexer leaked: {idx_err}");
+
+        let rss_prev = client
+            .post(format!("{base}?mode=rss_preview&name=feed1&apikey=test-api-key"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(!rss_prev.contains("RSSSECRET999"), "rss_preview leaked: {rss_prev}");
+
+        let rss_now = client
+            .post(format!("{base}?mode=rss_now&apikey=test-api-key"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(!rss_now.contains("RSSSECRET999"), "rss_now leaked: {rss_now}");
+
+        let notif_test = client
+            .post(format!(
+                "{base}?mode=test_notification&name=hook1&use_saved=1&apikey=test-api-key"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(!notif_test.contains("HOOKSECRET123"), "test_notification leaked: {notif_test}");
+
+        let notif_recs = client
+            .get(format!("{base}?mode=notification_records&apikey=test-api-key"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(
+            !notif_recs.contains("HOOKSECRET123"),
+            "notification_records leaked: {notif_recs}"
+        );
+
+        // Masked URL edits preserve secrets AND apply non-secret edits!
+        let mask = nzbrush_core::config::SECRET_MASK;
+        let px_upd = client
+            .post(format!("{base}?mode=set_proxy&apikey=test-api-key"))
+            .form(&[(
+                "socks5_url",
+                format!("socks5://pu:{mask}@127.0.0.1:18800"),
+            )])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(px_upd.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            engine.config_snapshot().proxy.socks5_url.as_deref(),
+            Some("socks5://pu:PROXYSECRET@127.0.0.1:18800")
+        );
+
+        let wh_upd = client
+            .post(format!("{base}?mode=set_notification&apikey=test-api-key"))
+            .form(&[
+                ("name", "hook1"),
+                ("kind", "webhook"),
+                ("url", &format!("http://127.0.0.1:18799/hook?token={mask}")),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wh_upd.status(), reqwest::StatusCode::OK);
+        let stored_wh = match &engine.config_snapshot().notifications[0].kind {
+            nzbrush_core::config::NotificationChannelKind::Webhook { url, .. } => url.clone(),
+            _ => String::new(),
+        };
+        assert_eq!(stored_wh, "http://127.0.0.1:18799/hook?token=HOOKSECRET123");
+
+        let rss_upd = client
+            .post(format!("{base}?mode=set_rss&apikey=test-api-key"))
+            .form(&[
+                ("name", "feed1"),
+                (
+                    "uris",
+                    &format!(
+                        "http://127.0.0.1:{dead_port}/rss?apikey={mask}\nhttp://127.0.0.1:18735/second"
+                    ),
+                ),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rss_upd.status(), reqwest::StatusCode::OK);
+        let stored_rss = engine.config_snapshot().rss_feeds[0].effective_uris();
+        assert_eq!(
+            stored_rss,
+            vec![
+                format!("http://127.0.0.1:{dead_port}/rss?apikey=RSSSECRET999"),
+                "http://127.0.0.1:18735/second".to_string()
+            ]
+        );
+
+        // Unknown RSS filter action and unknown notification event return 400.
+        let bad_rss_filter = client
+            .post(format!("{base}?mode=set_rss&apikey=test-api-key"))
+            .form(&[
+                ("name", "feed1"),
+                ("filters_json", r#"[{"action":"require","pattern":"1080p"}]"#),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_rss_filter.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        let bad_notif_evt = client
+            .post(format!("{base}?mode=set_notification&apikey=test-api-key"))
+            .form(&[
+                ("name", "hook1"),
+                ("kind", "webhook"),
+                ("events", "complete,not_a_real_event"),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_notif_evt.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_search_download_token_scope_and_single_use() {
+        let (_tmp, state, base, handle) = setup_test_api_with_custom_state(|_| {}).await;
+        let now = jiff::Timestamp::now().as_second();
+        state.search_tokens.lock().insert(
+            "st_tok_1".into(),
+            ("http://127.0.0.1:1/file.nzb?apikey=SECRET".into(), now),
+        );
+        state.search_tokens.lock().insert(
+            "st_tok_expired".into(),
+            (
+                "http://127.0.0.1:1/old.nzb".into(),
+                now.saturating_sub(7200),
+            ),
+        );
+
+        let client = reqwest::Client::new();
+        // NZB-only key cannot redeem download_token (403).
+        let nzb_try = client
+            .post(format!("{base}?mode=addurl&apikey=test-nzb-key"))
+            .form(&[("download_token", "st_tok_1")])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(nzb_try.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // Expired token rejected with 400.
+        let exp_try = client
+            .post(format!("{base}?mode=addurl&apikey=test-api-key"))
+            .form(&[("download_token", "st_tok_expired")])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(exp_try.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        // First redemption with full ApiKey succeeds and consumes token.
+        let ok_try = client
+            .post(format!("{base}?mode=addurl&apikey=test-api-key"))
+            .form(&[("download_token", "st_tok_1")])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_try.status(), reqwest::StatusCode::OK);
+
+        // Second redemption of same token rejected with 400 (single-use).
+        let replay = client
+            .post(format!("{base}?mode=addurl&apikey=test-api-key"))
+            .form(&[("download_token", "st_tok_1")])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), reqwest::StatusCode::BAD_REQUEST);
 
         handle.abort();
     }

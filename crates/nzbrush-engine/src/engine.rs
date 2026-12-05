@@ -1354,7 +1354,7 @@ impl NzbEngine {
         self.global_paused.store(true, Ordering::SeqCst);
         *self.pause_until.lock() = Some(until);
         self.stop_active_streams_global();
-        let eff_reason = reason.unwrap_or_else(|| format!("Timed pause ({duration_secs}s)"));
+        let eff_reason = reason.unwrap_or_else(|| format_timed_pause_reason(duration_secs));
         *self.last_pause_reason.lock() = Some(eff_reason.clone());
         self.record_log(1, "queue", &eff_reason);
         self.pool.disconnect_idle().await;
@@ -1374,6 +1374,9 @@ impl NzbEngine {
     /// Cancel any active timed-pause expiry timer while leaving the queue paused (or resumed if not paused).
     pub fn cancel_timed_pause(&self) {
         *self.pause_until.lock() = None;
+        if self.global_paused.load(Ordering::SeqCst) {
+            *self.last_pause_reason.lock() = Some("Manual pause (timer cancelled)".into());
+        }
     }
 
     /// If a timed global pause has expired, resume global downloads immediately and return true.
@@ -1661,15 +1664,16 @@ impl NzbEngine {
 
         if del_files {
             let cfg = self.config_snapshot();
-            let allowed = cfg.effective_root_dirs();
-            let is_root = work_dir == cfg.download_dir
-                || work_dir == cfg.complete_dir
-                || work_dir == cfg.admin_dir;
-            if is_root {
-                file_error = Some("Refused to delete top-level configured root directory".into());
+            let deletable_roots = deletable_roots_for_config(&cfg);
+            let canon_admin = canonical_or_normalized(&cfg.admin_dir);
+            let canon_work = canonical_or_normalized(&work_dir);
+            let is_protected = is_protected_root_dir(&canon_work, &cfg)
+                || canon_work.starts_with(&canon_admin);
+            if is_protected {
+                file_error = Some("Refused to delete protected root or admin directory".into());
             } else if !work_dir.exists() {
                 files_deleted = true;
-            } else if let Err(e) = assert_within_allowed_roots(&work_dir, &allowed) {
+            } else if let Err(e) = assert_within_allowed_roots(&work_dir, &deletable_roots) {
                 file_error = Some(format!("Path safety check failed: {e}"));
             } else {
                 match std::fs::remove_dir_all(&work_dir) {
@@ -1739,45 +1743,48 @@ impl NzbEngine {
 
         if del_files {
             let cfg = self.config_snapshot();
-            let allowed = cfg.effective_root_dirs();
+            let deletable_roots = deletable_roots_for_config(&cfg);
+            let canon_admin = canonical_or_normalized(&cfg.admin_dir);
             match raw_target {
                 None => {
                     files_deleted = true;
                 }
                 Some(ref p) => {
-                    let is_root = p == &cfg.download_dir
-                        || p == &cfg.complete_dir
-                        || p == &cfg.admin_dir
-                        || cfg
-                            .categories
-                            .iter()
-                            .filter(|c| !c.dir.is_empty())
-                            .any(|c| {
-                                let cleaned = c.dir.trim_end_matches('*');
-                                let cp = PathBuf::from(cleaned);
-                                let abs = if cp.is_absolute() {
-                                    cp
-                                } else {
-                                    cfg.complete_dir.join(cp)
-                                };
-                                &abs == p
-                            });
-                    if is_root {
+                    let canon_p = canonical_or_normalized(p);
+                    let is_protected = is_protected_root_dir(&canon_p, &cfg)
+                        || canon_p.starts_with(&canon_admin);
+                    if is_protected {
                         file_error = Some(format!(
-                            "Refused to delete shared root/category directory '{}'",
+                            "Refused to delete protected root/category/admin directory '{}'",
                             p.display()
                         ));
                     } else if !p.exists() {
                         files_deleted = true;
-                    } else if let Err(e) = assert_within_allowed_roots(p, &allowed) {
+                    } else if let Err(e) = assert_within_allowed_roots(p, &deletable_roots) {
                         file_error = Some(format!("Path safety check failed: {e}"));
-                    } else {
-                        let res = if p.is_dir() {
-                            std::fs::remove_dir_all(p)
+                    } else if p.is_dir() {
+                        // Refuse recursive removal if directory is shared with any other job/history entry
+                        // OR does not correspond to a job-owned subdirectory (e.g. omit_subdir `*` category dir).
+                        let shared_with_other = self.is_dir_shared_with_other_records(&canon_p, nzo_id);
+                        let job_owned_name = is_job_owned_directory(&canon_p, &rec.name, nzo_id, &cfg);
+                        if shared_with_other || !job_owned_name {
+                            file_error = Some(format!(
+                                "Refused to recursively delete shared or non-job-specific directory '{}'",
+                                p.display()
+                            ));
                         } else {
-                            std::fs::remove_file(p)
-                        };
-                        match res {
+                            match std::fs::remove_dir_all(p) {
+                                Ok(()) => files_deleted = true,
+                                Err(e) => {
+                                    file_error = Some(format!(
+                                        "Failed to delete '{}': {e}",
+                                        p.display()
+                                    ));
+                                }
+                            }
+                        }
+                    } else {
+                        match std::fs::remove_file(p) {
                             Ok(()) => files_deleted = true,
                             Err(e) => {
                                 file_error = Some(format!(
@@ -1804,6 +1811,45 @@ impl NzbEngine {
             target_path,
             file_error,
         })
+    }
+
+    /// Returns true if any other history record (archived or active) or active queue job
+    /// references `canon_dir` or a path inside `canon_dir`.
+    fn is_dir_shared_with_other_records(&self, canon_dir: &Path, excluding_nzo_id: &str) -> bool {
+        let mut all_hist = self
+            .store
+            .list_history(false, false, None, None)
+            .unwrap_or_default();
+        all_hist.extend(
+            self.store
+                .list_history(true, false, None, None)
+                .unwrap_or_default(),
+        );
+        for h in all_hist {
+            if h.nzo_id == excluding_nzo_id {
+                continue;
+            }
+            for raw in [&h.storage, &h.path] {
+                let t = raw.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                let cp = canonical_or_normalized(Path::new(t));
+                if cp == canon_dir || cp.starts_with(canon_dir) {
+                    return true;
+                }
+            }
+        }
+        for j in self.store.list_active_jobs().unwrap_or_default() {
+            if j.nzo_id == excluding_nzo_id {
+                continue;
+            }
+            let cp = canonical_or_normalized(&j.work_dir);
+            if cp == canon_dir || cp.starts_with(canon_dir) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Test an NNTP provider configuration without mutating saved configuration.
@@ -6823,18 +6869,115 @@ fn log_level_name(level: u8) -> &'static str {
 }
 
 fn redact_url_secrets_in_log(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for (idx, tok) in text.split(' ').enumerate() {
-        if idx > 0 {
-            out.push(' ');
-        }
-        if tok.contains("://") {
-            out.push_str(&redact_url_secrets(tok));
-        } else {
-            out.push_str(tok);
+    nzbrush_core::config::redact_urls_in_text(text)
+}
+
+fn format_timed_pause_reason(secs: u64) -> String {
+    if secs < 60 {
+        format!("Timed pause ({secs}s)")
+    } else if secs.is_multiple_of(60) {
+        format!("Timed pause ({}m)", secs / 60)
+    } else {
+        format!("Timed pause ({}m {}s)", secs / 60, secs % 60)
+    }
+}
+
+fn canonical_or_normalized(p: &Path) -> PathBuf {
+    if let Ok(c) = std::fs::canonicalize(p) {
+        return c;
+    }
+    let mut out = PathBuf::new();
+    for comp in p.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
         }
     }
     out
+}
+
+/// Deletable root boundaries explicitly exclude `admin_dir`.
+fn deletable_roots_for_config(cfg: &Config) -> Vec<PathBuf> {
+    let mut roots = vec![cfg.download_dir.clone(), cfg.complete_dir.clone()];
+    for r in &cfg.allowed_root_dirs {
+        if canonical_or_normalized(r) != canonical_or_normalized(&cfg.admin_dir) {
+            roots.push(r.clone());
+        }
+    }
+    for cat in &cfg.categories {
+        if !cat.dir.is_empty() {
+            let cleaned = cat.dir.trim_end_matches('*');
+            let p = PathBuf::from(cleaned);
+            if p.is_absolute() {
+                roots.push(p);
+            }
+        }
+    }
+    roots
+}
+
+fn is_protected_root_dir(canon_target: &Path, cfg: &Config) -> bool {
+    let mut protected = vec![
+        cfg.download_dir.clone(),
+        cfg.complete_dir.clone(),
+        cfg.admin_dir.clone(),
+    ];
+    if let Some(ref d) = cfg.watch_dir {
+        protected.push(d.clone());
+    }
+    if let Some(ref d) = cfg.script_dir {
+        protected.push(d.clone());
+    }
+    if let Some(ref d) = cfg.nzb_backup_dir {
+        protected.push(d.clone());
+    }
+    for r in &cfg.allowed_root_dirs {
+        protected.push(r.clone());
+    }
+    for c in &cfg.categories {
+        if !c.dir.is_empty() {
+            let cleaned = c.dir.trim_end_matches('*');
+            let cp = PathBuf::from(cleaned);
+            let abs = if cp.is_absolute() {
+                cp
+            } else {
+                cfg.complete_dir.join(cp)
+            };
+            protected.push(abs);
+        }
+    }
+    protected
+        .into_iter()
+        .any(|p| canonical_or_normalized(&p) == canon_target)
+}
+
+fn is_job_owned_directory(canon_dir: &Path, job_name: &str, nzo_id: &str, cfg: &Config) -> bool {
+    let Some(base) = canon_dir.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let canon_dl = canonical_or_normalized(&cfg.download_dir);
+    if canon_dir.starts_with(&canon_dl) && base == nzo_id {
+        return true;
+    }
+    let sanitized = nzbrush_core::nzb::sanitize_filename(job_name);
+    if sanitized.is_empty() {
+        return false;
+    }
+    if base == sanitized || base == job_name || base == nzo_id {
+        return true;
+    }
+    // `unique_dir_path` appends `.1`, `.2`, ... when colliding with an existing job directory
+    if let Some(rest) = base.strip_prefix(&sanitized) {
+        if let Some(num) = rest.strip_prefix('.') {
+            if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]

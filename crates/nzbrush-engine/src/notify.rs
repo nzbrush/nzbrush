@@ -98,7 +98,9 @@ impl Notifier {
                         title: title.to_string(),
                         message: message.to_string(),
                         success: res.is_ok(),
-                        error: res.err(),
+                        error: res
+                            .err()
+                            .map(|e| nzbrush_core::config::redact_urls_in_text(&e)),
                         timestamp: Timestamp::now().as_second(),
                     };
                     self.deliveries.lock().push(rec.clone());
@@ -177,7 +179,9 @@ impl Notifier {
                 title: title.to_string(),
                 message: message.to_string(),
                 success: res.is_ok(),
-                error: res.err(),
+                error: res
+                    .err()
+                    .map(|e| nzbrush_core::config::redact_urls_in_text(&e)),
                 timestamp: Timestamp::now().as_second(),
             };
             self.deliveries.lock().push(rec.clone());

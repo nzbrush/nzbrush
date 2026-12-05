@@ -104,6 +104,41 @@
     return res;
   }
 
+  function confirmConfigDelete({ entityLabel, displayName, mode, params, triggerEl, onDeleted = null }) {
+    const wrap = document.createElement("div");
+    wrap.className = "stack";
+    wrap.innerHTML = `
+      <p>Remove ${esc(entityLabel)} <strong>${esc(displayName)}</strong>? This removes its saved configuration entry (stored secrets or rules cannot be recovered after deletion).</p>
+      <div id="cfg-del-feedback" class="field-error" role="alert"></div>
+    `;
+    APP.openModal({
+      title: `Confirm Delete ${entityLabel}`,
+      bodyEl: wrap,
+      triggerEl,
+      actions: [
+        { label: "Cancel", className: "secondary", id: "modal-cancel-cfg-del" },
+        {
+          label: "Delete",
+          className: "danger",
+          id: "modal-confirm-cfg-del",
+          onClick: async () => {
+            const r = await APP.apiRequest(mode, params, { method: "POST" });
+            if (!r.ok) {
+              const msg = r.error || `Failed to delete ${entityLabel} "${displayName}"`;
+              const fb = document.getElementById("cfg-del-feedback");
+              if (fb) fb.textContent = msg;
+              APP.showToast(msg, "danger", true);
+              return true;
+            }
+            if (typeof onDeleted === "function") await onDeleted();
+            APP.showToast(`Deleted ${entityLabel} "${displayName}".`, "ok");
+            await APP.refreshActiveView(true);
+          },
+        },
+      ],
+    });
+  }
+
   /* ==================== 1. GENERAL ==================== */
   function renderGeneral(host, cfg, lockBanner) {
     const m = cfg.misc || {};
@@ -821,14 +856,18 @@
       b.addEventListener("click", () => { editingCatName = b.dataset.catEdit; lastConfigHash = null; renderConfig(); });
     });
     host.querySelectorAll("[data-cat-del]").forEach((b) => {
-      b.addEventListener("click", async () => {
-        const r = await APP.apiRequest("del_category", { name: b.dataset.catDel }, { method: "POST" });
-        if (!r.ok) APP.showToast(r.error, "danger", true);
-        else {
-          APP.showToast(`Deleted category "${b.dataset.catDel}".`, "ok");
-          await APP.loadSharedMetadata();
-          await APP.refreshActiveView(true);
-        }
+      b.addEventListener("click", () => {
+        confirmConfigDelete({
+          entityLabel: "category",
+          displayName: b.dataset.catDel,
+          mode: "del_category",
+          params: { name: b.dataset.catDel },
+          triggerEl: b,
+          onDeleted: async () => {
+            if (editingCatName === b.dataset.catDel) editingCatName = null;
+            await APP.loadSharedMetadata();
+          },
+        });
       });
     });
 
@@ -1131,9 +1170,14 @@
     });
 
     host.querySelectorAll("[data-sort-del]").forEach((b) => {
-      b.addEventListener("click", async () => {
-        await APP.apiRequest("del_sorting", { name: b.dataset.sortDel }, { method: "POST" });
-        await APP.refreshActiveView(true);
+      b.addEventListener("click", () => {
+        confirmConfigDelete({
+          entityLabel: "sorting rule",
+          displayName: b.dataset.sortDel,
+          mode: "del_sorting",
+          params: { name: b.dataset.sortDel },
+          triggerEl: b,
+        });
       });
     });
 
@@ -1341,9 +1385,14 @@
       });
     });
     host.querySelectorAll("[data-n-del]").forEach((b) => {
-      b.addEventListener("click", async () => {
-        await APP.apiRequest("del_notification", { name: b.dataset.nDel }, { method: "POST" });
-        await APP.refreshActiveView(true);
+      b.addEventListener("click", () => {
+        confirmConfigDelete({
+          entityLabel: "notification channel",
+          displayName: b.dataset.nDel,
+          mode: "del_notification",
+          params: { name: b.dataset.nDel },
+          triggerEl: b,
+        });
       });
     });
   }
@@ -1431,9 +1480,14 @@
     `;
 
     host.querySelectorAll("[data-sch-del]").forEach((b) => {
-      b.addEventListener("click", async () => {
-        await APP.apiRequest("del_schedule", { id: b.dataset.schDel }, { method: "POST" });
-        await APP.refreshActiveView(true);
+      b.addEventListener("click", () => {
+        confirmConfigDelete({
+          entityLabel: "schedule",
+          displayName: b.dataset.schDel,
+          mode: "del_schedule",
+          params: { id: b.dataset.schDel },
+          triggerEl: b,
+        });
       });
     });
     document.getElementById("cfg-sch-form").addEventListener("submit", async (ev) => {
@@ -1660,7 +1714,7 @@
     });
     host.querySelectorAll("[data-rss-preview]").forEach((b) => {
       b.addEventListener("click", async () => {
-        const r = await APP.apiRequest("rss_preview", { name: b.dataset.rssPreview });
+        const r = await APP.apiRequest("rss_preview", { name: b.dataset.rssPreview }, { method: "POST" });
         if (!r.ok) APP.showToast(r.error, "danger", true);
         else {
           rssPreviewData = r.data.preview;
@@ -1691,10 +1745,17 @@
       });
     });
     host.querySelectorAll("[data-rss-del]").forEach((b) => {
-      b.addEventListener("click", async () => {
-        await APP.apiRequest("del_rss", { name: b.dataset.rssDel }, { method: "POST" });
-        if (editingRssName === b.dataset.rssDel) editingRssName = null;
-        await APP.refreshActiveView(true);
+      b.addEventListener("click", () => {
+        confirmConfigDelete({
+          entityLabel: "RSS feed",
+          displayName: b.dataset.rssDel,
+          mode: "del_rss",
+          params: { name: b.dataset.rssDel },
+          triggerEl: b,
+          onDeleted: async () => {
+            if (editingRssName === b.dataset.rssDel) editingRssName = null;
+          },
+        });
       });
     });
   }
@@ -1817,9 +1878,14 @@
       });
     });
     host.querySelectorAll("[data-idx-del]").forEach((b) => {
-      b.addEventListener("click", async () => {
-        await APP.apiRequest("del_indexer", { name: b.dataset.idxDel }, { method: "POST" });
-        await APP.refreshActiveView(true);
+      b.addEventListener("click", () => {
+        confirmConfigDelete({
+          entityLabel: "indexer",
+          displayName: b.dataset.idxDel,
+          mode: "del_indexer",
+          params: { name: b.dataset.idxDel },
+          triggerEl: b,
+        });
       });
     });
   }
