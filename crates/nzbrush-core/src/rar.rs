@@ -754,6 +754,29 @@ fn apply_rar5_filter(buf: &mut [u8], f: &Rar5Filter, file_offset: usize) {
     }
 }
 
+/// RAR 1.5-2.9 dictionary maximum (4 MiB); also the minimum history the RAR5 stream decoder keeps.
+pub const RAR4_DICT_SIZE: u64 = 4 * 1024 * 1024;
+/// Dictionary size placeholder for callers that do not know the declared RAR5 dictionary:
+/// the stream decoder then never discards history (always correct, unbounded memory).
+pub const RAR5_DICT_UNKNOWN: u64 = u64::MAX;
+
+/// Dictionary size (bytes) declared by a RAR5 file header's compression-information field.
+///
+/// Per the public RAR 5.0 / 7.0 archive format description: bits 10..=14 hold the exponent
+/// `N` (size = 128 KiB << N); for algorithm version 1 (RAR 7.0) bits 15..=19 add `F`
+/// thirty-seconds of that base (size += base / 32 * F), allowing non-power-of-two sizes.
+pub fn rar5_dict_size(comp_info: u64) -> u64 {
+    let version = comp_info & 0x3F;
+    let n = (comp_info >> 10) & 0x1F;
+    let base = (128u64 * 1024) << n;
+    if version >= 1 {
+        let frac = (comp_info >> 15) & 0x1F;
+        base + (base / 32) * frac
+    } else {
+        base
+    }
+}
+
 /// Stateful streaming RAR5 block LZ77 + Canonical Huffman + Filter decompressor.
 /// Supports incremental volume-by-volume Direct Unpack (writing decoded plaintext on Volume 1
 /// as soon as each compressed block completes!) as well as solid archives across multiple files.
@@ -772,6 +795,9 @@ pub struct Rar5StreamDecoder {
     expected_unpacked: Option<usize>,
     /// Distance code count: 64 for RAR 5.0, 80 for RAR 7.0 large-dict
     dc: usize,
+    /// History (bytes) that must stay addressable behind the output position: the declared
+    /// dictionary size, never below 4 MiB. Already-emitted bytes older than this may be dropped.
+    dict_retain: usize,
     main_tbl: HuffTable,
     dist_tbl: HuffTable,
     low_dist_tbl: HuffTable,
@@ -783,7 +809,9 @@ pub struct Rar5StreamDecoder {
 }
 
 impl Rar5StreamDecoder {
-    pub fn new(unpacked_size: Option<usize>, use_large_dc: bool) -> Self {
+    /// `dict_size` is the dictionary size declared in the file header (see [`rar5_dict_size`]);
+    /// pass [`RAR5_DICT_UNKNOWN`] when it is not known.
+    pub fn new(unpacked_size: Option<usize>, use_large_dc: bool, dict_size: u64) -> Self {
         Self {
             in_buf: Vec::new(),
             in_byte_pos: 0,
@@ -793,6 +821,7 @@ impl Rar5StreamDecoder {
             emitted_in_file: 0,
             expected_unpacked: unpacked_size,
             dc: if use_large_dc { 80 } else { 64 },
+            dict_retain: Self::retain_for(dict_size),
             main_tbl: HuffTable::default(),
             dist_tbl: HuffTable::default(),
             low_dist_tbl: HuffTable::default(),
@@ -804,12 +833,25 @@ impl Rar5StreamDecoder {
         }
     }
 
+    fn retain_for(dict_size: u64) -> usize {
+        usize::try_from(dict_size.max(RAR4_DICT_SIZE)).unwrap_or(usize::MAX)
+    }
+
     /// Reset state for the next file in the archive (preserving sliding window when `solid == true`).
-    pub fn start_next_file(&mut self, unpacked_size: Option<usize>, solid: bool, use_large_dc: bool) {
+    pub fn start_next_file(
+        &mut self,
+        unpacked_size: Option<usize>,
+        solid: bool,
+        use_large_dc: bool,
+        dict_size: u64,
+    ) {
         self.in_buf.clear();
         self.in_byte_pos = 0;
         self.expected_unpacked = unpacked_size;
         self.dc = if use_large_dc { 80 } else { 64 };
+        let retain = Self::retain_for(dict_size);
+        // A solid continuation may still reference history kept for an earlier file.
+        self.dict_retain = if solid { self.dict_retain.max(retain) } else { retain };
         self.filters.clear();
         self.finished = false;
         if !solid {
@@ -1105,13 +1147,16 @@ impl Rar5StreamDecoder {
         }
 
         // Bound peak memory for large streaming RAR5 files (including solid entries) by trimming
-        // already-emitted bytes older than a 4 MiB sliding dictionary tail when no filters are pending.
-        const STREAM_DICT_RETAIN: usize = 4 * 1024 * 1024;
+        // already-emitted bytes older than the declared dictionary (at least 4 MiB) when no filters
+        // are pending. LZ matches may reach back a full dictionary, so nothing newer than that may
+        // go. Trimming only after `slack` extra bytes keeps the memmove cost amortised.
         if self.filters.is_empty() {
+            let retain = self.dict_retain;
+            let slack = (retain / 2).max(RAR4_DICT_SIZE as usize);
             let abs_emitted =
                 self.file_start + self.emitted_in_file.saturating_sub(self.window_discarded);
-            if abs_emitted > STREAM_DICT_RETAIN * 2 {
-                let drop_bytes = abs_emitted - STREAM_DICT_RETAIN;
+            if abs_emitted > retain.saturating_add(slack) {
+                let drop_bytes = abs_emitted - retain;
                 self.window.drain(..drop_bytes);
                 if drop_bytes <= self.file_start {
                     self.file_start -= drop_bytes;
@@ -1173,7 +1218,7 @@ impl Rar5StreamDecoder {
 
 /// Decode a RAR5 compressed stream (methods 1..=5) per the RAR 5.0 block LZ77+Huffman+Filter format.
 pub fn decompress_rar5_stream(compressed: &[u8], unpacked_size: usize) -> Result<Vec<u8>> {
-    let mut dec = Rar5StreamDecoder::new(Some(unpacked_size), false);
+    let mut dec = Rar5StreamDecoder::new(Some(unpacked_size), false, RAR5_DICT_UNKNOWN);
     dec.feed(compressed);
     dec.finish()
 }
@@ -1501,6 +1546,8 @@ pub struct UnifiedRarChunk {
     pub unp_ver: u8,
     pub is_solid: bool,
     pub use_large_dc: bool,
+    /// Dictionary size in bytes the archiver declared for this file (RAR4: 4 MiB format maximum).
+    pub dict_size: u64,
     pub split_before: bool,
     pub split_after: bool,
     pub encrypted: bool,
@@ -1724,7 +1771,8 @@ pub fn parse_rar5_volume_with_password(
                 let unp_ver = (comp_info & 0x3F) as u8;
                 let is_solid = (comp_info & 0x0040) != 0;
                 let method = ((comp_info >> 7) & 0x07) as u8;
-                let dict_bits = ((comp_info >> 10) & 0x0F) as u32;
+                let dict_bits = ((comp_info >> 10) & 0x1F) as u32;
+                let dict_size = rar5_dict_size(comp_info);
                 // RAR 7.0 (unp_ver >= 1) uses DC=80 when dict > 4 GiB
                 let use_large_dc = unp_ver >= 1 && dict_bits >= 15;
                 let _host_os = read_vint(&hdr_slice, &mut cur)?;
@@ -1803,6 +1851,7 @@ pub fn parse_rar5_volume_with_password(
                         unp_ver,
                         is_solid,
                         use_large_dc,
+                        dict_size,
                         split_before: (head_flags & RAR5_HFL_SPLITBEFORE) != 0,
                         split_after: (head_flags & RAR5_HFL_SPLITAFTER) != 0,
                         encrypted: crypt_info.is_some(),
@@ -2287,6 +2336,7 @@ pub fn parse_rar4_unified_with_password(
                     unp_ver,
                     is_solid: (head_flags & RAR4_LHD_SOLID) != 0,
                     use_large_dc: false,
+                    dict_size: RAR4_DICT_SIZE,
                     split_before: (head_flags & RAR4_LHD_SPLIT_BEFORE) != 0,
                     split_after: (head_flags & RAR4_LHD_SPLIT_AFTER) != 0,
                     encrypted: (head_flags & RAR4_LHD_PASSWORD) != 0,
@@ -2370,6 +2420,7 @@ pub fn create_rar4_volumes_real(
                 unp_ver: 29,
                 is_solid: false,
                 use_large_dc: false,
+                    dict_size: RAR4_DICT_SIZE,
                 split_before: v > 0,
                 split_after,
                 encrypted: password.is_some(),
@@ -2512,6 +2563,8 @@ pub struct RarChunkHeaderRef {
     pub unp_ver: u8,
     pub is_solid: bool,
     pub use_large_dc: bool,
+    /// Dictionary size in bytes the archiver declared for this file (RAR4: 4 MiB format maximum).
+    pub dict_size: u64,
     pub split_before: bool,
     pub split_after: bool,
     pub encrypted: bool,
@@ -2840,7 +2893,8 @@ fn parse_rar5_headers_from_file(
                 let unp_ver = (comp_info & 0x3F) as u8;
                 let is_solid = (comp_info & 0x0040) != 0;
                 let method = ((comp_info >> 7) & 0x07) as u8;
-                let dict_bits = ((comp_info >> 10) & 0x0F) as u32;
+                let dict_bits = ((comp_info >> 10) & 0x1F) as u32;
+                let dict_size = rar5_dict_size(comp_info);
                 let use_large_dc = unp_ver >= 1 && dict_bits >= 15;
                 let _host_os = read_vint(&hdr_slice, &mut cur)?;
                 let name_len = read_vint(&hdr_slice, &mut cur)? as usize;
@@ -2920,6 +2974,7 @@ fn parse_rar5_headers_from_file(
                         unp_ver,
                         is_solid,
                         use_large_dc,
+                        dict_size,
                         split_before: (head_flags & RAR5_HFL_SPLITBEFORE) != 0,
                         split_after: (head_flags & RAR5_HFL_SPLITAFTER) != 0,
                         encrypted: crypt_info.is_some(),
@@ -3184,6 +3239,7 @@ fn parse_rar4_headers_from_file(
                     unp_ver,
                     is_solid: (head_flags & RAR4_LHD_SOLID) != 0,
                     use_large_dc: false,
+                    dict_size: RAR4_DICT_SIZE,
                     split_before: (head_flags & RAR4_LHD_SPLIT_BEFORE) != 0,
                     split_after: (head_flags & RAR4_LHD_SPLIT_AFTER) != 0,
                     encrypted: (head_flags & RAR4_LHD_PASSWORD) != 0,
@@ -3226,7 +3282,7 @@ impl Default for RarArchiveDecoderState {
 impl RarArchiveDecoderState {
     pub fn new() -> Self {
         Self {
-            rar5: Rar5StreamDecoder::new(None, false),
+            rar5: Rar5StreamDecoder::new(None, false, RAR5_DICT_UNKNOWN),
             rar29: Rar29Decoder::new(),
             rar20: Rar20Decoder::new(),
         }
@@ -3245,6 +3301,8 @@ pub struct RarFileStreamSpec<'a> {
     pub unp_ver: u8,
     pub is_solid: bool,
     pub use_large_dc: bool,
+    /// Dictionary size in bytes the archiver declared for this file (RAR4: 4 MiB format maximum).
+    pub dict_size: u64,
     pub encrypted: bool,
     pub rar4_salt: Option<[u8; 8]>,
     pub rar5_crypt: Option<&'a Rar5EncryptionInfo>,
@@ -3382,7 +3440,12 @@ fn stream_decode_rar5<R: Read, W: Write>(
     };
     state
         .rar5
-        .start_next_file(expected_opt, spec.is_solid, spec.use_large_dc);
+        .start_next_file(
+            expected_opt,
+            spec.is_solid,
+            spec.use_large_dc,
+            spec.dict_size,
+        );
     let mut buf = [0u8; 64 * 1024];
     loop {
         if is_cancelled(cancel) {
@@ -3830,6 +3893,7 @@ pub fn decode_rar_file_payload_ex(
     unp_ver: u8,
     is_solid: bool,
     use_large_dc: bool,
+    dict_size: u64,
     encrypted: bool,
     rar4_salt: Option<[u8; 8]>,
     rar5_crypt: Option<&Rar5EncryptionInfo>,
@@ -3929,7 +3993,7 @@ pub fn decode_rar_file_payload_ex(
         } else {
             state
                 .rar5
-                .start_next_file(expected_opt, is_solid, use_large_dc);
+                .start_next_file(expected_opt, is_solid, use_large_dc, dict_size);
             state.rar5.feed(&decrypted);
             state.rar5.finish().map_err(|e| {
                 if encrypted {
@@ -4032,6 +4096,7 @@ pub fn decode_rar_file_payload(
         29,
         false,
         false,
+        RAR5_DICT_UNKNOWN,
         encrypted,
         rar4_salt,
         rar5_crypt,
@@ -4054,6 +4119,22 @@ pub enum RarDecodeFailure {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn rar5_dict_size_decodes_exponent_and_rar7_fraction() {
+        // RAR 5.0: 128 KiB << N, N in bits 10..=14 (bit 14 must not be masked off).
+        assert_eq!(rar5_dict_size(0), 128 * 1024);
+        assert_eq!(rar5_dict_size(5 << 10), 4 << 20);
+        assert_eq!(rar5_dict_size(7 << 10), 16 << 20);
+        assert_eq!(rar5_dict_size(15 << 10), 4u64 << 30);
+        assert_eq!(rar5_dict_size(16 << 10), 8u64 << 30);
+        // Method / solid bits do not leak into the size.
+        assert_eq!(rar5_dict_size((7 << 10) | (3 << 7) | 0x40), 16 << 20);
+        // RAR 7.0 (version 1): base + base/32 * F, F in bits 15..=19.
+        assert_eq!(rar5_dict_size(1 | (15 << 10) | (16 << 15)), (4u64 << 30) * 3 / 2);
+        // Version 0 ignores the fraction field.
+        assert_eq!(rar5_dict_size((15 << 10) | (16 << 15)), 4u64 << 30);
+    }
 
     #[test]
     fn rar4_key_schedule_matches_legacy_at_block_boundaries() {

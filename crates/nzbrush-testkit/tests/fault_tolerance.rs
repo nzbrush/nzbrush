@@ -2674,3 +2674,55 @@ fn test_real_rar5_fixtures_end_to_end() {
         );
     }
 }
+
+/// Real RAR 7.23 `-ma5 -m3 -md16m -v20k` set whose payload is a 4 KiB random block, 9 MiB of
+/// zeros, 72 KiB of random filler, then the first block again: the last copy is an LZ match
+/// ~9 MiB back that is decoded only after more than 8 MiB of output has been emitted, so the
+/// decoder must keep the full declared dictionary (not a fixed 4 MiB tail) in both extract paths.
+#[test]
+fn rar5_dictionary_larger_than_4mib_real_fixture() {
+    use nzbrush_core::archive::{extract_archive_set, DirectUnpacker, ExtractOutcome};
+
+    let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut rnd = |n: usize| -> Vec<u8> {
+        (0..n)
+            .map(|_| {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                (rng & 0xFF) as u8
+            })
+            .collect()
+    };
+    let blk = rnd(4096);
+    let filler = rnd(72 * 1024);
+    let mut payload = blk.clone();
+    payload.resize(blk.len() + 9 * 1024 * 1024, 0);
+    payload.extend_from_slice(&filler);
+    payload.extend_from_slice(&blk);
+
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/real_rar5/dict16m");
+    let tmp = tempdir().unwrap();
+    let mut vols = Vec::new();
+    for ent in std::fs::read_dir(&src).unwrap() {
+        let ent = ent.unwrap();
+        let dst = tmp.path().join(ent.file_name());
+        std::fs::copy(ent.path(), &dst).unwrap();
+        vols.push(dst);
+    }
+    vols.sort();
+    assert_eq!(vols.len(), 4);
+
+    match extract_archive_set(&vols[0], &vols, &tmp.path().join("x"), false, &[]).unwrap() {
+        ExtractOutcome::Success(r) => {
+            assert!(std::fs::read(&r.extracted_files[0]).unwrap() == payload);
+        }
+        other => panic!("dict16m extract failed: {other:?}"),
+    }
+    let mut du = DirectUnpacker::new(tmp.path().join("du"), false);
+    for v in &vols {
+        assert!(du.feed_volume(v).unwrap());
+    }
+    let rep = du.finish().expect("dict16m DirectUnpacker must finish");
+    assert!(std::fs::read(&rep.extracted_files[0]).unwrap() == payload);
+}

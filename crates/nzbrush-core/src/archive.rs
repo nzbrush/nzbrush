@@ -1208,6 +1208,7 @@ pub fn read_rar_stored_entries(data: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
             ch.unp_ver,
             ch.is_solid,
             ch.use_large_dc,
+            ch.dict_size,
             false,
             ch.rar4_salt,
             ch.rar5_crypt.as_ref(),
@@ -1388,6 +1389,7 @@ struct StreamableRarFile {
     unp_ver: u8,
     is_solid: bool,
     use_large_dc: bool,
+    dict_size: u64,
     encrypted: bool,
     rar4_salt: Option<[u8; 8]>,
     rar5_crypt: Option<Rar5EncryptionInfo>,
@@ -1577,6 +1579,7 @@ fn extract_rar_volumes(
                         unp_ver: ch.unp_ver,
                         is_solid: ch.is_solid,
                         use_large_dc: ch.use_large_dc,
+                        dict_size: ch.dict_size,
                         encrypted: ch.encrypted,
                         rar4_salt: ch.rar4_salt,
                         rar5_crypt: ch.rar5_crypt.clone(),
@@ -1673,6 +1676,7 @@ fn extract_rar_volumes(
                 unp_ver: entry.unp_ver,
                 is_solid: entry.is_solid,
                 use_large_dc: entry.use_large_dc,
+                dict_size: entry.dict_size,
                 encrypted: entry.encrypted,
                 rar4_salt: entry.rar4_salt,
                 rar5_crypt: entry.rar5_crypt.as_ref(),
@@ -1785,6 +1789,7 @@ struct DirectUnpackActiveFile {
     unp_ver: u8,
     is_solid: bool,
     use_large_dc: bool,
+    dict_size: u64,
     encrypted: bool,
     rar4_salt: Option<[u8; 8]>,
     rar5_crypt: Option<Rar5EncryptionInfo>,
@@ -2145,7 +2150,7 @@ impl DirectUnpacker {
                     } else {
                         Some(ch.unpacked_size as usize)
                     };
-                    Some(Rar5StreamDecoder::new(exp, ch.use_large_dc))
+                    Some(Rar5StreamDecoder::new(exp, ch.use_large_dc, ch.dict_size))
                 } else {
                     None
                 };
@@ -2163,6 +2168,7 @@ impl DirectUnpacker {
                         unp_ver: ch.unp_ver,
                         is_solid: ch.is_solid,
                         use_large_dc: ch.use_large_dc,
+                        dict_size: ch.dict_size,
                         encrypted: ch.encrypted,
                         rar4_salt: ch.rar4_salt,
                         rar5_crypt: ch.rar5_crypt.clone(),
@@ -2415,6 +2421,7 @@ impl DirectUnpacker {
                         unp_ver: fin.unp_ver,
                         is_solid: fin.is_solid,
                         use_large_dc: fin.use_large_dc,
+                        dict_size: fin.dict_size,
                         encrypted: fin.encrypted,
                         rar4_salt: fin.rar4_salt,
                         rar5_crypt: fin.rar5_crypt.as_ref(),
