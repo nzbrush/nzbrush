@@ -3650,7 +3650,13 @@ impl NzbEngine {
                 Some(st.unpacker)
             } else {
                 if du_unpack_dir.exists() {
-                    let _ = std::fs::remove_dir_all(&du_unpack_dir);
+                    if let Err(e) = std::fs::remove_dir_all(&du_unpack_dir) {
+                        let warn_msg = sanitize_error_paths_for_config(
+                            &format!("Failed to clear stale Direct Unpack staging directory: {e}"),
+                            &cfg,
+                        );
+                        let _ = self.store.record_warning("WARNING", &warn_msg);
+                    }
                 }
                 Some(DirectUnpacker::with_passwords(
                     du_unpack_dir,

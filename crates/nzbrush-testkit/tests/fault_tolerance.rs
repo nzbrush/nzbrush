@@ -1774,6 +1774,7 @@ async fn test_archive_extraction_collision_preserves_all_files_end_to_end() {
             PostProcResult::Completed {
                 final_dir,
                 final_files,
+                stages,
                 ..
             } => {
                 assert_eq!(final_files.len(), 4, "must retain all 4 RAR files without overwriting");
@@ -1781,6 +1782,15 @@ async fn test_archive_extraction_collision_preserves_all_files_end_to_end() {
                 assert_eq!(std::fs::read(final_dir.join("info(1).bin")).unwrap(), info_b);
                 assert_eq!(std::fs::read(final_dir.join("a_only.bin")).unwrap(), a_only);
                 assert_eq!(std::fs::read(final_dir.join("b_only.bin")).unwrap(), b_only);
+                assert!(
+                    stages.iter().any(|s| {
+                        s.name == "Unpack"
+                            && s.actions
+                                .iter()
+                                .any(|a| a.contains("Renamed 1 colliding archive member(s)"))
+                    }),
+                    "Unpack stage log must record collision renames; got {stages:?}"
+                );
             }
             other => panic!("expected Completed for duprar, got {other:?}"),
         }

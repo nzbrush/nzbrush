@@ -407,6 +407,8 @@ pub struct ExtractReport {
     pub extracted_files: Vec<PathBuf>,
     #[serde(default)]
     pub corrupt_files: Vec<PathBuf>,
+    #[serde(default)]
+    pub collision_renames: usize,
     pub source_volumes: Vec<PathBuf>,
     pub used_password_source: Option<String>,
     pub encrypted: bool,
@@ -542,6 +544,7 @@ where
     let mut ar = tar::Archive::new(CancellableReader::new(reader, cancel));
     let mut extracted = Vec::new();
     let mut corrupt_files = Vec::new();
+    let mut collision_renames = 0usize;
     let entries = match ar.entries() {
         Ok(e) => e,
         Err(e) => {
@@ -575,6 +578,7 @@ where
                             format: fmt,
                             extracted_files: extracted,
                             corrupt_files,
+                            collision_renames,
                             source_volumes: vec![source.to_path_buf()],
                             used_password_source: None,
                             encrypted: false,
@@ -604,6 +608,7 @@ where
         let expected_size = entry.size();
         let desired_target = safe_join_extract_path(dest_dir, &path_str, options.flat)?;
         let (target, mut out) = create_writer(&desired_target).map_err(map_write_io_error)?;
+        let was_renamed = target != desired_target;
         match copy_cancellable_tracked(&mut entry, &mut out, &mut copy_buf, cancel) {
             Ok(written) => {
                 if let Err(e) = out.flush() {
@@ -624,6 +629,9 @@ where
                     if options.keep_broken {
                         drop(out);
                         if written > 0 {
+                            if was_renamed {
+                                collision_renames += 1;
+                            }
                             corrupt_files.push(target.clone());
                             extracted.push(target);
                         } else {
@@ -635,6 +643,7 @@ where
                                     format: fmt,
                                     extracted_files: extracted,
                                     corrupt_files,
+                                    collision_renames,
                                     source_volumes: vec![source.to_path_buf()],
                                     used_password_source: None,
                                     encrypted: false,
@@ -650,6 +659,9 @@ where
                         let _ = std::fs::remove_file(p);
                     }
                     return Ok(ExtractOutcome::Corrupt(reason));
+                }
+                if was_renamed {
+                    collision_renames += 1;
                 }
                 extracted.push(target);
             }
@@ -672,6 +684,9 @@ where
                     if written > 0 {
                         let _ = out.flush();
                         drop(out);
+                        if was_renamed {
+                            collision_renames += 1;
+                        }
                         corrupt_files.push(target.clone());
                         extracted.push(target);
                     } else {
@@ -684,6 +699,7 @@ where
                                 format: fmt,
                                 extracted_files: extracted,
                                 corrupt_files,
+                                collision_renames,
                                 source_volumes: vec![source.to_path_buf()],
                                 used_password_source: None,
                                 encrypted: false,
@@ -706,6 +722,7 @@ where
         format: fmt,
         extracted_files: extracted,
         corrupt_files: Vec::new(),
+        collision_renames,
         source_volumes: vec![source.to_path_buf()],
         used_password_source: None,
         encrypted: false,
@@ -760,6 +777,7 @@ fn extract_zip(
         check_cancelled(cancel)?;
         let mut extracted = Vec::new();
         let mut corrupt_files = Vec::new();
+        let mut collision_renames = 0usize;
         let mut pw_failed = false;
         let mut first_error: Option<String> = None;
 
@@ -808,6 +826,7 @@ fn extract_zip(
             let desired_target = safe_join_extract_path(dest_dir, entry.name(), options.flat)?;
             let (target, mut out) =
                 create_unique_extract_file(&desired_target).map_err(map_write_io_error)?;
+            let was_renamed = target != desired_target;
             match copy_cancellable_tracked(&mut entry, &mut out, &mut copy_buf, cancel) {
                 Ok(_) => {
                     if let Err(e) = out.flush() {
@@ -820,6 +839,9 @@ fn extract_zip(
                             return Err(NzbError::Cancelled);
                         }
                         return Err(map_write_io_error(e));
+                    }
+                    if was_renamed {
+                        collision_renames += 1;
                     }
                     extracted.push(target);
                 }
@@ -848,6 +870,9 @@ fn extract_zip(
                         if written > 0 {
                             let _ = out.flush();
                             drop(out);
+                            if was_renamed {
+                                collision_renames += 1;
+                            }
                             corrupt_files.push(target.clone());
                             extracted.push(target);
                         } else {
@@ -875,6 +900,7 @@ fn extract_zip(
                             format: ArchiveFormat::Zip,
                             extracted_files: extracted,
                             corrupt_files,
+                            collision_renames,
                             source_volumes: vec![path.to_path_buf()],
                             used_password_source: pw_opt.map(|p| p.source.clone()),
                             encrypted: is_encrypted,
@@ -888,6 +914,7 @@ fn extract_zip(
                 format: ArchiveFormat::Zip,
                 extracted_files: extracted,
                 corrupt_files: Vec::new(),
+                collision_renames,
                 source_volumes: vec![path.to_path_buf()],
                 used_password_source: pw_opt.map(|p| p.source.clone()),
                 encrypted: is_encrypted,
@@ -916,11 +943,12 @@ fn extract_7z(
         write_err: Option<std::io::Error>,
         extracted: Vec<PathBuf>,
         completed: HashSet<PathBuf>,
+        collision_renames: usize,
     }
 
     let run_extract = |pw: sevenz_rust::Password,
                        keep_partial_on_err: bool|
-     -> std::result::Result<Vec<PathBuf>, SevenZRunFailure> {
+     -> std::result::Result<(Vec<PathBuf>, usize), SevenZRunFailure> {
         if is_cancelled(cancel) {
             return Err(SevenZRunFailure {
                 msg: "cancelled".to_string(),
@@ -928,6 +956,7 @@ fn extract_7z(
                 write_err: None,
                 extracted: Vec::new(),
                 completed: HashSet::new(),
+                collision_renames: 0,
             });
         }
         let file = match File::open(path) {
@@ -939,11 +968,13 @@ fn extract_7z(
                     write_err: None,
                     extracted: Vec::new(),
                     completed: HashSet::new(),
+                    collision_renames: 0,
                 });
             }
         };
         let mut extracted = Vec::new();
         let mut completed = HashSet::new();
+        let mut collision_renames = 0usize;
         let mut write_err: Option<std::io::Error> = None;
         let mut copy_buf = vec![0u8; COPY_CHUNK_BYTES];
         let res = sevenz_rust::decompress_with_extract_fn_and_password(
@@ -967,6 +998,7 @@ fn extract_7z(
                         return Err(sevenz_rust::Error::other(msg));
                     }
                 };
+                let was_renamed = target != desired_target;
                 let mut out = CancellableWriter::new(
                     BufWriter::with_capacity(64 * 1024, out_file),
                     cancel,
@@ -989,6 +1021,9 @@ fn extract_7z(
                         if !is_cancelled(cancel) && keep_partial_on_err && written > 0 {
                             let _ = out.flush();
                             drop(out);
+                            if was_renamed {
+                                collision_renames += 1;
+                            }
                             extracted.push(target);
                         } else {
                             drop(out);
@@ -1007,31 +1042,36 @@ fn extract_7z(
                     }
                     return Err(e.into());
                 }
+                if was_renamed {
+                    collision_renames += 1;
+                }
                 completed.insert(target.clone());
                 extracted.push(target);
                 Ok(true)
             },
         );
         match res {
-            Ok(()) => Ok(extracted),
+            Ok(()) => Ok((extracted, collision_renames)),
             Err(e) => Err(SevenZRunFailure {
                 msg: e.to_string(),
                 cancelled: is_cancelled(cancel),
                 write_err,
                 extracted,
                 completed,
+                collision_renames,
             }),
         }
     };
 
     // 1. Try without password first
-    let (first_err, first_partial, first_completed) =
+    let (first_err, first_partial, first_completed, first_renames) =
         match run_extract(sevenz_rust::Password::empty(), options.keep_broken) {
-            Ok(extracted) => {
+            Ok((extracted, collision_renames)) => {
                 return Ok(ExtractOutcome::Success(ExtractReport {
                     format: ArchiveFormat::SevenZ,
                     extracted_files: extracted,
                     corrupt_files: Vec::new(),
+                    collision_renames,
                     source_volumes: vec![path.to_path_buf()],
                     used_password_source: None,
                     encrypted: false,
@@ -1047,7 +1087,12 @@ fn extract_7z(
                 if let Some(we) = fail.write_err {
                     return Err(map_write_io_error(we));
                 }
-                (fail.msg, fail.extracted, fail.completed)
+                (
+                    fail.msg,
+                    fail.extracted,
+                    fail.completed,
+                    fail.collision_renames,
+                )
             }
         };
 
@@ -1081,6 +1126,7 @@ fn extract_7z(
                     format: ArchiveFormat::SevenZ,
                     extracted_files: kept,
                     corrupt_files,
+                    collision_renames: first_renames,
                     source_volumes: vec![path.to_path_buf()],
                     used_password_source: None,
                     encrypted: false,
@@ -1098,11 +1144,12 @@ fn extract_7z(
     for cand in passwords {
         check_cancelled(cancel)?;
         match run_extract(sevenz_rust::Password::from(cand.value.as_str()), false) {
-            Ok(extracted) => {
+            Ok((extracted, collision_renames)) => {
                 return Ok(ExtractOutcome::Success(ExtractReport {
                     format: ArchiveFormat::SevenZ,
                     extracted_files: extracted,
                     corrupt_files: Vec::new(),
+                    collision_renames,
                     source_volumes: vec![path.to_path_buf()],
                     used_password_source: Some(cand.source.clone()),
                     encrypted: true,
@@ -1530,10 +1577,16 @@ fn extract_rar_volumes(
                 data_offset: ch.data_offset,
                 pack_size: ch.pack_size,
             });
-            // Authoritative whole-file CRC32 in multi-volume RAR4 & RAR5 lives on the final chunk (`!split_after`)
+            // Authoritative whole-file CRC32 (and RAR5 MAC-CRC32 flag `RAR5_FHCRYPT_CHKSUM`)
+            // in multi-volume RAR4 & RAR5 lives on the final chunk (`!split_after`).
             if ch.has_crc32 || !ch.split_after {
                 entry.file_crc32 = ch.file_crc32;
                 entry.has_crc32 = ch.has_crc32;
+                if let (Some(ref mut dst_ci), Some(ref src_ci)) =
+                    (&mut entry.rar5_crypt, &ch.rar5_crypt)
+                {
+                    dst_ci.use_hash_key = src_ci.use_hash_key;
+                }
             }
             if !ch.unp_unknown && ch.unpacked_size > entry.unpacked_size {
                 entry.unpacked_size = ch.unpacked_size;
@@ -1572,6 +1625,7 @@ fn extract_rar_volumes(
         let mut all_ok = true;
         let mut extracted: Vec<PathBuf> = Vec::new();
         let mut corrupt_files: Vec<PathBuf> = Vec::new();
+        let mut collision_renames = 0usize;
         let mut dec_state = RarArchiveDecoderState::new();
         let mut first_error: Option<String> = initial_error.clone();
         let mut solid_chain_broken = false;
@@ -1592,6 +1646,7 @@ fn extract_rar_volumes(
             // overwrite an existing file from an earlier archive or flat_unpack collision.
             let (target, reserved_handle) =
                 create_unique_rar_extract_file(&desired_target).map_err(map_write_io_error)?;
+            let was_renamed = target != desired_target;
             drop(reserved_handle);
             let spec = RarFileStreamSpec {
                 is_rar5: entry.is_rar5,
@@ -1619,6 +1674,9 @@ fn extract_rar_volumes(
                 options.keep_broken,
             ) {
                 Ok(()) => {
+                    if was_renamed {
+                        collision_renames += 1;
+                    }
                     if entry.trailing_incomplete {
                         corrupt_files.push(target.clone());
                         first_error.get_or_insert_with(|| {
@@ -1644,6 +1702,9 @@ fn extract_rar_volumes(
                     break;
                 }
                 Err(RarDecodeFailure::PartialCorrupt(msg)) => {
+                    if was_renamed {
+                        collision_renames += 1;
+                    }
                     corrupt_files.push(target.clone());
                     extracted.push(target);
                     first_error.get_or_insert(msg);
@@ -1672,6 +1733,7 @@ fn extract_rar_volumes(
                             format: fmt,
                             extracted_files: extracted,
                             corrupt_files,
+                            collision_renames,
                             source_volumes: volumes.to_vec(),
                             used_password_source: pw_opt.map(|p| p.source.clone()),
                             encrypted: any_encrypted,
@@ -1685,6 +1747,7 @@ fn extract_rar_volumes(
                 format: fmt,
                 extracted_files: extracted,
                 corrupt_files: Vec::new(),
+                collision_renames,
                 source_volumes: volumes.to_vec(),
                 used_password_source: pw_opt.map(|p| p.source.clone()),
                 encrypted: any_encrypted,
@@ -1740,6 +1803,7 @@ pub struct DirectUnpacker {
     consumed_volumes: Vec<PathBuf>,
     active_files: std::collections::HashMap<String, DirectUnpackActiveFile>,
     finished_files: Vec<PathBuf>,
+    collision_renames: usize,
     expecting_more_volumes: bool,
     committed: bool,
 }
@@ -1769,6 +1833,7 @@ impl DirectUnpacker {
             consumed_volumes: Vec::new(),
             active_files: std::collections::HashMap::new(),
             finished_files: Vec::new(),
+            collision_renames: 0,
             expecting_more_volumes: false,
             committed: false,
         }
@@ -2000,9 +2065,7 @@ impl DirectUnpacker {
                             return Ok(false);
                         };
                         self.used_password = Some(pw_cand);
-                        if ci.use_hash_key {
-                            rar5_hash_key = Some(hash_key);
-                        }
+                        rar5_hash_key = Some(hash_key);
                         aes_stream = Some(AesCbcStreamDecryptor::new(&aes_key, &ci.iv));
                     } else {
                         let pw_cand = if let Some(ref cached) = self.used_password {
@@ -2021,7 +2084,8 @@ impl DirectUnpacker {
                     }
                 }
 
-                let (target, reserved_file) = match create_unique_rar_extract_file(&target) {
+                let desired_target = target;
+                let (target, reserved_file) = match create_unique_rar_extract_file(&desired_target) {
                     Ok(pair) => pair,
                     Err(e) => {
                         self.abort(&format!(
@@ -2030,6 +2094,9 @@ impl DirectUnpacker {
                         return Err(e.into());
                     }
                 };
+                if target != desired_target {
+                    self.collision_renames += 1;
+                }
                 let out_file = if is_stored || ch.is_rar5 {
                     Some(BufWriter::with_capacity(64 * 1024, reserved_file))
                 } else {
@@ -2074,10 +2141,15 @@ impl DirectUnpacker {
             }
 
             let entry = self.active_files.get_mut(&ch.filename).unwrap();
-            // Update authoritative CRC32 & size from final/continuation chunk header
+            // Update authoritative CRC32, MAC-CRC32 flag & size from final/continuation chunk header
             if ch.has_crc32 || !ch.split_after {
                 entry.expected_crc32 = ch.file_crc32;
                 entry.has_crc32 = ch.has_crc32;
+                if let (Some(ref mut dst_ci), Some(ref src_ci)) =
+                    (&mut entry.rar5_crypt, &ch.rar5_crypt)
+                {
+                    dst_ci.use_hash_key = src_ci.use_hash_key;
+                }
             }
             if !ch.unp_unknown && ch.unpacked_size > entry.unpacked_size {
                 entry.unpacked_size = ch.unpacked_size;
@@ -2197,9 +2269,10 @@ impl DirectUnpacker {
                         w.flush()?;
                     }
                     let raw_crc = fin.hasher.finalize();
-                    let check_crc = match fin.rar5_hash_key {
-                        Some(ref hk) => rar5_mac_crc32(hk, raw_crc),
-                        None => raw_crc,
+                    let use_mac_crc = fin.rar5_crypt.as_ref().is_some_and(|ci| ci.use_hash_key);
+                    let check_crc = match (use_mac_crc, fin.rar5_hash_key) {
+                        (true, Some(ref hk)) => rar5_mac_crc32(hk, raw_crc),
+                        _ => raw_crc,
                     };
                     if (!fin.unp_unknown && fin.written != fin.unpacked_size)
                         || (fin.has_crc32 && check_crc != fin.expected_crc32)
@@ -2222,9 +2295,11 @@ impl DirectUnpacker {
                                 w.flush()?;
                             }
                             let raw_crc = fin.hasher.finalize();
-                            let check_crc = match fin.rar5_hash_key {
-                                Some(ref hk) => rar5_mac_crc32(hk, raw_crc),
-                                None => raw_crc,
+                            let use_mac_crc =
+                                fin.rar5_crypt.as_ref().is_some_and(|ci| ci.use_hash_key);
+                            let check_crc = match (use_mac_crc, fin.rar5_hash_key) {
+                                (true, Some(ref hk)) => rar5_mac_crc32(hk, raw_crc),
+                                _ => raw_crc,
                             };
                             if (!fin.unp_unknown && fin.written != fin.unpacked_size)
                                 || (fin.has_crc32 && check_crc != fin.expected_crc32)
@@ -2305,6 +2380,7 @@ impl DirectUnpacker {
             format: self.format,
             extracted_files: std::mem::take(&mut self.finished_files),
             corrupt_files: Vec::new(),
+            collision_renames: self.collision_renames,
             source_volumes: std::mem::take(&mut self.consumed_volumes),
             used_password_source: self.used_password.take().map(|p| p.source),
             encrypted: self.any_encrypted,

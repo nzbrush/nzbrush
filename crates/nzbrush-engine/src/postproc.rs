@@ -549,10 +549,23 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                     "Direct Unpack completed ({} file(s) extracted)",
                     du_rep.extracted_files.len()
                 ));
+                if du_rep.collision_renames > 0 {
+                    unpack_actions.push(format!(
+                        "Renamed {} colliding archive member(s)",
+                        du_rep.collision_renames
+                    ));
+                }
             }
         } else if direct_unpack_report.is_some() {
             // Clean up any stale _UNPACK_ from pre-repair Direct Unpack
-            let _ = std::fs::remove_dir_all(&unpack_staging);
+            if let Err(e) = std::fs::remove_dir_all(&unpack_staging) {
+                let warn_msg = sanitize_error_paths_for_config(
+                    &format!("Failed to clean pre-repair unpack staging directory: {e}"),
+                    cfg,
+                );
+                unpack_actions.push(warn_msg.clone());
+                let _ = store.record_warning("WARNING", &warn_msg);
+            }
             unpack_actions.push("Fell back from Direct Unpack after PAR2 repair".into());
         }
 
@@ -560,7 +573,14 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
             // Clear any stale `_UNPACK_` staging directory left behind by a prior crashed or
             // interrupted run so `create_new` extraction never collides with stale partial files.
             if unpack_staging.exists() {
-                let _ = std::fs::remove_dir_all(&unpack_staging);
+                if let Err(e) = std::fs::remove_dir_all(&unpack_staging) {
+                    let warn_msg = sanitize_error_paths_for_config(
+                        &format!("Failed to clear stale unpack staging directory: {e}"),
+                        cfg,
+                    );
+                    unpack_actions.push(warn_msg.clone());
+                    let _ = store.record_warning("WARNING", &warn_msg);
+                }
             }
             let mut work_files = list_non_meta_files(&job.work_dir)?;
             let mut first_archives = find_archive_entrypoints(&work_files);
@@ -713,6 +733,12 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                                 rep.extracted_files.len(),
                                 rep.used_password_source
                             ));
+                            if rep.collision_renames > 0 {
+                                unpack_actions.push(format!(
+                                    "Renamed {} colliding archive member(s)",
+                                    rep.collision_renames
+                                ));
+                            }
                         }
                         ExtractOutcome::PartialCorrupt { report, reason } => {
                             extracted_any = true;
@@ -737,6 +763,12 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                             partial_broken_reasons.push(clean_reason);
                             partial_broken_pp_status |= 2;
                             unpack_actions.push(warn_msg.clone());
+                            if report.collision_renames > 0 {
+                                unpack_actions.push(format!(
+                                    "Renamed {} colliding archive member(s)",
+                                    report.collision_renames
+                                ));
+                            }
                             let _ = store.record_warning("WARNING", &warn_msg);
                         }
                         ExtractOutcome::WrongPassword { .. } => {
@@ -1032,6 +1064,12 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                                 depth + 1,
                                 rep.extracted_files.len()
                             ));
+                            if rep.collision_renames > 0 {
+                                unpack_actions.push(format!(
+                                    "Renamed {} colliding archive member(s)",
+                                    rep.collision_renames
+                                ));
+                            }
                         }
                         ExtractOutcome::PartialCorrupt { report, reason } => {
                             unpacked_round = true;
@@ -1051,6 +1089,12 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                             partial_broken_reasons.push(clean_reason);
                             partial_broken_pp_status |= 2;
                             unpack_actions.push(warn_msg.clone());
+                            if report.collision_renames > 0 {
+                                unpack_actions.push(format!(
+                                    "Renamed {} colliding archive member(s)",
+                                    report.collision_renames
+                                ));
+                            }
                             let _ = store.record_warning("WARNING", &warn_msg);
                         }
                         ExtractOutcome::Corrupt(err) if cfg.keep_broken_archives => {
