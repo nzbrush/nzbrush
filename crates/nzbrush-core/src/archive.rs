@@ -158,6 +158,14 @@ fn copy_cancellable<R: Read + ?Sized, W: Write + ?Sized>(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExtractCollisionStyle {
+    /// `{stem}_{i}{ext}` (ZIP, TAR, 7z).
+    Underscore,
+    /// `{stem}({i}){ext}` (RAR4, RAR5, DirectUnpacker).
+    Parens,
+}
+
 /// Atomically create a new extraction output file without overwriting any existing file.
 ///
 /// Opens with `create_new(true)` (`O_CREAT | O_EXCL`). If `desired` already exists (e.g., two
@@ -165,6 +173,18 @@ fn copy_cancellable<R: Read + ?Sized, W: Write + ?Sized>(
 /// the same filename from different subdirectories), appends `_1`, `_2`, ... before the extension
 /// and returns `(actual_path, file)`.
 fn create_unique_extract_file(desired: &Path) -> std::io::Result<(PathBuf, File)> {
+    create_unique_extract_file_with_style(desired, ExtractCollisionStyle::Underscore)
+}
+
+/// RAR-specific variant using `{stem}({i}){ext}` on filename collision.
+fn create_unique_rar_extract_file(desired: &Path) -> std::io::Result<(PathBuf, File)> {
+    create_unique_extract_file_with_style(desired, ExtractCollisionStyle::Parens)
+}
+
+fn create_unique_extract_file_with_style(
+    desired: &Path,
+    style: ExtractCollisionStyle,
+) -> std::io::Result<(PathBuf, File)> {
     if let Some(parent) = desired.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -189,7 +209,11 @@ fn create_unique_extract_file(desired: &Path) -> std::io::Result<(PathBuf, File)
         .unwrap_or_default();
 
     for i in 1..100_000u32 {
-        let cand = parent.join(format!("{stem}_{i}{ext}"));
+        let cand_name = match style {
+            ExtractCollisionStyle::Underscore => format!("{stem}_{i}{ext}"),
+            ExtractCollisionStyle::Parens => format!("{stem}({i}){ext}"),
+        };
+        let cand = parent.join(cand_name);
         match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -201,7 +225,15 @@ fn create_unique_extract_file(desired: &Path) -> std::io::Result<(PathBuf, File)
         }
     }
 
-    let fallback = parent.join(format!("{stem}_{}{ext}", uuid::Uuid::new_v4().simple()));
+    let fallback_name = match style {
+        ExtractCollisionStyle::Underscore => {
+            format!("{stem}_{}{ext}", uuid::Uuid::new_v4().simple())
+        }
+        ExtractCollisionStyle::Parens => {
+            format!("{stem}({}){ext}", uuid::Uuid::new_v4().simple())
+        }
+    };
+    let fallback = parent.join(fallback_name);
     let f = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1559,7 +1591,7 @@ fn extract_rar_volumes(
             // Atomically reserve a unique output path via `create_new(true)` so we never
             // overwrite an existing file from an earlier archive or flat_unpack collision.
             let (target, reserved_handle) =
-                create_unique_extract_file(&desired_target).map_err(map_write_io_error)?;
+                create_unique_rar_extract_file(&desired_target).map_err(map_write_io_error)?;
             drop(reserved_handle);
             let spec = RarFileStreamSpec {
                 is_rar5: entry.is_rar5,
@@ -1792,6 +1824,21 @@ impl DirectUnpacker {
         &self.unpack_dir
     }
 
+    /// Number of RAR volumes consumed into this Direct Unpack session so far.
+    pub fn consumed_volume_count(&self) -> usize {
+        self.consumed_volumes.len()
+    }
+
+    /// Flush buffered output bytes of all active in-flight files to disk (used when pausing a job
+    /// so extracted progress is durable and visible while paused).
+    pub fn flush_active_files(&mut self) {
+        for active in self.active_files.values_mut() {
+            if let Some(ref mut w) = active.out_file {
+                let _ = w.flush();
+            }
+        }
+    }
+
     fn scan_volume_headers(&mut self, volume_path: &Path) -> Option<RarVolumeHeaderInfo> {
         if let Some(ref cached) = self.used_password {
             match parse_rar_volume_headers_from_file(volume_path, Some(&cached.value)) {
@@ -1974,7 +2021,7 @@ impl DirectUnpacker {
                     }
                 }
 
-                let (target, reserved_file) = match create_unique_extract_file(&target) {
+                let (target, reserved_file) = match create_unique_rar_extract_file(&target) {
                     Ok(pair) => pair,
                     Err(e) => {
                         self.abort(&format!(
