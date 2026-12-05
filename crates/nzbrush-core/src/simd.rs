@@ -176,6 +176,115 @@ fn effective() -> SimdCaps {
     })
 }
 
+/// Shared x86_64 lane-transpose helpers (callers must run inside a `#[target_feature]`
+/// context enabling at least the named instruction set).
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod x86 {
+    use std::arch::x86_64::*;
+
+    /// SSE2 4x4 transpose of 32-bit words: `v[j]` = 4 words of row `j` -> `out[w]` = column `w`.
+    #[inline(always)]
+    pub(crate) unsafe fn transpose4x4_epi32(v: [__m128i; 4]) -> [__m128i; 4] {
+        let t0 = _mm_unpacklo_epi32(v[0], v[1]);
+        let t1 = _mm_unpacklo_epi32(v[2], v[3]);
+        let t2 = _mm_unpackhi_epi32(v[0], v[1]);
+        let t3 = _mm_unpackhi_epi32(v[2], v[3]);
+        [
+            _mm_unpacklo_epi64(t0, t1),
+            _mm_unpackhi_epi64(t0, t1),
+            _mm_unpacklo_epi64(t2, t3),
+            _mm_unpackhi_epi64(t2, t3),
+        ]
+    }
+
+    /// AVX2 8x8 transpose of 32-bit words: `v[j]` = 8 words of row `j` -> `out[w]` = column `w`.
+    #[inline(always)]
+    pub(crate) unsafe fn transpose8x8_epi32(v: [__m256i; 8]) -> [__m256i; 8] {
+        let t0 = _mm256_unpacklo_epi32(v[0], v[1]);
+        let t1 = _mm256_unpackhi_epi32(v[0], v[1]);
+        let t2 = _mm256_unpacklo_epi32(v[2], v[3]);
+        let t3 = _mm256_unpackhi_epi32(v[2], v[3]);
+        let t4 = _mm256_unpacklo_epi32(v[4], v[5]);
+        let t5 = _mm256_unpackhi_epi32(v[4], v[5]);
+        let t6 = _mm256_unpacklo_epi32(v[6], v[7]);
+        let t7 = _mm256_unpackhi_epi32(v[6], v[7]);
+        let u0 = _mm256_unpacklo_epi64(t0, t2);
+        let u1 = _mm256_unpackhi_epi64(t0, t2);
+        let u2 = _mm256_unpacklo_epi64(t1, t3);
+        let u3 = _mm256_unpackhi_epi64(t1, t3);
+        let u4 = _mm256_unpacklo_epi64(t4, t6);
+        let u5 = _mm256_unpackhi_epi64(t4, t6);
+        let u6 = _mm256_unpacklo_epi64(t5, t7);
+        let u7 = _mm256_unpackhi_epi64(t5, t7);
+        [
+            _mm256_permute2x128_si256::<0x20>(u0, u4),
+            _mm256_permute2x128_si256::<0x20>(u1, u5),
+            _mm256_permute2x128_si256::<0x20>(u2, u6),
+            _mm256_permute2x128_si256::<0x20>(u3, u7),
+            _mm256_permute2x128_si256::<0x31>(u0, u4),
+            _mm256_permute2x128_si256::<0x31>(u1, u5),
+            _mm256_permute2x128_si256::<0x31>(u2, u6),
+            _mm256_permute2x128_si256::<0x31>(u3, u7),
+        ]
+    }
+
+    /// Words 0..16 of eight 64-byte rows (`row(j)` = start of row `j`), transposed into
+    /// sixteen 8-lane vectors.
+    #[inline(always)]
+    pub(crate) unsafe fn load_rows8x16(row: impl Fn(usize) -> *const u8) -> [__m256i; 16] {
+        let mut out = [_mm256_setzero_si256(); 16];
+        for half in 0..2 {
+            let r = transpose8x8_epi32(std::array::from_fn(|j| {
+                _mm256_loadu_si256(row(j).add(32 * half).cast())
+            }));
+            out[8 * half..8 * half + 8].copy_from_slice(&r);
+        }
+        out
+    }
+
+    /// Words 0..16 of four 64-byte rows transposed into sixteen 4-lane vectors.
+    #[inline(always)]
+    pub(crate) unsafe fn load_rows4x16(row: impl Fn(usize) -> *const u8) -> [__m128i; 16] {
+        let mut out = [_mm_setzero_si128(); 16];
+        for q in 0..4 {
+            let r = transpose4x4_epi32(std::array::from_fn(|j| {
+                _mm_loadu_si128(row(j).add(16 * q).cast())
+            }));
+            out[4 * q..4 * q + 4].copy_from_slice(&r);
+        }
+        out
+    }
+}
+
+/// Shared NEON lane-transpose helpers.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) mod neon {
+    use std::arch::aarch64::*;
+
+    /// Words 0..16 of four 64-byte rows (`row(j)` = start of row `j`), transposed into
+    /// sixteen 4-lane vectors.
+    #[inline(always)]
+    pub(crate) unsafe fn load_rows4x16(row: impl Fn(usize) -> *const u8) -> [uint32x4_t; 16] {
+        let p: [*const u32; 4] = std::array::from_fn(|j| row(j).cast());
+        let mut out = [vdupq_n_u32(0); 16];
+        for q in 0..4 {
+            let v0 = vld1q_u32(p[0].add(4 * q));
+            let v1 = vld1q_u32(p[1].add(4 * q));
+            let v2 = vld1q_u32(p[2].add(4 * q));
+            let v3 = vld1q_u32(p[3].add(4 * q));
+            let t0 = vreinterpretq_u64_u32(vtrn1q_u32(v0, v1));
+            let t1 = vreinterpretq_u64_u32(vtrn2q_u32(v0, v1));
+            let t2 = vreinterpretq_u64_u32(vtrn1q_u32(v2, v3));
+            let t3 = vreinterpretq_u64_u32(vtrn2q_u32(v2, v3));
+            out[4 * q] = vreinterpretq_u32_u64(vtrn1q_u64(t0, t2));
+            out[4 * q + 1] = vreinterpretq_u32_u64(vtrn1q_u64(t1, t3));
+            out[4 * q + 2] = vreinterpretq_u32_u64(vtrn2q_u64(t0, t2));
+            out[4 * q + 3] = vreinterpretq_u32_u64(vtrn2q_u64(t1, t3));
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     static TEST_OVERRIDE: std::cell::Cell<Option<SimdCaps>> = const { std::cell::Cell::new(None) };

@@ -1605,7 +1605,7 @@ type VerifiedRecvSlice = (u64, u64, [u8; 16], u32);
 type VerifiedRecvPartition = (Vec<VerifiedRecvSlice>, Vec<(u64, u64)>);
 
 /// Verify a batch of recovery slice packets in `path` using bounded-RAM streaming MD5
-/// (4-way SIMD `FourMd5` when 4 equal-sized packets are grouped), returning verified
+/// (multi-buffer SIMD `MultiMd5` when >= 4 equal-sized packets are grouped), returning verified
 /// packet descriptors and any failed `(pos, pkt_len)` ranges for interior rescanning.
 fn verify_recovery_candidates_in_file(
     path: &Path,
@@ -1637,12 +1637,16 @@ fn verify_recovery_candidates_in_file(
         return (verified, failed);
     }
 
-    // Cap worker count at 8 so peak verification RAM stays <= 8 * 4 * 128 KiB = 4 MiB.
-    let n_threads = std::thread::available_parallelism()
+    // Group as many equal-sized packets as one multi-buffer MD5 pass hashes, but keep enough
+    // groups to occupy the workers. Cap worker count at 8 and scale the read chunk with the
+    // group size so peak verification RAM stays <= 8 * 512 KiB = 4 MiB.
+    let avail = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4)
-        .min(candidates.len().div_ceil(4))
         .clamp(1, 8);
+    let gw = md5_lanes::group_width().min(candidates.len().div_ceil(avail).max(4));
+    let group_chunk = (VERIFY_CHUNK * 4 / gw).max(4096);
+    let n_threads = avail.min(candidates.len().div_ceil(gw)).max(1);
     let next_idx = std::sync::atomic::AtomicUsize::new(0);
     #[cfg(unix)]
     let file_ref: &File = file;
@@ -1653,24 +1657,24 @@ fn verify_recovery_candidates_in_file(
             handles.push(s.spawn(move || {
                 #[cfg(not(unix))]
                 let mut local_file = File::open(path).ok();
-                let mut bufs: [Vec<u8>; 4] = std::array::from_fn(|_| Vec::new());
+                let mut bufs: Vec<Vec<u8>> = (0..gw).map(|_| Vec::new()).collect();
                 let mut verified = Vec::new();
                 let mut failed = Vec::new();
                 loop {
-                    let i = next_ref.fetch_add(4, Ordering::Relaxed);
+                    let i = next_ref.fetch_add(gw, Ordering::Relaxed);
                     if i >= candidates.len() {
                         break;
                     }
-                    let group = &candidates[i..(i + 4).min(candidates.len())];
-                    if group.len() == 4 && group.iter().all(|c| c.1 == group[0].1) {
+                    let group = &candidates[i..(i + gw).min(candidates.len())];
+                    if group.len() >= 4 && group.iter().all(|c| c.1 == group[0].1) {
                         let hash_len = group[0].1 - 32;
-                        let chunk_cap = (hash_len as usize).clamp(64, VERIFY_CHUNK);
+                        let chunk_cap = (hash_len as usize).clamp(64, group_chunk);
                         for b in &mut bufs {
                             if b.len() < chunk_cap {
                                 b.resize(chunk_cap, 0);
                             }
                         }
-                        let mut four = md5_lanes::FourMd5::new();
+                        let mut multi = md5_lanes::MultiMd5::new(group.len());
                         let mut off = 0u64;
                         let mut io_ok = true;
                         while off < hash_len {
@@ -1700,11 +1704,13 @@ fn verify_recovery_candidates_in_file(
                             if !io_ok {
                                 break;
                             }
-                            four.update(std::array::from_fn(|j| &bufs[j][..n]));
+                            let lanes: [&[u8]; md5_lanes::MAX_LANES] =
+                                std::array::from_fn(|j| if j < group.len() { &bufs[j][..n] } else { &[][..] });
+                            multi.update(&lanes[..group.len()]);
                             off += n as u64;
                         }
                         if io_ok {
-                            let hashes = four.finish();
+                            let hashes = multi.finish();
                             for (j, &(pos, pkt_len, set_id, exp, expected_hash)) in
                                 group.iter().enumerate()
                             {
@@ -2436,14 +2442,15 @@ impl Drop for TempFileGuard {
 // Repair streams always provide equally long stripes for all missing slices, including
 // the zero padding of the final slice. Keep those streams in the same lanes until EOF.
 enum RepairMd5 {
-    Four(Box<md5_lanes::FourMd5>),
+    // Boxed: the lane state is ~300 bytes vs 24 for the tail variant.
+    Multi(Box<md5_lanes::MultiMd5>),
     Tail(Vec<Md5>),
 }
 
 impl RepairMd5 {
     fn new(count: usize) -> Self {
-        if count == 4 {
-            Self::Four(Box::new(md5_lanes::FourMd5::new()))
+        if count >= 4 {
+            Self::Multi(Box::new(md5_lanes::MultiMd5::new(count)))
         } else {
             Self::Tail((0..count).map(|_| Md5::new()).collect())
         }
@@ -2451,7 +2458,7 @@ impl RepairMd5 {
 
     fn update(&mut self, stripes: &[&[u8]]) {
         match self {
-            Self::Four(h) => h.update(std::array::from_fn(|i| stripes[i])),
+            Self::Multi(h) => h.update(stripes),
             Self::Tail(h) => {
                 for (state, data) in h.iter_mut().zip(stripes) {
                     state.update(data);
@@ -2462,19 +2469,33 @@ impl RepairMd5 {
 
     fn finish(self) -> Vec<[u8; 16]> {
         match self {
-            Self::Four(h) => h.finish().into(),
+            Self::Multi(h) => h.finish(),
             Self::Tail(hashers) => hashers.into_iter().map(|h| h.finalize().into()).collect(),
         }
     }
 }
 
-/// Verify four full, adjacent equal-sized slices without altering the last-slice zero padding rules.
-fn verify_four_slices(data: &[u8], size: usize, expected: &[Par2SliceChecksum]) -> [bool; 4] {
-    let slices = std::array::from_fn(|i| &data[i * size..(i + 1) * size]);
-    let md5 = md5_lanes::digest4(slices);
-    std::array::from_fn(|i| {
-        md5[i] == expected[i].md5 && crc32fast::hash(slices[i]) == expected[i].crc32
-    })
+/// Verify `expected.len()` (<= `md5_lanes::MAX_LANES`) full, adjacent equal-sized slices with
+/// multi-buffer MD5, without altering the last-slice zero padding rules.
+fn verify_slice_group(data: &[u8], size: usize, expected: &[Par2SliceChecksum]) -> Vec<bool> {
+    let slices: Vec<&[u8]> = (0..expected.len())
+        .map(|i| &data[i * size..(i + 1) * size])
+        .collect();
+    let md5 = md5_lanes::digest_many(&slices);
+    slices
+        .iter()
+        .zip(expected)
+        .zip(md5)
+        .map(|((s, e), h)| h == e.md5 && crc32fast::hash(s) == e.crc32)
+        .collect()
+}
+
+/// Slices per multi-buffer verification group: the MD5 kernel's natural width, capped so a
+/// group of `slice_size` slices stays within 4 MiB of scratch (never below 4 slices).
+fn slice_group_len(slice_size: usize) -> usize {
+    md5_lanes::group_width()
+        .min((4 * 1024 * 1024) / slice_size.max(1))
+        .max(4)
 }
 
 use std::sync::Arc;
@@ -2602,18 +2623,18 @@ pub fn verify_par2_range_fast(
             let rel_start = (s_start - offset) as usize;
             let rel_end = (s_end - offset) as usize;
             let slice_data = &data[rel_start..rel_end];
-            if full_md5_verify
-                && spec.checksums.len() - sidx >= 4
-                && (total_size - s_start) / slice_size >= 4
-                && (data.len() - rel_start) / slice_size_usize >= 4
-            {
-                let group = verify_four_slices(
+            let full_slices_here = (spec.checksums.len() - sidx)
+                .min(((total_size - s_start) / slice_size).min(usize::MAX as u64) as usize)
+                .min((data.len() - rel_start) / slice_size_usize);
+            if full_md5_verify && full_slices_here >= 4 {
+                let g = full_slices_here.min(md5_lanes::group_width());
+                let group = verify_slice_group(
                     &data[rel_start..],
                     slice_size_usize,
-                    &spec.checksums[sidx..],
+                    &spec.checksums[sidx..sidx + g],
                 );
                 out.extend(group.into_iter().enumerate().map(|(i, ok)| (sidx + i, ok)));
-                next += 3;
+                next += g - 1;
                 continue;
             }
             let expected = spec.checksums[sidx];
@@ -3760,19 +3781,26 @@ fn verify_par2_set_phase1_inner(
             }
 
             // Bound scratch to 4 MiB and retain sparse-cache and cancellation behavior.
-            if (full_md5_verify || !damaged.is_empty() || file_len != desc.length)
+            let g = if (full_md5_verify || !damaged.is_empty() || file_len != desc.length)
                 && slice_size <= 1024 * 1024
-                && (desc.length - offset) / set.slice_size >= 4
-                && (file_len - offset) / set.slice_size >= 4
-                && (sidx..sidx + 4).all(|i| cached_map.and_then(|m| m.get(&i)) != Some(&true))
             {
-                if let Some(group) = expected.and_then(|e| e.get(sidx..sidx + 4)) {
-                    let n = 4 * slice_size;
+                let full = ((desc.length - offset) / set.slice_size)
+                    .min((file_len - offset) / set.slice_size)
+                    .min(slice_group_len(slice_size) as u64) as usize;
+                (0..full)
+                    .take_while(|i| cached_map.and_then(|m| m.get(&(sidx + i))) != Some(&true))
+                    .count()
+            } else {
+                0
+            };
+            if g >= 4 {
+                if let Some(group) = expected.and_then(|e| e.get(sidx..sidx + g)) {
+                    let n = g * slice_size;
                     buf.resize(n, 0);
                     f.seek(SeekFrom::Start(offset))?;
                     f.read_exact(&mut buf[..n])?;
                     file_reread_bytes += n as u64;
-                    for (i, ok) in verify_four_slices(&buf, slice_size, group)
+                    for (i, ok) in verify_slice_group(&buf, slice_size, group)
                         .into_iter()
                         .enumerate()
                     {
@@ -3789,7 +3817,7 @@ fn verify_par2_set_phase1_inner(
                             }
                         }
                     }
-                    next_slice += 3;
+                    next_slice += g - 1;
                     continue;
                 }
             }
@@ -4038,12 +4066,16 @@ fn verify_par2_set_phase2_inner(
                         let offset = (sidx as u64) * set.slice_size;
                         let want_len = ((desc.length - offset).min(set.slice_size)) as usize;
 
-                        if full_md5_verify
-                            && slice_size <= 1024 * 1024
-                            && (desc.length - offset) / set.slice_size >= 4
-                            && sidx + 4 <= csums.len()
-                        {
-                            let n = 4 * slice_size;
+                        let g = if full_md5_verify && slice_size <= 1024 * 1024 {
+                            ((desc.length - offset) / set.slice_size)
+                                .min(slice_group_len(slice_size) as u64)
+                                .min(csums.len().saturating_sub(sidx) as u64)
+                                as usize
+                        } else {
+                            0
+                        };
+                        if g >= 4 {
+                            let n = g * slice_size;
                             if scratch_buf.len() < n {
                                 scratch_buf.resize(n, 0);
                             }
@@ -4055,10 +4087,10 @@ fn verify_par2_set_phase2_inner(
                             if let Some(h) = full_hasher.as_mut() {
                                 h.update(&scratch_buf[..n]);
                             }
-                            for (i, ok) in verify_four_slices(
+                            for (i, ok) in verify_slice_group(
                                 &scratch_buf[..n],
                                 slice_size,
-                                &csums[sidx..sidx + 4],
+                                &csums[sidx..sidx + g],
                             )
                             .into_iter()
                             .enumerate()
@@ -4073,7 +4105,7 @@ fn verify_par2_set_phase2_inner(
                                     all_slices_ok = false;
                                 }
                             }
-                            next_slice += 3;
+                            next_slice += g - 1;
                             continue;
                         }
 
@@ -5065,9 +5097,12 @@ pub fn repair_par2_set_cancellable(
 
     // Accumulate exact PAR2 slice checksums (MD5 + CRC32) for every reconstructed slice in memory
     // across stripes so post-repair verification requires ZERO extra disk reads when IFSC is present.
+    // Multi-buffer MD5 group size: as wide as the kernel's pass, but narrow enough that every
+    // worker thread still gets a group when only a few slices are missing.
+    let md5_group = md5_lanes::group_width().min(m.div_ceil(threads.max(1)).max(4));
     let mut md5_groups: Vec<_> = (0..m)
-        .step_by(4)
-        .map(|i| RepairMd5::new((m - i).min(4)))
+        .step_by(md5_group)
+        .map(|i| RepairMd5::new((m - i).min(md5_group)))
         .collect();
     let mut crc_hashers: Vec<_> = (0..m).map(|_| crc32fast::Hasher::new()).collect();
 
@@ -5760,7 +5795,7 @@ pub fn repair_par2_set_cancellable(
             .map(|ch| ch.into_inner().unwrap())
             .collect();
         let groups_per_worker = md5_groups.len().div_ceil(threads.max(1));
-        let per_worker = groups_per_worker * 4;
+        let per_worker = groups_per_worker * md5_group;
         std::thread::scope(|s| {
             let chunks_ro = &chunks_done;
             for (worker, (crcs, hashers)) in crc_hashers
@@ -5777,9 +5812,10 @@ pub fn repair_par2_set_cancellable(
                         }
                     }
                     for (g_idx, group) in hashers.iter_mut().enumerate() {
-                        let col0 = base_col + g_idx * 4;
-                        let count = (m - col0).min(4);
-                        let mut lane_slices: [&[u8]; 4] = [&[]; 4];
+                        let col0 = base_col + g_idx * md5_group;
+                        let count = (m - col0).min(md5_group);
+                        let mut lane_slices: [&[u8]; md5_lanes::MAX_LANES] =
+                            [&[]; md5_lanes::MAX_LANES];
                         for ch in chunks_ro {
                             for (j, slot) in lane_slices.iter_mut().take(count).enumerate() {
                                 *slot = ch.out_interleaved[col0 + j].as_slice();
