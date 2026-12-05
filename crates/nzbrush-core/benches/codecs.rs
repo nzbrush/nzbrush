@@ -1,4 +1,6 @@
 //! Pass a case name to measure only that case. All rates count uncompressed bytes.
+//! Set `NZBRUSH_SIMD` (e.g. `scalar`, `sse2`, `avx2`, `avx512,nogfni`) to compare kernel tiers;
+//! the first line printed is the effective capability set.
 use md5::{Digest, Md5};
 use nzbrush_core::{
     par2::{
@@ -6,10 +8,11 @@ use nzbrush_core::{
         verify_par2_set, Par2FileSpec, Par2SliceChecksum,
     },
     rar::{
-        aes_cbc_encrypt, compress_rar5_stream, decompress_rar4_stream, decompress_rar5_stream,
+        aes_cbc_encrypt, Blake2spHasher, compress_rar5_stream, decompress_rar4_stream, decompress_rar5_stream,
         AesCbcStreamDecryptor,
     },
     rar4_lz::compress_rar29_stream,
+    rar_recovery::{bench_gf_mul_acc, create_rar4_rev_volumes, create_rar5_rev_volumes},
     yenc::{decode_yenc, encode_yenc},
 };
 use std::{
@@ -41,6 +44,8 @@ fn main() {
         .skip(1)
         .find(|s| !s.starts_with('-'))
         .unwrap_or_default();
+    let caps = nzbrush_core::simd::caps();
+    println!("simd {:?}{}", caps.level, if caps.gfni { " +gfni" } else { "" });
     let mut seed = 0x1a7126u32;
     let data: Vec<_> = (0..512 * 1024)
         .map(|_| {
@@ -57,6 +62,16 @@ fn main() {
         data.len(),
         || {
             black_box(decode_yenc(black_box(&yenc)).unwrap());
+        },
+        &selected,
+    );
+    measure(
+        "blake2sp",
+        data.len(),
+        || {
+            let mut h = Blake2spHasher::new();
+            h.update(black_box(&data));
+            black_box(h.finalize());
         },
         &selected,
     );
@@ -143,6 +158,48 @@ fn main() {
         // Rate uses the complete protected file size, including the surviving slices read.
         measure("par2-repair", data.len(), repair, &selected);
         assert_eq!(fs::read(&input).unwrap(), data);
+    }
+
+    // Raw recovery-volume multiply-accumulate kernels (`dst ^= c * src`, 512 KiB, L2-resident).
+    for (name, gf16) in [("gf8-mulacc", false), ("gf16-mulacc", true)] {
+        let mut dst = data.clone();
+        dst.reverse();
+        let dst = std::cell::RefCell::new(dst);
+        measure(
+            name,
+            data.len(),
+            || bench_gf_mul_acc(gf16, &mut dst.borrow_mut(), black_box(&data), 0x01B3),
+            &selected,
+        );
+    }
+
+    // End-to-end `.rev` creation (8 x 512 KiB -> 4 volumes). Includes the durable fsync of each
+    // output, which dominates on fast kernels; use the `*-mulacc` cases to compare tiers.
+    for (name, create) in [
+        ("rev-gf8", create_rar4_rev_volumes as fn(&[_], usize) -> _),
+        ("rev-gf16", create_rar5_rev_volumes),
+    ] {
+        if !selected.is_empty() && selected != name {
+            continue;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let vols: Vec<_> = (1..=8)
+            .map(|i| {
+                let path = dir.path().join(format!("sample.part{i}.rar"));
+                let mut vol = data.clone();
+                vol[0] ^= i as u8;
+                fs::write(&path, vol).unwrap();
+                path
+            })
+            .collect();
+        measure(
+            name,
+            data.len() * vols.len(),
+            || {
+                black_box(create(&vols, 4).unwrap());
+            },
+            &selected,
+        );
     }
 
     for rar5 in [false, true] {

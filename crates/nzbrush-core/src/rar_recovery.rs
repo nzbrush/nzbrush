@@ -503,6 +503,18 @@ fn gf65536_mul_acc(dst: &mut [u8], src: &[u8], coeff: u16) {
     crate::par2::gf_mul_add_slice(dst, src, coeff);
 }
 
+/// `dst ^= coeff * src` over GF(2^8) (`gf16 == false`; low byte of `coeff`) or GF(2^16)
+/// (little-endian words). Exposed for the codec benchmarks only; not a stable API.
+#[doc(hidden)]
+pub fn bench_gf_mul_acc(gf16: bool, dst: &mut [u8], src: &[u8], coeff: u16) {
+    let len = dst.len().min(src.len()) & !1;
+    if gf16 {
+        gf65536_mul_acc(&mut dst[..len], &src[..len], coeff);
+    } else {
+        gf256_mul_acc(&mut dst[..len], &src[..len], coeff as u8);
+    }
+}
+
 /// Builds the RAR5 `RecVol5` Cauchy encoder rows over GF(2^16):
 /// `coeff(r, d) = gf65536_inv((data_count + r) ^ d)`.
 fn build_cauchy_rows_gf65536(
