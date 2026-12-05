@@ -465,6 +465,7 @@ pub fn import_legacy_ini_with_context(
         cfg.rss_feeds.push(RssFeedConfig {
             name: fname.clone(),
             uri,
+            uris: Vec::new(),
             enabled: map.get("enable").map(|v| parse_ini_bool(v)).unwrap_or(true),
             category: map.get("cat").cloned().filter(|s| !s.is_empty() && s != "*"),
             pp: map

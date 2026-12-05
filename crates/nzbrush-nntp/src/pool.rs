@@ -230,6 +230,7 @@ pub struct ProviderRuntime {
     pub active_conns: AtomicUsize,
     pub bytes_total: AtomicU64,
     period_bytes: Mutex<PeriodBytesTracker>,
+    speed_window: Mutex<VecDeque<(Instant, u64)>>,
     pub articles_tried: AtomicU64,
     pub articles_success: AtomicU64,
     pub articles_failed: AtomicU64,
@@ -258,6 +259,7 @@ impl ProviderRuntime {
                 initial_stats.map(|s| s.bytes_week).unwrap_or(0),
                 initial_stats.map(|s| s.bytes_month).unwrap_or(0),
             )),
+            speed_window: Mutex::new(VecDeque::new()),
             articles_tried: AtomicU64::new(initial_stats.map(|s| s.articles_tried).unwrap_or(0)),
             articles_success: AtomicU64::new(initial_stats.map(|s| s.articles_success).unwrap_or(0)),
             articles_failed: AtomicU64::new(initial_stats.map(|s| s.articles_failed).unwrap_or(0)),
@@ -272,6 +274,56 @@ impl ProviderRuntime {
     pub fn record_bytes_at(&self, bytes: u64, ts: Timestamp) {
         self.bytes_total.fetch_add(bytes, Ordering::Relaxed);
         self.period_bytes.lock().record(bytes, ts);
+        let now = Instant::now();
+        let mut win = self.speed_window.lock();
+        win.push_back((now, bytes));
+        let cutoff = now.checked_sub(Duration::from_secs(5));
+        if let Some(c) = cutoff {
+            while win.front().is_some_and(|(t, _)| *t < c) {
+                win.pop_front();
+            }
+        }
+    }
+
+    /// Current rolling 5-second throughput in bytes/sec for this provider.
+    pub fn current_bps(&self) -> u64 {
+        let now = Instant::now();
+        let mut win = self.speed_window.lock();
+        if let Some(c) = now.checked_sub(Duration::from_secs(5)) {
+            while win.front().is_some_and(|(t, _)| *t < c) {
+                win.pop_front();
+            }
+        }
+        let sum: u64 = win.iter().map(|(_, b)| *b).sum();
+        sum / 5
+    }
+
+    pub fn reset_stats(&self, scope: &str) {
+        let now = Timestamp::now();
+        let mut period = self.period_bytes.lock();
+        match scope {
+            "day" => {
+                period.bytes_day = 0;
+            }
+            "week" => {
+                period.bytes_day = 0;
+                period.bytes_week = 0;
+            }
+            "month" => {
+                period.bytes_day = 0;
+                period.bytes_week = 0;
+                period.bytes_month = 0;
+            }
+            _ => {
+                *period = PeriodBytesTracker::new(now, 0, 0, 0);
+                self.bytes_total.store(0, Ordering::Relaxed);
+                self.articles_tried.store(0, Ordering::Relaxed);
+                self.articles_success.store(0, Ordering::Relaxed);
+                self.articles_failed.store(0, Ordering::Relaxed);
+                self.quota_exhausted.store(false, Ordering::Relaxed);
+                *self.last_error.lock() = None;
+            }
+        }
     }
 
     #[inline]
@@ -578,6 +630,35 @@ impl ProviderPool {
             .iter()
             .map(|p| p.active_conns.load(Ordering::Relaxed))
             .sum()
+    }
+
+    /// Return live `(active_conns, idle_conns, current_bps)` per configured server name.
+    pub fn server_runtime_metrics(&self) -> HashMap<String, (usize, usize, u64)> {
+        self.providers
+            .lock()
+            .iter()
+            .map(|p| {
+                let name = p.config.lock().name.clone();
+                let active = p.active_conns.load(Ordering::Relaxed);
+                let idle = p.idle_conns.lock().len();
+                let bps = p.current_bps();
+                (name, (active, idle, bps))
+            })
+            .collect()
+    }
+
+    /// Reset statistics for one named server or all servers (`scope`: `"day" | "week" | "month" | "all"`).
+    pub fn reset_server_stats(&self, server_name: Option<&str>, scope: &str) -> Vec<ServerStatsRecord> {
+        let guard = self.providers.lock();
+        for p in guard.iter() {
+            let matches = server_name
+                .map(|n| p.config.lock().name == n)
+                .unwrap_or(true);
+            if matches {
+                p.reset_stats(scope);
+            }
+        }
+        guard.iter().map(|p| p.snapshot_stats()).collect()
     }
 
     pub fn all_stats(&self) -> Vec<ServerStatsRecord> {

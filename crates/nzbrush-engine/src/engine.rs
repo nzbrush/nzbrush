@@ -1,12 +1,12 @@
 use crate::fault::FaultInjector;
-use crate::http_client::fetch_nzb_url;
-use crate::indexer::{search_indexers, IndexerSearchResponse};
+use crate::http_client::{explain_http_proxy_route, fetch_nzb_url};
+use crate::indexer::{search_indexers, test_indexer, IndexerSearchResponse};
 use crate::notify::{NotificationDeliveryRecord, Notifier};
 use crate::postproc::{
     run_post_processing, sanitize_error_paths_for_config, Par2VolumeFetcher, PostProcResult,
 };
 use crate::rss::{
-    evaluate_rss_rules, fetch_rss_feed, reevaluate_stored_feed_items, RssPollReport,
+    evaluate_rss_rules, fetch_rss_feed_detailed, reevaluate_stored_feed_items, RssPollReport,
 };
 use crate::scripts::{run_end_of_queue_script, run_pre_queue_script};
 use crate::watch::{WatchScanReport, WatchScanner};
@@ -20,9 +20,13 @@ use nzbrush_core::category::{
     extract_filename_category_prefix, resolve_category, CategoryInputs,
 };
 use nzbrush_core::config::{
-    redact_url_secrets, CategoryConfig, Config, DupAction, NotifyEvent, PostProcessLevel, Priority,
-    ScheduleAction, ServerConfig,
+    redact_url_secrets, CategoryConfig, Config, DupAction, IndexerConfig, NotificationChannel,
+    NotifyEvent, PostProcessLevel, Priority, RssFeedConfig, ScheduleAction, ScheduleItem,
+    ServerConfig, SortingRule,
 };
+use nzbrush_core::sorting::assert_within_allowed_roots;
+use nzbrush_nntp::client::NntpConnection;
+use nzbrush_nntp::proxy::is_no_proxy;
 use nzbrush_core::dedup::{check_duplicate, smart_dedup_key, DupDecision};
 use nzbrush_core::error::{NzbError, Result};
 use nzbrush_core::nzb::{
@@ -50,7 +54,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::{mpsc, Semaphore};
@@ -82,6 +86,86 @@ pub struct AddJobOutcome {
     pub rejected_reason: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeleteItemReport {
+    pub nzo_id: String,
+    pub name: String,
+    pub record_removed: bool,
+    pub files_requested: bool,
+    pub files_deleted: bool,
+    pub target_path: Option<String>,
+    pub file_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerTestResult {
+    pub ok: bool,
+    pub category: String,
+    pub message: String,
+    pub latency_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirBenchmarkResult {
+    pub target: String,
+    pub path: String,
+    pub write_mb_s: f64,
+    pub read_mb_s: f64,
+    pub sample_bytes: usize,
+    pub measured_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OrphanFolderInfo {
+    pub folder: String,
+    pub path: String,
+    pub size_bytes: u64,
+    pub file_count: usize,
+    pub has_nzb: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OrphanActionResult {
+    pub folder: String,
+    pub action: String,
+    pub ok: bool,
+    pub nzo_id: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeLogEntry {
+    pub time: i64,
+    pub level: u8,
+    pub level_name: String,
+    pub component: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RssPreviewItem {
+    pub guid: String,
+    pub title: String,
+    pub size_bytes: u64,
+    pub category: String,
+    pub pub_date: i64,
+    pub decision: String,
+    pub matched_rule_index: Option<usize>,
+    pub effective_category: Option<String>,
+    pub effective_priority: Option<String>,
+    pub effective_pp: Option<i32>,
+    pub effective_script: Option<String>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RssPreviewReport {
+    pub feed_name: String,
+    pub is_first_poll: bool,
+    pub items: Vec<RssPreviewItem>,
+    pub url_errors: Vec<(String, String)>,
+}
+
 /// Runtime diagnostic snapshot.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineDiagnostics {
@@ -100,6 +184,8 @@ pub struct EngineDiagnostics {
     pub disk_read_ops: u64,
     pub quota_paused: bool,
     pub last_pause_reason: Option<String>,
+    pub pause_until_ts: Option<i64>,
+    pub pause_remaining_secs: u64,
     pub current_bytes_per_sec: f64,
     pub expiry_warnings: Vec<String>,
 }
@@ -293,6 +379,12 @@ pub struct NzbEngine {
     paused_jobs: Mutex<HashSet<String>>,
     cancelled_jobs: Mutex<HashSet<String>>,
     last_pause_reason: Mutex<Option<String>>,
+    pause_until: Mutex<Option<Timestamp>>,
+    /// Runtime log level (0=Error/Warn, 1=Info, 2=Debug)
+    log_level: AtomicU8,
+    recent_logs: Mutex<VecDeque<RuntimeLogEntry>>,
+    download_dir_bench: Mutex<Option<DirBenchmarkResult>>,
+    complete_dir_bench: Mutex<Option<DirBenchmarkResult>>,
     /// Maps nzo_id -> indexer header password (not persisted in plain logs)
     indexer_passwords: Mutex<HashMap<String, String>>,
     /// Tracks whether queue was previously non-empty to fire end-of-queue script/notification exactly once
@@ -363,6 +455,11 @@ impl NzbEngine {
             paused_jobs: Mutex::new(HashSet::new()),
             cancelled_jobs: Mutex::new(HashSet::new()),
             last_pause_reason: Mutex::new(None),
+            pause_until: Mutex::new(None),
+            log_level: AtomicU8::new(1),
+            recent_logs: Mutex::new(VecDeque::with_capacity(512)),
+            download_dir_bench: Mutex::new(None),
+            complete_dir_bench: Mutex::new(None),
             indexer_passwords: Mutex::new(HashMap::new()),
             queue_was_active: AtomicBool::new(false),
             completed_since_idle: AtomicUsize::new(0),
@@ -394,6 +491,11 @@ impl NzbEngine {
     /// Bind a TOML configuration path so runtime config mutations persist across restarts.
     pub fn set_config_path(&self, path: PathBuf) {
         *self.config_path.lock() = Some(path);
+    }
+
+    /// Return the bound configuration file path if explicitly set.
+    pub fn config_path(&self) -> Option<PathBuf> {
+        self.config_path.lock().clone()
     }
 
     /// Persist the current in-memory configuration to `config_path` if configured.
@@ -715,6 +817,7 @@ impl NzbEngine {
     }
 
     pub fn diagnostics(&self) -> EngineDiagnostics {
+        self.check_timed_pause_expiry();
         let m = &self.limiter.metrics;
         let expiry_warnings: Vec<String> = self
             .pool
@@ -722,6 +825,11 @@ impl NzbEngine {
             .into_iter()
             .map(|(_, msg)| msg)
             .collect();
+        let now_s = Timestamp::now().as_second();
+        let pause_until_ts = self.pause_until.lock().map(|t| t.as_second());
+        let pause_remaining_secs = pause_until_ts
+            .map(|u| u.saturating_sub(now_s).max(0) as u64)
+            .unwrap_or(0);
         EngineDiagnostics {
             global_paused: self.global_paused.load(Ordering::Relaxed),
             pp_paused: self.pp_paused.load(Ordering::Relaxed),
@@ -738,6 +846,8 @@ impl NzbEngine {
             disk_read_ops: m.total_read_ops.load(Ordering::Relaxed),
             quota_paused: self.quota_paused.load(Ordering::Relaxed),
             last_pause_reason: self.last_pause_reason.lock().clone(),
+            pause_until_ts,
+            pause_remaining_secs,
             current_bytes_per_sec: self.pool.current_bytes_per_sec(),
             expiry_warnings,
         }
@@ -946,6 +1056,7 @@ impl NzbEngine {
                 if dl_eng.is_shutdown_requested() {
                     break;
                 }
+                dl_eng.check_timed_pause_expiry();
                 let notified = dl_eng.queue_notify.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
@@ -1211,8 +1322,14 @@ impl NzbEngine {
 
     pub async fn pause_global(&self, reason: Option<String>) {
         self.global_paused.store(true, Ordering::SeqCst);
+        *self.pause_until.lock() = None;
         self.stop_active_streams_global();
         *self.last_pause_reason.lock() = reason.clone();
+        self.record_log(
+            1,
+            "queue",
+            reason.as_deref().unwrap_or("Global download queue paused"),
+        );
         self.pool.disconnect_idle().await;
         let cfg = self.config_snapshot();
         self.notifier
@@ -1227,10 +1344,68 @@ impl NzbEngine {
             .await;
     }
 
+    /// Pause global downloads for `duration_secs` seconds, automatically resuming when expired.
+    pub async fn pause_global_for(&self, duration_secs: u64, reason: Option<String>) {
+        if duration_secs == 0 {
+            self.resume_global().await;
+            return;
+        }
+        let until = Timestamp::now() + jiff::SignedDuration::from_secs(duration_secs as i64);
+        self.global_paused.store(true, Ordering::SeqCst);
+        *self.pause_until.lock() = Some(until);
+        self.stop_active_streams_global();
+        let eff_reason = reason.unwrap_or_else(|| format!("Timed pause ({duration_secs}s)"));
+        *self.last_pause_reason.lock() = Some(eff_reason.clone());
+        self.record_log(1, "queue", &eff_reason);
+        self.pool.disconnect_idle().await;
+        let cfg = self.config_snapshot();
+        self.notifier
+            .dispatch(
+                &cfg,
+                NotifyEvent::PauseResume,
+                "Queue Paused",
+                &eff_reason,
+                None,
+                None,
+            )
+            .await;
+    }
+
+    /// Cancel any active timed-pause expiry timer while leaving the queue paused (or resumed if not paused).
+    pub fn cancel_timed_pause(&self) {
+        *self.pause_until.lock() = None;
+    }
+
+    /// If a timed global pause has expired, resume global downloads immediately and return true.
+    pub fn check_timed_pause_expiry(&self) -> bool {
+        let expired = {
+            let mut guard = self.pause_until.lock();
+            if let Some(until) = *guard {
+                if Timestamp::now() >= until {
+                    *guard = None;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if expired {
+            self.global_paused.store(false, Ordering::SeqCst);
+            *self.last_pause_reason.lock() = None;
+            self.record_log(1, "queue", "Timed pause expired; global download resumed");
+            self.notify_queue();
+        }
+        expired
+    }
+
     pub async fn resume_global(&self) {
         self.global_paused.store(false, Ordering::SeqCst);
         self.quota_paused.store(false, Ordering::SeqCst);
+        *self.pause_until.lock() = None;
         *self.last_pause_reason.lock() = None;
+        self.record_log(1, "queue", "Global download queue resumed");
         self.notify_queue();
         let cfg = self.config_snapshot();
         self.notifier
@@ -1456,18 +1631,925 @@ impl NzbEngine {
     }
 
     pub fn delete_job(&self, nzo_id: &str, del_files: bool) -> Result<bool> {
+        let rep = self.delete_job_detailed(nzo_id, del_files)?;
+        Ok(rep.record_removed)
+    }
+
+    /// Delete an active job from the queue and optionally delete its working directory,
+    /// explicitly reporting filesystem deletion failures instead of ignoring them.
+    pub fn delete_job_detailed(&self, nzo_id: &str, del_files: bool) -> Result<DeleteItemReport> {
         self.cancelled_jobs.lock().insert(nzo_id.to_string());
         self.abort_active_streams_for_job(nzo_id);
         self.pending_postproc.lock().remove(nzo_id);
         self.clear_clean_resume_cache_for_job(nzo_id);
         let Some(job) = self.store.get_job(nzo_id)? else {
-            return Ok(false);
+            return Ok(DeleteItemReport {
+                nzo_id: nzo_id.to_string(),
+                name: String::new(),
+                record_removed: false,
+                files_requested: del_files,
+                files_deleted: false,
+                target_path: None,
+                file_error: Some("Job not found in queue".to_string()),
+            });
         };
         let existed = self.store.delete_job(nzo_id)?;
-        if del_files && job.work_dir.exists() {
-            let _ = std::fs::remove_dir_all(&job.work_dir);
+        let work_dir = job.work_dir.clone();
+        let target_path = Some(work_dir.to_string_lossy().into_owned());
+        let mut files_deleted = false;
+        let mut file_error = None;
+
+        if del_files {
+            let cfg = self.config_snapshot();
+            let allowed = cfg.effective_root_dirs();
+            let is_root = work_dir == cfg.download_dir
+                || work_dir == cfg.complete_dir
+                || work_dir == cfg.admin_dir;
+            if is_root {
+                file_error = Some("Refused to delete top-level configured root directory".into());
+            } else if !work_dir.exists() {
+                files_deleted = true;
+            } else if let Err(e) = assert_within_allowed_roots(&work_dir, &allowed) {
+                file_error = Some(format!("Path safety check failed: {e}"));
+            } else {
+                match std::fs::remove_dir_all(&work_dir) {
+                    Ok(()) => files_deleted = true,
+                    Err(e) => {
+                        file_error = Some(format!(
+                            "Failed to remove working directory '{}': {e}",
+                            work_dir.display()
+                        ));
+                    }
+                }
+            }
         }
-        Ok(existed)
+
+        if let Some(ref err) = file_error {
+            self.record_log(0, "queue", err);
+        } else {
+            self.record_log(
+                1,
+                "queue",
+                &format!("Deleted job '{}' (del_files={del_files})", job.name),
+            );
+        }
+
+        Ok(DeleteItemReport {
+            nzo_id: nzo_id.to_string(),
+            name: job.name,
+            record_removed: existed,
+            files_requested: del_files,
+            files_deleted,
+            target_path,
+            file_error,
+        })
+    }
+
+    /// Delete a history record and optionally remove its output file or directory safely
+    /// within allowed roots, reporting exact filesystem errors when removal fails.
+    pub fn delete_history_item_detailed(
+        &self,
+        nzo_id: &str,
+        del_files: bool,
+    ) -> Result<DeleteItemReport> {
+        let Some(rec) = self.store.get_history_item(nzo_id)? else {
+            return Ok(DeleteItemReport {
+                nzo_id: nzo_id.to_string(),
+                name: String::new(),
+                record_removed: false,
+                files_requested: del_files,
+                files_deleted: false,
+                target_path: None,
+                file_error: Some("History entry not found".to_string()),
+            });
+        };
+        let removed = self.store.delete_history_item(nzo_id)?;
+        let raw_target = if !rec.storage.trim().is_empty() {
+            Some(PathBuf::from(&rec.storage))
+        } else if !rec.path.trim().is_empty() {
+            Some(PathBuf::from(&rec.path))
+        } else {
+            None
+        };
+        let target_path = raw_target
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned());
+        let mut files_deleted = false;
+        let mut file_error = None;
+
+        if del_files {
+            let cfg = self.config_snapshot();
+            let allowed = cfg.effective_root_dirs();
+            match raw_target {
+                None => {
+                    files_deleted = true;
+                }
+                Some(ref p) => {
+                    let is_root = p == &cfg.download_dir
+                        || p == &cfg.complete_dir
+                        || p == &cfg.admin_dir
+                        || cfg
+                            .categories
+                            .iter()
+                            .filter(|c| !c.dir.is_empty())
+                            .any(|c| {
+                                let cleaned = c.dir.trim_end_matches('*');
+                                let cp = PathBuf::from(cleaned);
+                                let abs = if cp.is_absolute() {
+                                    cp
+                                } else {
+                                    cfg.complete_dir.join(cp)
+                                };
+                                &abs == p
+                            });
+                    if is_root {
+                        file_error = Some(format!(
+                            "Refused to delete shared root/category directory '{}'",
+                            p.display()
+                        ));
+                    } else if !p.exists() {
+                        files_deleted = true;
+                    } else if let Err(e) = assert_within_allowed_roots(p, &allowed) {
+                        file_error = Some(format!("Path safety check failed: {e}"));
+                    } else {
+                        let res = if p.is_dir() {
+                            std::fs::remove_dir_all(p)
+                        } else {
+                            std::fs::remove_file(p)
+                        };
+                        match res {
+                            Ok(()) => files_deleted = true,
+                            Err(e) => {
+                                file_error = Some(format!(
+                                    "Failed to delete '{}': {e}",
+                                    p.display()
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(ref err) = file_error {
+            self.record_log(0, "history", err);
+        }
+
+        Ok(DeleteItemReport {
+            nzo_id: nzo_id.to_string(),
+            name: rec.name,
+            record_removed: removed,
+            files_requested: del_files,
+            files_deleted,
+            target_path,
+            file_error,
+        })
+    }
+
+    /// Test an NNTP provider configuration without mutating saved configuration.
+    pub async fn test_server_connection(&self, candidate: &ServerConfig) -> ServerTestResult {
+        let cfg = self.config_snapshot();
+        let started = Instant::now();
+        let timeout = Duration::from_secs(candidate.timeout_secs.clamp(2, 15));
+        let mut test_cfg = candidate.clone();
+        test_cfg.timeout_secs = timeout.as_secs();
+        match tokio::time::timeout(timeout + Duration::from_secs(1), NntpConnection::connect(&test_cfg, &cfg.proxy)).await {
+            Ok(Ok(conn)) => {
+                let latency_ms = started.elapsed().as_millis() as u64;
+                conn.quit().await;
+                self.record_log(
+                    1,
+                    "servers",
+                    &format!(
+                        "Connection test succeeded for '{}' ({}:{}) in {} ms",
+                        test_cfg.name, test_cfg.host, test_cfg.port, latency_ms
+                    ),
+                );
+                ServerTestResult {
+                    ok: true,
+                    category: "ok".into(),
+                    message: format!(
+                        "Connected to {}:{} ({}) in {} ms",
+                        test_cfg.host,
+                        test_cfg.port,
+                        if test_cfg.ssl { "TLS" } else { "Plain" },
+                        latency_ms
+                    ),
+                    latency_ms,
+                }
+            }
+            Ok(Err(err)) => {
+                let latency_ms = started.elapsed().as_millis() as u64;
+                let msg = err.to_string();
+                let lower = msg.to_ascii_lowercase();
+                let category = match &err {
+                    NntpError::AuthFailed(_) => "auth_failed",
+                    NntpError::Tls(_) => "tls_error",
+                    NntpError::Timeout => "timeout",
+                    _ if lower.contains("tls")
+                        || lower.contains("certificate")
+                        || lower.contains("handshake")
+                        || lower.contains("cert") =>
+                    {
+                        "tls_error"
+                    }
+                    _ if lower.contains("auth") || lower.contains("481") || lower.contains("482") => {
+                        "auth_failed"
+                    }
+                    _ if lower.contains("timed out") || lower.contains("timeout") => "timeout",
+                    _ => "connect_error",
+                };
+                self.record_log(
+                    0,
+                    "servers",
+                    &format!(
+                        "Connection test failed for '{}' ({}): {}",
+                        test_cfg.name, category, msg
+                    ),
+                );
+                ServerTestResult {
+                    ok: false,
+                    category: category.into(),
+                    message: msg,
+                    latency_ms,
+                }
+            }
+            Err(_) => {
+                let latency_ms = started.elapsed().as_millis() as u64;
+                ServerTestResult {
+                    ok: false,
+                    category: "timeout".into(),
+                    message: format!(
+                        "Connection to {}:{} timed out after {}s",
+                        test_cfg.host,
+                        test_cfg.port,
+                        timeout.as_secs()
+                    ),
+                    latency_ms,
+                }
+            }
+        }
+    }
+
+    pub fn log_level(&self) -> u8 {
+        self.log_level.load(Ordering::Relaxed)
+    }
+
+    pub fn set_log_level(&self, level: u8) {
+        let clamped = level.min(2);
+        self.log_level.store(clamped, Ordering::Relaxed);
+        self.record_log(
+            1,
+            "logging",
+            &format!("Runtime log level changed to {}", log_level_name(clamped)),
+        );
+    }
+
+    pub fn record_log(&self, level: u8, component: &str, message: &str) {
+        if level > self.log_level.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut logs = self.recent_logs.lock();
+        if logs.len() >= 500 {
+            logs.pop_front();
+        }
+        logs.push_back(RuntimeLogEntry {
+            time: Timestamp::now().as_second(),
+            level,
+            level_name: log_level_name(level).to_string(),
+            component: component.to_string(),
+            message: redact_url_secrets_in_log(message),
+        });
+    }
+
+    pub fn recent_logs(&self, min_level: u8, limit: usize) -> Vec<RuntimeLogEntry> {
+        let logs = self.recent_logs.lock();
+        let max_items = limit.clamp(1, 500);
+        logs.iter()
+            .rev()
+            .filter(|e| e.level <= min_level)
+            .take(max_items)
+            .cloned()
+            .collect()
+    }
+
+    /// List orphan folders inside `download_dir` that do not correspond to any active job.
+    pub fn list_orphans(&self) -> Result<Vec<OrphanFolderInfo>> {
+        let cfg = self.config_snapshot();
+        let active_jobs = self.store.list_active_jobs()?;
+        let active_dirs: HashSet<PathBuf> = active_jobs
+            .iter()
+            .map(|j| j.work_dir.clone())
+            .collect();
+        let mut out = Vec::new();
+        if !cfg.download_dir.exists() {
+            return Ok(out);
+        }
+        for entry in std::fs::read_dir(&cfg.download_dir)?.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("_UNPACK_") || name.starts_with('.') {
+                continue;
+            }
+            if active_dirs.contains(&path) {
+                continue;
+            }
+            let mut size_bytes = 0u64;
+            let mut file_count = 0usize;
+            let mut has_nzb = false;
+            if let Ok(rd) = std::fs::read_dir(&path) {
+                for sub in rd.flatten() {
+                    let sp = sub.path();
+                    if sp.is_file() {
+                        file_count += 1;
+                        size_bytes = size_bytes.saturating_add(
+                            sub.metadata().map(|m| m.len()).unwrap_or(0),
+                        );
+                        let fname = sub.file_name().to_string_lossy().to_ascii_lowercase();
+                        if fname.ends_with(".nzb") {
+                            has_nzb = true;
+                        }
+                    }
+                }
+            }
+            out.push(OrphanFolderInfo {
+                folder: name,
+                path: path.to_string_lossy().into_owned(),
+                size_bytes,
+                file_count,
+                has_nzb,
+            });
+        }
+        out.sort_by(|a, b| a.folder.cmp(&b.folder));
+        Ok(out)
+    }
+
+    /// Execute an explicit user action (`"delete"` or `"add"`) on a named orphan folder in `download_dir`.
+    pub async fn handle_orphan(&self, folder: &str, action: &str) -> Result<OrphanActionResult> {
+        let cleaned = folder.trim();
+        if cleaned.is_empty()
+            || cleaned.contains('/')
+            || cleaned.contains('\\')
+            || cleaned == "."
+            || cleaned == ".."
+        {
+            return Ok(OrphanActionResult {
+                folder: folder.to_string(),
+                action: action.to_string(),
+                ok: false,
+                nzo_id: None,
+                message: "Invalid orphan folder name".into(),
+            });
+        }
+        let cfg = self.config_snapshot();
+        let target = cfg.download_dir.join(cleaned);
+        if !target.exists() || !target.is_dir() {
+            return Ok(OrphanActionResult {
+                folder: cleaned.to_string(),
+                action: action.to_string(),
+                ok: false,
+                nzo_id: None,
+                message: "Orphan folder does not exist".into(),
+            });
+        }
+        let active_jobs = self.store.list_active_jobs()?;
+        if active_jobs.iter().any(|j| j.work_dir == target) {
+            return Ok(OrphanActionResult {
+                folder: cleaned.to_string(),
+                action: action.to_string(),
+                ok: false,
+                nzo_id: None,
+                message: "Folder belongs to an active queue job".into(),
+            });
+        }
+        assert_within_allowed_roots(&target, &cfg.effective_root_dirs())?;
+
+        match action {
+            "delete" => {
+                std::fs::remove_dir_all(&target)?;
+                self.record_log(1, "orphans", &format!("Deleted orphan folder '{cleaned}'"));
+                Ok(OrphanActionResult {
+                    folder: cleaned.to_string(),
+                    action: "delete".into(),
+                    ok: true,
+                    nzo_id: None,
+                    message: format!("Deleted orphan folder '{cleaned}'"),
+                })
+            }
+            "add" => {
+                let mut found_nzb = None;
+                for sub in std::fs::read_dir(&target)?.flatten() {
+                    let sp = sub.path();
+                    if sp.is_file()
+                        && sp
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("nzb"))
+                    {
+                        found_nzb = Some(sp);
+                        break;
+                    }
+                }
+                let Some(nzb_path) = found_nzb else {
+                    return Ok(OrphanActionResult {
+                        folder: cleaned.to_string(),
+                        action: "add".into(),
+                        ok: false,
+                        nzo_id: None,
+                        message: "No .nzb file found inside orphan folder".into(),
+                    });
+                };
+                let bytes = std::fs::read(&nzb_path)?;
+                let fname = nzb_path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| format!("{cleaned}.nzb"));
+                let opts = AddJobOptions {
+                    name: Some(cleaned.to_string()),
+                    source_kind: "orphan".into(),
+                    source_origin: nzb_path.to_string_lossy().into_owned(),
+                    original_filename: Some(fname.clone()),
+                    ..Default::default()
+                };
+                let outcome = self.add_nzb_bytes(&fname, &bytes, opts).await?;
+                if outcome.accepted {
+                    let first_id = outcome.nzo_ids.first().cloned();
+                    self.record_log(
+                        1,
+                        "orphans",
+                        &format!("Re-added orphan folder '{cleaned}' as {:?}", first_id),
+                    );
+                    Ok(OrphanActionResult {
+                        folder: cleaned.to_string(),
+                        action: "add".into(),
+                        ok: true,
+                        nzo_id: first_id,
+                        message: format!("Re-queued orphan folder '{cleaned}'"),
+                    })
+                } else {
+                    Ok(OrphanActionResult {
+                        folder: cleaned.to_string(),
+                        action: "add".into(),
+                        ok: false,
+                        nzo_id: None,
+                        message: outcome
+                            .rejected_reason
+                            .unwrap_or_else(|| "Rejected while re-adding orphan NZB".into()),
+                    })
+                }
+            }
+            _ => Ok(OrphanActionResult {
+                folder: cleaned.to_string(),
+                action: action.to_string(),
+                ok: false,
+                nzo_id: None,
+                message: format!("Unsupported orphan action '{action}'"),
+            }),
+        }
+    }
+
+    /// Explicitly run a bounded sequential write+read benchmark (8 MiB) on `download` or `complete` directory.
+    pub fn benchmark_directory(&self, target: &str) -> Result<DirBenchmarkResult> {
+        let cfg = self.config_snapshot();
+        let (canonical_target, dir) = match target {
+            "complete" => ("complete", cfg.complete_dir.clone()),
+            _ => ("download", cfg.download_dir.clone()),
+        };
+        std::fs::create_dir_all(&dir)?;
+        let sample_bytes = 8 * 1024 * 1024usize;
+        let tmp_path = dir.join(format!(
+            ".nzbrush_bench_{}_{}.tmp",
+            std::process::id(),
+            Timestamp::now().as_millisecond()
+        ));
+        let buf = vec![0xA5u8; 256 * 1024];
+        let write_start = Instant::now();
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp_path)?;
+            let mut remaining = sample_bytes;
+            while remaining > 0 {
+                let n = remaining.min(buf.len());
+                f.write_all(&buf[..n])?;
+                remaining -= n;
+            }
+            f.sync_all()?;
+        }
+        let write_secs = write_start.elapsed().as_secs_f64().max(0.0001);
+
+        let read_start = Instant::now();
+        {
+            use std::io::Read;
+            let mut f = std::fs::File::open(&tmp_path)?;
+            let mut rbuf = vec![0u8; 256 * 1024];
+            let mut total_read = 0usize;
+            loop {
+                let n = f.read(&mut rbuf)?;
+                if n == 0 {
+                    break;
+                }
+                total_read += n;
+            }
+            std::hint::black_box(total_read);
+        }
+        let read_secs = read_start.elapsed().as_secs_f64().max(0.0001);
+        let _ = std::fs::remove_file(&tmp_path);
+
+        let mb = sample_bytes as f64 / (1024.0 * 1024.0);
+        let res = DirBenchmarkResult {
+            target: canonical_target.to_string(),
+            path: dir.to_string_lossy().into_owned(),
+            write_mb_s: ((mb / write_secs) * 10.0).round() / 10.0,
+            read_mb_s: ((mb / read_secs) * 10.0).round() / 10.0,
+            sample_bytes,
+            measured_at: Timestamp::now().as_second(),
+        };
+        if canonical_target == "complete" {
+            *self.complete_dir_bench.lock() = Some(res.clone());
+        } else {
+            *self.download_dir_bench.lock() = Some(res.clone());
+        }
+        self.record_log(
+            1,
+            "diagnostics",
+            &format!(
+                "Directory benchmark ({canonical_target}): write {:.1} MiB/s, read {:.1} MiB/s",
+                res.write_mb_s, res.read_mb_s
+            ),
+        );
+        Ok(res)
+    }
+
+    pub fn last_benchmarks(&self) -> (Option<DirBenchmarkResult>, Option<DirBenchmarkResult>) {
+        (
+            self.download_dir_bench.lock().clone(),
+            self.complete_dir_bench.lock().clone(),
+        )
+    }
+
+    /// Preview RSS rule evaluation against live fetched feed items without enqueueing anything.
+    pub async fn preview_rss_feed(&self, feed: &RssFeedConfig) -> Result<RssPreviewReport> {
+        let cfg = self.config_snapshot();
+        let (entries, url_errors) = fetch_rss_feed_detailed(&cfg, feed).await;
+        let existing = self.store.list_rss_items(&feed.name)?;
+        let is_first_poll = existing.is_empty();
+        let existing_by_guid: HashMap<String, String> = existing
+            .iter()
+            .map(|i| (i.guid.clone(), i.status.clone()))
+            .collect();
+        let existing_by_url: HashMap<String, String> = existing
+            .iter()
+            .map(|i| (i.url.clone(), i.status.clone()))
+            .collect();
+        let now = Timestamp::now().as_second();
+
+        let mut items = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let prev_status = existing_by_guid
+                .get(&entry.guid)
+                .or_else(|| existing_by_url.get(&entry.url))
+                .cloned();
+            let eval = if feed.is_cart && feed.filters.is_empty() {
+                crate::rss::RssEvalOutcome {
+                    accepted: true,
+                    matched_rule_index: None,
+                    category: None,
+                    pp: None,
+                    script: None,
+                    priority: None,
+                    warnings: Vec::new(),
+                }
+            } else {
+                evaluate_rss_rules(&entry, &feed.filters, now)
+            };
+            let decision = if prev_status.as_deref() == Some("downloaded") && !feed.allow_duplicates {
+                "downloaded"
+            } else if prev_status.is_some() && !feed.allow_duplicates {
+                "seen"
+            } else if is_first_poll && !feed.is_cart {
+                if eval.accepted {
+                    "initial_skip_matched"
+                } else {
+                    "initial_skip_rejected"
+                }
+            } else if eval.accepted {
+                "matched"
+            } else {
+                "rejected"
+            };
+            items.push(RssPreviewItem {
+                guid: entry.guid,
+                title: entry.title,
+                size_bytes: entry.size_bytes,
+                category: entry.category,
+                pub_date: entry.pub_date,
+                decision: decision.to_string(),
+                matched_rule_index: eval.matched_rule_index,
+                effective_category: eval.category.or_else(|| feed.category.clone()),
+                effective_priority: eval
+                    .priority
+                    .or(feed.priority)
+                    .map(|p| p.label().to_string()),
+                effective_pp: eval.pp.or(feed.pp).map(|p| p.as_i32()),
+                effective_script: eval.script.or_else(|| feed.script.clone()),
+                warnings: eval.warnings,
+            });
+        }
+
+        Ok(RssPreviewReport {
+            feed_name: feed.name.clone(),
+            is_first_poll,
+            items,
+            url_errors,
+        })
+    }
+
+    /// Poll a single named RSS feed (optionally forcing download of matched items).
+    pub async fn poll_single_rss_feed(
+        &self,
+        feed_name: &str,
+        force_download: bool,
+    ) -> Result<RssPollReport> {
+        let cfg = self.config_snapshot();
+        let Some(feed) = cfg
+            .rss_feeds
+            .iter()
+            .find(|f| f.name.eq_ignore_ascii_case(feed_name))
+            .cloned()
+        else {
+            return Err(NzbError::Config(format!("RSS feed '{feed_name}' not found")));
+        };
+        self.poll_rss_feeds_list(&cfg, &[feed], force_download).await
+    }
+
+    /// Clear stored downloaded/seen markers for an RSS feed so entries can be re-evaluated.
+    pub fn clear_rss_feed_history(&self, feed_name: &str) -> Result<usize> {
+        let prev = self.store.list_rss_items(feed_name)?.len();
+        self.store.clear_rss_items(feed_name)?;
+        self.record_log(
+            1,
+            "rss",
+            &format!("Cleared {prev} stored RSS item marker(s) for feed '{feed_name}'"),
+        );
+        Ok(prev)
+    }
+
+    /// Dispatch a test notification against a saved or draft channel without mutating config.
+    pub async fn test_notification(
+        &self,
+        channel: &NotificationChannel,
+    ) -> NotificationDeliveryRecord {
+        let mut cfg = self.config_snapshot();
+        let mut test_ch = channel.clone();
+        test_ch.enabled = true;
+        test_ch.events = Vec::new();
+        test_ch.categories = Vec::new();
+        cfg.notifications = vec![test_ch];
+        let before = self.notifier.records().len();
+        self.notifier
+            .dispatch(
+                &cfg,
+                NotifyEvent::Other,
+                "NZBrush Test Notification",
+                &format!("Test message for channel '{}'", channel.name),
+                None,
+                None,
+            )
+            .await;
+        let records = self.notifier.records();
+        records.get(before).cloned().unwrap_or(NotificationDeliveryRecord {
+            event: NotifyEvent::Other,
+            channel: channel.name.clone(),
+            category: "*".into(),
+            nzo_id: None,
+            title: "NZBrush Test Notification".into(),
+            message: "Test notification completed".into(),
+            success: false,
+            error: Some("No delivery record produced".into()),
+            timestamp: Timestamp::now().as_second(),
+        })
+    }
+
+    /// Explain effective proxy routing for HTTP subsystems and NNTP using real routing logic.
+    pub fn explain_proxy_routes(
+        &self,
+        target_url: &str,
+        nntp_host: &str,
+        nntp_port: u16,
+    ) -> serde_json::Value {
+        let cfg = self.config_snapshot();
+        let http_route = explain_http_proxy_route(&cfg.proxy, target_url);
+        let nntp_bypassed = !nntp_host.is_empty() && is_no_proxy(nntp_host, &cfg.proxy.no_proxy);
+        let nntp_route = if nntp_bypassed {
+            serde_json::json!({
+                "target": format!("{nntp_host}:{nntp_port}"),
+                "mode": "direct",
+                "proxy_url": serde_json::Value::Null,
+                "bypassed": true,
+                "reason": "Matched configured no_proxy bypass rule"
+            })
+        } else if let Some(socks) = cfg.proxy.socks5_url.as_deref().filter(|s| !s.trim().is_empty()) {
+            serde_json::json!({
+                "target": format!("{nntp_host}:{nntp_port}"),
+                "mode": "socks5",
+                "proxy_url": redact_url_secrets(socks),
+                "bypassed": false,
+                "reason": "Explicit SOCKS5 proxy (remote DNS)"
+            })
+        } else if cfg.proxy.nntp_over_http_connect {
+            let hp = cfg
+                .proxy
+                .https_proxy
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| cfg.proxy.http_proxy.as_deref().filter(|s| !s.trim().is_empty()));
+            if let Some(pu) = hp {
+                serde_json::json!({
+                    "target": format!("{nntp_host}:{nntp_port}"),
+                    "mode": "http_connect",
+                    "proxy_url": redact_url_secrets(pu),
+                    "bypassed": false,
+                    "reason": "nntp_over_http_connect enabled via HTTP/HTTPS proxy"
+                })
+            } else {
+                serde_json::json!({
+                    "target": format!("{nntp_host}:{nntp_port}"),
+                    "mode": "direct",
+                    "proxy_url": serde_json::Value::Null,
+                    "bypassed": false,
+                    "reason": "nntp_over_http_connect enabled but no HTTP/HTTPS proxy URL configured"
+                })
+            }
+        } else {
+            serde_json::json!({
+                "target": format!("{nntp_host}:{nntp_port}"),
+                "mode": "direct",
+                "proxy_url": serde_json::Value::Null,
+                "bypassed": false,
+                "reason": "Direct NNTP TCP/TLS (SOCKS5 unset and nntp_over_http_connect disabled)"
+            })
+        };
+
+        serde_json::json!({
+            "saved_rules": {
+                "socks5_url": cfg.proxy.socks5_url.as_deref().map(redact_url_secrets),
+                "http_proxy": cfg.proxy.http_proxy.as_deref().map(redact_url_secrets),
+                "https_proxy": cfg.proxy.https_proxy.as_deref().map(redact_url_secrets),
+                "no_proxy": cfg.proxy.no_proxy,
+                "nntp_over_http_connect": cfg.proxy.nntp_over_http_connect,
+            },
+            "routes": {
+                "nntp": nntp_route,
+                "nzb_fetch": http_route,
+                "rss": http_route,
+                "indexers": http_route,
+            }
+        })
+    }
+
+    /// Test an indexer configuration without mutating saved config.
+    pub async fn test_indexer_config(&self, idx: &IndexerConfig) -> std::result::Result<(usize, u64), String> {
+        let cfg = self.config_snapshot();
+        test_indexer(&cfg, idx).await
+    }
+
+    pub fn upsert_sorting_rule(&self, rule: SortingRule) {
+        self.update_config(|cfg| {
+            if let Some(existing) = cfg
+                .sorting
+                .iter_mut()
+                .find(|r| r.name.eq_ignore_ascii_case(&rule.name))
+            {
+                *existing = rule;
+            } else {
+                cfg.sorting.push(rule);
+            }
+        });
+    }
+
+    pub fn remove_sorting_rule(&self, name: &str) -> bool {
+        let mut removed = false;
+        self.update_config(|cfg| {
+            let before = cfg.sorting.len();
+            cfg.sorting.retain(|r| !r.name.eq_ignore_ascii_case(name));
+            removed = cfg.sorting.len() != before;
+        });
+        removed
+    }
+
+    pub fn reorder_sorting_rules(&self, ordered_names: &[String]) {
+        self.update_config(|cfg| {
+            let mut remaining = std::mem::take(&mut cfg.sorting);
+            let mut next = Vec::with_capacity(remaining.len());
+            for name in ordered_names {
+                if let Some(pos) = remaining
+                    .iter()
+                    .position(|r| r.name.eq_ignore_ascii_case(name))
+                {
+                    next.push(remaining.remove(pos));
+                }
+            }
+            next.extend(remaining);
+            cfg.sorting = next;
+        });
+    }
+
+    pub fn upsert_notification(&self, ch: NotificationChannel) {
+        self.update_config(|cfg| {
+            if let Some(existing) = cfg
+                .notifications
+                .iter_mut()
+                .find(|c| c.name.eq_ignore_ascii_case(&ch.name))
+            {
+                *existing = ch;
+            } else {
+                cfg.notifications.push(ch);
+            }
+        });
+    }
+
+    pub fn remove_notification(&self, name: &str) -> bool {
+        let mut removed = false;
+        self.update_config(|cfg| {
+            let before = cfg.notifications.len();
+            cfg.notifications
+                .retain(|c| !c.name.eq_ignore_ascii_case(name));
+            removed = cfg.notifications.len() != before;
+        });
+        removed
+    }
+
+    pub fn upsert_schedule(&self, item: ScheduleItem) {
+        self.update_config(|cfg| {
+            if let Some(existing) = cfg.schedules.iter_mut().find(|s| s.id == item.id) {
+                *existing = item;
+            } else {
+                cfg.schedules.push(item);
+            }
+        });
+    }
+
+    pub fn remove_schedule(&self, id: &str) -> bool {
+        let mut removed = false;
+        self.update_config(|cfg| {
+            let before = cfg.schedules.len();
+            cfg.schedules.retain(|s| s.id != id);
+            removed = cfg.schedules.len() != before;
+        });
+        removed
+    }
+
+    pub fn upsert_rss_feed(&self, feed: RssFeedConfig) {
+        self.update_config(|cfg| {
+            if let Some(existing) = cfg
+                .rss_feeds
+                .iter_mut()
+                .find(|f| f.name.eq_ignore_ascii_case(&feed.name))
+            {
+                *existing = feed;
+            } else {
+                cfg.rss_feeds.push(feed);
+            }
+        });
+    }
+
+    pub fn remove_rss_feed(&self, name: &str) -> bool {
+        let mut removed = false;
+        self.update_config(|cfg| {
+            let before = cfg.rss_feeds.len();
+            cfg.rss_feeds
+                .retain(|f| !f.name.eq_ignore_ascii_case(name));
+            removed = cfg.rss_feeds.len() != before;
+        });
+        removed
+    }
+
+    pub fn upsert_indexer(&self, idx: IndexerConfig) {
+        self.update_config(|cfg| {
+            if let Some(existing) = cfg
+                .indexers
+                .iter_mut()
+                .find(|i| i.name.eq_ignore_ascii_case(&idx.name))
+            {
+                *existing = idx;
+            } else {
+                cfg.indexers.push(idx);
+            }
+        });
+    }
+
+    pub fn remove_indexer(&self, name: &str) -> bool {
+        let mut removed = false;
+        self.update_config(|cfg| {
+            let before = cfg.indexers.len();
+            cfg.indexers
+                .retain(|i| !i.name.eq_ignore_ascii_case(name));
+            removed = cfg.indexers.len() != before;
+        });
+        removed
     }
 
     pub fn delete_job_file(&self, nzo_id: &str, file_index: usize) -> Result<bool> {
@@ -2762,22 +3844,46 @@ impl NzbEngine {
         Ok(report)
     }
 
-    /// Poll all enabled RSS feeds with per-feed failure isolation.
+    /// Poll all enabled RSS feeds with per-feed and per-URL failure isolation.
     pub async fn poll_rss(&self, force_download_initial: bool) -> Result<RssPollReport> {
         let cfg = self.config_snapshot();
+        let enabled: Vec<RssFeedConfig> = cfg
+            .rss_feeds
+            .iter()
+            .filter(|f| f.enabled)
+            .cloned()
+            .collect();
+        self.poll_rss_feeds_list(&cfg, &enabled, force_download_initial)
+            .await
+    }
+
+    async fn poll_rss_feeds_list(
+        &self,
+        cfg: &Config,
+        feeds: &[RssFeedConfig],
+        force_download_initial: bool,
+    ) -> Result<RssPollReport> {
         let mut report = RssPollReport::default();
         let now = Timestamp::now().as_second();
 
-        for feed in cfg.rss_feeds.iter().filter(|f| f.enabled) {
+        for feed in feeds {
             report.feeds_polled += 1;
-            let entries = match fetch_rss_feed(&cfg, feed).await {
-                Ok(e) => e,
-                Err(err) => {
-                    // Single RSS URL failure MUST NOT stop remaining feeds
-                    report.feeds_failed.push((feed.name.clone(), err.to_string()));
-                    continue;
-                }
-            };
+            let (entries, url_errors) = fetch_rss_feed_detailed(cfg, feed).await;
+            for (bad_url, err_msg) in &url_errors {
+                report.warnings.push(format!(
+                    "RSS feed '{}' URL '{}' failed: {err_msg}",
+                    feed.name, bad_url
+                ));
+            }
+            if entries.is_empty() && !url_errors.is_empty() {
+                let joined = url_errors
+                    .into_iter()
+                    .map(|(_, e)| e)
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                report.feeds_failed.push((feed.name.clone(), joined));
+                continue;
+            }
 
             let existing = self.store.list_rss_items(&feed.name)?;
             let is_first_poll = existing.is_empty();
@@ -5706,6 +6812,29 @@ impl<'a> Drop for ActiveStreamGuard<'a> {
     fn drop(&mut self) {
         self.streams.lock().retain(|e| e.id != self.id);
     }
+}
+
+fn log_level_name(level: u8) -> &'static str {
+    match level {
+        0 => "WARNING",
+        1 => "INFO",
+        _ => "DEBUG",
+    }
+}
+
+fn redact_url_secrets_in_log(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for (idx, tok) in text.split(' ').enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        if tok.contains("://") {
+            out.push_str(&redact_url_secrets(tok));
+        } else {
+            out.push_str(tok);
+        }
+    }
+    out
 }
 
 #[cfg(test)]

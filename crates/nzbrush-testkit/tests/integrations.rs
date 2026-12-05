@@ -545,6 +545,7 @@ async fn rss_multi_feed_rules_dedup_cart_and_builtin_indexers() {
         RssFeedConfig {
             name: "f1".into(),
             uri: http_srv.url("/rss/f1"),
+            uris: Vec::new(),
             enabled: true,
             category: Some("tv".into()),
             pp: None,
@@ -594,6 +595,7 @@ async fn rss_multi_feed_rules_dedup_cart_and_builtin_indexers() {
         RssFeedConfig {
             name: "f2_cart".into(),
             uri: http_srv.url("/rss/f2"),
+            uris: Vec::new(),
             enabled: true,
             category: Some("movies".into()),
             pp: None,

@@ -432,26 +432,82 @@ fn matches_from_season_episode(title: &str, pattern: &str) -> bool {
     (s, e) >= (min_s, min_e)
 }
 
-/// Fetch one RSS feed over HTTP(S) honoring proxy configuration.
-pub async fn fetch_rss_feed(cfg: &Config, feed: &RssFeedConfig) -> Result<Vec<ParsedRssEntry>> {
-    let client = build_http_client(&cfg.proxy, &feed.uri, 20)?;
+/// Fetch one or more URLs configured on an RSS feed with per-URL failure isolation.
+pub async fn fetch_rss_feed_detailed(
+    cfg: &Config,
+    feed: &RssFeedConfig,
+) -> (Vec<ParsedRssEntry>, Vec<(String, String)>) {
+    let urls = feed.effective_uris();
+    if urls.is_empty() {
+        return (
+            Vec::new(),
+            vec![(String::new(), "No URLs configured for feed".to_string())],
+        );
+    }
+    let mut all_entries = Vec::new();
+    let mut errors = Vec::new();
+    let mut seen_keys = std::collections::HashSet::new();
+
+    for url in urls {
+        let safe_url = nzbrush_core::config::redact_url_secrets(&url);
+        match fetch_single_rss_url(cfg, &feed.name, &url).await {
+            Ok(entries) => {
+                for entry in entries {
+                    let key = if !entry.guid.is_empty() {
+                        entry.guid.clone()
+                    } else {
+                        entry.url.clone()
+                    };
+                    if seen_keys.insert(key) {
+                        all_entries.push(entry);
+                    }
+                }
+            }
+            Err(e) => {
+                errors.push((safe_url, e.to_string()));
+            }
+        }
+    }
+    (all_entries, errors)
+}
+
+async fn fetch_single_rss_url(
+    cfg: &Config,
+    feed_name: &str,
+    url: &str,
+) -> Result<Vec<ParsedRssEntry>> {
+    let client = build_http_client(&cfg.proxy, url, 20)?;
     let resp = client
-        .get(&feed.uri)
+        .get(url)
         .send()
         .await
-        .map_err(|e| NzbError::Storage(format!("RSS fetch '{}' failed: {e}", feed.name)))?;
+        .map_err(|e| NzbError::Storage(format!("RSS fetch '{feed_name}' failed: {e}")))?;
     if !resp.status().is_success() {
         return Err(NzbError::Storage(format!(
-            "RSS feed '{}' returned HTTP {}",
-            feed.name,
+            "RSS feed '{feed_name}' returned HTTP {}",
             resp.status()
         )));
     }
     let text = resp
         .text()
         .await
-        .map_err(|e| NzbError::Storage(format!("RSS read '{}' failed: {e}", feed.name)))?;
+        .map_err(|e| NzbError::Storage(format!("RSS read '{feed_name}' failed: {e}")))?;
     parse_rss_xml(&text)
+}
+
+/// Fetch one RSS feed over HTTP(S) honoring proxy configuration.
+pub async fn fetch_rss_feed(cfg: &Config, feed: &RssFeedConfig) -> Result<Vec<ParsedRssEntry>> {
+    let (entries, errors) = fetch_rss_feed_detailed(cfg, feed).await;
+    if entries.is_empty() && !errors.is_empty() {
+        return Err(NzbError::Storage(
+            errors
+                .into_iter()
+                .map(|(_, e)| e)
+                .collect::<Vec<_>>()
+                .join("; "),
+        ));
+    }
+    Ok(entries)
 }
 
 /// Re-evaluate stored RSS items when filter rules are updated.

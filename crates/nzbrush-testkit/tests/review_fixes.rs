@@ -477,6 +477,7 @@ async fn test_rss_schedule_gating_apprise_and_queue_partial_migration() {
     cfg.rss_feeds.push(RssFeedConfig {
         name: "gated_feed".into(),
         uri: http_srv.url("/rss/gated"),
+        uris: Vec::new(),
         enabled: true,
         is_cart: false,
         category: None,

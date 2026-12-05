@@ -16,6 +16,133 @@ pub struct FetchedNzb {
     pub attempts: usize,
 }
 
+/// Effective HTTP proxy routing decision for diagnostics and UI transparency.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ProxyRouteExplanation {
+    pub target_url: String,
+    pub target_host: String,
+    pub mode: String,
+    pub proxy_url: Option<String>,
+    pub bypassed: bool,
+    pub reason: String,
+}
+
+/// Explain the exact effective HTTP route selected by [`build_http_client`] for `target_url`,
+/// with proxy credentials redacted.
+pub fn explain_http_proxy_route(proxy: &ProxyConfig, target_url: &str) -> ProxyRouteExplanation {
+    let parsed_target = Url::parse(target_url).ok();
+    let target_host = parsed_target
+        .as_ref()
+        .and_then(|u| u.host_str().map(String::from))
+        .unwrap_or_default();
+    let target_port = parsed_target
+        .as_ref()
+        .and_then(|u| u.port_or_known_default());
+
+    let has_explicit_socks = proxy
+        .socks5_url
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    let has_explicit_http = proxy
+        .http_proxy
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    let has_explicit_https = proxy
+        .https_proxy
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    let has_explicit_proxy = has_explicit_socks || has_explicit_http || has_explicit_https;
+
+    let env_no_proxy = if has_explicit_proxy {
+        Vec::new()
+    } else {
+        parse_env_no_proxy()
+    };
+
+    let explicit_bypass = !target_host.is_empty() && is_no_proxy(&target_host, &proxy.no_proxy);
+    let env_bypass = !target_host.is_empty() && is_env_no_proxy(&target_host, target_port, &env_no_proxy);
+
+    if explicit_bypass {
+        return ProxyRouteExplanation {
+            target_url: redact_url_secrets(target_url),
+            target_host,
+            mode: "direct".into(),
+            proxy_url: None,
+            bypassed: true,
+            reason: "Matched configured no_proxy bypass rule".into(),
+        };
+    }
+    if env_bypass {
+        return ProxyRouteExplanation {
+            target_url: redact_url_secrets(target_url),
+            target_host,
+            mode: "direct".into(),
+            proxy_url: None,
+            bypassed: true,
+            reason: "Matched environment NO_PROXY bypass rule".into(),
+        };
+    }
+
+    if has_explicit_proxy {
+        if let Some(ref socks) = proxy.socks5_url {
+            if !socks.trim().is_empty() {
+                let normalized = normalize_socks5_url(socks);
+                return ProxyRouteExplanation {
+                    target_url: redact_url_secrets(target_url),
+                    target_host,
+                    mode: "socks5".into(),
+                    proxy_url: Some(redact_url_secrets(&normalized)),
+                    bypassed: false,
+                    reason: "Explicit SOCKS5 proxy takes precedence over HTTP/HTTPS proxy".into(),
+                };
+            }
+        }
+        let is_https = target_url.starts_with("https://");
+        let selected = if is_https {
+            proxy
+                .https_proxy
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| proxy.http_proxy.as_deref().filter(|s| !s.trim().is_empty()))
+        } else {
+            proxy.http_proxy.as_deref().filter(|s| !s.trim().is_empty())
+        };
+        if let Some(pu) = selected {
+            let normalized = normalize_socks5_url(pu);
+            return ProxyRouteExplanation {
+                target_url: redact_url_secrets(target_url),
+                target_host,
+                mode: if is_https { "https_proxy" } else { "http_proxy" }.into(),
+                proxy_url: Some(redact_url_secrets(&normalized)),
+                bypassed: false,
+                reason: "Explicit configured HTTP/HTTPS proxy".into(),
+            };
+        }
+    } else if let Some(env_proxy) = resolve_env_proxy(target_url) {
+        let normalized = normalize_socks5_url(&env_proxy);
+        return ProxyRouteExplanation {
+            target_url: redact_url_secrets(target_url),
+            target_host,
+            mode: "env_proxy".into(),
+            proxy_url: Some(redact_url_secrets(&normalized)),
+            bypassed: false,
+            reason: "Fallback to environment proxy variable".into(),
+        };
+    }
+
+    ProxyRouteExplanation {
+        target_url: redact_url_secrets(target_url),
+        target_host,
+        mode: "direct".into(),
+        proxy_url: None,
+        bypassed: false,
+        reason: "No proxy configured for this target".into(),
+    }
+}
+
 /// Build a `reqwest::Client` honoring explicit `ProxyConfig` (SOCKS5/HTTP/HTTPS/NO_PROXY)
 /// with NO silent direct fallback when an explicit proxy is configured.
 /// When no explicit proxy is set in `ProxyConfig`, falls back to standard environment variables

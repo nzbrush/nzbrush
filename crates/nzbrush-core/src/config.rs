@@ -330,6 +330,9 @@ pub enum RssFilterAction {
 pub struct RssFeedConfig {
     pub name: String,
     pub uri: String,
+    /// Optional additional URLs for the same RSS feed (multi-URL feed support).
+    #[serde(default)]
+    pub uris: Vec<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default)]
@@ -348,6 +351,24 @@ pub struct RssFeedConfig {
     /// Allow downloading duplicate RSS items.
     #[serde(default)]
     pub allow_duplicates: bool,
+}
+
+impl RssFeedConfig {
+    /// Return all non-empty deduplicated URLs configured on this feed.
+    pub fn effective_uris(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let primary = self.uri.trim();
+        if !primary.is_empty() {
+            out.push(primary.to_string());
+        }
+        for u in &self.uris {
+            let trimmed = u.trim();
+            if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+                out.push(trimmed.to_string());
+            }
+        }
+        out
+    }
 }
 
 /// Built-in indexer configuration.
@@ -629,6 +650,27 @@ pub struct Config {
     pub api_key: String,
     #[serde(default = "default_nzb_key")]
     pub nzb_key: String,
+    /// Optional web login username for cookie-backed UI sessions (empty = API key auth only).
+    #[serde(default)]
+    pub web_username: String,
+    /// Optional web login password (masked in API reads; empty disables web login).
+    #[serde(default)]
+    pub web_password: String,
+    /// Global toggle enabling built-in indexer search.
+    #[serde(default = "default_true")]
+    pub search_enabled: bool,
+    /// Preferred UI language code (e.g. "en", "zh").
+    #[serde(default = "default_language")]
+    pub language: String,
+    /// Preferred UI color scheme ("auto", "dark", "light").
+    #[serde(default = "default_color_scheme")]
+    pub ui_color_scheme: String,
+    /// Default UI auto-refresh interval in seconds (0 = off).
+    #[serde(default = "default_ui_refresh_secs")]
+    pub ui_refresh_secs: u64,
+    /// History retention policy ("all", "keep:<N>", "days:<N>", "archive").
+    #[serde(default = "default_history_retention")]
+    pub history_retention: String,
     #[serde(default)]
     pub config_lock: bool,
     #[serde(default)]
@@ -809,6 +851,13 @@ impl Config {
             url_base: String::new(),
             api_key: default_api_key(),
             nzb_key: default_nzb_key(),
+            web_username: String::new(),
+            web_password: String::new(),
+            search_enabled: true,
+            language: default_language(),
+            ui_color_scheme: default_color_scheme(),
+            ui_refresh_secs: default_ui_refresh_secs(),
+            history_retention: default_history_retention(),
             config_lock: false,
             inet_exposure: InetExposure::FullWeb,
             xff_trusted_hosts: Vec::new(),
@@ -998,4 +1047,16 @@ fn default_par2_mem() -> usize {
 }
 fn default_script_timeout() -> u64 {
     300
+}
+fn default_language() -> String {
+    "en".to_string()
+}
+fn default_color_scheme() -> String {
+    "auto".to_string()
+}
+fn default_ui_refresh_secs() -> u64 {
+    2
+}
+fn default_history_retention() -> String {
+    "all".to_string()
 }

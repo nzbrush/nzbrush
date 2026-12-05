@@ -297,6 +297,7 @@ async fn test_daemon_periodic_rss_and_schedule_loops() {
     cfg.rss_feeds.push(RssFeedConfig {
         name: "auto_feed".into(),
         uri: http_srv.url("/rss/auto"),
+        uris: Vec::new(),
         enabled: true,
         is_cart: false,
         category: Some("tv".into()),

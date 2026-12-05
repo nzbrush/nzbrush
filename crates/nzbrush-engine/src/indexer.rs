@@ -22,7 +22,7 @@ pub struct IndexerSearchResponse {
     pub errors: Vec<(String, String)>,
 }
 
-/// Query all enabled configured indexers with pagination and partial-failure tolerance.
+/// Query all enabled configured indexers concurrently with pagination and partial-failure tolerance.
 pub async fn search_indexers(
     cfg: &Config,
     query: &str,
@@ -31,10 +31,38 @@ pub async fn search_indexers(
     limit: usize,
 ) -> IndexerSearchResponse {
     let mut resp = IndexerSearchResponse::default();
-    let mut seen_urls = std::collections::HashSet::new();
+    if !cfg.search_enabled {
+        return resp;
+    }
 
-    for idx in cfg.indexers.iter().filter(|i| i.enabled) {
-        match query_single_indexer(cfg, idx, query, category, offset, limit).await {
+    let enabled: Vec<IndexerConfig> = cfg.indexers.iter().filter(|i| i.enabled).cloned().collect();
+    if enabled.is_empty() {
+        return resp;
+    }
+
+    let mut join_set = tokio::task::JoinSet::new();
+    for (order_idx, idx) in enabled.into_iter().enumerate() {
+        let cfg_clone = cfg.clone();
+        let q = query.to_string();
+        let cat = category.map(|s| s.to_string());
+        join_set.spawn(async move {
+            let name = idx.name.clone();
+            let result = query_single_indexer(&cfg_clone, &idx, &q, cat.as_deref(), offset, limit).await;
+            (order_idx, name, result)
+        });
+    }
+
+    let mut outcomes = Vec::new();
+    while let Some(joined) = join_set.join_next().await {
+        if let Ok(outcome) = joined {
+            outcomes.push(outcome);
+        }
+    }
+    outcomes.sort_by_key(|(order_idx, _, _)| *order_idx);
+
+    let mut seen_urls = std::collections::HashSet::new();
+    for (_, name, result) in outcomes {
+        match result {
             Ok(items) => {
                 for item in items {
                     if seen_urls.insert(item.download_url.clone()) {
@@ -43,12 +71,19 @@ pub async fn search_indexers(
                 }
             }
             Err(err) => {
-                resp.errors.push((idx.name.clone(), err));
+                resp.errors.push((name, err));
             }
         }
     }
 
     resp
+}
+
+/// Test a single indexer configuration without modifying saved config.
+pub async fn test_indexer(cfg: &Config, idx: &IndexerConfig) -> Result<(usize, u64), String> {
+    let started = std::time::Instant::now();
+    let items = query_single_indexer(cfg, idx, "test", None, 0, 5).await?;
+    Ok((items.len(), started.elapsed().as_millis() as u64))
 }
 
 async fn query_single_indexer(
