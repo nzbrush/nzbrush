@@ -445,7 +445,8 @@ impl NzbEngine {
             .lock()
             .retain(|(id, _), _| id != nzo_id);
         self.clean_par2_cache.lock().remove(nzo_id);
-        self.paused_direct_unpack_cache.lock().remove(nzo_id);
+        let dropped_du = self.paused_direct_unpack_cache.lock().remove(nzo_id);
+        drop(dropped_du);
         let _ = self.store.clear_clean_restart_state(nzo_id);
     }
 
@@ -465,7 +466,7 @@ impl NzbEngine {
             if !du.is_aborted() && du.is_started() {
                 du.flush_active_files();
                 let unpack_dir = du.unpack_dir().to_path_buf();
-                self.paused_direct_unpack_cache.lock().insert(
+                let replaced = self.paused_direct_unpack_cache.lock().insert(
                     nzo_id.to_string(),
                     PausedDirectUnpackState {
                         unpacker: du,
@@ -475,10 +476,12 @@ impl NzbEngine {
                         unpack_dir,
                     },
                 );
+                drop(replaced);
                 // Re-check after insert so a concurrent shutdown or job delete never leaves a
                 // paused DirectUnpacker behind (avoiding nested mutex acquisition).
                 if self.is_shutdown_requested() || self.cancelled_jobs.lock().contains(nzo_id) {
-                    self.paused_direct_unpack_cache.lock().remove(nzo_id);
+                    let dropped = self.paused_direct_unpack_cache.lock().remove(nzo_id);
+                    drop(dropped);
                 }
             }
         }
@@ -860,7 +863,8 @@ impl NzbEngine {
             .split(',')
             .filter_map(|t| Self::parse_nzf_index(nzo_id, t))
             .collect();
-        self.paused_direct_unpack_cache.lock().remove(nzo_id);
+        let dropped_du = self.paused_direct_unpack_cache.lock().remove(nzo_id);
+        drop(dropped_du);
         self.store.reorder_job_files(nzo_id, &indices, target_pos)
     }
 
@@ -876,7 +880,8 @@ impl NzbEngine {
             .split(',')
             .filter_map(|t| Self::parse_nzf_index(nzo_id, t))
             .collect();
-        self.paused_direct_unpack_cache.lock().remove(nzo_id);
+        let dropped_du = self.paused_direct_unpack_cache.lock().remove(nzo_id);
+        drop(dropped_du);
         self.store
             .move_job_files_direction(nzo_id, &indices, direction, size)
     }
@@ -1438,7 +1443,8 @@ impl NzbEngine {
             .lock()
             .remove(&(nzo_id.to_string(), file_index));
         self.clean_par2_cache.lock().remove(nzo_id);
-        self.paused_direct_unpack_cache.lock().remove(nzo_id);
+        let dropped_du = self.paused_direct_unpack_cache.lock().remove(nzo_id);
+        drop(dropped_du);
         let files = self.store.get_job_files(nzo_id)?;
         if let Some(f) = files.into_iter().find(|f| f.file_index == file_index) {
             self.store.mark_job_file_deleted(nzo_id, file_index)?;
@@ -1577,9 +1583,11 @@ impl NzbEngine {
     /// Persist in-memory clean-resume caches and pending/in-flight pre-publish post-processing
     /// streaming PAR2 state to SQLite during graceful shutdown so restarts avoid full-job disk re-reads.
     fn persist_in_memory_clean_caches(&self) {
-        // Drop any paused in-process DirectUnpacker instances during graceful shutdown so their
-        // `Drop` impl deletes unfinished `_UNPACK_` staging directories before process exit.
-        self.paused_direct_unpack_cache.lock().clear();
+        // Drop any paused in-process DirectUnpacker instances outside the cache lock during
+        // graceful shutdown so their `Drop` impl deletes unfinished `_UNPACK_` staging
+        // directories without blocking other pause/resume lock operations.
+        let paused_du = std::mem::take(&mut *self.paused_direct_unpack_cache.lock());
+        drop(paused_du);
         let paused_files = std::mem::take(&mut *self.clean_resume_cache.lock());
         let mut paused_par2: HashMap<String, Arc<StreamingPar2Verifier>> =
             std::mem::take(&mut *self.clean_par2_cache.lock())
