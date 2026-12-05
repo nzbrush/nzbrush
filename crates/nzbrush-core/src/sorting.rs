@@ -19,6 +19,9 @@ pub struct SortPlan {
 
 /// Minimum payload size (64 KiB) for single-file generic/meaningless filename deobfuscation.
 const SINGLE_FILE_DEOBF_MIN_BYTES: u64 = 64 * 1024;
+/// Minimum payload size (5 MiB) for renaming a single dominant obfuscated/meaningless payload
+/// in a multi-file job.
+const MULTI_FILE_DEOBF_MIN_BYTES: u64 = 5 * 1024 * 1024;
 
 /// Check if a filename looks obfuscated (random hex/alphanumeric gibberish without spaces/dots).
 pub fn is_obfuscated_filename(stem: &str) -> bool {
@@ -230,8 +233,9 @@ pub fn is_meaningless_single_word(stem: &str, job_name: &str) -> bool {
     if is_obfuscated_filename(trimmed_job) {
         return false;
     }
-    // Structured multi-word names (spaces, dots, hyphens, underscores) are meaningful.
-    if stem.contains([' ', '.', '-', '_']) {
+    // Structured multi-word or disambiguated names (spaces, dots, hyphens, underscores, brackets)
+    // are meaningful and must not be overwritten as generic single-word stems.
+    if stem.contains([' ', '.', '-', '_', '(', ')', '[', ']']) {
         return false;
     }
     if parse_media_name(stem).is_some() {
@@ -312,6 +316,92 @@ fn should_deobfuscate_single_file(
         return false;
     }
     is_meaningless_single_word(stem, job_name) && is_sole_payload_file(file_path)
+}
+
+/// Select the single file in `candidates` (if any) that should be renamed to `<job_name>.<ext>`
+/// during final deobfuscation.
+///
+/// Rules:
+/// - Auxiliary files (`.nfo`, `.srt`, files inside `Sample/`/`Extras/`/`Subs/`, sample/proof
+///   stems) and disc-structure releases (`skip_deobfuscate == true`) are never renamed.
+/// - **Single-payload jobs** (`total_payload_files == 1`): the sole payload file is eligible
+///   whether it sits at the job root or inside a non-auxiliary subdirectory (e.g. `Inner/ep.bin`,
+///   `Some.Folder/ep.bin` alongside a top-level `.nfo`), provided its stem is obfuscated or a
+///   meaningless single word of at least `SINGLE_FILE_DEOBF_MIN_BYTES`.
+/// - **Multi-payload jobs** (`total_payload_files > 1`): at most ONE file may be renamed, and
+///   ONLY when there is strictly ONE obfuscated/meaningless payload file in the entire job,
+///   that file is a largest payload (`size == max_payload_size`), carries at least half of all
+///   payload bytes (`size * 2 >= total_payload_bytes`), and is at least
+///   `MULTI_FILE_DEOBF_MIN_BYTES` (5 MiB). Multi-obfuscated releases (e.g. two hex episode files
+///   across `Season 1`/`Season 2`, or multiple generic files) keep their original filenames.
+pub fn select_deobfuscation_target(
+    job_name: &str,
+    candidates: &[(PathBuf, PathBuf)],
+    skip_deobfuscate: bool,
+    cfg: &Config,
+) -> Option<PathBuf> {
+    let candidate_stem = job_name.trim();
+    if !cfg.deobfuscate_final_filenames || skip_deobfuscate || candidate_stem.is_empty() {
+        return None;
+    }
+
+    let mut payload_count = 0usize;
+    let mut total_payload_bytes = 0u64;
+    let mut max_payload_size = 0u64;
+    let mut eligible: Vec<(PathBuf, u64, bool)> = Vec::new();
+
+    for (_, path) in candidates {
+        if !path.is_file() || is_auxiliary_file(path) {
+            continue;
+        }
+        let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        payload_count += 1;
+        total_payload_bytes = total_payload_bytes.saturating_add(size);
+        if size > max_payload_size {
+            max_payload_size = size;
+        }
+
+        let orig_name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let stem = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or(orig_name);
+        let ext = path
+            .extension()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+
+        if !ext.is_empty() && is_archive_or_aux_extension(&ext) {
+            continue;
+        }
+        let is_obf = is_obfuscated_filename(&stem);
+        let is_generic =
+            size >= SINGLE_FILE_DEOBF_MIN_BYTES && is_meaningless_single_word(&stem, job_name);
+        if is_obf || is_generic {
+            eligible.push((path.clone(), size, is_obf));
+        }
+    }
+
+    if payload_count == 0 || eligible.len() != 1 {
+        return None;
+    }
+
+    let (target_path, target_size, _) = eligible.pop().unwrap();
+    if payload_count == 1 {
+        return Some(target_path);
+    }
+
+    if target_size == max_payload_size
+        && target_size >= MULTI_FILE_DEOBF_MIN_BYTES
+        && target_size.saturating_mul(2) >= total_payload_bytes
+    {
+        Some(target_path)
+    } else {
+        None
+    }
 }
 
 /// Detect file extension from magic bytes when missing or obfuscated.
@@ -485,9 +575,9 @@ pub fn plan_file_sort(
 ///   and `!cfg.flat_unpack`.
 /// - When `skip_deobfuscate` is `true` (e.g., DVD/Blu-ray `BDMV`/`VIDEO_TS`/`CERTIFICATE` trees),
 ///   skips deobfuscation completely so disc structure filenames remain intact.
-/// - When `sole_payload_override` is `Some(is_sole)`, uses that job-wide payload count instead of
-///   only inspecting `file_path.parent()`; additionally, sole-file generic-word deobfuscation only
-///   applies to top-level files (files inside nested subdirectories are not renamed to `job_name`).
+/// - When `deobfuscate_override` is `Some(true)`, allows deobfuscating this exact job-selected
+///   file (even inside a non-auxiliary subdirectory); when `Some(false)`, suppresses renaming for
+///   this file; when `None`, falls back to standalone single-directory inspection.
 #[allow(clippy::too_many_arguments)]
 pub fn plan_file_sort_in_root(
     job_name: &str,
@@ -496,7 +586,7 @@ pub fn plan_file_sort_in_root(
     file_path: &Path,
     file_size: u64,
     skip_deobfuscate: bool,
-    sole_payload_override: Option<bool>,
+    deobfuscate_override: Option<bool>,
     cfg: &Config,
 ) -> SortPlan {
     let orig_name = file_path
@@ -545,25 +635,29 @@ pub fn plan_file_sort_in_root(
 
     let mut deobfuscated = false;
     let candidate_stem = job_name.trim();
-    let is_in_nested_subdir = rel_parent_dir.is_some();
-    let allow_single_file_deobf = if is_in_nested_subdir {
-        false
-    } else if let Some(is_sole) = sole_payload_override {
-        is_sole
-            && file_size >= SINGLE_FILE_DEOBF_MIN_BYTES
-            && !is_in_auxiliary_dir(file_path)
-            && !is_auxiliary_stem(&stem)
-            && (ext.is_empty() || !is_archive_or_aux_extension(&ext))
-            && is_meaningless_single_word(&stem, job_name)
-    } else {
-        should_deobfuscate_single_file(job_name, &stem, &ext, file_path, file_size)
+    let should_rename_file = match deobfuscate_override {
+        Some(true) => {
+            !is_in_auxiliary_dir(file_path)
+                && !is_auxiliary_stem(&stem)
+                && (ext.is_empty() || !is_archive_or_aux_extension(&ext))
+                && (is_obfuscated_filename(&stem)
+                    || (file_size >= SINGLE_FILE_DEOBF_MIN_BYTES
+                        && is_meaningless_single_word(&stem, job_name)))
+        }
+        Some(false) => false,
+        None => {
+            let is_in_nested_subdir = rel_parent_dir.is_some();
+            let allow_single_file_deobf = !is_in_nested_subdir
+                && should_deobfuscate_single_file(job_name, &stem, &ext, file_path, file_size);
+            !is_in_auxiliary_dir(file_path)
+                && (is_obfuscated_filename(&stem) || allow_single_file_deobf)
+        }
     };
 
     if cfg.deobfuscate_final_filenames
         && !skip_deobfuscate
         && !candidate_stem.is_empty()
-        && !is_in_auxiliary_dir(file_path)
-        && (is_obfuscated_filename(&stem) || allow_single_file_deobf)
+        && should_rename_file
     {
         let candidate_name = if ext.is_empty() {
             candidate_stem.to_string()

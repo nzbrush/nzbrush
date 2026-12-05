@@ -20,7 +20,8 @@ use nzbrush_core::par2::{
 use nzbrush_core::rar_recovery::{attempt_rar_recovery, is_rar_rev_file, RarRecoveryReport};
 use nzbrush_core::sorting::{
     assert_within_allowed_roots, collect_files_recursive, contains_disc_structure,
-    is_payload_file, plan_file_sort_in_root, run_cleanup_and_checks, unwrap_single_wrapper_dir,
+    plan_file_sort_in_root, run_cleanup_and_checks, select_deobfuscation_target,
+    unwrap_single_wrapper_dir,
 };
 use nzbrush_core::state::{JobRecord, JobStatus, ScriptLogRecord, StageLogEntry, StateStore};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -1181,18 +1182,14 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
         unwrap_single_wrapper_dir(&mut candidate_files);
     }
 
-    // Detect DVD/Blu-ray disc trees (`BDMV`, `VIDEO_TS`, `CERTIFICATE`, etc.) and total
-    // job-wide payload count so deobfuscation never renames disc files or files inside
-    // multi-file / nested-subdirectory releases.
+    // Detect DVD/Blu-ray disc trees (`BDMV`, `VIDEO_TS`, `CERTIFICATE`, etc.) and pick at most
+    // one job-level deobfuscation target so disc trees and multi-file obfuscated packs stay intact
+    // while single-payload releases (even inside subdirectories) are cleanly renamed.
     let skip_deobfuscate = (extracted_any
         && unpack_staging.exists()
         && contains_disc_structure(&unpack_staging))
         || contains_disc_structure(&job.work_dir);
-    let total_payload_files = candidate_files
-        .iter()
-        .filter(|(_, p)| p.is_file() && is_payload_file(p))
-        .count();
-    let is_sole_job_payload = total_payload_files == 1;
+    let deobf_target = select_deobfuscation_target(&job.name, &candidate_files, skip_deobfuscate, cfg);
 
     // Apply Sorting, Deobfuscation & Magic-byte extension recovery
     let mut staged_files = Vec::new();
@@ -1201,6 +1198,7 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
             continue;
         }
         let fsize = std::fs::metadata(&src).map(|m| m.len()).unwrap_or(0);
+        let allow_deobf = deobf_target.as_deref() == Some(src.as_path());
         let plan = plan_file_sort_in_root(
             &job.name,
             &job.category,
@@ -1208,7 +1206,7 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
             &src,
             fsize,
             skip_deobfuscate,
-            Some(is_sole_job_payload),
+            Some(allow_deobf),
             cfg,
         );
         let rel_out = if broken_output_files.contains(&src) {

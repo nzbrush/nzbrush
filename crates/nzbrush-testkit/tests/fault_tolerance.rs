@@ -1778,7 +1778,7 @@ async fn test_archive_extraction_collision_preserves_all_files_end_to_end() {
             } => {
                 assert_eq!(final_files.len(), 4, "must retain all 4 RAR files without overwriting");
                 assert_eq!(std::fs::read(final_dir.join("info.bin")).unwrap(), info_a);
-                assert_eq!(std::fs::read(final_dir.join("info_1.bin")).unwrap(), info_b);
+                assert_eq!(std::fs::read(final_dir.join("info(1).bin")).unwrap(), info_b);
                 assert_eq!(std::fs::read(final_dir.join("a_only.bin")).unwrap(), a_only);
                 assert_eq!(std::fs::read(final_dir.join("b_only.bin")).unwrap(), b_only);
             }
@@ -1837,7 +1837,8 @@ async fn test_archive_extraction_collision_preserves_all_files_end_to_end() {
             } => {
                 assert_eq!(final_files.len(), 2, "{tag}: must preserve both colliding ep.bin files");
                 assert_eq!(std::fs::read(final_dir.join("ep.bin")).unwrap(), info_a);
-                assert_eq!(std::fs::read(final_dir.join("ep_1.bin")).unwrap(), info_b);
+                let second_name = if use_rar { "ep(1).bin" } else { "ep_1.bin" };
+                assert_eq!(std::fs::read(final_dir.join(second_name)).unwrap(), info_b);
             }
             other => panic!("expected Completed for {tag}, got {other:?}"),
         }
@@ -2042,7 +2043,8 @@ async fn test_single_top_level_wrapper_dir_unwrapping_end_to_end() {
         }
     }
 
-    // (e) `wrap2`: `Outer/Inner/ep.bin` -> unwraps ONLY outer `Outer`, keeps `Inner/`
+    // (e) `wrap2`: `Outer/Inner/ep.bin` -> unwraps ONLY outer `Outer`,
+    //     keeps `Inner/`, and deobfuscates sole job payload to `Inner/wrap2.bin`
     {
         let (cfg, store, mut job) = make_test_env(&tmp.path().join("wrap2"), "wrap2", false);
         let payload = vec![0x83u8; 70 * 1024];
@@ -2075,12 +2077,174 @@ async fn test_single_top_level_wrapper_dir_unwrapping_end_to_end() {
             } => {
                 assert_eq!(final_files.len(), 1);
                 assert_eq!(
-                    std::fs::read(final_dir.join("Inner/ep.bin")).unwrap(),
+                    std::fs::read(final_dir.join("Inner/wrap2.bin")).unwrap(),
                     payload
                 );
                 assert!(!final_dir.join("Outer").exists());
             }
             other => panic!("expected Completed for wrap2, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_deobfuscation_rules_across_subdirs_and_multi_file_jobs() {
+    let tmp = tempdir().unwrap();
+
+    // (a) `obfmulti` (both flat=false and flat=true): two hex-obfuscated files in `Season 1/` and
+    //     `Season 2/` MUST BOTH keep their original hex filenames.
+    let hex_a = "0123456789abcdef0123456789abcdef.bin";
+    let hex_b = "fedcba9876543210fedcba9876543210.bin";
+    let body_a = vec![0xA1u8; 128 * 1024];
+    let body_b = vec![0xB2u8; 128 * 1024];
+    for flat in [false, true] {
+        let tag = if flat { "obfmulti_flat" } else { "obfmulti" };
+        let (mut cfg, store, mut job) = make_test_env(&tmp.path().join(tag), "obfmulti", false);
+        cfg.flat_unpack = flat;
+        let zbytes = stored_zip_entries(&[
+            (&format!("Season 1/{hex_a}"), body_a.as_slice()),
+            (&format!("Season 2/{hex_b}"), body_b.as_slice()),
+        ]);
+        std::fs::write(job.work_dir.join("obfmulti.zip"), &zbytes).unwrap();
+
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            100,
+            zbytes.len() as u64,
+            None,
+            None,
+            None,
+            &NoopFetcher,
+            &FaultInjector::default(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+        match res {
+            PostProcResult::Completed {
+                final_dir,
+                final_files,
+                ..
+            } => {
+                assert_eq!(final_files.len(), 2);
+                let (pa, pb) = if flat {
+                    (final_dir.join(hex_a), final_dir.join(hex_b))
+                } else {
+                    (
+                        final_dir.join("Season 1").join(hex_a),
+                        final_dir.join("Season 2").join(hex_b),
+                    )
+                };
+                assert_eq!(std::fs::read(&pa).unwrap(), body_a);
+                assert_eq!(std::fs::read(&pb).unwrap(), body_b);
+            }
+            other => panic!("expected Completed for {tag}, got {other:?}"),
+        }
+    }
+
+    // (b) `wrapnfo`: `Some.Folder/ep.bin` inside ZIP + top-level `rel.nfo` -> wrapper kept,
+    //     sole payload inside subdir renamed to `Some.Folder/wrapnfo.bin`.
+    {
+        let (cfg, store, mut job) = make_test_env(&tmp.path().join("wrapnfo"), "wrapnfo", false);
+        let payload = vec![0x91u8; 80 * 1024];
+        let nfo = b"Release NFO info\n";
+        let zbytes = stored_zip_entries(&[("Some.Folder/ep.bin", payload.as_slice())]);
+        std::fs::write(job.work_dir.join("wrapnfo.zip"), &zbytes).unwrap();
+        std::fs::write(job.work_dir.join("rel.nfo"), nfo).unwrap();
+
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            100,
+            zbytes.len() as u64,
+            None,
+            None,
+            None,
+            &NoopFetcher,
+            &FaultInjector::default(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+        match res {
+            PostProcResult::Completed {
+                final_dir,
+                final_files,
+                ..
+            } => {
+                assert_eq!(final_files.len(), 2);
+                assert_eq!(
+                    std::fs::read(final_dir.join("Some.Folder/wrapnfo.bin")).unwrap(),
+                    payload
+                );
+                assert_eq!(std::fs::read(final_dir.join("rel.nfo")).unwrap(), nfo);
+            }
+            other => panic!("expected Completed for wrapnfo, got {other:?}"),
+        }
+    }
+
+    // (c) `dupmv`: two 5 MiB multi-volume RAR4 sets each containing `info.bin` ->
+    //     extracts `info.bin` and `info(1).bin`, then renames dominant `info.bin` -> `dupmv.bin`
+    //     while preserving `info(1).bin`.
+    {
+        let (cfg, store, mut job) = make_test_env(&tmp.path().join("dupmv"), "dupmv", false);
+        let mv_a = vec![0x31u8; 5 * 1024 * 1024];
+        let mv_b = vec![0x42u8; 5 * 1024 * 1024];
+        create_rar4_volumes_real(
+            &[("info.bin", mv_a.as_slice())],
+            &job.work_dir,
+            &["a.part1.rar".to_string(), "a.part2.rar".to_string()],
+            false,
+            None,
+        )
+        .unwrap();
+        create_rar4_volumes_real(
+            &[("info.bin", mv_b.as_slice())],
+            &job.work_dir,
+            &["b.part1.rar".to_string(), "b.part2.rar".to_string()],
+            false,
+            None,
+        )
+        .unwrap();
+
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            100,
+            (mv_a.len() + mv_b.len()) as u64,
+            None,
+            None,
+            None,
+            &NoopFetcher,
+            &FaultInjector::default(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+        match res {
+            PostProcResult::Completed {
+                final_dir,
+                final_files,
+                ..
+            } => {
+                assert_eq!(final_files.len(), 2);
+                assert_eq!(std::fs::read(final_dir.join("dupmv.bin")).unwrap(), mv_a);
+                assert_eq!(std::fs::read(final_dir.join("info(1).bin")).unwrap(), mv_b);
+            }
+            other => panic!("expected Completed for dupmv, got {other:?}"),
         }
     }
 }
