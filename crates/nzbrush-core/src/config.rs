@@ -726,7 +726,13 @@ pub struct Config {
     pub flat_unpack: bool,
     #[serde(default = "default_true")]
     pub recursive_unpack: bool,
-    /// When true, retain intact and partially-extracted files from corrupt or incomplete archives.
+    /// When true, retain intact and partially-extracted files from corrupt or incomplete archives
+    /// during post-processing (marking only damaged/truncated files with `.broken` and recording
+    /// `Failed` history status with `storage` pointing to the retained output).
+    ///
+    /// Note: applies to post-processing PAR2/archive corruption (including unrepairable PAR2 with
+    /// damaged archives and truncated/corrupt ZIP/RAR/7z/TAR). It does not override download-phase
+    /// failures caused by missing Usenet articles when no PAR2 recovery set is present.
     #[serde(default)]
     pub keep_broken_archives: bool,
     #[serde(default)]
