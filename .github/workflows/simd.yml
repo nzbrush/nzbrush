@@ -2,6 +2,8 @@ name: SIMD correctness
 on: [push, pull_request, workflow_dispatch]
 permissions:
   contents: read
+env:
+  CARGO_TERM_COLOR: always
 jobs:
   codecs:
     strategy:
@@ -18,4 +20,59 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable-${{ matrix.target }} --profile minimal
+      # Log which levels the differential tests below actually cover on this runner
+      # (hosted x86 runners vary between AVX2-only and AVX-512/GFNI parts).
+      - run: cargo +stable-${{ matrix.target }} test --release --locked -p nzbrush-core --lib -- --ignored --nocapture report_detected_caps
       - run: cargo +stable-${{ matrix.target }} test --release --locked -p nzbrush-core -p nzbrush-nntp --lib
+
+  clippy:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --component clippy
+      - run: cargo +stable clippy --locked --workspace --all-targets -- -D warnings
+
+  # `with_caps` only steers the calling thread; this matrix forces each tier process-wide so
+  # threaded kernels (RecVol5 column split, PAR2 repair) and the end-to-end suites run on it.
+  downgrade:
+    strategy:
+      fail-fast: false
+      matrix:
+        simd: [scalar, sse2, ssse3, avx2, "avx512,nogfni"]
+    runs-on: ubuntu-24.04
+    env:
+      NZBRUSH_SIMD: ${{ matrix.simd }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo +stable test --release --locked -p nzbrush-core --lib -- --ignored --nocapture report_detected_caps
+      - run: cargo +stable test --release --locked -p nzbrush-core --lib
+      - run: cargo +stable test --release --locked -p nzbrush-testkit --test fault_tolerance --test prop_fuzz_tests
+
+  # Deterministic AVX-512 / GFNI / VBMI2 coverage under Intel SDE (Sapphire Rapids model).
+  # Set the repository variable SDE_URL to an SDE "lin" tarball accepted under Intel's license.
+  sde:
+    if: ${{ vars.SDE_URL != '' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - name: Fetch SDE
+        env:
+          SDE_URL: ${{ vars.SDE_URL }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/sde"
+          curl -fsSL "$SDE_URL" | tar -xJ -C "$RUNNER_TEMP/sde" --strip-components=1
+          echo "$RUNNER_TEMP/sde" >> "$GITHUB_PATH"
+      - name: Build test binary
+        id: build
+        run: |
+          bin=$(cargo +stable test --release --locked -p nzbrush-core --lib --no-run --message-format=json \
+            | jq -r 'select(.reason=="compiler-artifact" and .profile.test==true and .executable!=null) | .executable' | tail -n1)
+          echo "bin=$bin" >> "$GITHUB_OUTPUT"
+      - run: sde64 -spr -- "${{ steps.build.outputs.bin }}" --ignored --nocapture report_detected_caps
+      - run: sde64 -spr -- "${{ steps.build.outputs.bin }}" --test-threads=4 simd md5 blake2sp gf256 gf65536 gf16_ rows_mul_acc yenc
