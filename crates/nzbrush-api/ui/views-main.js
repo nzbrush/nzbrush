@@ -477,6 +477,7 @@
                 <td data-label="Job">
                   <div class="job-title">${esc(s.filename)}</div>
                   <div class="muted mono">${esc(s.nzo_id)} ${labelsHtml} ${pwBadge}</div>
+                  ${s.fail_message ? `<div class="field-error">${esc(s.fail_message)}</div>` : ""}
                 </td>
                 <td data-label="Stage"><span class="pill ${pillClass}">${esc(stage)}</span></td>
                 <td data-label="Category">${esc(s.cat || "*")}</td>

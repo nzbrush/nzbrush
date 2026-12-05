@@ -16,6 +16,8 @@ pub enum NntpError {
     ArticleNotFound,
     #[error("Authentication failed: {0}")]
     AuthFailed(String),
+    #[error("Connection/IP limit reached: {0}")]
+    ConnectionLimit(String),
     #[error("Server quota or limit exceeded: {0}")]
     QuotaExceeded(String),
     #[error("Service temporarily unavailable: {0}")]
@@ -45,6 +47,12 @@ impl NntpError {
         )
     }
 
+    /// Returns `true` if this error indicates a temporary provider-side concurrent IP or
+    /// connection limit (e.g., `502 max number of simultaneous IP addresses reached: 2`).
+    pub fn is_connection_limit(&self) -> bool {
+        matches!(self, Self::ConnectionLimit(_))
+    }
+
     /// Returns `true` if this error invalidates the current connection (it must be dropped
     /// rather than returned to the idle pool, and any remaining in-flight pipeline slots on
     /// that connection cannot be trusted).
@@ -54,6 +62,7 @@ impl NntpError {
             Self::ConnectionClosed
                 | Self::Timeout
                 | Self::ServiceUnavailable(_)
+                | Self::ConnectionLimit(_)
                 | Self::QuotaExceeded(_)
                 | Self::AuthFailed(_)
                 | Self::Tls(_)
@@ -77,6 +86,31 @@ pub type NntpResult<T> = std::result::Result<T, NntpError>;
 pub struct StatusLine {
     pub code: u16,
     pub message: String,
+}
+
+fn has_connection_limit_keyword(lower: &str) -> bool {
+    let mentions_ip_or_conn = lower.contains("connection")
+        || lower.contains("conn ")
+        || lower.contains("conns")
+        || lower.contains("ip address")
+        || lower.contains("ip addresses")
+        || lower.contains("multiple ip")
+        || lower.contains("different ip")
+        || lower.contains("simultaneous ip")
+        || lower.contains("concurrent ip")
+        || lower.contains("session")
+        || lower.contains("account sharing")
+        || lower.contains("sharing");
+    let mentions_cap = lower.contains("too many")
+        || lower.contains("max")
+        || lower.contains("limit")
+        || lower.contains("exceed")
+        || lower.contains("reached")
+        || lower.contains("simultaneous")
+        || lower.contains("concurrent")
+        || lower.contains("multiple")
+        || lower.contains("sharing");
+    mentions_ip_or_conn && mentions_cap
 }
 
 fn has_quota_keyword(lower: &str) -> bool {
@@ -126,7 +160,9 @@ impl StatusLine {
             481 | 482 => NntpError::AuthFailed(format!("{} {}", self.code, self.message)),
             503 => NntpError::ServiceUnavailable(format!("{} {}", self.code, self.message)),
             502 => {
-                if has_quota_keyword(&lower) {
+                if has_connection_limit_keyword(&lower) {
+                    NntpError::ConnectionLimit(format!("{} {}", self.code, self.message))
+                } else if has_quota_keyword(&lower) {
                     NntpError::QuotaExceeded(format!("{} {}", self.code, self.message))
                 } else if has_auth_keyword(&lower) {
                     NntpError::AuthFailed(format!("{} {}", self.code, self.message))
@@ -135,7 +171,9 @@ impl StatusLine {
                 }
             }
             400 => {
-                if lower.contains("quota") || lower.contains("limit") {
+                if has_connection_limit_keyword(&lower) {
+                    NntpError::ConnectionLimit(format!("{} {}", self.code, self.message))
+                } else if lower.contains("quota") || lower.contains("limit") {
                     NntpError::QuotaExceeded(format!("{} {}", self.code, self.message))
                 } else {
                     NntpError::ConnectionClosed
@@ -146,11 +184,14 @@ impl StatusLine {
     }
 
     /// Classify a non-success NNTP status line returned specifically during `AUTHINFO`
-    /// authentication, where `502` without quota wording indicates an authentication failure.
+    /// authentication, preserving temporary concurrent IP/connection limits and quota errors
+    /// separately from ordinary credential failures.
     pub fn classify_auth_error(&self) -> NntpError {
         if self.code == 502 {
             let lower = self.message.to_ascii_lowercase();
-            if has_quota_keyword(&lower) {
+            if has_connection_limit_keyword(&lower) {
+                NntpError::ConnectionLimit(format!("{} {}", self.code, self.message))
+            } else if has_quota_keyword(&lower) {
                 NntpError::QuotaExceeded(format!("{} {}", self.code, self.message))
             } else {
                 NntpError::AuthFailed(format!("{} {}", self.code, self.message))
@@ -641,7 +682,6 @@ mod tests {
         for msg in [
             b"502 Service temporarily unavailable".as_slice(),
             b"502 Server busy".as_slice(),
-            b"502 Too many connections".as_slice(),
             b"502".as_slice(),
         ] {
             let err = StatusLine::parse(msg).unwrap().classify_error();
@@ -653,6 +693,34 @@ mod tests {
             );
             assert!(err.is_transient_reconnectable());
             assert!(err.breaks_connection());
+        }
+
+        for msg in [
+            b"502 max number of simultaneous IP addresses reached: 2".as_slice(),
+            b"502 Too many connections".as_slice(),
+            b"502 Connection limit reached".as_slice(),
+            b"502 Maximum simultaneous connections exceeded".as_slice(),
+            b"400 Too many connections".as_slice(),
+        ] {
+            let sl = StatusLine::parse(msg).unwrap();
+            let err = sl.classify_error();
+            assert!(
+                matches!(err, NntpError::ConnectionLimit(_)),
+                "expected ConnectionLimit for {:?}, got {:?}",
+                String::from_utf8_lossy(msg),
+                err
+            );
+            assert!(err.is_connection_limit());
+            assert!(err.breaks_connection());
+            assert!(!err.is_transient_reconnectable());
+
+            let auth_err = sl.classify_auth_error();
+            assert!(
+                matches!(auth_err, NntpError::ConnectionLimit(_)),
+                "expected ConnectionLimit during AUTHINFO for {:?}, got {:?}",
+                String::from_utf8_lossy(msg),
+                auth_err
+            );
         }
 
         for msg in [

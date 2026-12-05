@@ -1503,6 +1503,7 @@ dependencies = [
  "proptest",
  "rcgen",
  "reqwest",
+ "rusqlite",
  "rustls",
  "serde_json",
  "sevenz-rust",

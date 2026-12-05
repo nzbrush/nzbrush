@@ -312,7 +312,89 @@ impl StateStore {
             conn: Mutex::new(conn),
         };
         store.init_schema()?;
+        store.reconcile_par2_recovery_flags(None)?;
         Ok(store)
+    }
+
+    /// Re-evaluate persisted `job_files.is_par2` and `job_files.is_par2_recovery` flags using the
+    /// strict shared PAR2 parser without touching `job_segments` (preserving all verified segments).
+    /// When `nzo_id` is `Some`, only that job's files are checked; when `None`, all jobs are checked.
+    pub fn reconcile_par2_recovery_flags(&self, nzo_id: Option<&str>) -> Result<usize> {
+        let conn = self.conn.lock();
+        Self::reconcile_par2_recovery_flags_on_conn(&conn, nzo_id)
+    }
+
+    fn reconcile_par2_recovery_flags_on_conn(
+        conn: &Connection,
+        nzo_id: Option<&str>,
+    ) -> Result<usize> {
+        let mut updates: Vec<(String, i64, i32, i32)> = Vec::new();
+        if let Some(id) = nzo_id {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT nzo_id, file_index, filename, is_par2, is_par2_recovery
+                     FROM job_files WHERE nzo_id = ?1",
+                )
+                .map_err(|e| NzbError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![id], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i32>(3)? != 0,
+                        r.get::<_, i32>(4)? != 0,
+                    ))
+                })
+                .map_err(|e| NzbError::Database(e.to_string()))?;
+            for row in rows {
+                let (row_nzo, fidx, fname, cur_par2, cur_rec) =
+                    row.map_err(|e| NzbError::Database(e.to_string()))?;
+                let exp_par2 = crate::nzb::is_par2_filename(&fname);
+                let exp_rec = crate::nzb::is_par2_recovery_filename(&fname);
+                if exp_par2 != cur_par2 || exp_rec != cur_rec {
+                    updates.push((row_nzo, fidx, exp_par2 as i32, exp_rec as i32));
+                }
+            }
+        } else {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT nzo_id, file_index, filename, is_par2, is_par2_recovery
+                     FROM job_files",
+                )
+                .map_err(|e| NzbError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i32>(3)? != 0,
+                        r.get::<_, i32>(4)? != 0,
+                    ))
+                })
+                .map_err(|e| NzbError::Database(e.to_string()))?;
+            for row in rows {
+                let (row_nzo, fidx, fname, cur_par2, cur_rec) =
+                    row.map_err(|e| NzbError::Database(e.to_string()))?;
+                let exp_par2 = crate::nzb::is_par2_filename(&fname);
+                let exp_rec = crate::nzb::is_par2_recovery_filename(&fname);
+                if exp_par2 != cur_par2 || exp_rec != cur_rec {
+                    updates.push((row_nzo, fidx, exp_par2 as i32, exp_rec as i32));
+                }
+            }
+        }
+
+        let updated = updates.len();
+        for (row_nzo, fidx, exp_par2, exp_rec) in updates {
+            conn.execute(
+                "UPDATE job_files SET is_par2 = ?1, is_par2_recovery = ?2
+                 WHERE nzo_id = ?3 AND file_index = ?4",
+                params![exp_par2, exp_rec, row_nzo, fidx],
+            )
+            .map_err(|e| NzbError::Database(e.to_string()))?;
+        }
+        Ok(updated)
     }
 
     pub fn db_path(&self) -> &Path {
@@ -1658,6 +1740,9 @@ impl StateStore {
             }
         }
 
+        // Reconcile historical PAR2 recovery volume flags while preserving verified segments
+        Self::reconcile_par2_recovery_flags_on_conn(&tx, Some(nzo_id))?;
+
         // Also reset any non-verified segments in existing files back to pending so retry fetches only missing
         tx.execute(
             "UPDATE job_segments SET state = 'pending', attempts = 0
@@ -1693,6 +1778,9 @@ impl StateStore {
         let tx = conn
             .transaction()
             .map_err(|e| NzbError::Database(e.to_string()))?;
+
+        // Reconcile historical PAR2 recovery volume flags while preserving verified segments
+        Self::reconcile_par2_recovery_flags_on_conn(&tx, Some(nzo_id))?;
 
         let reset_count = tx
             .execute(
@@ -2117,6 +2205,7 @@ impl StateStore {
 
     /// Perform Queue Repair: reset interrupted jobs to Queued/Paused, reconcile disk, recover orphans.
     pub fn queue_repair(&self, download_dir: &Path) -> Result<QueueRepairReport> {
+        let _ = self.reconcile_par2_recovery_flags(None)?;
         let mut report = QueueRepairReport::default();
         let active = self.list_active_jobs()?;
 

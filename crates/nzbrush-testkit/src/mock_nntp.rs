@@ -88,6 +88,11 @@ pub struct MockNntpState {
     pub chunk_size: Mutex<Option<usize>>,
     /// Optional required AUTHINFO `(username, password)`.
     pub auth: Mutex<Option<(String, String)>>,
+    /// FIFO queue of raw status lines (e.g. `"502 max number of simultaneous IP addresses reached: 2"`)
+    /// returned on `AUTHINFO PASS` before falling back to `auth_error_always` / normal auth.
+    pub auth_error_queue: Mutex<VecDeque<String>>,
+    /// Persistent raw status line returned on every `AUTHINFO PASS` when set.
+    pub auth_error_always: Mutex<Option<String>>,
     /// If true, reject connections after greeting with 502 quota exceeded.
     pub force_quota_502: AtomicBool,
     /// If true, stall greeting (for timeout testing).
@@ -109,6 +114,8 @@ impl Default for MockNntpState {
             scripts: Mutex::new(HashMap::new()),
             chunk_size: Mutex::new(None),
             auth: Mutex::new(None),
+            auth_error_queue: Mutex::new(VecDeque::new()),
+            auth_error_always: Mutex::new(None),
             force_quota_502: AtomicBool::new(false),
             stall_greeting: AtomicBool::new(false),
             rtt_ms: AtomicUsize::new(0),
@@ -248,6 +255,16 @@ where
                     pending_user = Some(val.to_string());
                     write_chunked(&mut w, b"381 Password required\r\n", &state).await?;
                 } else if sub == "PASS" {
+                    let injected_err = state
+                        .auth_error_queue
+                        .lock()
+                        .pop_front()
+                        .or_else(|| state.auth_error_always.lock().clone());
+                    if let Some(raw_err) = injected_err {
+                        let line = format!("{}\r\n", raw_err.trim_end_matches(['\r', '\n']));
+                        write_chunked(&mut w, line.as_bytes(), &state).await?;
+                        break;
+                    }
                     let expected = state.auth.lock().clone();
                     match expected {
                         Some((eu, ep)) if pending_user.as_deref() == Some(eu.as_str()) && val == ep => {

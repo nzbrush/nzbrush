@@ -2083,6 +2083,7 @@ fn job_to_queue_slot(index: usize, j: &JobRecord, engine: &NzbEngine) -> Value {
         "unpackopts": j.pp_level.as_i32().to_string(),
         "filename": j.name,
         "status": status_label,
+        "fail_message": redact_urls_in_text(&j.fail_message),
         "cat": j.category,
         "priority": j.priority.label(),
         "pp": j.pp_level.as_i32(),

@@ -52,18 +52,113 @@ pub struct NzbFile {
     pub segments: Vec<NzbSegment>,
 }
 
+/// Parsed specification of a PAR2 recovery volume filename.
+///
+/// Supports both standard count syntax (`<base>.vol<start>+<count>.par2`) and
+/// half-open range syntax (`<base>.vol<start>-<end>.par2`, where `end` is exclusive
+/// so `vol31-63` represents `63 - 31 = 32` recovery slices with exponents `31..62`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Par2VolumeSpec {
+    pub base_stem: String,
+    pub start_slice: usize,
+    pub slice_count: usize,
+}
+
+#[inline]
+fn is_non_empty_ascii_digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Returns `true` if `filename` ends with `.par2` (ASCII case-insensitive) with a non-empty stem.
+pub fn is_par2_filename(filename: &str) -> bool {
+    let lower = filename.trim().to_ascii_lowercase();
+    lower
+        .strip_suffix(".par2")
+        .is_some_and(|stem| !stem.is_empty())
+}
+
+/// Strictly parse a PAR2 recovery volume filename.
+///
+/// Accepted forms (case-insensitive `.par2` and `.vol`, leading zeros permitted):
+/// - `<base>.vol<start>+<count>.par2` where `count > 0`
+/// - `<base>.vol<start>-<end>.par2` where `end > start` (`slice_count = end - start`)
+///
+/// Rejects ordinary index `.par2` files, empty base stems (e.g. `.vol0+1.par2`),
+/// non-ASCII-digit tokens, zero-length or inverted ranges (`+0`, `10-10`, `10-5`),
+/// mixed/multiple operators, and integer overflow.
+pub fn parse_par2_volume_spec(filename: &str) -> Option<Par2VolumeSpec> {
+    let lower = filename.trim().to_ascii_lowercase();
+    let without_ext = lower.strip_suffix(".par2")?;
+    let (base_stem, vol_part) = without_ext.rsplit_once(".vol")?;
+    if base_stem.is_empty() || vol_part.is_empty() {
+        return None;
+    }
+    if let Some((start_str, count_str)) = vol_part.split_once('+') {
+        if !is_non_empty_ascii_digits(start_str) || !is_non_empty_ascii_digits(count_str) {
+            return None;
+        }
+        let start_slice = start_str.parse::<usize>().ok()?;
+        let slice_count = count_str.parse::<usize>().ok()?;
+        if slice_count == 0 {
+            return None;
+        }
+        return Some(Par2VolumeSpec {
+            base_stem: base_stem.to_string(),
+            start_slice,
+            slice_count,
+        });
+    }
+    if let Some((start_str, end_str)) = vol_part.split_once('-') {
+        if !is_non_empty_ascii_digits(start_str) || !is_non_empty_ascii_digits(end_str) {
+            return None;
+        }
+        let start_slice = start_str.parse::<usize>().ok()?;
+        let end_slice = end_str.parse::<usize>().ok()?;
+        let slice_count = end_slice.checked_sub(start_slice)?;
+        if slice_count == 0 {
+            return None;
+        }
+        return Some(Par2VolumeSpec {
+            base_stem: base_stem.to_string(),
+            start_slice,
+            slice_count,
+        });
+    }
+    None
+}
+
+/// Returns `true` if `filename` is a valid PAR2 recovery volume (`vol<start>+<count>` or `vol<start>-<end>`).
+pub fn is_par2_recovery_filename(filename: &str) -> bool {
+    parse_par2_volume_spec(filename).is_some()
+}
+
+/// Returns the declared recovery slice count for a valid PAR2 recovery volume filename.
+pub fn par2_volume_slice_count(filename: &str) -> Option<usize> {
+    parse_par2_volume_spec(filename).map(|spec| spec.slice_count)
+}
+
+/// Extract the normalized base stem of any `.par2` filename, stripping `.par2` and any
+/// valid recovery `.vol<start>+<count>` or `.vol<start>-<end>` suffix.
+pub fn par2_base_stem(filename: &str) -> Option<String> {
+    if let Some(spec) = parse_par2_volume_spec(filename) {
+        return Some(spec.base_stem);
+    }
+    let lower = filename.trim().to_ascii_lowercase();
+    let without_ext = lower.strip_suffix(".par2")?;
+    (!without_ext.is_empty()).then(|| without_ext.to_string())
+}
+
 impl NzbFile {
     pub fn declared_bytes(&self) -> u64 {
         self.segments.iter().map(|s| s.bytes).sum()
     }
 
     pub fn is_par2(&self) -> bool {
-        self.filename.to_ascii_lowercase().ends_with(".par2")
+        is_par2_filename(&self.filename)
     }
 
     pub fn is_par2_recovery_volume(&self) -> bool {
-        let lower = self.filename.to_ascii_lowercase();
-        lower.ends_with(".par2") && (lower.contains(".vol") && lower.contains('+'))
+        is_par2_recovery_filename(&self.filename)
     }
 }
 
@@ -1260,5 +1355,127 @@ mod tests {
         let bz_entries = extract_nzbs_from_container("big.nzb.bz2", &bz_bytes).unwrap();
         assert_eq!(bz_entries.len(), 1);
         assert_eq!(bz_entries[0].bytes.len(), raw.len());
+    }
+
+    #[test]
+    fn test_strict_par2_volume_parser_plus_range_and_edge_cases() {
+        // Standard plus syntax (count)
+        assert_eq!(
+            parse_par2_volume_spec("proof.vol00+01.par2"),
+            Some(Par2VolumeSpec {
+                base_stem: "proof".into(),
+                start_slice: 0,
+                slice_count: 1,
+            })
+        );
+        assert_eq!(
+            parse_par2_volume_spec("My-Show.2026.VOL0031+0032.PAR2"),
+            Some(Par2VolumeSpec {
+                base_stem: "my-show.2026".into(),
+                start_slice: 31,
+                slice_count: 32,
+            })
+        );
+
+        // Half-open range syntax (right-exclusive: [start, end), so 31-63 => 32 slices)
+        assert_eq!(
+            parse_par2_volume_spec("proof.vol31-63.par2"),
+            Some(Par2VolumeSpec {
+                base_stem: "proof".into(),
+                start_slice: 31,
+                slice_count: 32,
+            })
+        );
+        assert_eq!(
+            parse_par2_volume_spec("proof.VOL0000-0001.PAR2"),
+            Some(Par2VolumeSpec {
+                base_stem: "proof".into(),
+                start_slice: 0,
+                slice_count: 1,
+            })
+        );
+        assert_eq!(
+            parse_par2_volume_spec("my-release-part-1.vol07-15.Par2"),
+            Some(Par2VolumeSpec {
+                base_stem: "my-release-part-1".into(),
+                start_slice: 7,
+                slice_count: 8,
+            })
+        );
+
+        // Ordinary index .par2 files are classified as PAR2 but NOT recovery volumes
+        for idx_name in [
+            "proof.par2",
+            "My-Show-2026.PAR2",
+            "archive.vol1.par2",
+            "obfuscated-name.par2",
+        ] {
+            assert!(is_par2_filename(idx_name), "{idx_name} should be PAR2");
+            assert!(
+                !is_par2_recovery_filename(idx_name),
+                "{idx_name} must NOT be recovery volume"
+            );
+            assert_eq!(par2_volume_slice_count(idx_name), None);
+            assert!(par2_base_stem(idx_name).is_some());
+        }
+
+        // Invalid ranges, malformed volume tokens, empty stems, overflow, non-.par2 extensions
+        for bad in [
+            "proof.vol0+0.par2",
+            "proof.vol00+00.par2",
+            "proof.vol10-10.par2",
+            "proof.vol10-5.par2",
+            "proof.vol0031-0030.par2",
+            ".vol0+1.par2",
+            ".vol0-1.par2",
+            "proof.vol+1.par2",
+            "proof.vol0+.par2",
+            "proof.vol-1.par2",
+            "proof.vol0-.par2",
+            "proof.vol1+2-3.par2",
+            "proof.vol1-2+3.par2",
+            "proof.vol1-2-3.par2",
+            "proof.vol1+2+3.par2",
+            "proof.volabc+1.par2",
+            "proof.vol0-999999999999999999999999999999.par2",
+            "proof.vol0+1.par2.rar",
+            "proof.vol0-1.par2.txt",
+            ".par2",
+        ] {
+            assert!(
+                parse_par2_volume_spec(bad).is_none(),
+                "expected None for invalid volume name '{bad}'"
+            );
+            assert!(!is_par2_recovery_filename(bad));
+        }
+
+        // Base stem consistency between index, plus volume, and range volume
+        assert_eq!(par2_base_stem("Show-Name.PAR2"), Some("show-name".into()));
+        assert_eq!(
+            par2_base_stem("Show-Name.vol00+04.par2"),
+            Some("show-name".into())
+        );
+        assert_eq!(
+            par2_base_stem("Show-Name.VOL0031-0063.PAR2"),
+            Some("show-name".into())
+        );
+        assert_eq!(par2_base_stem("payload.bin"), None);
+        assert_eq!(par2_base_stem(".par2"), None);
+
+        // NzbFile helper methods use the exact same parser
+        let mk = |name: &str| NzbFile {
+            poster: "p".into(),
+            date: 0,
+            subject: name.into(),
+            filename: name.into(),
+            groups: vec![],
+            segments: vec![],
+        };
+        assert!(mk("set.par2").is_par2());
+        assert!(!mk("set.par2").is_par2_recovery_volume());
+        assert!(mk("set.vol31-63.par2").is_par2());
+        assert!(mk("set.vol31-63.par2").is_par2_recovery_volume());
+        assert!(mk("set.vol31+32.par2").is_par2_recovery_volume());
+        assert!(!mk("set.vol31-31.par2").is_par2_recovery_volume());
     }
 }

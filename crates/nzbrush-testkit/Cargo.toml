@@ -32,4 +32,5 @@ nzbrush-api.workspace = true
 nzbrush-engine.workspace = true
 proptest.workspace = true
 reqwest.workspace = true
+rusqlite.workspace = true
 tempfile.workspace = true

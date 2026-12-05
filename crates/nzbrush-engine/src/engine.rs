@@ -47,7 +47,7 @@ use nzbrush_core::storage::{FileAssembler, ResourceLimiter};
 use nzbrush_core::yenc::{decode_yenc, YencFrame};
 use nzbrush_nntp::pool::{
     DynamicWorkItem, FetchStreamOptions, FetchWorkItem, FetchWorkResult, ProviderPool,
-    RequiredServerFailure, StreamControl,
+    RequiredServerFailure, StreamControl, TemporaryProviderUnavailable,
 };
 use nzbrush_nntp::protocol::NntpError;
 use parking_lot::Mutex;
@@ -380,6 +380,7 @@ pub struct NzbEngine {
     cancelled_jobs: Mutex<HashSet<String>>,
     last_pause_reason: Mutex<Option<String>>,
     pause_until: Mutex<Option<Timestamp>>,
+    provider_limit_backoff_until: Mutex<Option<Timestamp>>,
     /// Runtime log level (0=Error/Warn, 1=Info, 2=Debug)
     log_level: AtomicU8,
     recent_logs: Mutex<VecDeque<RuntimeLogEntry>>,
@@ -456,6 +457,7 @@ impl NzbEngine {
             cancelled_jobs: Mutex::new(HashSet::new()),
             last_pause_reason: Mutex::new(None),
             pause_until: Mutex::new(None),
+            provider_limit_backoff_until: Mutex::new(None),
             log_level: AtomicU8::new(1),
             recent_logs: Mutex::new(VecDeque::with_capacity(512)),
             download_dir_bench: Mutex::new(None),
@@ -1397,6 +1399,8 @@ impl NzbEngine {
         if expired {
             self.global_paused.store(false, Ordering::SeqCst);
             *self.last_pause_reason.lock() = None;
+            *self.provider_limit_backoff_until.lock() = None;
+            self.pool.clear_provider_backoffs();
             self.record_log(1, "queue", "Timed pause expired; global download resumed");
             self.notify_queue();
         }
@@ -1408,6 +1412,8 @@ impl NzbEngine {
         self.quota_paused.store(false, Ordering::SeqCst);
         *self.pause_until.lock() = None;
         *self.last_pause_reason.lock() = None;
+        *self.provider_limit_backoff_until.lock() = None;
+        self.pool.clear_provider_backoffs();
         self.record_log(1, "queue", "Global download queue resumed");
         self.notify_queue();
         let cfg = self.config_snapshot();
@@ -1890,6 +1896,8 @@ impl NzbEngine {
                 let lower = msg.to_ascii_lowercase();
                 let category = match &err {
                     NntpError::AuthFailed(_) => "auth_failed",
+                    NntpError::ConnectionLimit(_) => "connection_limit",
+                    NntpError::QuotaExceeded(_) => "quota_exceeded",
                     NntpError::Tls(_) => "tls_error",
                     NntpError::Timeout => "timeout",
                     _ if lower.contains("tls")
@@ -4180,6 +4188,15 @@ impl NzbEngine {
         if self.is_shutdown_requested() {
             return Ok(None);
         }
+        {
+            let mut limit_until = self.provider_limit_backoff_until.lock();
+            if let Some(until) = *limit_until {
+                if Timestamp::now() < until {
+                    return Ok(None);
+                }
+                *limit_until = None;
+            }
+        }
         let jobs = self.store.list_active_jobs()?;
         if jobs.is_empty() {
             return Ok(None);
@@ -4320,6 +4337,11 @@ impl NzbEngine {
 
         // Download Phase
         job.status = JobStatus::Downloading;
+        if job.fail_message.starts_with("Temporarily paused")
+            || job.fail_message.starts_with("Provider '")
+        {
+            job.fail_message.clear();
+        }
         self.store.update_job(&job)?;
 
         let dl_outcome = self.download_job_files(&mut job).await?;
@@ -4358,6 +4380,45 @@ impl NzbEngine {
                     req_fail.server_name, req_fail.reason
                 )))
                 .await;
+                Ok(true)
+            }
+            DownloadPhaseOutcome::PausedByTemporaryProviderLimit(tu) => {
+                let retry_secs = tu.retry_after_secs.max(1);
+                let msg = format!(
+                    "Temporarily paused (auto-retry in {}s) - provider '{}': {}",
+                    retry_secs, tu.server_name, tu.reason
+                );
+                job.status = JobStatus::Queued;
+                job.paused = false;
+                job.fail_message = msg.clone();
+                if !job.warnings.iter().any(|w| w == &msg) {
+                    job.warnings.push(msg.clone());
+                }
+                self.store.update_job(&job)?;
+                let _ = self.store.record_warning("WARNING", &msg);
+                *self.provider_limit_backoff_until.lock() = Some(
+                    Timestamp::now() + jiff::SignedDuration::from_secs(retry_secs as i64),
+                );
+                self.pause_global_for(retry_secs, Some(msg)).await;
+                Ok(true)
+            }
+            DownloadPhaseOutcome::PausedByProviderAuth {
+                server_name,
+                reason,
+            } => {
+                let msg = format!(
+                    "Provider '{}' authentication failed: {}",
+                    server_name, reason
+                );
+                job.status = JobStatus::Queued;
+                job.paused = false;
+                job.fail_message = msg.clone();
+                if !job.warnings.iter().any(|w| w == &msg) {
+                    job.warnings.push(msg.clone());
+                }
+                self.store.update_job(&job)?;
+                let _ = self.store.record_warning("WARNING", &msg);
+                self.pause_global(Some(msg)).await;
                 Ok(true)
             }
             DownloadPhaseOutcome::PausedByQuota(reason) => {
@@ -4737,6 +4798,7 @@ impl NzbEngine {
     }
 
     async fn run_pre_check(&self, job: &mut JobRecord) -> Result<bool> {
+        let _ = self.store.reconcile_par2_recovery_flags(Some(&job.nzo_id))?;
         let files = self.store.get_job_files(&job.nzo_id)?;
         let mut checked = 0usize;
         let mut missing = 0usize;
@@ -4746,13 +4808,18 @@ impl NzbEngine {
             if let Some(first) = segs.first() {
                 checked += 1;
                 let bid = format!("<{}>", first.message_id.trim_matches(|c| c == '<' || c == '>'));
-                if !self
-                    .pool
-                    .stat_article(&bid, group, job.post_date)
-                    .await
-                    .unwrap_or(false)
-                {
-                    missing += 1;
+                match self.pool.stat_article(&bid, group, job.post_date).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        missing += 1;
+                    }
+                    Err(NntpError::ConnectionLimit(_)) => {
+                        // Temporary connection/IP limit is not a missing article; defer to download backoff.
+                        return Ok(true);
+                    }
+                    Err(_) => {
+                        missing += 1;
+                    }
                 }
             }
         }
@@ -4777,6 +4844,7 @@ impl NzbEngine {
         let cfg = self.config_snapshot();
         std::fs::create_dir_all(&job.work_dir)?;
 
+        let _ = self.store.reconcile_par2_recovery_flags(Some(&job.nzo_id))?;
         let all_files = self.store.get_job_files(&job.nzo_id)?;
         // Order: base .par2 index files FIRST (so StreamingPar2Verifier can verify data files in memory
         // without re-reading disk!), then regular files in order; hold back.volXX+YY.par2 recovery volumes
@@ -5532,6 +5600,44 @@ impl NzbEngine {
                             in_flight_budget_bytes =
                                 in_flight_budget_bytes.saturating_sub(meta.budget_bytes);
                             in_flight_segments = in_flight_segments.saturating_sub(1);
+
+                            if let NntpError::ConnectionLimit(_) = &err {
+                                // Temporary concurrent IP/connection limit: preserve this and all
+                                // untried segments as Pending and pause for recoverable retry.
+                                let srv = if work_res.provider_id.is_empty() {
+                                    "NNTP provider".to_string()
+                                } else {
+                                    work_res.provider_id.clone()
+                                };
+                                control.request_stop_sending();
+                                early_outcome = Some(
+                                    DownloadPhaseOutcome::PausedByTemporaryProviderLimit(
+                                        TemporaryProviderUnavailable {
+                                            server_name: srv,
+                                            reason: err.to_string(),
+                                            retry_after_secs: 15,
+                                        },
+                                    ),
+                                );
+                                break;
+                            }
+                            if let NntpError::AuthFailed(_) = &err {
+                                // Credential rejection across all available providers: keep segments
+                                // Pending and surface the provider's verbatim authentication error.
+                                let srv = if work_res.provider_id.is_empty() {
+                                    "NNTP provider".to_string()
+                                } else {
+                                    work_res.provider_id.clone()
+                                };
+                                control.request_stop_sending();
+                                early_outcome =
+                                    Some(DownloadPhaseOutcome::PausedByProviderAuth {
+                                        server_name: srv,
+                                        reason: err.to_string(),
+                                    });
+                                break;
+                            }
+
                             missing_data_segments += 1;
 
                             let file_idx = meta.file_index;
@@ -5628,6 +5734,7 @@ impl NzbEngine {
                                 meta.message_id.trim_matches(|c| c == '<' || c == '>')
                             );
                             let mut req_fail_hit = None;
+                            let mut temp_unavail_hit = None;
                             loop {
                                 if control.is_stop_sending() {
                                     break;
@@ -5643,6 +5750,10 @@ impl NzbEngine {
                                     .await;
                                 if let Some(rf) = fb.required_failure {
                                     req_fail_hit = Some(rf);
+                                    break;
+                                }
+                                if let Some(tu) = fb.temporary_unavailable {
+                                    temp_unavail_hit = Some(tu);
                                     break;
                                 }
                                 match fb.results.into_iter().next() {
@@ -5686,6 +5797,13 @@ impl NzbEngine {
                                 control.request_abort();
                                 early_outcome =
                                     Some(DownloadPhaseOutcome::PausedByRequiredServer(rf));
+                                break;
+                            }
+                            if let Some(tu) = temp_unavail_hit {
+                                control.request_stop_sending();
+                                early_outcome = Some(
+                                    DownloadPhaseOutcome::PausedByTemporaryProviderLimit(tu),
+                                );
                                 break;
                             }
                             match recovered {
@@ -5931,6 +6049,8 @@ impl NzbEngine {
         if let Some(outcome) = early_outcome {
             match &outcome {
                 DownloadPhaseOutcome::PausedByRequiredServer(_)
+                | DownloadPhaseOutcome::PausedByTemporaryProviderLimit(_)
+                | DownloadPhaseOutcome::PausedByProviderAuth { .. }
                 | DownloadPhaseOutcome::PausedByQuota(_) => {
                     self.save_clean_resume_state(
                         &job.nzo_id,
@@ -5975,6 +6095,27 @@ impl NzbEngine {
             );
             self.store.update_job(job)?;
             return Ok(DownloadPhaseOutcome::PausedByRequiredServer(req_fail));
+        }
+
+        if let Some(temp_unavail) = summary.temporary_unavailable {
+            self.save_clean_resume_state(
+                &job.nzo_id,
+                &mut active_files,
+                streaming_par2,
+                cfg.direct_write,
+                cfg.article_cache_limit_bytes,
+            );
+            self.save_paused_direct_unpack(
+                &job.nzo_id,
+                &mut direct_unpacker,
+                next_du_order,
+                completed_for_du,
+                cfg.flat_unpack,
+            );
+            self.store.update_job(job)?;
+            return Ok(DownloadPhaseOutcome::PausedByTemporaryProviderLimit(
+                temp_unavail,
+            ));
         }
 
         if self.cancelled_jobs.lock().contains(&job.nzo_id) {
@@ -6187,6 +6328,11 @@ enum DownloadPhaseOutcome {
     PausedByUser,
     PausedByShutdown,
     PausedByRequiredServer(RequiredServerFailure),
+    PausedByTemporaryProviderLimit(TemporaryProviderUnavailable),
+    PausedByProviderAuth {
+        server_name: String,
+        reason: String,
+    },
     PausedByQuota(String),
     PausedByDiskFull(String),
     InterruptedForRecovery(String),
@@ -6198,22 +6344,10 @@ enum DownloadPhaseOutcome {
     },
 }
 
-/// Parse the declared recovery slice count from a standard PAR2 volume filename
-/// (`<base>.vol<start>+<count>.par2`, case-insensitive).
+/// Parse the declared recovery slice count from a PAR2 recovery volume filename
+/// (`<base>.vol<start>+<count>.par2` or `<base>.vol<start>-<end>.par2`, case-insensitive).
 fn parse_par2_volume_slice_count(filename: &str) -> Option<usize> {
-    let lower = filename.to_ascii_lowercase();
-    let stem = lower.strip_suffix(".par2")?;
-    let (_, vol_part) = stem.rsplit_once(".vol")?;
-    let (start_str, count_str) = vol_part.split_once('+')?;
-    if start_str.is_empty()
-        || count_str.is_empty()
-        || !start_str.bytes().all(|b| b.is_ascii_digit())
-        || !count_str.bytes().all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    let count = count_str.parse::<usize>().ok()?;
-    (count > 0).then_some(count)
+    nzbrush_core::nzb::par2_volume_slice_count(filename)
 }
 
 /// Choose the minimal batch of undownloaded recovery volumes covering `target_slices`.
@@ -6291,22 +6425,10 @@ struct EnginePar2Fetcher<'a> {
     post_date: Option<i64>,
 }
 
-/// Extract normalized base stem of a PAR2 filename (stripping `.par2` and optional `.volN+M`).
+/// Extract normalized base stem of a PAR2 filename (stripping `.par2` and optional
+/// `.vol<start>+<count>` / `.vol<start>-<end>`).
 fn par2_base_stem(filename: &str) -> Option<String> {
-    let lower = filename.to_ascii_lowercase();
-    let without_ext = lower.strip_suffix(".par2")?;
-    if let Some((base, vol_part)) = without_ext.rsplit_once(".vol") {
-        if let Some((start, count)) = vol_part.split_once('+') {
-            if !start.is_empty()
-                && !count.is_empty()
-                && start.bytes().all(|b| b.is_ascii_digit())
-                && count.bytes().all(|b| b.is_ascii_digit())
-            {
-                return Some(base.to_string());
-            }
-        }
-    }
-    Some(without_ext.to_string())
+    nzbrush_core::nzb::par2_base_stem(filename)
 }
 
 /// Inspect the first 48 bytes of already-downloaded `.par2` files in `work_dir` to find the
@@ -6818,12 +6940,12 @@ fn finalize_active_file(
             }
             completed_for_du.insert(af.order_idx, None);
             drain_direct_unpack_ordered(direct_unpacker, completed_for_du, next_du_order);
-            if !has_par2_recovery {
+            if af.file.is_par2_recovery || has_par2_recovery {
+                Ok(None)
+            } else {
                 Ok(Some(DownloadPhaseOutcome::Failed(
                     "Download failed - Not on your server(s)".to_string(),
                 )))
-            } else {
-                Ok(None)
             }
         }
     }
@@ -9373,6 +9495,10 @@ mod tests {
     fn test_parse_and_select_recovery_volume_batch() {
         assert_eq!(parse_par2_volume_slice_count("set.vol00+01.par2"), Some(1));
         assert_eq!(parse_par2_volume_slice_count("set.VOL031+064.PAR2"), Some(64));
+        assert_eq!(parse_par2_volume_slice_count("set.vol31-63.par2"), Some(32));
+        assert_eq!(parse_par2_volume_slice_count("set.VOL0000-0001.PAR2"), Some(1));
+        assert_eq!(parse_par2_volume_slice_count("set.vol31-31.par2"), None);
+        assert_eq!(parse_par2_volume_slice_count("set.vol63-31.par2"), None);
         assert_eq!(parse_par2_volume_slice_count("set.par2"), None);
         assert_eq!(parse_par2_volume_slice_count("obfuscated_01.par2"), None);
 
@@ -9393,7 +9519,7 @@ mod tests {
             deleted: false,
         };
 
-        // Power-of-2 set: 100 slices -> exact 64 + 32 + 4 = 100 in 3 files.
+        // Power-of-2 set (+ syntax): 100 slices -> exact 64 + 32 + 4 = 100 in 3 files.
         let mut vols = vec![
             make_vol(0, "a.vol00+01.par2", 1_000),
             make_vol(1, "a.vol01+02.par2", 2_000),
@@ -9409,6 +9535,25 @@ mod tests {
         assert_eq!(
             picked_names,
             vec!["a.vol03+04.par2", "a.vol31+32.par2", "a.vol63+64.par2"]
+        );
+
+        // Equivalent half-open range set (- syntax): 100 slices -> exact 64 + 32 + 4 = 100 in 3 files.
+        let mut range_vols = vec![
+            make_vol(0, "a.vol00-01.par2", 1_000),
+            make_vol(1, "a.vol01-03.par2", 2_000),
+            make_vol(2, "a.vol03-07.par2", 4_000),
+            make_vol(3, "a.vol07-15.par2", 8_000),
+            make_vol(4, "a.vol15-31.par2", 16_000),
+            make_vol(5, "a.vol31-63.par2", 32_000),
+            make_vol(6, "a.vol63-127.par2", 64_000),
+            make_vol(7, "a.vol127-255.par2", 128_000),
+        ];
+        let picked_range = select_recovery_volume_batch(&mut range_vols, 100);
+        let picked_range_names: Vec<&str> =
+            picked_range.iter().map(|v| v.filename.as_str()).collect();
+        assert_eq!(
+            picked_range_names,
+            vec!["a.vol03-07.par2", "a.vol31-63.par2", "a.vol63-127.par2"]
         );
         assert_eq!(vols.len(), 5);
 
