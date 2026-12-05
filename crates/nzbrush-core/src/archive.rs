@@ -4,9 +4,9 @@ use crate::rar::{
     decode_rar_file_payload_ex, decode_rar_file_to_file, decode_rar_file_to_file_with_options,
     parse_any_rar_volume, parse_rar_volume_headers_from_file,
     parse_rar_volume_headers_from_file_cancellable, rar4_derive_aes128_key_iv_ex, rar5_derive_keys,
-    rar5_mac_crc32, AesCbcStreamDecryptor, Rar5EncryptionInfo, Rar5StreamDecoder,
-    RarArchiveDecoderState, RarChunkDiskSlice, RarDecodeFailure, RarFileStreamSpec,
-    RarVolumeHeaderInfo,
+    rar5_mac_blake2, rar5_mac_crc32, AesCbcStreamDecryptor, Blake2spHasher, Rar5EncryptionInfo,
+    Rar5StreamDecoder, RarArchiveDecoderState, RarChunkDiskSlice, RarDecodeFailure,
+    RarFileStreamSpec, RarVolumeHeaderInfo,
 };
 use bzip2::read::BzDecoder;
 use flate2::read::GzDecoder;
@@ -1383,6 +1383,7 @@ struct StreamableRarFile {
     unp_unknown: bool,
     file_crc32: u32,
     has_crc32: bool,
+    blake2sp: Option<[u8; 32]>,
     method: u8,
     unp_ver: u8,
     is_solid: bool,
@@ -1431,6 +1432,7 @@ fn extract_rar_volumes(
         }
         let mut unlocked = false;
         let mut partial_fallback: Option<RarHeaderFallback> = None;
+        let mut corrupt_after_hp_unlock: Option<String> = None;
         for cand in passwords {
             check_cancelled(cancel)?;
             let first_info = match parse_rar_volume_headers_from_file_cancellable(
@@ -1468,7 +1470,14 @@ fn extract_rar_volumes(
                         cand_error.get_or_insert_with(|| e.to_string());
                         break;
                     }
-                    _ => {
+                    Err(e) => {
+                        // Volume 1 already decrypted cleanly with this password, so a subsequent
+                        // volume parse error indicates volume corruption, not a wrong password.
+                        corrupt_after_hp_unlock.get_or_insert_with(|| e.to_string());
+                        ok = false;
+                        break;
+                    }
+                    Ok(_) => {
                         ok = false;
                         break;
                     }
@@ -1503,6 +1512,9 @@ fn extract_rar_volumes(
             }
         }
         if !unlocked {
+            if let Some(err) = corrupt_after_hp_unlock {
+                return Ok(ExtractOutcome::Corrupt(err));
+            }
             return Ok(ExtractOutcome::WrongPassword { encrypted: true });
         }
     } else {
@@ -1560,6 +1572,7 @@ fn extract_rar_volumes(
                         unp_unknown: ch.unp_unknown,
                         file_crc32: ch.file_crc32,
                         has_crc32: ch.has_crc32,
+                        blake2sp: ch.blake2sp,
                         method: ch.method,
                         unp_ver: ch.unp_ver,
                         is_solid: ch.is_solid,
@@ -1577,11 +1590,12 @@ fn extract_rar_volumes(
                 data_offset: ch.data_offset,
                 pack_size: ch.pack_size,
             });
-            // Authoritative whole-file CRC32 (and RAR5 MAC-CRC32 flag `RAR5_FHCRYPT_CHKSUM`)
-            // in multi-volume RAR4 & RAR5 lives on the final chunk (`!split_after`).
-            if ch.has_crc32 || !ch.split_after {
+            // Authoritative whole-file CRC32 / BLAKE2sp (and RAR5 MAC-CRC32 flag
+            // `RAR5_FHCRYPT_CHKSUM`) in multi-volume RAR4 & RAR5 lives on the final chunk (`!split_after`).
+            if ch.has_crc32 || ch.blake2sp.is_some() || !ch.split_after {
                 entry.file_crc32 = ch.file_crc32;
                 entry.has_crc32 = ch.has_crc32;
+                entry.blake2sp = ch.blake2sp;
                 if let (Some(ref mut dst_ci), Some(ref src_ci)) =
                     (&mut entry.rar5_crypt, &ch.rar5_crypt)
                 {
@@ -1654,6 +1668,7 @@ fn extract_rar_volumes(
                 unp_unknown: entry.unp_unknown,
                 expected_crc32: entry.file_crc32,
                 has_crc32: entry.has_crc32,
+                expected_blake2sp: entry.blake2sp,
                 method: entry.method,
                 unp_ver: entry.unp_ver,
                 is_solid: entry.is_solid,
@@ -1765,6 +1780,7 @@ struct DirectUnpackActiveFile {
     unp_unknown: bool,
     expected_crc32: u32,
     has_crc32: bool,
+    expected_blake2sp: Option<[u8; 32]>,
     method: u8,
     unp_ver: u8,
     is_solid: bool,
@@ -1775,6 +1791,7 @@ struct DirectUnpackActiveFile {
     rar5_hash_key: Option<[u8; 32]>,
     /// Incremental CRC32 + byte counter for stored AND streaming compressed RAR5 modes
     hasher: crc32fast::Hasher,
+    blake2sp_hasher: Option<Blake2spHasher>,
     written: u64,
     /// Stateful streaming AES-CBC decryptor maintained across volume split boundaries
     aes_stream: Option<AesCbcStreamDecryptor>,
@@ -1900,6 +1917,25 @@ impl DirectUnpacker {
         for active in self.active_files.values_mut() {
             if let Some(ref mut w) = active.out_file {
                 let _ = w.flush();
+            }
+        }
+    }
+
+    /// Atomically move `self.unpack_dir` to a unique sibling path before releasing an external
+    /// cache lock, so `Drop` can run `remove_dir_all` outside the lock without racing with a
+    /// concurrent resume creating a fresh `_UNPACK_<nzo_id>`.
+    pub fn detach_unpack_dir(&mut self) {
+        if self.committed || !self.started {
+            return;
+        }
+        self.active_files.clear();
+        if !self.unpack_dir.exists() {
+            return;
+        }
+        if let Some(parent) = self.unpack_dir.parent() {
+            let dead = parent.join(format!("_UNPACK_DEAD_{}", uuid::Uuid::new_v4().simple()));
+            if std::fs::rename(&self.unpack_dir, &dead).is_ok() {
+                self.unpack_dir = dead;
             }
         }
     }
@@ -2122,6 +2158,7 @@ impl DirectUnpacker {
                         unp_unknown: ch.unp_unknown,
                         expected_crc32: ch.file_crc32,
                         has_crc32: ch.has_crc32,
+                        expected_blake2sp: ch.blake2sp,
                         method: ch.method,
                         unp_ver: ch.unp_ver,
                         is_solid: ch.is_solid,
@@ -2131,6 +2168,11 @@ impl DirectUnpacker {
                         rar5_crypt: ch.rar5_crypt.clone(),
                         rar5_hash_key,
                         hasher: crc32fast::Hasher::new(),
+                        blake2sp_hasher: if ch.is_rar5 && (ch.blake2sp.is_some() || !ch.has_crc32) {
+                            Some(Blake2spHasher::new())
+                        } else {
+                            None
+                        },
                         written: 0,
                         aes_stream,
                         rar5_stream,
@@ -2141,10 +2183,11 @@ impl DirectUnpacker {
             }
 
             let entry = self.active_files.get_mut(&ch.filename).unwrap();
-            // Update authoritative CRC32, MAC-CRC32 flag & size from final/continuation chunk header
-            if ch.has_crc32 || !ch.split_after {
+            // Update authoritative CRC32, BLAKE2sp, MAC flag & size from final/continuation chunk header
+            if ch.has_crc32 || ch.blake2sp.is_some() || !ch.split_after {
                 entry.expected_crc32 = ch.file_crc32;
                 entry.has_crc32 = ch.has_crc32;
+                entry.expected_blake2sp = ch.blake2sp;
                 if let (Some(ref mut dst_ci), Some(ref src_ci)) =
                     (&mut entry.rar5_crypt, &ch.rar5_crypt)
                 {
@@ -2191,6 +2234,9 @@ impl DirectUnpacker {
                         if write_len > 0 {
                             out_w.write_all(&slice[..write_len])?;
                             entry.hasher.update(&slice[..write_len]);
+                            if let Some(ref mut b2) = entry.blake2sp_hasher {
+                                b2.update(&slice[..write_len]);
+                            }
                             entry.written += write_len as u64;
                         }
                     }
@@ -2232,6 +2278,9 @@ impl DirectUnpacker {
                                 if !plain_chunk.is_empty() {
                                     out_w.write_all(&plain_chunk)?;
                                     entry.hasher.update(&plain_chunk);
+                                    if let Some(ref mut b2) = entry.blake2sp_hasher {
+                                        b2.update(&plain_chunk);
+                                    }
                                     entry.written += plain_chunk.len() as u64;
                                 }
                             }
@@ -2274,11 +2323,26 @@ impl DirectUnpacker {
                         (true, Some(ref hk)) => rar5_mac_crc32(hk, raw_crc),
                         _ => raw_crc,
                     };
+                    let blake2_ok = if let Some(exp_b2) = fin.expected_blake2sp {
+                        let computed = fin
+                            .blake2sp_hasher
+                            .take()
+                            .map(|h| h.finalize())
+                            .unwrap_or_else(|| Blake2spHasher::new().finalize());
+                        let check_b2 = match (use_mac_crc, fin.rar5_hash_key) {
+                            (true, Some(ref hk)) => rar5_mac_blake2(hk, &computed),
+                            _ => computed,
+                        };
+                        check_b2 == exp_b2
+                    } else {
+                        true
+                    };
                     if (!fin.unp_unknown && fin.written != fin.unpacked_size)
                         || (fin.has_crc32 && check_crc != fin.expected_crc32)
+                        || !blake2_ok
                     {
                         self.abort(&format!(
-                            "Direct Unpack CRC/size mismatch on '{}'",
+                            "Direct Unpack CRC/hash/size mismatch on '{}'",
                             ch.filename
                         ));
                         return Ok(false);
@@ -2290,6 +2354,9 @@ impl DirectUnpacker {
                                 if !tail.is_empty() {
                                     w.write_all(&tail)?;
                                     fin.hasher.update(&tail);
+                                    if let Some(ref mut b2) = fin.blake2sp_hasher {
+                                        b2.update(&tail);
+                                    }
                                     fin.written += tail.len() as u64;
                                 }
                                 w.flush()?;
@@ -2301,11 +2368,26 @@ impl DirectUnpacker {
                                 (true, Some(ref hk)) => rar5_mac_crc32(hk, raw_crc),
                                 _ => raw_crc,
                             };
+                            let blake2_ok = if let Some(exp_b2) = fin.expected_blake2sp {
+                                let computed = fin
+                                    .blake2sp_hasher
+                                    .take()
+                                    .map(|h| h.finalize())
+                                    .unwrap_or_else(|| Blake2spHasher::new().finalize());
+                                let check_b2 = match (use_mac_crc, fin.rar5_hash_key) {
+                                    (true, Some(ref hk)) => rar5_mac_blake2(hk, &computed),
+                                    _ => computed,
+                                };
+                                check_b2 == exp_b2
+                            } else {
+                                true
+                            };
                             if (!fin.unp_unknown && fin.written != fin.unpacked_size)
                                 || (fin.has_crc32 && check_crc != fin.expected_crc32)
+                                || !blake2_ok
                             {
                                 self.abort(&format!(
-                                    "Direct Unpack RAR5 final CRC/size mismatch on '{}'",
+                                    "Direct Unpack RAR5 final CRC/hash/size mismatch on '{}'",
                                     ch.filename
                                 ));
                                 return Ok(false);
@@ -2328,6 +2410,7 @@ impl DirectUnpacker {
                         unp_unknown: fin.unp_unknown,
                         expected_crc32: fin.expected_crc32,
                         has_crc32: fin.has_crc32,
+                        expected_blake2sp: fin.expected_blake2sp,
                         method: fin.method,
                         unp_ver: fin.unp_ver,
                         is_solid: fin.is_solid,

@@ -292,6 +292,190 @@ pub fn rar5_mac_crc32(hash_key: &[u8; 32], raw_crc32: u32) -> u32 {
     u32::from_le_bytes(folded)
 }
 
+/// Convert a plain 32-byte BLAKE2sp digest into RAR5's HMAC-SHA256 MAC-BLAKE2 when
+/// `RAR5_FHCRYPT_CHKSUM` (0x0002) is set.
+pub fn rar5_mac_blake2(hash_key: &[u8; 32], raw_blake2: &[u8; 32]) -> [u8; 32] {
+    hmac_sha256(&hmac::Key::new(hmac::HMAC_SHA256, hash_key), raw_blake2)
+}
+
+// ============================================================================
+// Pure-Rust RFC 7693 BLAKE2sp (8-way parallel BLAKE2s tree) for RAR5 `-htb`
+// ============================================================================
+
+const BLAKE2S_IV: [u32; 8] = [
+    0x6A09_E667, 0xBB67_AE85, 0x3C6E_F372, 0xA54F_F53A,
+    0x510E_527F, 0x9B05_688C, 0x1F83_D9AB, 0x5BE0_CD19,
+];
+
+const BLAKE2S_SIGMA: [[usize; 16]; 10] = [
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+    [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3],
+    [11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4],
+    [7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8],
+    [9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13],
+    [2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9],
+    [12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11],
+    [13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10],
+    [6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5],
+    [10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0],
+];
+
+#[derive(Clone)]
+struct Blake2sNode {
+    h: [u32; 8],
+    t: u64,
+    buf: [u8; 64],
+    buflen: usize,
+    last_node: bool,
+}
+
+impl Blake2sNode {
+    fn new(node_offset: u32, node_depth: u8, last_node: bool) -> Self {
+        let mut h = BLAKE2S_IV;
+        // Parameter block for BLAKE2sp (fanout=8, depth=2, digest_len=32, inner_len=32, leaf_len=0)
+        h[0] ^= 0x0208_0020;
+        h[2] ^= node_offset;
+        h[3] ^= ((node_depth as u32) << 16) | (32u32 << 24);
+        Self {
+            h,
+            t: 0,
+            buf: [0u8; 64],
+            buflen: 0,
+            last_node,
+        }
+    }
+
+    #[inline(always)]
+    fn g(v: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, x: u32, y: u32) {
+        v[a] = v[a].wrapping_add(v[b]).wrapping_add(x);
+        v[d] = (v[d] ^ v[a]).rotate_right(16);
+        v[c] = v[c].wrapping_add(v[d]);
+        v[b] = (v[b] ^ v[c]).rotate_right(12);
+        v[a] = v[a].wrapping_add(v[b]).wrapping_add(y);
+        v[d] = (v[d] ^ v[a]).rotate_right(8);
+        v[c] = v[c].wrapping_add(v[d]);
+        v[b] = (v[b] ^ v[c]).rotate_right(7);
+    }
+
+    fn compress(&mut self, block: &[u8; 64], is_last: bool) {
+        let mut m = [0u32; 16];
+        for (slot, chunk) in m.iter_mut().zip(block.as_chunks::<4>().0) {
+            *slot = u32::from_le_bytes(*chunk);
+        }
+        let mut v = [0u32; 16];
+        v[..8].copy_from_slice(&self.h);
+        v[8..16].copy_from_slice(&BLAKE2S_IV);
+        v[12] ^= self.t as u32;
+        v[13] ^= (self.t >> 32) as u32;
+        if is_last {
+            v[14] = !v[14];
+            if self.last_node {
+                v[15] = !v[15];
+            }
+        }
+        for s in &BLAKE2S_SIGMA {
+            Self::g(&mut v, 0, 4, 8, 12, m[s[0]], m[s[1]]);
+            Self::g(&mut v, 1, 5, 9, 13, m[s[2]], m[s[3]]);
+            Self::g(&mut v, 2, 6, 10, 14, m[s[4]], m[s[5]]);
+            Self::g(&mut v, 3, 7, 11, 15, m[s[6]], m[s[7]]);
+            Self::g(&mut v, 0, 5, 10, 15, m[s[8]], m[s[9]]);
+            Self::g(&mut v, 1, 6, 11, 12, m[s[10]], m[s[11]]);
+            Self::g(&mut v, 2, 7, 8, 13, m[s[12]], m[s[13]]);
+            Self::g(&mut v, 3, 4, 9, 14, m[s[14]], m[s[15]]);
+        }
+        for i in 0..8 {
+            self.h[i] ^= v[i] ^ v[i + 8];
+        }
+    }
+
+    fn update(&mut self, mut input: &[u8]) {
+        while !input.is_empty() {
+            if self.buflen == 64 {
+                self.t = self.t.wrapping_add(64);
+                let blk = self.buf;
+                self.compress(&blk, false);
+                self.buflen = 0;
+            }
+            let take = (64 - self.buflen).min(input.len());
+            self.buf[self.buflen..self.buflen + take].copy_from_slice(&input[..take]);
+            self.buflen += take;
+            input = &input[take..];
+        }
+    }
+
+    fn finalize(mut self) -> [u8; 32] {
+        self.t = self.t.wrapping_add(self.buflen as u64);
+        self.buf[self.buflen..].fill(0);
+        let blk = self.buf;
+        self.compress(&blk, true);
+        let mut out = [0u8; 32];
+        for (dst, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(self.h) {
+            *dst = word.to_le_bytes();
+        }
+        out
+    }
+}
+
+/// Streaming pure-Rust BLAKE2sp hasher for RAR5 `-htb` file integrity verification.
+#[derive(Clone)]
+pub struct Blake2spHasher {
+    leaves: [Blake2sNode; 8],
+    buf: [u8; 512],
+    buflen: usize,
+}
+
+impl Default for Blake2spHasher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Blake2spHasher {
+    pub fn new() -> Self {
+        Self {
+            leaves: std::array::from_fn(|i| Blake2sNode::new(i as u32, 0, i == 7)),
+            buf: [0u8; 512],
+            buflen: 0,
+        }
+    }
+
+    pub fn update(&mut self, mut data: &[u8]) {
+        let mut left = self.buflen;
+        let fill = 512 - left;
+        if left > 0 && data.len() >= fill {
+            self.buf[left..512].copy_from_slice(&data[..fill]);
+            for (i, chunk) in self.buf.as_chunks::<64>().0.iter().enumerate() {
+                self.leaves[i].update(chunk);
+            }
+            data = &data[fill..];
+            left = 0;
+        }
+        while data.len() >= 512 {
+            for (i, chunk) in data[..512].as_chunks::<64>().0.iter().enumerate() {
+                self.leaves[i].update(chunk);
+            }
+            data = &data[512..];
+        }
+        if !data.is_empty() {
+            self.buf[left..left + data.len()].copy_from_slice(data);
+            left += data.len();
+        }
+        self.buflen = left;
+    }
+
+    pub fn finalize(mut self) -> [u8; 32] {
+        for (i, chunk) in self.buf[..self.buflen].chunks(64).enumerate() {
+            self.leaves[i].update(chunk);
+        }
+        let mut root = Blake2sNode::new(0, 1, true);
+        for leaf in self.leaves {
+            let digest = leaf.finalize();
+            root.update(&digest);
+        }
+        root.finalize()
+    }
+}
+
 // Legacy RAR 3.50+ rewrites complete interior SHA-1 blocks of password material
 // with the last 16 schedule words, in little-endian order, for the next iteration.
 fn rewrite_rar29_words(block: &mut [u8; 64]) {
@@ -1289,6 +1473,8 @@ const RAR5_FHFL_CRC32: u64 = 0x0004;
 const RAR5_FHFL_UNPUNKNOWN: u64 = 0x0008;
 
 const RAR5_FHEXTRA_CRYPT: u64 = 0x01;
+const RAR5_FHEXTRA_HASH: u64 = 0x02;
+const RAR5_HTYPE_BLAKE2: u64 = 0x00;
 const RAR5_FHCRYPT_PSWCHECK: u64 = 0x0001;
 const RAR5_FHCRYPT_CHKSUM: u64 = 0x0002;
 
@@ -1309,6 +1495,7 @@ pub struct UnifiedRarChunk {
     pub unp_unknown: bool,
     pub file_crc32: u32,
     pub has_crc32: bool,
+    pub blake2sp: Option<[u8; 32]>,
     /// Compression method: 0 = store (RAR5) / 0x30 = store (RAR4); >0 = compressed
     pub method: u8,
     pub unp_ver: u8,
@@ -1549,8 +1736,9 @@ pub fn parse_rar5_volume_with_password(
                     .replace('\\', "/");
                 cur += name_len;
 
-                // Parse Extra Area for Encryption Record (0x01)
+                // Parse Extra Area for Encryption Record (0x01) and Hash Record (0x02)
                 let mut crypt_info = None;
+                let mut blake2sp: Option<[u8; 32]> = None;
                 let extra_start = head_end.saturating_sub(extra_size);
                 if extra_size > 0 && extra_start >= cur {
                     let mut ex = extra_start;
@@ -1586,6 +1774,17 @@ pub fn parse_rar5_volume_with_password(
                                     use_hash_key: (enc_flags & RAR5_FHCRYPT_CHKSUM) != 0,
                                 });
                             }
+                        } else if rec_type == RAR5_FHEXTRA_HASH {
+                            let hash_type = read_vint(&hdr_slice, &mut ex)?;
+                            if hash_type == RAR5_HTYPE_BLAKE2 && ex + 32 <= rec_end {
+                                let digest: [u8; 32] =
+                                    hdr_slice[ex..ex + 32].try_into().unwrap();
+                                blake2sp = Some(digest);
+                            } else {
+                                return Err(NzbError::Archive(format!(
+                                    "Unsupported or truncated RAR5 file hash record (type={hash_type})"
+                                )));
+                            }
                         }
                         ex = rec_end;
                     }
@@ -1599,6 +1798,7 @@ pub fn parse_rar5_volume_with_password(
                         unp_unknown,
                         file_crc32,
                         has_crc32,
+                        blake2sp,
                         method,
                         unp_ver,
                         is_solid,
@@ -2082,6 +2282,7 @@ pub fn parse_rar4_unified_with_password(
                     unp_unknown: false,
                     file_crc32: file_crc,
                     has_crc32: true,
+                    blake2sp: None,
                     method,
                     unp_ver,
                     is_solid: (head_flags & RAR4_LHD_SOLID) != 0,
@@ -2164,6 +2365,7 @@ pub fn create_rar4_volumes_real(
                     file_crc
                 },
                 has_crc32: true,
+                blake2sp: None,
                 method,
                 unp_ver: 29,
                 is_solid: false,
@@ -2305,6 +2507,7 @@ pub struct RarChunkHeaderRef {
     pub unp_unknown: bool,
     pub file_crc32: u32,
     pub has_crc32: bool,
+    pub blake2sp: Option<[u8; 32]>,
     pub method: u8,
     pub unp_ver: u8,
     pub is_solid: bool,
@@ -2649,6 +2852,7 @@ fn parse_rar5_headers_from_file(
                 cur += name_len;
 
                 let mut crypt_info = None;
+                let mut blake2sp: Option<[u8; 32]> = None;
                 let extra_start = head_end.saturating_sub(extra_size);
                 if extra_size > 0 && extra_start >= cur {
                     let mut ex = extra_start;
@@ -2684,6 +2888,17 @@ fn parse_rar5_headers_from_file(
                                     use_hash_key: (enc_flags & RAR5_FHCRYPT_CHKSUM) != 0,
                                 });
                             }
+                        } else if rec_type == RAR5_FHEXTRA_HASH {
+                            let hash_type = read_vint(&hdr_slice, &mut ex)?;
+                            if hash_type == RAR5_HTYPE_BLAKE2 && ex + 32 <= rec_end {
+                                let digest: [u8; 32] =
+                                    hdr_slice[ex..ex + 32].try_into().unwrap();
+                                blake2sp = Some(digest);
+                            } else {
+                                return Err(NzbError::Archive(format!(
+                                    "Unsupported or truncated RAR5 file hash record (type={hash_type})"
+                                )));
+                            }
                         }
                         ex = rec_end;
                     }
@@ -2700,6 +2915,7 @@ fn parse_rar5_headers_from_file(
                         unp_unknown,
                         file_crc32,
                         has_crc32,
+                        blake2sp,
                         method,
                         unp_ver,
                         is_solid,
@@ -2963,6 +3179,7 @@ fn parse_rar4_headers_from_file(
                     unp_unknown: false,
                     file_crc32: file_crc,
                     has_crc32: true,
+                    blake2sp: None,
                     method,
                     unp_ver,
                     is_solid: (head_flags & RAR4_LHD_SOLID) != 0,
@@ -3023,6 +3240,7 @@ pub struct RarFileStreamSpec<'a> {
     pub unp_unknown: bool,
     pub expected_crc32: u32,
     pub has_crc32: bool,
+    pub expected_blake2sp: Option<[u8; 32]>,
     pub method: u8,
     pub unp_ver: u8,
     pub is_solid: bool,
@@ -3036,26 +3254,36 @@ pub struct RarFileStreamSpec<'a> {
 struct CrcCountingWriter<'a, W: Write> {
     inner: W,
     hasher: crc32fast::Hasher,
+    blake2sp: Option<Blake2spHasher>,
     written: u64,
     cancel: Option<&'a AtomicBool>,
 }
 
 impl<'a, W: Write> CrcCountingWriter<'a, W> {
-    fn new(inner: W, cancel: Option<&'a AtomicBool>) -> Self {
+    fn new(inner: W, enable_blake2sp: bool, cancel: Option<&'a AtomicBool>) -> Self {
         Self {
             inner,
             hasher: crc32fast::Hasher::new(),
+            blake2sp: if enable_blake2sp {
+                Some(Blake2spHasher::new())
+            } else {
+                None
+            },
             written: 0,
             cancel,
         }
     }
 
-    fn finish(mut self) -> io::Result<(u64, u32)> {
+    fn finish(mut self) -> io::Result<(u64, u32, Option<[u8; 32]>)> {
         if is_cancelled(self.cancel) {
             return Err(io::Error::other("cancelled"));
         }
         self.inner.flush()?;
-        Ok((self.written, self.hasher.finalize()))
+        Ok((
+            self.written,
+            self.hasher.finalize(),
+            self.blake2sp.map(|b| b.finalize()),
+        ))
     }
 }
 
@@ -3066,6 +3294,9 @@ impl<W: Write> Write for CrcCountingWriter<'_, W> {
         }
         let n = self.inner.write(buf)?;
         self.hasher.update(&buf[..n]);
+        if let Some(ref mut b2) = self.blake2sp {
+            b2.update(&buf[..n]);
+        }
         self.written += n as u64;
         Ok(n)
     }
@@ -3139,6 +3370,7 @@ fn stream_copy_stored<R: Read, W: Write>(
 fn stream_decode_rar5<R: Read, W: Write>(
     reader: &mut R,
     spec: &RarFileStreamSpec<'_>,
+    treat_err_as_wrong_pw: bool,
     state: &mut RarArchiveDecoderState,
     out: &mut W,
     cancel: Option<&AtomicBool>,
@@ -3159,7 +3391,7 @@ fn stream_decode_rar5<R: Read, W: Write>(
         let n = reader.read(&mut buf).map_err(|e| {
             if is_cancelled(cancel) {
                 RarDecodeFailure::Cancelled
-            } else if spec.encrypted {
+            } else if treat_err_as_wrong_pw {
                 RarDecodeFailure::WrongPassword
             } else {
                 RarDecodeFailure::Corrupt(format!("RAR5 read error: {e}"))
@@ -3172,7 +3404,7 @@ fn stream_decode_rar5<R: Read, W: Write>(
         let chunk = state.rar5.decode_available_cancellable(cancel).map_err(|e| {
             if matches!(e, NzbError::Cancelled) || is_cancelled(cancel) {
                 RarDecodeFailure::Cancelled
-            } else if spec.encrypted {
+            } else if treat_err_as_wrong_pw {
                 RarDecodeFailure::WrongPassword
             } else {
                 RarDecodeFailure::Corrupt(e.to_string())
@@ -3191,7 +3423,7 @@ fn stream_decode_rar5<R: Read, W: Write>(
     let tail = state.rar5.finish_cancellable(cancel).map_err(|e| {
         if matches!(e, NzbError::Cancelled) || is_cancelled(cancel) {
             RarDecodeFailure::Cancelled
-        } else if spec.encrypted {
+        } else if treat_err_as_wrong_pw {
             RarDecodeFailure::WrongPassword
         } else {
             RarDecodeFailure::Corrupt(e.to_string())
@@ -3258,10 +3490,15 @@ pub fn decode_rar_file_to_file_with_options(
             .map_err(|e| RarDecodeFailure::Corrupt(format!("Create parent dir error: {e}")))?;
     }
 
+    let enable_blake2sp = spec.expected_blake2sp.is_some();
     let make_writer = || -> std::result::Result<CrcCountingWriter<'_, BufWriter<File>>, RarDecodeFailure> {
         let f = File::create(target)
             .map_err(|e| RarDecodeFailure::Corrupt(format!("Create output file error: {e}")))?;
-        Ok(CrcCountingWriter::new(BufWriter::with_capacity(64 * 1024, f), cancel))
+        Ok(CrcCountingWriter::new(
+            BufWriter::with_capacity(64 * 1024, f),
+            enable_blake2sp,
+            cancel,
+        ))
     };
 
     if !spec.is_rar5 && spec.encrypted {
@@ -3323,7 +3560,7 @@ pub fn decode_rar_file_to_file_with_options(
 
             match decode_res {
                 Ok(()) => {
-                    let (written, raw_crc) = match writer.finish() {
+                    let (written, raw_crc, _) = match writer.finish() {
                         Ok(v) => v,
                         Err(e) => {
                             let _ = std::fs::remove_file(target);
@@ -3411,6 +3648,7 @@ pub fn decode_rar_file_to_file_with_options(
     };
 
     let mut writer = make_writer()?;
+    let treat_rar5_err_as_wrong_pw = spec.encrypted && !rar5_pw_verified;
     let decode_res = if let Some((ref key, ref iv)) = rar5_aes_key_iv {
         let mut reader = AesCbcStreamReader::new(
             CancellableReader::new(MultiVolumeChunkReader::new(slices.to_vec()), cancel),
@@ -3422,12 +3660,19 @@ pub fn decode_rar_file_to_file_with_options(
                 &mut reader,
                 spec.unpacked_size,
                 spec.unp_unknown,
-                !rar5_pw_verified,
+                treat_rar5_err_as_wrong_pw,
                 &mut writer,
                 cancel,
             )
         } else {
-            stream_decode_rar5(&mut reader, spec, state, &mut writer, cancel)
+            stream_decode_rar5(
+                &mut reader,
+                spec,
+                treat_rar5_err_as_wrong_pw,
+                state,
+                &mut writer,
+                cancel,
+            )
         }
     } else {
         let mut reader = CancellableReader::new(MultiVolumeChunkReader::new(slices.to_vec()), cancel);
@@ -3442,7 +3687,7 @@ pub fn decode_rar_file_to_file_with_options(
                     cancel,
                 )
             } else {
-                stream_decode_rar5(&mut reader, spec, state, &mut writer, cancel)
+                stream_decode_rar5(&mut reader, spec, false, state, &mut writer, cancel)
             }
         } else if spec.method == 0x30 {
             stream_copy_stored(
@@ -3479,7 +3724,7 @@ pub fn decode_rar_file_to_file_with_options(
             let _ = std::fs::remove_file(target);
             return Err(RarDecodeFailure::Cancelled);
         }
-        if matches!(e, RarDecodeFailure::WrongPassword) && !(keep_broken && rar5_pw_verified) {
+        if matches!(e, RarDecodeFailure::WrongPassword) && !rar5_pw_verified {
             drop(writer);
             let _ = std::fs::remove_file(target);
             return Err(RarDecodeFailure::WrongPassword);
@@ -3499,7 +3744,7 @@ pub fn decode_rar_file_to_file_with_options(
         return Err(RarDecodeFailure::Corrupt(reason));
     }
 
-    let (written, raw_crc) = match writer.finish() {
+    let (written, raw_crc, raw_blake2sp) = match writer.finish() {
         Ok(v) => v,
         Err(e) => {
             let _ = std::fs::remove_file(target);
@@ -3511,7 +3756,7 @@ pub fn decode_rar_file_to_file_with_options(
     };
 
     if !spec.unp_unknown && written != spec.unpacked_size {
-        if spec.encrypted && !(keep_broken && rar5_pw_verified) {
+        if spec.encrypted && !rar5_pw_verified {
             let _ = std::fs::remove_file(target);
             return Err(RarDecodeFailure::WrongPassword);
         }
@@ -3532,7 +3777,7 @@ pub fn decode_rar_file_to_file_with_options(
             None => raw_crc,
         };
         if check_crc != spec.expected_crc32 {
-            if spec.encrypted && !(keep_broken && rar5_pw_verified) {
+            if spec.encrypted && !rar5_pw_verified {
                 let _ = std::fs::remove_file(target);
                 return Err(RarDecodeFailure::WrongPassword);
             }
@@ -3540,6 +3785,26 @@ pub fn decode_rar_file_to_file_with_options(
                 "RAR CRC32 mismatch: expected {:08x}, got {check_crc:08x}",
                 spec.expected_crc32
             );
+            if keep_broken && written > 0 {
+                return Err(RarDecodeFailure::PartialCorrupt(msg));
+            }
+            let _ = std::fs::remove_file(target);
+            return Err(RarDecodeFailure::Corrupt(msg));
+        }
+    }
+
+    if let Some(expected_b2) = spec.expected_blake2sp {
+        let computed = raw_blake2sp.unwrap_or_else(|| Blake2spHasher::new().finalize());
+        let check_b2 = match rar5_hash_key {
+            Some(ref hk) => rar5_mac_blake2(hk, &computed),
+            None => computed,
+        };
+        if check_b2 != expected_b2 {
+            if spec.encrypted && !rar5_pw_verified {
+                let _ = std::fs::remove_file(target);
+                return Err(RarDecodeFailure::WrongPassword);
+            }
+            let msg = "RAR5 BLAKE2sp file hash mismatch".to_string();
             if keep_broken && written > 0 {
                 return Err(RarDecodeFailure::PartialCorrupt(msg));
             }
