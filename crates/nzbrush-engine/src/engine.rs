@@ -245,6 +245,14 @@ impl Drop for BackgroundLoops {
     }
 }
 
+struct PausedDirectUnpackState {
+    unpacker: DirectUnpacker,
+    next_du_order: usize,
+    completed_for_du: BTreeMap<usize, Option<PathBuf>>,
+    flat_unpack: bool,
+    unpack_dir: PathBuf,
+}
+
 /// Core NZBrush orchestration engine coordinating concurrent download & post-processing,
 /// PAR2, Direct Unpack, watch folder, RSS, indexers, schedules, scripts, and notifications.
 pub struct NzbEngine {
@@ -268,6 +276,10 @@ pub struct NzbEngine {
     clean_resume_cache: Mutex<HashMap<(String, usize), CleanFileResumeState>>,
     /// In-process clean pause/resume streaming PAR2 state keyed by `nzo_id`.
     clean_par2_cache: Mutex<HashMap<String, StreamingPar2Verifier>>,
+    /// In-process pause/resume Direct Unpack state keyed by `nzo_id` so pausing a running
+    /// download preserves extracted progress in `_UNPACK_` and resumes from the next volume
+    /// without re-reading or rewriting already-unpacked volumes.
+    paused_direct_unpack_cache: Mutex<HashMap<String, PausedDirectUnpackState>>,
     /// Event-driven wakeup for idle background worker loops.
     queue_notify: Arc<tokio::sync::Notify>,
     /// Jobs currently being downloaded or post-processed (prevents double-picking across concurrent workers).
@@ -340,6 +352,7 @@ impl NzbEngine {
             active_postproc_par2: Mutex::new(HashMap::new()),
             clean_resume_cache: Mutex::new(HashMap::new()),
             clean_par2_cache: Mutex::new(HashMap::new()),
+            paused_direct_unpack_cache: Mutex::new(HashMap::new()),
             queue_notify: Arc::new(tokio::sync::Notify::new()),
             active_download_ids: Mutex::new(HashSet::new()),
             active_postproc_ids: Mutex::new(HashSet::new()),
@@ -432,7 +445,43 @@ impl NzbEngine {
             .lock()
             .retain(|(id, _), _| id != nzo_id);
         self.clean_par2_cache.lock().remove(nzo_id);
+        self.paused_direct_unpack_cache.lock().remove(nzo_id);
         let _ = self.store.clear_clean_restart_state(nzo_id);
+    }
+
+    fn save_paused_direct_unpack(
+        &self,
+        nzo_id: &str,
+        direct_unpacker: &mut Option<DirectUnpacker>,
+        next_du_order: usize,
+        completed_for_du: BTreeMap<usize, Option<PathBuf>>,
+        flat_unpack: bool,
+    ) {
+        if self.is_shutdown_requested() || self.cancelled_jobs.lock().contains(nzo_id) {
+            drop(direct_unpacker.take());
+            return;
+        }
+        if let Some(mut du) = direct_unpacker.take() {
+            if !du.is_aborted() && du.is_started() {
+                du.flush_active_files();
+                let unpack_dir = du.unpack_dir().to_path_buf();
+                self.paused_direct_unpack_cache.lock().insert(
+                    nzo_id.to_string(),
+                    PausedDirectUnpackState {
+                        unpacker: du,
+                        next_du_order,
+                        completed_for_du,
+                        flat_unpack,
+                        unpack_dir,
+                    },
+                );
+                // Re-check after insert so a concurrent shutdown or job delete never leaves a
+                // paused DirectUnpacker behind (avoiding nested mutex acquisition).
+                if self.is_shutdown_requested() || self.cancelled_jobs.lock().contains(nzo_id) {
+                    self.paused_direct_unpack_cache.lock().remove(nzo_id);
+                }
+            }
+        }
     }
 
     fn persist_clean_restart_checkpoint(
@@ -811,6 +860,7 @@ impl NzbEngine {
             .split(',')
             .filter_map(|t| Self::parse_nzf_index(nzo_id, t))
             .collect();
+        self.paused_direct_unpack_cache.lock().remove(nzo_id);
         self.store.reorder_job_files(nzo_id, &indices, target_pos)
     }
 
@@ -826,6 +876,7 @@ impl NzbEngine {
             .split(',')
             .filter_map(|t| Self::parse_nzf_index(nzo_id, t))
             .collect();
+        self.paused_direct_unpack_cache.lock().remove(nzo_id);
         self.store
             .move_job_files_direction(nzo_id, &indices, direction, size)
     }
@@ -1387,6 +1438,7 @@ impl NzbEngine {
             .lock()
             .remove(&(nzo_id.to_string(), file_index));
         self.clean_par2_cache.lock().remove(nzo_id);
+        self.paused_direct_unpack_cache.lock().remove(nzo_id);
         let files = self.store.get_job_files(nzo_id)?;
         if let Some(f) = files.into_iter().find(|f| f.file_index == file_index) {
             self.store.mark_job_file_deleted(nzo_id, file_index)?;
@@ -1525,6 +1577,9 @@ impl NzbEngine {
     /// Persist in-memory clean-resume caches and pending/in-flight pre-publish post-processing
     /// streaming PAR2 state to SQLite during graceful shutdown so restarts avoid full-job disk re-reads.
     fn persist_in_memory_clean_caches(&self) {
+        // Drop any paused in-process DirectUnpacker instances during graceful shutdown so their
+        // `Drop` impl deletes unfinished `_UNPACK_` staging directories before process exit.
+        self.paused_direct_unpack_cache.lock().clear();
         let paused_files = std::mem::take(&mut *self.clean_resume_cache.lock());
         let mut paused_par2: HashMap<String, Arc<StreamingPar2Verifier>> =
             std::mem::take(&mut *self.clean_par2_cache.lock())
@@ -3550,6 +3605,9 @@ impl NzbEngine {
                 }
             }
         }
+        let cached_du = self.paused_direct_unpack_cache.lock().remove(&job.nzo_id);
+        let mut next_du_order: usize = 0;
+        let mut completed_for_du: BTreeMap<usize, Option<PathBuf>> = BTreeMap::new();
         let mut direct_unpacker: Option<DirectUnpacker> = if cfg.direct_unpack
             && job.pp_level.as_i32() >= PostProcessLevel::Unpack.as_i32()
         {
@@ -3568,22 +3626,42 @@ impl NzbEngine {
                 cfg.password_file.as_deref(),
             );
             let du_unpack_dir = job.work_dir.join(format!("_UNPACK_{}", job.nzo_id));
-            if du_unpack_dir.exists() {
-                let _ = std::fs::remove_dir_all(&du_unpack_dir);
+            let reusable_du = cached_du.and_then(|mut st| {
+                let prior_volumes_intact = st.next_du_order <= ordered_files.len()
+                    && ordered_files.iter().take(st.next_du_order).all(|f| {
+                        f.completed && job.work_dir.join(&f.filename).is_file()
+                    });
+                if st.flat_unpack == cfg.flat_unpack
+                    && st.unpack_dir == du_unpack_dir
+                    && !st.unpacker.is_aborted()
+                    && (!st.unpacker.is_started() || du_unpack_dir.is_dir())
+                    && prior_volumes_intact
+                {
+                    st.unpacker.set_passwords(candidates.clone());
+                    Some(st)
+                } else {
+                    drop(st);
+                    None
+                }
+            });
+            if let Some(st) = reusable_du {
+                next_du_order = st.next_du_order;
+                completed_for_du = st.completed_for_du;
+                Some(st.unpacker)
+            } else {
+                if du_unpack_dir.exists() {
+                    let _ = std::fs::remove_dir_all(&du_unpack_dir);
+                }
+                Some(DirectUnpacker::with_passwords(
+                    du_unpack_dir,
+                    cfg.flat_unpack,
+                    candidates,
+                ))
             }
-            Some(DirectUnpacker::with_passwords(
-                du_unpack_dir,
-                cfg.flat_unpack,
-                candidates,
-            ))
         } else {
+            drop(cached_du);
             None
         };
-
-        // Ordered Direct Unpack completion buffer so multi-file concurrency still feeds
-        // Volume 1 -> Volume 2 -> ... strictly in ascending file order.
-        let mut next_du_order: usize = 0;
-        let mut completed_for_du: BTreeMap<usize, Option<PathBuf>> = BTreeMap::new();
 
         // Pre-filter already completed on-disk files (fast-path for resumed/migrated jobs)
         let mut pending_files: VecDeque<(usize, JobFileRecord)> = VecDeque::new();
@@ -3612,12 +3690,14 @@ impl NzbEngine {
                             streaming_par2.clear_file_state(&file.filename);
                         }
                     }
-                    completed_for_du.insert(order_idx, Some(fpath));
-                    drain_direct_unpack_ordered(
-                        &mut direct_unpacker,
-                        &mut completed_for_du,
-                        &mut next_du_order,
-                    );
+                    if order_idx >= next_du_order {
+                        completed_for_du.insert(order_idx, Some(fpath));
+                        drain_direct_unpack_ordered(
+                            &mut direct_unpacker,
+                            &mut completed_for_du,
+                            &mut next_du_order,
+                        );
+                    }
                     continue;
                 }
             }
@@ -3674,6 +3754,13 @@ impl NzbEngine {
             self.clean_par2_cache
                 .lock()
                 .insert(job.nzo_id.clone(), streaming_par2);
+            self.save_paused_direct_unpack(
+                &job.nzo_id,
+                &mut direct_unpacker,
+                next_du_order,
+                completed_for_du,
+                cfg.flat_unpack,
+            );
             self.store.update_job(job)?;
             return Ok(DownloadPhaseOutcome::PausedByUser);
         }
@@ -4637,6 +4724,13 @@ impl NzbEngine {
                         cfg.direct_write,
                         cfg.article_cache_limit_bytes,
                     );
+                    self.save_paused_direct_unpack(
+                        &job.nzo_id,
+                        &mut direct_unpacker,
+                        next_du_order,
+                        completed_for_du,
+                        cfg.flat_unpack,
+                    );
                 }
                 _ => {
                     for af in active_files.values_mut() {
@@ -4656,6 +4750,13 @@ impl NzbEngine {
                 streaming_par2,
                 cfg.direct_write,
                 cfg.article_cache_limit_bytes,
+            );
+            self.save_paused_direct_unpack(
+                &job.nzo_id,
+                &mut direct_unpacker,
+                next_du_order,
+                completed_for_du,
+                cfg.flat_unpack,
             );
             self.store.update_job(job)?;
             return Ok(DownloadPhaseOutcome::PausedByRequiredServer(req_fail));
@@ -4692,6 +4793,13 @@ impl NzbEngine {
                 streaming_par2,
                 cfg.direct_write,
                 cfg.article_cache_limit_bytes,
+            );
+            self.save_paused_direct_unpack(
+                &job.nzo_id,
+                &mut direct_unpacker,
+                next_du_order,
+                completed_for_du,
+                cfg.flat_unpack,
             );
             self.store.update_job(job)?;
             return Ok(DownloadPhaseOutcome::PausedByUser);
@@ -8299,5 +8407,289 @@ mod tests {
             "Tokio async runtime stalled for {:?} during spawn_blocking PAR2 repair",
             max_gap
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_direct_unpack_preserves_progress_across_pause_resume_and_cleans_on_shutdown()
+    {
+        use nzbrush_core::archive::create_rar4_volumes_real;
+        use nzbrush_core::yenc::encode_yenc;
+        use nzbrush_nntp::protocol::dot_stuff_body;
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src_vols");
+        std::fs::create_dir_all(&src_dir).unwrap();
+
+        let movie_data: Vec<u8> = (0..180 * 1024usize)
+            .map(|i| ((i * 73 + 19) & 0xFF) as u8)
+            .collect();
+        let vol_names = vec![
+            "rel.part1.rar".to_string(),
+            "rel.part2.rar".to_string(),
+            "rel.part3.rar".to_string(),
+        ];
+        let vol_paths = create_rar4_volumes_real(
+            &[("movie.bin", movie_data.as_slice())],
+            &src_dir,
+            &vol_names,
+            false,
+            None,
+        )
+        .unwrap();
+
+        // Build yEnc articles (1 segment per volume) and an NZB referencing all 3 volumes.
+        let mut bodies: HashMap<String, Vec<u8>> = HashMap::new();
+        let mut nzb = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n");
+        for (idx, (vname, vpath)) in vol_names.iter().zip(&vol_paths).enumerate() {
+            let vbytes = std::fs::read(vpath).unwrap();
+            let mid = format!("du-vol-{idx}@test.local");
+            let encoded = encode_yenc(
+                &vbytes,
+                vname,
+                128,
+                Some((
+                    1,
+                    1,
+                    1,
+                    vbytes.len() as u64,
+                    vbytes.len() as u64,
+                    Some(crc32fast::hash(&vbytes)),
+                )),
+            );
+            bodies.insert(format!("<{mid}>"), encoded);
+            nzb.push_str(&format!(
+                "  <file poster=\"t@t\" date=\"1700000000\" subject=\"&quot;{vname}&quot; yEnc (1/1)\">\n\
+                 \x20   <groups><group>alt.binaries.test</group></groups>\n\
+                 \x20   <segments><segment bytes=\"{}\" number=\"1\">{mid}</segment></segments>\n\
+                 \x20 </file>\n",
+                vbytes.len()
+            ));
+        }
+        nzb.push_str("</nzb>\n");
+
+        // Gate release of volume 2 so we deterministically pause AFTER volume 1 is unpacked by DU.
+        let gate_open = Arc::new(AtomicBool::new(false));
+        let vol1_served = Arc::new(AtomicUsize::new(0));
+        let bodies = Arc::new(bodies);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv_bodies = Arc::clone(&bodies);
+        let srv_gate = Arc::clone(&gate_open);
+        let srv_v1 = Arc::clone(&vol1_served);
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let bmap = Arc::clone(&srv_bodies);
+                let gate = Arc::clone(&srv_gate);
+                let v1 = Arc::clone(&srv_v1);
+                tokio::spawn(async move {
+                    let (r, mut w) = sock.into_split();
+                    let mut reader = BufReader::new(r);
+                    let _ = w.write_all(b"200 sim ready\r\n").await;
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        let Ok(n) = reader.read_line(&mut line).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        let cmd = line.trim();
+                        if cmd.eq_ignore_ascii_case("QUIT") {
+                            let _ = w.write_all(b"205 bye\r\n").await;
+                            break;
+                        }
+                        if let Some(mid) = cmd
+                            .strip_prefix("BODY ")
+                            .or_else(|| cmd.strip_prefix("body "))
+                        {
+                            let mid = mid.trim();
+                            if mid == "<du-vol-1@test.local>" {
+                                while !gate.load(Ordering::Acquire) {
+                                    tokio::time::sleep(Duration::from_millis(10)).await;
+                                }
+                            }
+                            if let Some(raw) = bmap.get(mid) {
+                                let mut resp = format!("222 0 {mid}\r\n").into_bytes();
+                                resp.extend_from_slice(&dot_stuff_body(raw));
+                                let _ = w.write_all(&resp).await;
+                                let _ = w.flush().await;
+                                if mid == "<du-vol-0@test.local>" {
+                                    v1.fetch_add(1, Ordering::Release);
+                                }
+                            } else {
+                                let _ = w.write_all(b"430 missing\r\n").await;
+                                let _ = w.flush().await;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let data_dir = tmp.path().join("data");
+        let mut cfg = Config::with_base_dir(&data_dir);
+        cfg.direct_unpack = true;
+        cfg.direct_write = true;
+        cfg.servers = vec![ServerConfig {
+            name: "du_sim".into(),
+            display_name: "du_sim".into(),
+            host: "127.0.0.1".into(),
+            port,
+            connections: 1,
+            priority: 0,
+            enabled: true,
+            timeout_secs: 10,
+            ..Default::default()
+        }];
+        cfg.articles_per_request = 1;
+
+        let eng = NzbEngine::new(cfg).unwrap();
+        let add = eng
+            .add_nzb_bytes("du_pause.nzb", nzb.as_bytes(), AddJobOptions::default())
+            .await
+            .unwrap();
+        let nzo_id = add.nzo_ids[0].clone();
+        let job_rec = eng.store.get_job(&nzo_id).unwrap().unwrap();
+        let unpack_dir = job_rec.work_dir.join(format!("_UNPACK_{nzo_id}"));
+        let staged_movie = unpack_dir.join("movie.bin");
+
+        let loops = eng.spawn_background_loops();
+
+        // Wait until Direct Unpack has extracted volume 1 into `_UNPACK_<nzo_id>/movie.bin`.
+        let wait_du = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < wait_du {
+            if staged_movie.is_file()
+                && std::fs::metadata(&staged_movie).map(|m| m.len()).unwrap_or(0) > 0
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(
+            staged_movie.is_file(),
+            "DirectUnpacker must create staged movie.bin after volume 1"
+        );
+
+        // Pause the job while volume 2 is gated; then release the gate so the single in-flight
+        // volume 2 completes immediately while volume 3 is not fetched, settling into Paused.
+        assert!(eng.pause_job(&nzo_id).unwrap());
+        gate_open.store(true, Ordering::Release);
+        let wait_pause = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < wait_pause {
+            if let Ok(Some(j)) = eng.store.get_job(&nzo_id) {
+                if j.status == JobStatus::Paused
+                    && !eng.active_download_ids.lock().contains(&nzo_id)
+                {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        // Verify `_UNPACK_` progress is RETAINED while paused AND cached in engine!
+        assert!(
+            eng.paused_direct_unpack_cache.lock().contains_key(&nzo_id),
+            "paused DirectUnpacker state must be retained across pause"
+        );
+        assert!(
+            staged_movie.is_file(),
+            "_UNPACK_/movie.bin must remain on disk while paused"
+        );
+        #[cfg(unix)]
+        let paused_ino = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(&staged_movie).unwrap().ino()
+        };
+        let paused_len = std::fs::metadata(&staged_movie).unwrap().len();
+        assert!(paused_len > 0 && paused_len < movie_data.len() as u64);
+
+        // Resume job in the SAME process -> must continue from volume 3 without
+        // recreating `_UNPACK_/movie.bin`, and deliver ONLY complete `du_pause.bin`.
+        assert!(eng.resume_job(&nzo_id).unwrap());
+
+        let wait_done = Instant::now() + Duration::from_secs(15);
+        let mut completed_storage: Option<PathBuf> = None;
+        while Instant::now() < wait_done {
+            let hist = eng.store.list_history(false, false, None, None).unwrap();
+            if let Some(h) = hist.iter().find(|h| h.nzo_id == nzo_id) {
+                assert_eq!(h.status, "Completed");
+                completed_storage = Some(PathBuf::from(&h.storage));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let storage = completed_storage.expect("resumed DU job must complete");
+        let (delivered_dir, delivered_file) = if storage.is_file() {
+            (storage.parent().unwrap().to_path_buf(), storage.clone())
+        } else {
+            (storage.clone(), storage.join("du_pause.bin"))
+        };
+        assert_eq!(
+            delivered_file.file_name().and_then(|s| s.to_str()),
+            Some("du_pause.bin")
+        );
+        assert_eq!(std::fs::read(&delivered_file).unwrap(), movie_data);
+        assert!(
+            !delivered_dir.join("movie(1).bin").exists()
+                && !delivered_dir.join("movie_1.bin").exists(),
+            "resumed DU must not leave duplicate/colliding outputs"
+        );
+        // Hardlink publishing preserves the original staged inode when the file wasn't rewritten!
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let final_ino = std::fs::metadata(&delivered_file).unwrap().ino();
+            assert_eq!(
+                final_ino, paused_ino,
+                "resumed DirectUnpacker must continue writing the same file inode without rewriting prior volumes"
+            );
+        }
+
+        // Second check: pausing and then gracefully shutting down MUST clean up `_UNPACK_`!
+        gate_open.store(false, Ordering::Release);
+        let add2 = eng
+            .add_nzb_bytes("du_pause_shut.nzb", nzb.as_bytes(), AddJobOptions::default())
+            .await
+            .unwrap();
+        let nzo2 = add2.nzo_ids[0].clone();
+        let job2 = eng.store.get_job(&nzo2).unwrap().unwrap();
+        let unpack_dir2 = job2.work_dir.join(format!("_UNPACK_{nzo2}"));
+        let staged2 = unpack_dir2.join("movie.bin");
+
+        let wait_du2 = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < wait_du2 {
+            if staged2.is_file() && std::fs::metadata(&staged2).map(|m| m.len()).unwrap_or(0) > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(staged2.is_file());
+        assert!(eng.pause_job(&nzo2).unwrap());
+        gate_open.store(true, Ordering::Release);
+        let wait_pause2 = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < wait_pause2 {
+            if eng.paused_direct_unpack_cache.lock().contains_key(&nzo2) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(unpack_dir2.exists());
+
+        // Graceful shutdown must clear paused DirectUnpacker and remove `_UNPACK_` cleanly!
+        eng.request_shutdown();
+        eng.wait_for_active_flush(Duration::from_secs(5)).await;
+        assert!(
+            !unpack_dir2.exists(),
+            "graceful shutdown must clean up paused DirectUnpacker _UNPACK_ staging dir"
+        );
+        loops.abort_all();
+        srv.abort();
     }
 }
