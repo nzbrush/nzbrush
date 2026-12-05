@@ -176,6 +176,28 @@ fn effective() -> SimdCaps {
     })
 }
 
+/// `gf2p8affineqb` matrix (imm8 = 0) for the GF(2)-linear byte map sending bit `j` of the input
+/// to the byte `cols[j]`. The instruction sets output bit `i` to the parity of
+/// `input & matrix.byte[7 - i]`, so byte `7 - i` gathers bit `i` of every column.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+pub(crate) fn gf2p8_affine_from_cols(cols: [u8; 8]) -> u64 {
+    let mut m = 0u64;
+    for i in 0..8 {
+        let row = (0..8).fold(0u8, |r, j| r | (((cols[j] >> i) & 1) << j));
+        m |= (row as u64) << (8 * (7 - i));
+    }
+    m
+}
+
+/// Software model of `gf2p8affineqb` with imm8 = 0 (tests check matrix layouts on any host).
+#[cfg(test)]
+pub(crate) fn gf2p8_affine_model(x: u8, m: u64) -> u8 {
+    (0..8).fold(0u8, |r, i| {
+        let row = (m >> (8 * (7 - i))) as u8;
+        r | ((((row & x).count_ones() & 1) as u8) << i)
+    })
+}
+
 /// Shared x86_64 lane-transpose helpers (callers must run inside a `#[target_feature]`
 /// context enabling at least the named instruction set).
 #[cfg(target_arch = "x86_64")]

@@ -31,6 +31,8 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+mod gf256_simd;
+
 const RAR4_HEAD_MAIN: u8 = 0x73;
 const RAR4_HEAD_FILE: u8 = 0x74;
 const RAR4_HEAD_PROTECT: u8 = 0x78;
@@ -109,6 +111,102 @@ fn bounded_rev_stripe_size(buffer_count: usize) -> usize {
     ((8 * 1024 * 1024) / buffer_count.max(1)).clamp(4096, 256 * 1024) & !1
 }
 
+/// How many source stripes to read before one (possibly multithreaded) multiply-accumulate
+/// pass, keeping the batch buffer around 16 MiB.
+#[inline]
+fn rev_batch_count(stripe_size: usize) -> usize {
+    ((16 * 1024 * 1024) / stripe_size.max(1)).clamp(1, 64)
+}
+
+/// Batched source stripes for [`rows_mul_acc`]: `count` stripes of `stride` bytes each.
+struct StripeBatch {
+    buf: Vec<u8>,
+    stride: usize,
+    ids: Vec<usize>,
+}
+
+impl StripeBatch {
+    fn new(stride: usize, cap: usize) -> Self {
+        Self {
+            buf: vec![0u8; stride * cap],
+            stride,
+            ids: Vec::with_capacity(cap),
+        }
+    }
+
+    fn is_full(&self) -> bool {
+        self.ids.len() * self.stride >= self.buf.len()
+    }
+
+    /// Next free stripe slot, tagged with source index `id`.
+    fn push(&mut self, id: usize) -> &mut [u8] {
+        let k = self.ids.len();
+        self.ids.push(id);
+        &mut self.buf[k * self.stride..(k + 1) * self.stride]
+    }
+
+    fn srcs(&self, len: usize) -> Vec<&[u8]> {
+        (0..self.ids.len())
+            .map(|k| &self.buf[k * self.stride..k * self.stride + len])
+            .collect()
+    }
+}
+
+/// `dsts[i][..len] ^= sum_k coeff(i, k) * srcs[k][..len]` over GF(2^8) or GF(2^16).
+///
+/// Large passes split the byte range into column blocks handled by scoped worker threads;
+/// every block is independent because the field operations are element-wise.
+fn rows_mul_acc<C: Copy + Send + Sync>(
+    dsts: &mut [Vec<u8>],
+    len: usize,
+    srcs: &[&[u8]],
+    coeff: &(dyn Fn(usize, usize) -> C + Sync),
+    kernel: fn(&mut [u8], &[u8], C),
+) {
+    const MIN_PARALLEL_WORK: usize = 4 * 1024 * 1024;
+    const MIN_BLOCK: usize = 16 * 1024;
+    let work = dsts.len().saturating_mul(srcs.len()).saturating_mul(len);
+    let threads = if work >= MIN_PARALLEL_WORK {
+        std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(8)
+            .min(len / MIN_BLOCK)
+            .max(1)
+    } else {
+        1
+    };
+    let run = |rows: Vec<&mut [u8]>, start: usize| {
+        for (i, dst) in rows.into_iter().enumerate() {
+            let end = start + dst.len();
+            for (k, src) in srcs.iter().enumerate() {
+                kernel(dst, &src[start..end], coeff(i, k));
+            }
+        }
+    };
+    if threads <= 1 {
+        run(dsts.iter_mut().map(|d| &mut d[..len]).collect(), 0);
+        return;
+    }
+    // 64-byte aligned (hence even, as GF(2^16) words require) column blocks.
+    let block = len.div_ceil(threads).next_multiple_of(64);
+    let mut per_block: Vec<Vec<&mut [u8]>> = (0..len.div_ceil(block)).map(|_| Vec::new()).collect();
+    for dst in dsts.iter_mut() {
+        for (b, piece) in dst[..len].chunks_mut(block).enumerate() {
+            per_block[b].push(piece);
+        }
+    }
+    std::thread::scope(|s| {
+        let mut blocks = per_block.into_iter().enumerate();
+        let first = blocks.next();
+        for (b, rows) in blocks {
+            s.spawn(move || run(rows, b * block));
+        }
+        if let Some((_, rows)) = first {
+            run(rows, 0);
+        }
+    });
+}
+
 // ============================================================================
 // GF(2^8) (polynomial 0x11D) Reed-Solomon Codec
 // ============================================================================
@@ -170,36 +268,13 @@ impl Gf256 {
         }
         Ok(self.exp[255 - (self.log[a as usize] as usize)])
     }
-
-    fn mul_table(&self, coeff: u8) -> [u8; 256] {
-        let mut tbl = [0u8; 256];
-        if coeff == 0 {
-            return tbl;
-        }
-        let lc = self.log[coeff as usize] as usize;
-        for (i, slot) in tbl.iter_mut().enumerate().skip(1) {
-            *slot = self.exp[lc + (self.log[i] as usize)];
-        }
-        tbl
-    }
 }
 
+/// `dst ^= coeff * src` over GF(2^8)/0x11D (SIMD-dispatched, see [`gf256_simd`]).
 #[inline]
 fn gf256_mul_acc(dst: &mut [u8], src: &[u8], coeff: u8) {
     debug_assert_eq!(dst.len(), src.len());
-    if coeff == 0 {
-        return;
-    }
-    if coeff == 1 {
-        for (d, &s) in dst.iter_mut().zip(src) {
-            *d ^= s;
-        }
-        return;
-    }
-    let tbl = gf256().mul_table(coeff);
-    for (d, &s) in dst.iter_mut().zip(src) {
-        *d ^= tbl[s as usize];
-    }
+    gf256_simd::mul_acc(dst, src, coeff);
 }
 
 /// Builds the systematic Vandermonde encoding rows `E[row]` (`0..data_count`) for embedded
@@ -417,67 +492,15 @@ impl Gf65536 {
         let idx = (65535 - (self.log[a as usize] as usize)) % 65535;
         Ok(self.exp[idx])
     }
-
-    fn nibble_tables(&self, coeff: u16) -> [[u16; 16]; 4] {
-        let mut tbl = [[0u16; 16]; 4];
-        if coeff == 0 {
-            return tbl;
-        }
-        for (nib, slot) in tbl.iter_mut().enumerate() {
-            let shift = nib * 4;
-            let p1 = self.mul(coeff, 1u16 << shift);
-            let p2 = self.mul(coeff, 2u16 << shift);
-            let p4 = self.mul(coeff, 4u16 << shift);
-            let p8 = self.mul(coeff, 8u16 << shift);
-            for (x, entry) in slot.iter_mut().enumerate().skip(1) {
-                let mut acc = 0u16;
-                if (x & 1) != 0 {
-                    acc ^= p1;
-                }
-                if (x & 2) != 0 {
-                    acc ^= p2;
-                }
-                if (x & 4) != 0 {
-                    acc ^= p4;
-                }
-                if (x & 8) != 0 {
-                    acc ^= p8;
-                }
-                *entry = acc;
-            }
-        }
-        tbl
-    }
 }
 
+/// `dst ^= coeff * src` over GF(2^16)/0x1100B on little-endian words. RecVol5 shares the
+/// PAR2 field and word order, so this reuses the PAR2 SIMD multiply-add kernels.
 #[inline]
 fn gf65536_mul_acc(dst: &mut [u8], src: &[u8], coeff: u16) {
     debug_assert_eq!(dst.len(), src.len());
     debug_assert!(dst.len().is_multiple_of(2));
-    if coeff == 0 {
-        return;
-    }
-    if coeff == 1 {
-        for (d, &s) in dst.iter_mut().zip(src) {
-            *d ^= s;
-        }
-        return;
-    }
-    let tbl = gf65536().nibble_tables(coeff);
-    for (dc, sc) in dst
-        .as_chunks_mut::<2>()
-        .0
-        .iter_mut()
-        .zip(src.as_chunks::<2>().0)
-    {
-        let lo = sc[0] as usize;
-        let hi = sc[1] as usize;
-        let prod =
-            tbl[0][lo & 0x0F] ^ tbl[1][lo >> 4] ^ tbl[2][hi & 0x0F] ^ tbl[3][hi >> 4];
-        let bytes = prod.to_le_bytes();
-        dc[0] ^= bytes[0];
-        dc[1] ^= bytes[1];
-    }
+    crate::par2::gf_mul_add_slice(dst, src, coeff);
 }
 
 /// Builds the RAR5 `RecVol5` Cauchy encoder rows over GF(2^16):
@@ -2820,7 +2843,7 @@ fn create_rev_volumes_impl(
     let mut gen_guard = TempFilesGuard::new(tmp_paths.clone());
 
     let stripe_size = bounded_rev_stripe_size(rev_count);
-    let mut io_buf = vec![0u8; stripe_size];
+    let mut batch = StripeBatch::new(stripe_size, rev_batch_count(stripe_size));
     let mut rec_stripes = vec![vec![0u8; stripe_size]; rev_count];
 
     let mut stripe_off = 0u64;
@@ -2830,31 +2853,40 @@ fn create_rev_volumes_impl(
             buf[..stripe_len].fill(0);
         }
 
+        let flush = |batch: &mut StripeBatch, rec: &mut [Vec<u8>]| {
+            if batch.ids.is_empty() {
+                return;
+            }
+            let srcs = batch.srcs(stripe_len);
+            let ids = &batch.ids;
+            match format {
+                RevFormat::Rar4Gf256 => {
+                    let rows = rows_gf256.as_ref().unwrap();
+                    rows_mul_acc(rec, stripe_len, &srcs, &|r, k| rows[r][ids[k]], gf256_mul_acc);
+                }
+                RevFormat::Rar5Gf65536 => {
+                    let rows = rows_gf65536.as_ref().unwrap();
+                    rows_mul_acc(rec, stripe_len, &srcs, &|r, k| rows[r][ids[k]], gf65536_mul_acc);
+                }
+            }
+            batch.ids.clear();
+        };
         for (d, vp) in rar_volumes.iter().enumerate() {
             if stripe_off >= orig_sizes[d] {
                 continue;
             }
             let read_len = (orig_sizes[d] - stripe_off).min(stripe_len as u64) as usize;
+            let io_buf = batch.push(d);
             let mut f = File::open(vp)?;
             read_exact_at(&mut f, stripe_off, &mut io_buf[..read_len])?;
             if read_len < stripe_len {
                 io_buf[read_len..stripe_len].fill(0);
             }
-            match format {
-                RevFormat::Rar4Gf256 => {
-                    let rows = rows_gf256.as_ref().unwrap();
-                    for (r, rbuf) in rec_stripes.iter_mut().enumerate() {
-                        gf256_mul_acc(&mut rbuf[..stripe_len], &io_buf[..stripe_len], rows[r][d]);
-                    }
-                }
-                RevFormat::Rar5Gf65536 => {
-                    let rows = rows_gf65536.as_ref().unwrap();
-                    for (r, rbuf) in rec_stripes.iter_mut().enumerate() {
-                        gf65536_mul_acc(&mut rbuf[..stripe_len], &io_buf[..stripe_len], rows[r][d]);
-                    }
-                }
+            if batch.is_full() {
+                flush(&mut batch, &mut rec_stripes);
             }
         }
+        flush(&mut batch, &mut rec_stripes);
 
         for r in 0..rev_count {
             tmp_files[r].write_all(&rec_stripes[r][..stripe_len])?;
@@ -3279,8 +3311,8 @@ pub fn repair_rar_rev_volumes(
 
         let stripe_size = bounded_rev_stripe_size(m);
         let mut rhs = vec![vec![0u8; stripe_size]; m];
-        let mut io_buf = vec![0u8; stripe_size];
-        let mut out_buf = vec![0u8; stripe_size];
+        let mut batch = StripeBatch::new(stripe_size, rev_batch_count(stripe_size));
+        let mut out_bufs = vec![vec![0u8; stripe_size]; m];
 
         let decode_len = match format {
             RevFormat::Rar4Gf256 if is_new_style => vol_size - RAR4_REV_FOOTER_LEN as u64,
@@ -3308,7 +3340,25 @@ pub fn repair_rar_rev_volumes(
                 }
             }
 
-            // Subtract all intact data volume contributions.
+            // Subtract all intact data volume contributions, a batch of stripes at a time.
+            let flush = |batch: &mut StripeBatch, rhs: &mut [Vec<u8>]| {
+                if batch.ids.is_empty() {
+                    return;
+                }
+                let srcs = batch.srcs(stripe_len);
+                let ids = &batch.ids;
+                match format {
+                    RevFormat::Rar4Gf256 => {
+                        let rows = rows_256.as_ref().unwrap();
+                        rows_mul_acc(rhs, stripe_len, &srcs, &|i, k| rows[i][ids[k]], gf256_mul_acc);
+                    }
+                    RevFormat::Rar5Gf65536 => {
+                        let rows = rows_65536.as_ref().unwrap();
+                        rows_mul_acc(rhs, stripe_len, &srcs, &|i, k| rows[i][ids[k]], gf65536_mul_acc);
+                    }
+                }
+                batch.ids.clear();
+            };
             for (slot, &d) in intact_indices.iter().enumerate() {
                 let d_size = match format {
                     RevFormat::Rar5Gf65536 => orig_sizes[d],
@@ -3318,6 +3368,7 @@ pub fn repair_rar_rev_volumes(
                     continue;
                 }
                 let read_len = (d_size - stripe_off).min(stripe_len as u64) as usize;
+                let io_buf = batch.push(d);
                 if keep_open {
                     let f = open_intact[slot].as_mut().unwrap();
                     read_exact_at(f, stripe_off, &mut io_buf[..read_len])?;
@@ -3328,55 +3379,35 @@ pub fn repair_rar_rev_volumes(
                 if read_len < stripe_len {
                     io_buf[read_len..stripe_len].fill(0);
                 }
-
-                match format {
-                    RevFormat::Rar4Gf256 => {
-                        let rows = rows_256.as_ref().unwrap();
-                        for (i, rbuf) in rhs.iter_mut().enumerate() {
-                            gf256_mul_acc(
-                                &mut rbuf[..stripe_len],
-                                &io_buf[..stripe_len],
-                                rows[i][d],
-                            );
-                        }
-                    }
-                    RevFormat::Rar5Gf65536 => {
-                        let rows = rows_65536.as_ref().unwrap();
-                        for (i, rbuf) in rhs.iter_mut().enumerate() {
-                            gf65536_mul_acc(
-                                &mut rbuf[..stripe_len],
-                                &io_buf[..stripe_len],
-                                rows[i][d],
-                            );
-                        }
-                    }
+                if batch.is_full() {
+                    check_cancel(cancel)?;
+                    flush(&mut batch, &mut rhs);
                 }
             }
+            flush(&mut batch, &mut rhs);
 
-            // Reconstruct each damaged/missing volume stripe and stream to temp file.
+            // Reconstruct every damaged/missing volume stripe, then stream to temp files.
+            for out in &mut out_bufs {
+                out[..stripe_len].fill(0);
+            }
+            let srcs: Vec<&[u8]> = rhs.iter().map(|r| &r[..stripe_len]).collect();
+            match format {
+                RevFormat::Rar4Gf256 => {
+                    let inv = inv_256.as_ref().unwrap();
+                    rows_mul_acc(&mut out_bufs, stripe_len, &srcs, &|j, i| inv[j][i], gf256_mul_acc);
+                }
+                RevFormat::Rar5Gf65536 => {
+                    let inv = inv_65536.as_ref().unwrap();
+                    rows_mul_acc(&mut out_bufs, stripe_len, &srcs, &|j, i| inv[j][i], gf65536_mul_acc);
+                }
+            }
             for (j, &bad_d) in bad_indices.iter().enumerate() {
-                out_buf[..stripe_len].fill(0);
+                let out_buf = &out_bufs[j];
                 match format {
                     RevFormat::Rar4Gf256 => {
-                        let inv = inv_256.as_ref().unwrap();
-                        for (i, rbuf) in rhs.iter().enumerate() {
-                            gf256_mul_acc(
-                                &mut out_buf[..stripe_len],
-                                &rbuf[..stripe_len],
-                                inv[j][i],
-                            );
-                        }
                         tmp_files[j].write_all(&out_buf[..stripe_len])?;
                     }
                     RevFormat::Rar5Gf65536 => {
-                        let inv = inv_65536.as_ref().unwrap();
-                        for (i, rbuf) in rhs.iter().enumerate() {
-                            gf65536_mul_acc(
-                                &mut out_buf[..stripe_len],
-                                &rbuf[..stripe_len],
-                                inv[j][i],
-                            );
-                        }
                         if stripe_off < orig_sizes[bad_d] {
                             let write_len = (orig_sizes[bad_d] - stripe_off)
                                 .min(stripe_len as u64)
@@ -3605,6 +3636,62 @@ mod tests {
     use super::*;
     use crate::rar::{create_rar4_volumes_real, create_rar5_volumes, parse_any_rar_volume};
     use tempfile::TempDir;
+
+    #[test]
+    fn rows_mul_acc_threaded_column_split_matches_naive() {
+        let len = 262_142usize; // even, not a multiple of the column block
+        let srcs_owned: Vec<Vec<u8>> = (0..5u32)
+            .map(|k| (0..len as u32).map(|i| (i.wrapping_mul(2_654_435_761) >> (k + 5)) as u8).collect())
+            .collect();
+        let srcs: Vec<&[u8]> = srcs_owned.iter().map(|v| v.as_slice()).collect();
+        let init: Vec<Vec<u8>> = (0..4u32)
+            .map(|r| (0..len as u32 + 10).map(|i| (i ^ r.wrapping_mul(77)) as u8).collect())
+            .collect();
+        let c8 = |i: usize, k: usize| (3 + 17 * i + 29 * k) as u8;
+        let c16 = |i: usize, k: usize| (0x1001 + 4099 * i + 257 * k) as u16;
+
+        let mut want8 = init.clone();
+        let mut want16 = init.clone();
+        for i in 0..4 {
+            for (k, src) in srcs.iter().enumerate() {
+                for b in 0..len {
+                    want8[i][b] ^= gf256().mul(c8(i, k), src[b]);
+                }
+                for w in (0..len).step_by(2) {
+                    let p = gf65536().mul(c16(i, k), u16::from_le_bytes([src[w], src[w + 1]]));
+                    let d = u16::from_le_bytes([want16[i][w], want16[i][w + 1]]) ^ p;
+                    want16[i][w..w + 2].copy_from_slice(&d.to_le_bytes());
+                }
+            }
+        }
+        let mut got8 = init.clone();
+        rows_mul_acc(&mut got8, len, &srcs, &c8, gf256_mul_acc);
+        assert_eq!(got8, want8);
+        let mut got16 = init;
+        rows_mul_acc(&mut got16, len, &srcs, &c16, gf65536_mul_acc);
+        assert_eq!(got16, want16);
+    }
+
+    #[test]
+    fn gf65536_mul_acc_matches_log_exp_product_at_every_simd_level() {
+        let gf = gf65536();
+        let src: Vec<u8> = (0..4102u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+        let base: Vec<u8> = (0..4102u32).map(|i| (i.wrapping_mul(40_503) >> 3) as u8).collect();
+        for caps in crate::simd::all_supported() {
+            for &coeff in &[0u16, 1, 2, 0x100B, 0x8000, 0xFFFF, 0x1234] {
+                for &len in &[0usize, 2, 30, 32, 34, 510, 4102] {
+                    let mut want = base[..len].to_vec();
+                    for (w, s) in want.as_chunks_mut::<2>().0.iter_mut().zip(src.as_chunks::<2>().0) {
+                        let d = u16::from_le_bytes(*w) ^ gf.mul(coeff, u16::from_le_bytes(*s));
+                        *w = d.to_le_bytes();
+                    }
+                    let mut got = base[..len].to_vec();
+                    crate::simd::with_caps(caps, || gf65536_mul_acc(&mut got, &src[..len], coeff));
+                    assert_eq!(got, want, "{} coeff={coeff:#x} len={len}", caps.describe());
+                }
+            }
+        }
+    }
 
     fn make_synthetic_rar4(payload_len: usize, seed: u8) -> Vec<u8> {
         let mut buf = Vec::with_capacity(payload_len + 96);

@@ -1122,9 +1122,9 @@ mod x86_simd {
 }
 
 /// Multiply-accumulate slice `src` by GF(2^16) factor `coeff` into `dst` (little-endian u16 words).
+/// Also used by RAR5 `RecVol5`, which shares the 0x1100B field and word order.
 #[inline]
-#[allow(dead_code)]
-fn gf_mul_add_slice(dst: &mut [u8], src: &[u8], coeff: u16) {
+pub(crate) fn gf_mul_add_slice(dst: &mut [u8], src: &[u8], coeff: u16) {
     if coeff == 0 {
         return;
     }
