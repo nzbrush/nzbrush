@@ -147,7 +147,7 @@ fn deinterleave_slice(src: &[u8], lo: &mut [u8], hi: &mut [u8]) {
     #[cfg(target_arch = "aarch64")]
     let mut i = {
         use std::arch::aarch64::*;
-        let simd_words = words & !15usize;
+        let simd_words = if crate::simd::neon() { words & !15usize } else { 0 };
         if simd_words > 0 {
             // SAFETY: NEON is mandatory on aarch64 and `simd_words * 2 <= src.len()`, `simd_words <= lo/hi.len()`.
             unsafe {
@@ -169,10 +169,10 @@ fn deinterleave_slice(src: &[u8], lo: &mut [u8], hi: &mut [u8]) {
     };
     #[cfg(target_arch = "x86_64")]
     let mut i = {
-        if words >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+        if words >= 32 && crate::simd::x86_avx2() {
             // SAFETY: AVX2 support verified via runtime feature detection; slice lengths bounded by `words`.
             unsafe { x86_simd::deinterleave_avx2(src, lo, hi, words) }
-        } else if words >= 16 && std::arch::is_x86_feature_detected!("ssse3") {
+        } else if words >= 16 && crate::simd::x86_ssse3() {
             // SAFETY: SSSE3 support verified via runtime feature detection; slice lengths bounded by `words`.
             unsafe { x86_simd::deinterleave_ssse3(src, lo, hi, words) }
         } else {
@@ -195,7 +195,7 @@ fn interleave_slice(lo: &[u8], hi: &[u8], dst: &mut [u8]) {
     #[cfg(target_arch = "aarch64")]
     let mut i = {
         use std::arch::aarch64::*;
-        let simd_words = words & !15usize;
+        let simd_words = if crate::simd::neon() { words & !15usize } else { 0 };
         if simd_words > 0 {
             // SAFETY: NEON is mandatory on aarch64 and `simd_words * 2 <= dst.len()`, `simd_words <= lo/hi.len()`.
             unsafe {
@@ -216,7 +216,7 @@ fn interleave_slice(lo: &[u8], hi: &[u8], dst: &mut [u8]) {
     };
     #[cfg(target_arch = "x86_64")]
     let mut i = {
-        if words >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+        if words >= 32 && crate::simd::x86_avx2() {
             // SAFETY: AVX2 support verified via runtime feature detection; slice lengths bounded by `words`.
             unsafe { x86_simd::interleave_avx2(lo, hi, dst, words) }
         } else if words >= 16 {
@@ -252,7 +252,7 @@ fn split_interleaved_to_nibbles(
     #[cfg(target_arch = "aarch64")]
     let mut i = {
         use std::arch::aarch64::*;
-        let simd_words = words & !15usize;
+        let simd_words = if crate::simd::neon() { words & !15usize } else { 0 };
         if simd_words > 0 {
             // SAFETY: NEON is mandatory on aarch64 and all buffers hold at least `simd_words` bytes.
             unsafe {
@@ -281,10 +281,10 @@ fn split_interleaved_to_nibbles(
     };
     #[cfg(target_arch = "x86_64")]
     let mut i = {
-        if words >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+        if words >= 32 && crate::simd::x86_avx2() {
             // SAFETY: AVX2 support verified via runtime feature detection; slice lengths bounded by `words`.
             unsafe { x86_simd::split_interleaved_avx2(src, n0, n1, n2, n3, words) }
-        } else if words >= 16 && std::arch::is_x86_feature_detected!("ssse3") {
+        } else if words >= 16 && crate::simd::x86_ssse3() {
             // SAFETY: SSSE3 support verified via runtime feature detection; slice lengths bounded by `words`.
             unsafe { x86_simd::split_interleaved_ssse3(src, n0, n1, n2, n3, words) }
         } else {
@@ -324,7 +324,7 @@ fn split_planar_to_nibbles(
     #[cfg(target_arch = "aarch64")]
     let mut i = {
         use std::arch::aarch64::*;
-        let simd_words = words & !15usize;
+        let simd_words = if crate::simd::neon() { words & !15usize } else { 0 };
         if simd_words > 0 {
             // SAFETY: NEON is mandatory on aarch64 and all buffers hold at least `simd_words` bytes.
             unsafe {
@@ -356,7 +356,7 @@ fn split_planar_to_nibbles(
     };
     #[cfg(target_arch = "x86_64")]
     let mut i = {
-        if words >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+        if words >= 32 && crate::simd::x86_avx2() {
             // SAFETY: AVX2 support verified via runtime feature detection; slice lengths bounded by `words`.
             unsafe { x86_simd::split_planar_avx2(lo, hi, n0, n1, n2, n3, words) }
         } else if words >= 16 {
@@ -401,7 +401,7 @@ fn gf_mul_add_planar_1out(
     #[cfg(target_arch = "aarch64")]
     let mut i = {
         use std::arch::aarch64::*;
-        let simd_words = words & !15usize;
+        let simd_words = if crate::simd::neon() { words & !15usize } else { 0 };
         if simd_words > 0 {
             // SAFETY: NEON is mandatory on aarch64 and pointers advance by 16 up to `simd_words`.
             unsafe {
@@ -451,10 +451,10 @@ fn gf_mul_add_planar_1out(
     };
     #[cfg(target_arch = "x86_64")]
     let mut i = {
-        if words >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+        if words >= 32 && crate::simd::x86_avx2() {
             // SAFETY: AVX2 support verified via runtime feature detection; slice lengths bounded by `words`.
             unsafe { x86_simd::gf_mul_add_planar_1out_avx2(dst_lo, dst_hi, n0, n1, n2, n3, tbl, words) }
-        } else if words >= 16 && std::arch::is_x86_feature_detected!("ssse3") {
+        } else if words >= 16 && crate::simd::x86_ssse3() {
             // SAFETY: SSSE3 support verified via runtime feature detection; slice lengths bounded by `words`.
             unsafe { x86_simd::gf_mul_add_planar_1out_ssse3(dst_lo, dst_hi, n0, n1, n2, n3, tbl, words) }
         } else {
@@ -503,7 +503,7 @@ fn gf_mul_add_planar_2out(
     #[cfg(target_arch = "aarch64")]
     let mut i = {
         use std::arch::aarch64::*;
-        let simd_words = words & !15usize;
+        let simd_words = if crate::simd::neon() { words & !15usize } else { 0 };
         if simd_words > 0 {
             // SAFETY: NEON is mandatory on aarch64 and all slices have at least `simd_words` bytes.
             unsafe {
@@ -584,7 +584,7 @@ fn gf_mul_add_planar_2out(
     let mut i = {
         // On 16-register x86_64, executing two zero-spill 1-output passes over L1-resident
         // nibble planes avoids spilling half of the 16 lookup table registers to the stack.
-        if words >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+        if words >= 32 && crate::simd::x86_avx2() {
             // SAFETY: AVX2 support verified via runtime feature detection; slice lengths bounded by `words`.
             unsafe {
                 let n = x86_simd::gf_mul_add_planar_1out_avx2(
@@ -595,7 +595,7 @@ fn gf_mul_add_planar_2out(
                 );
                 n
             }
-        } else if words >= 16 && std::arch::is_x86_feature_detected!("ssse3") {
+        } else if words >= 16 && crate::simd::x86_ssse3() {
             // SAFETY: SSSE3 support verified via runtime feature detection; slice lengths bounded by `words`.
             unsafe {
                 let n = x86_simd::gf_mul_add_planar_1out_ssse3(
@@ -1137,9 +1137,11 @@ fn gf_mul_add_slice(dst: &mut [u8], src: &[u8], coeff: u16) {
         return;
     }
     #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: NEON is mandatory on aarch64.
+    if crate::simd::neon() {
+        // SAFETY: NEON availability checked via the shared SIMD dispatch.
         unsafe { gf_mul_add_slice_neon(&mut dst[..len], &src[..len], coeff) }
+    } else {
+        gf_mul_add_slice_table(&mut dst[..len], &src[..len], coeff);
     }
     #[cfg(target_arch = "x86_64")]
     {

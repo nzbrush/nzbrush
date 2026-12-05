@@ -10,6 +10,7 @@ pub mod rar;
 pub mod rar4_lz;
 pub mod rar_recovery;
 pub mod schedule;
+pub mod simd;
 pub mod sorting;
 pub mod state;
 pub mod storage;
