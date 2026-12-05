@@ -878,37 +878,47 @@ impl Rar5StreamDecoder {
             self.in_byte_pos = 0;
         }
 
-        // Apply any ready filters and emit safe decoded bytes immediately
+        // Emit safe decoded bytes and apply ready filters to the OUTPUT buffer only — NEVER
+        // mutate `self.window` in-place, because RAR5 LZ77 back-references always read the
+        // pre-filter dictionary bytes.
         let produced_in_file =
             self.window_discarded + self.window.len().saturating_sub(self.file_start);
-        // Apply completed filters whose range is fully decoded
         let mut safe_limit = produced_in_file;
-        let mut idx = 0;
-        while idx < self.filters.len() {
-            let f = self.filters[idx].clone();
+        for f in &self.filters {
             let f_end = f.block_start.saturating_add(f.block_length);
-            if f_end <= produced_in_file {
-                let abs_start =
-                    self.file_start + f.block_start.saturating_sub(self.window_discarded);
-                let abs_end = self.file_start + f_end.saturating_sub(self.window_discarded);
-                apply_rar5_filter(&mut self.window[abs_start..abs_end], &f, f.block_start);
-                self.filters.remove(idx);
-            } else {
+            if f_end > produced_in_file {
                 safe_limit = safe_limit.min(f.block_start);
-                idx += 1;
             }
         }
 
-        let out = if safe_limit > self.emitted_in_file {
-            let rel_start =
-                self.file_start + self.emitted_in_file.saturating_sub(self.window_discarded);
+        let emit_base = self.emitted_in_file;
+        let mut out = if safe_limit > emit_base {
+            let rel_start = self.file_start + emit_base.saturating_sub(self.window_discarded);
             let rel_end = self.file_start + safe_limit.saturating_sub(self.window_discarded);
-            let slice = self.window[rel_start..rel_end].to_vec();
-            self.emitted_in_file = safe_limit;
-            slice
+            self.window[rel_start..rel_end].to_vec()
         } else {
             Vec::new()
         };
+
+        let mut idx = 0;
+        while idx < self.filters.len() {
+            let f_end = self.filters[idx]
+                .block_start
+                .saturating_add(self.filters[idx].block_length);
+            if f_end <= safe_limit {
+                let f = self.filters.remove(idx);
+                if f.block_start >= emit_base && f_end > f.block_start {
+                    let o_start = f.block_start - emit_base;
+                    let o_end = f_end - emit_base;
+                    apply_rar5_filter(&mut out[o_start..o_end], &f, f.block_start);
+                }
+            } else {
+                idx += 1;
+            }
+        }
+        if safe_limit > self.emitted_in_file {
+            self.emitted_in_file = safe_limit;
+        }
 
         // Bound peak memory for large streaming RAR5 files (including solid entries) by trimming
         // already-emitted bytes older than a 4 MiB sliding dictionary tail when no filters are pending.
@@ -944,25 +954,27 @@ impl Rar5StreamDecoder {
         }
         let produced_in_file =
             self.window_discarded + self.window.len().saturating_sub(self.file_start);
-        // Apply any remaining filters clipped to EOF
-        for f in self.filters.drain(..) {
-            if f.block_start < produced_in_file {
-                let abs_start =
-                    self.file_start + f.block_start.saturating_sub(self.window_discarded);
-                let abs_end = self.file_start
-                    + (f.block_start + f.block_length)
-                        .min(produced_in_file)
-                        .saturating_sub(self.window_discarded);
-                apply_rar5_filter(&mut self.window[abs_start..abs_end], &f, f.block_start);
-            }
-        }
         if produced_in_file > self.emitted_in_file {
-            let rel_start =
-                self.file_start + self.emitted_in_file.saturating_sub(self.window_discarded);
-            let rel_end =
-                self.file_start + produced_in_file.saturating_sub(self.window_discarded);
-            tail.extend_from_slice(&self.window[rel_start..rel_end]);
+            let emit_base = self.emitted_in_file;
+            let rel_start = self.file_start + emit_base.saturating_sub(self.window_discarded);
+            let rel_end = self.file_start + produced_in_file.saturating_sub(self.window_discarded);
+            let mut rem = self.window[rel_start..rel_end].to_vec();
+            // Apply any remaining filters clipped to EOF onto the emitted copy (never `self.window`)
+            for f in self.filters.drain(..) {
+                if f.block_start >= emit_base && f.block_start < produced_in_file {
+                    let o_start = f.block_start - emit_base;
+                    let o_end = f
+                        .block_start
+                        .saturating_add(f.block_length)
+                        .min(produced_in_file)
+                        - emit_base;
+                    apply_rar5_filter(&mut rem[o_start..o_end], &f, f.block_start);
+                }
+            }
+            tail.extend_from_slice(&rem);
             self.emitted_in_file = produced_in_file;
+        } else {
+            self.filters.clear();
         }
         if let Some(exp) = self.expected_unpacked {
             if produced_in_file != exp {
