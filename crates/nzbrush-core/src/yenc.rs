@@ -226,19 +226,255 @@ const KEEP_COUNT: [u8; 256] = {
 #[inline]
 fn decode_yenc_body_fast<'a>(body: &'a [u8], out: &mut Vec<u8>) -> Result<(Option<&'a [u8]>, u32)> {
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    {
-        // SAFETY: NEON is a mandatory baseline architectural feature on aarch64.
-        unsafe { decode_yenc_body_simd(body, out) }
+    if crate::simd::neon() {
+        // SAFETY: NEON availability checked via the shared SIMD dispatch.
+        return unsafe { decode_yenc_body_simd(body, out) };
     }
-    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
-    {
-        #[cfg(target_arch = "x86_64")]
-        if std::arch::is_x86_feature_detected!("ssse3") {
-            // SAFETY: SSSE3 was checked above.
-            return unsafe { decode_yenc_body_simd(body, out) };
+    #[cfg(target_arch = "x86_64")]
+    if crate::simd::x86_avx512_vbmi2() {
+        // SAFETY: AVX-512 F/BW/VL + VBMI2 availability checked via the shared SIMD dispatch.
+        return unsafe { decode_yenc_body_vbmi2(body, out) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    if crate::simd::x86_avx2() {
+        // SAFETY: AVX2 availability checked via the shared SIMD dispatch.
+        return unsafe { decode_yenc_body_avx2(body, out) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    if crate::simd::x86_ssse3() {
+        // SAFETY: SSSE3 availability checked via the shared SIMD dispatch.
+        return unsafe { decode_yenc_body_simd(body, out) };
+    }
+    decode_yenc_body_swar(body, out)
+}
+
+/// Exact scalar decoding of `body[*i..chunk_end]` for the rare SIMD chunks containing
+/// control bytes, doubled escapes or escapes/CRs on the chunk boundary.
+///
+/// Returns `Some` once decoding finished (`=yend` reached or a fatal error).
+///
+/// # Safety
+/// `out` must have capacity for `*out_len + (chunk_end - *i)` bytes (every consumed byte emits
+/// at most one), with `out[..*out_len]` initialized, and `chunk_end <= body.len()`.
+#[cfg(any(
+    all(target_arch = "aarch64", target_endian = "little"),
+    target_arch = "x86_64"
+))]
+#[inline(always)]
+#[allow(clippy::type_complexity)] // `Some(result)` ends the caller's decode with its own result type.
+unsafe fn decode_chunk_exact<'a>(
+    body: &'a [u8],
+    i: &mut usize,
+    chunk_end: usize,
+    out: &mut Vec<u8>,
+    out_len: &mut usize,
+    start_out_len: usize,
+) -> Option<Result<(Option<&'a [u8]>, u32)>> {
+    let body_len = body.len();
+    let src_ptr = body.as_ptr();
+    let dst_ptr = out.as_mut_ptr();
+    let dangling = || {
+        Some(Err(NzbError::Integrity(
+            "Dangling yEnc escape character '=' at end of line".into(),
+        )))
+    };
+    // SAFETY: indices are bounds-checked against `body_len`; writes stay within the
+    // capacity guaranteed by the caller.
+    unsafe {
+        while *i < chunk_end {
+            match *src_ptr.add(*i) {
+                b'=' => {
+                    if *i + 1 >= body_len {
+                        out.set_len(*out_len);
+                        return dangling();
+                    }
+                    let next = *src_ptr.add(*i + 1);
+                    if next == b'\n'
+                        || (next == b'\r' && (*i + 2 >= body_len || *src_ptr.add(*i + 2) == b'\n'))
+                    {
+                        out.set_len(*out_len);
+                        return dangling();
+                    }
+                    *dst_ptr.add(*out_len) = next.wrapping_sub(106);
+                    *out_len += 1;
+                    *i += 2;
+                }
+                b'\r' => {
+                    if *i + 1 < body_len && *src_ptr.add(*i + 1) == b'\n' {
+                        *i += 2;
+                        if body[*i..].starts_with(b"=yend ") {
+                            out.set_len(*out_len);
+                            let crc = crc32fast::hash(&out[start_out_len..]);
+                            return Some(Ok((Some(extract_line_at(body, *i)), crc)));
+                        }
+                    } else if *i + 1 >= body_len {
+                        *i += 1;
+                    } else {
+                        *dst_ptr.add(*out_len) = b'\r'.wrapping_sub(42);
+                        *out_len += 1;
+                        *i += 1;
+                    }
+                }
+                b'\n' => {
+                    *i += 1;
+                    if body[*i..].starts_with(b"=yend ") {
+                        out.set_len(*out_len);
+                        let crc = crc32fast::hash(&out[start_out_len..]);
+                        return Some(Ok((Some(extract_line_at(body, *i)), crc)));
+                    }
+                }
+                b => {
+                    *dst_ptr.add(*out_len) = b.wrapping_sub(42);
+                    *out_len += 1;
+                    *i += 1;
+                }
+            }
         }
-        decode_yenc_body_swar(body, out)
     }
+    None
+}
+
+/// Mask of chunk lanes that need [`decode_chunk_exact`] (bit `k` = byte `k`, `top` = last lane):
+/// `=`/CR on the last lane, `==`, `=` before CR/LF, bare CR, and LF followed by `=`.
+#[cfg(any(
+    all(target_arch = "aarch64", target_endian = "little"),
+    target_arch = "x86_64"
+))]
+#[inline(always)]
+fn chunk_needs_exact<T>(eq: T, cr: T, lf: T, top: T) -> bool
+where
+    T: Copy
+        + PartialEq
+        + Default
+        + std::ops::BitAnd<Output = T>
+        + std::ops::BitOr<Output = T>
+        + std::ops::Not<Output = T>
+        + std::ops::Shl<u32, Output = T>
+        + std::ops::Shr<u32, Output = T>,
+{
+    let bits = ((eq | cr) & top)
+        | (eq & (eq << 1))
+        | ((eq << 1) & (cr | lf))
+        | (cr & !(lf >> 1))
+        | ((lf << 1) & eq);
+    bits != T::default()
+}
+
+/// AVX2 variant of [`decode_yenc_body_simd`]: 32 input bytes per step.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn decode_yenc_body_avx2<'a>(
+    body: &'a [u8],
+    out: &mut Vec<u8>,
+) -> Result<(Option<&'a [u8]>, u32)> {
+    use std::arch::x86_64::*;
+    if body.starts_with(b"=yend ") {
+        return Ok((Some(extract_line_at(body, 0)), crc32fast::hash(out)));
+    }
+    let body_len = body.len();
+    let src_ptr = body.as_ptr();
+    let start_out_len = out.len();
+    let mut out_len = start_out_len;
+    let mut i = 0usize;
+    while i + 32 <= body_len {
+        if out.capacity() - out_len < 32 {
+            // SAFETY: out[..out_len] is initialized.
+            unsafe { out.set_len(out_len) };
+            out.reserve((body_len - i).max(64));
+        }
+        // SAFETY: i + 32 <= body_len and out has >= 32 spare bytes of capacity.
+        unsafe {
+            let v = _mm256_loadu_si256(src_ptr.add(i).cast());
+            let eq_v = _mm256_cmpeq_epi8(v, _mm256_set1_epi8(b'=' as i8));
+            let eq = _mm256_movemask_epi8(eq_v) as u32;
+            let cr = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, _mm256_set1_epi8(13))) as u32;
+            let lf = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, _mm256_set1_epi8(10))) as u32;
+            let boundary_lf_eq = lf >> 31 != 0 && i + 32 < body_len && *src_ptr.add(i + 32) == b'=';
+            if !chunk_needs_exact(eq, cr, lf, 1u32 << 31) && !boundary_lf_eq {
+                // Shift the '=' mask up one byte across the 128-bit lanes: bytes after '=' get -64.
+                let eq_prev = _mm256_alignr_epi8::<15>(eq_v, _mm256_permute2x128_si256::<0x08>(eq_v, eq_v));
+                let escaped = _mm256_and_si256(eq_prev, _mm256_set1_epi8(64));
+                let decoded = _mm256_sub_epi8(_mm256_sub_epi8(v, _mm256_set1_epi8(42)), escaped);
+                let skip = eq | cr | lf;
+                let mut dst = out.as_mut_ptr().add(out_len);
+                for (half, h) in [_mm256_castsi256_si128(decoded), _mm256_extracti128_si256::<1>(decoded)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let m0 = ((skip >> (16 * half)) & 0xFF) as usize;
+                    let m1 = ((skip >> (16 * half + 8)) & 0xFF) as usize;
+                    let s0 = _mm_loadl_epi64(COMPACT_SHUFFLE[m0].as_ptr().cast());
+                    let s1 = _mm_loadl_epi64(COMPACT_SHUFFLE[m1].as_ptr().cast());
+                    _mm_storel_epi64(dst.cast(), _mm_shuffle_epi8(h, s0));
+                    dst = dst.add(KEEP_COUNT[m0] as usize);
+                    _mm_storel_epi64(dst.cast(), _mm_shuffle_epi8(_mm_srli_si128::<8>(h), s1));
+                    dst = dst.add(KEEP_COUNT[m1] as usize);
+                }
+                out_len += 32 - skip.count_ones() as usize;
+                i += 32;
+                continue;
+            }
+            let chunk_end = i + 32;
+            if let Some(done) = decode_chunk_exact(body, &mut i, chunk_end, out, &mut out_len, start_out_len) {
+                return done;
+            }
+        }
+    }
+    // SAFETY: out[..out_len] is initialized.
+    unsafe { out.set_len(out_len) };
+    let end_line = decode_yenc_body_scalar_tail(body, i, out)?;
+    Ok((end_line, crc32fast::hash(&out[start_out_len..])))
+}
+
+/// AVX-512 VBMI2 variant: 64 input bytes per step, compacted with `vpcompressb`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi2,avx2")]
+unsafe fn decode_yenc_body_vbmi2<'a>(
+    body: &'a [u8],
+    out: &mut Vec<u8>,
+) -> Result<(Option<&'a [u8]>, u32)> {
+    use std::arch::x86_64::*;
+    if body.starts_with(b"=yend ") {
+        return Ok((Some(extract_line_at(body, 0)), crc32fast::hash(out)));
+    }
+    let body_len = body.len();
+    let src_ptr = body.as_ptr();
+    let start_out_len = out.len();
+    let mut out_len = start_out_len;
+    let mut i = 0usize;
+    while i + 64 <= body_len {
+        if out.capacity() - out_len < 64 {
+            // SAFETY: out[..out_len] is initialized.
+            unsafe { out.set_len(out_len) };
+            out.reserve((body_len - i).max(128));
+        }
+        // SAFETY: i + 64 <= body_len and out has >= 64 spare bytes of capacity.
+        unsafe {
+            let v = _mm512_loadu_si512(src_ptr.add(i).cast());
+            let eq = _mm512_cmpeq_epi8_mask(v, _mm512_set1_epi8(b'=' as i8));
+            let cr = _mm512_cmpeq_epi8_mask(v, _mm512_set1_epi8(13));
+            let lf = _mm512_cmpeq_epi8_mask(v, _mm512_set1_epi8(10));
+            let boundary_lf_eq = lf >> 63 != 0 && i + 64 < body_len && *src_ptr.add(i + 64) == b'=';
+            if !chunk_needs_exact(eq, cr, lf, 1u64 << 63) && !boundary_lf_eq {
+                let d = _mm512_sub_epi8(v, _mm512_set1_epi8(42));
+                let decoded = _mm512_mask_sub_epi8(d, eq << 1, d, _mm512_set1_epi8(64));
+                let keep = !(eq | cr | lf);
+                let packed = _mm512_maskz_compress_epi8(keep, decoded);
+                _mm512_storeu_si512(out.as_mut_ptr().add(out_len).cast(), packed);
+                out_len += keep.count_ones() as usize;
+                i += 64;
+                continue;
+            }
+            let chunk_end = i + 64;
+            if let Some(done) = decode_chunk_exact(body, &mut i, chunk_end, out, &mut out_len, start_out_len) {
+                return done;
+            }
+        }
+    }
+    // SAFETY: out[..out_len] is initialized.
+    unsafe { out.set_len(out_len) };
+    let end_line = decode_yenc_body_scalar_tail(body, i, out)?;
+    Ok((end_line, crc32fast::hash(&out[start_out_len..])))
 }
 
 #[cfg(any(
@@ -344,16 +580,10 @@ unsafe fn decode_yenc_body_simd<'a>(
             // - '=\r' or '=\n' (dangling escape or escaped '\r')
             // - standalone '\r' not followed by '\n'
             // - '\n=' (possible '=yend ' trailer)
-            let unsafe_bits = (eq_bits & 0x8000)
-                | (cr_bits & 0x8000)
-                | (eq_bits & (eq_bits << 1))
-                | ((eq_bits << 1) & (cr_bits | lf_bits))
-                | (cr_bits & !(lf_bits >> 1))
-                | ((lf_bits << 1) & eq_bits);
             let boundary_lf_eq =
                 (lf_bits & 0x8000) != 0 && i + 16 < body_len && *src_ptr.add(i + 16) == b'=';
 
-            if unsafe_bits == 0 && !boundary_lf_eq {
+            if !chunk_needs_exact(eq_bits, cr_bits, lf_bits, 0x8000u16) && !boundary_lf_eq {
                 let skip = eq_bits | cr_bits | lf_bits;
                 let lo_skip = (skip & 0xFF) as usize;
                 let hi_skip = (skip >> 8) as usize;
@@ -383,61 +613,10 @@ unsafe fn decode_yenc_body_simd<'a>(
                 continue;
             }
 
-            // Rare boundary/control chunk: process up to chunk_end with exact scalar semantics.
-            // Every consumed byte emits at most 1 output byte, so out_len increases by <= 16.
+            // Rare boundary/control chunk: exact scalar semantics up to the chunk end.
             let chunk_end = i + 16;
-            while i < chunk_end {
-                match *src_ptr.add(i) {
-                    b'=' => {
-                        if i + 1 >= body_len {
-                            out.set_len(out_len);
-                            return Err(NzbError::Integrity(
-                                "Dangling yEnc escape character '=' at end of line".into(),
-                            ));
-                        }
-                        let next = *src_ptr.add(i + 1);
-                        if next == b'\n'
-                            || (next == b'\r' && (i + 2 >= body_len || *src_ptr.add(i + 2) == b'\n'))
-                        {
-                            out.set_len(out_len);
-                            return Err(NzbError::Integrity(
-                                "Dangling yEnc escape character '=' at end of line".into(),
-                            ));
-                        }
-                        *dst_ptr.add(out_len) = next.wrapping_sub(106);
-                        out_len += 1;
-                        i += 2;
-                    }
-                    b'\r' => {
-                        if i + 1 < body_len && *src_ptr.add(i + 1) == b'\n' {
-                            i += 2;
-                            if body[i..].starts_with(b"=yend ") {
-                                out.set_len(out_len);
-                                let crc = crc32fast::hash(&out[start_out_len..]);
-                                return Ok((Some(extract_line_at(body, i)), crc));
-                            }
-                        } else if i + 1 >= body_len {
-                            i += 1;
-                        } else {
-                            *dst_ptr.add(out_len) = b'\r'.wrapping_sub(42);
-                            out_len += 1;
-                            i += 1;
-                        }
-                    }
-                    b'\n' => {
-                        i += 1;
-                        if body[i..].starts_with(b"=yend ") {
-                            out.set_len(out_len);
-                            let crc = crc32fast::hash(&out[start_out_len..]);
-                            return Ok((Some(extract_line_at(body, i)), crc));
-                        }
-                    }
-                    b => {
-                        *dst_ptr.add(out_len) = b.wrapping_sub(42);
-                        out_len += 1;
-                        i += 1;
-                    }
-                }
+            if let Some(done) = decode_chunk_exact(body, &mut i, chunk_end, out, &mut out_len, start_out_len) {
+                return done;
             }
         }
     }
@@ -465,8 +644,9 @@ fn sub42_le(word: u64) -> u64 {
     ((word | HI).wrapping_sub(C42)) ^ (!word & HI)
 }
 
-#[allow(dead_code)]
 fn decode_yenc_body_swar<'a>(body: &'a [u8], out: &mut Vec<u8>) -> Result<(Option<&'a [u8]>, u32)> {
+    #[cfg(target_arch = "x86_64")]
+    let use_sse2 = crate::simd::caps().sse2();
     let body_len = body.len();
     let mut i = 0usize;
     let mut hasher = crc32fast::Hasher::new();
@@ -479,7 +659,7 @@ fn decode_yenc_body_swar<'a>(body: &'a [u8], out: &mut Vec<u8>) -> Result<(Optio
     while i + 8 <= body_len {
         // Older x86-64 CPUs still have SSE2, even when byte shuffle is unavailable.
         #[cfg(target_arch = "x86_64")]
-        if let Some(group) = body[i..].first_chunk::<16>() {
+        if let Some(group) = body[i..].first_chunk::<16>().filter(|_| use_sse2) {
             use std::arch::x86_64::*;
             // SAFETY: SSE2 is baseline on x86-64 and group has exactly 16 bytes.
             unsafe {
@@ -991,6 +1171,68 @@ mod tests {
                 Err(_) => {
                     assert!(swar_res.is_err());
                     assert!(fast_res.is_err());
+                }
+            }
+        }
+    }
+
+    /// Every dispatch level (16/32/64-byte SIMD steps, SWAR) must match the reference decoder
+    /// on encoder output and on hand-mangled bodies with escapes/CR/LF at every alignment.
+    #[test]
+    fn every_simd_level_matches_reference_decoder() {
+        let mut x = 0x1234_5678_9ABC_DEF1u64;
+        let mut rnd = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let mut bodies: Vec<Vec<u8>> = Vec::new();
+        // Encoder output: dense critical bytes, many line lengths.
+        for &line_len in &[16usize, 31, 32, 33, 63, 64, 65, 127, 128, 200] {
+            let payload: Vec<u8> = (0..5000)
+                .map(|_| {
+                    let r = rnd();
+                    // Bias towards bytes that encode to '=', CR, LF, NUL, TAB, '.'.
+                    if r & 3 == 0 { [214u8, 227, 224, 0xD6, 0xDF, 4][(r >> 8) as usize % 6] } else { (r >> 16) as u8 }
+                })
+                .collect();
+            let enc = encode_yenc(&payload, "x.bin", line_len, None);
+            let mut pos = 0;
+            let _ = next_line(&enc, &mut pos).unwrap();
+            bodies.push(enc[pos..].to_vec());
+        }
+        // Hand-made bodies: a token (escape pair, bare CR, LF, CRLF, '==') placed at every
+        // offset 0..130 inside clean filler, with and without a trailer.
+        let tokens: &[&[u8]] = &[b"=J", b"==J", b"\r", b"\n", b"\r\n", b"=\r\n", b"\n=yend size=1\n", b"=\r=J"];
+        for tok in tokens {
+            for off in 0..130usize {
+                let mut b: Vec<u8> = (0..off).map(|k| b'a' + (k % 26) as u8).collect();
+                b.extend_from_slice(tok);
+                b.extend((0..70).map(|k| b'A' + (k % 26) as u8));
+                if off % 2 == 0 {
+                    b.extend_from_slice(b"\r\n=yend size=0\r\n");
+                }
+                bodies.push(b);
+            }
+        }
+        for caps in crate::simd::all_supported() {
+            for body in &bodies {
+                let want = reference_decode_body_scalar(body)
+                    .map(|(d, e)| (crc32fast::hash(&d), d, e));
+                let mut out = Vec::new();
+                let got = crate::simd::with_caps(caps, || decode_yenc_body_fast(body, &mut out))
+                    .map(|(e, crc)| (crc, out.clone(), e.map(<[u8]>::to_vec)));
+                match (&want, &got) {
+                    (Ok(w), Ok(g)) => assert_eq!(g, w, "{} body={:?}", caps.describe(), String::from_utf8_lossy(body)),
+                    (Err(_), Err(_)) => {}
+                    _ => panic!(
+                        "{}: ok/err mismatch want={:?} got={:?} body={:?}",
+                        caps.describe(),
+                        want.is_ok(),
+                        got.is_ok(),
+                        String::from_utf8_lossy(body)
+                    ),
                 }
             }
         }
