@@ -2399,3 +2399,278 @@ async fn test_stale_unpack_staging_cleaned_on_restart_and_du_drop() {
         }
     }
 }
+
+#[test]
+fn test_real_rar5_fixtures_end_to_end() {
+    use nzbrush_core::archive::{
+        extract_archive_set, DirectUnpacker, ExtractOutcome, PasswordCandidate,
+    };
+    use nzbrush_core::rar_recovery::attempt_rar_recovery;
+
+    let fixtures_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/real_rar5");
+    let tmp = tempdir().unwrap();
+
+    // Regenerate deterministic synthetic payload (200 KiB & 44 KiB prefix) matching the fixtures.
+    let mut rng: u64 = 0x1234_5678_9ABC_DEF0;
+    let payload_200k: Vec<u8> = (0..200 * 1024usize)
+        .map(|i| {
+            if (i & 15) < 2 {
+                0x41
+            } else {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                (rng & 0xFF) as u8
+            }
+        })
+        .collect();
+    let payload_44k = &payload_200k[..44 * 1024];
+
+    let copy_fixture = |name: &str, dest: &Path| -> Vec<PathBuf> {
+        std::fs::create_dir_all(dest).unwrap();
+        let src_dir = fixtures_root.join(name);
+        let mut files = Vec::new();
+        for ent in std::fs::read_dir(&src_dir).unwrap() {
+            let ent = ent.unwrap();
+            let dst = dest.join(ent.file_name());
+            std::fs::copy(ent.path(), &dst).unwrap();
+            files.push(dst);
+        }
+        files.sort();
+        files
+    };
+
+    let good_pw = vec![PasswordCandidate {
+        source: "manual".into(),
+        value: "TestPass42".into(),
+    }];
+    let bad_pw = vec![PasswordCandidate {
+        source: "manual".into(),
+        value: "WrongPass!".into(),
+    }];
+
+    // 1. `m3_filter` (RAR5 -m3 with DELTA filter + real RecVol5 .rev): intact, DU, and .rev repair
+    {
+        let dir = tmp.path().join("m3_filter");
+        let files = copy_fixture("m3_filter", &dir);
+        let vols: Vec<PathBuf> = files
+            .iter()
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("rar"))
+            .cloned()
+            .collect();
+        let orig_part2 = std::fs::read(&vols[1]).unwrap();
+
+        // Intact extract + DirectUnpacker
+        let out_ok = dir.join("out_ok");
+        match extract_archive_set(&vols[0], &files, &out_ok, false, &[]).unwrap() {
+            ExtractOutcome::Success(r) => {
+                assert_eq!(std::fs::read(&r.extracted_files[0]).unwrap(), payload_200k);
+            }
+            other => panic!("m3_filter intact extract failed: {other:?}"),
+        }
+        let du_ok = dir.join("du_ok");
+        let mut du = DirectUnpacker::new(du_ok, false);
+        for v in &vols {
+            assert!(du.feed_volume(v).unwrap());
+        }
+        let du_rep = du.finish().expect("m3_filter DU must finish");
+        assert_eq!(
+            std::fs::read(&du_rep.extracted_files[0]).unwrap(),
+            payload_200k
+        );
+
+        // Delete part2.rar and reconstruct via real RecVol5 .rev
+        std::fs::remove_file(&vols[1]).unwrap();
+        let remaining: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file())
+            .collect();
+        let rep = attempt_rar_recovery(&dir, &remaining, None).unwrap();
+        assert!(rep.did_repair(), "real RecVol5 .rev must reconstruct part2");
+        assert_eq!(std::fs::read(&vols[1]).unwrap(), orig_part2);
+    }
+
+    // 2. `enc_p` (RAR5 -m3 -p with final-volume MAC-CRC32) + Corrupt vs WrongPassword
+    {
+        let dir = tmp.path().join("enc_p");
+        let vols = copy_fixture("enc_p", &dir);
+        let out_ok = dir.join("out_ok");
+        match extract_archive_set(&vols[0], &vols, &out_ok, false, &good_pw).unwrap() {
+            ExtractOutcome::Success(r) => {
+                assert_eq!(std::fs::read(&r.extracted_files[0]).unwrap(), payload_44k);
+            }
+            other => panic!("enc_p intact extract failed: {other:?}"),
+        }
+        let du_ok = dir.join("du_ok");
+        let mut du = DirectUnpacker::with_passwords(du_ok, false, good_pw.clone());
+        for v in &vols {
+            assert!(du.feed_volume(v).unwrap());
+        }
+        let du_rep = du.finish().expect("enc_p DU must finish");
+        assert_eq!(
+            std::fs::read(&du_rep.extracted_files[0]).unwrap(),
+            payload_44k
+        );
+
+        // Wrong password -> WrongPassword
+        match extract_archive_set(&vols[0], &vols, &dir.join("out_badpw"), false, &bad_pw).unwrap()
+        {
+            ExtractOutcome::WrongPassword { encrypted: true } => {}
+            other => panic!("enc_p wrong pw must return WrongPassword, got {other:?}"),
+        }
+
+        // Missing middle volume with RIGHT password -> Corrupt (NOT WrongPassword!)
+        let partial_vols = vec![vols[0].clone(), vols[2].clone()];
+        match extract_archive_set(
+            &partial_vols[0],
+            &partial_vols,
+            &dir.join("out_missing"),
+            false,
+            &good_pw,
+        )
+        .unwrap()
+        {
+            ExtractOutcome::Corrupt(_) => {}
+            other => panic!("enc_p missing volume with valid password must return Corrupt, got {other:?}"),
+        }
+    }
+
+    // 3. `enc_hp` (RAR5 -m3 -hp header-encrypted) + corrupt later volume -> Corrupt
+    {
+        let dir = tmp.path().join("enc_hp");
+        let vols = copy_fixture("enc_hp", &dir);
+        let out_ok = dir.join("out_ok");
+        match extract_archive_set(&vols[0], &vols, &out_ok, false, &good_pw).unwrap() {
+            ExtractOutcome::Success(r) => {
+                assert_eq!(std::fs::read(&r.extracted_files[0]).unwrap(), payload_44k);
+            }
+            other => panic!("enc_hp intact extract failed: {other:?}"),
+        }
+        let du_ok = dir.join("du_ok");
+        let mut du = DirectUnpacker::with_passwords(du_ok, false, good_pw.clone());
+        for v in &vols {
+            assert!(du.feed_volume(v).unwrap());
+        }
+        let du_rep = du.finish().expect("enc_hp DU must finish");
+        assert_eq!(
+            std::fs::read(&du_rep.extracted_files[0]).unwrap(),
+            payload_44k
+        );
+
+        // Corrupt volume 2 bytes while volume 1 header decrypts cleanly -> Corrupt!
+        let mut bad_v2 = std::fs::read(&vols[1]).unwrap();
+        let mid = bad_v2.len() / 2;
+        bad_v2[mid] ^= 0xFF;
+        std::fs::write(&vols[1], &bad_v2).unwrap();
+        match extract_archive_set(&vols[0], &vols, &dir.join("out_corrupt"), false, &good_pw)
+            .unwrap()
+        {
+            ExtractOutcome::Corrupt(_) => {}
+            other => panic!("enc_hp corrupt vol2 with valid password must return Corrupt, got {other:?}"),
+        }
+    }
+
+    // 4. `htb_plain` (RAR5 -htb BLAKE2sp) intact + 1-bit flip caught by BOTH extract & DU
+    {
+        let dir = tmp.path().join("htb_plain");
+        let vols = copy_fixture("htb_plain", &dir);
+        let out_ok = dir.join("out_ok");
+        match extract_archive_set(&vols[0], &vols, &out_ok, false, &[]).unwrap() {
+            ExtractOutcome::Success(r) => {
+                assert_eq!(std::fs::read(&r.extracted_files[0]).unwrap(), payload_44k);
+            }
+            other => panic!("htb_plain intact extract failed: {other:?}"),
+        }
+        let du_ok = dir.join("du_ok");
+        let mut du = DirectUnpacker::new(du_ok, false);
+        for v in &vols {
+            assert!(du.feed_volume(v).unwrap());
+        }
+        let du_rep = du.finish().expect("htb_plain DU must finish");
+        assert_eq!(
+            std::fs::read(&du_rep.extracted_files[0]).unwrap(),
+            payload_44k
+        );
+
+        // Flip 1 bit in part2 stored payload -> MUST fail BLAKE2sp in BOTH extract & DU!
+        let mut flipped = std::fs::read(&vols[1]).unwrap();
+        let pos = flipped.len() / 2;
+        flipped[pos] ^= 0x01;
+        std::fs::write(&vols[1], &flipped).unwrap();
+
+        match extract_archive_set(&vols[0], &vols, &dir.join("out_flip"), false, &[]).unwrap() {
+            ExtractOutcome::Corrupt(msg) => {
+                assert!(
+                    msg.contains("BLAKE2sp"),
+                    "expected BLAKE2sp error, got: {msg}"
+                );
+            }
+            other => panic!("htb_plain flipped bit MUST fail as Corrupt, got {other:?}"),
+        }
+        let mut du_flip = DirectUnpacker::new(dir.join("du_flip"), false);
+        for v in &vols {
+            let _ = du_flip.feed_volume(v).unwrap();
+        }
+        assert!(
+            du_flip.finish().is_none(),
+            "DirectUnpacker MUST reject htb_plain with flipped bit"
+        );
+    }
+
+    // 5. `htb_enc_p` (RAR5 -htb -p MAC-BLAKE2sp)
+    {
+        let dir = tmp.path().join("htb_enc_p");
+        let vols = copy_fixture("htb_enc_p", &dir);
+        let out_ok = dir.join("out_ok");
+        match extract_archive_set(&vols[0], &vols, &out_ok, false, &good_pw).unwrap() {
+            ExtractOutcome::Success(r) => {
+                assert_eq!(std::fs::read(&r.extracted_files[0]).unwrap(), payload_44k);
+            }
+            other => panic!("htb_enc_p intact extract failed: {other:?}"),
+        }
+        let du_ok = dir.join("du_ok");
+        let mut du = DirectUnpacker::with_passwords(du_ok, false, good_pw.clone());
+        for v in &vols {
+            assert!(du.feed_volume(v).unwrap());
+        }
+        let du_rep = du.finish().expect("htb_enc_p DU must finish");
+        assert_eq!(
+            std::fs::read(&du_rep.extracted_files[0]).unwrap(),
+            payload_44k
+        );
+
+        // Wrong password -> WrongPassword
+        match extract_archive_set(&vols[0], &vols, &dir.join("out_badpw"), false, &bad_pw).unwrap()
+        {
+            ExtractOutcome::WrongPassword { encrypted: true } => {}
+            other => panic!("htb_enc_p wrong pw must return WrongPassword, got {other:?}"),
+        }
+
+        // Flip 1 bit in part2 ciphertext with RIGHT password -> Corrupt (BLAKE2sp mismatch, NOT WrongPassword!)
+        let mut flipped = std::fs::read(&vols[1]).unwrap();
+        let pos = flipped.len() / 2;
+        flipped[pos] ^= 0x01;
+        std::fs::write(&vols[1], &flipped).unwrap();
+
+        match extract_archive_set(&vols[0], &vols, &dir.join("out_flip"), false, &good_pw).unwrap()
+        {
+            ExtractOutcome::Corrupt(msg) => {
+                assert!(
+                    msg.contains("BLAKE2sp"),
+                    "expected BLAKE2sp error on encrypted -htb flip, got: {msg}"
+                );
+            }
+            other => panic!("htb_enc_p flipped bit MUST fail as Corrupt, got {other:?}"),
+        }
+        let mut du_flip = DirectUnpacker::with_passwords(dir.join("du_flip"), false, good_pw);
+        for v in &vols {
+            let _ = du_flip.feed_volume(v).unwrap();
+        }
+        assert!(
+            du_flip.finish().is_none(),
+            "DirectUnpacker MUST reject htb_enc_p with flipped bit"
+        );
+    }
+}
