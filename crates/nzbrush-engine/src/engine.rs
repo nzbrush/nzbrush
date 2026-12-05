@@ -445,7 +445,13 @@ impl NzbEngine {
             .lock()
             .retain(|(id, _), _| id != nzo_id);
         self.clean_par2_cache.lock().remove(nzo_id);
-        let dropped_du = self.paused_direct_unpack_cache.lock().remove(nzo_id);
+        let dropped_du = {
+            let mut guard = self.paused_direct_unpack_cache.lock();
+            guard.remove(nzo_id).map(|mut st| {
+                st.unpacker.detach_unpack_dir();
+                st
+            })
+        };
         drop(dropped_du);
         let _ = self.store.clear_clean_restart_state(nzo_id);
     }
@@ -466,21 +472,35 @@ impl NzbEngine {
             if !du.is_aborted() && du.is_started() {
                 du.flush_active_files();
                 let unpack_dir = du.unpack_dir().to_path_buf();
-                let replaced = self.paused_direct_unpack_cache.lock().insert(
-                    nzo_id.to_string(),
-                    PausedDirectUnpackState {
-                        unpacker: du,
-                        next_du_order,
-                        completed_for_du,
-                        flat_unpack,
-                        unpack_dir,
-                    },
-                );
+                let replaced = {
+                    let mut guard = self.paused_direct_unpack_cache.lock();
+                    guard
+                        .insert(
+                            nzo_id.to_string(),
+                            PausedDirectUnpackState {
+                                unpacker: du,
+                                next_du_order,
+                                completed_for_du,
+                                flat_unpack,
+                                unpack_dir,
+                            },
+                        )
+                        .map(|mut st| {
+                            st.unpacker.detach_unpack_dir();
+                            st
+                        })
+                };
                 drop(replaced);
                 // Re-check after insert so a concurrent shutdown or job delete never leaves a
                 // paused DirectUnpacker behind (avoiding nested mutex acquisition).
                 if self.is_shutdown_requested() || self.cancelled_jobs.lock().contains(nzo_id) {
-                    let dropped = self.paused_direct_unpack_cache.lock().remove(nzo_id);
+                    let dropped = {
+                        let mut guard = self.paused_direct_unpack_cache.lock();
+                        guard.remove(nzo_id).map(|mut st| {
+                            st.unpacker.detach_unpack_dir();
+                            st
+                        })
+                    };
                     drop(dropped);
                 }
             }
@@ -863,7 +883,13 @@ impl NzbEngine {
             .split(',')
             .filter_map(|t| Self::parse_nzf_index(nzo_id, t))
             .collect();
-        let dropped_du = self.paused_direct_unpack_cache.lock().remove(nzo_id);
+        let dropped_du = {
+            let mut guard = self.paused_direct_unpack_cache.lock();
+            guard.remove(nzo_id).map(|mut st| {
+                st.unpacker.detach_unpack_dir();
+                st
+            })
+        };
         drop(dropped_du);
         self.store.reorder_job_files(nzo_id, &indices, target_pos)
     }
@@ -880,7 +906,13 @@ impl NzbEngine {
             .split(',')
             .filter_map(|t| Self::parse_nzf_index(nzo_id, t))
             .collect();
-        let dropped_du = self.paused_direct_unpack_cache.lock().remove(nzo_id);
+        let dropped_du = {
+            let mut guard = self.paused_direct_unpack_cache.lock();
+            guard.remove(nzo_id).map(|mut st| {
+                st.unpacker.detach_unpack_dir();
+                st
+            })
+        };
         drop(dropped_du);
         self.store
             .move_job_files_direction(nzo_id, &indices, direction, size)
@@ -1443,7 +1475,13 @@ impl NzbEngine {
             .lock()
             .remove(&(nzo_id.to_string(), file_index));
         self.clean_par2_cache.lock().remove(nzo_id);
-        let dropped_du = self.paused_direct_unpack_cache.lock().remove(nzo_id);
+        let dropped_du = {
+            let mut guard = self.paused_direct_unpack_cache.lock();
+            guard.remove(nzo_id).map(|mut st| {
+                st.unpacker.detach_unpack_dir();
+                st
+            })
+        };
         drop(dropped_du);
         let files = self.store.get_job_files(nzo_id)?;
         if let Some(f) = files.into_iter().find(|f| f.file_index == file_index) {
@@ -1583,10 +1621,17 @@ impl NzbEngine {
     /// Persist in-memory clean-resume caches and pending/in-flight pre-publish post-processing
     /// streaming PAR2 state to SQLite during graceful shutdown so restarts avoid full-job disk re-reads.
     fn persist_in_memory_clean_caches(&self) {
-        // Drop any paused in-process DirectUnpacker instances outside the cache lock during
-        // graceful shutdown so their `Drop` impl deletes unfinished `_UNPACK_` staging
-        // directories without blocking other pause/resume lock operations.
-        let paused_du = std::mem::take(&mut *self.paused_direct_unpack_cache.lock());
+        // Detach and drop any paused in-process DirectUnpacker instances outside the cache lock
+        // during graceful shutdown so their `Drop` impl deletes unfinished `_UNPACK_` staging
+        // directories without blocking or racing with other operations.
+        let paused_du: HashMap<String, PausedDirectUnpackState> = {
+            let mut guard = self.paused_direct_unpack_cache.lock();
+            let mut taken = std::mem::take(&mut *guard);
+            for st in taken.values_mut() {
+                st.unpacker.detach_unpack_dir();
+            }
+            taken
+        };
         drop(paused_du);
         let paused_files = std::mem::take(&mut *self.clean_resume_cache.lock());
         let mut paused_par2: HashMap<String, Arc<StreamingPar2Verifier>> =
@@ -3781,7 +3826,11 @@ impl NzbEngine {
 
         let mut missing_data_segments = 0usize;
         let mut total_bytes_tried: u64 = 0;
-        let has_par2_recovery = all_files.iter().any(|f| !f.deleted && f.is_par2_recovery);
+        let has_par2_recovery = all_files.iter().any(|f| {
+            !f.deleted
+                && (f.is_par2_recovery
+                    || nzbrush_core::rar_recovery::is_rar_rev_file(Path::new(&f.filename)))
+        });
         let max_conns_concurrency: usize = cfg
             .servers
             .iter()

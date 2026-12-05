@@ -558,13 +558,15 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
             }
         } else if direct_unpack_report.is_some() {
             // Clean up any stale _UNPACK_ from pre-repair Direct Unpack
-            if let Err(e) = std::fs::remove_dir_all(&unpack_staging) {
-                let warn_msg = sanitize_error_paths_for_config(
-                    &format!("Failed to clean pre-repair unpack staging directory: {e}"),
-                    cfg,
-                );
-                unpack_actions.push(warn_msg.clone());
-                let _ = store.record_warning("WARNING", &warn_msg);
+            if unpack_staging.exists() {
+                if let Err(e) = std::fs::remove_dir_all(&unpack_staging) {
+                    let warn_msg = sanitize_error_paths_for_config(
+                        &format!("Failed to clean pre-repair unpack staging directory: {e}"),
+                        cfg,
+                    );
+                    unpack_actions.push(warn_msg.clone());
+                    let _ = store.record_warning("WARNING", &warn_msg);
+                }
             }
             unpack_actions.push("Fell back from Direct Unpack after PAR2 repair".into());
         }
