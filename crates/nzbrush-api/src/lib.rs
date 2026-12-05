@@ -2,6 +2,7 @@ pub mod auth;
 pub mod format;
 pub mod handlers;
 pub mod ui;
+pub mod web_api;
 
 use crate::handlers::{
     api_get_handler, api_post_handler, MAX_CONCURRENT_NZB_UPLOAD_STREAMS, MAX_CONCURRENT_UPLOADS,
@@ -13,12 +14,25 @@ use axum::extract::{DefaultBodyLimit, FromRef};
 use axum::routing::get;
 use axum::Router;
 use nzbrush_engine::engine::NzbEngine;
+use parking_lot::Mutex;
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tower_http::cors::CorsLayer;
+
+/// Active authenticated Web UI session created when optional username/password login is configured.
+#[derive(Debug, Clone)]
+pub struct WebSession {
+    pub id: String,
+    pub username: String,
+    pub created_at: i64,
+    pub last_seen: i64,
+    pub remote_ip: String,
+    pub user_agent: String,
+}
 
 /// Shared state for an HTTP API server instance.
 #[derive(Clone)]
@@ -32,6 +46,8 @@ pub struct ApiState {
     pub upload_permit_wait_timeout: Duration,
     pub upload_min_rate_window: Duration,
     pub upload_min_rate_bytes: usize,
+    pub sessions: Arc<Mutex<HashMap<String, WebSession>>>,
+    pub search_tokens: Arc<Mutex<HashMap<String, (String, i64)>>>,
 }
 
 impl ApiState {
@@ -48,6 +64,8 @@ impl ApiState {
             upload_permit_wait_timeout: UPLOAD_PERMIT_WAIT_TIMEOUT,
             upload_min_rate_window: UPLOAD_MIN_RATE_WINDOW,
             upload_min_rate_bytes: UPLOAD_MIN_RATE_BYTES,
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+            search_tokens: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 }
@@ -73,6 +91,14 @@ pub fn build_router_with_state(state: ApiState) -> Router {
 
     let inner = Router::new()
         .route("/", get(ui_index_handler))
+        .route("/queue", get(ui_index_handler))
+        .route("/history", get(ui_index_handler))
+        .route("/add", get(ui_index_handler))
+        .route("/search", get(ui_index_handler))
+        .route("/status", get(ui_index_handler))
+        .route("/wizard", get(ui_index_handler))
+        .route("/config", get(ui_index_handler))
+        .route("/config/:section", get(ui_index_handler))
         .route("/api", get(api_get_handler).post(api_post_handler))
         .with_state(state);
 

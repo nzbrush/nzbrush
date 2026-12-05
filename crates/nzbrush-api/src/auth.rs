@@ -74,6 +74,61 @@ pub fn is_auth_enabled(cfg: &Config) -> bool {
     !cfg.api_key.is_empty() || !cfg.nzb_key.is_empty()
 }
 
+/// Extract the `nzbrush_session` cookie token from HTTP `Cookie` headers.
+pub fn extract_session_id(headers: &HeaderMap) -> Option<&str> {
+    for val in headers.get_all(axum::http::header::COOKIE) {
+        if let Ok(raw) = val.to_str() {
+            for part in raw.split(';') {
+                let trimmed = part.trim();
+                if let Some(tok) = trimmed.strip_prefix("nzbrush_session=") {
+                    let clean = tok.trim();
+                    if !clean.is_empty() {
+                        return Some(clean);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Returns true if the mode modifies daemon configuration or lifecycle state.
+pub fn is_config_write_mode(mode: &str) -> bool {
+    matches!(
+        mode,
+        "set_config"
+            | "del_config"
+            | "config"
+            | "set_server"
+            | "del_server"
+            | "set_category"
+            | "del_category"
+            | "set_sorting"
+            | "del_sorting"
+            | "reorder_sorting"
+            | "set_notification"
+            | "del_notification"
+            | "set_schedule"
+            | "del_schedule"
+            | "set_rss"
+            | "del_rss"
+            | "set_indexer"
+            | "del_indexer"
+            | "set_proxy"
+            | "set_special"
+            | "reset_special"
+            | "set_loglevel"
+            | "set_ui_prefs"
+            | "reset_server_stats"
+            | "orphan_action"
+            | "restart"
+            | "shutdown"
+            | "restore"
+            | "restore_config"
+            | "revoke_session"
+    )
+}
+
 /// Extract the API key from parameters (`apikey`) or the `X-Api-Key` header.
 pub fn extract_provided_key<'a>(
     params: &'a HashMap<String, String>,
@@ -132,7 +187,7 @@ pub fn validate_early_request_auth(
         .get("mode")
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
-    if matches!(mode.as_str(), "version" | "auth") {
+    if matches!(mode.as_str(), "version" | "auth" | "login" | "logout") {
         return Ok(false);
     }
     let Some(provided) = extract_provided_key(params, headers) else {
@@ -191,7 +246,7 @@ pub fn authorize_api_call(
     client: &ClientAccess,
 ) -> Result<(), &'static str> {
     // Public endpoints
-    if matches!(mode, "version" | "auth") {
+    if matches!(mode, "version" | "auth" | "login" | "logout") {
         return Ok(());
     }
 
@@ -205,18 +260,7 @@ pub fn authorize_api_call(
                 }
             }
             InetExposure::ApiOnly | InetExposure::FullApi | InetExposure::FullWebNoConfig => {
-                if matches!(
-                    mode,
-                    "set_config"
-                        | "del_config"
-                        | "config"
-                        | "set_server"
-                        | "del_server"
-                        | "set_category"
-                        | "del_category"
-                        | "restart"
-                        | "restore"
-                ) {
+                if is_config_write_mode(mode) {
                     return Err("External configuration modification denied");
                 }
             }
@@ -237,20 +281,7 @@ pub fn authorize_api_call(
     }
 
     // Config lock check
-    if cfg.config_lock
-        && matches!(
-            mode,
-            "set_config"
-                | "del_config"
-                | "config"
-                | "set_server"
-                | "del_server"
-                | "set_category"
-                | "del_category"
-                | "restart"
-                | "restore"
-        )
-    {
+    if cfg.config_lock && is_config_write_mode(mode) {
         return Err("Configuration is locked");
     }
 
