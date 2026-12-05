@@ -134,6 +134,7 @@ pub fn build_router_with_state(state: ApiState) -> Router {
 
     let api_routes = Router::new()
         .route(&p("/api"), get(api_get_handler).post(api_post_handler))
+        .route(&p("/api/"), get(api_get_handler).post(api_post_handler))
         .layer(CorsLayer::permissive());
 
     ui_routes

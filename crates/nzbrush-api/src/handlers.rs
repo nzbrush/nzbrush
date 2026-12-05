@@ -502,7 +502,8 @@ pub async fn api_post_handler(
         };
         let session_authed = session_info.is_some();
         if let Some((_, ref csrf_tok)) = session_info {
-            if let Err(msg) = verify_session_csrf(&headers, csrf_tok) {
+            if let Err(msg) = verify_session_csrf(&headers, csrf_tok, client.peer_is_trusted_proxy)
+            {
                 return auth_error_response(&params, StatusCode::FORBIDDEN, msg);
             }
         }
@@ -885,7 +886,8 @@ async fn dispatch_api(
                     "Session logout requires HTTP POST",
                 );
             }
-            if let Err(msg) = verify_session_csrf(&headers, csrf_tok) {
+            if let Err(msg) = verify_session_csrf(&headers, csrf_tok, client.peer_is_trusted_proxy)
+            {
                 return auth_error_response(&params, StatusCode::FORBIDDEN, msg);
             }
         }
@@ -904,7 +906,7 @@ async fn dispatch_api(
             );
         }
         let csrf_tok = session_csrf.as_deref().unwrap_or("");
-        if let Err(msg) = verify_session_csrf(&headers, csrf_tok) {
+        if let Err(msg) = verify_session_csrf(&headers, csrf_tok, client.peer_is_trusted_proxy) {
             return auth_error_response(&params, StatusCode::FORBIDDEN, msg);
         }
     }
@@ -1335,10 +1337,13 @@ async fn dispatch_api(
                     StatusCode::FORBIDDEN,
                     json!({ "status": false, "error": format!("Backup path rejected: {e}") }),
                 ),
-                Ok(dest) => match engine.store.backup_to(&dest) {
-                    Ok(()) => {
-                        web_api::set_private_file_permissions(&dest);
-                        (
+                Ok(dest) => match web_api::validate_backup_destination(&dest, &engine, &cfg) {
+                    Err(e) => (
+                        StatusCode::BAD_REQUEST,
+                        json!({ "status": false, "error": e }),
+                    ),
+                    Ok(()) => match engine.store.backup_to(&dest) {
+                        Ok(()) => (
                             StatusCode::OK,
                             json!({
                                 "status": true,
@@ -1347,12 +1352,12 @@ async fn dispatch_api(
                                 "timestamp": jiff::Timestamp::now().as_second(),
                                 "note": "Contains SQLite queue, history, server stats, RSS seen items, and warnings. Configuration TOML is backed up separately via mode=backup_config.",
                             }),
-                        )
-                    }
-                    Err(e) => (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        json!({ "status": false, "error": e.to_string() }),
-                    ),
+                        ),
+                        Err(e) => (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            json!({ "status": false, "error": e.to_string() }),
+                        ),
+                    },
                 },
             }
         }
@@ -8242,6 +8247,208 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(replay.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_backup_protects_live_db_and_existing_external_files_with_0600() {
+        let (_tmp, engine, base, handle) = setup_test_api(false).await;
+        let cfg = engine.config_snapshot();
+        let live_db = engine.store.db_path().to_path_buf();
+        let live_db_size_before = std::fs::metadata(&live_db).unwrap().len();
+        assert!(live_db_size_before > 0);
+
+        let client = reqwest::Client::new();
+
+        // Pointing mode=backup at the live SQLite database must fail with 400 and keep DB intact.
+        let r_self = client
+            .post(format!("{base}?mode=backup&apikey=test-api-key"))
+            .form(&[("value", live_db.to_string_lossy().as_ref())])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_self.status(), reqwest::StatusCode::BAD_REQUEST);
+        assert_eq!(
+            std::fs::metadata(&live_db).unwrap().len(),
+            live_db_size_before
+        );
+
+        // Pointing mode=backup_config at the live SQLite database must also fail with 400.
+        let r_cfg_on_db = client
+            .post(format!("{base}?mode=backup_config&apikey=test-api-key"))
+            .form(&[("value", live_db.to_string_lossy().as_ref())])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_cfg_on_db.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        // Preexisting file inside allowed_root_dirs (outside admin_dir) must not be overwritten.
+        let keep_file = cfg.complete_dir.join("keep.txt");
+        std::fs::create_dir_all(&cfg.complete_dir).unwrap();
+        std::fs::write(&keep_file, b"important-user-data").unwrap();
+        engine.update_config(|c| c.allowed_root_dirs.push(cfg.complete_dir.clone()));
+
+        let r_overwrite = client
+            .post(format!("{base}?mode=backup&apikey=test-api-key"))
+            .form(&[("value", keep_file.to_string_lossy().as_ref())])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_overwrite.status(), reqwest::StatusCode::BAD_REQUEST);
+        assert_eq!(std::fs::read(&keep_file).unwrap(), b"important-user-data");
+
+        // Fresh backup inside admin_dir succeeds and is created with 0600 permissions.
+        let good_db = cfg.admin_dir.join("clean_snapshot.db");
+        let r_ok = client
+            .post(format!("{base}?mode=backup&apikey=test-api-key"))
+            .form(&[("value", good_db.to_string_lossy().as_ref())])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_ok.status(), reqwest::StatusCode::OK);
+        assert!(std::fs::metadata(&good_db).unwrap().len() > 0);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&good_db).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_session_csrf_trusted_reverse_proxy_forwarded_host_and_trailing_api_slash() {
+        let (_tmp, engine, base, handle) = setup_test_api(false).await;
+        engine.update_config(|c| {
+            c.web_username = "admin".into();
+            c.web_password = "pw-proxy".into();
+        });
+        let client = reqwest::Client::new();
+
+        // Trailing slash on /api/ succeeds.
+        let slash_api = client
+            .get(format!("{base}/?mode=version"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(slash_api.status(), reqwest::StatusCode::OK);
+
+        // Log in via session cookie.
+        let login = client
+            .post(format!("{base}?mode=login"))
+            .form(&[("username", "admin"), ("password", "pw-proxy")])
+            .send()
+            .await
+            .unwrap();
+        let cookie_pair = login
+            .headers()
+            .get(reqwest::header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        let csrf = login.json::<Value>().await.unwrap()["csrf_token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Without xff_trusted_hosts, X-Forwarded-Host must NOT be trusted for Origin validation.
+        let untrusted = client
+            .post(format!("{base}?mode=pause_pp"))
+            .header(reqwest::header::COOKIE, &cookie_pair)
+            .header("x-csrf-token", &csrf)
+            .header("sec-fetch-site", "same-origin")
+            .header(reqwest::header::ORIGIN, "https://nas.example.test")
+            .header("x-forwarded-host", "nas.example.test")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(untrusted.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // Once 127.0.0.1 is a trusted proxy, X-Forwarded-Host and Forwarded host= match Origin.
+        engine.update_config(|c| c.xff_trusted_hosts = vec!["127.0.0.1".into()]);
+        let trusted_xfh = client
+            .post(format!("{base}?mode=pause_pp"))
+            .header(reqwest::header::COOKIE, &cookie_pair)
+            .header("x-csrf-token", &csrf)
+            .header("sec-fetch-site", "same-origin")
+            .header(reqwest::header::ORIGIN, "https://nas.example.test")
+            .header("x-forwarded-host", "nas.example.test")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(trusted_xfh.status(), reqwest::StatusCode::OK);
+
+        let trusted_fwd = client
+            .post(format!("{base}?mode=resume_pp"))
+            .header(reqwest::header::COOKIE, &cookie_pair)
+            .header("x-csrf-token", &csrf)
+            .header("sec-fetch-site", "same-origin")
+            .header(reqwest::header::ORIGIN, "https://nas.example.test:8443")
+            .header("forwarded", "for=10.0.0.5;proto=https;host=\"nas.example.test:8443\"")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(trusted_fwd.status(), reqwest::StatusCode::OK);
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_set_proxy_atomic_and_test_server_tls_downgrade_guard() {
+        let (_tmp, engine, base, handle) = setup_test_api(false).await;
+        engine.update_config(|c| {
+            c.proxy.socks5_url = Some("socks5://pu:pw@127.0.0.1:1080".into());
+            c.servers.push(nzbrush_core::config::ServerConfig {
+                name: "tlsSrv".into(),
+                host: "news.example.invalid".into(),
+                port: 563,
+                ssl: true,
+                ssl_verify: nzbrush_core::config::TlsVerifyLevel::Strict,
+                username: "u1".into(),
+                password: "stored-tls-secret".into(),
+                connections: 2,
+                enabled: true,
+                ..Default::default()
+            });
+        });
+        let client = reqwest::Client::new();
+
+        // Atomic set_proxy: valid socks5_url paired with invalid http_proxy must NOT modify socks5_url.
+        let r_bad = client
+            .post(format!("{base}?mode=set_proxy&apikey=test-api-key"))
+            .form(&[
+                ("socks5_url", "socks5://127.0.0.1:1081"),
+                ("http_proxy", "missing-scheme"),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_bad.status(), reqwest::StatusCode::BAD_REQUEST);
+        assert_eq!(
+            engine.config_snapshot().proxy.socks5_url.as_deref(),
+            Some("socks5://pu:pw@127.0.0.1:1080")
+        );
+
+        // Downgrading ssl_verify from Strict to Disabled on test_server with masked password must fail with 400.
+        let r_downgrade = client
+            .post(format!("{base}?mode=test_server&apikey=test-api-key"))
+            .form(&[
+                ("name", "tlsSrv"),
+                ("ssl_verify", "0"),
+                ("password", nzbrush_core::config::SECRET_MASK),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_downgrade.status(), reqwest::StatusCode::BAD_REQUEST);
 
         handle.abort();
     }

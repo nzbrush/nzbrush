@@ -183,11 +183,13 @@ pub fn is_session_readonly_mode(mode: &str, params: &HashMap<String, String>) ->
 /// Verify CSRF protections for cookie-authenticated state-changing POST requests:
 /// 1. `Sec-Fetch-Site` (when present) must be `same-origin` or `none` (rejects both `cross-site`
 ///    and same-host different-port `same-site` requests).
-/// 2. `Origin` (when present) must match the request `Host` authority (exact host + port).
+/// 2. `Origin` (when present) must match the request `Host` authority (or, when coming from a
+///    configured trusted reverse proxy, `X-Forwarded-Host` / `Forwarded: host=`).
 /// 3. `X-CSRF-Token` header must match the active session's per-session CSRF token.
 pub fn verify_session_csrf(
     headers: &HeaderMap,
     expected_csrf_token: &str,
+    peer_is_trusted_proxy: bool,
 ) -> Result<(), &'static str> {
     if let Some(sfs) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
         let sfs_l = sfs.trim().to_ascii_lowercase();
@@ -196,7 +198,10 @@ pub fn verify_session_csrf(
         }
     }
 
-    if let Some(origin) = headers.get(axum::http::header::ORIGIN).and_then(|v| v.to_str().ok()) {
+    if let Some(origin) = headers
+        .get(axum::http::header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+    {
         let origin_trimmed = origin.trim();
         if origin_trimmed.eq_ignore_ascii_case("null") {
             return Err("Opaque Origin rejected for session request");
@@ -210,17 +215,49 @@ pub fn verify_session_csrf(
             Some(port) => format!("{origin_host}:{port}"),
             None => origin_host.to_string(),
         };
-        let req_host = headers
+        let norm_origin = strip_default_port(&origin_authority, parsed.scheme());
+
+        let mut allowed_hosts: Vec<String> = Vec::new();
+        if let Some(host_hdr) = headers
             .get(axum::http::header::HOST)
             .and_then(|v| v.to_str().ok())
             .map(|s| s.trim())
-            .filter(|s| !s.is_empty());
-        if let Some(host_hdr) = req_host {
-            let norm_host = strip_default_port(host_hdr, parsed.scheme());
-            let norm_origin = strip_default_port(&origin_authority, parsed.scheme());
-            if !norm_host.eq_ignore_ascii_case(&norm_origin) {
-                return Err("Origin does not match Host for session request");
+            .filter(|s| !s.is_empty())
+        {
+            allowed_hosts.push(strip_default_port(host_hdr, parsed.scheme()));
+        }
+        if peer_is_trusted_proxy {
+            if let Some(xfh) = headers
+                .get("x-forwarded-host")
+                .and_then(|v| v.to_str().ok())
+            {
+                if let Some(first) = xfh.split(',').next().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                    allowed_hosts.push(strip_default_port(first, parsed.scheme()));
+                }
             }
+            if let Some(fwd) = headers.get("forwarded").and_then(|v| v.to_str().ok()) {
+                if let Some(first_elem) = fwd.split(',').next() {
+                    for part in first_elem.split(';') {
+                        let p = part.trim();
+                        if let Some((k, v)) = p.split_once('=') {
+                            if k.trim().eq_ignore_ascii_case("host") {
+                                let clean = v.trim().trim_matches('"');
+                                if !clean.is_empty() {
+                                    allowed_hosts.push(strip_default_port(clean, parsed.scheme()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if !allowed_hosts.is_empty()
+            && !allowed_hosts
+                .iter()
+                .any(|h| h.eq_ignore_ascii_case(&norm_origin))
+        {
+            return Err("Origin does not match Host for session request");
         }
     }
 

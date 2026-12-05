@@ -2219,16 +2219,72 @@ impl StateStore {
         Ok(report)
     }
 
-    /// Create a consistent SQLite backup file.
+    /// Create a consistent SQLite backup file atomically with owner-only (`0600`) permissions.
+    /// Refuses overwriting the active database or its WAL/SHM sidecar files.
     pub fn backup_to(&self, dest_path: &Path) -> Result<()> {
         if let Some(parent) = dest_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let conn = self.conn.lock();
-        // Checkpoint WAL first so copy is self-contained
-        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
-            .map_err(|e| NzbError::Database(e.to_string()))?;
-        std::fs::copy(&self.db_path, dest_path)?;
+        let parent = dest_path.parent().unwrap_or_else(|| Path::new("."));
+        let fname = dest_path
+            .file_name()
+            .ok_or_else(|| NzbError::Storage("Backup destination must include a file name".into()))?;
+        let canon_parent = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+        let resolved_dest = canon_parent.join(fname);
+
+        let canon_db = std::fs::canonicalize(&self.db_path).unwrap_or_else(|_| self.db_path.clone());
+        let db_name = canon_db
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let wal_path = canon_db.with_file_name(format!("{db_name}-wal"));
+        let shm_path = canon_db.with_file_name(format!("{db_name}-shm"));
+        if resolved_dest == canon_db || resolved_dest == wal_path || resolved_dest == shm_path {
+            return Err(NzbError::Storage(
+                "Backup destination cannot overwrite the active state database".into(),
+            ));
+        }
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_name = format!(
+            ".{}.tmp.{}.{unique}",
+            fname.to_string_lossy(),
+            std::process::id()
+        );
+        let tmp_path = canon_parent.join(tmp_name);
+        {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            opts.open(&tmp_path)?;
+        }
+
+        let backup_res = (|| -> Result<()> {
+            let conn = self.conn.lock();
+            let mut dst = Connection::open(&tmp_path)
+                .map_err(|e| NzbError::Database(e.to_string()))?;
+            let backup = rusqlite::backup::Backup::new(&conn, &mut dst)
+                .map_err(|e| NzbError::Database(e.to_string()))?;
+            backup
+                .run_to_completion(100, std::time::Duration::from_millis(5), None)
+                .map_err(|e| NzbError::Database(e.to_string()))?;
+            Ok(())
+        })();
+        if let Err(e) = backup_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+        if let Err(e) = std::fs::rename(&tmp_path, &resolved_dest) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e.into());
+        }
         Ok(())
     }
 

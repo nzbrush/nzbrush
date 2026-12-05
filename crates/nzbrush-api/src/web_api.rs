@@ -417,11 +417,33 @@ pub async fn handle_test_server(
     if let Some(ssl) = parse_bool_opt(params.get("ssl")) {
         candidate.ssl = ssl;
     }
+    if let Some(v) = params
+        .get("ssl_verify")
+        .and_then(|s| s.trim().parse::<u8>().ok())
+    {
+        candidate.ssl_verify = match v {
+            0 => TlsVerifyLevel::Disabled,
+            1 => TlsVerifyLevel::Minimal,
+            3 => TlsVerifyLevel::Strict,
+            _ => TlsVerifyLevel::Medium,
+        };
+    }
 
+    let tls_verify_rank = |lvl: TlsVerifyLevel| -> u8 {
+        match lvl {
+            TlsVerifyLevel::Disabled => 0,
+            TlsVerifyLevel::Minimal => 1,
+            TlsVerifyLevel::Medium => 2,
+            TlsVerifyLevel::Strict => 3,
+        }
+    };
     let target_changed = existing.is_some_and(|ex| {
         !candidate.host.trim().eq_ignore_ascii_case(ex.host.trim())
             || candidate.port != ex.port
             || candidate.ssl != ex.ssl
+            || (ex.ssl
+                && candidate.ssl
+                && tls_verify_rank(candidate.ssl_verify) < tls_verify_rank(ex.ssl_verify))
     });
 
     if target_changed {
@@ -430,7 +452,7 @@ pub async fn handle_test_server(
                 StatusCode::BAD_REQUEST,
                 json!({
                     "status": false,
-                    "error": "Cannot reuse stored server password when testing a different host, port, or TLS setting; provide explicit credentials"
+                    "error": "Cannot reuse stored server password when testing a different host, port, or weakened TLS verification; provide explicit credentials"
                 }),
             );
         }
@@ -451,17 +473,6 @@ pub async fn handle_test_server(
         if pw != SECRET_MASK && (existing.is_none() || target_changed || !pw.is_empty()) {
             candidate.password = pw.clone();
         }
-    }
-    if let Some(v) = params
-        .get("ssl_verify")
-        .and_then(|s| s.trim().parse::<u8>().ok())
-    {
-        candidate.ssl_verify = match v {
-            0 => TlsVerifyLevel::Disabled,
-            1 => TlsVerifyLevel::Minimal,
-            3 => TlsVerifyLevel::Strict,
-            _ => TlsVerifyLevel::Medium,
-        };
     }
     if let Some(sc) = params.get("ssl_ciphers") {
         candidate.ssl_ciphers = sc.trim().to_string();
@@ -1674,69 +1685,72 @@ pub fn handle_set_proxy(
     engine: &NzbEngine,
     params: &HashMap<String, String>,
 ) -> (StatusCode, Value) {
-    let mut err: Option<String> = None;
-    engine.update_config(|cfg| {
-        let update_url_field = |slot: &mut Option<String>,
-                                key: &str,
-                                clear_key: &str|
-         -> std::result::Result<(), String> {
-            if parse_bool_opt(params.get(clear_key)).unwrap_or(false) {
+    let mut next_proxy = engine.config_snapshot().proxy;
+    let update_url_field = |slot: &mut Option<String>,
+                            key: &str,
+                            clear_key: &str|
+     -> std::result::Result<(), String> {
+        if parse_bool_opt(params.get(clear_key)).unwrap_or(false) {
+            *slot = None;
+            return Ok(());
+        }
+        if let Some(raw) = params.get(key) {
+            let t = raw.trim();
+            if t.is_empty() {
                 *slot = None;
-                return Ok(());
-            }
-            if let Some(raw) = params.get(key) {
-                let t = raw.trim();
-                if t.is_empty() {
-                    *slot = None;
-                } else if t.contains(SECRET_MASK) {
-                    let rehydrated = rehydrate_masked_url(t, slot.as_deref(), false)?;
-                    if !rehydrated.contains("://") {
-                        return Err(format!("Invalid proxy URL for '{key}': missing scheme"));
-                    }
-                    *slot = Some(rehydrated);
-                } else {
-                    if !t.contains("://") {
-                        return Err(format!("Invalid proxy URL for '{key}': missing scheme"));
-                    }
-                    *slot = Some(t.to_string());
+            } else if t.contains(SECRET_MASK) {
+                let rehydrated = rehydrate_masked_url(t, slot.as_deref(), false)?;
+                if !rehydrated.contains("://") {
+                    return Err(format!("Invalid proxy URL for '{key}': missing scheme"));
                 }
+                *slot = Some(rehydrated);
+            } else {
+                if !t.contains("://") {
+                    return Err(format!("Invalid proxy URL for '{key}': missing scheme"));
+                }
+                *slot = Some(t.to_string());
             }
-            Ok(())
-        };
+        }
+        Ok(())
+    };
 
-        if let Err(e) = update_url_field(&mut cfg.proxy.socks5_url, "socks5_url", "clear_socks5") {
-            err = Some(e);
-            return;
-        }
-        if let Err(e) = update_url_field(&mut cfg.proxy.http_proxy, "http_proxy", "clear_http_proxy")
-        {
-            err = Some(e);
-            return;
-        }
-        if let Err(e) =
-            update_url_field(&mut cfg.proxy.https_proxy, "https_proxy", "clear_https_proxy")
-        {
-            err = Some(e);
-            return;
-        }
-        if let Some(np) = params.get("no_proxy") {
-            cfg.proxy.no_proxy = np
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-        }
-        if let Some(nntp_conn) = parse_bool_opt(params.get("nntp_over_http_connect")) {
-            cfg.proxy.nntp_over_http_connect = nntp_conn;
-        }
-    });
-
-    if let Some(e) = err {
+    if let Err(e) = update_url_field(&mut next_proxy.socks5_url, "socks5_url", "clear_socks5") {
         return (
             StatusCode::BAD_REQUEST,
             json!({ "status": false, "error": e }),
         );
     }
+    if let Err(e) = update_url_field(&mut next_proxy.http_proxy, "http_proxy", "clear_http_proxy") {
+        return (
+            StatusCode::BAD_REQUEST,
+            json!({ "status": false, "error": e }),
+        );
+    }
+    if let Err(e) = update_url_field(
+        &mut next_proxy.https_proxy,
+        "https_proxy",
+        "clear_https_proxy",
+    ) {
+        return (
+            StatusCode::BAD_REQUEST,
+            json!({ "status": false, "error": e }),
+        );
+    }
+    if let Some(np) = params.get("no_proxy") {
+        next_proxy.no_proxy = np
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+    }
+    if let Some(nntp_conn) = parse_bool_opt(params.get("nntp_over_http_connect")) {
+        next_proxy.nntp_over_http_connect = nntp_conn;
+    }
+
+    engine.update_config(|cfg| {
+        cfg.proxy = next_proxy;
+    });
+
     let cfg = engine.config_snapshot();
     (
         StatusCode::OK,
@@ -2049,25 +2063,83 @@ pub fn handle_backup_config(
             );
         }
     };
+    if let Err(e) = validate_backup_destination(&dest, engine, &cfg) {
+        return (
+            StatusCode::BAD_REQUEST,
+            json!({ "status": false, "error": e }),
+        );
+    }
     match cfg.save_toml(&dest) {
-        Ok(()) => {
-            set_private_file_permissions(&dest);
-            (
-                StatusCode::OK,
-                json!({
-                    "status": true,
-                    "scope": "config_toml",
-                    "path": dest.to_string_lossy(),
-                    "timestamp": Timestamp::now().as_second(),
-                    "note": "Contains NZBrush TOML configuration (servers, categories, sorting, RSS, schedules, notifications, indexers, proxy, keys). Queue and history records are backed up separately via mode=backup (SQLite state database).",
-                }),
-            )
-        }
+        Ok(()) => (
+            StatusCode::OK,
+            json!({
+                "status": true,
+                "scope": "config_toml",
+                "path": dest.to_string_lossy(),
+                "timestamp": Timestamp::now().as_second(),
+                "note": "Contains NZBrush TOML configuration (servers, categories, sorting, RSS, schedules, notifications, indexers, proxy, keys). Queue and history records are backed up separately via mode=backup (SQLite state database).",
+            }),
+        ),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             json!({ "status": false, "error": e.to_string() }),
         ),
     }
+}
+
+/// Reject backup destinations that would overwrite live daemon state/config files or any
+/// preexisting file outside `admin_dir`.
+pub fn validate_backup_destination(
+    resolved_dest: &Path,
+    engine: &NzbEngine,
+    cfg: &Config,
+) -> std::result::Result<(), String> {
+    let norm = |p: &Path| -> PathBuf {
+        if let Ok(c) = std::fs::canonicalize(p) {
+            return c;
+        }
+        if let (Some(parent), Some(fname)) = (p.parent(), p.file_name()) {
+            if let Ok(cp) = std::fs::canonicalize(parent) {
+                return cp.join(fname);
+            }
+        }
+        p.to_path_buf()
+    };
+
+    let live_db = norm(engine.store.db_path());
+    let live_db_name = live_db
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut protected = vec![
+        live_db.clone(),
+        live_db.with_file_name(format!("{live_db_name}-wal")),
+        live_db.with_file_name(format!("{live_db_name}-shm")),
+        norm(&cfg.admin_dir.join("nzbrush.toml")),
+        norm(&cfg.admin_dir.join("ui_prefs.json")),
+        norm(&cfg.admin_dir.join("nzbrush.log")),
+    ];
+    if let Some(cfg_path) = engine.config_path() {
+        protected.push(norm(&cfg_path));
+    }
+
+    if protected.iter().any(|p| p == resolved_dest) {
+        return Err(
+            "Refusing to overwrite live daemon state database, configuration, or log file".into(),
+        );
+    }
+
+    if resolved_dest.exists() {
+        let canon_admin = std::fs::canonicalize(&cfg.admin_dir).unwrap_or_else(|_| cfg.admin_dir.clone());
+        if !resolved_dest.starts_with(&canon_admin) {
+            return Err(
+                "Refusing to overwrite an existing file outside admin_dir; choose a new backup filename"
+                    .into(),
+            );
+        }
+    }
+
+    Ok(())
 }
 
 /// Restore TOML configuration file strictly from `admin_dir`, optionally preserving current credentials.
