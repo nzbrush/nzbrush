@@ -1,0 +1,215 @@
+(function () {
+  const DICT = {
+    en: {
+      appTitle: "NZBrush",
+      skipToContent: "Skip to main content",
+      navQueue: "Queue",
+      navAdd: "Add NZB",
+      navHistory: "History",
+      navSearch: "Search",
+      navConfig: "Config",
+      navStatus: "Status",
+      navWizard: "Setup Wizard",
+      authRequiredTitle: "Authentication Required",
+      authInvalidTitle: "Invalid Credentials",
+      authNetworkTitle: "Connection Error",
+      authForbiddenTitle: "Restricted Key Scope",
+      authHint: "Enter an Admin API key (full queue, history, config), an Add-Only NZB key (can only submit NZBs), or sign in with web username/password if configured.",
+      authSaveKey: "Sign In with Key",
+      authSwitchId: "Switch Identity",
+      authLogout: "Sign Out",
+      statusPaused: "Paused",
+      statusIdle: "Idle",
+      statusDownloading: "Downloading",
+      statusPostProcessing: "Post-Processing",
+      etaUnknown: "Unknown",
+      notMeasured: "Not measured yet",
+      refreshNow: "Refresh",
+      lastUpdated: "Updated",
+      loading: "Loading...",
+      retry: "Retry",
+      cancel: "Cancel",
+      confirm: "Confirm",
+      save: "Save",
+      delete: "Delete",
+      close: "Close",
+      stageLabels: {
+        Grabbing: "Grabbing NZB",
+        Fetching: "Fetching PAR2",
+        Queued: "Queued",
+        Paused: "Paused",
+        Downloading: "Downloading",
+        Verifying: "Verifying",
+        Repairing: "Repairing",
+        Extracting: "Extracting",
+        Unpacking: "Extracting",
+        Moving: "Moving",
+        Running: "Running Script",
+        RunningScript: "Running Script",
+        Completed: "Completed",
+        Failed: "Failed",
+      },
+      configNav: {
+        general: "General",
+        folders: "Folders",
+        server: "Servers",
+        categories: "Categories",
+        switches: "Switches",
+        sorting: "Sorting",
+        notify: "Notifications",
+        scheduling: "Scheduling",
+        rss: "RSS",
+        nzbsearch: "Indexers",
+        special: "Special",
+        proxy: "Proxy",
+      },
+    },
+    zh: {
+      appTitle: "NZBrush",
+      skipToContent: "跳到主内容",
+      navQueue: "队列",
+      navAdd: "添加 NZB",
+      navHistory: "历史",
+      navSearch: "搜索",
+      navConfig: "配置",
+      navStatus: "状态与诊断",
+      navWizard: "首次向导",
+      authRequiredTitle: "需要认证",
+      authInvalidTitle: "凭证无效",
+      authNetworkTitle: "网络连接失败",
+      authForbiddenTitle: "凭证权限受限",
+      authHint: "管理 API Key 可管理队列、历史与配置；仅添加 NZB Key 仅可提交 NZB；若已配置网页账号也可使用用户名/密码登录会话。",
+      authSaveKey: "使用 Key 登录",
+      authSwitchId: "切换身份",
+      authLogout: "退出登录",
+      statusPaused: "已暂停",
+      statusIdle: "空闲",
+      statusDownloading: "下载中",
+      statusPostProcessing: "后处理中",
+      etaUnknown: "未知",
+      notMeasured: "尚未测量",
+      refreshNow: "立即刷新",
+      lastUpdated: "上次更新",
+      loading: "加载中...",
+      retry: "重试",
+      cancel: "取消",
+      confirm: "确认",
+      save: "保存",
+      delete: "删除",
+      close: "关闭",
+      stageLabels: {
+        Grabbing: "正在抓取 NZB",
+        Fetching: "正在补下 PAR2",
+        Queued: "排队中",
+        Paused: "已暂停",
+        Downloading: "下载中",
+        Verifying: "校验中",
+        Repairing: "修复中",
+        Extracting: "解压中",
+        Unpacking: "解压中",
+        Moving: "移动中",
+        Running: "运行脚本中",
+        RunningScript: "运行脚本中",
+        Completed: "已完成",
+        Failed: "失败",
+      },
+      configNav: {
+        general: "通用",
+        folders: "文件夹",
+        server: "服务器",
+        categories: "分类",
+        switches: "开关",
+        sorting: "整理重命名",
+        notify: "通知",
+        scheduling: "调度",
+        rss: "RSS",
+        nzbsearch: "索引器",
+        special: "高级项",
+        proxy: "代理路由",
+      },
+    },
+  };
+
+  window.NZB_I18N = {
+    getLang() {
+      const p = window.NZB_PREFS ? window.NZB_PREFS.get() : { lang: "en" };
+      return DICT[p.lang] ? p.lang : "en";
+    },
+    t(key) {
+      const lang = this.getLang();
+      return (DICT[lang] && DICT[lang][key]) || DICT.en[key] || key;
+    },
+    configLabel(section) {
+      const lang = this.getLang();
+      return (
+        (DICT[lang] && DICT[lang].configNav && DICT[lang].configNav[section]) ||
+        DICT.en.configNav[section] ||
+        section
+      );
+    },
+    stageLabel(raw) {
+      const lang = this.getLang();
+      const s = String(raw || "");
+      const known =
+        (DICT[lang] && DICT[lang].stageLabels && DICT[lang].stageLabels[s]) ||
+        DICT.en.stageLabels[s];
+      return known ? known : `Unknown stage (${s})`;
+    },
+    formatBytes(bytes, forceUnit) {
+      const n = Number(bytes || 0);
+      const prefs = window.NZB_PREFS ? window.NZB_PREFS.get() : {};
+      const binary = (forceUnit || prefs.sizeUnit || "binary") === "binary";
+      const base = binary ? 1024 : 1000;
+      const units = binary ? ["B", "KiB", "MiB", "GiB", "TiB"] : ["B", "KB", "MB", "GB", "TB"];
+      if (!Number.isFinite(n) || n <= 0) return "0 B";
+      let v = n;
+      let idx = 0;
+      while (v >= base && idx < units.length - 1) {
+        v /= base;
+        idx++;
+      }
+      return `${v >= 100 || idx === 0 ? v.toFixed(0) : v.toFixed(2)} ${units[idx]}`;
+    },
+    formatSpeed(bps) {
+      const n = Number(bps || 0);
+      const prefs = window.NZB_PREFS ? window.NZB_PREFS.get() : {};
+      if (prefs.speedUnit === "bits") {
+        const bits = n * 8;
+        const units = ["bit/s", "Kbit/s", "Mbit/s", "Gbit/s"];
+        let v = bits;
+        let idx = 0;
+        while (v >= 1000 && idx < units.length - 1) {
+          v /= 1000;
+          idx++;
+        }
+        return `${v >= 100 || idx === 0 ? v.toFixed(0) : v.toFixed(2)} ${units[idx]}`;
+      }
+      return `${this.formatBytes(n)}/s`;
+    },
+    formatDuration(secs) {
+      const s = Math.max(0, Math.floor(Number(secs || 0)));
+      const h = Math.floor(s / 3600);
+      const m = Math.floor((s % 3600) / 60);
+      const rem = s % 60;
+      if (h > 0) return `${h}h ${String(m).padStart(2, "0")}m ${String(rem).padStart(2, "0")}s`;
+      if (m > 0) return `${m}m ${String(rem).padStart(2, "0")}s`;
+      return `${rem}s`;
+    },
+    formatTimestamp(ts) {
+      const n = Number(ts || 0);
+      if (!n) return "—";
+      const d = new Date(n * 1000);
+      const prefs = window.NZB_PREFS ? window.NZB_PREFS.get() : {};
+      const fmt = prefs.dateFormat || "locale";
+      if (fmt === "iso") return d.toISOString().replace("T", " ").slice(0, 19) + "Z";
+      if (fmt === "relative") {
+        const diff = Math.floor((Date.now() - d.getTime()) / 1000);
+        if (Math.abs(diff) < 60) return `${diff}s ago`;
+        if (Math.abs(diff) < 3600) return `${Math.floor(diff / 60)}m ago`;
+        if (Math.abs(diff) < 86400) return `${Math.floor(diff / 3600)}h ago`;
+        return `${Math.floor(diff / 86400)}d ago`;
+      }
+      return d.toLocaleString(this.getLang() === "zh" ? "zh-CN" : "en-US");
+    },
+  };
+})();
