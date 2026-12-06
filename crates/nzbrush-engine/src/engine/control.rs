@@ -1,0 +1,980 @@
+use super::*;
+
+impl NzbEngine {
+
+    // =========================================================================
+    // Queue & Control Operations
+    // =========================================================================
+
+    fn stop_active_streams_global(&self) {
+        let streams = self.active_streams.lock();
+        for entry in streams.iter() {
+            if !entry.is_force {
+                entry.control.request_stop_sending();
+            }
+        }
+    }
+
+    fn stop_active_streams_for_category(&self, cat: &str) {
+        let cat_lower = cat.to_ascii_lowercase();
+        let streams = self.active_streams.lock();
+        for entry in streams.iter() {
+            if !entry.is_force && entry.category_lower == cat_lower {
+                entry.control.request_stop_sending();
+            }
+        }
+    }
+
+    pub(super) fn stop_active_streams_for_job(&self, nzo_id: &str) {
+        let streams = self.active_streams.lock();
+        for entry in streams.iter() {
+            if entry.nzo_id == nzo_id {
+                entry.control.request_stop_sending();
+            }
+        }
+    }
+
+    pub(super) fn abort_active_streams_for_job(&self, nzo_id: &str) {
+        let streams = self.active_streams.lock();
+        for entry in streams.iter() {
+            if entry.nzo_id == nzo_id {
+                entry.control.request_abort();
+            }
+        }
+    }
+
+    fn stop_all_active_streams(&self) {
+        let streams = self.active_streams.lock();
+        for entry in streams.iter() {
+            entry.control.request_stop_sending();
+        }
+    }
+
+    fn abort_all_active_streams(&self) {
+        let streams = self.active_streams.lock();
+        for entry in streams.iter() {
+            entry.control.request_abort();
+        }
+    }
+
+    pub async fn pause_global(&self, reason: Option<String>) {
+        self.pause_global_inner(reason, true).await;
+    }
+
+    async fn pause_global_inner(&self, reason: Option<String>, emit_notification: bool) {
+        self.global_paused.store(true, Ordering::SeqCst);
+        *self.pause_until.lock() = None;
+        self.stop_active_streams_global();
+        *self.last_pause_reason.lock() = reason.clone();
+        self.record_log(
+            1,
+            "queue",
+            reason.as_deref().unwrap_or("Global download queue paused"),
+        );
+        self.pool.disconnect_idle().await;
+        if emit_notification {
+            let cfg = self.config_snapshot();
+            self.notifier
+                .dispatch(
+                    &cfg,
+                    NotifyEvent::PauseResume,
+                    "Queue Paused",
+                    reason.as_deref().unwrap_or("Global download queue paused"),
+                    None,
+                    None,
+                )
+                .await;
+        }
+    }
+
+    /// Pause global downloads for `duration_secs` seconds, automatically resuming when expired.
+    pub async fn pause_global_for(&self, duration_secs: u64, reason: Option<String>) {
+        self.pause_global_for_inner(duration_secs, reason, true, false)
+            .await;
+    }
+
+    async fn pause_global_for_inner(
+        &self,
+        duration_secs: u64,
+        reason: Option<String>,
+        emit_notification: bool,
+        respect_existing_longer: bool,
+    ) {
+        if duration_secs == 0 {
+            self.resume_global().await;
+            return;
+        }
+        let until = Timestamp::now() + jiff::SignedDuration::from_secs(duration_secs as i64);
+        let eff_reason = reason.unwrap_or_else(|| format_timed_pause_reason(duration_secs));
+        let preserved_existing = if respect_existing_longer
+            && self.global_paused.load(Ordering::SeqCst)
+        {
+            let guard = self.pause_until.lock();
+            match *guard {
+                None => true,
+                Some(existing) if existing >= until => true,
+                Some(_) => false,
+            }
+        } else {
+            false
+        };
+        if !preserved_existing {
+            self.global_paused.store(true, Ordering::SeqCst);
+            *self.pause_until.lock() = Some(until);
+            *self.last_pause_reason.lock() = Some(eff_reason.clone());
+        }
+        self.stop_active_streams_global();
+        self.record_log(1, "queue", &eff_reason);
+        self.pool.disconnect_idle().await;
+        if emit_notification && !preserved_existing {
+            let cfg = self.config_snapshot();
+            self.notifier
+                .dispatch(
+                    &cfg,
+                    NotifyEvent::PauseResume,
+                    "Queue Paused",
+                    &eff_reason,
+                    None,
+                    None,
+                )
+                .await;
+        }
+    }
+
+    pub(super) fn record_provider_warnings_for_job(&self, job: &mut JobRecord, warnings: &[String]) {
+        if warnings.is_empty() {
+            return;
+        }
+        for w in warnings {
+            if !job.warnings.iter().any(|existing| existing == w) {
+                job.warnings.push(w.clone());
+                let _ = self.store.record_warning("WARNING", w);
+                self.record_log(0, "nntp", w);
+                self.recorded_provider_warnings.lock().insert(w.clone());
+            }
+        }
+    }
+
+    pub(super) fn record_provider_warnings(&self, warnings: &[String]) {
+        if warnings.is_empty() {
+            return;
+        }
+        let mut seen = self.recorded_provider_warnings.lock();
+        for w in warnings {
+            if seen.insert(w.clone()) {
+                let _ = self.store.record_warning("WARNING", w);
+                self.record_log(0, "nntp", w);
+            }
+        }
+    }
+
+    pub(super) fn clear_transient_provider_job_warnings(job: &mut JobRecord) {
+        if job.fail_message.starts_with("Temporarily paused")
+            || job.fail_message.starts_with("Paused after repeated provider limits")
+            || job.fail_message.starts_with("Waiting for provider '")
+            || job.fail_message.starts_with("Provider '")
+        {
+            job.fail_message.clear();
+        }
+        job.warnings.retain(|w| {
+            !w.starts_with("Temporarily paused")
+                && !w.starts_with("Paused after repeated provider limits")
+                && !w.starts_with("Waiting for provider '")
+                && !w.starts_with("Provider '")
+        });
+    }
+
+    /// Immediately wake any deferred jobs whose waited-on provider has since succeeded on a
+    /// connection or article fetch (`provider_success_epoch` advanced).
+    pub(super) fn wake_deferred_jobs_for_recovered_providers(&self) -> bool {
+        let woke_any = {
+            let mut deferred = self.deferred_jobs.lock();
+            let before = deferred.len();
+            deferred.retain(|_, wait| {
+                self.pool.provider_success_epoch(&wait.server_name) <= wait.server_success_epoch
+            });
+            deferred.len() < before
+        };
+        if woke_any {
+            self.notify_queue();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn count_pending_segments_for_job(&self, nzo_id: &str) -> usize {
+        let Ok(files) = self.store.get_job_files(nzo_id) else {
+            return 0;
+        };
+        let mut pending = 0usize;
+        for f in files.iter().filter(|f| !f.deleted) {
+            if let Ok(segs) = self.store.get_file_segments(nzo_id, f.file_index) {
+                pending += segs
+                    .iter()
+                    .filter(|s| s.state == SegmentState::Pending)
+                    .count();
+            }
+        }
+        pending
+    }
+
+    /// Returns `true` if `nzo_id` is currently waiting on a per-job provider backoff deferral.
+    pub fn is_job_provider_deferred(&self, nzo_id: &str) -> bool {
+        self.wake_deferred_jobs_for_recovered_providers();
+        let now = Instant::now();
+        self.deferred_jobs
+            .lock()
+            .get(nzo_id)
+            .is_some_and(|w| now < w.until)
+    }
+
+    /// Returns the number of jobs currently waiting on per-job provider backoff deferrals.
+    pub fn deferred_job_count(&self) -> usize {
+        self.wake_deferred_jobs_for_recovered_providers();
+        let now = Instant::now();
+        self.deferred_jobs
+            .lock()
+            .values()
+            .filter(|w| now < w.until)
+            .count()
+    }
+
+    /// Test-only helper that forces all active per-job provider-wait deferrals to expire
+    /// immediately through the normal auto-retry path (not for production callers).
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn expire_provider_waits_for_auto_retry(&self) -> bool {
+        let now = Instant::now();
+        {
+            let mut deferred = self.deferred_jobs.lock();
+            for wait in deferred.values_mut() {
+                wait.until = now;
+            }
+        }
+        self.check_timed_pause_expiry()
+    }
+
+    /// Apply a temporary provider unavailability outcome (`GlobalQueue` or `JobOnly`).
+    /// Returns `Ok(true)` if the job was finalized as `Failed` (bounded `JobOnly` retries
+    /// exhausted), or `Ok(false)` if the job was paused/deferred for retry.
+    pub(super) async fn apply_provider_limit_pause(
+        &self,
+        job: &mut JobRecord,
+        tu: TemporaryProviderUnavailable,
+        restore_status: JobStatus,
+        download_time: u64,
+    ) -> Result<bool> {
+        let retry_secs = tu.retry_after_secs.max(1);
+        if tu.scope == ProviderWaitScope::JobOnly {
+            let current_pending = self.count_pending_segments_for_job(&job.nzo_id);
+            let job_rounds = {
+                let mut map = self.deferred_job_rounds.lock();
+                match map.get_mut(&job.nzo_id) {
+                    Some(entry) => {
+                        if current_pending < entry.2 {
+                            entry.0 = 1;
+                            entry.1 = tu.wave_id;
+                            entry.2 = current_pending;
+                        } else {
+                            if tu.wave_id == 0 || entry.1 != tu.wave_id {
+                                entry.0 += 1;
+                                entry.1 = tu.wave_id;
+                            }
+                            entry.2 = current_pending.min(entry.2);
+                        }
+                        entry.0
+                    }
+                    None => {
+                        map.insert(job.nzo_id.clone(), (1, tu.wave_id, current_pending));
+                        1
+                    }
+                }
+            };
+            if job_rounds > ProviderPool::MAX_AUTO_RETRY_ROUNDS {
+                self.deferred_jobs.lock().remove(&job.nzo_id);
+                self.deferred_job_rounds.lock().remove(&job.nzo_id);
+                self.pending_postproc.lock().remove(&job.nzo_id);
+                self.clear_clean_resume_cache_for_job(&job.nzo_id);
+                let fail_msg = format!(
+                    "Download failed - Provider '{}' temporarily unavailable after repeated retries: {}",
+                    tu.server_name, tu.reason
+                );
+                self.finalize_failed_job(job, fail_msg, download_time, 0)
+                    .await?;
+                return Ok(true);
+            }
+            let msg = format!(
+                "Waiting for provider '{}' (auto-retry): {}",
+                tu.server_name, tu.reason
+            );
+            job.status = restore_status;
+            job.paused = false;
+            job.fail_message = msg.clone();
+            if !job.warnings.iter().any(|w| w == &msg) {
+                job.warnings.push(msg.clone());
+            }
+            self.store.update_job(job)?;
+            if self.recorded_provider_warnings.lock().insert(msg.clone()) {
+                let _ = self.store.record_warning("WARNING", &msg);
+            }
+            let until = self
+                .pool
+                .provider_backoff_until(&tu.server_name)
+                .unwrap_or_else(|| Instant::now() + Duration::from_secs(retry_secs));
+            let server_name = tu.server_name;
+            let server_success_epoch = tu.success_epoch_at_failure;
+            self.deferred_jobs.lock().insert(
+                job.nzo_id.clone(),
+                DeferredJobWait {
+                    server_name: server_name.clone(),
+                    until,
+                    server_success_epoch,
+                },
+            );
+            if self.pool.provider_success_epoch(&server_name) > server_success_epoch {
+                self.deferred_jobs.lock().remove(&job.nzo_id);
+            }
+            self.notify_queue();
+            return Ok(false);
+        }
+
+        let msg = if tu.manual_resume_required {
+            format!(
+                "Paused after repeated provider limits (manual resume required) - provider '{}': {}",
+                tu.server_name, tu.reason
+            )
+        } else if tu.single_retry_only {
+            format!(
+                "Temporarily paused (auto-retry once) - provider '{}': {}",
+                tu.server_name, tu.reason
+            )
+        } else {
+            format!(
+                "Temporarily paused (auto-retry) - provider '{}': {}",
+                tu.server_name, tu.reason
+            )
+        };
+        let dedup_key = format!(
+            "limit|{}|{}|{}",
+            tu.server_name, tu.reason, tu.manual_resume_required
+        );
+        let is_new_event = {
+            let mut key_guard = self.last_provider_pause_key.lock();
+            if key_guard.as_deref() == Some(dedup_key.as_str()) {
+                false
+            } else {
+                *key_guard = Some(dedup_key);
+                true
+            }
+        };
+        job.status = restore_status;
+        job.paused = false;
+        job.fail_message = msg.clone();
+        if !job.warnings.iter().any(|w| w == &msg) {
+            job.warnings.push(msg.clone());
+        }
+        self.store.update_job(job)?;
+        if is_new_event {
+            let _ = self.store.record_warning("WARNING", &msg);
+        }
+        if tu.manual_resume_required {
+            *self.provider_limit_backoff_until.lock() = None;
+            self.provider_auth_paused.store(true, Ordering::SeqCst);
+            self.pause_global_inner(Some(msg), is_new_event).await;
+        } else {
+            *self.provider_limit_backoff_until.lock() =
+                Some(Timestamp::now() + jiff::SignedDuration::from_secs(retry_secs as i64));
+            self.pause_global_for_inner(retry_secs, Some(msg), is_new_event, true)
+                .await;
+        }
+        Ok(false)
+    }
+
+    pub(super) async fn apply_provider_auth_pause(
+        &self,
+        job: &mut JobRecord,
+        af: ProviderAuthFailure,
+        restore_status: JobStatus,
+    ) -> Result<()> {
+        let msg = format!(
+            "Provider '{}' authentication failed: {}",
+            af.server_name, af.reason
+        );
+        let dedup_key = format!("auth|{}|{}", af.server_name, af.reason);
+        let is_new_event = {
+            let mut key_guard = self.last_provider_pause_key.lock();
+            if key_guard.as_deref() == Some(dedup_key.as_str()) {
+                false
+            } else {
+                *key_guard = Some(dedup_key);
+                true
+            }
+        };
+        job.status = restore_status;
+        job.paused = false;
+        job.fail_message = msg.clone();
+        if !job.warnings.iter().any(|w| w == &msg) {
+            job.warnings.push(msg.clone());
+        }
+        self.store.update_job(job)?;
+        if is_new_event && self.recorded_provider_warnings.lock().insert(msg.clone()) {
+            let _ = self.store.record_warning("WARNING", &msg);
+        }
+        self.provider_auth_paused.store(true, Ordering::SeqCst);
+        self.pause_global_inner(Some(msg), is_new_event).await;
+        Ok(())
+    }
+
+    pub(super) fn is_provider_fetch_paused(&self) -> bool {
+        if self.provider_auth_paused.load(Ordering::SeqCst) {
+            return true;
+        }
+        let mut limit_until = self.provider_limit_backoff_until.lock();
+        if let Some(until) = *limit_until {
+            if Timestamp::now() < until {
+                return true;
+            }
+            *limit_until = None;
+        }
+        self.global_paused.load(Ordering::SeqCst)
+    }
+
+    /// Cancel any active timed-pause expiry timer while leaving the queue paused (or resumed if not paused).
+    pub fn cancel_timed_pause(&self) {
+        *self.pause_until.lock() = None;
+        if self.global_paused.load(Ordering::SeqCst) {
+            *self.last_pause_reason.lock() = Some("Manual pause (timer cancelled)".into());
+        }
+    }
+
+    /// If a timed global pause or any per-job provider deferral has expired, resume immediately
+    /// and return `true`.
+    pub fn check_timed_pause_expiry(&self) -> bool {
+        let global_expired = {
+            let mut guard = self.pause_until.lock();
+            if let Some(until) = *guard {
+                if Timestamp::now() >= until {
+                    *guard = None;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if global_expired {
+            self.global_paused.store(false, Ordering::SeqCst);
+            *self.last_pause_reason.lock() = None;
+            *self.provider_limit_backoff_until.lock() = None;
+            self.pp_provider_paused_jobs.lock().clear();
+            self.pool.clear_provider_backoffs_for_auto_retry();
+            self.record_log(1, "queue", "Timed pause expired; global download resumed");
+        }
+
+        let expired_servers: Vec<String> = {
+            let now = Instant::now();
+            let mut deferred = self.deferred_jobs.lock();
+            let mut srvs = Vec::new();
+            deferred.retain(|_, wait| {
+                if now >= wait.until {
+                    if !srvs.contains(&wait.server_name) {
+                        srvs.push(wait.server_name.clone());
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+            srvs
+        };
+        let deferred_expired = !expired_servers.is_empty();
+        if deferred_expired {
+            for srv in &expired_servers {
+                self.pool.clear_provider_backoff_for_server(srv);
+            }
+            self.record_log(
+                1,
+                "queue",
+                &format!(
+                    "Deferred provider wait expired for {}; retrying queued job(s)",
+                    expired_servers.join(", ")
+                ),
+            );
+        }
+
+        let recovered_woken = self.wake_deferred_jobs_for_recovered_providers();
+        if global_expired || deferred_expired || recovered_woken {
+            self.notify_queue();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub async fn resume_global(&self) {
+        self.global_paused.store(false, Ordering::SeqCst);
+        self.quota_paused.store(false, Ordering::SeqCst);
+        self.provider_auth_paused.store(false, Ordering::SeqCst);
+        *self.pause_until.lock() = None;
+        *self.last_pause_reason.lock() = None;
+        *self.provider_limit_backoff_until.lock() = None;
+        *self.last_provider_pause_key.lock() = None;
+        self.recorded_provider_warnings.lock().clear();
+        self.pp_provider_paused_jobs.lock().clear();
+        self.deferred_jobs.lock().clear();
+        self.deferred_job_rounds.lock().clear();
+        self.pool.reset_provider_failures_on_manual_resume();
+        self.record_log(1, "queue", "Global download queue resumed");
+        self.notify_queue();
+        let cfg = self.config_snapshot();
+        self.notifier
+            .dispatch(
+                &cfg,
+                NotifyEvent::PauseResume,
+                "Queue Resumed",
+                "Global download queue resumed",
+                None,
+                None,
+            )
+            .await;
+    }
+
+    pub fn is_global_paused(&self) -> bool {
+        self.global_paused.load(Ordering::SeqCst)
+    }
+
+    pub fn pause_pp(&self) {
+        self.pp_paused.store(true, Ordering::SeqCst);
+    }
+
+    pub fn resume_pp(&self) {
+        self.pp_paused.store(false, Ordering::SeqCst);
+        self.notify_queue();
+    }
+
+    pub fn is_pp_paused(&self) -> bool {
+        self.pp_paused.load(Ordering::SeqCst)
+    }
+
+    pub fn pause_category(&self, cat: &str) {
+        self.paused_categories
+            .lock()
+            .insert(cat.to_ascii_lowercase());
+        self.stop_active_streams_for_category(cat);
+    }
+
+    pub fn resume_category(&self, cat: &str) {
+        self.paused_categories
+            .lock()
+            .remove(&cat.to_ascii_lowercase());
+        self.notify_queue();
+    }
+
+    /// Update active download speed limit in memory only (runtime-only; resets on restart).
+    pub fn set_speed_limit(&self, bps: u64) {
+        let mut cfg = self.config.lock();
+        cfg.bandwidth_limit_bps = bps;
+        cfg.speedlimit_percent = None;
+        self.pool.set_speed_limit(bps);
+    }
+
+    /// Update runtime speed limit with optional percentage metadata (runtime-only; resets on restart).
+    pub fn set_speed_limit_spec(&self, bps: u64, percent: Option<u8>) {
+        let mut cfg = self.config.lock();
+        let effective = match percent {
+            Some(0) => 0,
+            Some(pct) if bps == 0 && cfg.bandwidth_max_bps > 0 => {
+                ((cfg.bandwidth_max_bps as u128 * pct.min(100) as u128) / 100) as u64
+            }
+            _ => bps,
+        };
+        cfg.bandwidth_limit_bps = effective;
+        cfg.speedlimit_percent = percent;
+        self.pool.set_speed_limit(effective);
+    }
+
+    /// Update configured max line bandwidth and recompute active limit immediately
+    /// (applying percentage override if active, or 100% of `max_bps` otherwise).
+    pub fn set_bandwidth_max(&self, max_bps: u64) {
+        {
+            let mut cfg = self.config.lock();
+            cfg.bandwidth_max_bps = max_bps;
+            let eff = match cfg.speedlimit_percent {
+                Some(pct) => {
+                    if pct == 0 || max_bps == 0 {
+                        0
+                    } else {
+                        ((max_bps as u128 * pct as u128) / 100) as u64
+                    }
+                }
+                None => max_bps,
+            };
+            cfg.bandwidth_limit_bps = eff;
+            self.pool.set_speed_limit(eff);
+        }
+        let _ = self.persist_config();
+    }
+
+    pub fn reset_quota(&self) {
+        self.quota_bytes_used.store(0, Ordering::SeqCst);
+        self.pool.reset_quotas();
+        let auto_resume = self.config.lock().quota_resume;
+        if self.quota_paused.swap(false, Ordering::SeqCst) && auto_resume {
+            self.global_paused.store(false, Ordering::SeqCst);
+            self.notify_queue();
+        }
+    }
+
+    pub fn pause_job(&self, nzo_id: &str) -> Result<bool> {
+        self.paused_jobs.lock().insert(nzo_id.to_string());
+        self.stop_active_streams_for_job(nzo_id);
+        let Some(mut job) = self.store.get_job(nzo_id)? else {
+            return Ok(false);
+        };
+        job.paused = true;
+        if job.status == JobStatus::Queued || job.status == JobStatus::Downloading {
+            job.status = JobStatus::Paused;
+        }
+        self.store.update_job(&job)?;
+        Ok(true)
+    }
+
+    pub fn resume_job(&self, nzo_id: &str) -> Result<bool> {
+        self.paused_jobs.lock().remove(nzo_id);
+        self.deferred_job_rounds.lock().remove(nzo_id);
+        if let Some(wait) = self.deferred_jobs.lock().remove(nzo_id) {
+            self.pool.clear_provider_backoff_for_server(&wait.server_name);
+        }
+        let Some(mut job) = self.store.get_job(nzo_id)? else {
+            return Ok(false);
+        };
+        job.paused = false;
+        if job.status == JobStatus::Paused {
+            job.status = JobStatus::Queued;
+        }
+        self.store.update_job(&job)?;
+        self.notify_queue();
+        Ok(true)
+    }
+
+    pub(super) fn should_pause_download(&self, job: &JobRecord) -> bool {
+        if self.paused_jobs.lock().contains(&job.nzo_id) {
+            return true;
+        }
+        if job.priority != Priority::Force {
+            if self.global_paused.load(Ordering::SeqCst) {
+                return true;
+            }
+            if self
+                .paused_categories
+                .lock()
+                .contains(&job.category.to_ascii_lowercase())
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn request_restart(&self) {
+        self.restart_requested.store(true, Ordering::SeqCst);
+        self.request_shutdown();
+        self.restart_notify.notify_waiters();
+    }
+
+    pub fn restart_requested(&self) -> bool {
+        self.restart_requested.load(Ordering::SeqCst)
+    }
+
+    pub async fn wait_for_restart(&self) {
+        let notified = self.restart_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.restart_requested.load(Ordering::SeqCst) {
+            return;
+        }
+        notified.await;
+    }
+
+    pub async fn wait_restart_requested(&self) {
+        self.wait_for_restart().await;
+    }
+
+
+    /// Signal all active download and post-processing workers to stop starting new work,
+    /// flush their in-memory article cache to disk, commit pending SQLite updates, and exit cleanly.
+    pub fn request_shutdown(&self) {
+        self.shutdown_requested.store(true, Ordering::SeqCst);
+        self.stop_all_active_streams();
+        self.persist_in_memory_clean_caches();
+        self.shutdown_notify.notify_waiters();
+    }
+
+    fn has_active_workers(&self) -> bool {
+        self.active_download_workers.load(Ordering::SeqCst) > 0
+            || self.active_postproc_workers.load(Ordering::SeqCst) > 0
+    }
+
+    /// Wait up to `timeout` for all active download AND post-processing workers to finish
+    /// flushing article cache, completing in-flight post-processing, and committing SQLite state
+    /// after `request_shutdown()`.
+    pub async fn wait_for_active_flush(&self, timeout: Duration) {
+        let start = Instant::now();
+        let deadline = start + timeout;
+        let abort_after = (timeout / 2).max(Duration::from_millis(250));
+        let mut escalated_abort = false;
+
+        while self.has_active_workers() {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            if !escalated_abort
+                && self.active_download_workers.load(Ordering::SeqCst) > 0
+                && now.duration_since(start) >= abort_after
+            {
+                escalated_abort = true;
+                self.abort_all_active_streams();
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let notified = self.flush_done_notify.notified();
+            if !self.has_active_workers() {
+                break;
+            }
+            let _ = tokio::time::timeout(remaining.min(Duration::from_millis(50)), notified).await;
+        }
+        // Persist any jobs that finished downloading into `pending_postproc` while shutting down.
+        self.persist_in_memory_clean_caches();
+    }
+
+    /// Dispatch a daemon startup notification across configured channels.
+    pub async fn notify_startup(&self) {
+        let cfg = self.config_snapshot();
+        self.notifier
+            .dispatch(
+                &cfg,
+                NotifyEvent::Startup,
+                "NZBrush Started",
+                "NZBrush daemon started",
+                None,
+                None,
+            )
+            .await;
+    }
+
+    /// Dispatch the initial daemon shutdown notification (before flushing active workers).
+    pub async fn notify_shutting_down(&self) {
+        let cfg = self.config_snapshot();
+        self.notifier
+            .dispatch(
+                &cfg,
+                NotifyEvent::Shutdown,
+                "NZBrush: Startup/Shutdown",
+                "Shutting down",
+                None,
+                None,
+            )
+            .await;
+    }
+
+    /// Dispatch the final daemon shutdown notification (after active workers flush cleanly).
+    pub async fn notify_shutdown(&self) {
+        let cfg = self.config_snapshot();
+        self.notifier
+            .dispatch(
+                &cfg,
+                NotifyEvent::Shutdown,
+                "NZBrush: Startup/Shutdown",
+                "NZBrush shutdown finished",
+                None,
+                None,
+            )
+            .await;
+    }
+
+    // =========================================================================
+    // Ingestion Entrypoints
+
+    pub fn new(cfg: Config) -> Result<Arc<Self>> {
+        Self::new_inner(cfg, None)
+    }
+
+    /// Construct an engine bound to a TOML configuration path so runtime config mutations persist
+    /// across restarts.
+    pub fn with_config_path(cfg: Config, config_path: PathBuf) -> Result<Arc<Self>> {
+        Self::new_inner(cfg, Some(config_path))
+    }
+
+    fn new_inner(mut cfg: Config, config_path: Option<PathBuf>) -> Result<Arc<Self>> {
+        cfg.ensure_dirs()?;
+        // Clean up any leftover upload temp files from an abrupt previous shutdown.
+        let _ = std::fs::remove_dir_all(cfg.admin_dir.join("upload_tmp"));
+        if cfg.bandwidth_limit_bps == 0 && cfg.bandwidth_max_bps > 0 {
+            cfg.bandwidth_limit_bps = cfg.bandwidth_max_bps;
+        }
+        let db_path = cfg.admin_dir.join("nzbrush_state.db");
+        let store = Arc::new(StateStore::open(db_path)?);
+        let persisted_stats = store.list_server_stats().unwrap_or_default();
+        let pool = Arc::new(ProviderPool::new(
+            cfg.servers.clone(),
+            cfg.proxy.clone(),
+            cfg.articles_per_request,
+            cfg.max_art_tries,
+            cfg.bandwidth_limit_bps,
+            &persisted_stats,
+        ));
+        let limiter = Arc::new(ResourceLimiter::new(
+            cfg.article_cache_limit_bytes,
+            cfg.max_inflight_articles,
+            cfg.max_open_file_handles,
+        ));
+
+        let open_handles_sem = Arc::new(Semaphore::new(cfg.max_open_file_handles.max(4)));
+
+        let engine = Arc::new(Self {
+            config: Mutex::new(cfg),
+            config_path,
+            store,
+            pool,
+            limiter,
+            faults: Arc::new(FaultInjector::new()),
+            notifier: Arc::new(Notifier::new()),
+            watch_scanner: WatchScanner::new(),
+            open_handles_sem,
+            pending_postproc: Mutex::new(HashMap::new()),
+            active_postproc_par2: Mutex::new(HashMap::new()),
+            clean_resume_cache: Mutex::new(HashMap::new()),
+            clean_par2_cache: Mutex::new(HashMap::new()),
+            paused_direct_unpack_cache: Mutex::new(HashMap::new()),
+            queue_notify: Arc::new(tokio::sync::Notify::new()),
+            active_download_ids: Mutex::new(HashSet::new()),
+            active_postproc_ids: Mutex::new(HashSet::new()),
+            global_paused: AtomicBool::new(false),
+            pp_paused: AtomicBool::new(false),
+            quota_paused: AtomicBool::new(false),
+            paused_categories: Mutex::new(HashSet::new()),
+            paused_jobs: Mutex::new(HashSet::new()),
+            cancelled_jobs: Mutex::new(HashSet::new()),
+            last_pause_reason: Mutex::new(None),
+            pause_until: Mutex::new(None),
+            provider_limit_backoff_until: Mutex::new(None),
+            provider_auth_paused: AtomicBool::new(false),
+            last_provider_pause_key: Mutex::new(None),
+            recorded_provider_warnings: Mutex::new(HashSet::new()),
+            pp_provider_paused_jobs: Mutex::new(HashSet::new()),
+            deferred_jobs: Mutex::new(HashMap::new()),
+            deferred_job_rounds: Mutex::new(HashMap::new()),
+            log_level: AtomicU8::new(1),
+            recent_logs: Mutex::new(VecDeque::with_capacity(512)),
+            download_dir_bench: Mutex::new(None),
+            complete_dir_bench: Mutex::new(None),
+            indexer_passwords: Mutex::new(HashMap::new()),
+            queue_was_active: AtomicBool::new(false),
+            completed_since_idle: AtomicUsize::new(0),
+            processed_since_idle: AtomicUsize::new(0),
+            quota_bytes_used: AtomicU64::new(0),
+            restart_requested: AtomicBool::new(false),
+            restart_notify: Arc::new(tokio::sync::Notify::new()),
+            shutdown_requested: Arc::new(AtomicBool::new(false)),
+            shutdown_notify: Arc::new(tokio::sync::Notify::new()),
+            active_download_workers: AtomicUsize::new(0),
+            active_postproc_workers: AtomicUsize::new(0),
+            flush_done_notify: Arc::new(tokio::sync::Notify::new()),
+            active_streams: Mutex::new(Vec::new()),
+            next_stream_id: AtomicU64::new(1),
+        });
+
+        // Apply startup schedule recomputation
+        let startup_actions = {
+            let c = engine.config.lock();
+            startup_effective_actions(&c.schedules, Timestamp::now())
+        };
+        for act in startup_actions {
+            engine.apply_sync_schedule_action(&act);
+        }
+
+        Ok(engine)
+    }
+
+    pub fn diagnostics(&self) -> EngineDiagnostics {
+        self.check_timed_pause_expiry();
+        let m = &self.limiter.metrics;
+        let expiry_warnings: Vec<String> = self
+            .pool
+            .check_expiry_alerts()
+            .into_iter()
+            .map(|(_, msg)| msg)
+            .collect();
+        let now_s = Timestamp::now().as_second();
+        let pause_until_ts = self.pause_until.lock().map(|t| t.as_second());
+        let pause_remaining_secs = pause_until_ts
+            .map(|u| u.saturating_sub(now_s).max(0) as u64)
+            .unwrap_or(0);
+        EngineDiagnostics {
+            global_paused: self.global_paused.load(Ordering::Relaxed),
+            pp_paused: self.pp_paused.load(Ordering::Relaxed),
+            paused_categories: self.paused_categories.lock().iter().cloned().collect(),
+            bandwidth_limit_bps: self.pool.speed_limit_bps(),
+            active_connections: self.pool.active_connection_count(),
+            total_bytes_downloaded: self.pool.total_bytes_downloaded.load(Ordering::Relaxed),
+            total_retries: self.pool.total_retries.load(Ordering::Relaxed),
+            current_cache_bytes: m.current_cache_bytes.load(Ordering::Relaxed),
+            peak_cache_bytes: m.peak_cache_bytes.load(Ordering::Relaxed),
+            disk_bytes_written: m.total_bytes_written.load(Ordering::Relaxed),
+            disk_write_ops: m.total_write_ops.load(Ordering::Relaxed),
+            disk_bytes_read: m.total_bytes_read.load(Ordering::Relaxed),
+            disk_read_ops: m.total_read_ops.load(Ordering::Relaxed),
+            quota_paused: self.quota_paused.load(Ordering::Relaxed),
+            last_pause_reason: self.last_pause_reason.lock().clone(),
+            pause_until_ts,
+            pause_remaining_secs,
+            current_bytes_per_sec: self.pool.current_bytes_per_sec(),
+            expiry_warnings,
+        }
+    }
+
+    pub(super) fn apply_sync_schedule_action(&self, action: &ScheduleAction) {
+        match action {
+            ScheduleAction::PauseDownload => self.global_paused.store(true, Ordering::SeqCst),
+            ScheduleAction::ResumeDownload => {
+                self.global_paused.store(false, Ordering::SeqCst);
+                self.notify_queue();
+            }
+            ScheduleAction::PausePostProc => self.pp_paused.store(true, Ordering::SeqCst),
+            ScheduleAction::ResumePostProc => {
+                self.pp_paused.store(false, Ordering::SeqCst);
+                self.notify_queue();
+            }
+            ScheduleAction::SpeedLimit { bps } => self.set_speed_limit(*bps),
+            ScheduleAction::EnableServer { server } => {
+                self.pool.set_server_enabled(server, true);
+                self.provider_auth_paused.store(false, Ordering::SeqCst);
+                *self.provider_limit_backoff_until.lock() = None;
+                *self.last_provider_pause_key.lock() = None;
+                self.recorded_provider_warnings.lock().clear();
+                self.pp_provider_paused_jobs.lock().clear();
+                self.deferred_jobs.lock().clear();
+                self.deferred_job_rounds.lock().clear();
+                self.notify_queue();
+            }
+            ScheduleAction::DisableServer { server } => {
+                self.pool.set_server_enabled(server, false);
+            }
+            ScheduleAction::PauseCategory { category } => self.pause_category(category),
+            ScheduleAction::ResumeCategory { category } => self.resume_category(category),
+            ScheduleAction::SetPriority { category, priority } => {
+                if let Ok(jobs) = self.store.list_active_jobs() {
+                    for j in jobs {
+                        if j.category.eq_ignore_ascii_case(category) {
+                            let _ = self.change_job_priority(&j.nzo_id, *priority);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+}

@@ -1,0 +1,955 @@
+mod admin;
+mod checkpoint;
+mod control;
+mod download;
+mod ingest;
+mod pipeline;
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod tests_resume;
+
+use checkpoint::CleanFileResumeState;
+use crate::fault::FaultInjector;
+use crate::http_client::{explain_http_proxy_route, fetch_nzb_url};
+use crate::indexer::{search_indexers, test_indexer, IndexerSearchResponse};
+use crate::notify::{NotificationDeliveryRecord, Notifier};
+use crate::postproc::{
+    run_post_processing, sanitize_error_paths_for_config, Par2VolumeFetcher, PostProcResult,
+};
+use crate::rss::{
+    evaluate_rss_rules, fetch_rss_feed_detailed, reevaluate_stored_feed_items, RssPollReport,
+};
+use crate::scripts::{run_end_of_queue_script, run_pre_queue_script};
+use crate::watch::{WatchScanReport, WatchScanner};
+use jiff::tz::Offset;
+use jiff::Timestamp;
+use futures::stream::{FuturesUnordered, StreamExt};
+use nzbrush_core::archive::{
+    is_first_rar_volume, resolve_password_candidates, DirectUnpacker, ExtractReport,
+};
+use nzbrush_core::category::{
+    extract_filename_category_prefix, resolve_category, CategoryInputs,
+};
+use nzbrush_core::config::{
+    redact_url_secrets, CategoryConfig, Config, DupAction, IndexerConfig, NotificationChannel,
+    NotifyEvent, PostProcessLevel, Priority, RssFeedConfig, ScheduleAction, ScheduleItem,
+    ServerConfig, SortingRule,
+};
+use nzbrush_core::sorting::assert_within_allowed_roots;
+use nzbrush_nntp::client::NntpConnection;
+use nzbrush_nntp::proxy::is_no_proxy;
+use nzbrush_core::dedup::{check_duplicate, smart_dedup_key, DupDecision};
+use nzbrush_core::error::{NzbError, Result};
+use nzbrush_core::nzb::{
+    extract_braced_password, extract_nzbs_from_container, extract_nzbs_from_container_owned,
+    parse_nzb, strip_braced_password,
+};
+use nzbrush_core::par2::{
+    compute_par2_range_crc_fragments, count_recovery_slices_for_set, load_par2_files,
+    verify_par2_range_fast, Par2FileSpec, Par2SliceCrcFragment, StreamingPar2Snapshot,
+    StreamingPar2Verifier,
+};
+use nzbrush_core::schedule::{due_schedules_at, startup_effective_actions};
+use nzbrush_core::state::{
+    CleanRestartFileRecord, HistoryRecord, JobFileRecord, JobRecord, JobSegmentRecord, JobSource,
+    JobStatus, QueueRepairReport, RssItemRecord, ScriptLogRecord, SegmentState, ServerStatsRecord,
+    StageLogEntry, StateStore, WarningEntry,
+};
+use nzbrush_core::storage::{FileAssembler, ResourceLimiter};
+use nzbrush_core::yenc::{decode_yenc, YencFrame};
+use nzbrush_nntp::pool::{
+    DynamicWorkItem, FetchStreamOptions, FetchWorkItem, FetchWorkResult, ProviderAuthFailure,
+    ProviderPool, ProviderWaitScope, RequiredServerFailure, StreamControl,
+    TemporaryProviderUnavailable,
+};
+use nzbrush_nntp::protocol::NntpError;
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
+use tokio::sync::{mpsc, Semaphore};
+
+/// Options supplied when submitting an NZB via API/UI/Watch/RSS/Indexer.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+
+pub struct AddJobOptions {
+    pub name: Option<String>,
+    pub category: Option<String>,
+    pub priority: Option<Priority>,
+    pub pp: Option<PostProcessLevel>,
+    pub script: Option<String>,
+    pub password: Option<String>,
+    pub rss_rule_cat: Option<String>,
+    pub rss_feed_cat: Option<String>,
+    pub watch_subdir_cat: Option<String>,
+    pub failure_url: Option<String>,
+    pub indexer_header_pw: Option<String>,
+    pub source_kind: String,
+    pub source_origin: String,
+    pub original_filename: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AddJobOutcome {
+    pub accepted: bool,
+    pub nzo_ids: Vec<String>,
+    pub warnings: Vec<String>,
+    pub rejected_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeleteItemReport {
+    pub nzo_id: String,
+    pub name: String,
+    pub record_removed: bool,
+    pub files_requested: bool,
+    pub files_deleted: bool,
+    pub target_path: Option<String>,
+    pub file_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerTestResult {
+    pub ok: bool,
+    pub category: String,
+    pub message: String,
+    pub latency_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirBenchmarkResult {
+    pub target: String,
+    pub path: String,
+    pub write_mb_s: f64,
+    pub read_mb_s: f64,
+    pub sample_bytes: usize,
+    pub measured_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OrphanFolderInfo {
+    pub folder: String,
+    pub path: String,
+    pub size_bytes: u64,
+    pub file_count: usize,
+    pub has_nzb: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OrphanActionResult {
+    pub folder: String,
+    pub action: String,
+    pub ok: bool,
+    pub nzo_id: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeLogEntry {
+    pub time: i64,
+    pub level: u8,
+    pub level_name: String,
+    pub component: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RssPreviewItem {
+    pub guid: String,
+    pub title: String,
+    pub size_bytes: u64,
+    pub category: String,
+    pub pub_date: i64,
+    pub decision: String,
+    pub matched_rule_index: Option<usize>,
+    pub effective_category: Option<String>,
+    pub effective_priority: Option<String>,
+    pub effective_pp: Option<i32>,
+    pub effective_script: Option<String>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RssPreviewReport {
+    pub feed_name: String,
+    pub is_first_poll: bool,
+    pub items: Vec<RssPreviewItem>,
+    pub url_errors: Vec<(String, String)>,
+}
+
+/// Runtime diagnostic snapshot.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EngineDiagnostics {
+    pub global_paused: bool,
+    pub pp_paused: bool,
+    pub paused_categories: Vec<String>,
+    pub bandwidth_limit_bps: u64,
+    pub active_connections: usize,
+    pub total_bytes_downloaded: u64,
+    pub total_retries: u64,
+    pub current_cache_bytes: usize,
+    pub peak_cache_bytes: usize,
+    pub disk_bytes_written: u64,
+    pub disk_write_ops: u64,
+    pub disk_bytes_read: u64,
+    pub disk_read_ops: u64,
+    pub quota_paused: bool,
+    pub last_pause_reason: Option<String>,
+    pub pause_until_ts: Option<i64>,
+    pub pause_remaining_secs: u64,
+    pub current_bytes_per_sec: f64,
+    pub expiry_warnings: Vec<String>,
+}
+
+/// Hand-off payload passed from Download worker to concurrent Post-Processing worker.
+pub(super) struct PendingPostProcData {
+    streaming_par2: Arc<StreamingPar2Verifier>,
+    direct_unpack_report: Option<ExtractReport>,
+    download_time: u64,
+    download_duration_ms: u64,
+    bytes_tried: u64,
+}
+
+
+/// Active streaming download control entry registered on `NzbEngine` so pause/cancel/shutdown
+/// flip `StreamControl` synchronously before returning.
+pub(super) struct ActiveStreamEntry {
+    id: u64,
+    nzo_id: String,
+    category_lower: String,
+    is_force: bool,
+    control: StreamControl,
+}
+
+/// Handles to the 5 background daemon loops spawned by `NzbEngine::spawn_background_loops`.
+pub struct BackgroundLoops {
+    handles: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl BackgroundLoops {
+    pub fn abort_all(&self) {
+        for h in &self.handles {
+            h.abort();
+        }
+    }
+}
+
+impl Drop for BackgroundLoops {
+    fn drop(&mut self) {
+        self.abort_all();
+    }
+}
+
+pub(super) struct PausedDirectUnpackState {
+    unpacker: DirectUnpacker,
+    next_du_order: usize,
+    completed_for_du: BTreeMap<usize, Option<PathBuf>>,
+    flat_unpack: bool,
+    unpack_dir: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct DeferredJobWait {
+    server_name: String,
+    until: Instant,
+    server_success_epoch: u64,
+}
+
+/// Core NZBrush orchestration engine coordinating concurrent download & post-processing,
+/// PAR2, Direct Unpack, watch folder, RSS, indexers, schedules, scripts, and notifications.
+pub struct NzbEngine {
+    pub config: Mutex<Config>,
+    config_path: Option<PathBuf>,
+    store: Arc<StateStore>,
+    pool: Arc<ProviderPool>,
+    pub limiter: Arc<ResourceLimiter>,
+    pub faults: Arc<FaultInjector>,
+    pub notifier: Arc<Notifier>,
+    watch_scanner: WatchScanner,
+
+    /// Real async semaphore enforcing `max_open_file_handles`.
+    open_handles_sem: Arc<Semaphore>,
+    /// Handoff map between Download worker and concurrent Post-Processing worker.
+    pending_postproc: Mutex<HashMap<String, PendingPostProcData>>,
+    /// In-flight post-processing jobs' streaming PAR2 verifiers so pre-publish shutdown can still
+    /// persist clean-restart checkpoints without full-job disk re-reads.
+    active_postproc_par2: Mutex<HashMap<String, Arc<StreamingPar2Verifier>>>,
+    /// In-process clean pause/resume cache avoiding full-file disk re-reads on pause -> resume.
+    clean_resume_cache: Mutex<HashMap<(String, usize), CleanFileResumeState>>,
+    /// In-process clean pause/resume streaming PAR2 state keyed by `nzo_id`.
+    clean_par2_cache: Mutex<HashMap<String, StreamingPar2Verifier>>,
+    /// In-process pause/resume Direct Unpack state keyed by `nzo_id` so pausing a running
+    /// download preserves extracted progress in `_UNPACK_` and resumes from the next volume
+    /// without re-reading or rewriting already-unpacked volumes.
+    paused_direct_unpack_cache: Mutex<HashMap<String, PausedDirectUnpackState>>,
+    /// Event-driven wakeup for idle background worker loops.
+    queue_notify: Arc<tokio::sync::Notify>,
+    /// Jobs currently being downloaded or post-processed (prevents double-picking across concurrent workers).
+    active_download_ids: Mutex<HashSet<String>>,
+    active_postproc_ids: Mutex<HashSet<String>>,
+
+    global_paused: AtomicBool,
+    pp_paused: AtomicBool,
+    quota_paused: AtomicBool,
+    paused_categories: Mutex<HashSet<String>>,
+    paused_jobs: Mutex<HashSet<String>>,
+    cancelled_jobs: Mutex<HashSet<String>>,
+    last_pause_reason: Mutex<Option<String>>,
+    pause_until: Mutex<Option<Timestamp>>,
+    provider_limit_backoff_until: Mutex<Option<Timestamp>>,
+    provider_auth_paused: AtomicBool,
+    last_provider_pause_key: Mutex<Option<String>>,
+    recorded_provider_warnings: Mutex<HashSet<String>>,
+    pp_provider_paused_jobs: Mutex<HashSet<String>>,
+    /// Per-job provider-wait deferrals (`ProviderWaitScope::JobOnly`) so a job waiting on a
+    /// temporarily unavailable backup provider does not pause unrelated jobs on healthy primaries.
+    deferred_jobs: Mutex<HashMap<String, DeferredJobWait>>,
+    /// Per-job retry wave counter `(rounds, last_wave_id, pending_at_defer)` for
+    /// `ProviderWaitScope::JobOnly` so multiple jobs sharing one degraded backup provider
+    /// never dilute each other's retry budget and recovery wakes do not refill budget unless
+    /// the job completed at least one segment.
+    deferred_job_rounds: Mutex<HashMap<String, (usize, u64, usize)>>,
+    /// Runtime log level (0=Error/Warn, 1=Info, 2=Debug)
+    log_level: AtomicU8,
+    recent_logs: Mutex<VecDeque<RuntimeLogEntry>>,
+    download_dir_bench: Mutex<Option<DirBenchmarkResult>>,
+    complete_dir_bench: Mutex<Option<DirBenchmarkResult>>,
+    /// Maps nzo_id -> indexer header password (not persisted in plain logs)
+    indexer_passwords: Mutex<HashMap<String, String>>,
+    /// Tracks whether queue was previously non-empty to fire end-of-queue script/notification exactly once
+    queue_was_active: AtomicBool,
+    completed_since_idle: AtomicUsize,
+    processed_since_idle: AtomicUsize,
+    quota_bytes_used: AtomicU64,
+    restart_requested: AtomicBool,
+    restart_notify: Arc<tokio::sync::Notify>,
+    shutdown_requested: Arc<AtomicBool>,
+    shutdown_notify: Arc<tokio::sync::Notify>,
+    active_download_workers: AtomicUsize,
+    active_postproc_workers: AtomicUsize,
+    flush_done_notify: Arc<tokio::sync::Notify>,
+    active_streams: Mutex<Vec<ActiveStreamEntry>>,
+    next_stream_id: AtomicU64,
+}
+
+impl NzbEngine {
+    /// Return the bound configuration file path if explicitly set.
+    pub fn config_path(&self) -> Option<PathBuf> {
+        self.config_path.clone()
+    }
+
+    /// Persist the current in-memory configuration to `config_path` if configured.
+    /// Runtime-only speedlimit percentage and active limit are excluded so they reset on restart,
+    /// while `bandwidth_max_bps` persists in TOML.
+    pub fn persist_config(&self) -> Result<()> {
+        let Some(ref path) = self.config_path else {
+            return Ok(());
+        };
+        let mut cfg = self.config.lock().clone();
+        cfg.speedlimit_percent = None;
+        cfg.bandwidth_limit_bps = 0;
+        cfg.save_toml(path)
+    }
+
+    // ── Queue, history, warnings, RSS & state DB facade ────────────────────────
+
+    pub fn list_active_jobs(&self) -> Result<Vec<JobRecord>> {
+        self.store.list_active_jobs()
+    }
+
+    pub fn get_job(&self, nzo_id: &str) -> Result<Option<JobRecord>> {
+        self.store.get_job(nzo_id)
+    }
+
+    pub fn update_job_record(&self, job: &JobRecord) -> Result<()> {
+        self.store.update_job(job)
+    }
+
+    pub fn get_job_files(&self, nzo_id: &str) -> Result<Vec<JobFileRecord>> {
+        self.store.get_job_files(nzo_id)
+    }
+
+    pub fn update_job_file_meta(
+        &self,
+        nzo_id: &str,
+        file_index: usize,
+        actual_total_size: Option<u64>,
+        declared_crc32: Option<u32>,
+        completed: bool,
+    ) -> Result<()> {
+        self.store.update_job_file_meta(
+            nzo_id,
+            file_index,
+            actual_total_size,
+            declared_crc32,
+            completed,
+        )
+    }
+
+    pub fn get_file_segments(
+        &self,
+        nzo_id: &str,
+        file_index: usize,
+    ) -> Result<Vec<JobSegmentRecord>> {
+        self.store.get_file_segments(nzo_id, file_index)
+    }
+
+    pub fn mark_segments_verified_batch(
+        &self,
+        nzo_id: &str,
+        file_index: usize,
+        updates: &[(u32, u64, u64, u32)],
+        delta_job_bytes: u64,
+    ) -> Result<()> {
+        self.store
+            .mark_segments_verified_batch(nzo_id, file_index, updates, delta_job_bytes)
+    }
+
+    pub fn list_history(
+        &self,
+        archived: bool,
+        failed_only: bool,
+        category: Option<&str>,
+        search: Option<&str>,
+    ) -> Result<Vec<HistoryRecord>> {
+        self.store
+            .list_history(archived, failed_only, category, search)
+    }
+
+    pub fn get_history_item(&self, nzo_id: &str) -> Result<Option<HistoryRecord>> {
+        self.store.get_history_item(nzo_id)
+    }
+
+    pub fn upsert_history_record(&self, rec: &HistoryRecord) -> Result<()> {
+        self.store.upsert_history(rec)
+    }
+
+    pub fn archive_history_item(&self, nzo_id: &str, archived: bool) -> Result<bool> {
+        self.store.archive_history_item(nzo_id, archived)
+    }
+
+    pub fn purge_history(&self) -> Result<usize> {
+        self.store.purge_history()
+    }
+
+    pub fn record_warning(&self, kind: &str, text: &str) -> Result<()> {
+        self.store.record_warning(kind, text)
+    }
+
+    pub fn list_warnings(&self) -> Result<Vec<WarningEntry>> {
+        self.store.list_warnings()
+    }
+
+    pub fn clear_warnings(&self) -> Result<()> {
+        self.store.clear_warnings()
+    }
+
+    pub fn insert_script_log(&self, rec: &ScriptLogRecord) -> Result<()> {
+        self.store.insert_script_log(rec)
+    }
+
+    pub fn get_script_logs(&self, nzo_id: &str) -> Result<Vec<ScriptLogRecord>> {
+        self.store.get_script_logs(nzo_id)
+    }
+
+    pub fn get_last_script_line(&self, nzo_id: &str) -> Result<String> {
+        self.store.get_last_script_line(nzo_id)
+    }
+
+    pub fn list_rss_items(&self, feed_name: &str) -> Result<Vec<RssItemRecord>> {
+        self.store.list_rss_items(feed_name)
+    }
+
+    pub fn state_db_path(&self) -> &Path {
+        self.store.db_path()
+    }
+
+    pub fn backup_state_db(&self, dest_path: &Path) -> Result<()> {
+        self.store.backup_to(dest_path)
+    }
+
+    /// Restore the state database from a backup and invalidate in-memory resume/PAR2/unpack
+    /// caches so runtime state cannot diverge from the restored database.
+    pub fn restore_state_db(&self, backup_path: &Path) -> Result<()> {
+        self.store.restore_from(backup_path)?;
+        self.clean_resume_cache.lock().clear();
+        self.clean_par2_cache.lock().clear();
+        self.paused_direct_unpack_cache.lock().clear();
+        self.deferred_jobs.lock().clear();
+        self.deferred_job_rounds.lock().clear();
+        Ok(())
+    }
+
+    // ── NNTP provider pool facade ──────────────────────────────────────────────
+
+    pub fn server_stats(&self) -> Vec<ServerStatsRecord> {
+        self.pool.all_stats()
+    }
+
+    pub fn server_runtime_metrics(&self) -> HashMap<String, (usize, usize, u64)> {
+        self.pool.server_runtime_metrics()
+    }
+
+    /// Reset runtime statistics for one named server or all servers and persist the reset
+    /// snapshot into the state store atomically.
+    pub fn reset_server_stats(
+        &self,
+        server_name: Option<&str>,
+        scope: &str,
+    ) -> Vec<ServerStatsRecord> {
+        let updated = self.pool.reset_server_stats(server_name, scope);
+        for st in &updated {
+            let _ = self.store.upsert_server_stats(st);
+        }
+        updated
+    }
+
+    pub async fn disconnect_idle_connections(&self) {
+        self.pool.disconnect_idle().await;
+    }
+
+    pub fn set_connection_limit_backoff_base(&self, base: Duration) {
+        self.pool.set_connection_limit_backoff_base(base);
+    }
+
+    pub fn provider_success_epoch(&self, server_name: &str) -> u64 {
+        self.pool.provider_success_epoch(server_name)
+    }
+
+    pub fn clear_provider_backoff_for_server(&self, server_name: &str) {
+        self.pool.clear_provider_backoff_for_server(server_name);
+    }
+
+    pub fn next_escalated_pause_for_server_name(&self, server_name: &str) -> (u64, bool, u64) {
+        self.pool.next_escalated_pause_for_server_name(server_name)
+    }
+
+    pub fn config_snapshot(&self) -> Config {
+        self.config.lock().clone()
+    }
+
+    pub fn update_config<F: FnOnce(&mut Config)>(&self, f: F) {
+        {
+            let mut cfg = self.config.lock();
+            let prev_max = cfg.bandwidth_max_bps;
+            f(&mut cfg);
+            if cfg.bandwidth_max_bps != prev_max {
+                if let Some(pct) = cfg.speedlimit_percent {
+                    cfg.bandwidth_limit_bps = if pct == 0 || cfg.bandwidth_max_bps == 0 {
+                        0
+                    } else {
+                        ((cfg.bandwidth_max_bps as u128 * pct as u128) / 100) as u64
+                    };
+                } else {
+                    cfg.bandwidth_limit_bps = cfg.bandwidth_max_bps;
+                }
+            }
+            self.pool
+                .apply_network_config(cfg.proxy.clone(), cfg.bandwidth_limit_bps);
+        }
+        self.notify_queue();
+        let _ = self.persist_config();
+    }
+
+    fn notify_queue(&self) {
+        self.queue_notify.notify_waiters();
+    }
+
+
+    pub fn current_bytes_per_sec(&self) -> f64 {
+        self.pool.current_bytes_per_sec()
+    }
+
+    /// Format remaining bytes into `HH:MM:SS` ETA string using live download speed.
+    pub fn format_timeleft(&self, bytes_left: u64) -> String {
+        let bps = self.pool.current_bytes_per_sec();
+        if bytes_left == 0 || bps < 1.0 {
+            return "0:00:00".to_string();
+        }
+        let secs = ((bytes_left as f64) / bps).ceil() as u64;
+        let h = secs / 3600;
+        let m = (secs % 3600) / 60;
+        let s = secs % 60;
+        format!("{h}:{m:02}:{s:02}")
+    }
+
+    pub fn notification_records(&self) -> Vec<NotificationDeliveryRecord> {
+        self.notifier.records()
+    }
+
+    pub fn record_log(&self, level: u8, component: &str, message: &str) {
+        if level > self.log_level.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut logs = self.recent_logs.lock();
+        if logs.len() >= 500 {
+            logs.pop_front();
+        }
+        logs.push_back(RuntimeLogEntry {
+            time: Timestamp::now().as_second(),
+            level,
+            level_name: log_level_name(level).to_string(),
+            component: component.to_string(),
+            message: redact_url_secrets_in_log(message),
+        });
+    }
+
+    pub fn change_job_priority(&self, nzo_id: &str, priority: Priority) -> Result<bool> {
+        let Some(mut job) = self.store.get_job(nzo_id)? else {
+            return Ok(false);
+        };
+        job.priority = priority;
+        if priority == Priority::Paused {
+            job.paused = true;
+            self.paused_jobs.lock().insert(nzo_id.to_string());
+            self.stop_active_streams_for_job(nzo_id);
+            if job.status == JobStatus::Queued {
+                job.status = JobStatus::Paused;
+            }
+        } else if priority == Priority::Force {
+            job.paused = false;
+            self.paused_jobs.lock().remove(nzo_id);
+            if job.status == JobStatus::Paused {
+                job.status = JobStatus::Queued;
+            }
+        }
+        self.store.update_job(&job)?;
+        if priority != Priority::Paused {
+            self.notify_queue();
+        }
+        Ok(true)
+    }
+
+    pub fn is_shutdown_requested(&self) -> bool {
+        self.shutdown_requested.load(Ordering::SeqCst)
+    }
+
+    pub(super) async fn finalize_failed_job(
+        &self,
+        job: &mut JobRecord,
+        reason: String,
+        download_time: u64,
+        postproc_time: u64,
+    ) -> Result<()> {
+        let cfg = self.config_snapshot();
+        let clean_reason = sanitize_error_paths_for_config(&reason, &cfg);
+        job.status = JobStatus::Failed;
+        job.fail_message = clean_reason.clone();
+        job.completed_at = Some(Timestamp::now().as_second());
+        self.clear_clean_resume_cache_for_job(&job.nzo_id);
+        self.store.update_job(job)?;
+        self.record_history_entry(job, download_time, postproc_time)?;
+        self.processed_since_idle.fetch_add(1, Ordering::SeqCst);
+
+        self.notifier
+            .dispatch(
+                &cfg,
+                NotifyEvent::Failed,
+                &format!("Failed: {}", job.name),
+                &clean_reason,
+                Some(&job.category),
+                Some(&job.nzo_id),
+            )
+            .await;
+
+        // If `new_nzb_on_failure` is enabled and `X-DNZB-Failure` URL exists, enqueue replacement NZB!
+        if cfg.new_nzb_on_failure {
+            if let Some(ref fail_url) = job.failure_url {
+                let opts = AddJobOptions {
+                    name: Some(job.name.clone()),
+                    category: Some(job.category.clone()),
+                    pp: Some(job.pp_level),
+                    script: Some(job.script.clone()),
+                    password: job.password.clone(),
+                    source_kind: "failure_replacement".into(),
+                    source_origin: fail_url.clone(),
+                    ..Default::default()
+                };
+                let _ = self.add_nzb_url(fail_url, opts).await;
+            }
+        }
+
+        // Activate any paused duplicate candidate waiting on this job!
+        if let Ok(active) = self.store.list_active_jobs() {
+            for cand in active {
+                if cand.duplicate_of.as_deref() == Some(job.nzo_id.as_str()) && cand.paused {
+                    let _ = self.resume_job(&cand.nzo_id);
+                    let _ = self.change_job_priority(&cand.nzo_id, Priority::Normal);
+                    break;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    pub(super) fn record_history_entry(
+        &self,
+        job: &JobRecord,
+        download_time: u64,
+        postproc_time: u64,
+    ) -> Result<()> {
+        let dir_path = job.final_dir.as_ref().unwrap_or(&job.work_dir);
+        let path_str = dir_path.to_string_lossy().into_owned();
+        let storage_str = if job.status == JobStatus::Completed {
+            if let Some(ref fdir) = job.final_dir {
+                single_file_storage_path(fdir)
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path_str.clone())
+            } else {
+                path_str.clone()
+            }
+        } else {
+            path_str.clone()
+        };
+        let total_bytes = if job.bytes_downloaded > 0 {
+            job.bytes_downloaded
+        } else {
+            job.bytes_total
+        };
+        let rec = HistoryRecord {
+            nzo_id: job.nzo_id.clone(),
+            name: job.name.clone(),
+            nzb_name: job
+                .source
+                .original_filename
+                .clone()
+                .unwrap_or_else(|| format!("{}.nzb", job.name)),
+            category: job.category.clone(),
+            pp: match job.pp_level {
+                PostProcessLevel::Download => "D".into(),
+                PostProcessLevel::Repair => "R".into(),
+                PostProcessLevel::Unpack => "U".into(),
+                PostProcessLevel::Delete => "D".into(),
+            },
+            script: job.script.clone(),
+            status: job.status.as_str().to_string(),
+            fail_message: sanitize_error_paths_for_config(&job.fail_message, &self.config_snapshot()),
+            bytes: total_bytes,
+            storage: storage_str,
+            path: path_str,
+            completed: job.completed_at.unwrap_or_else(|| Timestamp::now().as_second()),
+            download_time,
+            postproc_time,
+            archived: false,
+            stage_log: job.stage_log.clone(),
+            retry_count: job.retry_count,
+            password: job.password.clone(),
+            failure_url: job.failure_url.clone(),
+            content_hash: job.content_hash.clone(),
+        };
+        self.store.upsert_history(&rec)
+    }
+
+}
+
+fn redact_urls_in_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest
+        .find("http://")
+        .into_iter()
+        .chain(rest.find("https://"))
+        .chain(rest.find("socks5://"))
+        .chain(rest.find("socks5h://"))
+        .min()
+    {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos..];
+        let end = after
+            .find(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | ')' | ']' | '>' | ',' | ';'))
+            .unwrap_or(after.len());
+        let candidate = &after[..end];
+        out.push_str(&redact_url_secrets(candidate));
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+struct ActiveJobGuard<'a> {
+    set: &'a Mutex<HashSet<String>>,
+    nzo_id: String,
+}
+
+impl<'a> Drop for ActiveJobGuard<'a> {
+    fn drop(&mut self) {
+        self.set.lock().remove(&self.nzo_id);
+    }
+}
+
+
+struct ActiveWorkerGuard<'a> {
+    counter: &'a AtomicUsize,
+    notify: &'a tokio::sync::Notify,
+}
+
+impl<'a> ActiveWorkerGuard<'a> {
+    fn enter(counter: &'a AtomicUsize, notify: &'a tokio::sync::Notify) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self { counter, notify }
+    }
+}
+
+impl<'a> Drop for ActiveWorkerGuard<'a> {
+    fn drop(&mut self) {
+        if self.counter.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.notify.notify_waiters();
+        }
+    }
+}
+
+struct ActiveStreamGuard<'a> {
+    streams: &'a Mutex<Vec<ActiveStreamEntry>>,
+    id: u64,
+}
+
+impl<'a> Drop for ActiveStreamGuard<'a> {
+    fn drop(&mut self) {
+        self.streams.lock().retain(|e| e.id != self.id);
+    }
+}
+
+fn log_level_name(level: u8) -> &'static str {
+    match level {
+        0 => "WARNING",
+        1 => "INFO",
+        _ => "DEBUG",
+    }
+}
+
+fn redact_url_secrets_in_log(text: &str) -> String {
+    nzbrush_core::config::redact_urls_in_text(text)
+}
+
+fn format_timed_pause_reason(secs: u64) -> String {
+    if secs < 60 {
+        format!("Timed pause ({secs}s)")
+    } else if secs.is_multiple_of(60) {
+        format!("Timed pause ({}m)", secs / 60)
+    } else {
+        format!("Timed pause ({}m {}s)", secs / 60, secs % 60)
+    }
+}
+
+fn canonical_or_normalized(p: &Path) -> PathBuf {
+    if let Ok(c) = std::fs::canonicalize(p) {
+        return c;
+    }
+    let mut out = PathBuf::new();
+    for comp in p.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Deletable root boundaries explicitly exclude `admin_dir`.
+fn deletable_roots_for_config(cfg: &Config) -> Vec<PathBuf> {
+    let mut roots = vec![cfg.download_dir.clone(), cfg.complete_dir.clone()];
+    for r in &cfg.allowed_root_dirs {
+        if canonical_or_normalized(r) != canonical_or_normalized(&cfg.admin_dir) {
+            roots.push(r.clone());
+        }
+    }
+    for cat in &cfg.categories {
+        if !cat.dir.is_empty() {
+            let cleaned = cat.dir.trim_end_matches('*');
+            let p = PathBuf::from(cleaned);
+            if p.is_absolute() {
+                roots.push(p);
+            }
+        }
+    }
+    roots
+}
+
+fn is_protected_root_dir(canon_target: &Path, cfg: &Config) -> bool {
+    let mut protected = vec![
+        cfg.download_dir.clone(),
+        cfg.complete_dir.clone(),
+        cfg.admin_dir.clone(),
+    ];
+    if let Some(ref d) = cfg.watch_dir {
+        protected.push(d.clone());
+    }
+    if let Some(ref d) = cfg.script_dir {
+        protected.push(d.clone());
+    }
+    if let Some(ref d) = cfg.nzb_backup_dir {
+        protected.push(d.clone());
+    }
+    for r in &cfg.allowed_root_dirs {
+        protected.push(r.clone());
+    }
+    for c in &cfg.categories {
+        if !c.dir.is_empty() {
+            let cleaned = c.dir.trim_end_matches('*');
+            let cp = PathBuf::from(cleaned);
+            let abs = if cp.is_absolute() {
+                cp
+            } else {
+                cfg.complete_dir.join(cp)
+            };
+            protected.push(abs);
+        }
+    }
+    protected
+        .into_iter()
+        .any(|p| canonical_or_normalized(&p) == canon_target)
+}
+
+fn is_job_owned_directory(canon_dir: &Path, job_name: &str, nzo_id: &str, cfg: &Config) -> bool {
+    let Some(base) = canon_dir.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let canon_dl = canonical_or_normalized(&cfg.download_dir);
+    if canon_dir.starts_with(&canon_dl) && base == nzo_id {
+        return true;
+    }
+    let sanitized = nzbrush_core::nzb::sanitize_dir_name(job_name);
+    if sanitized.is_empty() {
+        return false;
+    }
+    if base == sanitized || base == job_name || base == nzo_id {
+        return true;
+    }
+    // `unique_dir_path` appends `.1`, `.2`, ... when colliding with an existing job directory
+    if let Some(rest) = base.strip_prefix(&sanitized) {
+        if let Some(num) = rest.strip_prefix('.') {
+            if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// If `dir` contains exactly one regular file and zero subdirectories, return that file's path.
+pub(super) fn single_file_storage_path(dir: &Path) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut single_file: Option<PathBuf> = None;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            return None;
+        }
+        if p.is_file() {
+            if single_file.is_some() {
+                return None;
+            }
+            single_file = Some(p);
+        }
+    }
+    single_file
+}
+

@@ -1,0 +1,1542 @@
+use super::download::DownloadPhaseOutcome;
+use super::*;
+
+impl NzbEngine {
+    /// Pick the next downloadable job respecting global pause, category pause, item pause,
+    /// `Force` priority bypass, propagation delay, `top_only`, and jobs already in PP/active download.
+    fn select_next_downloadable_job(&self) -> Result<Option<JobRecord>> {
+        if self.is_shutdown_requested() {
+            return Ok(None);
+        }
+        if self.provider_auth_paused.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        {
+            let mut limit_until = self.provider_limit_backoff_until.lock();
+            if let Some(until) = *limit_until {
+                if Timestamp::now() < until {
+                    return Ok(None);
+                }
+                *limit_until = None;
+            }
+        }
+        let jobs = self.store.list_active_jobs()?;
+        if jobs.is_empty() {
+            return Ok(None);
+        }
+
+        let cfg = self.config_snapshot();
+        let global_paused = self.global_paused.load(Ordering::SeqCst);
+        let paused_cats = self.paused_categories.lock().clone();
+        let active_dl = self.active_download_ids.lock().clone();
+        let active_pp = self.active_postproc_ids.lock().clone();
+        let now = Timestamp::now().as_second();
+
+        let mut seen_non_pp = 0usize;
+        for job in jobs {
+            // Skip jobs that are still fetching an NZB URL, already downloading,
+            // or finished downloading and in/awaiting post-processing.
+            if matches!(
+                job.status,
+                JobStatus::Fetching
+                    | JobStatus::Downloading
+                    | JobStatus::Verifying
+                    | JobStatus::Repairing
+                    | JobStatus::Unpacking
+                    | JobStatus::RunningScript
+                    | JobStatus::Moving
+            ) {
+                continue;
+            }
+            if active_dl.contains(&job.nzo_id)
+                || active_pp.contains(&job.nzo_id)
+                || self.is_job_provider_deferred(&job.nzo_id)
+            {
+                continue;
+            }
+
+            let is_top = seen_non_pp == 0;
+            seen_non_pp += 1;
+
+            let is_force = job.priority == Priority::Force;
+
+            if job.paused || job.status != JobStatus::Queued || job.priority == Priority::Paused {
+                continue;
+            }
+
+            if !is_force {
+                if global_paused {
+                    continue;
+                }
+                if paused_cats.contains(&job.category.to_ascii_lowercase()) {
+                    if cfg.top_only && is_top {
+                        return Ok(None);
+                    }
+                    continue;
+                }
+                // Propagation delay check: Force skips propagation delay!
+                if cfg.propagation_delay_mins > 0 {
+                    if let Some(pdate) = job.post_date {
+                        let age_secs = now.saturating_sub(pdate);
+                        if age_secs < (cfg.propagation_delay_mins as i64) * 60 {
+                            if cfg.top_only && is_top {
+                                return Ok(None);
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            return Ok(Some(job));
+        }
+
+        Ok(None)
+    }
+
+    /// Pick the next job awaiting post-processing (`JobStatus::Verifying`) when PP is not paused.
+    fn select_next_postproc_job(&self) -> Result<Option<JobRecord>> {
+        if self.pp_paused.load(Ordering::SeqCst) || self.is_shutdown_requested() {
+            return Ok(None);
+        }
+        let jobs = self.store.list_active_jobs()?;
+        if jobs.is_empty() {
+            return Ok(None);
+        }
+        let active_dl = self.active_download_ids.lock().clone();
+        let active_pp = self.active_postproc_ids.lock().clone();
+        let pp_provider_paused = self.pp_provider_paused_jobs.lock().clone();
+        let provider_paused = self.is_provider_fetch_paused();
+
+        for job in jobs {
+            if job.status == JobStatus::Verifying
+                && !job.paused
+                && !active_dl.contains(&job.nzo_id)
+                && !active_pp.contains(&job.nzo_id)
+                && !self.is_job_provider_deferred(&job.nzo_id)
+                && !(provider_paused && pp_provider_paused.contains(&job.nzo_id))
+            {
+                return Ok(Some(job));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Execute the download phase for the next downloadable job and hand it off to
+    /// the concurrent post-processing queue (`JobStatus::Verifying`).
+    /// Returns `Ok(true)` if a job was downloaded/handled, `Ok(false)` if none was runnable.
+    pub async fn download_next_job(&self) -> Result<bool> {
+        let Some(mut job) = self.select_next_downloadable_job()? else {
+            self.check_idle_and_end_of_queue().await?;
+            return Ok(false);
+        };
+
+        // Atomically claim job for download
+        {
+            let mut active = self.active_download_ids.lock();
+            if !active.insert(job.nzo_id.clone()) {
+                return Ok(false);
+            }
+        }
+        let _guard = ActiveJobGuard {
+            set: &self.active_download_ids,
+            nzo_id: job.nzo_id.clone(),
+        };
+        let _worker_guard = ActiveWorkerGuard::enter(
+            &self.active_download_workers,
+            &self.flush_done_notify,
+        );
+
+        self.cancelled_jobs.lock().remove(&job.nzo_id);
+        let dl_start = Instant::now();
+        let cfg = self.config_snapshot();
+
+        // Optional Pre-Check (STAT sample check before full download)
+        if cfg.pre_check && !job.pre_check_done {
+            let ok = self.run_pre_check(&mut job).await?;
+            if !ok {
+                let fail_msg =
+                    "Pre-check determined job is unrepairable / missing too many articles"
+                        .to_string();
+                self.finalize_failed_job(&mut job, fail_msg, 0, 0).await?;
+                drop(_guard);
+                self.check_idle_and_end_of_queue().await?;
+                return Ok(true);
+            }
+        }
+
+        // Download Phase
+        job.status = JobStatus::Downloading;
+        if job.fail_message.starts_with("Temporarily paused")
+            || job.fail_message.starts_with("Paused after repeated provider limits")
+            || job.fail_message.starts_with("Waiting for provider '")
+            || job.fail_message.starts_with("Provider '")
+        {
+            job.fail_message.clear();
+        }
+        self.store.update_job(&job)?;
+
+        let dl_outcome = self.download_job_files(&mut job).await?;
+        let dl_elapsed = dl_start.elapsed();
+        let download_time = dl_elapsed.as_secs();
+        let download_duration_ms = (dl_elapsed.as_millis() as u64)
+            .max(if dl_elapsed.is_zero() { 0 } else { 1 });
+
+        // Sync live provider stats into SQLite
+        for st in self.pool.all_stats() {
+            let _ = self.store.upsert_server_stats(&st);
+        }
+
+        match dl_outcome {
+            DownloadPhaseOutcome::Cancelled => {
+                drop(_guard);
+                self.check_idle_and_end_of_queue().await?;
+                Ok(true)
+            }
+            DownloadPhaseOutcome::PausedByUser | DownloadPhaseOutcome::PausedByShutdown => {
+                let job_explicitly_paused = self.paused_jobs.lock().contains(&job.nzo_id);
+                if job_explicitly_paused {
+                    job.paused = true;
+                    job.status = JobStatus::Paused;
+                } else {
+                    job.status = JobStatus::Queued;
+                }
+                self.store.update_job(&job)?;
+                Ok(true)
+            }
+            DownloadPhaseOutcome::PausedByRequiredServer(req_fail) => {
+                job.status = JobStatus::Queued;
+                self.store.update_job(&job)?;
+                self.provider_auth_paused.store(true, Ordering::SeqCst);
+                self.pause_global(Some(format!(
+                    "Required server '{}' failed: {}",
+                    req_fail.server_name, req_fail.reason
+                )))
+                .await;
+                Ok(true)
+            }
+            DownloadPhaseOutcome::PausedByTemporaryProviderLimit(tu) => {
+                let failed = self
+                    .apply_provider_limit_pause(&mut job, tu, JobStatus::Queued, download_time)
+                    .await?;
+                if failed {
+                    drop(_guard);
+                    self.check_idle_and_end_of_queue().await?;
+                }
+                Ok(true)
+            }
+            DownloadPhaseOutcome::PausedByProviderAuth(af) => {
+                self.apply_provider_auth_pause(&mut job, af, JobStatus::Queued)
+                    .await?;
+                Ok(true)
+            }
+            DownloadPhaseOutcome::PausedByQuota(reason) => {
+                job.status = JobStatus::Queued;
+                self.store.update_job(&job)?;
+                self.quota_paused.store(true, Ordering::SeqCst);
+                self.pause_global(Some(reason.clone())).await;
+                self.notifier
+                    .dispatch(
+                        &cfg,
+                        NotifyEvent::QuotaReached,
+                        "Quota Reached",
+                        &reason,
+                        Some(&job.category),
+                        Some(&job.nzo_id),
+                    )
+                    .await;
+                Ok(true)
+            }
+            DownloadPhaseOutcome::PausedByDiskFull(msg) => {
+                job.status = JobStatus::Paused;
+                job.paused = true;
+                job.fail_message = msg.clone();
+                self.store.update_job(&job)?;
+                self.notifier
+                    .dispatch(
+                        &cfg,
+                        NotifyEvent::DiskFull,
+                        "Disk Full",
+                        &msg,
+                        Some(&job.category),
+                        Some(&job.nzo_id),
+                    )
+                    .await;
+                Ok(true)
+            }
+            DownloadPhaseOutcome::InterruptedForRecovery(msg) => {
+                job.status = JobStatus::Paused;
+                job.paused = true;
+                job.fail_message = msg;
+                self.store.update_job(&job)?;
+                Ok(true)
+            }
+            DownloadPhaseOutcome::Failed(reason) => {
+                self.notifier
+                    .dispatch(
+                        &cfg,
+                        NotifyEvent::PostProcessStart,
+                        &format!("Post-processing: {}", job.name),
+                        "Finalizing failed download",
+                        Some(&job.category),
+                        Some(&job.nzo_id),
+                    )
+                    .await;
+                self.finalize_failed_job(&mut job, reason, download_time, 0)
+                    .await?;
+                drop(_guard);
+                self.check_idle_and_end_of_queue().await?;
+                Ok(true)
+            }
+            DownloadPhaseOutcome::ReadyForPostProc {
+                streaming_par2,
+                direct_unpack_report,
+                bytes_tried,
+            } => {
+                Self::clear_transient_provider_job_warnings(&mut job);
+                self.deferred_jobs.lock().remove(&job.nzo_id);
+                self.deferred_job_rounds.lock().remove(&job.nzo_id);
+                self.wake_deferred_jobs_for_recovered_providers();
+                *self.last_provider_pause_key.lock() = None;
+                self.pending_postproc.lock().insert(
+                    job.nzo_id.clone(),
+                    PendingPostProcData {
+                        streaming_par2: Arc::new(*streaming_par2),
+                        direct_unpack_report: direct_unpack_report.map(|r| *r),
+                        download_time,
+                        download_duration_ms,
+                        bytes_tried,
+                    },
+                );
+                job.status = JobStatus::Verifying;
+                self.store.update_job(&job)?;
+                // Release download claim before notifying so concurrent PP worker immediately picks up this job
+                // while the download worker starts downloading the next job in the queue!
+                drop(_guard);
+                self.notify_queue();
+                Ok(true)
+            }
+        }
+    }
+
+    /// Execute the post-processing phase (verify -> repair -> unpack -> script -> publish)
+    /// for the next job waiting in `JobStatus::Verifying`.
+    /// Runs independently and concurrently with `download_next_job()`.
+    pub async fn postproc_next_job(&self) -> Result<bool> {
+        let Some(mut job) = self.select_next_postproc_job()? else {
+            self.check_idle_and_end_of_queue().await?;
+            return Ok(false);
+        };
+
+        {
+            let mut active = self.active_postproc_ids.lock();
+            if !active.insert(job.nzo_id.clone()) {
+                return Ok(false);
+            }
+        }
+        let _guard = ActiveJobGuard {
+            set: &self.active_postproc_ids,
+            nzo_id: job.nzo_id.clone(),
+        };
+        let _pp_worker_guard = ActiveWorkerGuard::enter(
+            &self.active_postproc_workers,
+            &self.flush_done_notify,
+        );
+
+        let handoff = self.pending_postproc.lock().remove(&job.nzo_id);
+        let (streaming_par2, direct_unpack_report, download_time, download_duration_ms, bytes_tried) =
+            match handoff {
+                Some(d) => (
+                    Some(d.streaming_par2),
+                    d.direct_unpack_report,
+                    d.download_time,
+                    d.download_duration_ms,
+                    d.bytes_tried,
+                ),
+                None => (None, None, 0, 0, job.bytes_downloaded.max(job.bytes_total)),
+            };
+        let retry_streaming_par2 = streaming_par2.clone();
+        let retry_direct_unpack_report = direct_unpack_report.clone();
+        struct ActivePostProcPar2Guard<'a> {
+            map: &'a Mutex<HashMap<String, Arc<StreamingPar2Verifier>>>,
+            nzo_id: String,
+        }
+        impl Drop for ActivePostProcPar2Guard<'_> {
+            fn drop(&mut self) {
+                self.map.lock().remove(&self.nzo_id);
+            }
+        }
+        if let Some(ref sv) = streaming_par2 {
+            self.active_postproc_par2
+                .lock()
+                .insert(job.nzo_id.clone(), Arc::clone(sv));
+        }
+        let _active_pp_par2_guard = ActivePostProcPar2Guard {
+            map: &self.active_postproc_par2,
+            nzo_id: job.nzo_id.clone(),
+        };
+
+        let pp_start = Instant::now();
+        let cfg = self.config_snapshot();
+        self.notifier
+            .dispatch(
+                &cfg,
+                NotifyEvent::PostProcessStart,
+                &format!("Post-processing: {}", job.name),
+                "Starting verification and unpack",
+                Some(&job.category),
+                Some(&job.nzo_id),
+            )
+            .await;
+
+        let idx_pw = self.indexer_passwords.lock().get(&job.nzo_id).cloned();
+        // Refresh config in case category or settings changed during download
+        let pp_cfg = self.config_snapshot();
+        let fetcher = EnginePar2Fetcher {
+            cfg: pp_cfg.clone(),
+            store: Arc::clone(&self.store),
+            pool: Arc::clone(&self.pool),
+            limiter: Arc::clone(&self.limiter),
+            shutdown_requested: Arc::clone(&self.shutdown_requested),
+            nzo_id: job.nzo_id.clone(),
+            work_dir: job.work_dir.clone(),
+            post_date: job.post_date,
+            paused_outcome: Mutex::new(None),
+            provider_warnings: Mutex::new(Vec::new()),
+        };
+        let primary_group = self
+            .store
+            .get_job_files(&job.nzo_id)
+            .ok()
+            .and_then(|files| {
+                files
+                    .into_iter()
+                    .find_map(|f| f.groups.into_iter().find(|g| !g.trim().is_empty()))
+            })
+            .unwrap_or_default();
+        let pp_outcome = run_post_processing(
+            &pp_cfg,
+            &self.store,
+            &mut job,
+            &primary_group,
+            download_time,
+            download_duration_ms,
+            bytes_tried,
+            streaming_par2.clone(),
+            direct_unpack_report,
+            idx_pw.as_deref(),
+            &fetcher,
+            &self.faults,
+            Arc::clone(&self.shutdown_requested),
+        )
+        .await;
+        let par2_warnings = std::mem::take(&mut *fetcher.provider_warnings.lock());
+        if !par2_warnings.is_empty() {
+            self.record_provider_warnings(&par2_warnings);
+        }
+        match pp_outcome {
+            Ok(PostProcResult::Completed {
+                final_dir,
+                stages,
+                script_log,
+                ..
+            }) => {
+                let pp_time = pp_start.elapsed().as_secs();
+                if let Some(ref sl) = script_log {
+                    let _ = self.store.insert_script_log(sl);
+                }
+                Self::clear_transient_provider_job_warnings(&mut job);
+                self.pp_provider_paused_jobs.lock().remove(&job.nzo_id);
+                self.deferred_jobs.lock().remove(&job.nzo_id);
+                self.deferred_job_rounds.lock().remove(&job.nzo_id);
+                self.wake_deferred_jobs_for_recovered_providers();
+                *self.last_provider_pause_key.lock() = None;
+                job.final_dir = Some(final_dir.clone());
+                job.published = true;
+                job.status = JobStatus::Completed;
+                job.completed_at = Some(Timestamp::now().as_second());
+                job.stage_log.extend(stages);
+                self.store.update_job(&job)?;
+                self.clear_clean_resume_cache_for_job(&job.nzo_id);
+                self.record_history_entry(&job, download_time, pp_time)?;
+                self.completed_since_idle.fetch_add(1, Ordering::SeqCst);
+                self.processed_since_idle.fetch_add(1, Ordering::SeqCst);
+
+                self.notifier
+                    .dispatch(
+                        &pp_cfg,
+                        NotifyEvent::Complete,
+                        &format!("Completed: {}", job.name),
+                        &format!("Published to {}", final_dir.display()),
+                        Some(&job.category),
+                        Some(&job.nzo_id),
+                    )
+                    .await;
+            }
+            Ok(PostProcResult::CompletedPartial {
+                final_dir,
+                reason,
+                stages,
+                script_log,
+                ..
+            }) => {
+                let pp_time = pp_start.elapsed().as_secs();
+                if let Some(ref sl) = script_log {
+                    let _ = self.store.insert_script_log(sl);
+                }
+                let clean_reason = sanitize_error_paths_for_config(&reason, &pp_cfg);
+                job.final_dir = Some(final_dir.clone());
+                job.published = true;
+                job.status = JobStatus::Failed;
+                job.fail_message = clean_reason.clone();
+                job.completed_at = Some(Timestamp::now().as_second());
+                job.stage_log.extend(stages);
+                self.store.update_job(&job)?;
+                self.clear_clean_resume_cache_for_job(&job.nzo_id);
+                self.record_history_entry(&job, download_time, pp_time)?;
+                self.processed_since_idle.fetch_add(1, Ordering::SeqCst);
+
+                self.notifier
+                    .dispatch(
+                        &pp_cfg,
+                        NotifyEvent::Failed,
+                        &format!("Partial/Broken: {}", job.name),
+                        &format!("{clean_reason} (published to {})", final_dir.display()),
+                        Some(&job.category),
+                        Some(&job.nzo_id),
+                    )
+                    .await;
+            }
+            Ok(PostProcResult::Paused { reason, stages }) => {
+                job.status = JobStatus::Paused;
+                job.paused = true;
+                job.fail_message = sanitize_error_paths_for_config(&reason, &pp_cfg);
+                job.stage_log.extend(stages);
+                self.store.update_job(&job)?;
+            }
+            Ok(PostProcResult::Failed {
+                reason,
+                stages,
+                script_log,
+            }) => {
+                let pp_time = pp_start.elapsed().as_secs();
+                if let Some(ref sl) = script_log {
+                    let _ = self.store.insert_script_log(sl);
+                }
+                job.stage_log.extend(stages);
+                self.finalize_failed_job(&mut job, reason, download_time, pp_time)
+                    .await?;
+            }
+            Err(NzbError::Cancelled) => {
+                let pause = fetcher.paused_outcome.lock().take();
+                if let Some(pause) = pause {
+                    if let Some(sv) = retry_streaming_par2 {
+                        self.pending_postproc.lock().insert(
+                            job.nzo_id.clone(),
+                            PendingPostProcData {
+                                streaming_par2: sv,
+                                direct_unpack_report: retry_direct_unpack_report,
+                                download_time,
+                                download_duration_ms,
+                                bytes_tried,
+                            },
+                        );
+                    }
+                    let mut failed_exhausted = false;
+                    match pause {
+                        Par2FetchPause::TemporaryLimit(tu) => {
+                            if tu.scope == ProviderWaitScope::GlobalQueue {
+                                self.pp_provider_paused_jobs
+                                    .lock()
+                                    .insert(job.nzo_id.clone());
+                            }
+                            failed_exhausted = self
+                                .apply_provider_limit_pause(
+                                    &mut job,
+                                    tu,
+                                    JobStatus::Verifying,
+                                    download_time,
+                                )
+                                .await?;
+                        }
+                        Par2FetchPause::AuthFailure(af) => {
+                            self.pp_provider_paused_jobs
+                                .lock()
+                                .insert(job.nzo_id.clone());
+                            self.apply_provider_auth_pause(&mut job, af, JobStatus::Verifying)
+                                .await?;
+                        }
+                        Par2FetchPause::RequiredServer(req_fail) => {
+                            self.pp_provider_paused_jobs
+                                .lock()
+                                .insert(job.nzo_id.clone());
+                            job.status = JobStatus::Verifying;
+                            job.paused = false;
+                            self.store.update_job(&job)?;
+                            self.provider_auth_paused.store(true, Ordering::SeqCst);
+                            self.pause_global(Some(format!(
+                                "Required server '{}' failed: {}",
+                                req_fail.server_name, req_fail.reason
+                            )))
+                            .await;
+                        }
+                    }
+                    drop(_guard);
+                    if failed_exhausted {
+                        self.check_idle_and_end_of_queue().await?;
+                    }
+                    return Ok(true);
+                }
+                // Shutdown interrupted post-processing cleanly before publish; leave job status
+                // untouched so `queue_repair` resumes it on restart without marking it Paused.
+                drop(_guard);
+                return Ok(false);
+            }
+            Err(NzbError::DiskFull(msg)) => {
+                let clean = sanitize_error_paths_for_config(&msg, &pp_cfg);
+                job.status = JobStatus::Paused;
+                job.paused = true;
+                job.fail_message = clean.clone();
+                self.store.update_job(&job)?;
+                self.notifier
+                    .dispatch(
+                        &pp_cfg,
+                        NotifyEvent::DiskFull,
+                        "Complete Disk Full",
+                        &clean,
+                        Some(&job.category),
+                        Some(&job.nzo_id),
+                    )
+                    .await;
+            }
+            Err(e) => {
+                // Recoverable fault (e.g., publish boundary fault): preserve job state!
+                job.status = JobStatus::Paused;
+                job.paused = true;
+                job.fail_message = sanitize_error_paths_for_config(&e.to_string(), &pp_cfg);
+                self.store.update_job(&job)?;
+            }
+        }
+
+        drop(_guard);
+        self.check_idle_and_end_of_queue().await?;
+        Ok(true)
+    }
+
+    /// Process a single runnable job step-to-completion synchronously (download + post-process when unpaused).
+    /// Returns `Ok(true)` if any work was performed, `Ok(false)` if no runnable download or PP job exists.
+    pub async fn process_next_job(&self) -> Result<bool> {
+        if self.download_next_job().await? {
+            // If post-processing is active, complete the handed-off PP stage immediately for sequential callers
+            if !self.pp_paused.load(Ordering::SeqCst) {
+                let _ = self.postproc_next_job().await?;
+            }
+            return Ok(true);
+        }
+        self.postproc_next_job().await
+    }
+
+    /// Process all runnable jobs until the queue has no more runnable download or PP work.
+    pub async fn run_until_idle(&self) -> Result<usize> {
+        let mut processed = 0usize;
+        while self.process_next_job().await? {
+            processed += 1;
+        }
+        Ok(processed)
+    }
+
+    async fn check_idle_and_end_of_queue(&self) -> Result<()> {
+        if !self.active_download_ids.lock().is_empty()
+            || !self.active_postproc_ids.lock().is_empty()
+        {
+            return Ok(());
+        }
+        let active = self.store.list_active_jobs()?;
+        if active.is_empty() {
+            let cfg = self.config_snapshot();
+            if cfg.disconnect_on_empty_queue {
+                self.pool.disconnect_idle().await;
+            }
+            if self.queue_was_active.swap(false, Ordering::SeqCst) {
+                let completed_cnt = self.completed_since_idle.swap(0, Ordering::SeqCst);
+                let processed_cnt = self.processed_since_idle.swap(0, Ordering::SeqCst);
+                if processed_cnt > 0 {
+                    if let Some(ref eoqs) = cfg.end_queue_script {
+                        if !eoqs.trim().is_empty() && !eoqs.eq_ignore_ascii_case("none") {
+                            if let Ok(res) = run_end_of_queue_script(&cfg, eoqs, completed_cnt).await
+                            {
+                                let _ = self.store.insert_script_log(&res.log_record);
+                            }
+                        }
+                    }
+                    self.notifier
+                        .dispatch(
+                            &cfg,
+                            NotifyEvent::QueueDone,
+                            "Queue Completed",
+                            &format!(
+                                "Queue finished ({processed_cnt} job(s) processed, {completed_cnt} completed)"
+                            ),
+                            None,
+                            None,
+                        )
+                        .await;
+                }
+            }
+        }
+        Ok(())
+    }
+
+
+    /// Spawn all 5 background daemon loops:
+    /// 1. Concurrent download worker
+    /// 2. Concurrent post-processing worker (runs in parallel while next job downloads!)
+    /// 3. Periodic watch-folder scanner
+    /// 4. Periodic RSS poller (honors `rss_rate_secs` or `rss_rate_mins`)
+    /// 5. Periodic schedule ticker (fires due schedules promptly when crossing minute boundaries)
+    pub fn spawn_background_loops(self: &Arc<Self>) -> BackgroundLoops {
+        // Resume or finalize any URL fetch placeholders left in `Fetching` state across restarts.
+        self.recover_pending_fetches();
+
+        let mut handles = Vec::new();
+
+        // 1. Download worker loop (event-driven idle wait with 1s safety fallback)
+        let dl_eng = self.clone();
+        handles.push(tokio::spawn(async move {
+            loop {
+                if dl_eng.is_shutdown_requested() {
+                    break;
+                }
+                dl_eng.check_timed_pause_expiry();
+                let notified = dl_eng.queue_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                match dl_eng.download_next_job().await {
+                    Ok(true) => continue,
+                    Ok(false) => {
+                        let shutdown = dl_eng.shutdown_notify.notified();
+                        tokio::pin!(shutdown);
+                        shutdown.as_mut().enable();
+                        if dl_eng.is_shutdown_requested() {
+                            break;
+                        }
+                        tokio::select! {
+                            _ = notified => {}
+                            _ = shutdown => break,
+                            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                        }
+                    }
+                    Err(_) => {
+                        let shutdown = dl_eng.shutdown_notify.notified();
+                        tokio::pin!(shutdown);
+                        shutdown.as_mut().enable();
+                        if dl_eng.is_shutdown_requested() {
+                            break;
+                        }
+                        tokio::select! {
+                            _ = shutdown => break,
+                            _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                        }
+                    }
+                }
+            }
+        }));
+
+        // 2. Concurrent Post-Processing worker loop (event-driven idle wait with 1s safety fallback)
+        let pp_eng = self.clone();
+        handles.push(tokio::spawn(async move {
+            loop {
+                if pp_eng.is_shutdown_requested() {
+                    break;
+                }
+                pp_eng.check_timed_pause_expiry();
+                let notified = pp_eng.queue_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                match pp_eng.postproc_next_job().await {
+                    Ok(true) => continue,
+                    Ok(false) => {
+                        let shutdown = pp_eng.shutdown_notify.notified();
+                        tokio::pin!(shutdown);
+                        shutdown.as_mut().enable();
+                        if pp_eng.is_shutdown_requested() {
+                            break;
+                        }
+                        tokio::select! {
+                            _ = notified => {}
+                            _ = shutdown => break,
+                            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                        }
+                    }
+                    Err(_) => {
+                        let shutdown = pp_eng.shutdown_notify.notified();
+                        tokio::pin!(shutdown);
+                        shutdown.as_mut().enable();
+                        if pp_eng.is_shutdown_requested() {
+                            break;
+                        }
+                        tokio::select! {
+                            _ = shutdown => break,
+                            _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                        }
+                    }
+                }
+            }
+        }));
+
+        // 3. Watch-folder loop
+        let w_eng = self.clone();
+        handles.push(tokio::spawn(async move {
+            loop {
+                if w_eng.is_shutdown_requested() {
+                    break;
+                }
+                let notified = w_eng.queue_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                let (has_watch, secs) = {
+                    let c = w_eng.config.lock();
+                    (c.watch_dir.is_some(), c.watch_dir_scan_secs.max(1))
+                };
+                if has_watch {
+                    let _ = w_eng.scan_watch_dir(true).await;
+                    let shutdown = w_eng.shutdown_notify.notified();
+                    tokio::pin!(shutdown);
+                    shutdown.as_mut().enable();
+                    if w_eng.is_shutdown_requested() {
+                        break;
+                    }
+                    tokio::select! {
+                        _ = shutdown => break,
+                        _ = tokio::time::sleep(Duration::from_secs(secs)) => {}
+                    }
+                } else {
+                    let shutdown = w_eng.shutdown_notify.notified();
+                    tokio::pin!(shutdown);
+                    shutdown.as_mut().enable();
+                    if w_eng.is_shutdown_requested() {
+                        break;
+                    }
+                    tokio::select! {
+                        _ = notified => {}
+                        _ = shutdown => break,
+                        _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                    }
+                }
+            }
+        }));
+
+        // 4. Periodic RSS polling loop
+        // When an enabled schedule has `ScheduleAction::ReadRss`, scheduled execution owns
+        // automatic RSS reads and regular periodic polling is paused (manual `rss_now` still works).
+        let rss_eng = self.clone();
+        handles.push(tokio::spawn(async move {
+            loop {
+                if rss_eng.is_shutdown_requested() {
+                    break;
+                }
+                let interval_secs = {
+                    let c = rss_eng.config.lock();
+                    c.rss_rate_secs
+                        .unwrap_or_else(|| c.rss_rate_mins.max(1) * 60)
+                        .max(1)
+                };
+                let shutdown = rss_eng.shutdown_notify.notified();
+                tokio::pin!(shutdown);
+                shutdown.as_mut().enable();
+                if rss_eng.is_shutdown_requested() {
+                    break;
+                }
+                tokio::select! {
+                    _ = shutdown => break,
+                    _ = tokio::time::sleep(Duration::from_secs(interval_secs)) => {}
+                }
+                let should_poll = {
+                    let c = rss_eng.config.lock();
+                    let schedule_owns_rss = c
+                        .schedules
+                        .iter()
+                        .any(|s| s.enabled && matches!(s.action, ScheduleAction::ReadRss));
+                    !schedule_owns_rss && !c.rss_feeds.is_empty()
+                };
+                if should_poll {
+                    let _ = rss_eng.poll_rss(false).await;
+                }
+            }
+        }));
+
+        // 5. Periodic Schedule ticker loop (event-driven sleep when idle, minute-boundary ticker when configured)
+        let sch_eng = self.clone();
+        handles.push(tokio::spawn(async move {
+            let mut last_fired_key: Option<(i16, i16, i8, i8)> = None;
+            loop {
+                if sch_eng.is_shutdown_requested() {
+                    break;
+                }
+                let notified = sch_eng.queue_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                let (has_schedules, poll_ms) = {
+                    let c = sch_eng.config.lock();
+                    (!c.schedules.is_empty(), c.schedule_poll_ms.clamp(50, 5000))
+                };
+                if has_schedules {
+                    let now = Timestamp::now();
+                    let zdt = Offset::UTC.to_datetime(now);
+                    let key = (zdt.year(), zdt.day_of_year(), zdt.hour(), zdt.minute());
+                    if last_fired_key != Some(key) {
+                        last_fired_key = Some(key);
+                        let _ = sch_eng.run_schedules_at(now).await;
+                    }
+                    let shutdown = sch_eng.shutdown_notify.notified();
+                    tokio::pin!(shutdown);
+                    shutdown.as_mut().enable();
+                    if sch_eng.is_shutdown_requested() {
+                        break;
+                    }
+                    tokio::select! {
+                        _ = shutdown => break,
+                        _ = tokio::time::sleep(Duration::from_millis(poll_ms)) => {}
+                    }
+                } else {
+                    let shutdown = sch_eng.shutdown_notify.notified();
+                    tokio::pin!(shutdown);
+                    shutdown.as_mut().enable();
+                    if sch_eng.is_shutdown_requested() {
+                        break;
+                    }
+                    tokio::select! {
+                        _ = notified => {}
+                        _ = shutdown => break,
+                        _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                    }
+                }
+            }
+        }));
+
+        BackgroundLoops { handles }
+    }
+
+}
+
+/// (`<base>.vol<start>+<count>.par2` or `<base>.vol<start>-<end>.par2`, case-insensitive).
+pub(super) fn parse_par2_volume_slice_count(filename: &str) -> Option<usize> {
+    nzbrush_core::nzb::par2_volume_slice_count(filename)
+}
+
+/// Choose the minimal batch of undownloaded recovery volumes covering `target_slices`.
+///
+/// When volumes carry standard `.vol<start>+<count>.par2` names, selects the smallest-overshoot
+/// subset so all required volumes can be streamed concurrently in one high-priority pass.
+/// Falls back to one smallest unknown volume per pass when filenames do not declare counts.
+pub(super) fn select_recovery_volume_batch(
+    remaining_vols: &mut Vec<JobFileRecord>,
+    target_slices: usize,
+) -> Vec<JobFileRecord> {
+    if remaining_vols.is_empty() {
+        return Vec::new();
+    }
+    let want = target_slices.max(1);
+    let mut known: Vec<(usize, usize, u64)> = Vec::new();
+    for (idx, vol) in remaining_vols.iter().enumerate() {
+        if let Some(count) = parse_par2_volume_slice_count(&vol.filename) {
+            known.push((idx, count, vol.declared_bytes));
+        }
+    }
+
+    let mut chosen_indices: Vec<usize> = Vec::new();
+    if !known.is_empty() {
+        known.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
+        let mut suffix_sum = vec![0usize; known.len()];
+        let mut acc = 0usize;
+        for i in (0..known.len()).rev() {
+            suffix_sum[i] = acc;
+            acc = acc.saturating_add(known[i].1);
+        }
+
+        let mut rem = want;
+        for (i, &(idx, count, _)) in known.iter().enumerate() {
+            if rem == 0 {
+                break;
+            }
+            if count <= rem || suffix_sum[i] < rem {
+                chosen_indices.push(idx);
+                rem = rem.saturating_sub(count);
+            }
+        }
+        if chosen_indices.is_empty() {
+            chosen_indices.push(known.last().unwrap().0);
+        }
+    } else if let Some((min_idx, _)) = remaining_vols
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, v)| v.declared_bytes)
+    {
+        chosen_indices.push(min_idx);
+    }
+
+    chosen_indices.sort_unstable();
+    let chosen_set: HashSet<usize> = chosen_indices.into_iter().collect();
+    let mut selected = Vec::with_capacity(chosen_set.len());
+    let mut kept = Vec::with_capacity(remaining_vols.len().saturating_sub(chosen_set.len()));
+    for (idx, vol) in remaining_vols.drain(..).enumerate() {
+        if chosen_set.contains(&idx) {
+            selected.push(vol);
+        } else {
+            kept.push(vol);
+        }
+    }
+    *remaining_vols = kept;
+    selected.sort_by_key(|v| v.declared_bytes);
+    selected
+}
+
+enum Par2FetchPause {
+    TemporaryLimit(TemporaryProviderUnavailable),
+    AuthFailure(ProviderAuthFailure),
+    RequiredServer(RequiredServerFailure),
+}
+
+/// On-demand PAR2 recovery volume fetcher invoked during post-processing repair.
+struct EnginePar2Fetcher {
+    cfg: Config,
+    store: Arc<StateStore>,
+    pool: Arc<ProviderPool>,
+    limiter: Arc<ResourceLimiter>,
+    shutdown_requested: Arc<AtomicBool>,
+    nzo_id: String,
+    work_dir: PathBuf,
+    post_date: Option<i64>,
+    paused_outcome: Mutex<Option<Par2FetchPause>>,
+    provider_warnings: Mutex<Vec<String>>,
+}
+
+impl EnginePar2Fetcher {
+    fn push_provider_warnings(&self, warnings: &[String]) {
+        if warnings.is_empty() {
+            return;
+        }
+        let mut out = self.provider_warnings.lock();
+        for w in warnings {
+            if !out.contains(w) {
+                out.push(w.clone());
+            }
+        }
+    }
+}
+
+/// Extract normalized base stem of a PAR2 filename (stripping `.par2` and optional
+/// `.vol<start>+<count>` / `.vol<start>-<end>`).
+fn par2_base_stem(filename: &str) -> Option<String> {
+    nzbrush_core::nzb::par2_base_stem(filename)
+}
+
+/// Inspect the first 48 bytes of already-downloaded `.par2` files in `work_dir` to find the
+/// base stem(s) belonging to `target_set_id` (enabling targeted multi-set recovery fetches).
+fn find_par2_stems_for_set(work_dir: &Path, target_set_id: [u8; 16]) -> HashSet<String> {
+    use std::io::Read;
+    let mut stems = HashSet::new();
+    let Ok(rd) = std::fs::read_dir(work_dir) else {
+        return stems;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Some(stem) = par2_base_stem(fname) else {
+            continue;
+        };
+        if let Ok(mut f) = std::fs::File::open(&p) {
+            let mut hdr = [0u8; 48];
+            if f.read_exact(&mut hdr).is_ok()
+                && &hdr[0..8] == b"PAR2\0PKT"
+                && hdr[32..48] == target_set_id
+            {
+                stems.insert(stem);
+            }
+        }
+    }
+    stems
+}
+
+impl Par2VolumeFetcher for EnginePar2Fetcher {
+    async fn fetch_recovery_volumes(
+        &self,
+        target_set_id: [u8; 16],
+        needed_slices: usize,
+    ) -> Result<(usize, u64)> {
+        let cfg = self.cfg.clone();
+        let files = self.store.get_job_files(&self.nzo_id)?;
+        let all_remaining: Vec<JobFileRecord> = files
+            .into_iter()
+            .filter(|f| !f.deleted && f.is_par2_recovery && !f.completed)
+            .collect();
+
+        // Prioritize recovery volumes whose base stem matches an already-downloaded `.par2`
+        // file belonging to `target_set_id` so multi-set jobs fetch only the needed set first.
+        let target_stems = find_par2_stems_for_set(&self.work_dir, target_set_id);
+        let mut matching_vols: Vec<JobFileRecord> = Vec::new();
+        let mut fallback_vols: Vec<JobFileRecord> = Vec::new();
+        for vol in all_remaining {
+            let matches_stem = par2_base_stem(&vol.filename)
+                .is_some_and(|s| target_stems.contains(&s));
+            if matches_stem {
+                matching_vols.push(vol);
+            } else {
+                fallback_vols.push(vol);
+            }
+        }
+        // Sort smallest recovery volumes first within each tier to minimize wasted transfer
+        matching_vols.sort_by_key(|f| f.declared_bytes);
+        fallback_vols.sort_by_key(|f| f.declared_bytes);
+
+        let mut downloaded_files = 0usize;
+        let mut total_fetched_bytes = 0u64;
+        let mut fetched_slices_for_target = 0usize;
+
+        while !matching_vols.is_empty() || !fallback_vols.is_empty() {
+            if fetched_slices_for_target >= needed_slices && downloaded_files > 0 {
+                break;
+            }
+            if self.shutdown_requested.load(Ordering::Acquire) {
+                return Err(NzbError::Cancelled);
+            }
+
+            let want_slices = needed_slices
+                .saturating_sub(fetched_slices_for_target)
+                .max(1);
+            let active_pool = if !matching_vols.is_empty() {
+                &mut matching_vols
+            } else {
+                &mut fallback_vols
+            };
+            let batch_vols = select_recovery_volume_batch(active_pool, want_slices);
+            if batch_vols.is_empty() {
+                break;
+            }
+
+            struct RecoverySegMeta {
+                vol_idx: usize,
+                seg_number: u32,
+                bracketed_mid: String,
+                group: Option<String>,
+            }
+
+            let mut assemblers: Vec<FileAssembler> = Vec::with_capacity(batch_vols.len());
+            let mut verified_batches: Vec<Vec<(u32, u64, u64, u32)>> =
+                Vec::with_capacity(batch_vols.len());
+            let mut vol_bytes: Vec<u64> = vec![0u64; batch_vols.len()];
+            let mut vol_expected_segs: Vec<usize> = vec![0usize; batch_vols.len()];
+            let mut vol_prior_verified: Vec<usize> = vec![0usize; batch_vols.len()];
+            let mut vol_paths: Vec<PathBuf> = Vec::with_capacity(batch_vols.len());
+            let mut work_items: Vec<DynamicWorkItem> = Vec::new();
+            let mut work_meta: Vec<RecoverySegMeta> = Vec::new();
+            let mut default_group: Option<String> = None;
+
+            for (vol_idx, vol) in batch_vols.iter().enumerate() {
+                let segs = self
+                    .store
+                    .get_file_segments(&self.nzo_id, vol.file_index)?;
+                let grp = vol.groups.first().cloned();
+                if default_group.is_none() {
+                    default_group = grp.clone();
+                }
+                let fpath = self.work_dir.join(&vol.filename);
+                let mut asm = FileAssembler::new(
+                    fpath.clone(),
+                    cfg.direct_write,
+                    cfg.article_cache_limit_bytes,
+                    self.limiter.metrics.clone(),
+                );
+                let persisted_verified = self
+                    .store
+                    .get_verified_segments_for_file(&self.nzo_id, vol.file_index)?;
+                let mut kept_segs: HashSet<u32> = HashSet::new();
+                if !persisted_verified.is_empty() {
+                    let file_total_size = vol.actual_total_size;
+                    let file_declared_crc32 = vol.declared_crc32;
+                    let (reconciled_asm, rep) = tokio::task::spawn_blocking(move || {
+                        let rep = asm.reconcile_from_disk(
+                            file_total_size,
+                            file_declared_crc32,
+                            persisted_verified,
+                        );
+                        rep.map(|r| (asm, r))
+                    })
+                    .await
+                    .map_err(|je| {
+                        NzbError::Storage(format!("PAR2 disk reconcile worker panicked: {je}"))
+                    })??;
+                    asm = reconciled_asm;
+                    for seg_num in rep.kept_segments {
+                        kept_segs.insert(seg_num);
+                    }
+                    if !rep.invalidated_segments.is_empty() {
+                        let reset_batch: Vec<(u32, SegmentState, u32)> = rep
+                            .invalidated_segments
+                            .into_iter()
+                            .map(|bad_seg| (bad_seg, SegmentState::Pending, 0))
+                            .collect();
+                        self.store.mark_segments_state_batch(
+                            &self.nzo_id,
+                            vol.file_index,
+                            &reset_batch,
+                        )?;
+                    }
+                }
+                vol_prior_verified[vol_idx] = kept_segs.len();
+                assemblers.push(asm);
+                verified_batches.push(Vec::with_capacity(segs.len()));
+                vol_paths.push(fpath);
+                vol_expected_segs[vol_idx] = segs.len();
+
+                for seg in segs {
+                    if kept_segs.contains(&seg.seg_number) {
+                        continue;
+                    }
+                    let mid = format!(
+                        "<{}>",
+                        seg.message_id.trim_matches(|c| c == '<' || c == '>')
+                    );
+                    let id = work_meta.len();
+                    work_meta.push(RecoverySegMeta {
+                        vol_idx,
+                        seg_number: seg.seg_number,
+                        bracketed_mid: mid.clone(),
+                        group: grp.clone(),
+                    });
+                    work_items.push(DynamicWorkItem {
+                        item: FetchWorkItem {
+                            id,
+                            message_id: mid,
+                            expected_bytes: seg.declared_bytes as usize,
+                        },
+                        group: grp.clone(),
+                    });
+                }
+            }
+
+            if !work_items.is_empty() {
+                let total_items = work_items.len();
+                let chan_cap = total_items.clamp(32, 512);
+                let (work_tx, work_rx) = mpsc::channel::<DynamicWorkItem>(chan_cap);
+                let (res_tx, mut res_rx) = mpsc::channel::<FetchWorkResult>(chan_cap);
+                let control = StreamControl::new();
+
+                let shutdown_flag = Arc::clone(&self.shutdown_requested);
+                let shutdown_ctrl = control.clone();
+                let shutdown_watcher = tokio::spawn(async move {
+                    let mut interval = tokio::time::interval(Duration::from_millis(10));
+                    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    loop {
+                        interval.tick().await;
+                        if shutdown_flag.load(Ordering::Acquire) {
+                            shutdown_ctrl.request_abort();
+                            break;
+                        }
+                    }
+                });
+
+                let feeder_ctrl = control.clone();
+                let feeder = tokio::spawn(async move {
+                    for w in work_items {
+                        if feeder_ctrl.is_stop_sending() || work_tx.send(w).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+
+                let stream_opts = FetchStreamOptions {
+                    group: default_group,
+                    post_date: self.post_date,
+                    excluded_servers: HashSet::new(),
+                    max_connections: total_items.max(1),
+                    decode_yenc: true,
+                    high_priority: true,
+                };
+                let pool = Arc::clone(&self.pool);
+                let stream_ctrl = control.clone();
+                let stream_handle = tokio::spawn(async move {
+                    pool.fetch_stream_dynamic(work_rx, stream_opts, res_tx, stream_ctrl)
+                        .await
+                });
+
+                let mut stream_pause: Option<Par2FetchPause> = None;
+                let mut deferred_par2_tu: Option<TemporaryProviderUnavailable> = None;
+                let mut deferred_par2_fallback: Option<(String, String, u64)> = None;
+                let mut stream_summary = nzbrush_nntp::pool::FetchStreamSummary::default();
+
+                while let Some(res) = res_rx.recv().await {
+                    if self.shutdown_requested.load(Ordering::Acquire) {
+                        control.request_abort();
+                        break;
+                    }
+                    let Some(meta) = work_meta.get(res.id) else {
+                        continue;
+                    };
+
+                    if let Err(
+                        NntpError::ConnectionLimit(ref reason)
+                        | NntpError::TemporaryAuthUnavailable(ref reason)
+                        | NntpError::ProviderDeferred(ref reason),
+                    ) = res.outcome
+                    {
+                        let srv = if res.provider_id.is_empty() {
+                            "NNTP provider".to_string()
+                        } else {
+                            res.provider_id.clone()
+                        };
+                        let scope = self.pool.wait_scope_for_server_name(&srv);
+                        if scope == ProviderWaitScope::JobOnly {
+                            if deferred_par2_fallback.is_none() {
+                                let epoch = self.pool.provider_success_epoch(&srv);
+                                deferred_par2_fallback = Some((srv, reason.clone(), epoch));
+                            }
+                            continue;
+                        }
+                        let success_epoch_at_failure =
+                            self.pool.provider_success_epoch(&srv);
+                        let (retry_after_secs, manual_resume_required, wave_id) =
+                            self.pool.next_escalated_pause_for_server_name(&srv);
+                        stream_pause = Some(Par2FetchPause::TemporaryLimit(
+                            TemporaryProviderUnavailable {
+                                server_name: srv,
+                                reason: reason.clone(),
+                                retry_after_secs,
+                                manual_resume_required,
+                                scope,
+                                wave_id,
+                                from_active_backoff: false,
+                                success_epoch_at_failure,
+                                single_retry_only: false,
+                            },
+                        ));
+                        control.request_stop_sending();
+                        break;
+                    }
+                    if let Err(NntpError::AuthFailed(ref reason)) = res.outcome {
+                        let srv = if res.provider_id.is_empty() {
+                            "NNTP provider".to_string()
+                        } else {
+                            res.provider_id.clone()
+                        };
+                        stream_pause = Some(Par2FetchPause::AuthFailure(ProviderAuthFailure {
+                            server_name: srv,
+                            reason: reason.clone(),
+                        }));
+                        control.request_stop_sending();
+                        break;
+                    }
+
+                    let decoded_frame: Option<YencFrame> = match (res.outcome, res.decoded) {
+                        (Ok(_), Some(Ok(frame))) => Some(frame),
+                        (Ok(raw), None) => decode_yenc(&raw).ok(),
+                        (Ok(_), Some(Err(_))) if !res.provider_id.is_empty() => {
+                            // Bad CRC on primary provider: try remaining backup providers.
+                            let mut excluded = HashSet::with_capacity(1);
+                            excluded.insert(res.provider_id);
+                            let retry = self
+                                .pool
+                                .fetch_batch_excluding(
+                                    std::slice::from_ref(&meta.bracketed_mid),
+                                    meta.group.as_deref(),
+                                    self.post_date,
+                                    &excluded,
+                                )
+                                .await;
+                            self.push_provider_warnings(&retry.provider_warnings);
+                            if let Some(rf) = retry.required_failure {
+                                stream_pause = Some(Par2FetchPause::RequiredServer(rf));
+                                control.request_abort();
+                                break;
+                            }
+                            if let Some(tu) = retry.temporary_unavailable {
+                                if tu.scope == ProviderWaitScope::JobOnly {
+                                    if deferred_par2_tu.is_none() {
+                                        deferred_par2_tu = Some(tu);
+                                    }
+                                    continue;
+                                }
+                                stream_pause = Some(Par2FetchPause::TemporaryLimit(tu));
+                                control.request_stop_sending();
+                                break;
+                            }
+                            if let Some(af) = retry.auth_failure {
+                                stream_pause = Some(Par2FetchPause::AuthFailure(af));
+                                control.request_stop_sending();
+                                break;
+                            }
+                            retry
+                                .results
+                                .into_iter()
+                                .next()
+                                .and_then(|r| r.ok())
+                                .and_then(|(_, raw)| decode_yenc(&raw).ok())
+                        }
+                        _ => None,
+                    };
+
+                    if let Some(frame) = decoded_frame {
+                        let decoded_len = frame.data.len() as u64;
+                        if let Ok(accepted_new) = assemblers[meta.vol_idx].write_segment(
+                            meta.seg_number,
+                            frame.offset,
+                            frame.data,
+                            frame.actual_crc32,
+                            frame.total_size,
+                            frame.declared_file_crc32,
+                        ) {
+                            verified_batches[meta.vol_idx].push((
+                                meta.seg_number,
+                                frame.offset,
+                                decoded_len,
+                                frame.actual_crc32,
+                            ));
+                            if accepted_new {
+                                vol_bytes[meta.vol_idx] =
+                                    vol_bytes[meta.vol_idx].saturating_add(decoded_len);
+                            }
+                        }
+                    }
+                }
+
+                drop(res_rx);
+                let _ = feeder.await;
+                if let Ok(summary) = stream_handle.await {
+                    self.push_provider_warnings(&summary.provider_warnings);
+                    if stream_pause.is_none() {
+                        if let Some(rf) = summary.required_failure.clone() {
+                            stream_pause = Some(Par2FetchPause::RequiredServer(rf));
+                        } else if let Some(tu) = summary
+                            .temporary_unavailable
+                            .clone()
+                            .or(deferred_par2_tu)
+                            .or_else(|| {
+                                deferred_par2_fallback.map(
+                                    |(srv, reason, success_epoch_at_failure)| {
+                                        let (retry_after_secs, manual_resume_required, wave_id) =
+                                            self
+                                                .pool
+                                                .next_escalated_pause_for_server_name(&srv);
+                                        let scope =
+                                            self.pool.wait_scope_for_server_name(&srv);
+                                        TemporaryProviderUnavailable {
+                                            server_name: srv,
+                                            reason,
+                                            retry_after_secs,
+                                            manual_resume_required,
+                                            scope,
+                                            wave_id,
+                                            from_active_backoff: false,
+                                            success_epoch_at_failure,
+                                            single_retry_only: false,
+                                        }
+                                    },
+                                )
+                            })
+                        {
+                            stream_pause = Some(Par2FetchPause::TemporaryLimit(tu));
+                        } else if let Some(af) = summary.auth_failure.clone() {
+                            stream_pause = Some(Par2FetchPause::AuthFailure(af));
+                        }
+                    }
+                    stream_summary = summary;
+                }
+                shutdown_watcher.abort();
+
+                if self.shutdown_requested.load(Ordering::Acquire) {
+                    return Err(NzbError::Cancelled);
+                }
+
+                if let Some(pause) = stream_pause {
+                    // Persist any verified segments already fetched, but do NOT mark incomplete
+                    // volumes completed so they resume cleanly once the provider recovers.
+                    for (vol_idx, (vol, mut asm)) in
+                        batch_vols.into_iter().zip(assemblers).enumerate()
+                    {
+                        let vbatch = &verified_batches[vol_idx];
+                        let vbytes = vol_bytes[vol_idx];
+                        if !vbatch.is_empty() || vbytes > 0 {
+                            let _ = self.store.mark_segments_verified_batch(
+                                &self.nzo_id,
+                                vol.file_index,
+                                vbatch,
+                                vbytes,
+                            );
+                        }
+                        let total_verified = vol_prior_verified[vol_idx] + vbatch.len();
+                        if total_verified >= vol_expected_segs[vol_idx]
+                            && vol_expected_segs[vol_idx] > 0
+                            && asm.finalize().is_ok()
+                        {
+                            let _ = self.store.update_job_file_meta(
+                                &self.nzo_id,
+                                vol.file_index,
+                                asm.total_size(),
+                                asm.declared_file_crc32(),
+                                true,
+                            );
+                        } else if !vbatch.is_empty() {
+                            let _ = asm.flush_all();
+                            let _ = self.store.update_job_file_meta(
+                                &self.nzo_id,
+                                vol.file_index,
+                                asm.total_size(),
+                                asm.declared_file_crc32(),
+                                false,
+                            );
+                        }
+                    }
+                    *self.paused_outcome.lock() = Some(pause);
+                    return Err(NzbError::Cancelled);
+                }
+                let _ = stream_summary;
+            }
+
+            let mut finalized_paths: Vec<PathBuf> = Vec::with_capacity(batch_vols.len());
+            for (vol_idx, (vol, mut asm)) in batch_vols.into_iter().zip(assemblers).enumerate() {
+                let vbatch = &verified_batches[vol_idx];
+                let vbytes = vol_bytes[vol_idx];
+                if !vbatch.is_empty() || vbytes > 0 {
+                    let _ = self.store.mark_segments_verified_batch(
+                        &self.nzo_id,
+                        vol.file_index,
+                        vbatch,
+                        vbytes,
+                    );
+                    total_fetched_bytes = total_fetched_bytes.saturating_add(vbytes);
+                }
+
+                if asm.finalize().is_ok() {
+                    let _ = self.store.update_job_file_meta(
+                        &self.nzo_id,
+                        vol.file_index,
+                        asm.total_size(),
+                        asm.declared_file_crc32(),
+                        true,
+                    );
+                    finalized_paths.push(vol_paths[vol_idx].clone());
+                    downloaded_files += 1;
+                }
+            }
+
+            // Count ONLY recovery slices belonging to `target_set_id` (multi-set PAR2 support)
+            // using a header-only scan off the Tokio async worker thread (avoids hashing payloads twice).
+            if !finalized_paths.is_empty() {
+                let counted = tokio::task::spawn_blocking(move || {
+                    count_recovery_slices_for_set(&finalized_paths, target_set_id)
+                })
+                .await
+                .unwrap_or(0);
+                fetched_slices_for_target = fetched_slices_for_target.saturating_add(counted);
+            }
+        }
+
+        Ok((downloaded_files, total_fetched_bytes))
+    }
+}
+
