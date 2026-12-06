@@ -2079,3 +2079,159 @@ async fn test_backup_temp_auth_outage_and_optional_limit_do_not_pause_queue_or_b
         backup.shutdown();
     }
 }
+
+/// Verifies that a backup server marked `required=true` honors its required contract when
+/// encountering a temporary authentication backend outage (`481 Authentication temporarily
+/// unavailable, try again later`): it pauses the queue recoverably with segments kept `Pending`
+/// and completes once the backup recovers.
+#[tokio::test]
+async fn test_required_backup_temp_auth_outage_pauses_and_recovers() {
+    let tmp = TempDir::new().unwrap();
+    let fix = build_three_part_fixture();
+
+    // Primary misses part2 (healthy 430 -> fails over to required backup)
+    let primary_state = Arc::new(MockNntpState::default());
+    primary_state.insert_articles(fix.articles.clone());
+    primary_state.articles.lock().remove("part2@nzbrush.invalid");
+    let primary = MockNntpServer::start_plain(primary_state.clone()).await;
+
+    // Required backup initially returns temporary auth unavailable, then recovers
+    let backup_state = Arc::new(MockNntpState::default());
+    backup_state.insert_articles(fix.articles.clone());
+    *backup_state.auth_error_always.lock() =
+        Some("481 Authentication temporarily unavailable, try again later".to_string());
+    let backup = MockNntpServer::start_plain(backup_state.clone()).await;
+
+    let mut cfg = Config::with_base_dir(tmp.path().join("required_backup_temp_auth"));
+    let srv_primary = local_srv("primary", primary.addr.port(), 1, 0);
+    let mut srv_backup = local_srv("required_backup", backup.addr.port(), 1, 1);
+    srv_backup.required = true;
+    srv_backup.username = "bob".into();
+    srv_backup.password = "secret".into();
+    cfg.servers = vec![srv_primary, srv_backup];
+
+    let engine = NzbEngine::new(cfg).unwrap();
+    engine
+        .pool
+        .set_connection_limit_backoff_base(Duration::from_millis(15));
+
+    let add = engine
+        .add_nzb_bytes(
+            "required-backup-temp-auth.nzb",
+            fix.nzb_xml.as_bytes(),
+            AddJobOptions {
+                name: Some("required_backup_temp_auth_job".into()),
+                pp: Some(PostProcessLevel::Delete),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let nzo_id = add.nzo_ids[0].clone();
+
+    engine.download_next_job().await.unwrap();
+
+    let diag = engine.diagnostics();
+    assert!(
+        diag.global_paused && diag.pause_remaining_secs >= 1,
+        "required backup temp auth outage must enter timed recoverable pause, got {:?}",
+        diag
+    );
+    let job = engine.store.get_job(&nzo_id).unwrap().unwrap();
+    assert_eq!(
+        job.status,
+        JobStatus::Queued,
+        "job must stay Queued rather than permanently failing as Missing"
+    );
+    let segs = engine.store.get_file_segments(&nzo_id, 0).unwrap();
+    assert_eq!(segs[1].state, SegmentState::Pending);
+
+    // Clear the transient auth outage, expire timed pause, and verify clean completion
+    *backup_state.auth_error_always.lock() = None;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert!(engine.check_timed_pause_expiry());
+    engine.run_until_idle().await.unwrap();
+
+    let done = engine.store.get_job(&nzo_id).unwrap().unwrap();
+    assert_eq!(done.status, JobStatus::Completed);
+    assert_eq!(
+        sha256_hex(&std::fs::read(done.final_dir.unwrap().join("payload.bin")).unwrap()),
+        THREE_PART_SHA256
+    );
+
+    primary.shutdown();
+    backup.shutdown();
+}
+
+/// Verifies that when the sole enabled server is marked `optional=true`, a transient `502`
+/// connection limit or `481` temporary auth outage recovers via backoff/retry instead of
+/// immediately failing all segments as missing.
+#[tokio::test]
+async fn test_sole_optional_server_transient_limit_and_temp_auth_recover_without_failing() {
+    let tmp = TempDir::new().unwrap();
+    let fix = build_three_part_fixture();
+
+    for (label, transient_err) in [
+        (
+            "sole_optional_502_limit",
+            "502 max number of simultaneous IP addresses reached: 2",
+        ),
+        (
+            "sole_optional_481_temp_auth",
+            "481 Authentication temporarily unavailable, try again later",
+        ),
+    ] {
+        let srv_state = Arc::new(MockNntpState::default());
+        srv_state.insert_articles(fix.articles.clone());
+        srv_state
+            .auth_error_queue
+            .lock()
+            .push_back(transient_err.to_string());
+        let srv = MockNntpServer::start_plain(srv_state.clone()).await;
+
+        let mut cfg = Config::with_base_dir(tmp.path().join(label));
+        let mut s = local_srv("sole_optional", srv.addr.port(), 1, 0);
+        s.optional = true;
+        s.username = "alice".into();
+        s.password = "secret".into();
+        cfg.servers = vec![s];
+
+        let engine = NzbEngine::new(cfg).unwrap();
+        engine
+            .pool
+            .set_connection_limit_backoff_base(Duration::from_millis(15));
+
+        let add = engine
+            .add_nzb_bytes(
+                "sole-optional.nzb",
+                fix.nzb_xml.as_bytes(),
+                AddJobOptions {
+                    name: Some(format!("job_{label}")),
+                    pp: Some(PostProcessLevel::Delete),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let nzo_id = add.nzo_ids[0].clone();
+
+        engine.run_until_idle().await.unwrap();
+        if engine.is_global_paused() {
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+            let _ = engine.check_timed_pause_expiry();
+            engine.run_until_idle().await.unwrap();
+        }
+
+        let done = engine.store.get_job(&nzo_id).unwrap().unwrap();
+        assert_eq!(
+            done.status,
+            JobStatus::Completed,
+            "scenario '{label}' must recover and complete instead of failing as missing"
+        );
+        assert_eq!(
+            sha256_hex(&std::fs::read(done.final_dir.unwrap().join("payload.bin")).unwrap()),
+            THREE_PART_SHA256
+        );
+        srv.shutdown();
+    }
+}

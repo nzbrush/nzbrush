@@ -662,6 +662,13 @@ impl ProviderPool {
         prio > min_enabled_prio
     }
 
+    fn has_other_enabled_provider(&self, exclude_name: &str) -> bool {
+        self.providers.lock().iter().any(|p| {
+            let c = p.config.lock();
+            c.enabled && c.name != exclude_name
+        })
+    }
+
     /// Clear temporary backoff windows so an automatic timed retry can probe again,
     /// while preserving escalated pause round counters and credential-failure locks.
     pub fn clear_provider_backoffs_for_auto_retry(&self) {
@@ -784,6 +791,7 @@ impl ProviderPool {
         post_date: Option<i64>,
         excluded_servers: &HashSet<String>,
         only_higher_priority_than: Option<u8>,
+        include_optional: bool,
     ) -> Option<TemporaryProviderUnavailable> {
         let now = Instant::now();
         let providers = self.providers.lock().clone();
@@ -800,7 +808,7 @@ impl ProviderPool {
                 )
             };
             if !enabled
-                || optional
+                || (optional && !include_optional)
                 || excluded_servers.contains(&name)
                 || p.quota_exhausted.load(Ordering::Relaxed)
                 || p.is_auth_locked()
@@ -1134,7 +1142,7 @@ impl ProviderPool {
         let groups = self.priority_groups(post_date);
         if groups.is_empty() {
             if let Some(tu) =
-                self.temporary_unavailable_from_backoff(post_date, &HashSet::new(), None)
+                self.temporary_unavailable_from_backoff(post_date, &HashSet::new(), None, true)
             {
                 return Err(NntpError::ConnectionLimit(tu.reason));
             }
@@ -1269,7 +1277,7 @@ impl ProviderPool {
             .collect();
         if prio_groups.is_empty() {
             if let Some(tu) =
-                self.temporary_unavailable_from_backoff(post_date, excluded_servers, None)
+                self.temporary_unavailable_from_backoff(post_date, excluded_servers, None, true)
             {
                 return BatchFetchOutcome {
                     results: (0..n)
@@ -1314,7 +1322,7 @@ impl ProviderPool {
             .min()
             .unwrap_or(0);
         let skipped_limit_tu =
-            self.temporary_unavailable_from_backoff(post_date, excluded_servers, None);
+            self.temporary_unavailable_from_backoff(post_date, excluded_servers, None, false);
         let skipped_primary_auth = self.auth_failure_from_disabled_providers(
             post_date,
             excluded_servers,
@@ -1372,10 +1380,9 @@ impl ProviderPool {
                                     let is_temp_auth =
                                         matches!(e, NntpError::TemporaryAuthUnavailable(_));
                                     let is_backup_prio = self.is_backup_priority_provider(&provider);
-                                    let skip_without_global_pause = (!is_required && is_optional)
-                                        || (is_temp_auth
-                                            && is_backup_prio
-                                            && (g_idx > 0 || has_more_providers));
+                                    let skip_without_global_pause = !is_required
+                                        && (g_idx > 0 || has_more_providers)
+                                        && (is_optional || (is_temp_auth && is_backup_prio));
                                     if skip_without_global_pause {
                                         if is_temp_auth {
                                             self.record_auth_failure(&provider, &e, true);
@@ -1569,10 +1576,9 @@ impl ProviderPool {
                                 let is_temp_auth =
                                     matches!(ferr, NntpError::TemporaryAuthUnavailable(_));
                                 let is_backup_prio = self.is_backup_priority_provider(&provider);
-                                let skip_without_global_pause = (!is_required && is_optional)
-                                    || (is_temp_auth
-                                        && is_backup_prio
-                                        && (g_idx > 0 || has_more_providers));
+                                let skip_without_global_pause = !is_required
+                                    && (g_idx > 0 || has_more_providers)
+                                    && (is_optional || (is_temp_auth && is_backup_prio));
                                 if skip_without_global_pause {
                                     if is_temp_auth {
                                         self.record_auth_failure(&provider, ferr, true);
@@ -1805,9 +1811,12 @@ impl ProviderPool {
             .collect();
 
         if prio_groups.is_empty() {
-            if let Some(tu) =
-                self.temporary_unavailable_from_backoff(options.post_date, &options.excluded_servers, None)
-            {
+            if let Some(tu) = self.temporary_unavailable_from_backoff(
+                options.post_date,
+                &options.excluded_servers,
+                None,
+                true,
+            ) {
                 summary.temporary_unavailable = Some(tu);
                 summary.cancelled_items = items;
                 return summary;
@@ -1852,8 +1861,12 @@ impl ProviderPool {
             .map(|p| p.config.lock().priority)
             .min()
             .unwrap_or(0);
-        let skipped_limit_tu =
-            self.temporary_unavailable_from_backoff(options.post_date, &options.excluded_servers, None);
+        let skipped_limit_tu = self.temporary_unavailable_from_backoff(
+            options.post_date,
+            &options.excluded_servers,
+            None,
+            false,
+        );
         let skipped_primary_auth = self.auth_failure_from_disabled_providers(
             options.post_date,
             &options.excluded_servers,
@@ -2131,9 +2144,12 @@ impl ProviderPool {
             .collect();
 
         if prio_groups.is_empty() {
-            if let Some(tu) =
-                self.temporary_unavailable_from_backoff(options.post_date, &options.excluded_servers, None)
-            {
+            if let Some(tu) = self.temporary_unavailable_from_backoff(
+                options.post_date,
+                &options.excluded_servers,
+                None,
+                true,
+            ) {
                 summary.temporary_unavailable = Some(tu);
                 while let Ok(w) = work_rx.try_recv() {
                     summary.cancelled_items.push(w.item);
@@ -2174,8 +2190,12 @@ impl ProviderPool {
             .map(|p| p.config.lock().priority)
             .min()
             .unwrap_or(0);
-        let skipped_limit_tu =
-            self.temporary_unavailable_from_backoff(options.post_date, &options.excluded_servers, None);
+        let skipped_limit_tu = self.temporary_unavailable_from_backoff(
+            options.post_date,
+            &options.excluded_servers,
+            None,
+            false,
+        );
         let skipped_primary_auth = self.auth_failure_from_disabled_providers(
             options.post_date,
             &options.excluded_servers,
@@ -3448,11 +3468,12 @@ impl ProviderPool {
             let is_temp_auth = matches!(err, NntpError::TemporaryAuthUnavailable(_));
             let is_backup_prio = self.is_backup_priority_provider(provider);
 
-            // A backup or optional server whose auth backend is temporarily unavailable—or an
-            // optional server hitting connection limits—must NEVER trigger a global queue pause
-            // that blocks unrelated jobs served by healthy primary providers.
-            let skip_without_global_pause = (!is_required && is_optional)
-                || (is_temp_auth && is_backup_prio && (g_idx > 0 || has_failover));
+            // A non-required backup or optional server (when another provider is present) must
+            // NEVER trigger a global queue pause that blocks unrelated jobs on healthy primaries.
+            // Required servers and sole eligible servers always preserve timed recoverable pause.
+            let skip_without_global_pause = !is_required
+                && (g_idx > 0 || has_failover)
+                && (is_optional || (is_temp_auth && is_backup_prio));
             if skip_without_global_pause {
                 if is_temp_auth {
                     self.record_auth_failure(provider, &err, true);
@@ -4249,8 +4270,9 @@ impl ProviderPool {
             let is_temp_auth = matches!(err, NntpError::TemporaryAuthUnavailable(_));
             let is_backup_prio = self.is_backup_priority_provider(provider);
 
-            let skip_without_global_pause = (!is_required && is_optional)
-                || (is_temp_auth && is_backup_prio && (g_idx > 0 || has_failover));
+            let skip_without_global_pause = !is_required
+                && (g_idx > 0 || has_failover)
+                && (is_optional || (is_temp_auth && is_backup_prio));
             if skip_without_global_pause {
                 if is_temp_auth {
                     self.record_auth_failure(provider, &err, true);
@@ -4559,8 +4581,10 @@ impl ProviderPool {
             }
             Err(e) => {
                 drop(connect_guard);
-                let skip_connect_limit_backoff = matches!(e, NntpError::TemporaryAuthUnavailable(_))
-                    && (srv_cfg.optional || self.is_backup_priority_provider(provider));
+                let skip_connect_limit_backoff = !srv_cfg.required
+                    && matches!(e, NntpError::TemporaryAuthUnavailable(_))
+                    && (srv_cfg.optional || self.is_backup_priority_provider(provider))
+                    && self.has_other_enabled_provider(&srv_cfg.name);
                 if e.is_temporary_provider_backoff()
                     && !skip_connect_limit_backoff
                     && provider.active_conns.load(Ordering::Acquire) == 0
