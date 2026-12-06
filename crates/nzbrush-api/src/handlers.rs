@@ -56,6 +56,7 @@ pub const UPLOAD_TOTAL_TIMEOUT: Duration = Duration::from_secs(1800);
 pub const UPLOAD_PERMIT_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Minimum peak upload buffer size (16 MiB) that triggers OS malloc pressure relief on drop.
+#[cfg(target_os = "macos")]
 const MALLOC_RELIEF_THRESHOLD_BYTES: usize = 16 * 1024 * 1024;
 
 static PROCESS_START: OnceLock<Instant> = OnceLock::new();
