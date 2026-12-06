@@ -2,10 +2,10 @@ mod helpers;
 mod integrations;
 
 pub(crate) use helpers::{
-    matches_history_search, matches_queue_search, parse_bool_opt, parse_ip_version,
-    rehydrate_masked_url, resolve_path_within_roots,
+    matches_history_search, matches_queue_search, parse_ip_version, rehydrate_masked_url,
 };
-pub(crate) use integrations::{
+use helpers::{parse_bool_opt, resolve_path_within_roots};
+use integrations::{
     handle_del_indexer, handle_del_notification, handle_del_rss, handle_del_schedule,
     handle_del_sorting, handle_preview_sorting, handle_reorder_sorting,
     handle_rss_clear_downloaded, handle_rss_items, handle_rss_preview, handle_rss_read,
@@ -30,10 +30,60 @@ use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 
-pub const SESSION_TTL_SECS: i64 = 7 * 24 * 3600;
+const SESSION_TTL_SECS: i64 = 7 * 24 * 3600;
 const LOGIN_MAX_FAILURES: u32 = 5;
 const LOGIN_WINDOW_SECS: i64 = 300;
 const LOGIN_LOCKOUT_SECS: i64 = 300;
+
+/// Route web-UI management, integration, and backup/restore API modes through a single facade.
+pub(crate) async fn dispatch_web_api(
+    mode: &str,
+    state: &ApiState,
+    cfg: &Config,
+    params: &HashMap<String, String>,
+    headers: &HeaderMap,
+) -> Option<(StatusCode, Value)> {
+    let engine = &state.engine;
+    let res = match mode {
+        "sessions" => handle_list_sessions(state, headers),
+        "revoke_session" => handle_revoke_session(state, params),
+        "reset_server_stats" => handle_reset_server_stats(engine, params),
+        "test_server" => handle_test_server(engine, params).await,
+        "set_sorting" => handle_set_sorting(engine, params),
+        "del_sorting" => handle_del_sorting(engine, params),
+        "reorder_sorting" => handle_reorder_sorting(engine, params),
+        "preview_sorting" => handle_preview_sorting(engine, params),
+        "set_notification" => handle_set_notification(engine, params),
+        "del_notification" => handle_del_notification(engine, params),
+        "test_notification" => handle_test_notification(engine, params).await,
+        "set_schedule" => handle_set_schedule(engine, params),
+        "del_schedule" => handle_del_schedule(engine, params),
+        "set_rss" => handle_set_rss(engine, params),
+        "del_rss" => handle_del_rss(engine, params),
+        "rss_preview" => handle_rss_preview(engine, params).await,
+        "rss_read" => handle_rss_read(engine, params, false).await,
+        "rss_force_download" => handle_rss_read(engine, params, true).await,
+        "rss_clear_downloaded" => handle_rss_clear_downloaded(engine, params),
+        "rss_items" => handle_rss_items(engine, params),
+        "set_indexer" => handle_set_indexer(engine, params),
+        "del_indexer" => handle_del_indexer(engine, params),
+        "test_indexer" => handle_test_indexer(engine, params).await,
+        "set_proxy" => handle_set_proxy(engine, params),
+        "proxy_explain" => handle_proxy_explain(engine, params),
+        "proxy_test" => handle_proxy_test(engine, params).await,
+        "special_meta" => handle_special_meta(cfg),
+        "reset_special" => handle_reset_special(engine, params),
+        "browse_dir" => handle_browse_dir(engine, params),
+        "get_ui_prefs" => handle_get_ui_prefs(engine),
+        "set_ui_prefs" => handle_set_ui_prefs(engine, params),
+        "backup" => handle_backup_state_db(engine, cfg, params),
+        "restore" => handle_restore_state_db(engine, cfg, params),
+        "backup_config" => handle_backup_config(engine, params),
+        "restore_config" => handle_restore_config(state, params),
+        _ => return None,
+    };
+    Some(res)
+}
 
 fn is_https_request(headers: &HeaderMap, client: &ClientAccess) -> bool {
     if client.peer_is_trusted_proxy {
@@ -64,7 +114,7 @@ fn is_https_request(headers: &HeaderMap, client: &ClientAccess) -> bool {
 }
 
 /// Optional username/password web login creating an HttpOnly SameSite=Strict session cookie.
-pub fn handle_login(
+pub(crate) fn handle_login(
     state: &ApiState,
     params: &HashMap<String, String>,
     headers: &HeaderMap,
@@ -181,7 +231,7 @@ pub fn handle_login(
     )
 }
 
-pub fn handle_logout(
+pub(crate) fn handle_logout(
     state: &ApiState,
     headers: &HeaderMap,
     client: &ClientAccess,
@@ -207,7 +257,7 @@ pub fn handle_logout(
     (StatusCode::OK, json!({ "status": true }), Some(clear))
 }
 
-pub fn attach_set_cookie(mut resp: Response, cookie: Option<String>) -> Response {
+pub(crate) fn attach_set_cookie(mut resp: Response, cookie: Option<String>) -> Response {
     if let Some(c) = cookie {
         if let Ok(val) = HeaderValue::from_str(&c) {
             resp.headers_mut().append(header::SET_COOKIE, val);
@@ -216,7 +266,7 @@ pub fn attach_set_cookie(mut resp: Response, cookie: Option<String>) -> Response
     resp
 }
 
-pub fn handle_list_sessions(state: &ApiState, headers: &HeaderMap) -> (StatusCode, Value) {
+fn handle_list_sessions(state: &ApiState, headers: &HeaderMap) -> (StatusCode, Value) {
     let current_sid = extract_session_id(headers);
     let now = Timestamp::now().as_second();
     let mut guard = state.sessions.lock();
@@ -240,7 +290,7 @@ pub fn handle_list_sessions(state: &ApiState, headers: &HeaderMap) -> (StatusCod
     (StatusCode::OK, json!({ "status": true, "sessions": sessions }))
 }
 
-pub fn handle_revoke_session(
+fn handle_revoke_session(
     state: &ApiState,
     params: &HashMap<String, String>,
 ) -> (StatusCode, Value) {
@@ -275,7 +325,7 @@ pub fn handle_revoke_session(
 /// Test NNTP server connectivity without modifying saved config.
 /// Prevents credential exfiltration: if `host`, `port`, or `ssl` differs from the stored server,
 /// stored username/password are never reused automatically.
-pub async fn handle_test_server(
+async fn handle_test_server(
     engine: &NzbEngine,
     params: &HashMap<String, String>,
 ) -> (StatusCode, Value) {
@@ -394,7 +444,7 @@ pub async fn handle_test_server(
     )
 }
 
-pub fn handle_reset_server_stats(
+fn handle_reset_server_stats(
     engine: &NzbEngine,
     params: &HashMap<String, String>,
 ) -> (StatusCode, Value) {
@@ -419,7 +469,7 @@ pub fn handle_reset_server_stats(
     )
 }
 
-pub fn handle_set_proxy(
+fn handle_set_proxy(
     engine: &NzbEngine,
     params: &HashMap<String, String>,
 ) -> (StatusCode, Value) {
@@ -499,7 +549,7 @@ pub fn handle_set_proxy(
     )
 }
 
-pub fn proxy_to_safe_json(proxy: &ProxyConfig) -> Value {
+pub(crate) fn proxy_to_safe_json(proxy: &ProxyConfig) -> Value {
     json!({
         "socks5_url": proxy.socks5_url.as_deref().map(redact_url_secrets),
         "http_proxy": proxy.http_proxy.as_deref().map(redact_url_secrets),
@@ -509,7 +559,7 @@ pub fn proxy_to_safe_json(proxy: &ProxyConfig) -> Value {
     })
 }
 
-pub fn handle_proxy_explain(
+fn handle_proxy_explain(
     engine: &NzbEngine,
     params: &HashMap<String, String>,
 ) -> (StatusCode, Value) {
@@ -532,7 +582,7 @@ pub fn handle_proxy_explain(
     (StatusCode::OK, json!({ "status": true, "proxy": explained }))
 }
 
-pub async fn handle_proxy_test(
+async fn handle_proxy_test(
     engine: &NzbEngine,
     params: &HashMap<String, String>,
 ) -> (StatusCode, Value) {
@@ -583,7 +633,7 @@ pub async fn handle_proxy_test(
 }
 
 /// Real Special configuration metadata derived from `Config` defaults and live snapshot.
-pub fn handle_special_meta(cfg: &Config) -> (StatusCode, Value) {
+fn handle_special_meta(cfg: &Config) -> (StatusCode, Value) {
     let def = Config::with_base_dir(&cfg.admin_dir);
     let items = vec![
         special_entry("articles_per_request", "integer", json!(def.articles_per_request), json!(cfg.articles_per_request), "hot", "NNTP pipelining depth (articles queued per connection before flushing)", "supported"),
@@ -631,7 +681,7 @@ fn special_entry(
     })
 }
 
-pub fn handle_reset_special(
+fn handle_reset_special(
     engine: &NzbEngine,
     params: &HashMap<String, String>,
 ) -> (StatusCode, Value) {
@@ -677,7 +727,7 @@ pub fn handle_reset_special(
 }
 
 /// Browse directories strictly within the server's configured allowed root directories.
-pub fn handle_browse_dir(
+fn handle_browse_dir(
     engine: &NzbEngine,
     params: &HashMap<String, String>,
 ) -> (StatusCode, Value) {
@@ -773,7 +823,101 @@ pub fn handle_browse_dir(
 }
 
 /// Backup TOML configuration file strictly inside `admin_dir` with `0600` permissions on Unix.
-pub fn handle_backup_config(
+fn handle_backup_state_db(
+    engine: &NzbEngine,
+    cfg: &Config,
+    params: &HashMap<String, String>,
+) -> (StatusCode, Value) {
+    let _ = std::fs::create_dir_all(&cfg.admin_dir);
+    let mut roots = vec![cfg.admin_dir.clone()];
+    roots.extend(cfg.allowed_root_dirs.iter().cloned());
+    let raw_dest = params
+        .get("value")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            let p = PathBuf::from(s);
+            if p.is_relative() {
+                cfg.admin_dir.join(p)
+            } else {
+                p
+            }
+        })
+        .unwrap_or_else(|| cfg.admin_dir.join("manual_backup.db"));
+    match resolve_path_within_roots(&raw_dest, &roots, false) {
+        Err(e) => (
+            StatusCode::FORBIDDEN,
+            json!({ "status": false, "error": format!("Backup path rejected: {e}") }),
+        ),
+        Ok(dest) => match validate_backup_destination(&dest, engine, cfg) {
+            Err(e) => (
+                StatusCode::BAD_REQUEST,
+                json!({ "status": false, "error": e }),
+            ),
+            Ok(()) => match engine.backup_state_db(&dest) {
+                Ok(()) => (
+                    StatusCode::OK,
+                    json!({
+                        "status": true,
+                        "scope": "state_database",
+                        "path": dest.to_string_lossy(),
+                        "timestamp": Timestamp::now().as_second(),
+                        "note": "Contains SQLite queue, history, server stats, RSS seen items, and warnings. Configuration TOML is backed up separately via mode=backup_config.",
+                    }),
+                ),
+                Err(e) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "status": false, "error": e.to_string() }),
+                ),
+            },
+        },
+    }
+}
+
+fn handle_restore_state_db(
+    engine: &NzbEngine,
+    cfg: &Config,
+    params: &HashMap<String, String>,
+) -> (StatusCode, Value) {
+    let mut roots = vec![cfg.admin_dir.clone()];
+    roots.extend(cfg.allowed_root_dirs.iter().cloned());
+    let raw_src = params
+        .get("value")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            let p = PathBuf::from(s);
+            if p.is_relative() {
+                cfg.admin_dir.join(p)
+            } else {
+                p
+            }
+        })
+        .unwrap_or_else(|| cfg.admin_dir.join("manual_backup.db"));
+    match resolve_path_within_roots(&raw_src, &roots, true) {
+        Err(e) => (
+            StatusCode::FORBIDDEN,
+            json!({ "status": false, "error": format!("Restore path rejected: {e}") }),
+        ),
+        Ok(src) => match engine.restore_state_db(&src) {
+            Ok(()) => (
+                StatusCode::OK,
+                json!({
+                    "status": true,
+                    "scope": "state_database",
+                    "path": src.to_string_lossy(),
+                    "restart_required": false,
+                }),
+            ),
+            Err(e) => (
+                StatusCode::BAD_REQUEST,
+                json!({ "status": false, "error": e.to_string() }),
+            ),
+        },
+    }
+}
+
+fn handle_backup_config(
     engine: &NzbEngine,
     params: &HashMap<String, String>,
 ) -> (StatusCode, Value) {
@@ -827,7 +971,7 @@ pub fn handle_backup_config(
 
 /// Reject backup destinations that would overwrite live daemon state/config files or any
 /// preexisting file outside `admin_dir`.
-pub fn validate_backup_destination(
+fn validate_backup_destination(
     resolved_dest: &Path,
     engine: &NzbEngine,
     cfg: &Config,
@@ -881,7 +1025,7 @@ pub fn validate_backup_destination(
 }
 
 /// Restore TOML configuration file strictly from `admin_dir`, optionally preserving current credentials.
-pub fn handle_restore_config(
+fn handle_restore_config(
     state: &ApiState,
     params: &HashMap<String, String>,
 ) -> (StatusCode, Value) {
@@ -945,7 +1089,7 @@ pub fn handle_restore_config(
     }
 }
 
-pub fn handle_get_ui_prefs(engine: &NzbEngine) -> (StatusCode, Value) {
+fn handle_get_ui_prefs(engine: &NzbEngine) -> (StatusCode, Value) {
     let path = engine.config_snapshot().admin_dir.join("ui_prefs.json");
     let prefs: Value = std::fs::read_to_string(&path)
         .ok()
@@ -962,7 +1106,7 @@ pub fn handle_get_ui_prefs(engine: &NzbEngine) -> (StatusCode, Value) {
     )
 }
 
-pub fn handle_set_ui_prefs(
+fn handle_set_ui_prefs(
     engine: &NzbEngine,
     params: &HashMap<String, String>,
 ) -> (StatusCode, Value) {

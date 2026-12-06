@@ -1,7 +1,7 @@
 use super::galois::*;
 use super::records::{inspect_rar4_archive, repair_rar4_recovery_record, repair_rar5_recovery_record};
 use crate::error::{NzbError, Result};
-use crate::rar::{RAR4_SIGNATURE, RAR5_SIGNATURE};
+use super::super::rar::{RAR4_SIGNATURE, RAR5_SIGNATURE};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -38,6 +38,40 @@ impl StripeBatch {
         (0..self.ids.len())
             .map(|k| &self.buf[k * self.stride..k * self.stride + len])
             .collect()
+    }
+
+    fn flush_into<C: Copy + Send + Sync>(
+        &mut self,
+        dst: &mut [Vec<u8>],
+        len: usize,
+        rows: &[Vec<C>],
+        mul_acc: fn(&mut [u8], &[u8], C),
+    ) {
+        if self.ids.is_empty() {
+            return;
+        }
+        let srcs = self.srcs(len);
+        let ids = &self.ids;
+        rows_mul_acc(dst, len, &srcs, &|r, k| rows[r][ids[k]], mul_acc);
+        self.ids.clear();
+    }
+
+    fn flush_rev(
+        &mut self,
+        dst: &mut [Vec<u8>],
+        len: usize,
+        format: RevFormat,
+        rows_256: Option<&[Vec<u8>]>,
+        rows_65536: Option<&[Vec<u16>]>,
+    ) {
+        match format {
+            RevFormat::Rar4Gf256 => {
+                self.flush_into(dst, len, rows_256.unwrap(), gf256_mul_acc);
+            }
+            RevFormat::Rar5Gf65536 => {
+                self.flush_into(dst, len, rows_65536.unwrap(), gf65536_mul_acc);
+            }
+        }
     }
 }
 
@@ -610,24 +644,6 @@ fn create_rev_volumes_impl(
             buf[..stripe_len].fill(0);
         }
 
-        let flush = |batch: &mut StripeBatch, rec: &mut [Vec<u8>]| {
-            if batch.ids.is_empty() {
-                return;
-            }
-            let srcs = batch.srcs(stripe_len);
-            let ids = &batch.ids;
-            match format {
-                RevFormat::Rar4Gf256 => {
-                    let rows = rows_gf256.as_ref().unwrap();
-                    rows_mul_acc(rec, stripe_len, &srcs, &|r, k| rows[r][ids[k]], gf256_mul_acc);
-                }
-                RevFormat::Rar5Gf65536 => {
-                    let rows = rows_gf65536.as_ref().unwrap();
-                    rows_mul_acc(rec, stripe_len, &srcs, &|r, k| rows[r][ids[k]], gf65536_mul_acc);
-                }
-            }
-            batch.ids.clear();
-        };
         for (d, vp) in rar_volumes.iter().enumerate() {
             if stripe_off >= orig_sizes[d] {
                 continue;
@@ -640,10 +656,22 @@ fn create_rev_volumes_impl(
                 io_buf[read_len..stripe_len].fill(0);
             }
             if batch.is_full() {
-                flush(&mut batch, &mut rec_stripes);
+                batch.flush_rev(
+                    &mut rec_stripes,
+                    stripe_len,
+                    format,
+                    rows_gf256.as_deref(),
+                    rows_gf65536.as_deref(),
+                );
             }
         }
-        flush(&mut batch, &mut rec_stripes);
+        batch.flush_rev(
+            &mut rec_stripes,
+            stripe_len,
+            format,
+            rows_gf256.as_deref(),
+            rows_gf65536.as_deref(),
+        );
 
         for r in 0..rev_count {
             tmp_files[r].write_all(&rec_stripes[r][..stripe_len])?;
@@ -1074,24 +1102,6 @@ pub fn repair_rar_rev_volumes(
             }
 
             // Subtract all intact data volume contributions, a batch of stripes at a time.
-            let flush = |batch: &mut StripeBatch, rhs: &mut [Vec<u8>]| {
-                if batch.ids.is_empty() {
-                    return;
-                }
-                let srcs = batch.srcs(stripe_len);
-                let ids = &batch.ids;
-                match format {
-                    RevFormat::Rar4Gf256 => {
-                        let rows = rows_256.as_ref().unwrap();
-                        rows_mul_acc(rhs, stripe_len, &srcs, &|i, k| rows[i][ids[k]], gf256_mul_acc);
-                    }
-                    RevFormat::Rar5Gf65536 => {
-                        let rows = rows_65536.as_ref().unwrap();
-                        rows_mul_acc(rhs, stripe_len, &srcs, &|i, k| rows[i][ids[k]], gf65536_mul_acc);
-                    }
-                }
-                batch.ids.clear();
-            };
             for (slot, &d) in intact_indices.iter().enumerate() {
                 let d_size = match format {
                     RevFormat::Rar5Gf65536 => orig_sizes[d],
@@ -1114,10 +1124,22 @@ pub fn repair_rar_rev_volumes(
                 }
                 if batch.is_full() {
                     check_cancel(cancel)?;
-                    flush(&mut batch, &mut rhs);
+                    batch.flush_rev(
+                        &mut rhs,
+                        stripe_len,
+                        format,
+                        rows_256.as_deref(),
+                        rows_65536.as_deref(),
+                    );
                 }
             }
-            flush(&mut batch, &mut rhs);
+            batch.flush_rev(
+                &mut rhs,
+                stripe_len,
+                format,
+                rows_256.as_deref(),
+                rows_65536.as_deref(),
+            );
 
             // Reconstruct every damaged/missing volume stripe, then stream to temp files.
             for out in &mut out_bufs {

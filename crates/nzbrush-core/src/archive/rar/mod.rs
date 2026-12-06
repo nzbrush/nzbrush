@@ -6,6 +6,7 @@ mod codec;
 mod crypto;
 mod decode;
 mod headers;
+pub mod lz;
 #[cfg(test)]
 mod tests;
 

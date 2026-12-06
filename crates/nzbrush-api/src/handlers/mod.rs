@@ -44,7 +44,7 @@ use nzbrush_core::config::{redact_url_secrets, redact_urls_in_text, Config};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::OnceLock;
 use std::time::Instant;
 use uuid::Uuid;
@@ -628,8 +628,6 @@ async fn dispatch_api(
                 }),
             )
         }
-        "sessions" => web_api::handle_list_sessions(&state, &headers),
-        "revoke_session" => web_api::handle_revoke_session(&state, &params),
         "addfile" => handle_addfile(&engine, &params, uploaded).await,
         "addurl" => {
             if let Some(tok) = params.get("download_token").cloned().filter(|s| !s.trim().is_empty()) {
@@ -717,12 +715,10 @@ async fn dispatch_api(
         "scriptlog" => handle_scriptlog(&engine, &params),
         "status" | "fullstatus" => handle_status(&engine, mode == "fullstatus"),
         "server_stats" => handle_server_stats(&engine),
-        "reset_server_stats" => web_api::handle_reset_server_stats(&engine, &params),
         "disconnect" => {
             engine.disconnect_idle_connections().await;
             (StatusCode::OK, json!({ "status": true }))
         }
-        "test_server" => web_api::handle_test_server(&engine, &params).await,
         "get_cats" => {
             let cats: Vec<String> = cfg.categories.iter().map(|c| c.name.clone()).collect();
             (StatusCode::OK, json!({ "categories": cats }))
@@ -738,13 +734,6 @@ async fn dispatch_api(
         "del_server" => handle_del_server(&engine, &params),
         "set_category" => handle_set_category(&engine, &params),
         "del_category" => handle_del_category(&engine, &params),
-        "set_sorting" => web_api::handle_set_sorting(&engine, &params),
-        "del_sorting" => web_api::handle_del_sorting(&engine, &params),
-        "reorder_sorting" => web_api::handle_reorder_sorting(&engine, &params),
-        "preview_sorting" => web_api::handle_preview_sorting(&engine, &params),
-        "set_notification" => web_api::handle_set_notification(&engine, &params),
-        "del_notification" => web_api::handle_del_notification(&engine, &params),
-        "test_notification" => web_api::handle_test_notification(&engine, &params).await,
         "notification_records" => {
             let mut records = engine.notification_records();
             for r in &mut records {
@@ -752,8 +741,6 @@ async fn dispatch_api(
             }
             (StatusCode::OK, json!({ "status": true, "records": records }))
         }
-        "set_schedule" => web_api::handle_set_schedule(&engine, &params),
-        "del_schedule" => web_api::handle_del_schedule(&engine, &params),
         "get_rss" => {
             let feeds: Vec<_> = cfg
                 .rss_feeds
@@ -767,22 +754,6 @@ async fn dispatch_api(
                 .collect();
             (StatusCode::OK, json!({ "status": true, "feeds": feeds }))
         }
-        "set_rss" => web_api::handle_set_rss(&engine, &params),
-        "del_rss" => web_api::handle_del_rss(&engine, &params),
-        "rss_preview" => web_api::handle_rss_preview(&engine, &params).await,
-        "rss_read" => web_api::handle_rss_read(&engine, &params, false).await,
-        "rss_force_download" => web_api::handle_rss_read(&engine, &params, true).await,
-        "rss_clear_downloaded" => web_api::handle_rss_clear_downloaded(&engine, &params),
-        "rss_items" => web_api::handle_rss_items(&engine, &params),
-        "set_indexer" => web_api::handle_set_indexer(&engine, &params),
-        "del_indexer" => web_api::handle_del_indexer(&engine, &params),
-        "test_indexer" => web_api::handle_test_indexer(&engine, &params).await,
-        "set_proxy" => web_api::handle_set_proxy(&engine, &params),
-        "proxy_explain" => web_api::handle_proxy_explain(&engine, &params),
-        "proxy_test" => web_api::handle_proxy_test(&engine, &params).await,
-        "special_meta" => web_api::handle_special_meta(&cfg),
-        "reset_special" => web_api::handle_reset_special(&engine, &params),
-        "browse_dir" => web_api::handle_browse_dir(&engine, &params),
         "benchmark" => {
             let target = params
                 .get("target")
@@ -870,8 +841,6 @@ async fn dispatch_api(
                 }),
             )
         }
-        "get_ui_prefs" => web_api::handle_get_ui_prefs(&engine),
-        "set_ui_prefs" => web_api::handle_set_ui_prefs(&engine, &params),
         "get_schedules" => (
             StatusCode::OK,
             json!({
@@ -988,96 +957,18 @@ async fn dispatch_api(
                 }),
             )
         }
-        "backup" => {
-            let _ = std::fs::create_dir_all(&cfg.admin_dir);
-            let mut roots = vec![cfg.admin_dir.clone()];
-            roots.extend(cfg.allowed_root_dirs.iter().cloned());
-            let raw_dest = params
-                .get("value")
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .map(|s| {
-                    let p = PathBuf::from(s);
-                    if p.is_relative() {
-                        cfg.admin_dir.join(p)
-                    } else {
-                        p
-                    }
-                })
-                .unwrap_or_else(|| cfg.admin_dir.join("manual_backup.db"));
-            match web_api::resolve_path_within_roots(&raw_dest, &roots, false) {
-                Err(e) => (
-                    StatusCode::FORBIDDEN,
-                    json!({ "status": false, "error": format!("Backup path rejected: {e}") }),
-                ),
-                Ok(dest) => match web_api::validate_backup_destination(&dest, &engine, &cfg) {
-                    Err(e) => (
-                        StatusCode::BAD_REQUEST,
-                        json!({ "status": false, "error": e }),
-                    ),
-                    Ok(()) => match engine.backup_state_db(&dest) {
-                        Ok(()) => (
-                            StatusCode::OK,
-                            json!({
-                                "status": true,
-                                "scope": "state_database",
-                                "path": dest.to_string_lossy(),
-                                "timestamp": jiff::Timestamp::now().as_second(),
-                                "note": "Contains SQLite queue, history, server stats, RSS seen items, and warnings. Configuration TOML is backed up separately via mode=backup_config.",
-                            }),
-                        ),
-                        Err(e) => (
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            json!({ "status": false, "error": e.to_string() }),
-                        ),
-                    },
-                },
+        _ => {
+            if let Some(res) =
+                web_api::dispatch_web_api(&mode, &state, &cfg, &params, &headers).await
+            {
+                res
+            } else {
+                (
+                    StatusCode::BAD_REQUEST,
+                    json!({ "status": false, "error": format!("not implemented: '{mode}'") }),
+                )
             }
         }
-        "restore" => {
-            let mut roots = vec![cfg.admin_dir.clone()];
-            roots.extend(cfg.allowed_root_dirs.iter().cloned());
-            let raw_src = params
-                .get("value")
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .map(|s| {
-                    let p = PathBuf::from(s);
-                    if p.is_relative() {
-                        cfg.admin_dir.join(p)
-                    } else {
-                        p
-                    }
-                })
-                .unwrap_or_else(|| cfg.admin_dir.join("manual_backup.db"));
-            match web_api::resolve_path_within_roots(&raw_src, &roots, true) {
-                Err(e) => (
-                    StatusCode::FORBIDDEN,
-                    json!({ "status": false, "error": format!("Restore path rejected: {e}") }),
-                ),
-                Ok(src) => match engine.restore_state_db(&src) {
-                    Ok(()) => (
-                        StatusCode::OK,
-                        json!({
-                            "status": true,
-                            "scope": "state_database",
-                            "path": src.to_string_lossy(),
-                            "restart_required": false,
-                        }),
-                    ),
-                    Err(e) => (
-                        StatusCode::BAD_REQUEST,
-                        json!({ "status": false, "error": e.to_string() }),
-                    ),
-                },
-            }
-        }
-        "backup_config" => web_api::handle_backup_config(&engine, &params),
-        "restore_config" => web_api::handle_restore_config(&state, &params),
-        _ => (
-            StatusCode::BAD_REQUEST,
-            json!({ "status": false, "error": format!("not implemented: '{mode}'") }),
-        ),
     };
 
     format_api_response(status, &output_fmt, payload)

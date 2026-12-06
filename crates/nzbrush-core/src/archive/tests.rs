@@ -80,7 +80,7 @@ fn create_rar4_hp_test_volumes(
     volume_names: &[String],
     password: &str,
 ) -> Vec<PathBuf> {
-    use crate::rar::{aes_cbc_encrypt, rar4_derive_aes128_key_iv, RAR4_SIGNATURE};
+    use super::rar::{aes_cbc_encrypt, rar4_derive_aes128_key_iv, RAR4_SIGNATURE};
     std::fs::create_dir_all(output_dir).unwrap();
 
     let file_crc = crc32fast::hash(plain);

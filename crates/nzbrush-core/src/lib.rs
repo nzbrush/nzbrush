@@ -1,18 +1,18 @@
 pub mod archive;
-pub mod category;
 pub mod checksum;
 pub mod config;
-pub mod dedup;
 pub mod error;
 pub mod migrate;
 pub mod nzb;
 pub mod par2;
-pub mod rar;
-pub mod rar4_lz;
-pub mod rar_recovery;
+pub mod policy;
 pub mod schedule;
 pub mod simd;
-pub mod sorting;
 pub mod state;
 pub mod storage;
 pub mod yenc;
+
+pub use archive::rar;
+pub use archive::rar::lz as rar4_lz;
+pub use archive::rar_recovery;
+pub use policy::{category, dedup, sorting};

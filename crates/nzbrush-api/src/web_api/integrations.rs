@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use uuid::Uuid;
 
 
-pub fn handle_set_sorting(
+pub(super) fn handle_set_sorting(
     engine: &NzbEngine,
     params: &HashMap<String, String>,
 ) -> (StatusCode, Value) {
@@ -81,7 +81,7 @@ pub fn handle_set_sorting(
     (StatusCode::OK, json!({ "status": true, "rule": rule }))
 }
 
-pub fn handle_del_sorting(
+pub(super) fn handle_del_sorting(
     engine: &NzbEngine,
     params: &HashMap<String, String>,
 ) -> (StatusCode, Value) {
@@ -94,7 +94,7 @@ pub fn handle_del_sorting(
     (StatusCode::OK, json!({ "status": ok }))
 }
 
-pub fn handle_reorder_sorting(
+pub(super) fn handle_reorder_sorting(
     engine: &NzbEngine,
     params: &HashMap<String, String>,
 ) -> (StatusCode, Value) {
@@ -122,7 +122,7 @@ pub fn handle_reorder_sorting(
     )
 }
 
-pub fn handle_preview_sorting(
+pub(super) fn handle_preview_sorting(
     engine: &NzbEngine,
     params: &HashMap<String, String>,
 ) -> (StatusCode, Value) {
@@ -249,7 +249,7 @@ pub fn handle_preview_sorting(
     )
 }
 
-pub fn handle_set_notification(
+pub(super) fn handle_set_notification(
     engine: &NzbEngine,
     params: &HashMap<String, String>,
 ) -> (StatusCode, Value) {
@@ -265,7 +265,7 @@ pub fn handle_set_notification(
     }
 }
 
-pub fn handle_del_notification(
+pub(super) fn handle_del_notification(
     engine: &NzbEngine,
     params: &HashMap<String, String>,
 ) -> (StatusCode, Value) {
@@ -278,7 +278,7 @@ pub fn handle_del_notification(
     (StatusCode::OK, json!({ "status": ok }))
 }
 
-pub async fn handle_test_notification(
+pub(super) async fn handle_test_notification(
     engine: &NzbEngine,
     params: &HashMap<String, String>,
 ) -> (StatusCode, Value) {
@@ -327,7 +327,7 @@ pub async fn handle_test_notification(
     )
 }
 
-pub fn handle_set_notification_inner(
+fn handle_set_notification_inner(
     engine: &NzbEngine,
     params: &HashMap<String, String>,
 ) -> std::result::Result<NotificationChannel, String> {
@@ -551,7 +551,7 @@ fn parse_notify_event(tok: &str) -> Option<NotifyEvent> {
     }
 }
 
-pub fn handle_set_schedule(
+pub(super) fn handle_set_schedule(
     engine: &NzbEngine,
     params: &HashMap<String, String>,
 ) -> (StatusCode, Value) {
@@ -656,7 +656,7 @@ pub fn handle_set_schedule(
     (StatusCode::OK, json!({ "status": true, "schedule": item }))
 }
 
-pub fn handle_del_schedule(
+pub(super) fn handle_del_schedule(
     engine: &NzbEngine,
     params: &HashMap<String, String>,
 ) -> (StatusCode, Value) {
@@ -669,7 +669,7 @@ pub fn handle_del_schedule(
     (StatusCode::OK, json!({ "status": ok }))
 }
 
-pub fn handle_set_rss(
+pub(super) fn handle_set_rss(
     engine: &NzbEngine,
     params: &HashMap<String, String>,
 ) -> (StatusCode, Value) {
@@ -699,7 +699,7 @@ pub fn handle_set_rss(
     }
 }
 
-pub fn handle_del_rss(
+pub(super) fn handle_del_rss(
     engine: &NzbEngine,
     params: &HashMap<String, String>,
 ) -> (StatusCode, Value) {
@@ -712,7 +712,7 @@ pub fn handle_del_rss(
     (StatusCode::OK, json!({ "status": ok }))
 }
 
-pub async fn handle_rss_preview(
+pub(super) async fn handle_rss_preview(
     engine: &NzbEngine,
     params: &HashMap<String, String>,
 ) -> (StatusCode, Value) {
@@ -767,7 +767,7 @@ pub async fn handle_rss_preview(
     }
 }
 
-pub async fn handle_rss_read(
+pub(super) async fn handle_rss_read(
     engine: &NzbEngine,
     params: &HashMap<String, String>,
     force_download: bool,
@@ -804,7 +804,7 @@ pub async fn handle_rss_read(
     }
 }
 
-pub fn handle_rss_clear_downloaded(
+pub(super) fn handle_rss_clear_downloaded(
     engine: &NzbEngine,
     params: &HashMap<String, String>,
 ) -> (StatusCode, Value) {
@@ -825,7 +825,7 @@ pub fn handle_rss_clear_downloaded(
     }
 }
 
-pub fn handle_rss_items(
+pub(super) fn handle_rss_items(
     engine: &NzbEngine,
     params: &HashMap<String, String>,
 ) -> (StatusCode, Value) {
@@ -1025,7 +1025,7 @@ fn parse_rss_filter_value(v: &Value) -> std::result::Result<RssFilterRule, Strin
     })
 }
 
-pub fn handle_set_indexer(
+pub(super) fn handle_set_indexer(
     engine: &NzbEngine,
     params: &HashMap<String, String>,
 ) -> (StatusCode, Value) {
@@ -1053,7 +1053,7 @@ pub fn handle_set_indexer(
     }
 }
 
-pub fn handle_del_indexer(
+pub(super) fn handle_del_indexer(
     engine: &NzbEngine,
     params: &HashMap<String, String>,
 ) -> (StatusCode, Value) {
@@ -1066,7 +1066,7 @@ pub fn handle_del_indexer(
     (StatusCode::OK, json!({ "status": ok }))
 }
 
-pub async fn handle_test_indexer(
+pub(super) async fn handle_test_indexer(
     engine: &NzbEngine,
     params: &HashMap<String, String>,
 ) -> (StatusCode, Value) {

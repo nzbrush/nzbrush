@@ -300,7 +300,7 @@ pub fn resolve_password_candidates(
 /// Detect archive format from magic bytes first, falling back to extension.
 pub fn detect_archive_format(path: &Path) -> Option<ArchiveFormat> {
     // RAR recovery volumes (`.rev`) may begin with the RAR5 signature; never treat them as data archives.
-    if crate::rar_recovery::is_rar_rev_file(path) {
+    if super::rar_recovery::is_rar_rev_file(path) {
         return None;
     }
     let mut header = [0u8; 8];

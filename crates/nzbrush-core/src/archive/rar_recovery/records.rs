@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use super::galois::*;
 use crate::error::{NzbError, Result};
-use crate::rar::{parse_rar_volume_headers_from_file_cancellable, RAR4_SIGNATURE, RAR5_SIGNATURE};
+use super::super::rar::{parse_rar_volume_headers_from_file_cancellable, RAR4_SIGNATURE, RAR5_SIGNATURE};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};

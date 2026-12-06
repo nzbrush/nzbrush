@@ -1,5 +1,5 @@
 use crate::config::{Config, DupAction};
-use crate::sorting::{parse_media_name, ParsedMedia};
+use super::sorting::{parse_media_name, ParsedMedia};
 use crate::state::StateStore;
 use serde::{Deserialize, Serialize};
 

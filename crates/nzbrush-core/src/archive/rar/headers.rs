@@ -5,7 +5,7 @@ use super::crypto::{
     rar4_derive_aes128_key_iv_cancellable, rar5_derive_keys, rar5_derive_keys_cancellable,
 };
 use crate::error::{NzbError, Result};
-use crate::rar4_lz::{compress_rar29_stream, decode_rar4_unicode_name};
+use super::lz::{compress_rar29_stream, decode_rar4_unicode_name};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};

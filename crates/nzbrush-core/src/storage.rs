@@ -301,6 +301,9 @@ impl StorageMetrics {
     }
 }
 
+/// Live callback queried before/after storage flushes for deterministic fault injection.
+pub type StorageFaultProbe = Arc<dyn Fn() -> Option<StorageFault> + Send + Sync>;
+
 /// File assembly writer supporting Direct Write (sparse positional writes with vectored I/O)
 /// and Article Cache with memory cap & backpressure.
 pub struct FileAssembler {
@@ -322,8 +325,8 @@ pub struct FileAssembler {
     verified_segments: BTreeMap<u32, VerifiedSegmentRecord>,
     /// Sequential write cursor (used when direct_write is false).
     seq_cursor: u64,
-    /// Optional fault injector for tests.
-    fault: Option<StorageFault>,
+    /// Optional fault probe for deterministic storage-failure tests.
+    fault_probe: Option<StorageFaultProbe>,
     metrics: Arc<StorageMetrics>,
 }
 
@@ -347,7 +350,7 @@ impl FileAssembler {
             verified_ranges: RangeSet::new(),
             verified_segments: BTreeMap::new(),
             seq_cursor: 0,
-            fault: None,
+            fault_probe: None,
             metrics,
         }
     }
@@ -432,8 +435,14 @@ impl FileAssembler {
         Ok(self.open_file.as_mut().unwrap())
     }
 
-    pub fn set_fault(&mut self, fault: Option<StorageFault>) {
-        self.fault = fault;
+    /// Attach a live fault-injection probe queried on storage flushes.
+    pub fn with_fault_probe(mut self, probe: StorageFaultProbe) -> Self {
+        self.fault_probe = Some(probe);
+        self
+    }
+
+    fn current_fault(&self) -> Option<StorageFault> {
+        self.fault_probe.as_ref().and_then(|probe| probe())
     }
 
     pub fn path(&self) -> &Path {
@@ -667,7 +676,7 @@ impl FileAssembler {
             return Ok(());
         }
 
-        if let Some(fault) = self.fault {
+        if let Some(fault) = self.current_fault() {
             match fault {
                 StorageFault::FailBeforeWrite => {
                     return Err(NzbError::Storage("Injected fault: FailBeforeWrite".into()));
@@ -763,7 +772,7 @@ impl FileAssembler {
         self.metrics.record_cache_sub(flushed_bytes);
         self.metrics.cache_flushes.fetch_add(1, Ordering::Relaxed);
 
-        if self.fault == Some(StorageFault::FailAfterWriteBeforeSync) {
+        if self.current_fault() == Some(StorageFault::FailAfterWriteBeforeSync) {
             return Err(NzbError::Storage(
                 "Injected fault: FailAfterWriteBeforeSync".into(),
             ));

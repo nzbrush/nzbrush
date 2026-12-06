@@ -2,10 +2,10 @@ use super::galois::*;
 use super::records::*;
 use super::rev::*;
 use crate::error::NzbError;
-use crate::rar::{RAR4_SIGNATURE, RAR5_SIGNATURE};
+use super::super::rar::{RAR4_SIGNATURE, RAR5_SIGNATURE};
 use std::fs::{self, File};
 use std::sync::atomic::AtomicBool;
-use crate::rar::{create_rar4_volumes_real, create_rar5_volumes, parse_any_rar_volume};
+use super::super::rar::{create_rar4_volumes_real, create_rar5_volumes, parse_any_rar_volume};
 use tempfile::TempDir;
 
 #[test]

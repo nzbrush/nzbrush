@@ -1,6 +1,6 @@
 use super::crypto::is_cancelled;
 use crate::error::{NzbError, Result};
-use crate::rar4_lz::{
+use super::lz::{
     decompress_rar20_stream, BitSource, CanonHuff as HuffTable, MsbBitReader as BitReader,
     Rar20Decoder, Rar29Decoder,
 };

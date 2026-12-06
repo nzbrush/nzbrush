@@ -4,7 +4,7 @@ use super::io_helpers::{
     ExtractReport, PasswordCandidate,
 };
 use crate::error::{NzbError, Result};
-use crate::rar::{
+use super::rar::{
     create_rar4_volumes_real, decode_rar_file_payload_ex, decode_rar_file_to_file,
     decode_rar_file_to_file_with_options, parse_any_rar_volume,
     parse_rar_volume_headers_from_file, parse_rar_volume_headers_from_file_cancellable,
@@ -193,7 +193,7 @@ pub fn rar_volume_order(lower_name: &str) -> usize {
 
 /// Returns true if `path` is the first volume of a RAR4 or RAR5 archive set.
 pub fn is_first_rar_volume(path: &Path) -> bool {
-    if crate::rar_recovery::is_rar_rev_file(path) {
+    if super::rar_recovery::is_rar_rev_file(path) {
         return false;
     }
     let lower = path

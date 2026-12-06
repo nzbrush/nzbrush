@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 /// Supports `cat:a,b` / `category:a,b`, `status:a,b`, `priority:a,b`, plus plain name substrings.
-pub fn matches_queue_search(j: &JobRecord, raw_query: &str) -> bool {
+pub(crate) fn matches_queue_search(j: &JobRecord, raw_query: &str) -> bool {
     let mut text_terms: Vec<String> = Vec::new();
     let mut cats: Vec<String> = Vec::new();
     let mut statuses: Vec<String> = Vec::new();
@@ -71,7 +71,7 @@ pub fn matches_queue_search(j: &JobRecord, raw_query: &str) -> bool {
 
 /// Structured search matcher for history records.
 /// Supports `cat:a,b` / `category:a,b`, `status:completed,failed`, plus plain name/fail-message substrings.
-pub fn matches_history_search(h: &HistoryRecord, raw_query: &str) -> bool {
+pub(crate) fn matches_history_search(h: &HistoryRecord, raw_query: &str) -> bool {
     let mut text_terms: Vec<String> = Vec::new();
     let mut cats: Vec<String> = Vec::new();
     let mut statuses: Vec<String> = Vec::new();
@@ -117,7 +117,7 @@ pub fn matches_history_search(h: &HistoryRecord, raw_query: &str) -> bool {
 }
 
 /// changed the destination away from a previously stored endpoint.
-pub fn url_target_identity(raw: &str) -> String {
+pub(super) fn url_target_identity(raw: &str) -> String {
     if let Ok(u) = url::Url::parse(raw.trim()) {
         let scheme = u.scheme().to_ascii_lowercase();
         let host = u.host_str().unwrap_or("").to_ascii_lowercase();
@@ -134,7 +134,7 @@ pub fn url_target_identity(raw: &str) -> String {
 ///
 /// When `for_test` is true, refuses to rehydrate secrets into a URL targeting a different
 /// scheme/host/port/path than `existing` (preventing credential exfiltration during draft tests).
-pub fn rehydrate_masked_url(
+pub(crate) fn rehydrate_masked_url(
     submitted: &str,
     existing: Option<&str>,
     for_test: bool,
@@ -235,7 +235,7 @@ pub fn rehydrate_masked_url(
 
 /// Rehydrate a list of submitted URLs line-by-line against previously stored URLs so users can
 /// append new URLs or edit non-secret parts without losing stored secrets or silently dropping lines.
-pub fn rehydrate_masked_url_list(
+pub(super) fn rehydrate_masked_url_list(
     submitted: &[String],
     existing: &[String],
     for_test: bool,
@@ -282,7 +282,7 @@ pub fn rehydrate_masked_url_list(
 
 /// Resolve and validate that `raw_path` resides strictly within one of `roots`.
 /// Rejects `..` components, symlink escapes, and paths outside the allowed roots.
-pub fn resolve_path_within_roots(
+pub(super) fn resolve_path_within_roots(
     raw_path: &Path,
     roots: &[PathBuf],
     must_exist: bool,
@@ -343,7 +343,7 @@ pub fn resolve_path_within_roots(
     }
 }
 
-pub fn parse_bool_opt(val: Option<&String>) -> Option<bool> {
+pub(super) fn parse_bool_opt(val: Option<&String>) -> Option<bool> {
     match val?.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" => Some(true),
         "0" | "false" | "no" | "off" => Some(false),
@@ -351,7 +351,7 @@ pub fn parse_bool_opt(val: Option<&String>) -> Option<bool> {
     }
 }
 
-pub fn parse_ip_version(val: &str) -> IpVersion {
+pub(crate) fn parse_ip_version(val: &str) -> IpVersion {
     match val.trim().to_ascii_lowercase().as_str() {
         "v4" | "v4_only" | "ipv4" => IpVersion::V4Only,
         "v6" | "v6_only" | "ipv6" => IpVersion::V6Only,

@@ -423,8 +423,8 @@ impl NzbEngine {
                         cfg.direct_write,
                         cfg.article_cache_limit_bytes,
                         self.limiter.metrics.clone(),
-                    );
-                    assembler.set_fault(self.faults.current_storage_fault());
+                    )
+                    .with_fault_probe(self.faults.storage_fault_probe());
 
                     // Guard against edge-case migrated/resumed rows marked Verified without offset/len
                     let raw_segments = self.store.get_file_segments(&job.nzo_id, file.file_index)?;
@@ -466,9 +466,7 @@ impl NzbEngine {
                                     if cached.direct_write == cfg.direct_write
                                         && cached.cache_limit_bytes == cfg.article_cache_limit_bytes
                                     {
-                                        if let Some(mut cached_asm) = cached.assembler.take() {
-                                            cached_asm
-                                                .set_fault(self.faults.current_storage_fault());
+                                        if let Some(cached_asm) = cached.assembler.take() {
                                             assembler = cached_asm;
                                             restored_clean = true;
                                         }
@@ -572,7 +570,6 @@ impl NzbEngine {
                         };
                         if let Some(fail_out) = finalize_active_file(
                             &self.store,
-                            &self.faults,
                             &cfg,
                             &job.nzo_id,
                             &mut af,
@@ -971,7 +968,6 @@ impl NzbEngine {
                                     } else {
                                         if let Some(fail_out) = finalize_active_file(
                                             &self.store,
-                                            &self.faults,
                                             &cfg,
                                             &job.nzo_id,
                                             &mut af,
@@ -1190,7 +1186,6 @@ impl NzbEngine {
                                         }
                                     }
                                 }
-                                af.assembler.set_fault(self.faults.current_storage_fault());
                                 match af.assembler.write_segment(
                                     meta.seg_number,
                                     frame.offset,
@@ -1337,7 +1332,6 @@ impl NzbEngine {
                             } else {
                                 if let Some(fail_out) = finalize_active_file(
                                     &self.store,
-                                    &self.faults,
                                     &cfg,
                                     &job.nzo_id,
                                     &mut af,
@@ -1632,7 +1626,6 @@ impl NzbEngine {
             if let Some(mut af) = active_files.remove(&file_idx) {
                 if let Some(fail_out) = finalize_active_file(
                     &self.store,
-                    &self.faults,
                     &cfg,
                     &job.nzo_id,
                     &mut af,
@@ -1757,7 +1750,6 @@ fn drain_direct_unpack_ordered(
 #[allow(clippy::too_many_arguments)]
 fn finalize_active_file(
     store: &StateStore,
-    faults: &FaultInjector,
     cfg: &Config,
     nzo_id: &str,
     af: &mut ActiveFileState,
@@ -1779,7 +1771,6 @@ fn finalize_active_file(
         af.last_declared_crc32,
     )?;
 
-    af.assembler.set_fault(faults.current_storage_fault());
     match af.assembler.finalize() {
         Ok(_fin) => {
             store.update_job_file_meta(

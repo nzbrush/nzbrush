@@ -1,10 +1,12 @@
 mod formats;
 mod io_helpers;
+pub mod rar;
 mod rar_extract;
+pub mod rar_recovery;
 #[cfg(test)]
 mod tests;
 
-pub use crate::rar::{create_rar4_volumes_real, create_rar5_volumes};
+pub use rar::{create_rar4_volumes_real, create_rar5_volumes};
 pub use io_helpers::{
     detect_archive_format, resolve_password_candidates, safe_join_extract_path, ArchiveFormat,
     ExtractOptions, ExtractOutcome, ExtractReport, PasswordCandidate,

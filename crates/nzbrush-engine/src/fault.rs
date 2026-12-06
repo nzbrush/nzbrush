@@ -1,5 +1,6 @@
-use nzbrush_core::storage::StorageFault;
+use nzbrush_core::storage::{StorageFault, StorageFaultProbe};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
 
 /// Deterministic fault injection hooks for crash, disk-full, and publish-boundary testing.
 #[derive(Debug, Default)]
@@ -29,6 +30,11 @@ impl FaultInjector {
         } else {
             None
         }
+    }
+
+    pub fn storage_fault_probe(self: &Arc<Self>) -> StorageFaultProbe {
+        let faults = Arc::clone(self);
+        Arc::new(move || faults.current_storage_fault())
     }
 
     pub fn reset_all(&self) {
