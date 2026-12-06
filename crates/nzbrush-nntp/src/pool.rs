@@ -189,6 +189,9 @@ pub struct TemporaryProviderUnavailable {
     pub wave_id: u64,
     /// `true` when observed from an already-active backoff window without issuing a new probe.
     pub from_active_backoff: bool,
+    /// Provider's `success_epoch` snapshot captured before/at the moment this temporary failure
+    /// was classified, so the engine can detect any concurrent recovery that raced with deferral.
+    pub success_epoch_at_failure: u64,
 }
 
 /// Unified scheduling decision for a temporary provider failure (`ConnectionLimit` or
@@ -948,19 +951,28 @@ impl ProviderPool {
         &self,
         provider: &ProviderRuntime,
         cooldown: Duration,
+        scope: ProviderWaitScope,
     ) -> (u64, bool, u64) {
         let round = provider.limit_pause_rounds.fetch_add(1, Ordering::Relaxed) + 1;
         let wave_id = provider.limit_wave_id.fetch_add(1, Ordering::AcqRel) + 1;
         let base = *self.connection_limit_backoff_base.lock();
-        let step_base = if base >= Duration::from_secs(1) {
-            self.pause_secs_for_cooldown(cooldown)
+        let secs = if scope == ProviderWaitScope::JobOnly && round == 1 {
+            if base >= Duration::from_secs(1) {
+                base.as_secs().clamp(1, MAX_PROVIDER_LIMIT_PAUSE_SECS)
+            } else {
+                1
+            }
         } else {
-            1
+            let step_base = if base >= Duration::from_secs(1) {
+                self.pause_secs_for_cooldown(cooldown)
+            } else {
+                1
+            };
+            let shift = round.saturating_sub(1).min(6) as u32;
+            step_base
+                .saturating_mul(1u64 << shift)
+                .min(MAX_PROVIDER_LIMIT_PAUSE_SECS)
         };
-        let shift = round.saturating_sub(1).min(6) as u32;
-        let secs = step_base
-            .saturating_mul(1u64 << shift)
-            .min(MAX_PROVIDER_LIMIT_PAUSE_SECS);
         let manual = round > MAX_AUTO_RETRY_LIMIT_ROUNDS;
         let target_until = Instant::now() + Duration::from_secs(secs);
         provider.in_limit_backoff.store(true, Ordering::Release);
@@ -976,12 +988,19 @@ impl ProviderPool {
     /// Peek or compute the next escalated pause parameters for a named provider (used as
     /// fallback by engine error paths so pause duration is never hardcoded).
     pub fn next_escalated_pause_for_server_name(&self, server_name: &str) -> (u64, bool, u64) {
-        let guard = self.providers.lock();
-        if let Some(p) = guard.iter().find(|p| p.config.lock().name == server_name) {
+        let provider = self
+            .providers
+            .lock()
+            .iter()
+            .find(|p| p.config.lock().name == server_name)
+            .cloned();
+        if let Some(p) = provider {
             let cooldown = p
                 .remaining_backoff()
                 .unwrap_or_else(|| *self.connection_limit_backoff_base.lock());
-            return self.next_escalated_pause_for_provider(p, cooldown);
+            let is_required = p.config.lock().required;
+            let scope = self.wait_scope_for_provider(&p, is_required);
+            return self.next_escalated_pause_for_provider(&p, cooldown, scope);
         }
         let base = *self.connection_limit_backoff_base.lock();
         let secs = if base >= Duration::from_secs(1) {
@@ -1030,7 +1049,7 @@ impl ProviderPool {
     ) -> Option<TemporaryProviderUnavailable> {
         let now = Instant::now();
         let providers = self.providers.lock().clone();
-        let mut best: Option<(Duration, Arc<ProviderRuntime>, String, String)> = None;
+        let mut best: Option<(Duration, Arc<ProviderRuntime>, String, String, u64)> = None;
         for p in providers {
             let (name, enabled, retention_days, priority, optional) = {
                 let cfg = p.config.lock();
@@ -1059,22 +1078,25 @@ impl ProviderPool {
             if !p.in_limit_backoff.load(Ordering::Acquire) {
                 continue;
             }
+            let success_epoch_at_failure = p.success_epoch.load(Ordering::Acquire);
             let backoff_until = *p.backoff_until.lock();
             if let Some(until) = backoff_until {
                 if now < until {
                     let rem = until.saturating_duration_since(now);
-                    let reason = p
-                        .last_error
-                        .lock()
-                        .clone()
-                        .unwrap_or_else(|| "Provider temporarily backing off".to_string());
-                    if best.as_ref().is_none_or(|(d, _, _, _)| rem < *d) {
-                        best = Some((rem, p, name, reason));
+                    let rem_secs = (rem.as_secs() + u64::from(rem.subsec_nanos() > 0)).max(1);
+                    let reason = p.last_error.lock().clone().unwrap_or_else(|| {
+                        format!(
+                            "Provider '{}' waiting for retry window ({}s)",
+                            name, rem_secs
+                        )
+                    });
+                    if best.as_ref().is_none_or(|(d, _, _, _, _)| rem < *d) {
+                        best = Some((rem, p, name, reason, success_epoch_at_failure));
                     }
                 }
             }
         }
-        best.map(|(rem, p, server_name, reason)| {
+        best.map(|(rem, p, server_name, reason, success_epoch_at_failure)| {
             let round = p.limit_pause_rounds.load(Ordering::Relaxed);
             let wave_id = p.limit_wave_id.load(Ordering::Acquire);
             let is_required = p.config.lock().required;
@@ -1086,15 +1108,23 @@ impl ProviderPool {
                 rem_ceil.clamp(1, MAX_PROVIDER_LIMIT_PAUSE_SECS)
             } else {
                 let base = *self.connection_limit_backoff_base.lock();
-                let step_base = if base >= Duration::from_secs(1) {
-                    self.pause_secs_for_cooldown(rem)
+                if scope == ProviderWaitScope::JobOnly && round == 0 {
+                    if base >= Duration::from_secs(1) {
+                        base.as_secs().clamp(1, MAX_PROVIDER_LIMIT_PAUSE_SECS)
+                    } else {
+                        1
+                    }
                 } else {
-                    1
-                };
-                let shift = round.min(6) as u32;
-                step_base
-                    .saturating_mul(1u64 << shift)
-                    .min(MAX_PROVIDER_LIMIT_PAUSE_SECS)
+                    let step_base = if base >= Duration::from_secs(1) {
+                        self.pause_secs_for_cooldown(rem)
+                    } else {
+                        1
+                    };
+                    let shift = round.min(6) as u32;
+                    step_base
+                        .saturating_mul(1u64 << shift)
+                        .min(MAX_PROVIDER_LIMIT_PAUSE_SECS)
+                }
             };
             TemporaryProviderUnavailable {
                 server_name,
@@ -1105,6 +1135,7 @@ impl ProviderPool {
                 scope,
                 wave_id,
                 from_active_backoff: true,
+                success_epoch_at_failure,
             }
         })
     }
@@ -1653,6 +1684,8 @@ impl ProviderPool {
                                             break;
                                         }
                                         TemporaryProviderDecision::FailoverCarryingLimit { scope } => {
+                                            let success_epoch_at_failure =
+                                                provider.success_epoch.load(Ordering::Acquire);
                                             let cooldown =
                                                 self.apply_connection_limit_backoff(&provider, &e);
                                             let fail_tu = TemporaryProviderUnavailable {
@@ -1664,6 +1697,7 @@ impl ProviderPool {
                                                 scope,
                                                 wave_id: 0,
                                                 from_active_backoff: false,
+                                                success_epoch_at_failure,
                                             };
                                             for &idx in &pending_indices[cursor..] {
                                                 if limit_hit_by_slot[idx].is_none() {
@@ -1674,6 +1708,8 @@ impl ProviderPool {
                                             break;
                                         }
                                         TemporaryProviderDecision::WaitProvider { scope } => {
+                                            let success_epoch_at_failure =
+                                                provider.success_epoch.load(Ordering::Acquire);
                                             let cooldown =
                                                 self.apply_connection_limit_backoff(&provider, &e);
                                             if scope == ProviderWaitScope::GlobalQueue
@@ -1683,7 +1719,7 @@ impl ProviderPool {
                                             }
                                             let (secs, manual, wave_id) = self
                                                 .next_escalated_pause_for_provider(
-                                                    &provider, cooldown,
+                                                    &provider, cooldown, scope,
                                                 );
                                             let tu = TemporaryProviderUnavailable {
                                                 server_name: srv_name.clone(),
@@ -1693,6 +1729,7 @@ impl ProviderPool {
                                                 scope,
                                                 wave_id,
                                                 from_active_backoff: false,
+                                                success_epoch_at_failure,
                                             };
                                             for &idx in &pending_indices[cursor..] {
                                                 results[idx] = Some(Err(e.clone()));
@@ -1856,6 +1893,8 @@ impl ProviderPool {
                                         break;
                                     }
                                     TemporaryProviderDecision::FailoverCarryingLimit { scope } => {
+                                        let success_epoch_at_failure =
+                                            provider.success_epoch.load(Ordering::Acquire);
                                         let cooldown =
                                             self.apply_connection_limit_backoff(&provider, ferr);
                                         let fail_tu = TemporaryProviderUnavailable {
@@ -1867,6 +1906,7 @@ impl ProviderPool {
                                             scope,
                                             wave_id: 0,
                                             from_active_backoff: false,
+                                            success_epoch_at_failure,
                                         };
                                         for &idx in &pending_indices[cursor..] {
                                             if !matches!(results[idx], Some(Ok(_)))
@@ -1879,6 +1919,8 @@ impl ProviderPool {
                                         break;
                                     }
                                     TemporaryProviderDecision::WaitProvider { scope } => {
+                                        let success_epoch_at_failure =
+                                            provider.success_epoch.load(Ordering::Acquire);
                                         let cooldown =
                                             self.apply_connection_limit_backoff(&provider, ferr);
                                         if scope == ProviderWaitScope::JobOnly
@@ -1886,7 +1928,7 @@ impl ProviderPool {
                                         {
                                             let (secs, manual, wave_id) = self
                                                 .next_escalated_pause_for_provider(
-                                                    &provider, cooldown,
+                                                    &provider, cooldown, scope,
                                                 );
                                             let tu = TemporaryProviderUnavailable {
                                                 server_name: srv_name.clone(),
@@ -1896,6 +1938,7 @@ impl ProviderPool {
                                                 scope,
                                                 wave_id,
                                                 from_active_backoff: false,
+                                                success_epoch_at_failure,
                                             };
                                             for &idx in &pending_indices[cursor..] {
                                                 if !matches!(results[idx], Some(Ok(_)))
@@ -3806,6 +3849,7 @@ impl ProviderPool {
                     return true;
                 }
                 TemporaryProviderDecision::FailoverCarryingLimit { scope } => {
+                    let success_epoch_at_failure = provider.success_epoch.load(Ordering::Acquire);
                     let cooldown = self.apply_connection_limit_backoff(provider, &err);
                     let fail_tu = TemporaryProviderUnavailable {
                         server_name: srv_name.to_string(),
@@ -3815,6 +3859,7 @@ impl ProviderPool {
                         scope,
                         wave_id: 0,
                         from_active_backoff: false,
+                        success_epoch_at_failure,
                     };
                     st.alive_providers[p_idx] = false;
                     if st.group_limit_hit.is_none() {
@@ -3873,6 +3918,7 @@ impl ProviderPool {
                     return true;
                 }
                 TemporaryProviderDecision::WaitProvider { scope } => {
+                    let success_epoch_at_failure = provider.success_epoch.load(Ordering::Acquire);
                     let cooldown = self.apply_connection_limit_backoff(provider, &err);
                     let fail_tu = TemporaryProviderUnavailable {
                         server_name: srv_name.to_string(),
@@ -3882,6 +3928,7 @@ impl ProviderPool {
                         scope,
                         wave_id: 0,
                         from_active_backoff: false,
+                        success_epoch_at_failure,
                     };
                     // Last/only (or Required) provider hit temporary limit/auth outage:
                     // - For `JobOnly` backup waits, escalate immediately without blocking unrelated
@@ -3900,7 +3947,7 @@ impl ProviderPool {
                             || h.attempts_by_provider[p_idx] >= max_tries
                         {
                             let (secs, manual, wave_id) =
-                                self.next_escalated_pause_for_provider(provider, cooldown);
+                                self.next_escalated_pause_for_provider(provider, cooldown, scope);
                             let escalated_tu = TemporaryProviderUnavailable {
                                 server_name: srv_name.to_string(),
                                 reason: err.to_string(),
@@ -3909,6 +3956,7 @@ impl ProviderPool {
                                 scope,
                                 wave_id,
                                 from_active_backoff: false,
+                                success_epoch_at_failure,
                             };
                             if st.temporary_unavailable.is_none() {
                                 st.temporary_unavailable = Some(escalated_tu);
@@ -3994,34 +4042,12 @@ impl ProviderPool {
         }
 
         let is_auth_err = matches!(err, NntpError::AuthFailed(_));
-        let is_backup_prio = self.is_backup_priority_provider(provider);
-        let transient_sole_backup_tu = if is_auth_err
-            && is_backup_prio
-            && !is_optional
-            && g_idx == 0
-            && !st.has_other_alive_provider(p_idx)
-            && next_group.is_none()
-            && provider.auth_fail_rounds.load(Ordering::Relaxed) <= 1
-        {
-            let base = *self.connection_limit_backoff_base.lock();
-            Some(TemporaryProviderUnavailable {
-                server_name: srv_name.to_string(),
-                reason: err.to_string(),
-                retry_after_secs: self.pause_secs_for_cooldown(base),
-                manual_resume_required: false,
-                scope: ProviderWaitScope::GlobalQueue,
-                wave_id: 0,
-                from_active_backoff: false,
-            })
-        } else {
-            None
-        };
         let auth_hit = if is_auth_err {
             let warn_msg = format!("Provider '{}' authentication failed: {}", srv_name, err);
             if !st.provider_warnings.contains(&warn_msg) {
                 st.provider_warnings.push(warn_msg);
             }
-            if !is_optional && transient_sole_backup_tu.is_none() {
+            if !is_optional {
                 let af = ProviderAuthFailure {
                     server_name: srv_name.to_string(),
                     reason: err.to_string(),
@@ -4041,11 +4067,7 @@ impl ProviderPool {
         let mut attach_and_route = |st: &mut DynamicGroupState, mut item: DynamicQueuedItem| {
             item.done_providers[p_idx] = true;
             if is_auth_err {
-                if let Some(ref tu) = transient_sole_backup_tu {
-                    if !item.saw_healthy_430 && item.connection_limit_hit.is_none() {
-                        item.connection_limit_hit = Some(tu.clone());
-                    }
-                } else if let Some(ref af) = auth_hit {
+                if let Some(ref af) = auth_hit {
                     if (g_idx == 0 || !item.saw_healthy_430) && item.primary_auth_hit.is_none() {
                         item.primary_auth_hit = Some(af.clone());
                     }
@@ -4609,6 +4631,7 @@ impl ProviderPool {
                     return true;
                 }
                 TemporaryProviderDecision::FailoverCarryingLimit { scope } => {
+                    let success_epoch_at_failure = provider.success_epoch.load(Ordering::Acquire);
                     let cooldown = self.apply_connection_limit_backoff(provider, &err);
                     let fail_tu = TemporaryProviderUnavailable {
                         server_name: srv_name.to_string(),
@@ -4618,6 +4641,7 @@ impl ProviderPool {
                         scope,
                         wave_id: 0,
                         from_active_backoff: false,
+                        success_epoch_at_failure,
                     };
                     st.alive_providers[p_idx] = false;
                     if let Some(mut h) = head {
@@ -4641,6 +4665,7 @@ impl ProviderPool {
                     return true;
                 }
                 TemporaryProviderDecision::WaitProvider { scope } => {
+                    let success_epoch_at_failure = provider.success_epoch.load(Ordering::Acquire);
                     let cooldown = self.apply_connection_limit_backoff(provider, &err);
                     let fail_tu = TemporaryProviderUnavailable {
                         server_name: srv_name.to_string(),
@@ -4650,6 +4675,7 @@ impl ProviderPool {
                         scope,
                         wave_id: 0,
                         from_active_backoff: false,
+                        success_epoch_at_failure,
                     };
                     for mut item in collateral.into_iter().rev() {
                         item.attempts_by_provider[p_idx] =
@@ -4664,7 +4690,7 @@ impl ProviderPool {
                             || h.attempts_by_provider[p_idx] >= max_tries
                         {
                             let (secs, manual, wave_id) =
-                                self.next_escalated_pause_for_provider(provider, cooldown);
+                                self.next_escalated_pause_for_provider(provider, cooldown, scope);
                             let escalated_tu = TemporaryProviderUnavailable {
                                 server_name: srv_name.to_string(),
                                 reason: err.to_string(),
@@ -4673,6 +4699,7 @@ impl ProviderPool {
                                 scope,
                                 wave_id,
                                 from_active_backoff: false,
+                                success_epoch_at_failure,
                             };
                             if st.temporary_unavailable.is_none() {
                                 st.temporary_unavailable = Some(escalated_tu);

@@ -1208,10 +1208,534 @@ async fn test_healthy_job_b_completes_promptly_behind_degraded_backup_jobs_with_
         degraded_fx[0].job_b_sha
     );
     assert!(
-        elapsed < Duration::from_secs(2),
+        elapsed < Duration::from_secs(1),
         "Job B behind 3 degraded backup jobs must not stall on in-stream retries, took {:?}",
         elapsed
     );
+
+    primary.shutdown();
+    backup.shutdown();
+}
+
+/// Under production-default backoff (`2s` base), a single one-shot `481` on a non-optional backup
+/// yields immediately so healthy primary Job B completes in `< 1s`, while wave 1 uses the `2s`
+/// backoff base so Job A recovers automatically and completes in `< 5s` with `global_paused == false`.
+#[tokio::test]
+async fn test_default_backoff_oneshot_481_completes_job_b_subsecond_and_recovers_job_a_within_5s() {
+    let tmp = TempDir::new().unwrap();
+    let now_ts = Timestamp::now().as_second();
+    let fx = build_dual_job_fixtures("default_wave1_481", now_ts - 3600, now_ts - 3600);
+    let missing_mid = fx.job_a_mids[1].clone();
+
+    let primary_state = Arc::new(MockNntpState::default());
+    primary_state.insert_articles(fx.job_a_articles.clone());
+    primary_state.insert_articles(fx.job_b_articles.clone());
+    primary_state.articles.lock().remove(&missing_mid);
+    let primary = MockNntpServer::start_plain(primary_state.clone()).await;
+
+    let backup_state = Arc::new(MockNntpState::default());
+    backup_state.insert_articles(fx.job_a_articles.clone());
+    backup_state
+        .auth_error_queue
+        .lock()
+        .push_back(ERR_481_TEMP_AUTH.to_string());
+    let backup = MockNntpServer::start_plain(backup_state.clone()).await;
+
+    let mut cfg = Config::with_base_dir(tmp.path().join("default_wave1_481"));
+    cfg.max_art_tries = 2;
+    let srv_p = local_srv("primary", primary.addr.port(), 2, 0);
+    let mut srv_b = local_srv("backup_oneshot", backup.addr.port(), 1, 1);
+    srv_b.username = "u2".into();
+    srv_b.password = "p2".into();
+    cfg.servers = vec![srv_p, srv_b];
+
+    // Intentionally keep production default backoff (2s base, no fast test override).
+    let engine = NzbEngine::new(cfg).unwrap();
+
+    let id_a = engine
+        .add_nzb_bytes(
+            "job_a.nzb",
+            fx.job_a_nzb.as_bytes(),
+            AddJobOptions {
+                name: Some("JobA_DefaultWave1".into()),
+                pp: Some(PostProcessLevel::Delete),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .nzo_ids
+        .remove(0);
+    let id_b = engine
+        .add_nzb_bytes(
+            "job_b.nzb",
+            fx.job_b_nzb.as_bytes(),
+            AddJobOptions {
+                name: Some("JobB_DefaultWave1".into()),
+                pp: Some(PostProcessLevel::Delete),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .nzo_ids
+        .remove(0);
+
+    let t0 = std::time::Instant::now();
+    engine.run_until_idle().await.unwrap();
+    let elapsed_b = t0.elapsed();
+
+    assert!(!engine.is_global_paused());
+    let jb = engine.store.get_job(&id_b).unwrap().unwrap();
+    assert_eq!(jb.status, JobStatus::Completed);
+    assert_eq!(
+        sha256_hex(&read_single_bin(&jb.final_dir.unwrap(), "beta.bin")),
+        fx.job_b_sha
+    );
+    assert!(
+        elapsed_b < Duration::from_secs(1),
+        "Job B must complete in < 1s behind degraded Job A, took {:?}",
+        elapsed_b
+    );
+
+    let ja_mid = engine.store.get_job(&id_a).unwrap().unwrap();
+    assert_eq!(ja_mid.status, JobStatus::Queued);
+    assert!(engine.is_job_provider_deferred(&id_a));
+
+    // Wait naturally for wave 1 (2s default backoff) to expire without forcing expiry.
+    let mut expired = false;
+    while t0.elapsed() < Duration::from_secs(5) {
+        if engine.check_timed_pause_expiry() {
+            expired = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(expired, "wave 1 deferral must expire within 5s under default 2s backoff");
+
+    engine.run_until_idle().await.unwrap();
+    let elapsed_a = t0.elapsed();
+
+    assert!(!engine.is_global_paused());
+    let ja_done = engine.store.get_job(&id_a).unwrap().unwrap();
+    assert_eq!(ja_done.status, JobStatus::Completed);
+    assert_eq!(
+        sha256_hex(&read_single_bin(&ja_done.final_dir.unwrap(), "alpha.bin")),
+        fx.job_a_sha
+    );
+    assert!(
+        elapsed_a < Duration::from_secs(5),
+        "Job A must recover and complete in < 5s under default 2s wave-1 backoff, took {:?}",
+        elapsed_a
+    );
+
+    primary.shutdown();
+    backup.shutdown();
+}
+
+/// M17: Natural wave-boundary recovery wakeup without calling `resume_job`:
+/// multiple queued jobs sharing a degraded backup run through several waves of `481`, then once
+/// the backup fault clears and provider waits expire once, a single `run_until_idle()` wakes and
+/// completes all jobs with exact SHA-256, `global_paused == false`, and bounded backup sessions.
+#[tokio::test]
+async fn test_natural_wave_recovery_wakes_all_deferred_jobs_without_manual_resume() {
+    let tmp = TempDir::new().unwrap();
+    let now_ts = Timestamp::now().as_second();
+
+    let primary_state = Arc::new(MockNntpState::default());
+    let backup_state = Arc::new(MockNntpState::default());
+    *backup_state.auth_error_always.lock() = Some(ERR_481_TEMP_AUTH.to_string());
+
+    let job_count = 5usize;
+    let mut job_specs = Vec::with_capacity(job_count);
+    for i in 0..job_count {
+        let fx = build_dual_job_fixtures(&format!("m17-{i}"), now_ts - 3600, now_ts - 3600);
+        let missing_mid = fx.job_a_mids[1].clone();
+        for (mid, body) in &fx.job_a_articles {
+            if mid != &missing_mid {
+                primary_state.articles.lock().insert(mid.clone(), body.clone());
+            }
+            backup_state.articles.lock().insert(mid.clone(), body.clone());
+        }
+        job_specs.push(fx);
+    }
+
+    let primary = MockNntpServer::start_plain(primary_state.clone()).await;
+    let backup = MockNntpServer::start_plain(backup_state.clone()).await;
+
+    let mut cfg = Config::with_base_dir(tmp.path().join("m17_natural_recovery"));
+    cfg.max_art_tries = 2;
+    let srv_p = local_srv("primary", primary.addr.port(), 2, 0);
+    let mut srv_b = local_srv("backup_m17", backup.addr.port(), 2, 1);
+    srv_b.username = "u2".into();
+    srv_b.password = "p2".into();
+    cfg.servers = vec![srv_p, srv_b];
+
+    let engine = NzbEngine::new(cfg).unwrap();
+    engine
+        .pool
+        .set_connection_limit_backoff_base(Duration::from_millis(20));
+
+    let mut ids = Vec::with_capacity(job_count);
+    for (i, fx) in job_specs.iter().enumerate() {
+        let id = engine
+            .add_nzb_bytes(
+                &format!("m17_{i}.nzb"),
+                fx.job_a_nzb.as_bytes(),
+                AddJobOptions {
+                    name: Some(format!("M17Job_{i}")),
+                    pp: Some(PostProcessLevel::Delete),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .nzo_ids
+            .remove(0);
+        ids.push(id);
+    }
+
+    // Run 3 waves of 481 via the normal auto-retry expiry path.
+    for wave in 1..=3usize {
+        engine.run_until_idle().await.unwrap();
+        assert!(!engine.is_global_paused(), "wave {wave}: must not pause globally");
+        for id in &ids {
+            let j = engine.store.get_job(id).unwrap().unwrap();
+            assert_eq!(j.status, JobStatus::Queued, "wave {wave}: job {id} must stay Queued");
+            assert!(engine.is_job_provider_deferred(id));
+        }
+        if wave < 3 {
+            assert!(engine.expire_provider_waits_for_auto_retry());
+        }
+    }
+
+    let sessions_during_outage = backup_state.sessions_opened.load(Ordering::SeqCst);
+    assert!(
+        sessions_during_outage <= 8,
+        "backup probes across 3 waves for {job_count} jobs must stay bounded, got {sessions_during_outage}"
+    );
+
+    // Clear the backup fault WITHOUT calling resume_job, expire provider waits once, and run
+    // `run_until_idle()` once: all deferred jobs must wake and complete in that single pass.
+    *backup_state.auth_error_always.lock() = None;
+    assert!(engine.expire_provider_waits_for_auto_retry());
+    engine.run_until_idle().await.unwrap();
+
+    assert!(!engine.is_global_paused());
+    assert_eq!(engine.deferred_job_count(), 0);
+    for (idx, id) in ids.iter().enumerate() {
+        let j = engine.store.get_job(id).unwrap().unwrap();
+        assert_eq!(
+            j.status,
+            JobStatus::Completed,
+            "job {idx} ({id}) must complete in a single run_until_idle after natural wave recovery"
+        );
+        assert!(j.fail_message.is_empty());
+        assert_eq!(
+            sha256_hex(&read_single_bin(&j.final_dir.unwrap(), "alpha.bin")),
+            job_specs[idx].job_a_sha
+        );
+    }
+
+    let total_sessions = backup_state.sessions_opened.load(Ordering::SeqCst);
+    assert!(
+        total_sessions <= 12,
+        "total backup sessions across outage + recovery must stay bounded, got {total_sessions}"
+    );
+
+    primary.shutdown();
+    backup.shutdown();
+}
+
+/// M18: Late-arriving job receives its own independent 8-wave retry budget while sharing
+/// exactly 1 synchronized backup probe per wave with earlier jobs.
+#[tokio::test]
+async fn test_late_arriving_job_gets_independent_8_wave_budget_with_single_probe_per_wave() {
+    let tmp = TempDir::new().unwrap();
+    let now_ts = Timestamp::now().as_second();
+
+    let primary_state = Arc::new(MockNntpState::default());
+    let backup_state = Arc::new(MockNntpState::default());
+    *backup_state.auth_error_always.lock() = Some(ERR_481_TEMP_AUTH.to_string());
+
+    let mut early_specs = Vec::new();
+    for i in 0..3usize {
+        let fx = build_dual_job_fixtures(&format!("m18-early-{i}"), now_ts - 3600, now_ts - 3600);
+        for (mid, body) in &fx.job_a_articles {
+            backup_state.articles.lock().insert(mid.clone(), body.clone());
+        }
+        early_specs.push(fx);
+    }
+    let late_fx = build_dual_job_fixtures("m18-late", now_ts - 3600, now_ts - 3600);
+    for (mid, body) in &late_fx.job_a_articles {
+        backup_state.articles.lock().insert(mid.clone(), body.clone());
+    }
+
+    let primary = MockNntpServer::start_plain(primary_state.clone()).await;
+    let backup = MockNntpServer::start_plain(backup_state.clone()).await;
+
+    let mut cfg = Config::with_base_dir(tmp.path().join("m18_independent_budget"));
+    cfg.max_art_tries = 1;
+    let srv_p = local_srv("primary", primary.addr.port(), 2, 0);
+    let mut srv_b = local_srv("backup_m18", backup.addr.port(), 1, 1);
+    srv_b.username = "u2".into();
+    srv_b.password = "p2".into();
+    cfg.servers = vec![srv_p, srv_b];
+
+    let engine = NzbEngine::new(cfg).unwrap();
+    engine
+        .pool
+        .set_connection_limit_backoff_base(Duration::from_millis(20));
+
+    let mut early_ids = Vec::new();
+    for (i, fx) in early_specs.iter().enumerate() {
+        let id = engine
+            .add_nzb_bytes(
+                &format!("early_{i}.nzb"),
+                fx.job_a_nzb.as_bytes(),
+                AddJobOptions {
+                    name: Some(format!("M18Early_{i}")),
+                    pp: Some(PostProcessLevel::Delete),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .nzo_ids
+            .remove(0);
+        early_ids.push(id);
+    }
+
+    let mut late_id: Option<String> = None;
+    for wave in 1..=13usize {
+        if wave == 5 {
+            let id = engine
+                .add_nzb_bytes(
+                    "late.nzb",
+                    late_fx.job_a_nzb.as_bytes(),
+                    AddJobOptions {
+                        name: Some("M18Late".into()),
+                        pp: Some(PostProcessLevel::Delete),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap()
+                .nzo_ids
+                .remove(0);
+            late_id = Some(id);
+        }
+
+        let sessions_before = backup_state.sessions_opened.load(Ordering::SeqCst);
+        engine.run_until_idle().await.unwrap();
+        let sessions_after = backup_state.sessions_opened.load(Ordering::SeqCst);
+
+        assert!(
+            !engine.is_global_paused(),
+            "wave {wave}: JobOnly backup outage must never pause global queue"
+        );
+        assert_eq!(
+            sessions_after - sessions_before,
+            1,
+            "wave {wave}: expected exactly 1 backup probe per wave"
+        );
+
+        if wave < 9 {
+            for id in &early_ids {
+                let j = engine.store.get_job(id).unwrap().unwrap();
+                assert_eq!(j.status, JobStatus::Queued, "wave {wave}: early job {id} must stay Queued");
+                assert!(engine.is_job_provider_deferred(id));
+            }
+        } else if wave == 9 {
+            for id in &early_ids {
+                let j = engine.store.get_job(id).unwrap().unwrap();
+                assert_eq!(j.status, JobStatus::Failed, "wave 9: early job {id} must exhaust 8-wave budget");
+                assert!(
+                    j.fail_message
+                        .contains("temporarily unavailable after repeated retries"),
+                    "wave 9: unexpected failure message for {id}: {:?}",
+                    j.fail_message
+                );
+            }
+        }
+
+        if let Some(ref lid) = late_id {
+            let jl = engine.store.get_job(lid).unwrap().unwrap();
+            if wave < 13 {
+                assert_eq!(
+                    jl.status,
+                    JobStatus::Queued,
+                    "wave {wave}: late job must remain Queued until its own 8-wave budget exhausts on wave 13"
+                );
+                assert!(
+                    engine.is_job_provider_deferred(lid),
+                    "wave {wave}: late job must remain deferred"
+                );
+            } else {
+                assert_eq!(jl.status, JobStatus::Failed, "wave 13: late job must fail on wave 13");
+                assert!(
+                    jl.fail_message
+                        .contains("temporarily unavailable after repeated retries"),
+                    "wave 13: unexpected failure message for late job: {:?}",
+                    jl.fail_message
+                );
+            }
+        }
+
+        if wave < 13 {
+            assert!(engine.expire_provider_waits_for_auto_retry());
+        }
+    }
+
+    primary.shutdown();
+    backup.shutdown();
+}
+
+/// M19: Flapping backup where unrelated peer jobs succeed (advancing the provider's success epoch)
+/// while the target job still receives `481` and makes zero segment progress must NOT refill the
+/// target job's 8-wave retry budget; the target job still fails on wave 9.
+#[tokio::test]
+async fn test_flapping_backup_without_job_progress_still_exhausts_8_wave_budget() {
+    let tmp = TempDir::new().unwrap();
+    let now_ts = Timestamp::now().as_second();
+
+    let target_fx = build_dual_job_fixtures("m19-target", now_ts - 3600, now_ts - 3600);
+    let target_missing = target_fx.job_a_mids[1].clone();
+
+    let primary_state = Arc::new(MockNntpState::default());
+    for (mid, body) in &target_fx.job_a_articles {
+        if mid != &target_missing {
+            primary_state.articles.lock().insert(mid.clone(), body.clone());
+        }
+    }
+    let primary = MockNntpServer::start_plain(primary_state.clone()).await;
+
+    let backup_state = Arc::new(MockNntpState::default());
+    backup_state.insert_articles(target_fx.job_a_articles.clone());
+    *backup_state.auth_error_always.lock() = Some(ERR_481_TEMP_AUTH.to_string());
+    let backup = MockNntpServer::start_plain(backup_state.clone()).await;
+
+    let mut cfg = Config::with_base_dir(tmp.path().join("m19_flapping_budget"));
+    cfg.max_art_tries = 1;
+    let srv_p = local_srv("primary", primary.addr.port(), 2, 0);
+    let mut srv_b = local_srv("backup_flap", backup.addr.port(), 1, 1);
+    srv_b.username = "u2".into();
+    srv_b.password = "p2".into();
+    cfg.servers = vec![srv_p, srv_b];
+
+    let engine = NzbEngine::new(cfg).unwrap();
+    engine
+        .pool
+        .set_connection_limit_backoff_base(Duration::from_millis(20));
+
+    let target_id = engine
+        .add_nzb_bytes(
+            "target.nzb",
+            target_fx.job_a_nzb.as_bytes(),
+            AddJobOptions {
+                name: Some("M19Target".into()),
+                pp: Some(PostProcessLevel::Delete),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .nzo_ids
+        .remove(0);
+
+    // Wave 1: target job hits 481 on backup and defers.
+    engine.run_until_idle().await.unwrap();
+    assert!(!engine.is_global_paused());
+    assert_eq!(engine.store.get_job(&target_id).unwrap().unwrap().status, JobStatus::Queued);
+    assert!(engine.is_job_provider_deferred(&target_id));
+
+    for wave in 2..=9usize {
+        if wave % 2 == 0 {
+            // Simulate a brief flap where an unrelated peer job succeeds on backup_flap,
+            // advancing provider_success_epoch and waking the deferred target job, before
+            // backup_flap returns to 481 for the target job's next attempt.
+            let peer_bytes = make_deterministic_bytes(4 * 1024, 0xF00D_0000 + wave as u64);
+            let peer_files: Vec<(&str, &[u8])> = vec![("peer.bin", peer_bytes.as_slice())];
+            let (peer_nzb, peer_articles) = build_nzb_for_files(
+                &format!("m19-peer-{wave}"),
+                &peer_files,
+                16 * 1024,
+                NzbMeta::default(),
+                "alt.binaries.test",
+                now_ts - 3600,
+            );
+            backup_state.insert_articles(peer_articles);
+
+            let epoch_before = engine.pool.provider_success_epoch("backup_flap");
+            let bodies_before = backup_state.bodies_completed.load(Ordering::SeqCst);
+            *backup_state.auth_error_always.lock() = None;
+            engine.pool.clear_provider_backoff_for_server("backup_flap");
+
+            engine
+                .add_nzb_bytes(
+                    &format!("peer_{wave}.nzb"),
+                    peer_nzb.as_bytes(),
+                    AddJobOptions {
+                        name: Some(format!("M19Peer_{wave}")),
+                        pp: Some(PostProcessLevel::Delete),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            engine.download_next_job().await.unwrap();
+
+            assert!(
+                backup_state.bodies_completed.load(Ordering::SeqCst) > bodies_before,
+                "wave {wave}: peer job must fetch from backup_flap to simulate flap recovery"
+            );
+            assert!(
+                engine.pool.provider_success_epoch("backup_flap") > epoch_before,
+                "wave {wave}: peer success must advance provider_success_epoch"
+            );
+
+            engine.pool.disconnect_idle().await;
+            *backup_state.auth_error_always.lock() = Some(ERR_481_TEMP_AUTH.to_string());
+            assert!(
+                !engine.is_job_provider_deferred(&target_id),
+                "wave {wave}: peer success on backup_flap must wake deferred target job"
+            );
+        } else {
+            assert!(engine.expire_provider_waits_for_auto_retry());
+        }
+
+        engine.run_until_idle().await.unwrap();
+        assert!(!engine.is_global_paused(), "wave {wave}: must never pause globally");
+
+        let jt = engine.store.get_job(&target_id).unwrap().unwrap();
+        if wave < 9 {
+            assert_eq!(
+                jt.status,
+                JobStatus::Queued,
+                "wave {wave}: target job must stay Queued within its 8-wave budget"
+            );
+            assert!(engine.is_job_provider_deferred(&target_id));
+            let segs = engine.store.get_file_segments(&target_id, 0).unwrap();
+            assert_eq!(
+                segs[1].state,
+                SegmentState::Pending,
+                "wave {wave}: target job must have zero progress on missing segment"
+            );
+        } else {
+            assert_eq!(
+                jt.status,
+                JobStatus::Failed,
+                "wave 9: flapping backup with zero job progress must not refill retry budget"
+            );
+            assert!(
+                jt.fail_message
+                    .contains("temporarily unavailable after repeated retries"),
+                "wave 9: unexpected failure message: {:?}",
+                jt.fail_message
+            );
+            assert!(!jt.fail_message.contains("Not on your server(s)"));
+        }
+    }
 
     primary.shutdown();
     backup.shutdown();

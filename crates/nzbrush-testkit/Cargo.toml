@@ -29,7 +29,7 @@ zip.workspace = true
 [dev-dependencies]
 jiff.workspace = true
 nzbrush-api.workspace = true
-nzbrush-engine.workspace = true
+nzbrush-engine = { workspace = true, features = ["test-support"] }
 proptest.workspace = true
 reqwest.workspace = true
 rusqlite.workspace = true

@@ -1880,11 +1880,11 @@ async fn test_multi_connection_backup_concurrent_auth_glitch_recovers_on_next_jo
 }
 
 /// Verifies that when a higher-priority primary server is excluded by retention and a lower-priority
-/// backup server becomes the sole available provider for an older post, a single transient auth
-/// glitch on that backup enters a short timed recoverable pause rather than freezing the queue
-/// indefinitely, and completes automatically once the timer expires.
+/// backup server becomes the sole eligible provider for an older post, a permanent authentication
+/// failure (`502 Authentication failed`) on that backup enters manual global pause matching primary
+/// permanent auth failure rather than timed auto-retry.
 #[tokio::test]
-async fn test_retention_promoted_backup_transient_auth_recovers_automatically() {
+async fn test_retention_promoted_backup_permanent_auth_enters_manual_global_pause() {
     let tmp = TempDir::new().unwrap();
     let fix = build_three_part_fixture();
 
@@ -1899,7 +1899,7 @@ async fn test_retention_promoted_backup_transient_auth_recovers_automatically() 
         .push_back("502 Authentication failed".to_string());
     let backup = MockNntpServer::start_plain(backup_state.clone()).await;
 
-    let mut cfg = Config::with_base_dir(tmp.path().join("retention_promoted_backup"));
+    let mut cfg = Config::with_base_dir(tmp.path().join("retention_promoted_backup_perm_auth"));
     let mut srv_primary = local_srv("primary_short_ret", primary.addr.port(), 2, 0);
     srv_primary.retention_days = 30; // Excludes 2023 fixture post
     let mut srv_backup = local_srv("backup_long_ret", backup.addr.port(), 1, 1);
@@ -1911,6 +1911,78 @@ async fn test_retention_promoted_backup_transient_auth_recovers_automatically() 
     engine
         .pool
         .set_connection_limit_backoff_base(Duration::from_millis(15));
+
+    let add = engine
+        .add_nzb_bytes(
+            "old-post.nzb",
+            fix.nzb_xml.as_bytes(),
+            AddJobOptions {
+                name: Some("old_post_perm_auth".into()),
+                pp: Some(PostProcessLevel::Delete),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let nzo_id = add.nzo_ids[0].clone();
+
+    engine.download_next_job().await.unwrap();
+
+    let diag = engine.diagnostics();
+    assert!(
+        diag.global_paused,
+        "permanent auth failure on retention-promoted sole backup must enter global pause"
+    );
+    assert_eq!(
+        diag.pause_remaining_secs, 0,
+        "permanent auth failure on retention-promoted sole backup must require manual resume (pause_remaining_secs == 0)"
+    );
+    let reason = diag.last_pause_reason.as_deref().unwrap_or("");
+    assert!(
+        reason.starts_with("Provider 'backup_long_ret' authentication failed"),
+        "unexpected pause reason: {reason:?}"
+    );
+    let job = engine.store.get_job(&nzo_id).unwrap().unwrap();
+    assert_eq!(job.status, JobStatus::Queued);
+    let segs = engine.store.get_file_segments(&nzo_id, 0).unwrap();
+    assert!(segs.iter().all(|s| s.state == SegmentState::Pending));
+
+    primary.shutdown();
+    backup.shutdown();
+}
+
+/// Verifies that when a higher-priority primary server is excluded by retention and a lower-priority
+/// backup server becomes the sole eligible provider for an older post, a temporary authentication
+/// error (`481 Authentication temporarily unavailable, try again later`) enters timed auto-retry
+/// and recovers automatically to `Completed` with matching SHA-256 once the timer expires.
+#[tokio::test]
+async fn test_retention_promoted_backup_transient_auth_recovers_automatically() {
+    let tmp = TempDir::new().unwrap();
+    let fix = build_three_part_fixture();
+
+    let primary_state = Arc::new(MockNntpState::default());
+    let primary = MockNntpServer::start_plain(primary_state.clone()).await;
+
+    let backup_state = Arc::new(MockNntpState::default());
+    backup_state.insert_articles(fix.articles.clone());
+    backup_state
+        .auth_error_queue
+        .lock()
+        .push_back("481 Authentication temporarily unavailable, try again later".to_string());
+    let backup = MockNntpServer::start_plain(backup_state.clone()).await;
+
+    let mut cfg = Config::with_base_dir(tmp.path().join("retention_promoted_backup"));
+    let mut srv_primary = local_srv("primary_short_ret", primary.addr.port(), 2, 0);
+    srv_primary.retention_days = 30; // Excludes 2023 fixture post
+    let mut srv_backup = local_srv("backup_long_ret", backup.addr.port(), 1, 1);
+    srv_backup.username = "bob".into();
+    srv_backup.password = "secret".into();
+    cfg.servers = vec![srv_primary, srv_backup];
+
+    let engine = NzbEngine::new(cfg).unwrap();
+    engine
+        .pool
+        .set_connection_limit_backoff_base(Duration::from_millis(250));
 
     let add = engine
         .add_nzb_bytes(
@@ -1929,10 +2001,13 @@ async fn test_retention_promoted_backup_transient_auth_recovers_automatically() 
     engine.download_next_job().await.unwrap();
 
     let diag = engine.diagnostics();
-    assert!(diag.global_paused);
     assert!(
-        diag.pause_remaining_secs >= 1,
-        "retention-promoted backup's first transient auth glitch must enter timed recoverable pause, not indefinite manual pause"
+        !diag.global_paused,
+        "temporary 481 on retention-promoted backup must use JobOnly timed auto-retry while primary is healthy"
+    );
+    assert!(
+        engine.is_job_provider_deferred(&nzo_id),
+        "old post must be deferred for timed auto-retry on backup_long_ret"
     );
     let job = engine.store.get_job(&nzo_id).unwrap().unwrap();
     assert_eq!(job.status, JobStatus::Queued);

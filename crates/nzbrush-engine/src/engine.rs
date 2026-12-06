@@ -396,9 +396,11 @@ pub struct NzbEngine {
     /// Per-job provider-wait deferrals (`ProviderWaitScope::JobOnly`) so a job waiting on a
     /// temporarily unavailable backup provider does not pause unrelated jobs on healthy primaries.
     deferred_jobs: Mutex<HashMap<String, DeferredJobWait>>,
-    /// Per-job retry wave counter `(rounds, last_wave_id)` for `ProviderWaitScope::JobOnly` so
-    /// multiple jobs sharing one degraded backup provider never dilute each other's retry budget.
-    deferred_job_rounds: Mutex<HashMap<String, (usize, u64)>>,
+    /// Per-job retry wave counter `(rounds, last_wave_id, pending_at_defer)` for
+    /// `ProviderWaitScope::JobOnly` so multiple jobs sharing one degraded backup provider
+    /// never dilute each other's retry budget and recovery wakes do not refill budget unless
+    /// the job completed at least one segment.
+    deferred_job_rounds: Mutex<HashMap<String, (usize, u64, usize)>>,
     /// Runtime log level (0=Error/Warn, 1=Info, 2=Debug)
     log_level: AtomicU8,
     recent_logs: Mutex<VecDeque<RuntimeLogEntry>>,
@@ -1484,30 +1486,36 @@ impl NzbEngine {
     /// Immediately wake any deferred jobs whose waited-on provider has since succeeded on a
     /// connection or article fetch (`provider_success_epoch` advanced).
     fn wake_deferred_jobs_for_recovered_providers(&self) -> bool {
-        let woken_ids: Vec<String> = {
+        let woke_any = {
             let mut deferred = self.deferred_jobs.lock();
-            let mut woken = Vec::new();
-            deferred.retain(|nzo_id, wait| {
-                if self.pool.provider_success_epoch(&wait.server_name) > wait.server_success_epoch {
-                    woken.push(nzo_id.clone());
-                    false
-                } else {
-                    true
-                }
+            let before = deferred.len();
+            deferred.retain(|_, wait| {
+                self.pool.provider_success_epoch(&wait.server_name) <= wait.server_success_epoch
             });
-            woken
+            deferred.len() < before
         };
-        if !woken_ids.is_empty() {
-            let mut rounds = self.deferred_job_rounds.lock();
-            for id in &woken_ids {
-                rounds.remove(id);
-            }
-            drop(rounds);
+        if woke_any {
             self.notify_queue();
             true
         } else {
             false
         }
+    }
+
+    fn count_pending_segments_for_job(&self, nzo_id: &str) -> usize {
+        let Ok(files) = self.store.get_job_files(nzo_id) else {
+            return 0;
+        };
+        let mut pending = 0usize;
+        for f in files.iter().filter(|f| !f.deleted) {
+            if let Ok(segs) = self.store.get_file_segments(nzo_id, f.file_index) {
+                pending += segs
+                    .iter()
+                    .filter(|s| s.state == SegmentState::Pending)
+                    .count();
+            }
+        }
+        pending
     }
 
     /// Returns `true` if `nzo_id` is currently waiting on a per-job provider backoff deferral.
@@ -1531,9 +1539,10 @@ impl NzbEngine {
             .count()
     }
 
-    /// Force all active per-job provider-wait deferrals to expire immediately through the
-    /// normal auto-retry path (used by tests to verify multi-wave bounded exhaustion without
-    /// waiting minutes of wall-clock time).
+    /// Test-only helper that forces all active per-job provider-wait deferrals to expire
+    /// immediately through the normal auto-retry path (not for production callers).
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
     pub fn expire_provider_waits_for_auto_retry(&self) -> bool {
         let now = Instant::now();
         {
@@ -1557,14 +1566,29 @@ impl NzbEngine {
     ) -> Result<bool> {
         let retry_secs = tu.retry_after_secs.max(1);
         if tu.scope == ProviderWaitScope::JobOnly {
+            let current_pending = self.count_pending_segments_for_job(&job.nzo_id);
             let job_rounds = {
                 let mut map = self.deferred_job_rounds.lock();
-                let entry = map.entry(job.nzo_id.clone()).or_insert((0, 0));
-                if tu.wave_id == 0 || entry.1 != tu.wave_id {
-                    entry.0 += 1;
-                    entry.1 = tu.wave_id;
+                match map.get_mut(&job.nzo_id) {
+                    Some(entry) => {
+                        if current_pending < entry.2 {
+                            entry.0 = 1;
+                            entry.1 = tu.wave_id;
+                            entry.2 = current_pending;
+                        } else {
+                            if tu.wave_id == 0 || entry.1 != tu.wave_id {
+                                entry.0 += 1;
+                                entry.1 = tu.wave_id;
+                            }
+                            entry.2 = current_pending.min(entry.2);
+                        }
+                        entry.0
+                    }
+                    None => {
+                        map.insert(job.nzo_id.clone(), (1, tu.wave_id, current_pending));
+                        1
+                    }
                 }
-                entry.0
             };
             if job_rounds > ProviderPool::MAX_AUTO_RETRY_ROUNDS {
                 self.deferred_jobs.lock().remove(&job.nzo_id);
@@ -1597,15 +1621,19 @@ impl NzbEngine {
                 .pool
                 .provider_backoff_until(&tu.server_name)
                 .unwrap_or_else(|| Instant::now() + Duration::from_secs(retry_secs));
-            let server_success_epoch = self.pool.provider_success_epoch(&tu.server_name);
+            let server_name = tu.server_name;
+            let server_success_epoch = tu.success_epoch_at_failure;
             self.deferred_jobs.lock().insert(
                 job.nzo_id.clone(),
                 DeferredJobWait {
-                    server_name: tu.server_name,
+                    server_name: server_name.clone(),
                     until,
                     server_success_epoch,
                 },
             );
+            if self.pool.provider_success_epoch(&server_name) > server_success_epoch {
+                self.deferred_jobs.lock().remove(&job.nzo_id);
+            }
             self.notify_queue();
             return Ok(false);
         }
@@ -6098,6 +6126,8 @@ impl NzbEngine {
                                 let (retry_after_secs, manual_resume_required, wave_id) =
                                     self.pool.next_escalated_pause_for_server_name(&srv);
                                 let scope = self.pool.wait_scope_for_server_name(&srv);
+                                let success_epoch_at_failure =
+                                    self.pool.provider_success_epoch(&srv);
                                 control.request_stop_sending();
                                 early_outcome = Some(
                                     DownloadPhaseOutcome::PausedByTemporaryProviderLimit(
@@ -6109,6 +6139,7 @@ impl NzbEngine {
                                             scope,
                                             wave_id,
                                             from_active_backoff: false,
+                                            success_epoch_at_failure,
                                         },
                                     ),
                                 );
@@ -7183,6 +7214,8 @@ impl<'a> Par2VolumeFetcher for EnginePar2Fetcher<'a> {
                         let (retry_after_secs, manual_resume_required, wave_id) =
                             self.engine.pool.next_escalated_pause_for_server_name(&srv);
                         let scope = self.engine.pool.wait_scope_for_server_name(&srv);
+                        let success_epoch_at_failure =
+                            self.engine.pool.provider_success_epoch(&srv);
                         stream_pause = Some(Par2FetchPause::TemporaryLimit(
                             TemporaryProviderUnavailable {
                                 server_name: srv,
@@ -7192,6 +7225,7 @@ impl<'a> Par2VolumeFetcher for EnginePar2Fetcher<'a> {
                                 scope,
                                 wave_id,
                                 from_active_backoff: false,
+                                success_epoch_at_failure,
                             },
                         ));
                         control.request_stop_sending();
