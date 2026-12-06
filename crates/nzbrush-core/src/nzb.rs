@@ -791,7 +791,19 @@ pub fn extract_filename_from_subject(subject: &str) -> Option<String> {
     }
 }
 
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 pub fn sanitize_filename(name: &str) -> String {
+    const MAX_COMPONENT_BYTES: usize = 220;
     // Strip path components to prevent traversal
     let base = name
         .rsplit(['/', '\\'])
@@ -807,9 +819,33 @@ pub fn sanitize_filename(name: &str) -> String {
         .collect();
     let trimmed = sanitized.trim().trim_matches('.');
     if trimmed.is_empty() {
+        return "unnamed.bin".to_string();
+    }
+    if trimmed.len() <= MAX_COMPONENT_BYTES {
+        return trimmed.to_string();
+    }
+    // Preserve a short extension (e.g. `.mp4`, `.par2`, `.rar`) when truncating overlong names
+    // so filesystem component limits (255 bytes on POSIX/NTFS) never fail publish or writes.
+    if let Some((stem, ext)) = trimmed.rsplit_once('.') {
+        if !stem.is_empty()
+            && !ext.is_empty()
+            && ext.len() <= 12
+            && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+        {
+            let budget = MAX_COMPONENT_BYTES.saturating_sub(ext.len() + 1);
+            let trunc_stem = truncate_utf8_bytes(stem, budget).trim().trim_end_matches('.');
+            if !trunc_stem.is_empty() {
+                return format!("{trunc_stem}.{ext}");
+            }
+        }
+    }
+    let trunc = truncate_utf8_bytes(trimmed, MAX_COMPONENT_BYTES)
+        .trim()
+        .trim_matches('.');
+    if trunc.is_empty() {
         "unnamed.bin".to_string()
     } else {
-        trimmed.to_string()
+        trunc.to_string()
     }
 }
 

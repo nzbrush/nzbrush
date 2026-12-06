@@ -18,6 +18,8 @@ pub enum NntpError {
     AuthFailed(String),
     #[error("Connection/IP limit reached: {0}")]
     ConnectionLimit(String),
+    #[error("Authentication service temporarily unavailable: {0}")]
+    TemporaryAuthUnavailable(String),
     #[error("Server quota or limit exceeded: {0}")]
     QuotaExceeded(String),
     #[error("Service temporarily unavailable: {0}")]
@@ -53,6 +55,16 @@ impl NntpError {
         matches!(self, Self::ConnectionLimit(_))
     }
 
+    /// Returns `true` if this error requires provider-level coordinated backoff and
+    /// recoverable timed pause rather than per-segment retries or terminal failure
+    /// (concurrent IP/connection limits and temporary authentication backend outages).
+    pub fn is_temporary_provider_backoff(&self) -> bool {
+        matches!(
+            self,
+            Self::ConnectionLimit(_) | Self::TemporaryAuthUnavailable(_)
+        )
+    }
+
     /// Returns `true` if this error invalidates the current connection (it must be dropped
     /// rather than returned to the idle pool, and any remaining in-flight pipeline slots on
     /// that connection cannot be trusted).
@@ -63,6 +75,7 @@ impl NntpError {
                 | Self::Timeout
                 | Self::ServiceUnavailable(_)
                 | Self::ConnectionLimit(_)
+                | Self::TemporaryAuthUnavailable(_)
                 | Self::QuotaExceeded(_)
                 | Self::AuthFailed(_)
                 | Self::Tls(_)
@@ -88,6 +101,26 @@ pub struct StatusLine {
     pub message: String,
 }
 
+fn contains_ascii_word(haystack: &str, word: &str) -> bool {
+    let h = haystack.as_bytes();
+    let w = word.as_bytes();
+    if w.is_empty() || w.len() > h.len() {
+        return false;
+    }
+    let mut start = 0usize;
+    while let Some(pos) = haystack[start..].find(word) {
+        let abs = start + pos;
+        let left_ok = abs == 0 || !h[abs - 1].is_ascii_alphanumeric();
+        let end = abs + w.len();
+        let right_ok = end == h.len() || !h[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
 fn has_connection_limit_global_exclusion(lower: &str) -> bool {
     lower.contains("suspend")
         || lower.contains("banned")
@@ -96,7 +129,13 @@ fn has_connection_limit_global_exclusion(lower: &str) -> bool {
         || lower.contains("expired")
         || lower.contains("failed login")
         || lower.contains("login attempt")
-        || lower.contains("password")
+        || lower.contains("invalid password")
+        || lower.contains("wrong password")
+        || lower.contains("bad password")
+        || lower.contains("password incorrect")
+        || lower.contains("password failed")
+        || lower.contains("password rejected")
+        || lower.contains("password required")
         || lower.contains("credential")
         || lower.contains("quota")
         || lower.contains("bandwidth")
@@ -149,7 +188,7 @@ fn clause_has_connection_limit(clause: &str) -> bool {
         || clause.contains("ip address")
         || clause.contains("ip addresses")
         || clause.contains("ip's")
-        || clause.contains("ips")
+        || contains_ascii_word(clause, "ips")
         || clause.contains("from this ip")
         || clause.contains("from your ip")
         || clause.contains("per ip")
@@ -201,10 +240,20 @@ fn has_quota_keyword(lower: &str) -> bool {
 }
 
 fn is_temporary_auth_unavailable(lower: &str) -> bool {
-    let permanent_reject = lower.contains("invalid password")
-        || lower.contains("wrong password")
+    // Reject any line expressing credential failure, rejection, or account lockout so
+    // bad passwords like "481 Authentication failed, please try again" NEVER trigger retries.
+    let permanent_reject = lower.contains("fail")
+        || lower.contains("incorrect")
+        || lower.contains("invalid")
+        || lower.contains("wrong")
+        || lower.contains("locked")
+        || lower.contains("lockout")
+        || lower.contains("unknown user")
+        || lower.contains("no such user")
+        || lower.contains("bad user")
         || lower.contains("bad password")
-        || lower.contains("failed login")
+        || lower.contains("not authorized")
+        || lower.contains("unauthorized")
         || lower.contains("suspend")
         || lower.contains("banned")
         || lower.contains("disabled")
@@ -215,14 +264,15 @@ fn is_temporary_auth_unavailable(lower: &str) -> bool {
     if permanent_reject {
         return false;
     }
-    lower.contains("temporarily")
+    // Require an explicit backend/service unavailability phrase (never bare "try again" / "retry").
+    lower.contains("temporarily unavailable")
         || lower.contains("temp unavailable")
-        || lower.contains("try again")
-        || lower.contains("please retry")
-        || lower.contains("retry later")
         || lower.contains("server unavailable")
         || lower.contains("service unavailable")
         || lower.contains("backend unavailable")
+        || lower.contains("system unavailable")
+        || lower.contains("temporarily down")
+        || lower.contains("temporarily overloaded")
 }
 
 fn has_auth_keyword(lower: &str) -> bool {
@@ -265,7 +315,7 @@ impl StatusLine {
                 if has_connection_limit_keyword(&lower) {
                     NntpError::ConnectionLimit(format!("{} {}", self.code, self.message))
                 } else if is_temporary_auth_unavailable(&lower) {
-                    NntpError::ServiceUnavailable(format!("{} {}", self.code, self.message))
+                    NntpError::TemporaryAuthUnavailable(format!("{} {}", self.code, self.message))
                 } else {
                     NntpError::AuthFailed(format!("{} {}", self.code, self.message))
                 }
@@ -276,8 +326,8 @@ impl StatusLine {
                     NntpError::ConnectionLimit(format!("{} {}", self.code, self.message))
                 } else if has_quota_keyword(&lower) {
                     NntpError::QuotaExceeded(format!("{} {}", self.code, self.message))
-                } else if is_temporary_auth_unavailable(&lower) {
-                    NntpError::ServiceUnavailable(format!("{} {}", self.code, self.message))
+                } else if has_auth_keyword(&lower) && is_temporary_auth_unavailable(&lower) {
+                    NntpError::TemporaryAuthUnavailable(format!("{} {}", self.code, self.message))
                 } else if has_auth_keyword(&lower) {
                     NntpError::AuthFailed(format!("{} {}", self.code, self.message))
                 } else {
@@ -300,8 +350,8 @@ impl StatusLine {
     }
 
     /// Classify a non-success NNTP status line returned specifically during `AUTHINFO`
-    /// authentication, preserving temporary concurrent IP/connection limits and quota errors
-    /// separately from ordinary credential failures.
+    /// authentication, preserving temporary concurrent IP/connection limits, temporary
+    /// auth backend unavailability, and quota errors separately from ordinary credential failures.
     pub fn classify_auth_error(&self) -> NntpError {
         if self.code == 502 {
             let lower = self.message.to_ascii_lowercase();
@@ -310,7 +360,7 @@ impl StatusLine {
             } else if has_quota_keyword(&lower) {
                 NntpError::QuotaExceeded(format!("{} {}", self.code, self.message))
             } else if is_temporary_auth_unavailable(&lower) {
-                NntpError::ServiceUnavailable(format!("{} {}", self.code, self.message))
+                NntpError::TemporaryAuthUnavailable(format!("{} {}", self.code, self.message))
             } else {
                 NntpError::AuthFailed(format!("{} {}", self.code, self.message))
             }
@@ -834,6 +884,7 @@ mod tests {
             b"502 Too many IPs in use".as_slice(),
             b"502 IP address limit exceeded".as_slice(),
             b"400 Too many connections".as_slice(),
+            b"502 Maximum number of connections exceeded for user, password ok".as_slice(),
         ] {
             let sl = StatusLine::parse(msg).unwrap();
             let err = sl.classify_error();
@@ -856,7 +907,8 @@ mod tests {
             );
         }
 
-        // Temporary auth-backend outages must classify as retryable ServiceUnavailable, not permanent AuthFailed.
+        // Temporary auth-backend outages must classify as provider-level TemporaryAuthUnavailable
+        // (coordinated backoff + recoverable timed pause, never per-segment ServiceUnavailable retry).
         for msg in [
             b"481 Authentication temporarily unavailable, try again later".as_slice(),
             b"502 Authentication server unavailable, please retry".as_slice(),
@@ -864,26 +916,33 @@ mod tests {
             let sl = StatusLine::parse(msg).unwrap();
             let err = sl.classify_error();
             assert!(
-                matches!(err, NntpError::ServiceUnavailable(_)),
-                "expected ServiceUnavailable for {:?}, got {:?}",
+                matches!(err, NntpError::TemporaryAuthUnavailable(_)),
+                "expected TemporaryAuthUnavailable for {:?}, got {:?}",
                 String::from_utf8_lossy(msg),
                 err
             );
-            assert!(err.is_transient_reconnectable());
+            assert!(err.is_temporary_provider_backoff());
+            assert!(!err.is_connection_limit());
+            assert!(!err.is_transient_reconnectable());
+            assert!(err.breaks_connection());
             let auth_err = sl.classify_auth_error();
             assert!(
-                matches!(auth_err, NntpError::ServiceUnavailable(_)),
-                "expected ServiceUnavailable during AUTHINFO for {:?}, got {:?}",
+                matches!(auth_err, NntpError::TemporaryAuthUnavailable(_)),
+                "expected TemporaryAuthUnavailable during AUTHINFO for {:?}, got {:?}",
                 String::from_utf8_lossy(msg),
                 auth_err
             );
         }
 
-        // Permanent suspension, login lockout, session quotas, and idle disconnects must NOT
-        // be misclassified as ConnectionLimit.
+        // Permanent suspension, login lockout, bad passwords with "try again", session quotas,
+        // and idle disconnects must NOT be misclassified as ConnectionLimit or TemporaryAuthUnavailable.
         for msg in [
             b"502 Account suspended for account sharing".as_slice(),
             b"502 Too many failed login attempts from this connection".as_slice(),
+            b"481 Authentication failed, please try again".as_slice(),
+            b"481 Invalid username or password, please try again".as_slice(),
+            b"502 Login incorrect, try again".as_slice(),
+            b"502 Account temporarily locked, try again in 30 minutes".as_slice(),
         ] {
             let sl = StatusLine::parse(msg).unwrap();
             assert!(

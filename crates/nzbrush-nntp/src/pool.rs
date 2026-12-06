@@ -641,6 +641,27 @@ impl ProviderPool {
         out
     }
 
+    /// Returns `true` if `provider` is configured as optional or has strictly lower priority
+    /// (higher numeric priority value) than at least one other enabled provider.
+    fn is_backup_priority_provider(&self, provider: &ProviderRuntime) -> bool {
+        let (is_opt, prio) = {
+            let c = provider.config.lock();
+            (c.optional, c.priority)
+        };
+        if is_opt {
+            return true;
+        }
+        let min_enabled_prio = self
+            .providers
+            .lock()
+            .iter()
+            .filter(|p| p.config.lock().enabled)
+            .map(|p| p.config.lock().priority)
+            .min()
+            .unwrap_or(prio);
+        prio > min_enabled_prio
+    }
+
     /// Clear temporary backoff windows so an automatic timed retry can probe again,
     /// while preserving escalated pause round counters and credential-failure locks.
     pub fn clear_provider_backoffs_for_auto_retry(&self) {
@@ -1120,9 +1141,8 @@ impl ProviderPool {
         let mut saw_healthy_miss = false;
         let mut last_limit_err: Option<NntpError> = None;
         let mut last_primary_auth_err: Option<NntpError> = None;
-        for (g_idx, prio_group) in groups.into_iter().enumerate() {
+        for prio_group in groups {
             for provider in prio_group {
-                let is_optional = provider.config.lock().optional;
                 let permit = provider
                     .permits
                     .clone()
@@ -1132,11 +1152,12 @@ impl ProviderPool {
                 let mut conn = match self.checkout_conn(&provider).await {
                     Ok(c) => c,
                     Err(e) => {
-                        if e.is_connection_limit() {
+                        if e.is_temporary_provider_backoff() {
                             last_limit_err = Some(e);
                         } else if matches!(e, NntpError::AuthFailed(_)) {
-                            self.record_auth_failure(&provider, &e, is_optional || g_idx > 0);
-                            if !is_optional && g_idx == 0 && last_primary_auth_err.is_none() {
+                            let is_backup = self.is_backup_priority_provider(&provider);
+                            self.record_auth_failure(&provider, &e, is_backup);
+                            if !is_backup && last_primary_auth_err.is_none() {
                                 last_primary_auth_err = Some(e);
                             }
                         }
@@ -1162,12 +1183,13 @@ impl ProviderPool {
                         drop(permit);
                     }
                     Err(e) => {
-                        if e.is_connection_limit() {
+                        if e.is_temporary_provider_backoff() {
                             self.apply_connection_limit_backoff(&provider, &e);
                             last_limit_err = Some(e);
                         } else if matches!(e, NntpError::AuthFailed(_)) {
-                            self.record_auth_failure(&provider, &e, is_optional || g_idx > 0);
-                            if !is_optional && g_idx == 0 && last_primary_auth_err.is_none() {
+                            let is_backup = self.is_backup_priority_provider(&provider);
+                            self.record_auth_failure(&provider, &e, is_backup);
+                            if !is_backup && last_primary_auth_err.is_none() {
                                 last_primary_auth_err = Some(e);
                             }
                         }
@@ -1339,7 +1361,7 @@ impl ProviderPool {
                             Ok(c) => c,
                             Err(e) => {
                                 drop(permit);
-                                if e.is_connection_limit() {
+                                if e.is_temporary_provider_backoff() {
                                     let cooldown = self.apply_connection_limit_backoff(&provider, &e);
                                     let fail_tu = TemporaryProviderUnavailable {
                                         server_name: srv_name.clone(),
@@ -1478,7 +1500,7 @@ impl ProviderPool {
                                     results[slot_idx] = Some(Err(NntpError::ArticleNotFound));
                                 }
                                 Err(e) => {
-                                    if e.is_connection_limit() {
+                                    if e.is_temporary_provider_backoff() {
                                         results[slot_idx] = Some(Err(e.clone()));
                                         next_retry_indices.push(slot_idx);
                                         if fatal_server_err.is_none() {
@@ -1506,7 +1528,7 @@ impl ProviderPool {
                         }
 
                         if let Some(ref ferr) = fatal_server_err {
-                            if ferr.is_connection_limit() {
+                            if ferr.is_temporary_provider_backoff() {
                                 let cooldown = self.apply_connection_limit_backoff(&provider, ferr);
                                 let fail_tu = TemporaryProviderUnavailable {
                                     server_name: srv_name.clone(),
@@ -3206,7 +3228,7 @@ impl ProviderPool {
                     conn = None;
                     active_group = None;
                     provider.active_conns.fetch_sub(1, Ordering::Relaxed);
-                    if !e.is_connection_limit() {
+                    if !e.is_temporary_provider_backoff() {
                         provider.articles_failed.fetch_add(1, Ordering::Relaxed);
                     }
                     if is_dynamic_stop_sending(&control, &internal_stop) {
@@ -3331,12 +3353,12 @@ impl ProviderPool {
         let mut st = shared.lock();
         st.in_flight_total = st.in_flight_total.saturating_sub(total_accounted);
 
-        if err.is_connection_limit() {
+        if err.is_temporary_provider_backoff() {
             // If this provider already has live active connections or sibling workers still
-            // running/connecting during connect/auth phase, configured concurrency exceeds the
-            // server's per-account cap: restore attempts on popped items and retire only this
-            // excess worker without pausing or applying backoff.
-            if is_connect_phase && st.live_workers_by_provider[p_idx] > 1 {
+            // running/connecting during connect/auth phase for a per-account ConnectionLimit
+            // (never for TemporaryAuthUnavailable backend outages), park only this excess
+            // worker without pausing or applying backoff.
+            if err.is_connection_limit() && is_connect_phase && st.live_workers_by_provider[p_idx] > 1 {
                 st.live_workers_by_provider[p_idx] =
                     st.live_workers_by_provider[p_idx].saturating_sub(1);
                 st.excess_parked_by_provider[p_idx] += 1;
@@ -3525,12 +3547,31 @@ impl ProviderPool {
         }
 
         let is_auth_err = matches!(err, NntpError::AuthFailed(_));
+        let is_backup_prio = self.is_backup_priority_provider(provider);
+        let transient_sole_backup_tu = if is_auth_err
+            && is_backup_prio
+            && !is_optional
+            && g_idx == 0
+            && !st.has_other_alive_provider(p_idx)
+            && next_group.is_none()
+            && provider.auth_fail_rounds.load(Ordering::Relaxed) <= 1
+        {
+            let base = *self.connection_limit_backoff_base.lock();
+            Some(TemporaryProviderUnavailable {
+                server_name: srv_name.to_string(),
+                reason: err.to_string(),
+                retry_after_secs: self.pause_secs_for_cooldown(base),
+                manual_resume_required: false,
+            })
+        } else {
+            None
+        };
         let auth_hit = if is_auth_err {
             let warn_msg = format!("Provider '{}' authentication failed: {}", srv_name, err);
             if !st.provider_warnings.contains(&warn_msg) {
                 st.provider_warnings.push(warn_msg);
             }
-            if !is_optional {
+            if !is_optional && transient_sole_backup_tu.is_none() {
                 let af = ProviderAuthFailure {
                     server_name: srv_name.to_string(),
                     reason: err.to_string(),
@@ -3550,7 +3591,11 @@ impl ProviderPool {
         let mut attach_and_route = |st: &mut DynamicGroupState, mut item: DynamicQueuedItem| {
             item.done_providers[p_idx] = true;
             if is_auth_err {
-                if let Some(ref af) = auth_hit {
+                if let Some(ref tu) = transient_sole_backup_tu {
+                    if !item.saw_healthy_430 && item.connection_limit_hit.is_none() {
+                        item.connection_limit_hit = Some(tu.clone());
+                    }
+                } else if let Some(ref af) = auth_hit {
                     if (g_idx == 0 || !item.saw_healthy_430) && item.primary_auth_hit.is_none() {
                         item.primary_auth_hit = Some(af.clone());
                     }
@@ -3951,7 +3996,7 @@ impl ProviderPool {
                     // `ConnectionClosed`, `Timeout`, `QuotaExceeded`, `AuthFailed`): drop connection!
                     conn = None;
                     provider.active_conns.fetch_sub(1, Ordering::Relaxed);
-                    if !e.is_connection_limit() {
+                    if !e.is_temporary_provider_backoff() {
                         provider.articles_failed.fetch_add(1, Ordering::Relaxed);
                     }
                     let need_backoff = matches!(e, NntpError::ServiceUnavailable(_));
@@ -4052,8 +4097,8 @@ impl ProviderPool {
         let mut st = shared.lock();
         st.in_flight_total = st.in_flight_total.saturating_sub(total_accounted);
 
-        if err.is_connection_limit() {
-            if is_connect_phase && st.live_workers_by_provider[p_idx] > 1 {
+        if err.is_temporary_provider_backoff() {
+            if err.is_connection_limit() && is_connect_phase && st.live_workers_by_provider[p_idx] > 1 {
                 st.live_workers_by_provider[p_idx] =
                     st.live_workers_by_provider[p_idx].saturating_sub(1);
                 for mut item in collateral.into_iter().rev() {
@@ -4255,12 +4300,22 @@ impl ProviderPool {
         if let Some(conn) = provider.idle_conns.lock().pop_front() {
             return Ok(conn);
         }
-        if provider.in_limit_backoff.load(Ordering::Acquire) {
+        if provider.in_limit_backoff.load(Ordering::Acquire)
+            || provider.auth_fail_rounds.load(Ordering::Relaxed) > 0
+        {
             // Sleep outside `limit_probe_lock` so waiting callers never hold the mutex across
-            // backoff sleeps, and serialize only the actual reconnect probe itself.
+            // backoff sleeps, and serialize only the actual reconnect/auth probe itself.
             loop {
                 if let Some(conn) = provider.idle_conns.lock().pop_front() {
                     return Ok(conn);
+                }
+                if provider.is_auth_locked() {
+                    let reason = provider
+                        .last_error
+                        .lock()
+                        .clone()
+                        .unwrap_or_else(|| "Authentication failed".to_string());
+                    return Err(NntpError::AuthFailed(reason));
                 }
                 if let Some(rem) = provider.remaining_backoff() {
                     tokio::time::sleep(rem).await;
@@ -4269,6 +4324,14 @@ impl ProviderPool {
                 let _probe_guard = provider.limit_probe_lock.lock().await;
                 if let Some(conn) = provider.idle_conns.lock().pop_front() {
                     return Ok(conn);
+                }
+                if provider.is_auth_locked() {
+                    let reason = provider
+                        .last_error
+                        .lock()
+                        .clone()
+                        .unwrap_or_else(|| "Authentication failed".to_string());
+                    return Err(NntpError::AuthFailed(reason));
                 }
                 if provider.remaining_backoff().is_some() {
                     drop(_probe_guard);
@@ -4293,7 +4356,7 @@ impl ProviderPool {
                     }
                     Err(e) => {
                         drop(connect_guard);
-                        if e.is_connection_limit()
+                        if e.is_temporary_provider_backoff()
                             && provider.active_conns.load(Ordering::Acquire) == 0
                             && provider.in_flight_connects.load(Ordering::Acquire) == 0
                         {
@@ -4323,7 +4386,7 @@ impl ProviderPool {
             }
             Err(e) => {
                 drop(connect_guard);
-                if e.is_connection_limit()
+                if e.is_temporary_provider_backoff()
                     && provider.active_conns.load(Ordering::Acquire) == 0
                     && provider.in_flight_connects.load(Ordering::Acquire) == 0
                 {
@@ -4346,11 +4409,18 @@ impl ProviderPool {
     ) {
         *provider.last_error.lock() = Some(err.to_string());
         if is_non_pausing_backup {
-            let round = provider.auth_fail_rounds.fetch_add(1, Ordering::Relaxed) + 1;
-            let base = *self.auth_retry_backoff_base.lock();
-            let mult = 3u32.saturating_pow(round.saturating_sub(1).min(3) as u32);
-            let cooldown = base.saturating_mul(mult).min(BACKUP_AUTH_BACKOFF_MAX);
-            *provider.auth_backoff_until.lock() = Some(Instant::now() + cooldown);
+            // Count at most one auth failure round per active cooldown window so concurrent
+            // workers failing together on a single transient glitch never inflate rounds.
+            let mut until_guard = provider.auth_backoff_until.lock();
+            let now = Instant::now();
+            let already_in_cooldown = until_guard.is_some_and(|u| now < u);
+            if !already_in_cooldown {
+                let round = provider.auth_fail_rounds.fetch_add(1, Ordering::Relaxed) + 1;
+                let base = *self.auth_retry_backoff_base.lock();
+                let mult = 3u32.saturating_pow(round.saturating_sub(1).min(3) as u32);
+                let cooldown = base.saturating_mul(mult).min(BACKUP_AUTH_BACKOFF_MAX);
+                *until_guard = Some(now + cooldown);
+            }
         } else {
             *provider.auth_backoff_until.lock() = None;
         }
@@ -4362,7 +4432,7 @@ impl ProviderPool {
         provider: &ProviderRuntime,
         err: &NntpError,
         is_optional: bool,
-        g_idx: usize,
+        _g_idx: usize,
         quota_alerts: &mut Vec<String>,
     ) {
         *provider.last_error.lock() = Some(err.to_string());
@@ -4370,7 +4440,8 @@ impl ProviderPool {
         let name = provider.config.lock().name.clone();
 
         if matches!(err, NntpError::AuthFailed(_)) {
-            self.record_auth_failure(provider, err, is_optional || g_idx > 0);
+            let is_backup = self.is_backup_priority_provider(provider);
+            self.record_auth_failure(provider, err, is_backup);
             return;
         }
 

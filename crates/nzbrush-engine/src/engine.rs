@@ -2092,6 +2092,7 @@ impl NzbEngine {
                 let category = match &err {
                     NntpError::AuthFailed(_) => "auth_failed",
                     NntpError::ConnectionLimit(_) => "connection_limit",
+                    NntpError::TemporaryAuthUnavailable(_) => "service_unavailable",
                     NntpError::QuotaExceeded(_) => "quota_exceeded",
                     NntpError::Tls(_) => "tls_error",
                     NntpError::Timeout => "timeout",
@@ -2337,10 +2338,6 @@ impl NzbEngine {
                         }
                         Err(_) => (cleaned.to_string(), Some(fname.clone())),
                     };
-                let entry_name = resolved_orig_filename
-                    .as_deref()
-                    .unwrap_or(&fname)
-                    .to_string();
                 let opts = AddJobOptions {
                     name: Some(resolved_name),
                     source_kind: "orphan".into(),
@@ -2348,7 +2345,10 @@ impl NzbEngine {
                     original_filename: resolved_orig_filename,
                     ..Default::default()
                 };
-                let outcome = self.add_nzb_bytes(&entry_name, &bytes, opts).await?;
+                // Always pass the actual on-disk filename (`fname`, e.g. `__nzbrush_job.nzb`)
+                // to `add_nzb_bytes` so plain XML bytes are never misrouted through gzip/bzip2/zip
+                // container decompression when the original upload had a `.gz`/`.bz2`/`.zip` suffix.
+                let outcome = self.add_nzb_bytes(&fname, &bytes, opts).await?;
                 if outcome.accepted {
                     let first_id = outcome.nzo_ids.first().cloned();
                     self.record_log(
@@ -5064,9 +5064,13 @@ impl NzbEngine {
                     Ok(false) => {
                         missing += 1;
                     }
-                    Err(NntpError::ConnectionLimit(_)) | Err(NntpError::AuthFailed(_)) => {
-                        // Temporary connection/IP limit or credential rejection is not a missing
-                        // article; defer to main download backoff / auth pause handling.
+                    Err(
+                        NntpError::ConnectionLimit(_)
+                        | NntpError::TemporaryAuthUnavailable(_)
+                        | NntpError::AuthFailed(_),
+                    ) => {
+                        // Temporary connection/IP limit, temporary auth outage, or credential
+                        // rejection is not a missing article; defer to main download handling.
                         return Ok(true);
                     }
                     Err(_) => {
@@ -5096,6 +5100,7 @@ impl NzbEngine {
         let cfg = self.config_snapshot();
         std::fs::create_dir_all(&job.work_dir)?;
         self.pool.allow_backup_auth_probe_for_new_job();
+        let cooldown_warnings_at_start = self.pool.active_backup_auth_cooldown_warnings();
 
         let _ = self.store.reconcile_par2_recovery_flags(Some(&job.nzo_id))?;
         let all_files = self.store.get_job_files(&job.nzo_id)?;
@@ -5854,9 +5859,10 @@ impl NzbEngine {
                                 in_flight_budget_bytes.saturating_sub(meta.budget_bytes);
                             in_flight_segments = in_flight_segments.saturating_sub(1);
 
-                            if let NntpError::ConnectionLimit(_) = &err {
-                                // Temporary concurrent IP/connection limit: preserve this and all
-                                // untried segments as Pending and pause for recoverable retry.
+                            if err.is_temporary_provider_backoff() {
+                                // Temporary concurrent IP/connection limit or temporary auth
+                                // backend outage: preserve this and all untried segments as
+                                // Pending and pause for recoverable retry.
                                 let srv = if work_res.provider_id.is_empty() {
                                     "NNTP provider".to_string()
                                 } else {
@@ -6317,8 +6323,7 @@ impl NzbEngine {
         }
 
         if missing_data_segments > 0 {
-            let cooldown_warnings = self.pool.active_backup_auth_cooldown_warnings();
-            self.record_provider_warnings_for_job(job, &cooldown_warnings);
+            self.record_provider_warnings_for_job(job, &cooldown_warnings_at_start);
         }
 
         if let Some(outcome) = early_outcome {
@@ -6934,7 +6939,11 @@ impl<'a> Par2VolumeFetcher for EnginePar2Fetcher<'a> {
                         continue;
                     };
 
-                    if let Err(NntpError::ConnectionLimit(ref reason)) = res.outcome {
+                    if let Err(
+                        NntpError::ConnectionLimit(ref reason)
+                        | NntpError::TemporaryAuthUnavailable(ref reason),
+                    ) = res.outcome
+                    {
                         let srv = if res.provider_id.is_empty() {
                             "NNTP provider".to_string()
                         } else {

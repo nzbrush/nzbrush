@@ -537,3 +537,189 @@ async fn test_orphan_recovery_repeated_queue_repair_and_restart_are_idempotent()
     assert_eq!(active[0].status, JobStatus::Paused);
     assert!(active[0].paused);
 }
+
+/// Verifies that jobs originally uploaded as `.nzb.gz`, `.nzb.bz2`, or `.zip` containers
+/// can be re-added via UI manual `handle_orphan(_, "add")` without misrouting plain XML
+/// `__nzbrush_job.nzb` bytes through container decompression.
+#[tokio::test]
+async fn test_orphan_ui_add_succeeds_after_compressed_nzb_uploads() {
+    use bzip2::write::BzEncoder;
+    use flate2::write::GzEncoder;
+
+    let tmp = TempDir::new().unwrap();
+    let files: Vec<(&str, &[u8])> = vec![
+        ("clip.bin", b"synthetic-video-payload-1"),
+        ("clip.nfo", b"synthetic-info"),
+    ];
+    let (raw_nzb, articles) = build_nzb_for_files(
+        "compressed",
+        &files,
+        1024,
+        NzbMeta::default(),
+        "alt.binaries.test",
+        1_700_000_000,
+    );
+    let nzb_xml = rewrite_subjects_with_bracketed_release(&raw_nzb, "Compressed.Show.2026", true);
+
+    // Prepare gzip, bzip2, and zip wrapped copies of the same NZB
+    let gz_bytes = {
+        let mut enc = GzEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(nzb_xml.as_bytes()).unwrap();
+        enc.finish().unwrap()
+    };
+    let bz2_bytes = {
+        let mut enc = BzEncoder::new(Vec::new(), bzip2::Compression::default());
+        enc.write_all(nzb_xml.as_bytes()).unwrap();
+        enc.finish().unwrap()
+    };
+    let zip_bytes = {
+        let mut cur = std::io::Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cur);
+            zw.start_file(
+                "Compressed.Show.2026.nzb",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+            zw.write_all(nzb_xml.as_bytes()).unwrap();
+            zw.finish().unwrap();
+        }
+        cur.into_inner()
+    };
+
+    let cases: Vec<(&str, &str, Vec<u8>)> = vec![
+        ("gz", "Compressed.Show.2026.nzb.gz", gz_bytes),
+        ("bz2", "Compressed.Show.2026.nzb.bz2", bz2_bytes),
+        ("zip", "Compressed.Show.2026.zip", zip_bytes),
+    ];
+
+    for (label, filename, container_bytes) in cases {
+        let nntp_state = Arc::new(MockNntpState::default());
+        let nntp = MockNntpServer::start_plain(nntp_state.clone()).await;
+
+        let mut cfg = Config::with_base_dir(tmp.path().join(format!("comp_orphan_{label}")));
+        cfg.servers = vec![local_srv("sim", nntp.addr.port())];
+        let engine = NzbEngine::new(cfg).unwrap();
+
+        let local_path = tmp.path().join(format!("upload_{label}_{filename}"));
+        std::fs::write(&local_path, &container_bytes).unwrap();
+
+        let add = engine
+            .add_local_file(
+                &local_path,
+                AddJobOptions {
+                    pp: Some(PostProcessLevel::Delete),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(add.accepted);
+        let old_id = add.nzo_ids[0].clone();
+
+        // Fail initial attempt so work_dir becomes an orphan containing plain XML __nzbrush_job.nzb
+        engine.run_until_idle().await.unwrap();
+        let failed = engine.store.get_job(&old_id).unwrap().unwrap();
+        assert_eq!(failed.status, JobStatus::Failed);
+
+        // UI manual add MUST succeed on plain XML bytes even though original upload was compressed
+        let manual = engine.handle_orphan(&old_id, "add").await.unwrap();
+        assert!(
+            manual.ok,
+            "handle_orphan add must succeed for {label} ({filename}), got {:?}",
+            manual
+        );
+        let new_id = manual.nzo_id.unwrap();
+        let new_job = engine.store.get_job(&new_id).unwrap().unwrap();
+        assert_eq!(new_job.name, failed.name);
+        assert_ne!(new_job.name, old_id);
+
+        // Populate articles and verify the re-added job completes cleanly
+        nntp_state.insert_articles(articles.clone());
+        engine.run_until_idle().await.unwrap();
+        let done = engine.store.get_job(&new_id).unwrap().unwrap();
+        assert_eq!(done.status, JobStatus::Completed);
+        nntp.shutdown();
+    }
+}
+
+/// Verifies that overlong (>255-byte) release titles truncate cleanly along UTF-8 boundaries
+/// so publishing never fails with `ENAMETOOLONG` on either orphan recovery or normal add.
+#[tokio::test]
+async fn test_overlong_title_publishes_cleanly_on_orphan_recovery_and_normal_add() {
+    let tmp = TempDir::new().unwrap();
+    let payload = make_deterministic_mp4(16 * 1024);
+    let expected_sha = sha256_hex(&payload);
+    let long_title = format!("Long.{}.2026", "X".repeat(300));
+
+    let files: Vec<(&str, &[u8])> = vec![("movie.mp4", payload.as_slice())];
+    let (nzb_xml, articles) = build_nzb_for_files(
+        "longtitle",
+        &files,
+        8 * 1024,
+        NzbMeta {
+            title: Some(long_title.clone()),
+            ..Default::default()
+        },
+        "alt.binaries.test",
+        1_700_000_000,
+    );
+
+    let nntp_state = Arc::new(MockNntpState::default());
+    nntp_state.insert_articles(articles);
+    let nntp = MockNntpServer::start_plain(nntp_state.clone()).await;
+
+    let mut cfg = Config::with_base_dir(tmp.path().join("overlong_title"));
+    cfg.servers = vec![local_srv("sim", nntp.addr.port())];
+    let engine = NzbEngine::new(cfg).unwrap();
+
+    // 1. Orphan recovery path with 310-byte meta title
+    let orphan_dir = engine
+        .config_snapshot()
+        .download_dir
+        .join("NZBrush_nzo_00000000000000009999aaaa");
+    std::fs::create_dir_all(&orphan_dir).unwrap();
+    std::fs::write(orphan_dir.join("__nzbrush_job.nzb"), nzb_xml.as_bytes()).unwrap();
+
+    let rep = engine.queue_repair().unwrap();
+    assert_eq!(rep.recovered_orphans.len(), 1);
+    let orphan_job_id = rep.recovered_orphans[0].clone();
+    assert!(engine.resume_job(&orphan_job_id).unwrap());
+    engine.run_until_idle().await.unwrap();
+
+    let done1 = engine.store.get_job(&orphan_job_id).unwrap().unwrap();
+    assert_eq!(done1.status, JobStatus::Completed);
+    let dir1 = done1.final_dir.unwrap();
+    assert!(dir1.file_name().unwrap().len() <= 255);
+    assert_eq!(
+        sha256_hex(&std::fs::read(dir1.join("movie.mp4")).unwrap()),
+        expected_sha
+    );
+
+    // 2. Normal add_nzb_bytes path with explicit 310-byte name
+    let add2 = engine
+        .add_nzb_bytes(
+            "long.nzb",
+            nzb_xml.as_bytes(),
+            AddJobOptions {
+                name: Some(long_title),
+                pp: Some(PostProcessLevel::Delete),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let id2 = add2.nzo_ids[0].clone();
+    engine.run_until_idle().await.unwrap();
+
+    let done2 = engine.store.get_job(&id2).unwrap().unwrap();
+    assert_eq!(done2.status, JobStatus::Completed);
+    let dir2 = done2.final_dir.unwrap();
+    assert!(dir2.file_name().unwrap().len() <= 255);
+    assert_eq!(
+        sha256_hex(&std::fs::read(dir2.join("movie.mp4")).unwrap()),
+        expected_sha
+    );
+
+    nntp.shutdown();
+}
