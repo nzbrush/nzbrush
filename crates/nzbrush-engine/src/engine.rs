@@ -7493,7 +7493,7 @@ fn is_job_owned_directory(canon_dir: &Path, job_name: &str, nzo_id: &str, cfg: &
     if canon_dir.starts_with(&canon_dl) && base == nzo_id {
         return true;
     }
-    let sanitized = nzbrush_core::nzb::sanitize_filename(job_name);
+    let sanitized = nzbrush_core::nzb::sanitize_dir_name(job_name);
     if sanitized.is_empty() {
         return false;
     }

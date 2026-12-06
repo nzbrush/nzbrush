@@ -802,8 +802,7 @@ fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
-pub fn sanitize_filename(name: &str) -> String {
-    const MAX_COMPONENT_BYTES: usize = 220;
+fn sanitize_single_component_raw(name: &str) -> String {
     // Strip path components to prevent traversal
     let base = name
         .rsplit(['/', '\\'])
@@ -817,33 +816,95 @@ pub fn sanitize_filename(name: &str) -> String {
             _ => c,
         })
         .collect();
-    let trimmed = sanitized.trim().trim_matches('.');
-    if trimmed.is_empty() {
-        return "unnamed.bin".to_string();
+    sanitized.trim().trim_matches('.').to_string()
+}
+
+/// Extract a trailing compound suffix (up to 2 short dot-separated segments <= 32 bytes total,
+/// such as `.part01.rar`, `.vol00+01.par2`, `.CD1.mkv`, `.7z.001`, `.tar.gz`, or a single
+/// extension like `.mp4`) so overlong (>255-byte) filename truncation preserves volume/part identity.
+fn split_compound_suffix(name: &str) -> (&str, &str) {
+    const MAX_COMPOUND_SUFFIX_BYTES: usize = 32;
+    let Some((before_last, last_seg)) = name.rsplit_once('.') else {
+        return (name, "");
+    };
+    let valid_ext_seg = |seg: &str, max_len: usize| {
+        !seg.is_empty()
+            && seg.len() <= max_len
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'-' || b == b'_')
+    };
+    if before_last.is_empty() || !valid_ext_seg(last_seg, 12) {
+        return (name, "");
     }
-    if trimmed.len() <= MAX_COMPONENT_BYTES {
-        return trimmed.to_string();
-    }
-    // Preserve a short extension (e.g. `.mp4`, `.par2`, `.rar`) when truncating overlong names
-    // so filesystem component limits (255 bytes on POSIX/NTFS) never fail publish or writes.
-    if let Some((stem, ext)) = trimmed.rsplit_once('.') {
-        if !stem.is_empty()
-            && !ext.is_empty()
-            && ext.len() <= 12
-            && ext.bytes().all(|b| b.is_ascii_alphanumeric())
-        {
-            let budget = MAX_COMPONENT_BYTES.saturating_sub(ext.len() + 1);
-            let trunc_stem = truncate_utf8_bytes(stem, budget).trim().trim_end_matches('.');
-            if !trunc_stem.is_empty() {
-                return format!("{trunc_stem}.{ext}");
+    let single_suffix_start = before_last.len();
+    // Check if there is a second short trailing qualifier segment (e.g. `.part01`, `.vol00+01`, `.CD1`, `.7z`, `.tar`)
+    if let Some((before_prev, prev_seg)) = before_last.rsplit_once('.') {
+        if !before_prev.is_empty() && valid_ext_seg(prev_seg, 18) {
+            let compound = &name[before_prev.len()..];
+            if compound.len() <= MAX_COMPOUND_SUFFIX_BYTES {
+                return (before_prev, compound);
             }
         }
     }
-    let trunc = truncate_utf8_bytes(trimmed, MAX_COMPONENT_BYTES)
+    (&name[..single_suffix_start], &name[single_suffix_start..])
+}
+
+/// Sanitize a file name for safe single-component disk storage.
+///
+/// Preserves all valid filenames up to the standard 255-byte filesystem component limit verbatim
+/// (never truncating valid 221..255-byte multi-volume filenames like `.part01.rar` or `.vol00+01.par2`).
+/// Only when a sanitized filename exceeds 255 bytes does it truncate cleanly along a UTF-8 boundary,
+/// preserving compound suffixes and inserting a deterministic 8-hex SHA-256 tag (`~<hash8>`) of the
+/// full original name so distinct overlong filenames never collide or overwrite each other.
+pub fn sanitize_filename(name: &str) -> String {
+    const MAX_FILENAME_BYTES: usize = 255;
+    let trimmed = sanitize_single_component_raw(name);
+    if trimmed.is_empty() {
+        return "unnamed.bin".to_string();
+    }
+    if trimmed.len() <= MAX_FILENAME_BYTES {
+        return trimmed;
+    }
+    let digest_bytes = digest::digest(&digest::SHA256, trimmed.as_bytes());
+    let hash_hex = hex::encode(&digest_bytes.as_ref()[..4]);
+    let tag = format!("~{hash_hex}");
+    let (stem, suffix) = split_compound_suffix(&trimmed);
+    let reserved = tag.len() + suffix.len();
+    let stem_budget = MAX_FILENAME_BYTES.saturating_sub(reserved);
+    let trunc_stem = truncate_utf8_bytes(stem, stem_budget)
+        .trim()
+        .trim_end_matches('.');
+    let out = if trunc_stem.is_empty() {
+        format!("{tag}{suffix}")
+    } else {
+        format!("{trunc_stem}{tag}{suffix}")
+    };
+    let final_trimmed = out.trim().trim_matches('.');
+    if final_trimmed.is_empty() {
+        "unnamed.bin".to_string()
+    } else {
+        final_trimmed.to_string()
+    }
+}
+
+/// Sanitize a job/publish directory name, truncating cleanly along UTF-8 boundaries to `<= 220`
+/// bytes so collision suffixes (`.1`, `.2`, ...) appended by `unique_dir_path` stay well under
+/// the 255-byte filesystem component limit.
+pub fn sanitize_dir_name(name: &str) -> String {
+    const MAX_DIR_COMPONENT_BYTES: usize = 220;
+    let trimmed = sanitize_single_component_raw(name);
+    if trimmed.is_empty() {
+        return "unnamed_job".to_string();
+    }
+    if trimmed.len() <= MAX_DIR_COMPONENT_BYTES {
+        return trimmed;
+    }
+    let trunc = truncate_utf8_bytes(&trimmed, MAX_DIR_COMPONENT_BYTES)
         .trim()
         .trim_matches('.');
     if trunc.is_empty() {
-        "unnamed.bin".to_string()
+        "unnamed_job".to_string()
     } else {
         trunc.to_string()
     }
@@ -1823,5 +1884,48 @@ mod tests {
 </nzb>"#;
         let parsed = parse_nzb(conflict_xml, true).unwrap();
         assert!(parsed.document.meta.title_conflict);
+    }
+
+    #[test]
+    fn test_sanitize_filename_preserves_valid_255_and_disambiguates_overlong() {
+        // Valid 236..239-byte multi-volume filenames (<= 255 bytes) MUST be preserved verbatim
+        let prefix212 = "Z".repeat(212);
+        let rar1 = format!("Long.Release.{prefix212}.part01.rar");
+        let rar2 = format!("Long.Release.{prefix212}.part02.rar");
+        let par1 = format!("Long.Release.{prefix212}.vol00+01.par2");
+        assert!(rar1.len() > 220 && rar1.len() <= 255);
+        assert_eq!(sanitize_filename(&rar1), rar1);
+        assert_eq!(sanitize_filename(&rar2), rar2);
+        assert_eq!(sanitize_filename(&par1), par1);
+
+        // Overlong (> 255-byte) sibling filenames MUST stay <= 255 bytes, preserve compound
+        // suffixes, and remain distinct via their deterministic hash tag
+        let prefix230 = "Y".repeat(230);
+        let cd1 = format!("Very.Long.Release.Name.{prefix230}.CD1.mkv");
+        let cd2 = format!("Very.Long.Release.Name.{prefix230}.CD2.mkv");
+        let par_long = format!("Very.Long.Release.Name.{prefix230}.vol01-05.par2");
+        assert!(cd1.len() > 255);
+        let s_cd1 = sanitize_filename(&cd1);
+        let s_cd2 = sanitize_filename(&cd2);
+        let s_par = sanitize_filename(&par_long);
+        assert!(s_cd1.len() <= 255);
+        assert!(s_cd2.len() <= 255);
+        assert!(s_par.len() <= 255);
+        assert!(s_cd1.ends_with(".CD1.mkv"), "got {s_cd1}");
+        assert!(s_cd2.ends_with(".CD2.mkv"), "got {s_cd2}");
+        assert!(s_par.ends_with(".vol01-05.par2"), "got {s_par}");
+        assert_ne!(s_cd1, s_cd2);
+
+        // Overlong multi-byte UTF-8 filename truncates cleanly without panicking
+        let utf8_long = format!("{}.part01.rar", "中".repeat(100));
+        let s_utf8 = sanitize_filename(&utf8_long);
+        assert!(s_utf8.len() <= 255);
+        assert!(s_utf8.ends_with(".part01.rar"));
+
+        // Directory name sanitizer caps <= 220 bytes along UTF-8 boundaries
+        let dir_long = format!("Dir.{}", "汉".repeat(100));
+        let s_dir = sanitize_dir_name(&dir_long);
+        assert!(s_dir.len() <= 220);
+        assert!(!s_dir.is_empty());
     }
 }

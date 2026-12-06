@@ -723,3 +723,159 @@ async fn test_overlong_title_publishes_cleanly_on_orphan_recovery_and_normal_add
 
     nntp.shutdown();
 }
+
+/// Verifies that both valid 221..255-byte multi-volume filenames (`.part01.rar`, `.vol00+01.par2`)
+/// and overlong >255-byte sibling filenames (`.CD1.mkv`, `.CD2.mkv`) retain distinct filenames
+/// in the database and publish every file without silent collisions or overwrites.
+#[tokio::test]
+async fn test_long_multivolume_and_over255_filenames_preserve_uniqueness_without_overwrite() {
+    let tmp = TempDir::new().unwrap();
+
+    // Case A: 236..239-byte multi-volume filenames (under OS 255-byte component limit)
+    let pad212 = "Z".repeat(212);
+    let rar1_name = format!("Long.Release.{pad212}.part01.rar");
+    let rar2_name = format!("Long.Release.{pad212}.part02.rar");
+    let rar3_name = format!("Long.Release.{pad212}.part03.rar");
+    let par1_name = format!("Long.Release.{pad212}.vol00+01.par2");
+    let par2_name = format!("Long.Release.{pad212}.vol01+02.par2");
+    assert!(rar1_name.len() > 220 && rar1_name.len() <= 255);
+    assert!(par2_name.len() > 220 && par2_name.len() <= 255);
+
+    let rar1_data = vec![0x11u8; 4096];
+    let rar2_data = vec![0x22u8; 5120];
+    let rar3_data = vec![0x33u8; 6144];
+    let par1_data = vec![0x44u8; 1024];
+    let par2_data = vec![0x55u8; 1536];
+
+    let files_a: Vec<(&str, &[u8])> = vec![
+        (&rar1_name, &rar1_data),
+        (&rar2_name, &rar2_data),
+        (&rar3_name, &rar3_data),
+        (&par1_name, &par1_data),
+        (&par2_name, &par2_data),
+    ];
+    let (nzb_a, articles_a) = build_nzb_for_files(
+        "longmultivol",
+        &files_a,
+        8 * 1024,
+        NzbMeta::default(),
+        "alt.binaries.test",
+        1_700_000_000,
+    );
+
+    // Case B: >255-byte sibling filenames with distinct sizes & content
+    let pad230 = "Y".repeat(230);
+    let cd1_name = format!("Very.Long.Release.Name.{pad230}.CD1.mkv");
+    let cd2_name = format!("Very.Long.Release.Name.{pad230}.CD2.mkv");
+    assert!(cd1_name.len() > 255 && cd2_name.len() > 255);
+
+    let cd1_data = make_deterministic_mp4(12_299);
+    let cd2_data = make_deterministic_mp4(8_197);
+    let nfo_data = b"release-nfo-body".to_vec();
+    let cd1_sha = sha256_hex(&cd1_data);
+    let cd2_sha = sha256_hex(&cd2_data);
+
+    let files_b: Vec<(&str, &[u8])> = vec![
+        (&cd1_name, &cd1_data),
+        (&cd2_name, &cd2_data),
+        ("info.nfo", &nfo_data),
+    ];
+    let (nzb_b, articles_b) = build_nzb_for_files(
+        "over255",
+        &files_b,
+        8 * 1024,
+        NzbMeta::default(),
+        "alt.binaries.test",
+        1_700_000_000,
+    );
+
+    let nntp_state = Arc::new(MockNntpState::default());
+    nntp_state.insert_articles(articles_a);
+    nntp_state.insert_articles(articles_b);
+    let nntp = MockNntpServer::start_plain(nntp_state.clone()).await;
+
+    let mut cfg = Config::with_base_dir(tmp.path().join("long_filenames_no_overwrite"));
+    cfg.servers = vec![local_srv("sim", nntp.addr.port())];
+    let engine = NzbEngine::new(cfg).unwrap();
+
+    // Run Case A (Download-only PP so raw multi-volume files publish directly)
+    let add_a = engine
+        .add_nzb_bytes(
+            "long-multivol.nzb",
+            nzb_a.as_bytes(),
+            AddJobOptions {
+                name: Some("Long.MultiVol.2026".into()),
+                pp: Some(PostProcessLevel::Download),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let id_a = add_a.nzo_ids[0].clone();
+    let db_files_a = engine.store.get_job_files(&id_a).unwrap();
+    let unique_a: std::collections::HashSet<&str> =
+        db_files_a.iter().map(|f| f.filename.as_str()).collect();
+    assert_eq!(unique_a.len(), 5, "all 5 long multi-volume filenames must be unique");
+    assert!(unique_a.contains(rar1_name.as_str()));
+    assert!(unique_a.contains(rar2_name.as_str()));
+    assert!(unique_a.contains(rar3_name.as_str()));
+    assert!(unique_a.contains(par1_name.as_str()));
+    assert!(unique_a.contains(par2_name.as_str()));
+
+    // Run Case B
+    let add_b = engine
+        .add_nzb_bytes(
+            "over255.nzb",
+            nzb_b.as_bytes(),
+            AddJobOptions {
+                name: Some("Over255.Siblings.2026".into()),
+                pp: Some(PostProcessLevel::Delete),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let id_b = add_b.nzo_ids[0].clone();
+    let db_files_b = engine.store.get_job_files(&id_b).unwrap();
+    let unique_b: std::collections::HashSet<&str> =
+        db_files_b.iter().map(|f| f.filename.as_str()).collect();
+    assert_eq!(unique_b.len(), 3, "all 3 overlong sibling filenames must be unique");
+    for f in &db_files_b {
+        assert!(f.filename.len() <= 255);
+    }
+
+    engine.run_until_idle().await.unwrap();
+
+    let done_a = engine.store.get_job(&id_a).unwrap().unwrap();
+    assert_eq!(done_a.status, JobStatus::Completed);
+    let dir_a = done_a.final_dir.unwrap();
+    assert_eq!(std::fs::read(dir_a.join(&rar1_name)).unwrap(), rar1_data);
+    assert_eq!(std::fs::read(dir_a.join(&rar2_name)).unwrap(), rar2_data);
+    assert_eq!(std::fs::read(dir_a.join(&rar3_name)).unwrap(), rar3_data);
+
+    let done_b = engine.store.get_job(&id_b).unwrap().unwrap();
+    assert_eq!(done_b.status, JobStatus::Completed);
+    let dir_b = done_b.final_dir.unwrap();
+    let published_mkvs: Vec<std::path::PathBuf> = std::fs::read_dir(&dir_b)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("mkv"))
+        .collect();
+    assert_eq!(
+        published_mkvs.len(),
+        2,
+        "both >255-byte CD1/CD2 mkv files must exist without overwriting each other: {:?}",
+        published_mkvs
+    );
+    let mut published_shas: Vec<String> = published_mkvs
+        .iter()
+        .map(|p| sha256_hex(&std::fs::read(p).unwrap()))
+        .collect();
+    published_shas.sort();
+    let mut expected_shas = vec![cd1_sha, cd2_sha];
+    expected_shas.sort();
+    assert_eq!(published_shas, expected_shas);
+
+    nntp.shutdown();
+}

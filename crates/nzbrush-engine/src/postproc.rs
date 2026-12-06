@@ -1359,7 +1359,7 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
     let dest_for_publish = if omit_subdir {
         target_base.clone()
     } else {
-        let desired = target_base.join(nzbrush_core::nzb::sanitize_filename(&job.name));
+        let desired = target_base.join(nzbrush_core::nzb::sanitize_dir_name(&job.name));
         unique_dir_path(&desired)
     };
 

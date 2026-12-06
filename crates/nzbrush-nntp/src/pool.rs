@@ -789,11 +789,18 @@ impl ProviderPool {
         let providers = self.providers.lock().clone();
         let mut best: Option<(Duration, Arc<ProviderRuntime>, String, String)> = None;
         for p in providers {
-            let (name, enabled, retention_days, priority) = {
+            let (name, enabled, retention_days, priority, optional) = {
                 let cfg = p.config.lock();
-                (cfg.name.clone(), cfg.enabled, cfg.retention_days, cfg.priority)
+                (
+                    cfg.name.clone(),
+                    cfg.enabled,
+                    cfg.retention_days,
+                    cfg.priority,
+                    cfg.optional,
+                )
             };
             if !enabled
+                || optional
                 || excluded_servers.contains(&name)
                 || p.quota_exhausted.load(Ordering::Relaxed)
                 || p.is_auth_locked()
@@ -1362,6 +1369,36 @@ impl ProviderPool {
                             Err(e) => {
                                 drop(permit);
                                 if e.is_temporary_provider_backoff() {
+                                    let is_temp_auth =
+                                        matches!(e, NntpError::TemporaryAuthUnavailable(_));
+                                    let is_backup_prio = self.is_backup_priority_provider(&provider);
+                                    let skip_without_global_pause = (!is_required && is_optional)
+                                        || (is_temp_auth
+                                            && is_backup_prio
+                                            && (g_idx > 0 || has_more_providers));
+                                    if skip_without_global_pause {
+                                        if is_temp_auth {
+                                            self.record_auth_failure(&provider, &e, true);
+                                        } else {
+                                            let _ = self.apply_connection_limit_backoff(&provider, &e);
+                                        }
+                                        let warn_msg = if is_temp_auth {
+                                            format!(
+                                                "Provider '{}' authentication service temporarily unavailable: {}",
+                                                srv_name, e
+                                            )
+                                        } else {
+                                            format!(
+                                                "Optional provider '{}' temporarily skipped: {}",
+                                                srv_name, e
+                                            )
+                                        };
+                                        if !provider_warnings.contains(&warn_msg) {
+                                            provider_warnings.push(warn_msg);
+                                        }
+                                        switch_to_next_provider = true;
+                                        break;
+                                    }
                                     let cooldown = self.apply_connection_limit_backoff(&provider, &e);
                                     let fail_tu = TemporaryProviderUnavailable {
                                         server_name: srv_name.clone(),
@@ -1529,6 +1566,36 @@ impl ProviderPool {
 
                         if let Some(ref ferr) = fatal_server_err {
                             if ferr.is_temporary_provider_backoff() {
+                                let is_temp_auth =
+                                    matches!(ferr, NntpError::TemporaryAuthUnavailable(_));
+                                let is_backup_prio = self.is_backup_priority_provider(&provider);
+                                let skip_without_global_pause = (!is_required && is_optional)
+                                    || (is_temp_auth
+                                        && is_backup_prio
+                                        && (g_idx > 0 || has_more_providers));
+                                if skip_without_global_pause {
+                                    if is_temp_auth {
+                                        self.record_auth_failure(&provider, ferr, true);
+                                    } else {
+                                        let _ = self.apply_connection_limit_backoff(&provider, ferr);
+                                    }
+                                    let warn_msg = if is_temp_auth {
+                                        format!(
+                                            "Provider '{}' authentication service temporarily unavailable: {}",
+                                            srv_name, ferr
+                                        )
+                                    } else {
+                                        format!(
+                                            "Optional provider '{}' temporarily skipped: {}",
+                                            srv_name, ferr
+                                        )
+                                    };
+                                    if !provider_warnings.contains(&warn_msg) {
+                                        provider_warnings.push(warn_msg);
+                                    }
+                                    switch_to_next_provider = true;
+                                    break;
+                                }
                                 let cooldown = self.apply_connection_limit_backoff(&provider, ferr);
                                 let fail_tu = TemporaryProviderUnavailable {
                                     server_name: srv_name.clone(),
@@ -3376,6 +3443,70 @@ impl ProviderPool {
                 return true;
             }
 
+            let has_failover =
+                !is_required && (st.has_other_alive_provider(p_idx) || next_group.is_some());
+            let is_temp_auth = matches!(err, NntpError::TemporaryAuthUnavailable(_));
+            let is_backup_prio = self.is_backup_priority_provider(provider);
+
+            // A backup or optional server whose auth backend is temporarily unavailable—or an
+            // optional server hitting connection limits—must NEVER trigger a global queue pause
+            // that blocks unrelated jobs served by healthy primary providers.
+            let skip_without_global_pause = (!is_required && is_optional)
+                || (is_temp_auth && is_backup_prio && (g_idx > 0 || has_failover));
+            if skip_without_global_pause {
+                if is_temp_auth {
+                    self.record_auth_failure(provider, &err, true);
+                } else {
+                    let _ = self.apply_connection_limit_backoff(provider, &err);
+                }
+                let warn_msg = if is_temp_auth {
+                    format!(
+                        "Provider '{}' authentication service temporarily unavailable: {}",
+                        srv_name, err
+                    )
+                } else {
+                    format!(
+                        "Optional provider '{}' temporarily skipped: {}",
+                        srv_name, err
+                    )
+                };
+                if !st.provider_warnings.contains(&warn_msg) {
+                    st.provider_warnings.push(warn_msg);
+                }
+                st.alive_providers[p_idx] = false;
+                let mut route_skip = |st: &mut DynamicGroupState, mut item: DynamicQueuedItem| {
+                    item.done_providers[p_idx] = true;
+                    if !item.saw_healthy_430 && !is_optional {
+                        item.last_error = Some((srv_name.to_string(), err.clone()));
+                    }
+                    route_dynamic_after_provider_done(
+                        st,
+                        item,
+                        next_group,
+                        control,
+                        internal_stop,
+                        terminal_errors,
+                    );
+                };
+                if let Some(h) = head {
+                    route_skip(&mut st, h);
+                }
+                for item in collateral {
+                    route_skip(&mut st, item);
+                }
+                let mut keep = VecDeque::with_capacity(st.queue.len());
+                while let Some(item) = st.queue.pop_front() {
+                    if st.has_untried_alive_provider(&item) {
+                        keep.push_back(item);
+                    } else {
+                        route_skip(&mut st, item);
+                    }
+                }
+                st.queue = keep;
+                work_notify.notify_waiters();
+                return true;
+            }
+
             let cooldown = self.apply_connection_limit_backoff(provider, &err);
             let fail_tu = TemporaryProviderUnavailable {
                 server_name: srv_name.to_string(),
@@ -3384,8 +3515,6 @@ impl ProviderPool {
                 manual_resume_required: false,
             };
 
-            let has_failover =
-                !is_required && (st.has_other_alive_provider(p_idx) || next_group.is_some());
             if has_failover {
                 st.alive_providers[p_idx] = false;
                 if st.group_limit_hit.is_none() {
@@ -4115,6 +4244,52 @@ impl ProviderPool {
                 return true;
             }
 
+            let has_failover =
+                !is_required && (st.has_other_alive_provider(p_idx) || has_next_group);
+            let is_temp_auth = matches!(err, NntpError::TemporaryAuthUnavailable(_));
+            let is_backup_prio = self.is_backup_priority_provider(provider);
+
+            let skip_without_global_pause = (!is_required && is_optional)
+                || (is_temp_auth && is_backup_prio && (g_idx > 0 || has_failover));
+            if skip_without_global_pause {
+                if is_temp_auth {
+                    self.record_auth_failure(provider, &err, true);
+                } else {
+                    let _ = self.apply_connection_limit_backoff(provider, &err);
+                }
+                let warn_msg = if is_temp_auth {
+                    format!(
+                        "Provider '{}' authentication service temporarily unavailable: {}",
+                        srv_name, err
+                    )
+                } else {
+                    format!(
+                        "Optional provider '{}' temporarily skipped: {}",
+                        srv_name, err
+                    )
+                };
+                if !st.provider_warnings.contains(&warn_msg) {
+                    st.provider_warnings.push(warn_msg);
+                }
+                st.alive_providers[p_idx] = false;
+                let apply_skip = |mut item: QueuedItem| -> QueuedItem {
+                    item.done_providers[p_idx] = true;
+                    if !item.saw_healthy_430 && !is_optional {
+                        item.last_error = Some((srv_name.to_string(), err.clone()));
+                    }
+                    item
+                };
+                if let Some(h) = head {
+                    st.route_after_provider_done(apply_skip(h));
+                }
+                for item in collateral {
+                    st.route_after_provider_done(apply_skip(item));
+                }
+                st.sweep_orphaned_items_with_limit(None, None);
+                work_notify.notify_waiters();
+                return true;
+            }
+
             let cooldown = self.apply_connection_limit_backoff(provider, &err);
             let fail_tu = TemporaryProviderUnavailable {
                 server_name: srv_name.to_string(),
@@ -4123,8 +4298,6 @@ impl ProviderPool {
                 manual_resume_required: false,
             };
 
-            let has_failover =
-                !is_required && (st.has_other_alive_provider(p_idx) || has_next_group);
             if has_failover {
                 st.alive_providers[p_idx] = false;
                 if let Some(mut h) = head {
@@ -4386,7 +4559,10 @@ impl ProviderPool {
             }
             Err(e) => {
                 drop(connect_guard);
+                let skip_connect_limit_backoff = matches!(e, NntpError::TemporaryAuthUnavailable(_))
+                    && (srv_cfg.optional || self.is_backup_priority_provider(provider));
                 if e.is_temporary_provider_backoff()
+                    && !skip_connect_limit_backoff
                     && provider.active_conns.load(Ordering::Acquire) == 0
                     && provider.in_flight_connects.load(Ordering::Acquire) == 0
                 {
@@ -4408,6 +4584,8 @@ impl ProviderPool {
         is_non_pausing_backup: bool,
     ) {
         *provider.last_error.lock() = Some(err.to_string());
+        provider.in_limit_backoff.store(false, Ordering::Release);
+        *provider.backoff_until.lock() = None;
         if is_non_pausing_backup {
             // Count at most one auth failure round per active cooldown window so concurrent
             // workers failing together on a single transient glitch never inflate rounds.

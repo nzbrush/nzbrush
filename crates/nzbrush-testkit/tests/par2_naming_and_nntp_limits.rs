@@ -1951,3 +1951,131 @@ async fn test_retention_promoted_backup_transient_auth_recovers_automatically() 
     primary.shutdown();
     backup.shutdown();
 }
+
+/// Verifies that when a healthy primary serves unrelated jobs, a backup server returning a
+/// temporary authentication backend outage (`481 Authentication temporarily unavailable, try again later`)
+/// or an optional server hitting a connection limit (`502 max number of simultaneous IP addresses reached: 2`)
+/// MUST NOT pause the global queue or block subsequent jobs served by the healthy primary.
+#[tokio::test]
+async fn test_backup_temp_auth_outage_and_optional_limit_do_not_pause_queue_or_block_primary_jobs() {
+    let tmp = TempDir::new().unwrap();
+    let fix = build_three_part_fixture();
+
+    let scenarios = [
+        (
+            "non_optional_backup_temp_auth",
+            false,
+            "481 Authentication temporarily unavailable, try again later",
+        ),
+        (
+            "optional_backup_temp_auth",
+            true,
+            "481 Authentication temporarily unavailable, try again later",
+        ),
+        (
+            "optional_backup_conn_limit",
+            true,
+            "502 max number of simultaneous IP addresses reached: 2",
+        ),
+    ];
+
+    for (label, backup_optional, backup_error_line) in scenarios {
+        // Primary has all segments for Job 2, but misses part2 of Job 1 (430 -> triggers failover to backup)
+        let primary_state = Arc::new(MockNntpState::default());
+        primary_state.insert_articles(fix.articles.clone());
+        primary_state.articles.lock().remove("part2@nzbrush.invalid");
+
+        // Build a distinct Job 2 whose segments are all present on healthy primary
+        let job2_payload = b"healthy-primary-job2-payload-bytes".to_vec();
+        let job2_sha = sha256_hex(&job2_payload);
+        let job2_files: Vec<(&str, &[u8])> = vec![("job2.bin", job2_payload.as_slice())];
+        let (job2_nzb, job2_articles) = build_nzb_for_files(
+            &format!("job2_{label}"),
+            &job2_files,
+            1024,
+            NzbMeta::default(),
+            "alt.binaries.test",
+            1_700_000_000,
+        );
+        primary_state.insert_articles(job2_articles);
+        let primary = MockNntpServer::start_plain(primary_state.clone()).await;
+
+        let backup_state = Arc::new(MockNntpState::default());
+        *backup_state.auth_error_always.lock() = Some(backup_error_line.to_string());
+        let backup = MockNntpServer::start_plain(backup_state.clone()).await;
+
+        let mut cfg = Config::with_base_dir(tmp.path().join(label));
+        let srv_primary = local_srv("primary_healthy", primary.addr.port(), 2, 0);
+        let mut srv_backup = local_srv("backup_degraded", backup.addr.port(), 2, 1);
+        srv_backup.optional = backup_optional;
+        srv_backup.username = "bob".into();
+        srv_backup.password = "secret".into();
+        cfg.servers = vec![srv_primary, srv_backup];
+
+        let engine = NzbEngine::new(cfg).unwrap();
+        engine
+            .pool
+            .set_connection_limit_backoff_base(Duration::from_millis(15));
+
+        let add1 = engine
+            .add_nzb_bytes(
+                "job1.nzb",
+                fix.nzb_xml.as_bytes(),
+                AddJobOptions {
+                    name: Some(format!("job1_{label}")),
+                    pp: Some(PostProcessLevel::Delete),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let nzo1 = add1.nzo_ids[0].clone();
+
+        let add2 = engine
+            .add_nzb_bytes(
+                "job2.nzb",
+                job2_nzb.as_bytes(),
+                AddJobOptions {
+                    name: Some(format!("job2_{label}")),
+                    pp: Some(PostProcessLevel::Delete),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let nzo2 = add2.nzo_ids[0].clone();
+
+        engine.run_until_idle().await.unwrap();
+
+        assert!(
+            !engine.is_global_paused(),
+            "scenario '{label}' must NOT pause the global queue"
+        );
+        let j1 = engine.store.get_job(&nzo1).unwrap().unwrap();
+        assert_eq!(
+            j1.status,
+            JobStatus::Failed,
+            "scenario '{label}': job1 missing segment on primary should fail normally rather than stalling queue"
+        );
+        let j2 = engine.store.get_job(&nzo2).unwrap().unwrap();
+        assert_eq!(
+            j2.status,
+            JobStatus::Completed,
+            "scenario '{label}': job2 must complete uninterrupted on healthy primary"
+        );
+        assert_eq!(
+            sha256_hex(&std::fs::read(j2.final_dir.unwrap().join("job2.bin")).unwrap()),
+            job2_sha
+        );
+
+        let warnings = engine.store.list_warnings().unwrap();
+        assert!(
+            warnings.iter().any(|w| w.text.contains("backup_degraded")),
+            "scenario '{label}' should record a warning for backup_degraded, got {:?}",
+            warnings
+        );
+
+        primary.shutdown();
+        backup.shutdown();
+    }
+}
