@@ -1,0 +1,1018 @@
+mod batch;
+mod dynamic_stream;
+mod dynamic_worker;
+mod health;
+mod runtime;
+mod slots;
+mod stats;
+mod stream;
+#[cfg(test)]
+mod tests;
+
+pub use runtime::ProviderRuntime;
+
+use crate::client::NntpConnection;
+use crate::protocol::{NntpError, NntpResult};
+use crate::throttle::BandwidthLimiter;
+use jiff::civil::Date;
+use jiff::Timestamp;
+use nzbrush_core::config::{ProxyConfig, ServerConfig};
+use nzbrush_core::state::ServerStatsRecord;
+use parking_lot::Mutex;
+use stats::SpeedMeter;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::Notify;
+
+/// Brief backoff before reconnecting after a transient server error (e.g., 503 or transient 502).
+pub(super) const TRANSIENT_RETRY_BACKOFF: Duration = Duration::from_millis(50);
+/// Default base backoff when a provider rejects connections due to concurrent IP/connection limits.
+const DEFAULT_CONNECTION_LIMIT_BACKOFF_BASE: Duration = Duration::from_secs(2);
+/// Upper cap for exponential backoff on connection/IP limit responses.
+const CONNECTION_LIMIT_BACKOFF_MAX: Duration = Duration::from_secs(30);
+/// Minimum recoverable queue pause duration (seconds) when all providers are limit-blocked in production.
+const DEFAULT_PROVIDER_LIMIT_PAUSE_SECS: u64 = 15;
+/// Upper cap (seconds) for escalated timed pauses on persistent connection/IP limits (15 minutes).
+pub(super) const MAX_PROVIDER_LIMIT_PAUSE_SECS: u64 = 900;
+/// Maximum consecutive automatic retry pause rounds before transitioning to manual-resume pause.
+pub(super) const MAX_AUTO_RETRY_LIMIT_ROUNDS: usize = 8;
+/// Default base cooldown for non-pausing backup/optional provider authentication failures (5 min).
+const DEFAULT_BACKUP_AUTH_BACKOFF_BASE: Duration = Duration::from_secs(300);
+/// Upper cap for exponential cooldown on backup/optional provider authentication failures (1 hour).
+pub(super) const BACKUP_AUTH_BACKOFF_MAX: Duration = Duration::from_secs(3600);
+
+/// A single article fetch request submitted to [`ProviderPool::fetch_stream`].
+#[derive(Debug, Clone)]
+pub struct FetchWorkItem {
+    /// Caller-defined opaque identifier (e.g., segment index).
+    pub id: usize,
+    /// Bracketed NNTP Message-ID (e.g., `"<part1@example>"`).
+    pub message_id: String,
+    /// Optional size hint in bytes used to pre-size the article body buffer (`0` = default).
+    pub expected_bytes: usize,
+}
+
+/// A dynamically fed article fetch request for [`ProviderPool::fetch_stream_dynamic`],
+/// allowing a single job-level stream to span multiple files and optional per-file newsgroups.
+#[derive(Debug, Clone)]
+pub struct DynamicWorkItem {
+    pub item: FetchWorkItem,
+    pub group: Option<String>,
+}
+
+/// Fine-grained stop controls for streaming article fetches.
+///
+/// - `stop_sending`: immediately prevents workers from dequeuing or writing any new `BODY`
+///   commands, while allowing commands already in flight on a socket to finish reading and emit
+///   their results cleanly (so zero articles are lost or re-requested on resume).
+/// - `abort_reads`: immediately aborts even in-flight socket reads (used for hard cancellation,
+///   job deletion, or shutdown timeout escalation).
+#[derive(Debug, Clone)]
+pub struct StreamControl {
+    pub stop_sending: Arc<AtomicBool>,
+    pub abort_reads: Arc<AtomicBool>,
+    pub notify: Arc<Notify>,
+}
+
+impl Default for StreamControl {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StreamControl {
+    pub fn new() -> Self {
+        Self {
+            stop_sending: Arc::new(AtomicBool::new(false)),
+            abort_reads: Arc::new(AtomicBool::new(false)),
+            notify: Arc::new(Notify::new()),
+        }
+    }
+
+    /// Immediately stop issuing new `BODY` commands while letting already-sent commands drain.
+    pub fn request_stop_sending(&self) {
+        self.stop_sending.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    /// Immediately abort both sending and in-flight reads.
+    pub fn request_abort(&self) {
+        self.stop_sending.store(true, Ordering::SeqCst);
+        self.abort_reads.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    #[inline]
+    pub fn is_stop_sending(&self) -> bool {
+        self.stop_sending.load(Ordering::SeqCst) || self.abort_reads.load(Ordering::SeqCst)
+    }
+
+    #[inline]
+    pub fn is_abort_reads(&self) -> bool {
+        self.abort_reads.load(Ordering::SeqCst)
+    }
+}
+
+/// Outcome emitted for a single article from [`ProviderPool::fetch_stream`].
+#[derive(Debug)]
+pub struct FetchWorkResult {
+    pub id: usize,
+    pub message_id: String,
+    pub provider_id: String,
+    pub outcome: NntpResult<Vec<u8>>,
+    /// Pre-decoded yEnc frame when [`FetchStreamOptions::decode_yenc`] is enabled.
+    pub decoded: Option<nzbrush_core::error::Result<nzbrush_core::yenc::YencFrame>>,
+    pub wire_bytes: u64,
+}
+
+/// Options controlling a [`ProviderPool::fetch_stream`] execution.
+#[derive(Debug, Clone, Default)]
+pub struct FetchStreamOptions {
+    /// Optional NNTP newsgroup to select via `GROUP` when a provider has `send_group = true`.
+    pub group: Option<String>,
+    /// Optional post Unix timestamp (seconds) for server retention filtering.
+    pub post_date: Option<i64>,
+    /// Provider names to exclude from this fetch (e.g., after corrupt payload failover).
+    pub excluded_servers: HashSet<String>,
+    /// Optional cap on total concurrent connections spawned per priority group (`0` = use provider configs).
+    pub max_connections: usize,
+    /// When `true`, dynamic stream workers decode yEnc directly on the worker core while the
+    /// raw body is still L2-cache-hot and release the raw buffer immediately.
+    pub decode_yenc: bool,
+    /// When `true`, this stream preempts normal-priority streams on the same provider so
+    /// urgent fetches (such as on-demand PAR2 recovery volumes) acquire connection permits
+    /// without waiting behind large active downloads, while strictly honoring server caps.
+    pub high_priority: bool,
+}
+
+/// Summary returned when [`ProviderPool::fetch_stream`] completes or is cancelled.
+#[derive(Debug, Default)]
+pub struct FetchStreamSummary {
+    /// Set if a `Required` server encountered an unrecoverable failure.
+    pub required_failure: Option<RequiredServerFailure>,
+    /// Set if all available providers were temporarily blocked (e.g. concurrent IP or
+    /// connection limit `502`) so segments remain retryable instead of marked missing.
+    pub temporary_unavailable: Option<TemporaryProviderUnavailable>,
+    /// Set if authentication failed on the sole/primary non-optional provider(s) so
+    /// segments remain retryable instead of being misclassified as missing.
+    pub auth_failure: Option<ProviderAuthFailure>,
+    /// Deduplicated non-fatal provider warnings (e.g. an optional or backup server failing auth).
+    pub provider_warnings: Vec<String>,
+    /// Provider names that hit quota limits during this stream.
+    pub quota_alerts: Vec<String>,
+    /// Unfetched work items remaining when cancellation was triggered.
+    pub cancelled_items: Vec<FetchWorkItem>,
+}
+
+/// Reason a Required server forced a global queue pause.
+#[derive(Debug, Clone)]
+pub struct RequiredServerFailure {
+    pub server_name: String,
+    pub reason: String,
+}
+
+/// Scope of a temporary provider unavailability wait returned by [`ProviderPool`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProviderWaitScope {
+    /// Pause the global download queue (used when a `required` server fails or when no other
+    /// healthy primary provider can serve unrelated jobs).
+    #[default]
+    GlobalQueue,
+    /// Defer only the affected job until the provider's cooldown expires while leaving the
+    /// global queue running so unrelated jobs on healthy providers complete immediately.
+    JobOnly,
+}
+
+/// Reason all available providers are temporarily unable to serve articles
+/// (e.g. concurrent IP / connection limit `502` or temporary auth backend outage `481`/`482`),
+/// preserving retryable segments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TemporaryProviderUnavailable {
+    pub server_name: String,
+    pub reason: String,
+    pub retry_after_secs: u64,
+    /// When `true`, automatic retry rounds are exhausted (manual resume for `GlobalQueue`,
+    /// or terminal provider-unavailable failure for `JobOnly`).
+    pub manual_resume_required: bool,
+    pub scope: ProviderWaitScope,
+    /// Monotonic backoff wave identifier for this provider so multiple deferred jobs count at
+    /// most one round per shared provider backoff wave rather than diluting each other's budget.
+    pub wave_id: u64,
+    /// `true` when observed from an already-active backoff window without issuing a new probe.
+    pub from_active_backoff: bool,
+    /// Provider's `success_epoch` snapshot captured before/at the moment this temporary failure
+    /// was classified, so the engine can detect any concurrent recovery that raced with deferral.
+    pub success_epoch_at_failure: u64,
+    /// When `true`, indicates a single bounded timed auto-retry before escalating to manual
+    /// intervention (e.g. a retention-promoted sole backup's first authentication rejection).
+    pub single_retry_only: bool,
+}
+
+/// Unified scheduling decision for a temporary provider failure (`ConnectionLimit` or
+/// `TemporaryAuthUnavailable`), evaluated against article-level eligibility and pool health.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TemporaryProviderDecision {
+    /// Best-effort `optional=true` provider when another eligible provider exists for this
+    /// article: skip with warning and per-provider cooldown without pausing or deferring.
+    SkipOptional,
+    /// Non-required provider with another eligible provider still remaining for this article:
+    /// fail over while carrying temporary-unavailability provenance so a downstream `430`
+    /// does not falsely mark the article missing.
+    FailoverCarryingLimit { scope: ProviderWaitScope },
+    /// No eligible failover remains for this article (or provider is `required=true`):
+    /// retain the article as retryable and wait for this provider with bounded backoff.
+    WaitProvider { scope: ProviderWaitScope },
+}
+
+#[derive(Clone, Default)]
+pub(super) struct ArticleProviderContext {
+    pub(super) post_date: Option<i64>,
+    pub(super) excluded_servers: Arc<HashSet<String>>,
+}
+
+/// Credential failure on a primary/sole non-optional provider.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderAuthFailure {
+    pub server_name: String,
+    pub reason: String,
+}
+
+/// Outcome of fetching a batch of articles across the provider pool.
+#[derive(Debug)]
+pub struct BatchFetchOutcome {
+    /// Indexed per input article: Ok((server_name, body_bytes)) or Err(last_error)
+    pub results: Vec<NntpResult<(String, Vec<u8>)>>,
+    /// Set if a `Required` server encountered a connection/auth/quota/timeout failure.
+    pub required_failure: Option<RequiredServerFailure>,
+    /// Set if all available providers were temporarily blocked (e.g. concurrent IP/connection limit).
+    pub temporary_unavailable: Option<TemporaryProviderUnavailable>,
+    /// Set if a primary/sole non-optional provider failed authentication.
+    pub auth_failure: Option<ProviderAuthFailure>,
+    /// Non-fatal provider warnings (e.g. optional/backup auth failures).
+    pub provider_warnings: Vec<String>,
+    /// Servers that hit quota limits during this batch.
+    pub quota_alerts: Vec<String>,
+}
+
+/// Multi-provider NNTP connection pool & priority scheduler.
+pub struct ProviderPool {
+    providers: Mutex<Vec<Arc<ProviderRuntime>>>,
+    proxy: Mutex<ProxyConfig>,
+    default_pipeline_depth: AtomicUsize,
+    max_art_tries: AtomicUsize,
+    limiter: Arc<BandwidthLimiter>,
+    pub total_bytes_downloaded: AtomicU64,
+    pub total_retries: AtomicU64,
+    speed_meter: Mutex<SpeedMeter>,
+    connection_limit_backoff_base: Mutex<Duration>,
+    auth_retry_backoff_base: Mutex<Duration>,
+}
+
+impl ProviderPool {
+    pub fn new(
+        servers: Vec<ServerConfig>,
+        proxy: ProxyConfig,
+        default_pipeline_depth: usize,
+        max_art_tries: u32,
+        bandwidth_limit_bps: u64,
+        persisted_stats: &[ServerStatsRecord],
+    ) -> Self {
+        let stats_map: HashMap<&str, &ServerStatsRecord> = persisted_stats
+            .iter()
+            .map(|s| (s.server_name.as_str(), s))
+            .collect();
+        let providers = servers
+            .into_iter()
+            .map(|s| {
+                let st = stats_map.get(s.name.as_str()).copied();
+                Arc::new(ProviderRuntime::new(s, st))
+            })
+            .collect();
+        Self {
+            providers: Mutex::new(providers),
+            proxy: Mutex::new(proxy),
+            default_pipeline_depth: AtomicUsize::new(default_pipeline_depth.max(1)),
+            max_art_tries: AtomicUsize::new(max_art_tries.max(1) as usize),
+            limiter: Arc::new(BandwidthLimiter::new(bandwidth_limit_bps)),
+            total_bytes_downloaded: AtomicU64::new(0),
+            total_retries: AtomicU64::new(0),
+            speed_meter: Mutex::new(SpeedMeter::default()),
+            connection_limit_backoff_base: Mutex::new(DEFAULT_CONNECTION_LIMIT_BACKOFF_BASE),
+            auth_retry_backoff_base: Mutex::new(DEFAULT_BACKUP_AUTH_BACKOFF_BASE),
+        }
+    }
+
+    /// Update global download speed limit in bytes/sec (`0` = unlimited).
+    pub fn set_speed_limit(&self, bps: u64) {
+        self.limiter.set_limit(bps);
+    }
+
+    /// Return current global download speed limit in bytes/sec (`0` = unlimited).
+    pub fn speed_limit_bps(&self) -> u64 {
+        self.limiter.limit_bps()
+    }
+
+    /// Apply updated network settings (proxy and download bandwidth cap) live to the pool.
+    pub fn apply_network_config(&self, proxy: ProxyConfig, bandwidth_limit_bps: u64) {
+        *self.proxy.lock() = proxy;
+        self.limiter.set_limit(bandwidth_limit_bps);
+    }
+
+    /// Override the base exponential backoff used when a provider rejects connections with a
+    /// concurrent IP/connection limit (primarily useful in tests to keep runtimes fast).
+    pub fn set_connection_limit_backoff_base(&self, base: Duration) {
+        *self.connection_limit_backoff_base.lock() = base.max(Duration::from_millis(1));
+    }
+
+    /// Override the base exponential cooldown used for non-pausing backup/optional auth failures.
+    pub fn set_auth_retry_backoff_base(&self, base: Duration) {
+        *self.auth_retry_backoff_base.lock() = base.max(Duration::from_millis(1));
+    }
+
+    /// Allow a single fresh authentication probe on a new job for backup/optional providers that
+    /// hit only a single transient auth failure in an earlier job. Repeated failures stay in
+    /// bounded exponential cooldown to prevent credential lockout.
+    pub fn allow_backup_auth_probe_for_new_job(&self) {
+        let now = Instant::now();
+        let guard = self.providers.lock();
+        for p in guard.iter() {
+            p.allow_backup_auth_probe_for_new_job(now);
+        }
+    }
+
+    /// Return human-readable warnings for any enabled backup/optional providers currently
+    /// skipped due to an active authentication cooldown window.
+    pub fn active_backup_auth_cooldown_warnings(&self) -> Vec<String> {
+        self.providers
+            .lock()
+            .iter()
+            .filter_map(|p| p.active_auth_cooldown_warning())
+            .collect()
+    }
+
+    /// Returns `true` if `provider` is configured as optional or has strictly lower priority
+    /// (higher numeric priority value) than at least one other enabled provider.
+    pub(super) fn is_backup_priority_provider(&self, provider: &ProviderRuntime) -> bool {
+        let cfg = provider.config_snapshot();
+        if cfg.optional {
+            return true;
+        }
+        let min_enabled_prio = self
+            .providers
+            .lock()
+            .iter()
+            .map(|p| p.config_snapshot())
+            .filter(|c| c.enabled)
+            .map(|c| c.priority)
+            .min()
+            .unwrap_or(cfg.priority);
+        cfg.priority > min_enabled_prio
+    }
+
+    /// Returns `true` if another provider in the pool is genuinely eligible to serve an article
+    /// with the given `post_date` and `excluded_servers` (distinct from merely being `enabled`
+    /// in config: respects retention, exclusions, quota exhaustion, and permanent auth locks).
+    pub(super) fn has_other_eligible_provider_for_article(
+        &self,
+        exclude_name: &str,
+        post_date: Option<i64>,
+        excluded_servers: &HashSet<String>,
+    ) -> bool {
+        self.providers
+            .lock()
+            .iter()
+            .any(|p| p.is_eligible_for_article_other_than(exclude_name, post_date, excluded_servers))
+    }
+
+    /// Returns `true` if another enabled provider in the pool is currently healthy and able to
+    /// serve unrelated jobs (e.g. a healthy primary while a backup provider backs off).
+    fn has_other_healthy_enabled_provider(&self, exclude_name: &str) -> bool {
+        let now = Instant::now();
+        self.providers
+            .lock()
+            .iter()
+            .any(|p| p.is_healthy_enabled_other_than(exclude_name, now))
+    }
+
+    pub(super) fn wait_scope_for_provider(
+        &self,
+        provider: &ProviderRuntime,
+        is_required: bool,
+    ) -> ProviderWaitScope {
+        if is_required {
+            return ProviderWaitScope::GlobalQueue;
+        }
+        let srv_name = provider.name();
+        if self.is_backup_priority_provider(provider)
+            && self.has_other_healthy_enabled_provider(&srv_name)
+        {
+            ProviderWaitScope::JobOnly
+        } else {
+            ProviderWaitScope::GlobalQueue
+        }
+    }
+
+    /// Compute the wait scope for a named provider (used by engine fallback paths so all paths
+    /// share the same scheduling policy).
+    pub fn wait_scope_for_server_name(&self, server_name: &str) -> ProviderWaitScope {
+        let provider = self
+            .providers
+            .lock()
+            .iter()
+            .find(|p| p.matches_name(server_name))
+            .cloned();
+        if let Some(p) = provider {
+            let is_required = p.config_snapshot().required;
+            self.wait_scope_for_provider(&p, is_required)
+        } else {
+            ProviderWaitScope::GlobalQueue
+        }
+    }
+
+    /// Single source of truth deciding how to handle a temporary provider failure
+    /// (`ConnectionLimit` or `TemporaryAuthUnavailable`) across batch, static stream, dynamic
+    /// stream, and PAR2 recovery fetches.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn decide_temporary_provider_failure(
+        &self,
+        provider: &ProviderRuntime,
+        is_required: bool,
+        is_optional: bool,
+        has_failover: bool,
+        g_idx: usize,
+        post_date: Option<i64>,
+        excluded_servers: &HashSet<String>,
+    ) -> TemporaryProviderDecision {
+        let srv_name = provider.name();
+        let has_other_eligible = g_idx > 0
+            || has_failover
+            || self.has_other_eligible_provider_for_article(&srv_name, post_date, excluded_servers);
+
+        if !is_required && is_optional && has_other_eligible {
+            return TemporaryProviderDecision::SkipOptional;
+        }
+
+        let scope = self.wait_scope_for_provider(provider, is_required);
+        if !is_required && has_failover {
+            TemporaryProviderDecision::FailoverCarryingLimit { scope }
+        } else {
+            TemporaryProviderDecision::WaitProvider { scope }
+        }
+    }
+
+    fn should_skip_connect_limit_backoff(
+        &self,
+        srv_cfg: &ServerConfig,
+        err: &NntpError,
+        ctx: &ArticleProviderContext,
+    ) -> bool {
+        !srv_cfg.required
+            && srv_cfg.optional
+            && matches!(err, NntpError::TemporaryAuthUnavailable(_))
+            && self.has_other_eligible_provider_for_article(
+                &srv_cfg.name,
+                ctx.post_date,
+                &ctx.excluded_servers,
+            )
+    }
+
+    pub(super) fn apply_optional_temporary_skip(
+        &self,
+        provider: &ProviderRuntime,
+        err: &NntpError,
+    ) -> String {
+        let srv_name = provider.name();
+        if matches!(err, NntpError::TemporaryAuthUnavailable(_)) {
+            self.record_auth_failure(provider, err, true);
+            format!(
+                "Optional provider '{}' authentication service temporarily unavailable: {}",
+                srv_name, err
+            )
+        } else {
+            let _ = self.apply_connection_limit_backoff(provider, err);
+            format!("Optional provider '{}' temporarily skipped: {}", srv_name, err)
+        }
+    }
+
+    /// Maximum automatic retry waves before escalating to manual resume (`GlobalQueue`) or
+    /// terminal provider-unavailable failure (`JobOnly`).
+    pub const MAX_AUTO_RETRY_ROUNDS: usize = MAX_AUTO_RETRY_LIMIT_ROUNDS;
+
+    /// Return the monotonic recovery/success epoch for a named provider. Increments whenever a
+    /// fresh connection or article fetch succeeds on that provider, allowing deferred jobs to
+    /// wake immediately once another job proves the provider has recovered.
+    pub fn provider_success_epoch(&self, server_name: &str) -> u64 {
+        self.providers
+            .lock()
+            .iter()
+            .find(|p| p.matches_name(server_name))
+            .map(|p| p.success_epoch())
+            .unwrap_or(0)
+    }
+
+    /// Return the exact active `backoff_until` instant for a named provider if still in the future,
+    /// so all jobs deferred on the same provider backoff wave align to the exact same wake instant.
+    pub fn provider_backoff_until(&self, server_name: &str) -> Option<Instant> {
+        let now = Instant::now();
+        self.providers
+            .lock()
+            .iter()
+            .find(|p| p.matches_name(server_name))
+            .and_then(|p| p.active_backoff_until(now))
+    }
+
+    /// Clear temporary backoff state for a single named provider so a per-job deferred retry can
+    /// probe it again while leaving other providers' active backoffs untouched.
+    pub fn clear_provider_backoff_for_server(&self, server_name: &str) {
+        let guard = self.providers.lock();
+        for p in guard.iter() {
+            if p.matches_name(server_name) {
+                p.clear_backoff_for_server();
+                break;
+            }
+        }
+    }
+
+    /// Clear temporary backoff windows so an automatic timed retry can probe again,
+    /// while preserving escalated pause round counters and credential-failure locks.
+    pub fn clear_provider_backoffs_for_auto_retry(&self) {
+        let guard = self.providers.lock();
+        for p in guard.iter() {
+            p.clear_backoff_for_auto_retry();
+        }
+    }
+
+    /// Fully reset temporary backoff timers, escalation rounds, and credential-failure locks
+    /// across all providers (called on explicit user resume or config reload).
+    pub fn reset_provider_failures_on_manual_resume(&self) {
+        let guard = self.providers.lock();
+        for p in guard.iter() {
+            p.reset_all_failures();
+        }
+    }
+
+    /// Backwards-compatible alias clearing temporary backoffs and failure locks.
+    pub fn clear_provider_backoffs(&self) {
+        self.reset_provider_failures_on_manual_resume();
+    }
+
+    fn compute_connection_limit_backoff(&self, fails: usize) -> Duration {
+        let base = *self.connection_limit_backoff_base.lock();
+        let shift = fails.saturating_sub(1).min(4) as u32;
+        let mult = 1u32 << shift;
+        base.saturating_mul(mult).min(CONNECTION_LIMIT_BACKOFF_MAX)
+    }
+
+    pub(super) fn pause_secs_for_cooldown(&self, cooldown: Duration) -> u64 {
+        let base = *self.connection_limit_backoff_base.lock();
+        if base >= Duration::from_secs(1) {
+            cooldown.as_secs().max(DEFAULT_PROVIDER_LIMIT_PAUSE_SECS)
+        } else {
+            cooldown.as_secs().max(1)
+        }
+    }
+
+    /// Compute escalating queue pause / deferral duration for a provider that exhausted retries,
+    /// incrementing its persistent pause round & wave counters and extending its active backoff
+    /// window so concurrent/subsequent jobs align to the same wave without redundant probes.
+    pub(super) fn next_escalated_pause_for_provider(
+        &self,
+        provider: &ProviderRuntime,
+        cooldown: Duration,
+        scope: ProviderWaitScope,
+    ) -> (u64, bool, u64) {
+        let base = *self.connection_limit_backoff_base.lock();
+        provider.escalate_limit_pause(cooldown, base, scope, |d| self.pause_secs_for_cooldown(d))
+    }
+
+    /// Peek or compute the next escalated pause parameters for a named provider (used as
+    /// fallback by engine error paths so pause duration is never hardcoded).
+    pub fn next_escalated_pause_for_server_name(&self, server_name: &str) -> (u64, bool, u64) {
+        let provider = self
+            .providers
+            .lock()
+            .iter()
+            .find(|p| p.matches_name(server_name))
+            .cloned();
+        if let Some(p) = provider {
+            let cooldown = p
+                .remaining_backoff()
+                .unwrap_or_else(|| *self.connection_limit_backoff_base.lock());
+            let is_required = p.config_snapshot().required;
+            let scope = self.wait_scope_for_provider(&p, is_required);
+            return self.next_escalated_pause_for_provider(&p, cooldown, scope);
+        }
+        let base = *self.connection_limit_backoff_base.lock();
+        let secs = if base >= Duration::from_secs(1) {
+            DEFAULT_PROVIDER_LIMIT_PAUSE_SECS
+        } else {
+            1
+        };
+        (secs, false, 0)
+    }
+
+    pub(super) fn apply_connection_limit_backoff(
+        &self,
+        provider: &ProviderRuntime,
+        err: &NntpError,
+    ) -> Duration {
+        provider.on_connection_limit(err.to_string(), |fails| {
+            self.compute_connection_limit_backoff(fails)
+        })
+    }
+
+    pub(super) fn temporary_unavailable_from_backoff(
+        &self,
+        post_date: Option<i64>,
+        excluded_servers: &HashSet<String>,
+        only_higher_priority_than: Option<u8>,
+        include_optional: bool,
+    ) -> Option<TemporaryProviderUnavailable> {
+        let now = Instant::now();
+        let providers = self.providers.lock().clone();
+        let mut best: Option<(Arc<ProviderRuntime>, String, bool, health::ActiveLimitBackoff)> =
+            None;
+        for p in providers {
+            let cfg = p.config_snapshot();
+            if !cfg.enabled
+                || (cfg.optional && !include_optional)
+                || excluded_servers.contains(&cfg.name)
+                || !ProviderRuntime::retention_matches(cfg.retention_days, post_date)
+            {
+                continue;
+            }
+            if let Some(max_prio) = only_higher_priority_than {
+                if cfg.priority > max_prio {
+                    continue;
+                }
+            }
+            let Some(snap) = p.active_limit_backoff_snapshot(now) else {
+                continue;
+            };
+            if best
+                .as_ref()
+                .is_none_or(|(_, _, _, b)| snap.remaining < b.remaining)
+            {
+                best = Some((p, cfg.name, cfg.required, snap));
+            }
+        }
+        best.map(|(p, server_name, is_required, snap)| {
+            let scope = self.wait_scope_for_provider(&p, is_required);
+            let secs = if snap.wave_id > 0 {
+                // `backoff_until` already encodes the escalated wave expiry; round up to whole
+                // seconds so no waiter wakes before the shared wave window ends.
+                let rem_ceil =
+                    snap.remaining.as_secs() + u64::from(snap.remaining.subsec_nanos() > 0);
+                rem_ceil.clamp(1, MAX_PROVIDER_LIMIT_PAUSE_SECS)
+            } else {
+                let base = *self.connection_limit_backoff_base.lock();
+                if scope == ProviderWaitScope::JobOnly && snap.round == 0 {
+                    if base >= Duration::from_secs(1) {
+                        base.as_secs().clamp(1, MAX_PROVIDER_LIMIT_PAUSE_SECS)
+                    } else {
+                        1
+                    }
+                } else {
+                    let step_base = if base >= Duration::from_secs(1) {
+                        self.pause_secs_for_cooldown(snap.remaining)
+                    } else {
+                        1
+                    };
+                    let shift = snap.round.min(6) as u32;
+                    step_base
+                        .saturating_mul(1u64 << shift)
+                        .min(MAX_PROVIDER_LIMIT_PAUSE_SECS)
+                }
+            };
+            TemporaryProviderUnavailable {
+                server_name,
+                reason: snap.reason,
+                retry_after_secs: secs,
+                manual_resume_required: scope == ProviderWaitScope::GlobalQueue
+                    && snap.round > MAX_AUTO_RETRY_LIMIT_ROUNDS,
+                scope,
+                wave_id: snap.wave_id,
+                from_active_backoff: true,
+                success_epoch_at_failure: snap.success_epoch,
+                single_retry_only: false,
+            }
+        })
+    }
+
+    pub(super) fn auth_failure_from_disabled_providers(
+        &self,
+        post_date: Option<i64>,
+        excluded_servers: &HashSet<String>,
+        strictly_higher_priority_than: Option<u8>,
+    ) -> Option<ProviderAuthFailure> {
+        let providers = self.providers.lock().clone();
+        let mut best: Option<(u8, String, String)> = None;
+        for p in providers {
+            let cfg = p.config_snapshot();
+            if !cfg.enabled
+                || cfg.optional
+                || excluded_servers.contains(&cfg.name)
+                || !ProviderRuntime::retention_matches(cfg.retention_days, post_date)
+            {
+                continue;
+            }
+            let Some(reason) = p.auth_lock_reason() else {
+                continue;
+            };
+            if let Some(live_prio) = strictly_higher_priority_than {
+                if cfg.priority >= live_prio {
+                    continue;
+                }
+            }
+            if best.as_ref().is_none_or(|(bp, _, _)| cfg.priority < *bp) {
+                best = Some((cfg.priority, cfg.name, reason));
+            }
+        }
+        best.map(|(_, server_name, reason)| ProviderAuthFailure {
+            server_name,
+            reason,
+        })
+    }
+
+    pub fn current_bytes_per_sec(&self) -> f64 {
+        self.speed_meter.lock().bytes_per_sec()
+    }
+
+    /// Record bytes for a named server at an explicit timestamp (evaluated in local time).
+    pub fn record_server_bytes_at(&self, name: &str, bytes: u64, ts: Timestamp) {
+        for p in self.providers.lock().iter() {
+            if p.matches_name(name) {
+                p.record_bytes_at(bytes, ts);
+                break;
+            }
+        }
+    }
+
+    /// Snapshot all server stats evaluated at an explicit timestamp (in local time).
+    pub fn all_stats_at(&self, ts: Timestamp) -> Vec<ServerStatsRecord> {
+        self.providers
+            .lock()
+            .iter()
+            .map(|p| p.snapshot_stats_at(ts))
+            .collect()
+    }
+
+    /// Check all enabled servers for expired or soon-expiring `expire_date` (YYYY-MM-DD, within 7 days).
+    pub fn check_expiry_alerts(&self) -> Vec<(String, String)> {
+        let today = nzbrush_core::schedule::local_timezone()
+            .to_datetime(Timestamp::now())
+            .date();
+        let mut alerts = Vec::new();
+        for p in self.providers.lock().iter() {
+            let cfg = p.config_snapshot();
+            if !cfg.enabled {
+                continue;
+            }
+            if let Some(ref exp_str) = cfg.expire_date {
+                if let Ok(exp_date) = exp_str.trim().parse::<Date>() {
+                    let days_left = today.until(exp_date).map(|s| s.get_days()).unwrap_or(0);
+                    if days_left < 0 {
+                        alerts.push((
+                            cfg.name.clone(),
+                            format!("Server '{}' expired on {exp_str}", cfg.name),
+                        ));
+                    } else if days_left <= 7 {
+                        alerts.push((
+                            cfg.name.clone(),
+                            format!(
+                                "Server '{}' expires in {days_left} day(s) ({exp_str})",
+                                cfg.name
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        alerts
+    }
+
+    /// Add or replace a server configuration live in the pool.
+    pub fn upsert_server(&self, cfg: ServerConfig) {
+        let mut guard = self.providers.lock();
+        if let Some(existing) = guard.iter().find(|p| p.matches_name(&cfg.name)) {
+            existing.replace_config_and_reset(cfg);
+        } else {
+            guard.push(Arc::new(ProviderRuntime::new(cfg, None)));
+        }
+    }
+
+    /// Remove a server by name from the pool.
+    pub fn remove_server(&self, name: &str) -> bool {
+        let mut guard = self.providers.lock();
+        let before = guard.len();
+        guard.retain(|p| !p.matches_name(name));
+        guard.len() != before
+    }
+
+    pub fn set_server_enabled(&self, name: &str, enabled: bool) -> bool {
+        let guard = self.providers.lock();
+        for p in guard.iter() {
+            if p.set_enabled_if_name(name, enabled) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn reset_quotas(&self) {
+        let guard = self.providers.lock();
+        for p in guard.iter() {
+            p.reset_quota();
+        }
+    }
+
+    /// Close all idle connections (called when queue is empty or paused).
+    pub async fn disconnect_idle(&self) {
+        let conns: Vec<NntpConnection> = {
+            let guard = self.providers.lock();
+            let mut out = Vec::new();
+            for p in guard.iter() {
+                out.extend(p.drain_idle_conns());
+            }
+            out
+        };
+        for c in conns {
+            c.quit().await;
+        }
+    }
+
+    pub fn active_connection_count(&self) -> usize {
+        self.providers
+            .lock()
+            .iter()
+            .map(|p| p.active_conn_count())
+            .sum()
+    }
+
+    /// Return live `(active_conns, idle_conns, current_bps)` per configured server name.
+    pub fn server_runtime_metrics(&self) -> HashMap<String, (usize, usize, u64)> {
+        self.providers
+            .lock()
+            .iter()
+            .map(|p| p.runtime_metrics())
+            .collect()
+    }
+
+    /// Reset statistics for one named server or all servers (`scope`: `"day" | "week" | "month" | "all"`).
+    pub fn reset_server_stats(&self, server_name: Option<&str>, scope: &str) -> Vec<ServerStatsRecord> {
+        let guard = self.providers.lock();
+        for p in guard.iter() {
+            let matches = server_name.map(|n| p.matches_name(n)).unwrap_or(true);
+            if matches {
+                p.reset_stats(scope);
+            }
+        }
+        guard.iter().map(|p| p.snapshot_stats()).collect()
+    }
+
+    pub fn all_stats(&self) -> Vec<ServerStatsRecord> {
+        self.providers
+            .lock()
+            .iter()
+            .map(|p| p.snapshot_stats())
+            .collect()
+    }
+
+    pub fn pipeline_depth_for(&self, provider: &ProviderRuntime) -> usize {
+        provider.pipeline_depth(self.default_pipeline_depth.load(Ordering::Relaxed))
+    }
+
+    /// Return providers grouped by priority (0 highest .. 99 lowest).
+    /// Within each priority group, servers with available idle permits are ordered first.
+    pub(super) fn priority_groups(&self, post_date: Option<i64>) -> Vec<Vec<Arc<ProviderRuntime>>> {
+        let providers = self.providers.lock().clone();
+        let mut by_prio: BTreeMap<u8, Vec<Arc<ProviderRuntime>>> = BTreeMap::new();
+        for p in providers {
+            if p.is_available(post_date) {
+                let prio = p.config_snapshot().priority;
+                by_prio.entry(prio).or_default().push(p);
+            }
+        }
+        let mut groups = Vec::with_capacity(by_prio.len());
+        for (_, mut list) in by_prio {
+            list.sort_by_key(|p| (!p.has_idle_capacity(), p.active_conn_count()));
+            groups.push(list);
+        }
+        groups
+    }
+
+    pub(super) async fn connect_fresh_conn(
+        &self,
+        provider: &ProviderRuntime,
+        article_ctx: &ArticleProviderContext,
+    ) -> NntpResult<NntpConnection> {
+        let srv_cfg = provider.config_snapshot();
+        let proxy_cfg = self.proxy.lock().clone();
+        let connect_guard = provider.begin_connect();
+        match NntpConnection::connect(&srv_cfg, &proxy_cfg).await {
+            Ok(conn) => {
+                // Increment active_conns + reset health BEFORE releasing connect_guard so
+                // `has_active_or_connecting()` never observes a transient zero gap.
+                provider.on_connect_success();
+                drop(connect_guard);
+                Ok(conn)
+            }
+            Err(e) => {
+                drop(connect_guard);
+                if e.is_temporary_provider_backoff()
+                    && !self.should_skip_connect_limit_backoff(&srv_cfg, &e, article_ctx)
+                    && !provider.has_active_or_connecting()
+                {
+                    self.apply_connection_limit_backoff(provider, &e);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    pub(super) async fn checkout_conn(
+        &self,
+        provider: &ProviderRuntime,
+        article_ctx: &ArticleProviderContext,
+    ) -> NntpResult<NntpConnection> {
+        if let Some(conn) = provider.pop_idle_conn() {
+            return Ok(conn);
+        }
+        if provider.needs_serialized_probe() {
+            // Sleep outside `limit_probe_lock` so waiting callers never hold the mutex across
+            // backoff sleeps, and serialize only the actual reconnect/auth probe itself.
+            loop {
+                if let Some(conn) = provider.pop_idle_conn() {
+                    return Ok(conn);
+                }
+                if let Some(reason) = provider.auth_lock_reason() {
+                    return Err(NntpError::AuthFailed(reason));
+                }
+                if let Some(rem) = provider.remaining_backoff() {
+                    tokio::time::sleep(rem).await;
+                    continue;
+                }
+                let probe_res = provider
+                    .with_limit_probe(|| async {
+                        if let Some(conn) = provider.pop_idle_conn() {
+                            return Some(Ok(conn));
+                        }
+                        if let Some(reason) = provider.auth_lock_reason() {
+                            return Some(Err(NntpError::AuthFailed(reason)));
+                        }
+                        if provider.remaining_backoff().is_some() {
+                            return None;
+                        }
+                        Some(self.connect_fresh_conn(provider, article_ctx).await)
+                    })
+                    .await;
+                if let Some(res) = probe_res {
+                    return res;
+                }
+            }
+        }
+        self.connect_fresh_conn(provider, article_ctx).await
+    }
+
+    pub(super) fn checkin_conn(&self, provider: &ProviderRuntime, conn: NntpConnection) {
+        provider.push_idle_conn(conn);
+    }
+
+    pub(super) fn record_auth_failure(
+        &self,
+        provider: &ProviderRuntime,
+        err: &NntpError,
+        is_non_pausing_backup: bool,
+    ) {
+        let base = *self.auth_retry_backoff_base.lock();
+        provider.on_auth_failure(err.to_string(), is_non_pausing_backup, base);
+    }
+
+    pub(super) fn record_provider_error(
+        &self,
+        provider: &ProviderRuntime,
+        err: &NntpError,
+        is_optional: bool,
+        _g_idx: usize,
+        quota_alerts: &mut Vec<String>,
+    ) {
+        if matches!(err, NntpError::AuthFailed(_)) {
+            let is_backup = self.is_backup_priority_provider(provider);
+            self.record_auth_failure(provider, err, is_backup);
+            return;
+        }
+
+        if matches!(err, NntpError::QuotaExceeded(_)) {
+            provider.on_quota_exceeded(err.to_string());
+            let name = provider.name();
+            if !quota_alerts.contains(&name) {
+                quota_alerts.push(name);
+            }
+            return;
+        }
+
+        provider.on_general_error(err.to_string(), is_optional);
+    }
+}

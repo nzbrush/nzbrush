@@ -559,8 +559,8 @@ impl NzbEngine {
                     cfg.bandwidth_limit_bps = cfg.bandwidth_max_bps;
                 }
             }
-            self.pool.update_proxy(cfg.proxy.clone());
-            self.pool.limiter.set_limit(cfg.bandwidth_limit_bps);
+            self.pool
+                .apply_network_config(cfg.proxy.clone(), cfg.bandwidth_limit_bps);
         }
         self.notify_queue();
         let _ = self.persist_config();
@@ -860,7 +860,7 @@ impl NzbEngine {
             global_paused: self.global_paused.load(Ordering::Relaxed),
             pp_paused: self.pp_paused.load(Ordering::Relaxed),
             paused_categories: self.paused_categories.lock().iter().cloned().collect(),
-            bandwidth_limit_bps: self.pool.limiter.limit_bps(),
+            bandwidth_limit_bps: self.pool.speed_limit_bps(),
             active_connections: self.pool.active_connection_count(),
             total_bytes_downloaded: self.pool.total_bytes_downloaded.load(Ordering::Relaxed),
             total_retries: self.pool.total_retries.load(Ordering::Relaxed),
@@ -1874,7 +1874,7 @@ impl NzbEngine {
         let mut cfg = self.config.lock();
         cfg.bandwidth_limit_bps = bps;
         cfg.speedlimit_percent = None;
-        self.pool.limiter.set_limit(bps);
+        self.pool.set_speed_limit(bps);
     }
 
     /// Update runtime speed limit with optional percentage metadata (runtime-only; resets on restart).
@@ -1889,7 +1889,7 @@ impl NzbEngine {
         };
         cfg.bandwidth_limit_bps = effective;
         cfg.speedlimit_percent = percent;
-        self.pool.limiter.set_limit(effective);
+        self.pool.set_speed_limit(effective);
     }
 
     /// Update configured max line bandwidth and recompute active limit immediately
@@ -1909,7 +1909,7 @@ impl NzbEngine {
                 None => max_bps,
             };
             cfg.bandwidth_limit_bps = eff;
-            self.pool.limiter.set_limit(eff);
+            self.pool.set_speed_limit(eff);
         }
         let _ = self.persist_config();
     }

@@ -1,0 +1,181 @@
+use crate::client::NntpConnection;
+use parking_lot::Mutex;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+
+/// RAII guard tracking an in-flight TCP/TLS connect attempt on a provider.
+pub(super) struct ConnectInFlightGuard<'a> {
+    counter: &'a AtomicUsize,
+}
+
+impl Drop for ConnectInFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// RAII guard signaling that a high-priority stream is waiting for or holding permits on a provider.
+pub(super) struct HighPriorityGuard {
+    slots: Arc<ConnSlots>,
+}
+
+impl Drop for HighPriorityGuard {
+    fn drop(&mut self) {
+        if self
+            .slots
+            .high_priority_waiters
+            .fetch_sub(1, Ordering::AcqRel)
+            == 1
+        {
+            self.slots.high_priority_done.notify_waiters();
+        }
+    }
+}
+
+/// Connection permit pool, idle connection queue, active/in-flight counters,
+/// high-priority preemption signals, and serialized reconnect probe lock for one NNTP provider.
+pub(super) struct ConnSlots {
+    permits: Arc<Semaphore>,
+    idle_conns: Mutex<VecDeque<NntpConnection>>,
+    active_conns: AtomicUsize,
+    in_flight_connects: AtomicUsize,
+    high_priority_waiters: AtomicUsize,
+    high_priority_start: Notify,
+    high_priority_done: Notify,
+    limit_probe_lock: tokio::sync::Mutex<()>,
+}
+
+impl ConnSlots {
+    pub(super) fn new(max_conns: usize) -> Self {
+        Self {
+            permits: Arc::new(Semaphore::new(max_conns.max(1))),
+            idle_conns: Mutex::new(VecDeque::new()),
+            active_conns: AtomicUsize::new(0),
+            in_flight_connects: AtomicUsize::new(0),
+            high_priority_waiters: AtomicUsize::new(0),
+            high_priority_start: Notify::new(),
+            high_priority_done: Notify::new(),
+            limit_probe_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    pub(super) fn has_idle_capacity(&self) -> bool {
+        self.permits.available_permits() > 0
+    }
+
+    pub(super) async fn acquire_permit(&self) -> Option<OwnedSemaphorePermit> {
+        self.permits.clone().acquire_owned().await.ok()
+    }
+
+    pub(super) fn pop_idle(&self) -> Option<NntpConnection> {
+        self.idle_conns.lock().pop_front()
+    }
+
+    pub(super) fn push_idle(&self, conn: NntpConnection) {
+        self.idle_conns.lock().push_back(conn);
+    }
+
+    /// Drain all idle connections and decrement `active_conns` accordingly.
+    pub(super) fn drain_idle(&self) -> Vec<NntpConnection> {
+        let mut idle = self.idle_conns.lock();
+        let mut out = Vec::with_capacity(idle.len());
+        while let Some(c) = idle.pop_front() {
+            out.push(c);
+        }
+        let closed = out.len();
+        if closed > 0 {
+            loop {
+                let cur = self.active_conns.load(Ordering::Acquire);
+                if self
+                    .active_conns
+                    .compare_exchange_weak(
+                        cur,
+                        cur.saturating_sub(closed),
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
+                {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    pub(super) fn active_count(&self) -> usize {
+        self.active_conns.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn idle_count(&self) -> usize {
+        self.idle_conns.lock().len()
+    }
+
+    pub(super) fn record_conn_opened(&self) {
+        self.active_conns.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(super) fn record_conn_closed(&self) {
+        self.active_conns.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn begin_connect(&self) -> ConnectInFlightGuard<'_> {
+        self.in_flight_connects.fetch_add(1, Ordering::AcqRel);
+        ConnectInFlightGuard {
+            counter: &self.in_flight_connects,
+        }
+    }
+
+    pub(super) fn has_active_or_connecting(&self) -> bool {
+        self.active_conns.load(Ordering::Acquire) > 0
+            || self.in_flight_connects.load(Ordering::Acquire) > 0
+    }
+
+    #[inline]
+    pub(super) fn has_high_priority_waiters(&self) -> bool {
+        self.high_priority_waiters.load(Ordering::Acquire) > 0
+    }
+
+    pub(super) async fn wait_high_priority_start(&self) {
+        loop {
+            let notified = self.high_priority_start.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.has_high_priority_waiters() {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    pub(super) async fn wait_high_priority_done(&self) {
+        loop {
+            let notified = self.high_priority_done.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.has_high_priority_waiters() {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    pub(super) fn enter_high_priority(self: &Arc<Self>) -> HighPriorityGuard {
+        self.high_priority_waiters.fetch_add(1, Ordering::AcqRel);
+        self.high_priority_start.notify_waiters();
+        HighPriorityGuard {
+            slots: Arc::clone(self),
+        }
+    }
+
+    pub(super) async fn with_limit_probe<F, Fut, T>(&self, f: F) -> T
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = T>,
+    {
+        let _guard = self.limit_probe_lock.lock().await;
+        f().await
+    }
+}
