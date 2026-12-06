@@ -51,7 +51,7 @@ jobs:
       - run: rustup toolchain install stable --profile minimal
       - run: cargo +stable test --release --locked -p nzbrush-core --lib -- --ignored --nocapture report_detected_caps
       - run: cargo +stable test --release --locked -p nzbrush-core -p nzbrush-engine --lib
-      - run: cargo +stable test --release --locked -p nzbrush-testkit --test fault_tolerance --test prop_fuzz_tests --test par2_naming_and_nntp_limits --test orphan_recovery_naming
+      - run: cargo +stable test --release --locked -p nzbrush-testkit --test fault_tolerance --test prop_fuzz_tests --test par2_naming_and_nntp_limits --test orphan_recovery_naming --test provider_scheduling_matrix
 
   # Deterministic AVX-512 / GFNI / VBMI2 coverage under Intel SDE (Sapphire Rapids model).
   # Set the repository variable SDE_URL to an SDE "lin" tarball accepted under Intel's license.

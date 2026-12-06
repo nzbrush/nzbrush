@@ -2051,12 +2051,6 @@ async fn test_backup_temp_auth_outage_and_optional_limit_do_not_pause_queue_or_b
             !engine.is_global_paused(),
             "scenario '{label}' must NOT pause the global queue"
         );
-        let j1 = engine.store.get_job(&nzo1).unwrap().unwrap();
-        assert_eq!(
-            j1.status,
-            JobStatus::Failed,
-            "scenario '{label}': job1 missing segment on primary should fail normally rather than stalling queue"
-        );
         let j2 = engine.store.get_job(&nzo2).unwrap().unwrap();
         assert_eq!(
             j2.status,
@@ -2067,6 +2061,38 @@ async fn test_backup_temp_auth_outage_and_optional_limit_do_not_pause_queue_or_b
             sha256_hex(&std::fs::read(j2.final_dir.unwrap().join("job2.bin")).unwrap()),
             job2_sha
         );
+
+        let j1 = engine.store.get_job(&nzo1).unwrap().unwrap();
+        if !backup_optional {
+            assert_eq!(
+                j1.status,
+                JobStatus::Queued,
+                "scenario '{label}': non-optional backup temporary outage must defer job1 per-job rather than failing as missing"
+            );
+            assert!(engine.is_job_provider_deferred(&nzo1));
+            let segs = engine.store.get_file_segments(&nzo1, 0).unwrap();
+            assert_eq!(segs[1].state, SegmentState::Pending);
+
+            // Once the backup auth backend recovers and the deferral expires, job1 completes cleanly.
+            backup_state.insert_articles(fix.articles.clone());
+            *backup_state.auth_error_always.lock() = None;
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+            assert!(engine.check_timed_pause_expiry());
+            engine.run_until_idle().await.unwrap();
+
+            let j1_done = engine.store.get_job(&nzo1).unwrap().unwrap();
+            assert_eq!(j1_done.status, JobStatus::Completed);
+            assert_eq!(
+                sha256_hex(&std::fs::read(j1_done.final_dir.unwrap().join("payload.bin")).unwrap()),
+                THREE_PART_SHA256
+            );
+        } else {
+            assert_eq!(
+                j1.status,
+                JobStatus::Failed,
+                "scenario '{label}': optional backup failure should let job1 fail normally rather than stalling queue"
+            );
+        }
 
         let warnings = engine.store.list_warnings().unwrap();
         assert!(
