@@ -2108,6 +2108,10 @@ impl ProviderPool {
                     input_closed: false,
                     alive_providers: vec![true; n_prov],
                     live_workers_by_provider: vec![0; n_prov],
+                    excess_parked_by_provider: vec![0; n_prov],
+                    ramp_permit_tokens: vec![0; n_prov],
+                    ramp_success_counter: vec![0; n_prov],
+                    ramp_success_threshold: vec![32; n_prov],
                     cancelled_out: Vec::new(),
                     required_failure: None,
                     temporary_unavailable: None,
@@ -2411,6 +2415,7 @@ impl ProviderPool {
         let mut local_in_flight: VecDeque<DynamicQueuedItem> = VecDeque::with_capacity(depth);
         let mut to_send: Vec<DynamicQueuedItem> = Vec::with_capacity(depth);
         let mut terminal_errors: Vec<TerminalErrorEntry> = Vec::new();
+        let mut was_ramp_probe = false;
 
         loop {
             if is_dynamic_abort_reads(&control, &internal_stop) {
@@ -2619,6 +2624,10 @@ impl ProviderPool {
                             break;
                         }
                         Some(Ok(c)) => {
+                            if was_ramp_probe {
+                                shared.lock().ramp_success_threshold[p_idx] = 16;
+                                was_ramp_probe = false;
+                            }
                             active_group = None;
                             conn = Some(c);
                         }
@@ -2664,6 +2673,72 @@ impl ProviderPool {
                             if should_exit {
                                 if was_limit {
                                     live_guard.active = false;
+                                    let should_park = {
+                                        let mut st = shared.lock();
+                                        let parked_for_ramp = st.alive_providers[p_idx]
+                                            && st.temporary_unavailable.is_none()
+                                            && st.required_failure.is_none()
+                                            && st.auth_failure.is_none();
+                                        if parked_for_ramp && was_ramp_probe {
+                                            st.ramp_success_threshold[p_idx] =
+                                                (st.ramp_success_threshold[p_idx] * 2).min(256);
+                                        }
+                                        parked_for_ramp
+                                    };
+                                    if should_park {
+                                        permit = None;
+                                        let mut woke_for_ramp = false;
+                                        loop {
+                                            let notified = work_notify.notified();
+                                            tokio::pin!(notified);
+                                            notified.as_mut().enable();
+                                            {
+                                                let mut st = shared.lock();
+                                                if is_dynamic_stop_sending(&control, &internal_stop)
+                                                    || !st.alive_providers[p_idx]
+                                                    || st.required_failure.is_some()
+                                                    || st.temporary_unavailable.is_some()
+                                                    || st.auth_failure.is_some()
+                                                    || (st.input_closed
+                                                        && feeder_done.load(Ordering::Acquire)
+                                                        && st.queue.is_empty()
+                                                        && st.in_flight_total == 0)
+                                                {
+                                                    st.excess_parked_by_provider[p_idx] = st
+                                                        .excess_parked_by_provider[p_idx]
+                                                        .saturating_sub(1);
+                                                    break;
+                                                }
+                                                if st.ramp_permit_tokens[p_idx] > 0
+                                                    && !st.queue.is_empty()
+                                                {
+                                                    st.ramp_permit_tokens[p_idx] -= 1;
+                                                    st.excess_parked_by_provider[p_idx] = st
+                                                        .excess_parked_by_provider[p_idx]
+                                                        .saturating_sub(1);
+                                                    st.live_workers_by_provider[p_idx] += 1;
+                                                    live_guard.active = true;
+                                                    woke_for_ramp = true;
+                                                    break;
+                                                }
+                                            }
+                                            tokio::select! {
+                                                biased;
+                                                _ = wait_dynamic_stop_sending(&control, &internal_stop) => {
+                                                    let mut st = shared.lock();
+                                                    st.excess_parked_by_provider[p_idx] = st
+                                                        .excess_parked_by_provider[p_idx]
+                                                        .saturating_sub(1);
+                                                    break;
+                                                }
+                                                _ = notified => {}
+                                            }
+                                        }
+                                        if woke_for_ramp {
+                                            was_ramp_probe = true;
+                                            continue;
+                                        }
+                                    }
                                 }
                                 break;
                             }
@@ -2894,6 +2969,17 @@ impl ProviderPool {
                     {
                         let mut st = shared.lock();
                         st.in_flight_total = st.in_flight_total.saturating_sub(1);
+                        if st.excess_parked_by_provider[p_idx] > 0
+                            && !st.queue.is_empty()
+                            && st.ramp_permit_tokens[p_idx] == 0
+                        {
+                            st.ramp_success_counter[p_idx] += 1;
+                            if st.ramp_success_counter[p_idx] >= st.ramp_success_threshold[p_idx] {
+                                st.ramp_success_counter[p_idx] = 0;
+                                st.ramp_permit_tokens[p_idx] = 1;
+                                work_notify.notify_waiters();
+                            }
+                        }
                         if st.input_closed && st.queue.is_empty() && st.in_flight_total == 0 {
                             work_notify.notify_waiters();
                         }
@@ -3253,6 +3339,7 @@ impl ProviderPool {
             if is_connect_phase && st.live_workers_by_provider[p_idx] > 1 {
                 st.live_workers_by_provider[p_idx] =
                     st.live_workers_by_provider[p_idx].saturating_sub(1);
+                st.excess_parked_by_provider[p_idx] += 1;
                 for mut item in collateral.into_iter().rev() {
                     item.attempts_by_provider[p_idx] =
                         item.attempts_by_provider[p_idx].saturating_sub(1);
@@ -4169,44 +4256,51 @@ impl ProviderPool {
             return Ok(conn);
         }
         if provider.in_limit_backoff.load(Ordering::Acquire) {
-            // Serialize reconnect probes while recovering from a provider connection/IP limit
-            // so multiple configured connections never busy-loop reconnect in parallel.
-            let _probe_guard = provider.limit_probe_lock.lock().await;
-            if let Some(conn) = provider.idle_conns.lock().pop_front() {
-                return Ok(conn);
-            }
-            if let Some(rem) = provider.remaining_backoff() {
-                tokio::time::sleep(rem).await;
-            }
-            if let Some(conn) = provider.idle_conns.lock().pop_front() {
-                return Ok(conn);
-            }
-            let srv_cfg = provider.config.lock().clone();
-            let proxy_cfg = self.proxy.lock().clone();
-            provider.in_flight_connects.fetch_add(1, Ordering::AcqRel);
-            let connect_guard = ConnectInFlightGuard(&provider.in_flight_connects);
-            match NntpConnection::connect(&srv_cfg, &proxy_cfg).await {
-                Ok(conn) => {
-                    provider.active_conns.fetch_add(1, Ordering::AcqRel);
-                    drop(connect_guard);
-                    provider.consecutive_failures.store(0, Ordering::Relaxed);
-                    provider.in_limit_backoff.store(false, Ordering::Release);
-                    provider.auth_failed.store(false, Ordering::Release);
-                    *provider.auth_backoff_until.lock() = None;
-                    provider.auth_fail_rounds.store(0, Ordering::Relaxed);
-                    *provider.backoff_until.lock() = None;
-                    *provider.last_error.lock() = None;
+            // Sleep outside `limit_probe_lock` so waiting callers never hold the mutex across
+            // backoff sleeps, and serialize only the actual reconnect probe itself.
+            loop {
+                if let Some(conn) = provider.idle_conns.lock().pop_front() {
                     return Ok(conn);
                 }
-                Err(e) => {
-                    drop(connect_guard);
-                    if e.is_connection_limit()
-                        && provider.active_conns.load(Ordering::Acquire) == 0
-                        && provider.in_flight_connects.load(Ordering::Acquire) == 0
-                    {
-                        self.apply_connection_limit_backoff(provider, &e);
+                if let Some(rem) = provider.remaining_backoff() {
+                    tokio::time::sleep(rem).await;
+                    continue;
+                }
+                let _probe_guard = provider.limit_probe_lock.lock().await;
+                if let Some(conn) = provider.idle_conns.lock().pop_front() {
+                    return Ok(conn);
+                }
+                if provider.remaining_backoff().is_some() {
+                    drop(_probe_guard);
+                    continue;
+                }
+                let srv_cfg = provider.config.lock().clone();
+                let proxy_cfg = self.proxy.lock().clone();
+                provider.in_flight_connects.fetch_add(1, Ordering::AcqRel);
+                let connect_guard = ConnectInFlightGuard(&provider.in_flight_connects);
+                match NntpConnection::connect(&srv_cfg, &proxy_cfg).await {
+                    Ok(conn) => {
+                        provider.active_conns.fetch_add(1, Ordering::AcqRel);
+                        drop(connect_guard);
+                        provider.consecutive_failures.store(0, Ordering::Relaxed);
+                        provider.in_limit_backoff.store(false, Ordering::Release);
+                        provider.auth_failed.store(false, Ordering::Release);
+                        *provider.auth_backoff_until.lock() = None;
+                        provider.auth_fail_rounds.store(0, Ordering::Relaxed);
+                        *provider.backoff_until.lock() = None;
+                        *provider.last_error.lock() = None;
+                        return Ok(conn);
                     }
-                    return Err(e);
+                    Err(e) => {
+                        drop(connect_guard);
+                        if e.is_connection_limit()
+                            && provider.active_conns.load(Ordering::Acquire) == 0
+                            && provider.in_flight_connects.load(Ordering::Acquire) == 0
+                        {
+                            self.apply_connection_limit_backoff(provider, &e);
+                        }
+                        return Err(e);
+                    }
                 }
             }
         }
@@ -4466,6 +4560,10 @@ struct DynamicGroupState {
     input_closed: bool,
     alive_providers: Vec<bool>,
     live_workers_by_provider: Vec<usize>,
+    excess_parked_by_provider: Vec<usize>,
+    ramp_permit_tokens: Vec<usize>,
+    ramp_success_counter: Vec<usize>,
+    ramp_success_threshold: Vec<usize>,
     cancelled_out: Vec<FetchWorkItem>,
     required_failure: Option<RequiredServerFailure>,
     temporary_unavailable: Option<TemporaryProviderUnavailable>,
@@ -6478,5 +6576,160 @@ mod tests {
 
         srv_primary.abort();
         srv_backup.abort();
+    }
+
+    #[tokio::test]
+    async fn test_overprovisioned_connections_ramps_up_when_server_frees_slots() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let total_items = 200usize;
+        let mut bodies = HashMap::new();
+        for i in 0..total_items {
+            bodies.insert(
+                format!("<ramp-{i}@test>"),
+                format!("payload-ramp-{i}\r\n").into_bytes(),
+            );
+        }
+        let bodies = Arc::new(bodies);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let cap = Arc::new(AtomicUsize::new(2));
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak_active = Arc::new(AtomicUsize::new(0));
+        let served = Arc::new(AtomicUsize::new(0));
+
+        let cap_srv = Arc::clone(&cap);
+        let active_srv = Arc::clone(&active);
+        let peak_srv = Arc::clone(&peak_active);
+        let served_srv = Arc::clone(&served);
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let bodies = Arc::clone(&bodies);
+                let cap = Arc::clone(&cap_srv);
+                let active = Arc::clone(&active_srv);
+                let peak = Arc::clone(&peak_srv);
+                let served = Arc::clone(&served_srv);
+                tokio::spawn(async move {
+                    let prev = active.fetch_add(1, Ordering::AcqRel);
+                    struct ActiveGuard(Arc<AtomicUsize>);
+                    impl Drop for ActiveGuard {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, Ordering::AcqRel);
+                        }
+                    }
+                    let _guard = ActiveGuard(Arc::clone(&active));
+                    let (r, mut w) = socket.into_split();
+                    if prev >= cap.load(Ordering::Acquire) {
+                        let _ = w.write_all(b"502 Too many connections\r\n").await;
+                        let _ = w.flush().await;
+                        return;
+                    }
+                    let cur = prev + 1;
+                    peak.fetch_max(cur, Ordering::AcqRel);
+                    if w.write_all(b"200 Mock Ramp NNTP ready\r\n").await.is_err() {
+                        return;
+                    }
+                    let mut reader = BufReader::new(r);
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        match reader.read_line(&mut line).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {}
+                        }
+                        let trimmed = line.trim();
+                        if trimmed.eq_ignore_ascii_case("QUIT") {
+                            let _ = w.write_all(b"205 Bye\r\n").await;
+                            break;
+                        }
+                        if let Some(rest) = trimmed.strip_prefix("BODY ") {
+                            tokio::time::sleep(Duration::from_millis(2)).await;
+                            let mid = rest.trim();
+                            if let Some(body) = bodies.get(mid) {
+                                let hdr = format!("222 0 {mid} body\r\n");
+                                let _ = w.write_all(hdr.as_bytes()).await;
+                                let _ = w.write_all(body).await;
+                                let _ = w.write_all(b".\r\n").await;
+                                let done = served.fetch_add(1, Ordering::AcqRel) + 1;
+                                if done == 20 {
+                                    // Free up extra server connection slots mid-stream!
+                                    cap.store(4, Ordering::Release);
+                                }
+                            } else {
+                                let _ = w.write_all(b"430 No such article\r\n").await;
+                            }
+                            let _ = w.flush().await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let cfg = make_server_cfg("ramp_srv", port, 0, 6, 2);
+        let pool = Arc::new(ProviderPool::new(
+            vec![cfg],
+            ProxyConfig::default(),
+            2,
+            3,
+            0,
+            &[],
+        ));
+        pool.set_connection_limit_backoff_base(Duration::from_millis(15));
+
+        let (work_tx, work_rx) = mpsc::channel(16);
+        let (res_tx, mut res_rx) = mpsc::channel(32);
+        let feeder = tokio::spawn(async move {
+            for i in 0..total_items {
+                if work_tx
+                    .send(DynamicWorkItem {
+                        item: FetchWorkItem {
+                            id: i,
+                            message_id: format!("<ramp-{i}@test>"),
+                            expected_bytes: 0,
+                        },
+                        group: None,
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        let pool_run = Arc::clone(&pool);
+        let runner = tokio::spawn(async move {
+            pool_run
+                .fetch_stream_dynamic(
+                    work_rx,
+                    FetchStreamOptions::default(),
+                    res_tx,
+                    StreamControl::new(),
+                )
+                .await
+        });
+
+        let mut ok_ids = HashSet::new();
+        while let Some(res) = res_rx.recv().await {
+            assert!(res.outcome.is_ok());
+            ok_ids.insert(res.id);
+        }
+
+        feeder.await.unwrap();
+        let summary = runner.await.unwrap();
+        assert_eq!(ok_ids.len(), total_items);
+        assert!(summary.temporary_unavailable.is_none());
+        assert!(summary.cancelled_items.is_empty());
+        assert!(
+            peak_active.load(Ordering::Acquire) >= 3,
+            "parked excess workers should ramp up 1-by-1 in the same stream once server frees slots (peak={})",
+            peak_active.load(Ordering::Acquire)
+        );
+
+        srv.abort();
     }
 }
