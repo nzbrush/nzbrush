@@ -184,6 +184,11 @@ pub struct TemporaryProviderUnavailable {
     /// or terminal provider-unavailable failure for `JobOnly`).
     pub manual_resume_required: bool,
     pub scope: ProviderWaitScope,
+    /// Monotonic backoff wave identifier for this provider so multiple deferred jobs count at
+    /// most one round per shared provider backoff wave rather than diluting each other's budget.
+    pub wave_id: u64,
+    /// `true` when observed from an already-active backoff window without issuing a new probe.
+    pub from_active_backoff: bool,
 }
 
 /// Unified scheduling decision for a temporary provider failure (`ConnectionLimit` or
@@ -316,6 +321,8 @@ pub struct ProviderRuntime {
     pub backoff_until: Mutex<Option<Instant>>,
     in_limit_backoff: AtomicBool,
     limit_pause_rounds: AtomicUsize,
+    limit_wave_id: AtomicU64,
+    success_epoch: AtomicU64,
     pub auth_failed: AtomicBool,
     auth_backoff_until: Mutex<Option<Instant>>,
     auth_fail_rounds: AtomicUsize,
@@ -352,6 +359,8 @@ impl ProviderRuntime {
             backoff_until: Mutex::new(None),
             in_limit_backoff: AtomicBool::new(false),
             limit_pause_rounds: AtomicUsize::new(0),
+            limit_wave_id: AtomicU64::new(0),
+            success_epoch: AtomicU64::new(0),
             auth_failed: AtomicBool::new(false),
             auth_backoff_until: Mutex::new(None),
             auth_fail_rounds: AtomicUsize::new(0),
@@ -839,6 +848,34 @@ impl ProviderPool {
         }
     }
 
+    /// Maximum automatic retry waves before escalating to manual resume (`GlobalQueue`) or
+    /// terminal provider-unavailable failure (`JobOnly`).
+    pub const MAX_AUTO_RETRY_ROUNDS: usize = MAX_AUTO_RETRY_LIMIT_ROUNDS;
+
+    /// Return the monotonic recovery/success epoch for a named provider. Increments whenever a
+    /// fresh connection or article fetch succeeds on that provider, allowing deferred jobs to
+    /// wake immediately once another job proves the provider has recovered.
+    pub fn provider_success_epoch(&self, server_name: &str) -> u64 {
+        self.providers
+            .lock()
+            .iter()
+            .find(|p| p.config.lock().name == server_name)
+            .map(|p| p.success_epoch.load(Ordering::Acquire))
+            .unwrap_or(0)
+    }
+
+    /// Return the exact active `backoff_until` instant for a named provider if still in the future,
+    /// so all jobs deferred on the same provider backoff wave align to the exact same wake instant.
+    pub fn provider_backoff_until(&self, server_name: &str) -> Option<Instant> {
+        let now = Instant::now();
+        self.providers
+            .lock()
+            .iter()
+            .find(|p| p.config.lock().name == server_name)
+            .and_then(|p| *p.backoff_until.lock())
+            .filter(|&until| until > now)
+    }
+
     /// Clear temporary backoff state for a single named provider so a per-job deferred retry can
     /// probe it again while leaving other providers' active backoffs untouched.
     pub fn clear_provider_backoff_for_server(&self, server_name: &str) {
@@ -904,14 +941,16 @@ impl ProviderPool {
         }
     }
 
-    /// Compute escalating queue pause duration for a provider that exhausted connection-limit
-    /// retries, incrementing its persistent pause round counter.
+    /// Compute escalating queue pause / deferral duration for a provider that exhausted retries,
+    /// incrementing its persistent pause round & wave counters and extending its active backoff
+    /// window so concurrent/subsequent jobs align to the same wave without redundant probes.
     fn next_escalated_pause_for_provider(
         &self,
         provider: &ProviderRuntime,
         cooldown: Duration,
-    ) -> (u64, bool) {
+    ) -> (u64, bool, u64) {
         let round = provider.limit_pause_rounds.fetch_add(1, Ordering::Relaxed) + 1;
+        let wave_id = provider.limit_wave_id.fetch_add(1, Ordering::AcqRel) + 1;
         let base = *self.connection_limit_backoff_base.lock();
         let step_base = if base >= Duration::from_secs(1) {
             self.pause_secs_for_cooldown(cooldown)
@@ -923,12 +962,20 @@ impl ProviderPool {
             .saturating_mul(1u64 << shift)
             .min(MAX_PROVIDER_LIMIT_PAUSE_SECS);
         let manual = round > MAX_AUTO_RETRY_LIMIT_ROUNDS;
-        (secs, manual)
+        let target_until = Instant::now() + Duration::from_secs(secs);
+        provider.in_limit_backoff.store(true, Ordering::Release);
+        {
+            let mut bu = provider.backoff_until.lock();
+            if bu.is_none_or(|existing| target_until > existing) {
+                *bu = Some(target_until);
+            }
+        }
+        (secs, manual, wave_id)
     }
 
     /// Peek or compute the next escalated pause parameters for a named provider (used as
     /// fallback by engine error paths so pause duration is never hardcoded).
-    pub fn next_escalated_pause_for_server_name(&self, server_name: &str) -> (u64, bool) {
+    pub fn next_escalated_pause_for_server_name(&self, server_name: &str) -> (u64, bool, u64) {
         let guard = self.providers.lock();
         if let Some(p) = guard.iter().find(|p| p.config.lock().name == server_name) {
             let cooldown = p
@@ -942,7 +989,7 @@ impl ProviderPool {
         } else {
             1
         };
-        (secs, false)
+        (secs, false, 0)
     }
 
     fn apply_connection_limit_backoff(&self, provider: &ProviderRuntime, err: &NntpError) -> Duration {
@@ -1029,24 +1076,35 @@ impl ProviderPool {
         }
         best.map(|(rem, p, server_name, reason)| {
             let round = p.limit_pause_rounds.load(Ordering::Relaxed);
-            let base = *self.connection_limit_backoff_base.lock();
-            let step_base = if base >= Duration::from_secs(1) {
-                self.pause_secs_for_cooldown(rem)
-            } else {
-                1
-            };
-            let shift = round.min(6) as u32;
-            let secs = step_base
-                .saturating_mul(1u64 << shift)
-                .min(MAX_PROVIDER_LIMIT_PAUSE_SECS);
+            let wave_id = p.limit_wave_id.load(Ordering::Acquire);
             let is_required = p.config.lock().required;
             let scope = self.wait_scope_for_provider(&p, is_required);
+            let secs = if wave_id > 0 {
+                // `backoff_until` already encodes the escalated wave expiry; round up to whole
+                // seconds so no waiter wakes before the shared wave window ends.
+                let rem_ceil = rem.as_secs() + u64::from(rem.subsec_nanos() > 0);
+                rem_ceil.clamp(1, MAX_PROVIDER_LIMIT_PAUSE_SECS)
+            } else {
+                let base = *self.connection_limit_backoff_base.lock();
+                let step_base = if base >= Duration::from_secs(1) {
+                    self.pause_secs_for_cooldown(rem)
+                } else {
+                    1
+                };
+                let shift = round.min(6) as u32;
+                step_base
+                    .saturating_mul(1u64 << shift)
+                    .min(MAX_PROVIDER_LIMIT_PAUSE_SECS)
+            };
             TemporaryProviderUnavailable {
                 server_name,
                 reason,
                 retry_after_secs: secs,
-                manual_resume_required: round >= MAX_AUTO_RETRY_LIMIT_ROUNDS,
+                manual_resume_required: scope == ProviderWaitScope::GlobalQueue
+                    && round > MAX_AUTO_RETRY_LIMIT_ROUNDS,
                 scope,
+                wave_id,
+                from_active_backoff: true,
             }
         })
     }
@@ -1604,6 +1662,8 @@ impl ProviderPool {
                                                     .pause_secs_for_cooldown(cooldown),
                                                 manual_resume_required: false,
                                                 scope,
+                                                wave_id: 0,
+                                                from_active_backoff: false,
                                             };
                                             for &idx in &pending_indices[cursor..] {
                                                 if limit_hit_by_slot[idx].is_none() {
@@ -1616,10 +1676,12 @@ impl ProviderPool {
                                         TemporaryProviderDecision::WaitProvider { scope } => {
                                             let cooldown =
                                                 self.apply_connection_limit_backoff(&provider, &e);
-                                            if attempt < max_tries {
+                                            if scope == ProviderWaitScope::GlobalQueue
+                                                && attempt < max_tries
+                                            {
                                                 continue;
                                             }
-                                            let (secs, manual) = self
+                                            let (secs, manual, wave_id) = self
                                                 .next_escalated_pause_for_provider(
                                                     &provider, cooldown,
                                                 );
@@ -1629,6 +1691,8 @@ impl ProviderPool {
                                                 retry_after_secs: secs,
                                                 manual_resume_required: manual,
                                                 scope,
+                                                wave_id,
+                                                from_active_backoff: false,
                                             };
                                             for &idx in &pending_indices[cursor..] {
                                                 results[idx] = Some(Err(e.clone()));
@@ -1729,6 +1793,7 @@ impl ProviderPool {
                                     provider.record_bytes_at(blen, Timestamp::now());
                                     provider.consecutive_failures.store(0, Ordering::Relaxed);
                                     provider.limit_pause_rounds.store(0, Ordering::Relaxed);
+                                    provider.success_epoch.fetch_add(1, Ordering::AcqRel);
                                     self.total_bytes_downloaded.fetch_add(blen, Ordering::Relaxed);
                                     self.speed_meter.lock().record(blen);
                                     self.limiter.consume(blen).await;
@@ -1800,6 +1865,8 @@ impl ProviderPool {
                                                 .pause_secs_for_cooldown(cooldown),
                                             manual_resume_required: false,
                                             scope,
+                                            wave_id: 0,
+                                            from_active_backoff: false,
                                         };
                                         for &idx in &pending_indices[cursor..] {
                                             if !matches!(results[idx], Some(Ok(_)))
@@ -1814,8 +1881,10 @@ impl ProviderPool {
                                     TemporaryProviderDecision::WaitProvider { scope } => {
                                         let cooldown =
                                             self.apply_connection_limit_backoff(&provider, ferr);
-                                        if attempt >= max_tries {
-                                            let (secs, manual) = self
+                                        if scope == ProviderWaitScope::JobOnly
+                                            || attempt >= max_tries
+                                        {
+                                            let (secs, manual, wave_id) = self
                                                 .next_escalated_pause_for_provider(
                                                     &provider, cooldown,
                                                 );
@@ -1825,6 +1894,8 @@ impl ProviderPool {
                                                 retry_after_secs: secs,
                                                 manual_resume_required: manual,
                                                 scope,
+                                                wave_id,
+                                                from_active_backoff: false,
                                             };
                                             for &idx in &pending_indices[cursor..] {
                                                 if !matches!(results[idx], Some(Ok(_)))
@@ -3279,6 +3350,7 @@ impl ProviderPool {
                     provider.record_bytes_at(blen, Timestamp::now());
                     provider.consecutive_failures.store(0, Ordering::Relaxed);
                     provider.limit_pause_rounds.store(0, Ordering::Relaxed);
+                    provider.success_epoch.fetch_add(1, Ordering::AcqRel);
                     self.total_bytes_downloaded
                         .fetch_add(blen, Ordering::Relaxed);
                     self.speed_meter.lock().record(blen);
@@ -3664,7 +3736,12 @@ impl ProviderPool {
             // running/connecting during connect/auth phase for a per-account ConnectionLimit
             // (never for TemporaryAuthUnavailable backend outages), park only this excess
             // worker without pausing or applying backoff.
-            if err.is_connection_limit() && is_connect_phase && st.live_workers_by_provider[p_idx] > 1 {
+            if err.is_connection_limit()
+                && is_connect_phase
+                && st.live_workers_by_provider[p_idx] > 1
+                && (provider.active_conns.load(Ordering::Acquire) > 0
+                    || provider.in_flight_connects.load(Ordering::Acquire) > 0)
+            {
                 st.live_workers_by_provider[p_idx] =
                     st.live_workers_by_provider[p_idx].saturating_sub(1);
                 st.excess_parked_by_provider[p_idx] += 1;
@@ -3736,6 +3813,8 @@ impl ProviderPool {
                         retry_after_secs: self.pause_secs_for_cooldown(cooldown),
                         manual_resume_required: false,
                         scope,
+                        wave_id: 0,
+                        from_active_backoff: false,
                     };
                     st.alive_providers[p_idx] = false;
                     if st.group_limit_hit.is_none() {
@@ -3801,10 +3880,13 @@ impl ProviderPool {
                         retry_after_secs: self.pause_secs_for_cooldown(cooldown),
                         manual_resume_required: false,
                         scope,
+                        wave_id: 0,
+                        from_active_backoff: false,
                     };
                     // Last/only (or Required) provider hit temporary limit/auth outage:
-                    // keep collateral untouched and retry the same Message-ID after coordinated
-                    // backoff, or escalate timed recoverable wait without marking any segment missing.
+                    // - For `JobOnly` backup waits, escalate immediately without blocking unrelated
+                    //   healthy-primary jobs on in-stream retries.
+                    // - For `GlobalQueue`, retry in-stream up to `max_tries` before escalating.
                     for mut item in collateral.into_iter().rev() {
                         item.attempts_by_provider[p_idx] =
                             item.attempts_by_provider[p_idx].saturating_sub(1);
@@ -3814,8 +3896,10 @@ impl ProviderPool {
                         st.queue.push_front(item);
                     }
                     if let Some(mut h) = head {
-                        if h.attempts_by_provider[p_idx] >= max_tries {
-                            let (secs, manual) =
+                        if scope == ProviderWaitScope::JobOnly
+                            || h.attempts_by_provider[p_idx] >= max_tries
+                        {
+                            let (secs, manual, wave_id) =
                                 self.next_escalated_pause_for_provider(provider, cooldown);
                             let escalated_tu = TemporaryProviderUnavailable {
                                 server_name: srv_name.to_string(),
@@ -3823,6 +3907,8 @@ impl ProviderPool {
                                 retry_after_secs: secs,
                                 manual_resume_required: manual,
                                 scope,
+                                wave_id,
+                                from_active_backoff: false,
                             };
                             if st.temporary_unavailable.is_none() {
                                 st.temporary_unavailable = Some(escalated_tu);
@@ -3924,6 +4010,8 @@ impl ProviderPool {
                 retry_after_secs: self.pause_secs_for_cooldown(base),
                 manual_resume_required: false,
                 scope: ProviderWaitScope::GlobalQueue,
+                wave_id: 0,
+                from_active_backoff: false,
             })
         } else {
             None
@@ -4293,6 +4381,7 @@ impl ProviderPool {
                     provider.record_bytes_at(blen, Timestamp::now());
                     provider.consecutive_failures.store(0, Ordering::Relaxed);
                     provider.limit_pause_rounds.store(0, Ordering::Relaxed);
+                    provider.success_epoch.fetch_add(1, Ordering::AcqRel);
                     self.total_bytes_downloaded
                         .fetch_add(blen, Ordering::Relaxed);
                     self.speed_meter.lock().record(blen);
@@ -4466,7 +4555,12 @@ impl ProviderPool {
         st.in_flight_total = st.in_flight_total.saturating_sub(total_accounted);
 
         if err.is_temporary_provider_backoff() {
-            if err.is_connection_limit() && is_connect_phase && st.live_workers_by_provider[p_idx] > 1 {
+            if err.is_connection_limit()
+                && is_connect_phase
+                && st.live_workers_by_provider[p_idx] > 1
+                && (provider.active_conns.load(Ordering::Acquire) > 0
+                    || provider.in_flight_connects.load(Ordering::Acquire) > 0)
+            {
                 st.live_workers_by_provider[p_idx] =
                     st.live_workers_by_provider[p_idx].saturating_sub(1);
                 for mut item in collateral.into_iter().rev() {
@@ -4522,6 +4616,8 @@ impl ProviderPool {
                         retry_after_secs: self.pause_secs_for_cooldown(cooldown),
                         manual_resume_required: false,
                         scope,
+                        wave_id: 0,
+                        from_active_backoff: false,
                     };
                     st.alive_providers[p_idx] = false;
                     if let Some(mut h) = head {
@@ -4552,6 +4648,8 @@ impl ProviderPool {
                         retry_after_secs: self.pause_secs_for_cooldown(cooldown),
                         manual_resume_required: false,
                         scope,
+                        wave_id: 0,
+                        from_active_backoff: false,
                     };
                     for mut item in collateral.into_iter().rev() {
                         item.attempts_by_provider[p_idx] =
@@ -4562,8 +4660,10 @@ impl ProviderPool {
                         st.queue.push_front(item);
                     }
                     if let Some(mut h) = head {
-                        if h.attempts_by_provider[p_idx] >= max_tries {
-                            let (secs, manual) =
+                        if scope == ProviderWaitScope::JobOnly
+                            || h.attempts_by_provider[p_idx] >= max_tries
+                        {
+                            let (secs, manual, wave_id) =
                                 self.next_escalated_pause_for_provider(provider, cooldown);
                             let escalated_tu = TemporaryProviderUnavailable {
                                 server_name: srv_name.to_string(),
@@ -4571,6 +4671,8 @@ impl ProviderPool {
                                 retry_after_secs: secs,
                                 manual_resume_required: manual,
                                 scope,
+                                wave_id,
+                                from_active_backoff: false,
                             };
                             if st.temporary_unavailable.is_none() {
                                 st.temporary_unavailable = Some(escalated_tu);
@@ -4759,6 +4861,8 @@ impl ProviderPool {
                         drop(connect_guard);
                         provider.consecutive_failures.store(0, Ordering::Relaxed);
                         provider.in_limit_backoff.store(false, Ordering::Release);
+                        provider.limit_pause_rounds.store(0, Ordering::Relaxed);
+                        provider.success_epoch.fetch_add(1, Ordering::AcqRel);
                         provider.auth_failed.store(false, Ordering::Release);
                         *provider.auth_backoff_until.lock() = None;
                         provider.auth_fail_rounds.store(0, Ordering::Relaxed);
@@ -4790,6 +4894,8 @@ impl ProviderPool {
                 drop(connect_guard);
                 provider.consecutive_failures.store(0, Ordering::Relaxed);
                 provider.in_limit_backoff.store(false, Ordering::Release);
+                provider.limit_pause_rounds.store(0, Ordering::Relaxed);
+                provider.success_epoch.fetch_add(1, Ordering::AcqRel);
                 provider.auth_failed.store(false, Ordering::Release);
                 *provider.auth_backoff_until.lock() = None;
                 provider.auth_fail_rounds.store(0, Ordering::Relaxed);

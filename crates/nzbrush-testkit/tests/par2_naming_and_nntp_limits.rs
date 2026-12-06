@@ -1291,7 +1291,7 @@ async fn test_persistent_502_limit_escalates_backoff_dedups_warnings_and_caps_au
     for _ in 0..8 {
         let _ = engine.pool.next_escalated_pause_for_server_name("escalate_srv");
     }
-    let (_, manual_required) = engine
+    let (_, manual_required, _) = engine
         .pool
         .next_escalated_pause_for_server_name("escalate_srv");
     assert!(

@@ -750,8 +750,8 @@ async fn test_job_only_provider_wait_exhaustion_fails_honestly_without_global_pa
         .nzo_ids
         .remove(0);
 
-    // Run through bounded escalation rounds (using resume_job to advance each deferral deterministically
-    // without waiting 1s+2s+4s+8s+... wall-clock seconds in CI!).
+    // Run through bounded escalation waves via the real auto-retry expiry path (without sleeping
+    // through full exponential durations in CI).
     let mut final_status = JobStatus::Queued;
     for _round in 0..12 {
         engine.run_until_idle().await.unwrap();
@@ -775,7 +775,7 @@ async fn test_job_only_provider_wait_exhaustion_fails_honestly_without_global_pa
             break;
         }
         assert!(engine.is_job_provider_deferred(&id_a));
-        engine.resume_job(&id_a).unwrap();
+        assert!(engine.expire_provider_waits_for_auto_retry());
     }
     assert_eq!(
         final_status,
@@ -955,6 +955,262 @@ async fn test_par2_on_demand_recovery_volume_uses_job_only_wait_without_blocking
     assert_eq!(
         sha256_hex(&read_single_bin(&ja_done.final_dir.unwrap(), "alpha.bin")),
         alpha_sha
+    );
+
+    primary.shutdown();
+    backup.shutdown();
+}
+
+/// Multiple queued jobs sharing one degraded backup provider must NOT dilute each other's
+/// bounded retry budget, must share one synchronized probe per backoff wave, and must ALL
+/// wake immediately (without waiting for stale timers) once any job observes recovery.
+#[tokio::test]
+async fn test_multiple_jobs_sharing_degraded_backup_preserve_budget_and_wake_together() {
+    let tmp = TempDir::new().unwrap();
+    let now_ts = Timestamp::now().as_second();
+
+    let primary_state = Arc::new(MockNntpState::default());
+    let backup_state = Arc::new(MockNntpState::default());
+    *backup_state.auth_error_always.lock() = Some(ERR_481_TEMP_AUTH.to_string());
+
+    let mut job_specs = Vec::new();
+    for i in 0..6usize {
+        let fx = build_dual_job_fixtures(&format!("multi-{i}"), now_ts - 3600, now_ts - 3600);
+        let missing_mid = fx.job_a_mids[1].clone();
+        for (mid, body) in &fx.job_a_articles {
+            if mid != &missing_mid {
+                primary_state.articles.lock().insert(mid.clone(), body.clone());
+            }
+            backup_state.articles.lock().insert(mid.clone(), body.clone());
+        }
+        job_specs.push(fx);
+    }
+    // Also prepare a 7th late-arriving job and a healthy Job B on Primary
+    let late_fx = build_dual_job_fixtures("multi-late", now_ts - 3600, now_ts - 3600);
+    let late_missing = late_fx.job_a_mids[1].clone();
+    for (mid, body) in &late_fx.job_a_articles {
+        if mid != &late_missing {
+            primary_state.articles.lock().insert(mid.clone(), body.clone());
+        }
+        backup_state.articles.lock().insert(mid.clone(), body.clone());
+    }
+    primary_state.insert_articles(late_fx.job_b_articles.clone());
+
+    let primary = MockNntpServer::start_plain(primary_state.clone()).await;
+    let backup = MockNntpServer::start_plain(backup_state.clone()).await;
+
+    let mut cfg = Config::with_base_dir(tmp.path().join("multi_shared_backup"));
+    cfg.max_art_tries = 2;
+    let srv_p = local_srv("primary", primary.addr.port(), 2, 0);
+    let mut srv_b = local_srv("backup_shared", backup.addr.port(), 2, 1);
+    srv_b.username = "u2".into();
+    srv_b.password = "p2".into();
+    cfg.servers = vec![srv_p, srv_b];
+
+    let engine = NzbEngine::new(cfg).unwrap();
+    engine
+        .pool
+        .set_connection_limit_backoff_base(Duration::from_millis(20));
+
+    let mut ids = Vec::new();
+    for (i, fx) in job_specs.iter().enumerate() {
+        let id = engine
+            .add_nzb_bytes(
+                &format!("job_{i}.nzb"),
+                fx.job_a_nzb.as_bytes(),
+                AddJobOptions {
+                    name: Some(format!("SharedJob_{i}")),
+                    pp: Some(PostProcessLevel::Delete),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .nzo_ids
+            .remove(0);
+        ids.push(id);
+    }
+    let id_b = engine
+        .add_nzb_bytes(
+            "healthy_b.nzb",
+            late_fx.job_b_nzb.as_bytes(),
+            AddJobOptions {
+                name: Some("HealthyJobB".into()),
+                pp: Some(PostProcessLevel::Delete),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .nzo_ids
+        .remove(0);
+
+    // Advance through 6 full waves while Backup stays degraded:
+    // - Healthy Job B finishes immediately on wave 1.
+    // - ALL 6 shared jobs stay Queued (ZERO premature failures!).
+    // - Backup receives bounded probes (~1-2 connections per wave, never 6x per wave).
+    for wave in 1..=6usize {
+        engine.run_until_idle().await.unwrap();
+        assert!(!engine.is_global_paused(), "wave {wave}: must not pause globally");
+        if wave == 1 {
+            let jb = engine.store.get_job(&id_b).unwrap().unwrap();
+            assert_eq!(jb.status, JobStatus::Completed);
+            assert_eq!(
+                sha256_hex(&read_single_bin(&jb.final_dir.unwrap(), "beta.bin")),
+                late_fx.job_b_sha
+            );
+        }
+        for id in &ids {
+            let j = engine.store.get_job(id).unwrap().unwrap();
+            assert_eq!(
+                j.status,
+                JobStatus::Queued,
+                "wave {wave}: job {id} must not fail prematurely while within per-job retry budget"
+            );
+            assert!(engine.is_job_provider_deferred(id));
+        }
+        if wave == 5 {
+            // Enqueue a 7th job mid-outage; it must align to the active wave without failing.
+            let late_id = engine
+                .add_nzb_bytes(
+                    "late.nzb",
+                    late_fx.job_a_nzb.as_bytes(),
+                    AddJobOptions {
+                        name: Some("SharedJob_Late".into()),
+                        pp: Some(PostProcessLevel::Delete),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap()
+                .nzo_ids
+                .remove(0);
+            ids.push(late_id);
+        }
+        if wave < 6 {
+            assert!(engine.expire_provider_waits_for_auto_retry());
+        }
+    }
+
+    let sessions_across_6_waves = backup_state.sessions_opened.load(Ordering::SeqCst);
+    assert!(
+        sessions_across_6_waves <= 16,
+        "shared wave backoff must keep backup probes bounded across 6 waves for 7 jobs, got {sessions_across_6_waves}"
+    );
+
+    // Clear the outage on Backup and wake ONLY ONE job (via resume_job on ids[0]) —
+    // once ids[0] succeeds on Backup, ALL other 6 deferred jobs MUST wake automatically without
+    // expiring their timers, and finish in a single `run_until_idle()`!
+    *backup_state.auth_error_always.lock() = None;
+    engine.resume_job(&ids[0]).unwrap();
+    engine.run_until_idle().await.unwrap();
+
+    for (idx, id) in ids.iter().enumerate() {
+        let j = engine.store.get_job(id).unwrap().unwrap();
+        assert_eq!(
+            j.status,
+            JobStatus::Completed,
+            "job {idx} ({id}) must wake immediately on provider recovery and complete"
+        );
+        let expected_sha = if idx < job_specs.len() {
+            &job_specs[idx].job_a_sha
+        } else {
+            &late_fx.job_a_sha
+        };
+        assert_eq!(
+            sha256_hex(&read_single_bin(&j.final_dir.unwrap(), "alpha.bin")),
+            *expected_sha
+        );
+    }
+
+    primary.shutdown();
+    backup.shutdown();
+}
+
+/// Under production-default backoff (`2s` base, no fast test override), multiple degraded backup
+/// jobs ahead of a healthy primary Job B must yield immediately without in-stream 2s+4s stalls,
+/// allowing Job B to complete well within a sub-second head-of-line bound.
+#[tokio::test]
+async fn test_healthy_job_b_completes_promptly_behind_degraded_backup_jobs_with_default_backoff() {
+    let tmp = TempDir::new().unwrap();
+    let now_ts = Timestamp::now().as_second();
+
+    let primary_state = Arc::new(MockNntpState::default());
+    let backup_state = Arc::new(MockNntpState::default());
+    *backup_state.auth_error_always.lock() = Some(ERR_502_IP_LIMIT.to_string());
+
+    let mut degraded_fx = Vec::new();
+    for i in 0..3usize {
+        let fx = build_dual_job_fixtures(&format!("hol-{i}"), now_ts - 3600, now_ts - 3600);
+        let missing_mid = fx.job_a_mids[1].clone();
+        for (mid, body) in &fx.job_a_articles {
+            if mid != &missing_mid {
+                primary_state.articles.lock().insert(mid.clone(), body.clone());
+            }
+            backup_state.articles.lock().insert(mid.clone(), body.clone());
+        }
+        degraded_fx.push(fx);
+    }
+    primary_state.insert_articles(degraded_fx[0].job_b_articles.clone());
+
+    let primary = MockNntpServer::start_plain(primary_state.clone()).await;
+    let backup = MockNntpServer::start_plain(backup_state.clone()).await;
+
+    let mut cfg = Config::with_base_dir(tmp.path().join("hol_default_backoff"));
+    cfg.max_art_tries = 3;
+    let srv_p = local_srv("primary", primary.addr.port(), 2, 0);
+    let mut srv_b = local_srv("backup_hol", backup.addr.port(), 2, 1);
+    srv_b.username = "u2".into();
+    srv_b.password = "p2".into();
+    cfg.servers = vec![srv_p, srv_b];
+
+    // Intentionally keep production default backoff (2s base, 15s pause base)!
+    let engine = NzbEngine::new(cfg).unwrap();
+
+    for (i, fx) in degraded_fx.iter().enumerate() {
+        engine
+            .add_nzb_bytes(
+                &format!("hol_{i}.nzb"),
+                fx.job_a_nzb.as_bytes(),
+                AddJobOptions {
+                    name: Some(format!("Degraded_{i}")),
+                    pp: Some(PostProcessLevel::Delete),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let id_b = engine
+        .add_nzb_bytes(
+            "healthy_b.nzb",
+            degraded_fx[0].job_b_nzb.as_bytes(),
+            AddJobOptions {
+                name: Some("HealthyB_HoL".into()),
+                pp: Some(PostProcessLevel::Delete),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .nzo_ids
+        .remove(0);
+
+    let t0 = std::time::Instant::now();
+    engine.run_until_idle().await.unwrap();
+    let elapsed = t0.elapsed();
+
+    assert!(!engine.is_global_paused());
+    let jb = engine.store.get_job(&id_b).unwrap().unwrap();
+    assert_eq!(jb.status, JobStatus::Completed);
+    assert_eq!(
+        sha256_hex(&read_single_bin(&jb.final_dir.unwrap(), "beta.bin")),
+        degraded_fx[0].job_b_sha
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "Job B behind 3 degraded backup jobs must not stall on in-stream retries, took {:?}",
+        elapsed
     );
 
     primary.shutdown();
