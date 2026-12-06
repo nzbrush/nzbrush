@@ -46,8 +46,8 @@ use nzbrush_core::state::{
 use nzbrush_core::storage::{FileAssembler, ResourceLimiter};
 use nzbrush_core::yenc::{decode_yenc, YencFrame};
 use nzbrush_nntp::pool::{
-    DynamicWorkItem, FetchStreamOptions, FetchWorkItem, FetchWorkResult, ProviderPool,
-    RequiredServerFailure, StreamControl, TemporaryProviderUnavailable,
+    DynamicWorkItem, FetchStreamOptions, FetchWorkItem, FetchWorkResult, ProviderAuthFailure,
+    ProviderPool, RequiredServerFailure, StreamControl, TemporaryProviderUnavailable,
 };
 use nzbrush_nntp::protocol::NntpError;
 use parking_lot::Mutex;
@@ -381,6 +381,10 @@ pub struct NzbEngine {
     last_pause_reason: Mutex<Option<String>>,
     pause_until: Mutex<Option<Timestamp>>,
     provider_limit_backoff_until: Mutex<Option<Timestamp>>,
+    provider_auth_paused: AtomicBool,
+    last_provider_pause_key: Mutex<Option<String>>,
+    recorded_provider_warnings: Mutex<HashSet<String>>,
+    pp_provider_paused_jobs: Mutex<HashSet<String>>,
     /// Runtime log level (0=Error/Warn, 1=Info, 2=Debug)
     log_level: AtomicU8,
     recent_logs: Mutex<VecDeque<RuntimeLogEntry>>,
@@ -458,6 +462,10 @@ impl NzbEngine {
             last_pause_reason: Mutex::new(None),
             pause_until: Mutex::new(None),
             provider_limit_backoff_until: Mutex::new(None),
+            provider_auth_paused: AtomicBool::new(false),
+            last_provider_pause_key: Mutex::new(None),
+            recorded_provider_warnings: Mutex::new(HashSet::new()),
+            pp_provider_paused_jobs: Mutex::new(HashSet::new()),
             log_level: AtomicU8::new(1),
             recent_logs: Mutex::new(VecDeque::with_capacity(512)),
             download_dir_bench: Mutex::new(None),
@@ -904,6 +912,11 @@ impl NzbEngine {
             }
         }
         self.pool.upsert_server(server);
+        self.provider_auth_paused.store(false, Ordering::SeqCst);
+        *self.provider_limit_backoff_until.lock() = None;
+        *self.last_provider_pause_key.lock() = None;
+        self.recorded_provider_warnings.lock().clear();
+        self.pp_provider_paused_jobs.lock().clear();
         self.notify_queue();
         let _ = self.persist_config();
     }
@@ -1323,6 +1336,10 @@ impl NzbEngine {
     }
 
     pub async fn pause_global(&self, reason: Option<String>) {
+        self.pause_global_inner(reason, true).await;
+    }
+
+    async fn pause_global_inner(&self, reason: Option<String>, emit_notification: bool) {
         self.global_paused.store(true, Ordering::SeqCst);
         *self.pause_until.lock() = None;
         self.stop_active_streams_global();
@@ -1333,44 +1350,217 @@ impl NzbEngine {
             reason.as_deref().unwrap_or("Global download queue paused"),
         );
         self.pool.disconnect_idle().await;
-        let cfg = self.config_snapshot();
-        self.notifier
-            .dispatch(
-                &cfg,
-                NotifyEvent::PauseResume,
-                "Queue Paused",
-                reason.as_deref().unwrap_or("Global download queue paused"),
-                None,
-                None,
-            )
-            .await;
+        if emit_notification {
+            let cfg = self.config_snapshot();
+            self.notifier
+                .dispatch(
+                    &cfg,
+                    NotifyEvent::PauseResume,
+                    "Queue Paused",
+                    reason.as_deref().unwrap_or("Global download queue paused"),
+                    None,
+                    None,
+                )
+                .await;
+        }
     }
 
     /// Pause global downloads for `duration_secs` seconds, automatically resuming when expired.
     pub async fn pause_global_for(&self, duration_secs: u64, reason: Option<String>) {
+        self.pause_global_for_inner(duration_secs, reason, true, false)
+            .await;
+    }
+
+    async fn pause_global_for_inner(
+        &self,
+        duration_secs: u64,
+        reason: Option<String>,
+        emit_notification: bool,
+        respect_existing_longer: bool,
+    ) {
         if duration_secs == 0 {
             self.resume_global().await;
             return;
         }
         let until = Timestamp::now() + jiff::SignedDuration::from_secs(duration_secs as i64);
-        self.global_paused.store(true, Ordering::SeqCst);
-        *self.pause_until.lock() = Some(until);
-        self.stop_active_streams_global();
         let eff_reason = reason.unwrap_or_else(|| format_timed_pause_reason(duration_secs));
-        *self.last_pause_reason.lock() = Some(eff_reason.clone());
+        let preserved_existing = if respect_existing_longer
+            && self.global_paused.load(Ordering::SeqCst)
+        {
+            let guard = self.pause_until.lock();
+            match *guard {
+                None => true,
+                Some(existing) if existing >= until => true,
+                Some(_) => false,
+            }
+        } else {
+            false
+        };
+        if !preserved_existing {
+            self.global_paused.store(true, Ordering::SeqCst);
+            *self.pause_until.lock() = Some(until);
+            *self.last_pause_reason.lock() = Some(eff_reason.clone());
+        }
+        self.stop_active_streams_global();
         self.record_log(1, "queue", &eff_reason);
         self.pool.disconnect_idle().await;
-        let cfg = self.config_snapshot();
-        self.notifier
-            .dispatch(
-                &cfg,
-                NotifyEvent::PauseResume,
-                "Queue Paused",
-                &eff_reason,
-                None,
-                None,
+        if emit_notification && !preserved_existing {
+            let cfg = self.config_snapshot();
+            self.notifier
+                .dispatch(
+                    &cfg,
+                    NotifyEvent::PauseResume,
+                    "Queue Paused",
+                    &eff_reason,
+                    None,
+                    None,
+                )
+                .await;
+        }
+    }
+
+    fn record_provider_warnings_for_job(&self, job: &mut JobRecord, warnings: &[String]) {
+        if warnings.is_empty() {
+            return;
+        }
+        for w in warnings {
+            if !job.warnings.iter().any(|existing| existing == w) {
+                job.warnings.push(w.clone());
+                let _ = self.store.record_warning("WARNING", w);
+                self.record_log(0, "nntp", w);
+                self.recorded_provider_warnings.lock().insert(w.clone());
+            }
+        }
+    }
+
+    fn record_provider_warnings(&self, warnings: &[String]) {
+        if warnings.is_empty() {
+            return;
+        }
+        let mut seen = self.recorded_provider_warnings.lock();
+        for w in warnings {
+            if seen.insert(w.clone()) {
+                let _ = self.store.record_warning("WARNING", w);
+                self.record_log(0, "nntp", w);
+            }
+        }
+    }
+
+    fn clear_transient_provider_job_warnings(job: &mut JobRecord) {
+        if job.fail_message.starts_with("Temporarily paused")
+            || job.fail_message.starts_with("Paused after repeated provider limits")
+            || job.fail_message.starts_with("Provider '")
+        {
+            job.fail_message.clear();
+        }
+        job.warnings.retain(|w| {
+            !w.starts_with("Temporarily paused")
+                && !w.starts_with("Paused after repeated provider limits")
+                && !w.starts_with("Provider '")
+        });
+    }
+
+    async fn apply_provider_limit_pause(
+        &self,
+        job: &mut JobRecord,
+        tu: TemporaryProviderUnavailable,
+        restore_status: JobStatus,
+    ) -> Result<()> {
+        let retry_secs = tu.retry_after_secs.max(1);
+        let msg = if tu.manual_resume_required {
+            format!(
+                "Paused after repeated provider limits (manual resume required) - provider '{}': {}",
+                tu.server_name, tu.reason
             )
-            .await;
+        } else {
+            format!(
+                "Temporarily paused (auto-retry) - provider '{}': {}",
+                tu.server_name, tu.reason
+            )
+        };
+        let dedup_key = format!(
+            "limit|{}|{}|{}",
+            tu.server_name, tu.reason, tu.manual_resume_required
+        );
+        let is_new_event = {
+            let mut key_guard = self.last_provider_pause_key.lock();
+            if key_guard.as_deref() == Some(dedup_key.as_str()) {
+                false
+            } else {
+                *key_guard = Some(dedup_key);
+                true
+            }
+        };
+        job.status = restore_status;
+        job.paused = false;
+        job.fail_message = msg.clone();
+        if !job.warnings.iter().any(|w| w == &msg) {
+            job.warnings.push(msg.clone());
+        }
+        self.store.update_job(job)?;
+        if is_new_event {
+            let _ = self.store.record_warning("WARNING", &msg);
+        }
+        if tu.manual_resume_required {
+            *self.provider_limit_backoff_until.lock() = None;
+            self.provider_auth_paused.store(true, Ordering::SeqCst);
+            self.pause_global_inner(Some(msg), is_new_event).await;
+        } else {
+            *self.provider_limit_backoff_until.lock() =
+                Some(Timestamp::now() + jiff::SignedDuration::from_secs(retry_secs as i64));
+            self.pause_global_for_inner(retry_secs, Some(msg), is_new_event, true)
+                .await;
+        }
+        Ok(())
+    }
+
+    async fn apply_provider_auth_pause(
+        &self,
+        job: &mut JobRecord,
+        af: ProviderAuthFailure,
+        restore_status: JobStatus,
+    ) -> Result<()> {
+        let msg = format!(
+            "Provider '{}' authentication failed: {}",
+            af.server_name, af.reason
+        );
+        let dedup_key = format!("auth|{}|{}", af.server_name, af.reason);
+        let is_new_event = {
+            let mut key_guard = self.last_provider_pause_key.lock();
+            if key_guard.as_deref() == Some(dedup_key.as_str()) {
+                false
+            } else {
+                *key_guard = Some(dedup_key);
+                true
+            }
+        };
+        job.status = restore_status;
+        job.paused = false;
+        job.fail_message = msg.clone();
+        if !job.warnings.iter().any(|w| w == &msg) {
+            job.warnings.push(msg.clone());
+        }
+        self.store.update_job(job)?;
+        if is_new_event && self.recorded_provider_warnings.lock().insert(msg.clone()) {
+            let _ = self.store.record_warning("WARNING", &msg);
+        }
+        self.provider_auth_paused.store(true, Ordering::SeqCst);
+        self.pause_global_inner(Some(msg), is_new_event).await;
+        Ok(())
+    }
+
+    fn is_provider_fetch_paused(&self) -> bool {
+        if self.provider_auth_paused.load(Ordering::SeqCst) {
+            return true;
+        }
+        let mut limit_until = self.provider_limit_backoff_until.lock();
+        if let Some(until) = *limit_until {
+            if Timestamp::now() < until {
+                return true;
+            }
+            *limit_until = None;
+        }
+        self.global_paused.load(Ordering::SeqCst)
     }
 
     /// Cancel any active timed-pause expiry timer while leaving the queue paused (or resumed if not paused).
@@ -1400,7 +1590,8 @@ impl NzbEngine {
             self.global_paused.store(false, Ordering::SeqCst);
             *self.last_pause_reason.lock() = None;
             *self.provider_limit_backoff_until.lock() = None;
-            self.pool.clear_provider_backoffs();
+            self.pp_provider_paused_jobs.lock().clear();
+            self.pool.clear_provider_backoffs_for_auto_retry();
             self.record_log(1, "queue", "Timed pause expired; global download resumed");
             self.notify_queue();
         }
@@ -1410,10 +1601,14 @@ impl NzbEngine {
     pub async fn resume_global(&self) {
         self.global_paused.store(false, Ordering::SeqCst);
         self.quota_paused.store(false, Ordering::SeqCst);
+        self.provider_auth_paused.store(false, Ordering::SeqCst);
         *self.pause_until.lock() = None;
         *self.last_pause_reason.lock() = None;
         *self.provider_limit_backoff_until.lock() = None;
-        self.pool.clear_provider_backoffs();
+        *self.last_provider_pause_key.lock() = None;
+        self.recorded_provider_warnings.lock().clear();
+        self.pp_provider_paused_jobs.lock().clear();
+        self.pool.reset_provider_failures_on_manual_resume();
         self.record_log(1, "queue", "Global download queue resumed");
         self.notify_queue();
         let cfg = self.config_snapshot();
@@ -4158,6 +4353,11 @@ impl NzbEngine {
             ScheduleAction::SpeedLimit { bps } => self.set_speed_limit(*bps),
             ScheduleAction::EnableServer { server } => {
                 self.pool.set_server_enabled(server, true);
+                self.provider_auth_paused.store(false, Ordering::SeqCst);
+                *self.provider_limit_backoff_until.lock() = None;
+                *self.last_provider_pause_key.lock() = None;
+                self.recorded_provider_warnings.lock().clear();
+                self.pp_provider_paused_jobs.lock().clear();
                 self.notify_queue();
             }
             ScheduleAction::DisableServer { server } => {
@@ -4186,6 +4386,9 @@ impl NzbEngine {
     /// `Force` priority bypass, propagation delay, `top_only`, and jobs already in PP/active download.
     fn select_next_downloadable_job(&self) -> Result<Option<JobRecord>> {
         if self.is_shutdown_requested() {
+            return Ok(None);
+        }
+        if self.provider_auth_paused.load(Ordering::SeqCst) {
             return Ok(None);
         }
         {
@@ -4279,12 +4482,15 @@ impl NzbEngine {
         }
         let active_dl = self.active_download_ids.lock().clone();
         let active_pp = self.active_postproc_ids.lock().clone();
+        let pp_provider_paused = self.pp_provider_paused_jobs.lock().clone();
+        let provider_paused = self.is_provider_fetch_paused();
 
         for job in jobs {
             if job.status == JobStatus::Verifying
                 && !job.paused
                 && !active_dl.contains(&job.nzo_id)
                 && !active_pp.contains(&job.nzo_id)
+                && !(provider_paused && pp_provider_paused.contains(&job.nzo_id))
             {
                 return Ok(Some(job));
             }
@@ -4338,6 +4544,7 @@ impl NzbEngine {
         // Download Phase
         job.status = JobStatus::Downloading;
         if job.fail_message.starts_with("Temporarily paused")
+            || job.fail_message.starts_with("Paused after repeated provider limits")
             || job.fail_message.starts_with("Provider '")
         {
             job.fail_message.clear();
@@ -4375,6 +4582,7 @@ impl NzbEngine {
             DownloadPhaseOutcome::PausedByRequiredServer(req_fail) => {
                 job.status = JobStatus::Queued;
                 self.store.update_job(&job)?;
+                self.provider_auth_paused.store(true, Ordering::SeqCst);
                 self.pause_global(Some(format!(
                     "Required server '{}' failed: {}",
                     req_fail.server_name, req_fail.reason
@@ -4383,42 +4591,13 @@ impl NzbEngine {
                 Ok(true)
             }
             DownloadPhaseOutcome::PausedByTemporaryProviderLimit(tu) => {
-                let retry_secs = tu.retry_after_secs.max(1);
-                let msg = format!(
-                    "Temporarily paused (auto-retry in {}s) - provider '{}': {}",
-                    retry_secs, tu.server_name, tu.reason
-                );
-                job.status = JobStatus::Queued;
-                job.paused = false;
-                job.fail_message = msg.clone();
-                if !job.warnings.iter().any(|w| w == &msg) {
-                    job.warnings.push(msg.clone());
-                }
-                self.store.update_job(&job)?;
-                let _ = self.store.record_warning("WARNING", &msg);
-                *self.provider_limit_backoff_until.lock() = Some(
-                    Timestamp::now() + jiff::SignedDuration::from_secs(retry_secs as i64),
-                );
-                self.pause_global_for(retry_secs, Some(msg)).await;
+                self.apply_provider_limit_pause(&mut job, tu, JobStatus::Queued)
+                    .await?;
                 Ok(true)
             }
-            DownloadPhaseOutcome::PausedByProviderAuth {
-                server_name,
-                reason,
-            } => {
-                let msg = format!(
-                    "Provider '{}' authentication failed: {}",
-                    server_name, reason
-                );
-                job.status = JobStatus::Queued;
-                job.paused = false;
-                job.fail_message = msg.clone();
-                if !job.warnings.iter().any(|w| w == &msg) {
-                    job.warnings.push(msg.clone());
-                }
-                self.store.update_job(&job)?;
-                let _ = self.store.record_warning("WARNING", &msg);
-                self.pause_global(Some(msg)).await;
+            DownloadPhaseOutcome::PausedByProviderAuth(af) => {
+                self.apply_provider_auth_pause(&mut job, af, JobStatus::Queued)
+                    .await?;
                 Ok(true)
             }
             DownloadPhaseOutcome::PausedByQuota(reason) => {
@@ -4484,6 +4663,8 @@ impl NzbEngine {
                 direct_unpack_report,
                 bytes_tried,
             } => {
+                Self::clear_transient_provider_job_warnings(&mut job);
+                *self.last_provider_pause_key.lock() = None;
                 self.pending_postproc.lock().insert(
                     job.nzo_id.clone(),
                     PendingPostProcData {
@@ -4541,6 +4722,8 @@ impl NzbEngine {
                 ),
                 None => (None, None, 0, 0, job.bytes_downloaded.max(job.bytes_total)),
             };
+        let retry_streaming_par2 = streaming_par2.clone();
+        let retry_direct_unpack_report = direct_unpack_report.clone();
         struct ActivePostProcPar2Guard<'a> {
             map: &'a Mutex<HashMap<String, Arc<StreamingPar2Verifier>>>,
             nzo_id: String,
@@ -4579,6 +4762,7 @@ impl NzbEngine {
             nzo_id: job.nzo_id.clone(),
             work_dir: job.work_dir.clone(),
             post_date: job.post_date,
+            paused_outcome: Mutex::new(None),
         };
 
         // Refresh config in case category or settings changed during download
@@ -4620,6 +4804,9 @@ impl NzbEngine {
                 if let Some(ref sl) = script_log {
                     let _ = self.store.insert_script_log(sl);
                 }
+                Self::clear_transient_provider_job_warnings(&mut job);
+                self.pp_provider_paused_jobs.lock().remove(&job.nzo_id);
+                *self.last_provider_pause_key.lock() = None;
                 job.final_dir = Some(final_dir.clone());
                 job.published = true;
                 job.status = JobStatus::Completed;
@@ -4697,6 +4884,45 @@ impl NzbEngine {
                     .await?;
             }
             Err(NzbError::Cancelled) => {
+                let pause = fetcher.paused_outcome.lock().take();
+                if let Some(pause) = pause {
+                    if let Some(sv) = retry_streaming_par2 {
+                        self.pending_postproc.lock().insert(
+                            job.nzo_id.clone(),
+                            PendingPostProcData {
+                                streaming_par2: sv,
+                                direct_unpack_report: retry_direct_unpack_report,
+                                download_time,
+                                download_duration_ms,
+                                bytes_tried,
+                            },
+                        );
+                    }
+                    self.pp_provider_paused_jobs.lock().insert(job.nzo_id.clone());
+                    match pause {
+                        Par2FetchPause::TemporaryLimit(tu) => {
+                            self.apply_provider_limit_pause(&mut job, tu, JobStatus::Verifying)
+                                .await?;
+                        }
+                        Par2FetchPause::AuthFailure(af) => {
+                            self.apply_provider_auth_pause(&mut job, af, JobStatus::Verifying)
+                                .await?;
+                        }
+                        Par2FetchPause::RequiredServer(req_fail) => {
+                            job.status = JobStatus::Verifying;
+                            job.paused = false;
+                            self.store.update_job(&job)?;
+                            self.provider_auth_paused.store(true, Ordering::SeqCst);
+                            self.pause_global(Some(format!(
+                                "Required server '{}' failed: {}",
+                                req_fail.server_name, req_fail.reason
+                            )))
+                            .await;
+                        }
+                    }
+                    drop(_guard);
+                    return Ok(true);
+                }
                 // Shutdown interrupted post-processing cleanly before publish; leave job status
                 // untouched so `queue_repair` resumes it on restart without marking it Paused.
                 drop(_guard);
@@ -4813,8 +5039,9 @@ impl NzbEngine {
                     Ok(false) => {
                         missing += 1;
                     }
-                    Err(NntpError::ConnectionLimit(_)) => {
-                        // Temporary connection/IP limit is not a missing article; defer to download backoff.
+                    Err(NntpError::ConnectionLimit(_)) | Err(NntpError::AuthFailed(_)) => {
+                        // Temporary connection/IP limit or credential rejection is not a missing
+                        // article; defer to main download backoff / auth pause handling.
                         return Ok(true);
                     }
                     Err(_) => {
@@ -4843,6 +5070,7 @@ impl NzbEngine {
 
         let cfg = self.config_snapshot();
         std::fs::create_dir_all(&job.work_dir)?;
+        self.pool.allow_backup_auth_probe_for_new_job();
 
         let _ = self.store.reconcile_par2_recovery_flags(Some(&job.nzo_id))?;
         let all_files = self.store.get_job_files(&job.nzo_id)?;
@@ -5609,13 +5837,16 @@ impl NzbEngine {
                                 } else {
                                     work_res.provider_id.clone()
                                 };
+                                let (retry_after_secs, manual_resume_required) =
+                                    self.pool.next_escalated_pause_for_server_name(&srv);
                                 control.request_stop_sending();
                                 early_outcome = Some(
                                     DownloadPhaseOutcome::PausedByTemporaryProviderLimit(
                                         TemporaryProviderUnavailable {
                                             server_name: srv,
                                             reason: err.to_string(),
-                                            retry_after_secs: 15,
+                                            retry_after_secs,
+                                            manual_resume_required,
                                         },
                                     ),
                                 );
@@ -5630,11 +5861,12 @@ impl NzbEngine {
                                     work_res.provider_id.clone()
                                 };
                                 control.request_stop_sending();
-                                early_outcome =
-                                    Some(DownloadPhaseOutcome::PausedByProviderAuth {
+                                early_outcome = Some(DownloadPhaseOutcome::PausedByProviderAuth(
+                                    ProviderAuthFailure {
                                         server_name: srv,
                                         reason: err.to_string(),
-                                    });
+                                    },
+                                ));
                                 break;
                             }
 
@@ -5735,6 +5967,7 @@ impl NzbEngine {
                             );
                             let mut req_fail_hit = None;
                             let mut temp_unavail_hit = None;
+                            let mut auth_fail_hit = None;
                             loop {
                                 if control.is_stop_sending() {
                                     break;
@@ -5748,12 +5981,17 @@ impl NzbEngine {
                                         &excluded_srvs,
                                     )
                                     .await;
+                                self.record_provider_warnings_for_job(job, &fb.provider_warnings);
                                 if let Some(rf) = fb.required_failure {
                                     req_fail_hit = Some(rf);
                                     break;
                                 }
                                 if let Some(tu) = fb.temporary_unavailable {
                                     temp_unavail_hit = Some(tu);
+                                    break;
+                                }
+                                if let Some(af) = fb.auth_failure {
+                                    auth_fail_hit = Some(af);
                                     break;
                                 }
                                 match fb.results.into_iter().next() {
@@ -5804,6 +6042,12 @@ impl NzbEngine {
                                 early_outcome = Some(
                                     DownloadPhaseOutcome::PausedByTemporaryProviderLimit(tu),
                                 );
+                                break;
+                            }
+                            if let Some(af) = auth_fail_hit {
+                                control.request_stop_sending();
+                                early_outcome =
+                                    Some(DownloadPhaseOutcome::PausedByProviderAuth(af));
                                 break;
                             }
                             match recovered {
@@ -6008,6 +6252,7 @@ impl NzbEngine {
         drop(decode_tasks);
         let summary = stream_handle.await.unwrap_or_default();
         nzbrush_core::storage::clear_article_buf_pool();
+        self.record_provider_warnings_for_job(job, &summary.provider_warnings);
 
         if !summary.quota_alerts.is_empty() {
             let msg = format!(
@@ -6046,11 +6291,16 @@ impl NzbEngine {
             }
         }
 
+        if missing_data_segments > 0 {
+            let cooldown_warnings = self.pool.active_backup_auth_cooldown_warnings();
+            self.record_provider_warnings_for_job(job, &cooldown_warnings);
+        }
+
         if let Some(outcome) = early_outcome {
             match &outcome {
                 DownloadPhaseOutcome::PausedByRequiredServer(_)
                 | DownloadPhaseOutcome::PausedByTemporaryProviderLimit(_)
-                | DownloadPhaseOutcome::PausedByProviderAuth { .. }
+                | DownloadPhaseOutcome::PausedByProviderAuth(_)
                 | DownloadPhaseOutcome::PausedByQuota(_) => {
                     self.save_clean_resume_state(
                         &job.nzo_id,
@@ -6116,6 +6366,25 @@ impl NzbEngine {
             return Ok(DownloadPhaseOutcome::PausedByTemporaryProviderLimit(
                 temp_unavail,
             ));
+        }
+
+        if let Some(auth_fail) = summary.auth_failure {
+            self.save_clean_resume_state(
+                &job.nzo_id,
+                &mut active_files,
+                streaming_par2,
+                cfg.direct_write,
+                cfg.article_cache_limit_bytes,
+            );
+            self.save_paused_direct_unpack(
+                &job.nzo_id,
+                &mut direct_unpacker,
+                next_du_order,
+                completed_for_du,
+                cfg.flat_unpack,
+            );
+            self.store.update_job(job)?;
+            return Ok(DownloadPhaseOutcome::PausedByProviderAuth(auth_fail));
         }
 
         if self.cancelled_jobs.lock().contains(&job.nzo_id) {
@@ -6329,10 +6598,7 @@ enum DownloadPhaseOutcome {
     PausedByShutdown,
     PausedByRequiredServer(RequiredServerFailure),
     PausedByTemporaryProviderLimit(TemporaryProviderUnavailable),
-    PausedByProviderAuth {
-        server_name: String,
-        reason: String,
-    },
+    PausedByProviderAuth(ProviderAuthFailure),
     PausedByQuota(String),
     PausedByDiskFull(String),
     InterruptedForRecovery(String),
@@ -6417,12 +6683,19 @@ fn select_recovery_volume_batch(
     selected
 }
 
+enum Par2FetchPause {
+    TemporaryLimit(TemporaryProviderUnavailable),
+    AuthFailure(ProviderAuthFailure),
+    RequiredServer(RequiredServerFailure),
+}
+
 /// On-demand PAR2 recovery volume fetcher invoked during post-processing repair.
 struct EnginePar2Fetcher<'a> {
     engine: &'a NzbEngine,
     nzo_id: String,
     work_dir: PathBuf,
     post_date: Option<i64>,
+    paused_outcome: Mutex<Option<Par2FetchPause>>,
 }
 
 /// Extract normalized base stem of a PAR2 filename (stripping `.par2` and optional
@@ -6530,6 +6803,7 @@ impl<'a> Par2VolumeFetcher for EnginePar2Fetcher<'a> {
             let mut verified_batches: Vec<Vec<(u32, u64, u64, u32)>> =
                 Vec::with_capacity(batch_vols.len());
             let mut vol_bytes: Vec<u64> = vec![0u64; batch_vols.len()];
+            let mut vol_expected_segs: Vec<usize> = vec![0usize; batch_vols.len()];
             let mut vol_paths: Vec<PathBuf> = Vec::with_capacity(batch_vols.len());
             let mut work_items: Vec<DynamicWorkItem> = Vec::new();
             let mut work_meta: Vec<RecoverySegMeta> = Vec::new();
@@ -6553,6 +6827,7 @@ impl<'a> Par2VolumeFetcher for EnginePar2Fetcher<'a> {
                 ));
                 verified_batches.push(Vec::with_capacity(segs.len()));
                 vol_paths.push(fpath);
+                vol_expected_segs[vol_idx] = segs.len();
 
                 for seg in segs {
                     let mid = format!(
@@ -6622,6 +6897,9 @@ impl<'a> Par2VolumeFetcher for EnginePar2Fetcher<'a> {
                         .await
                 });
 
+                let mut stream_pause: Option<Par2FetchPause> = None;
+                let mut stream_summary = nzbrush_nntp::pool::FetchStreamSummary::default();
+
                 while let Some(res) = res_rx.recv().await {
                     if self.engine.shutdown_requested.load(Ordering::Acquire) {
                         control.request_abort();
@@ -6630,6 +6908,39 @@ impl<'a> Par2VolumeFetcher for EnginePar2Fetcher<'a> {
                     let Some(meta) = work_meta.get(res.id) else {
                         continue;
                     };
+
+                    if let Err(NntpError::ConnectionLimit(ref reason)) = res.outcome {
+                        let srv = if res.provider_id.is_empty() {
+                            "NNTP provider".to_string()
+                        } else {
+                            res.provider_id.clone()
+                        };
+                        let (retry_after_secs, manual_resume_required) =
+                            self.engine.pool.next_escalated_pause_for_server_name(&srv);
+                        stream_pause = Some(Par2FetchPause::TemporaryLimit(
+                            TemporaryProviderUnavailable {
+                                server_name: srv,
+                                reason: reason.clone(),
+                                retry_after_secs,
+                                manual_resume_required,
+                            },
+                        ));
+                        control.request_stop_sending();
+                        break;
+                    }
+                    if let Err(NntpError::AuthFailed(ref reason)) = res.outcome {
+                        let srv = if res.provider_id.is_empty() {
+                            "NNTP provider".to_string()
+                        } else {
+                            res.provider_id.clone()
+                        };
+                        stream_pause = Some(Par2FetchPause::AuthFailure(ProviderAuthFailure {
+                            server_name: srv,
+                            reason: reason.clone(),
+                        }));
+                        control.request_stop_sending();
+                        break;
+                    }
 
                     let decoded_frame: Option<YencFrame> = match (res.outcome, res.decoded) {
                         (Ok(_), Some(Ok(frame))) => Some(frame),
@@ -6648,6 +6959,23 @@ impl<'a> Par2VolumeFetcher for EnginePar2Fetcher<'a> {
                                     &excluded,
                                 )
                                 .await;
+                            self.engine
+                                .record_provider_warnings(&retry.provider_warnings);
+                            if let Some(rf) = retry.required_failure {
+                                stream_pause = Some(Par2FetchPause::RequiredServer(rf));
+                                control.request_abort();
+                                break;
+                            }
+                            if let Some(tu) = retry.temporary_unavailable {
+                                stream_pause = Some(Par2FetchPause::TemporaryLimit(tu));
+                                control.request_stop_sending();
+                                break;
+                            }
+                            if let Some(af) = retry.auth_failure {
+                                stream_pause = Some(Par2FetchPause::AuthFailure(af));
+                                control.request_stop_sending();
+                                break;
+                            }
                             retry
                                 .results
                                 .into_iter()
@@ -6684,12 +7012,59 @@ impl<'a> Par2VolumeFetcher for EnginePar2Fetcher<'a> {
 
                 drop(res_rx);
                 let _ = feeder.await;
-                let _ = stream_handle.await;
+                if let Ok(summary) = stream_handle.await {
+                    self.engine
+                        .record_provider_warnings(&summary.provider_warnings);
+                    if stream_pause.is_none() {
+                        if let Some(rf) = summary.required_failure.clone() {
+                            stream_pause = Some(Par2FetchPause::RequiredServer(rf));
+                        } else if let Some(tu) = summary.temporary_unavailable.clone() {
+                            stream_pause = Some(Par2FetchPause::TemporaryLimit(tu));
+                        } else if let Some(af) = summary.auth_failure.clone() {
+                            stream_pause = Some(Par2FetchPause::AuthFailure(af));
+                        }
+                    }
+                    stream_summary = summary;
+                }
                 shutdown_watcher.abort();
 
                 if self.engine.shutdown_requested.load(Ordering::Acquire) {
                     return Err(NzbError::Cancelled);
                 }
+
+                if let Some(pause) = stream_pause {
+                    // Persist any verified segments already fetched, but do NOT mark incomplete
+                    // volumes completed so they resume cleanly once the provider recovers.
+                    for (vol_idx, (vol, mut asm)) in
+                        batch_vols.into_iter().zip(assemblers).enumerate()
+                    {
+                        let vbatch = &verified_batches[vol_idx];
+                        let vbytes = vol_bytes[vol_idx];
+                        if !vbatch.is_empty() || vbytes > 0 {
+                            let _ = self.engine.store.mark_segments_verified_batch(
+                                &self.nzo_id,
+                                vol.file_index,
+                                vbatch,
+                                vbytes,
+                            );
+                        }
+                        if vbatch.len() >= vol_expected_segs[vol_idx]
+                            && vol_expected_segs[vol_idx] > 0
+                            && asm.finalize().is_ok()
+                        {
+                            let _ = self.engine.store.update_job_file_meta(
+                                &self.nzo_id,
+                                vol.file_index,
+                                asm.total_size(),
+                                asm.declared_file_crc32(),
+                                true,
+                            );
+                        }
+                    }
+                    *self.paused_outcome.lock() = Some(pause);
+                    return Err(NzbError::Cancelled);
+                }
+                let _ = stream_summary;
             }
 
             let mut finalized_paths: Vec<PathBuf> = Vec::with_capacity(batch_vols.len());

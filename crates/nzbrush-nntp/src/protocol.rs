@@ -88,37 +88,141 @@ pub struct StatusLine {
     pub message: String,
 }
 
+fn has_connection_limit_global_exclusion(lower: &str) -> bool {
+    lower.contains("suspend")
+        || lower.contains("banned")
+        || lower.contains("disabled")
+        || lower.contains("terminated")
+        || lower.contains("expired")
+        || lower.contains("failed login")
+        || lower.contains("login attempt")
+        || lower.contains("password")
+        || lower.contains("credential")
+        || lower.contains("quota")
+        || lower.contains("bandwidth")
+        || lower.contains("download limit")
+        || lower.contains("transfer limit")
+        || lower.contains("data limit")
+        || lower.contains("traffic limit")
+        || lower.contains("byte limit")
+        || lower.contains("daily limit")
+        || lower.contains("monthly limit")
+}
+
+fn clause_has_connection_limit(clause: &str) -> bool {
+    if clause.contains("idle")
+        || clause.contains("quota")
+        || clause.contains("bandwidth")
+        || clause.contains("download")
+        || clause.contains("transfer")
+        || clause.contains("traffic")
+        || clause.contains("byte")
+    {
+        return false;
+    }
+    let explicit_phrase = clause.contains("too many connection")
+        || clause.contains("too many conn")
+        || clause.contains("connection limit")
+        || clause.contains("connections limit")
+        || clause.contains("max connection")
+        || clause.contains("max connections")
+        || clause.contains("maximum connection")
+        || clause.contains("maximum connections")
+        || clause.contains("simultaneous connection")
+        || clause.contains("concurrent connection")
+        || clause.contains("simultaneous ip")
+        || clause.contains("concurrent ip")
+        || clause.contains("multiple ip")
+        || clause.contains("too many ip")
+        || clause.contains("ip limit")
+        || clause.contains("max ip")
+        || clause.contains("maximum ip")
+        || clause.contains("too many users")
+        || clause.contains("too many sessions")
+        || clause.contains("concurrent session")
+        || clause.contains("simultaneous session")
+        || clause.contains("session limit");
+    if explicit_phrase {
+        return true;
+    }
+    let mentions_conn_or_ip = clause.contains("connection")
+        || clause.contains("ip address")
+        || clause.contains("ip addresses")
+        || clause.contains("ip's")
+        || clause.contains("ips")
+        || clause.contains("from this ip")
+        || clause.contains("from your ip")
+        || clause.contains("per ip")
+        || clause.contains("session")
+        || clause.contains("users logged in");
+    let mentions_cap = clause.contains("too many")
+        || clause.contains("max number")
+        || clause.contains("maximum")
+        || clause.contains("limit reached")
+        || clause.contains("limit exceeded")
+        || clause.contains("simultaneous")
+        || clause.contains("concurrent");
+    mentions_conn_or_ip && mentions_cap
+}
+
 fn has_connection_limit_keyword(lower: &str) -> bool {
-    let mentions_ip_or_conn = lower.contains("connection")
-        || lower.contains("conn ")
-        || lower.contains("conns")
-        || lower.contains("ip address")
-        || lower.contains("ip addresses")
-        || lower.contains("multiple ip")
-        || lower.contains("different ip")
-        || lower.contains("simultaneous ip")
-        || lower.contains("concurrent ip")
-        || lower.contains("session")
-        || lower.contains("account sharing")
-        || lower.contains("sharing");
-    let mentions_cap = lower.contains("too many")
-        || lower.contains("max")
-        || lower.contains("limit")
-        || lower.contains("exceed")
-        || lower.contains("reached")
-        || lower.contains("simultaneous")
-        || lower.contains("concurrent")
-        || lower.contains("multiple")
-        || lower.contains("sharing");
-    mentions_ip_or_conn && mentions_cap
+    if has_connection_limit_global_exclusion(lower) {
+        return false;
+    }
+    lower.split([';', '(', ')']).any(clause_has_connection_limit)
 }
 
 fn has_quota_keyword(lower: &str) -> bool {
-    lower.contains("quota")
-        || lower.contains("limit")
-        || lower.contains("exceed")
+    if lower.contains("idle") {
+        return false;
+    }
+    let has_volume_noun = lower.contains("quota")
         || lower.contains("bandwidth")
         || lower.contains("transfer")
+        || lower.contains("allotment")
+        || lower.contains("allowance")
+        || lower.contains("download")
+        || lower.contains("traffic")
+        || lower.contains("byte")
+        || lower.contains("data ")
+        || lower.contains("daily ")
+        || lower.contains("monthly ");
+    if !has_volume_noun {
+        return false;
+    }
+    lower.contains("quota")
+        || lower.contains("bandwidth")
+        || lower.contains("limit")
+        || lower.contains("exceed")
+        || lower.contains("exhaust")
+        || lower.contains("deplet")
+        || lower.contains("reach")
+        || lower.contains("cap")
+}
+
+fn is_temporary_auth_unavailable(lower: &str) -> bool {
+    let permanent_reject = lower.contains("invalid password")
+        || lower.contains("wrong password")
+        || lower.contains("bad password")
+        || lower.contains("failed login")
+        || lower.contains("suspend")
+        || lower.contains("banned")
+        || lower.contains("disabled")
+        || lower.contains("terminated")
+        || lower.contains("expired")
+        || lower.contains("denied")
+        || lower.contains("rejected");
+    if permanent_reject {
+        return false;
+    }
+    lower.contains("temporarily")
+        || lower.contains("temp unavailable")
+        || lower.contains("try again")
+        || lower.contains("please retry")
+        || lower.contains("retry later")
+        || lower.contains("server unavailable")
+        || lower.contains("service unavailable")
+        || lower.contains("backend unavailable")
 }
 
 fn has_auth_keyword(lower: &str) -> bool {
@@ -157,13 +261,23 @@ impl StatusLine {
         let lower = self.message.to_ascii_lowercase();
         match self.code {
             430 => NntpError::ArticleNotFound,
-            481 | 482 => NntpError::AuthFailed(format!("{} {}", self.code, self.message)),
+            481 | 482 => {
+                if has_connection_limit_keyword(&lower) {
+                    NntpError::ConnectionLimit(format!("{} {}", self.code, self.message))
+                } else if is_temporary_auth_unavailable(&lower) {
+                    NntpError::ServiceUnavailable(format!("{} {}", self.code, self.message))
+                } else {
+                    NntpError::AuthFailed(format!("{} {}", self.code, self.message))
+                }
+            }
             503 => NntpError::ServiceUnavailable(format!("{} {}", self.code, self.message)),
             502 => {
                 if has_connection_limit_keyword(&lower) {
                     NntpError::ConnectionLimit(format!("{} {}", self.code, self.message))
                 } else if has_quota_keyword(&lower) {
                     NntpError::QuotaExceeded(format!("{} {}", self.code, self.message))
+                } else if is_temporary_auth_unavailable(&lower) {
+                    NntpError::ServiceUnavailable(format!("{} {}", self.code, self.message))
                 } else if has_auth_keyword(&lower) {
                     NntpError::AuthFailed(format!("{} {}", self.code, self.message))
                 } else {
@@ -173,7 +287,9 @@ impl StatusLine {
             400 => {
                 if has_connection_limit_keyword(&lower) {
                     NntpError::ConnectionLimit(format!("{} {}", self.code, self.message))
-                } else if lower.contains("quota") || lower.contains("limit") {
+                } else if lower.contains("idle") {
+                    NntpError::ConnectionClosed
+                } else if has_quota_keyword(&lower) {
                     NntpError::QuotaExceeded(format!("{} {}", self.code, self.message))
                 } else {
                     NntpError::ConnectionClosed
@@ -193,6 +309,8 @@ impl StatusLine {
                 NntpError::ConnectionLimit(format!("{} {}", self.code, self.message))
             } else if has_quota_keyword(&lower) {
                 NntpError::QuotaExceeded(format!("{} {}", self.code, self.message))
+            } else if is_temporary_auth_unavailable(&lower) {
+                NntpError::ServiceUnavailable(format!("{} {}", self.code, self.message))
             } else {
                 NntpError::AuthFailed(format!("{} {}", self.code, self.message))
             }
@@ -701,6 +819,21 @@ mod tests {
             b"502 Connection limit reached".as_slice(),
             b"502 Maximum simultaneous connections exceeded".as_slice(),
             b"400 Too many connections".as_slice(),
+            b"481 Too many connections".as_slice(),
+            b"482 Too many connections from your IP".as_slice(),
+            b"502 You have reached the max number of IP's allowed".as_slice(),
+            b"502 Too many users logged in".as_slice(),
+            b"502 Too many sessions for this account".as_slice(),
+            b"502 Too many connections from this IP; idle connections are closed after 60s"
+                .as_slice(),
+            b"502 Connection limit reached (idle timeout 300s)".as_slice(),
+            b"502 Concurrent session limit reached".as_slice(),
+            b"502 Max connections reached".as_slice(),
+            b"481 Connection limit exceeded".as_slice(),
+            b"482 Too many connections for your account".as_slice(),
+            b"502 Too many IPs in use".as_slice(),
+            b"502 IP address limit exceeded".as_slice(),
+            b"400 Too many connections".as_slice(),
         ] {
             let sl = StatusLine::parse(msg).unwrap();
             let err = sl.classify_error();
@@ -722,6 +855,69 @@ mod tests {
                 auth_err
             );
         }
+
+        // Temporary auth-backend outages must classify as retryable ServiceUnavailable, not permanent AuthFailed.
+        for msg in [
+            b"481 Authentication temporarily unavailable, try again later".as_slice(),
+            b"502 Authentication server unavailable, please retry".as_slice(),
+        ] {
+            let sl = StatusLine::parse(msg).unwrap();
+            let err = sl.classify_error();
+            assert!(
+                matches!(err, NntpError::ServiceUnavailable(_)),
+                "expected ServiceUnavailable for {:?}, got {:?}",
+                String::from_utf8_lossy(msg),
+                err
+            );
+            assert!(err.is_transient_reconnectable());
+            let auth_err = sl.classify_auth_error();
+            assert!(
+                matches!(auth_err, NntpError::ServiceUnavailable(_)),
+                "expected ServiceUnavailable during AUTHINFO for {:?}, got {:?}",
+                String::from_utf8_lossy(msg),
+                auth_err
+            );
+        }
+
+        // Permanent suspension, login lockout, session quotas, and idle disconnects must NOT
+        // be misclassified as ConnectionLimit.
+        for msg in [
+            b"502 Account suspended for account sharing".as_slice(),
+            b"502 Too many failed login attempts from this connection".as_slice(),
+        ] {
+            let sl = StatusLine::parse(msg).unwrap();
+            assert!(
+                matches!(sl.classify_error(), NntpError::AuthFailed(_)),
+                "expected AuthFailed for {:?}",
+                String::from_utf8_lossy(msg)
+            );
+            assert!(
+                matches!(sl.classify_auth_error(), NntpError::AuthFailed(_)),
+                "expected AuthFailed during AUTHINFO for {:?}",
+                String::from_utf8_lossy(msg)
+            );
+        }
+        for msg in [
+            b"502 Download limit reached for this session".as_slice(),
+            b"502 Session data quota exceeded".as_slice(),
+        ] {
+            let sl = StatusLine::parse(msg).unwrap();
+            assert!(
+                matches!(sl.classify_error(), NntpError::QuotaExceeded(_)),
+                "expected QuotaExceeded for {:?}",
+                String::from_utf8_lossy(msg)
+            );
+            assert!(
+                matches!(sl.classify_auth_error(), NntpError::QuotaExceeded(_)),
+                "expected QuotaExceeded during AUTHINFO for {:?}",
+                String::from_utf8_lossy(msg)
+            );
+        }
+        let idle_400 = StatusLine::parse(b"400 Connection closed: max idle time exceeded")
+            .unwrap()
+            .classify_error();
+        assert!(matches!(idle_400, NntpError::ConnectionClosed));
+        assert!(idle_400.is_transient_reconnectable());
 
         for msg in [
             b"502 Authentication failed".as_slice(),

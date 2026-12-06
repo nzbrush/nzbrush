@@ -1,5 +1,8 @@
 use nzbrush_api::spawn_http_server;
-use nzbrush_core::config::{Config, PostProcessLevel, ServerConfig};
+use nzbrush_core::config::{
+    Config, NotificationChannel, NotificationChannelKind, NotifyEvent, PostProcessLevel, Priority,
+    ServerConfig,
+};
 use nzbrush_core::nzb::{parse_nzb, NzbMeta};
 use nzbrush_core::par2::create_par2_set;
 use nzbrush_core::state::{JobStatus, SegmentState};
@@ -862,5 +865,767 @@ async fn test_nntp_502_simultaneous_ip_limit_recovers_pauses_and_contrasts_with_
         assert_eq!(segs[1].state, SegmentState::Missing);
         assert!(!engine.is_global_paused());
         nntp.shutdown();
+    }
+}
+
+/// Verifies a Force-priority job hitting authentication failure pauses cleanly without
+/// busy-looping reconnects or spamming notifications/warnings, and resumes once credentials
+/// are updated live via `upsert_server`.
+#[tokio::test]
+async fn test_force_priority_job_with_auth_failure_does_not_busy_loop() {
+    let tmp = TempDir::new().unwrap();
+    let fix = build_three_part_fixture();
+
+    let nntp_state = Arc::new(MockNntpState::default());
+    nntp_state.insert_articles(fix.articles.clone());
+    *nntp_state.auth_error_always.lock() = Some("502 Authentication failed".to_string());
+    let nntp = MockNntpServer::start_plain(nntp_state.clone()).await;
+
+    let mut cfg = Config::with_base_dir(tmp.path().join("force_auth"));
+    cfg.notifications = vec![NotificationChannel {
+        name: "pause_audit_webhook".into(),
+        enabled: true,
+        kind: NotificationChannelKind::Webhook {
+            url: "http://127.0.0.1:1/unreachable".into(),
+            headers: std::collections::HashMap::new(),
+        },
+        events: vec![NotifyEvent::PauseResume],
+        categories: vec![],
+    }];
+    let mut srv = local_srv("primary_auth", nntp.addr.port(), 4, 0);
+    srv.username = "alice".into();
+    srv.password = "wrong".into();
+    cfg.servers = vec![srv.clone()];
+    let engine = NzbEngine::new(cfg).unwrap();
+
+    let add = engine
+        .add_nzb_bytes(
+            "force-auth.nzb",
+            fix.nzb_xml.as_bytes(),
+            AddJobOptions {
+                name: Some("force_auth_job".into()),
+                priority: Some(Priority::Force),
+                pp: Some(PostProcessLevel::Delete),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let nzo_id = add.nzo_ids[0].clone();
+
+    let mut loop_iterations = 0usize;
+    for _ in 0..20 {
+        if !engine.download_next_job().await.unwrap() {
+            break;
+        }
+        loop_iterations += 1;
+    }
+
+    assert_eq!(
+        loop_iterations, 1,
+        "Force-priority job must pause after a single auth-failure pass instead of busy-looping"
+    );
+    assert!(
+        nntp_state.sessions_opened.load(Ordering::SeqCst) <= 4,
+        "auth failure must not storm sessions (got {})",
+        nntp_state.sessions_opened.load(Ordering::SeqCst)
+    );
+    assert!(engine.is_global_paused());
+    let job = engine.store.get_job(&nzo_id).unwrap().unwrap();
+    assert_eq!(job.status, JobStatus::Queued);
+    assert!(job.fail_message.contains("502 Authentication failed"));
+    assert_eq!(engine.store.list_warnings().unwrap().len(), 1);
+    assert_eq!(engine.notification_records().len(), 1);
+
+    // Fix credentials via live `upsert_server`: Force job should immediately become runnable
+    // and complete with exact payload SHA-256 and cleared transient warnings.
+    *nntp_state.auth_error_always.lock() = None;
+    srv.password = "correct".into();
+    engine.upsert_server(srv);
+    engine.run_until_idle().await.unwrap();
+
+    let done = engine.store.get_job(&nzo_id).unwrap().unwrap();
+    assert_eq!(done.status, JobStatus::Completed);
+    assert!(done.fail_message.is_empty());
+    assert!(done.warnings.is_empty());
+    assert_eq!(
+        sha256_hex(&std::fs::read(done.final_dir.unwrap().join("payload.bin")).unwrap()),
+        THREE_PART_SHA256
+    );
+    nntp.shutdown();
+}
+
+/// Verifies that when a healthy primary returns `430` (missing article) and a lower-priority
+/// backup (whether `optional=true` or `optional=false`) returns `502 Authentication failed`,
+/// the backup is disabled with a warning while the queue is NOT paused and the missing article
+/// proceeds through the normal missing-block path.
+#[tokio::test]
+async fn test_healthy_primary_430_with_optional_or_backup_auth_failure_does_not_pause_queue() {
+    let tmp = TempDir::new().unwrap();
+    let fix = build_three_part_fixture();
+
+    for backup_optional in [true, false] {
+        let primary_state = Arc::new(MockNntpState::default());
+        primary_state.insert_articles(fix.articles.clone());
+        primary_state.articles.lock().remove("part2@nzbrush.invalid");
+        let primary = MockNntpServer::start_plain(primary_state.clone()).await;
+
+        let backup_state = Arc::new(MockNntpState::default());
+        *backup_state.auth_error_always.lock() = Some("502 Authentication failed".to_string());
+        let backup = MockNntpServer::start_plain(backup_state.clone()).await;
+
+        let mut cfg = Config::with_base_dir(
+            tmp.path()
+                .join(format!("primary_430_backup_auth_{backup_optional}")),
+        );
+        let srv_primary = local_srv("primary", primary.addr.port(), 2, 0);
+        let mut srv_backup = local_srv("backup_bad_auth", backup.addr.port(), 2, 1);
+        srv_backup.optional = backup_optional;
+        srv_backup.username = "bob".into();
+        srv_backup.password = "wrong".into();
+        cfg.servers = vec![srv_primary, srv_backup];
+
+        let engine = NzbEngine::new(cfg).unwrap();
+        let add = engine
+            .add_nzb_bytes(
+                "missing-with-bad-backup.nzb",
+                fix.nzb_xml.as_bytes(),
+                AddJobOptions {
+                    name: Some(format!("missing_backup_opt_{backup_optional}")),
+                    pp: Some(PostProcessLevel::Delete),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let nzo_id = add.nzo_ids[0].clone();
+
+        engine.run_until_idle().await.unwrap();
+
+        assert!(
+            !engine.is_global_paused(),
+            "backup auth failure (optional={backup_optional}) must not freeze global queue when primary returned healthy 430"
+        );
+        let job = engine.store.get_job(&nzo_id).unwrap().unwrap();
+        assert_eq!(job.status, JobStatus::Failed);
+        assert_eq!(job.fail_message, "Download failed - Not on your server(s)");
+        let segs = engine.store.get_file_segments(&nzo_id, 0).unwrap();
+        assert_eq!(segs[1].state, SegmentState::Missing);
+
+        let warnings = engine.store.list_warnings().unwrap();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.text.contains("backup_bad_auth")
+                    && w.text.contains("502 Authentication failed")),
+            "backup auth warning should be recorded (optional={backup_optional}), got {:?}",
+            warnings
+        );
+
+        primary.shutdown();
+        backup.shutdown();
+    }
+}
+
+/// Verifies that when a non-optional primary provider fails authentication (`502 Authentication failed`)
+/// and a backup returns `430`, the job is NOT misreported as `"Download failed - Not on your server(s)"`;
+/// instead the queue pauses with the primary's verbatim credential error and segments remain `Pending`.
+#[tokio::test]
+async fn test_primary_auth_failure_with_backup_430_surfaces_auth_error_not_missing() {
+    let tmp = TempDir::new().unwrap();
+    let fix = build_three_part_fixture();
+
+    let primary_state = Arc::new(MockNntpState::default());
+    primary_state.insert_articles(fix.articles.clone());
+    *primary_state.auth_error_always.lock() = Some("502 Authentication failed".to_string());
+    let primary = MockNntpServer::start_plain(primary_state.clone()).await;
+
+    // Backup only has parts 1 and 3, missing part 2 (430)
+    let backup_state = Arc::new(MockNntpState::default());
+    backup_state.insert_articles(fix.articles.clone());
+    backup_state.articles.lock().remove("part2@nzbrush.invalid");
+    let backup = MockNntpServer::start_plain(backup_state.clone()).await;
+
+    let mut cfg = Config::with_base_dir(tmp.path().join("primary_auth_backup_430"));
+    let mut srv_primary = local_srv("primary_auth_fail", primary.addr.port(), 2, 0);
+    srv_primary.username = "alice".into();
+    srv_primary.password = "wrong".into();
+    let srv_backup = local_srv("backup_incomplete", backup.addr.port(), 2, 1);
+    cfg.servers = vec![srv_primary.clone(), srv_backup];
+
+    let engine = NzbEngine::new(cfg).unwrap();
+    let add = engine
+        .add_nzb_bytes(
+            "primary-auth-backup-430.nzb",
+            fix.nzb_xml.as_bytes(),
+            AddJobOptions {
+                name: Some("primary_auth_backup_430_job".into()),
+                pp: Some(PostProcessLevel::Delete),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let nzo_id = add.nzo_ids[0].clone();
+
+    engine.download_next_job().await.unwrap();
+
+    let job = engine.store.get_job(&nzo_id).unwrap().unwrap();
+    assert_eq!(
+        job.status,
+        JobStatus::Queued,
+        "must pause recoverably instead of failing as missing articles"
+    );
+    assert!(
+        job.fail_message.contains("primary_auth_fail")
+            && job.fail_message.contains("502 Authentication failed"),
+        "expected primary verbatim auth error, got {:?}",
+        job.fail_message
+    );
+    assert!(engine.is_global_paused());
+    let segs = engine.store.get_file_segments(&nzo_id, 0).unwrap();
+    assert_eq!(
+        segs[1].state,
+        SegmentState::Pending,
+        "missing segment on backup must remain Pending while primary failed auth"
+    );
+
+    // Fix primary auth and resume -> completes cleanly!
+    *primary_state.auth_error_always.lock() = None;
+    srv_primary.password = "fixed".into();
+    engine.upsert_server(srv_primary);
+    engine.resume_global().await;
+    engine.run_until_idle().await.unwrap();
+
+    let done = engine.store.get_job(&nzo_id).unwrap().unwrap();
+    assert_eq!(done.status, JobStatus::Completed);
+    assert_eq!(
+        sha256_hex(&std::fs::read(done.final_dir.unwrap().join("payload.bin")).unwrap()),
+        THREE_PART_SHA256
+    );
+    primary.shutdown();
+    backup.shutdown();
+}
+
+/// Verifies that a `Required` server hitting a transient `502` simultaneous IP limit enters a
+/// recoverable timed pause (without falling over to lower-priority fill servers) and completes
+/// cleanly once the limit clears.
+#[tokio::test]
+async fn test_required_server_transient_502_limit_recovers_via_timed_pause() {
+    let tmp = TempDir::new().unwrap();
+    let fix = build_three_part_fixture();
+    let ip_limit_line = "502 max number of simultaneous IP addresses reached: 2";
+
+    let req_state = Arc::new(MockNntpState::default());
+    req_state.insert_articles(fix.articles.clone());
+    *req_state.auth_error_always.lock() = Some(ip_limit_line.to_string());
+    let req_srv = MockNntpServer::start_plain(req_state.clone()).await;
+
+    let fill_state = Arc::new(MockNntpState::default());
+    fill_state.insert_articles(fix.articles.clone());
+    let fill_srv = MockNntpServer::start_plain(fill_state.clone()).await;
+
+    let mut cfg = Config::with_base_dir(tmp.path().join("required_502_limit"));
+    let mut srv_req = local_srv("required_primary", req_srv.addr.port(), 2, 0);
+    srv_req.required = true;
+    srv_req.username = "alice".into();
+    srv_req.password = "secret".into();
+    let srv_fill = local_srv("fill_backup", fill_srv.addr.port(), 2, 1);
+    cfg.servers = vec![srv_req, srv_fill];
+
+    let engine = NzbEngine::new(cfg).unwrap();
+    engine
+        .pool
+        .set_connection_limit_backoff_base(Duration::from_millis(15));
+
+    let add = engine
+        .add_nzb_bytes(
+            "required-limit.nzb",
+            fix.nzb_xml.as_bytes(),
+            AddJobOptions {
+                name: Some("required_limit_job".into()),
+                pp: Some(PostProcessLevel::Delete),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let nzo_id = add.nzo_ids[0].clone();
+
+    engine.download_next_job().await.unwrap();
+
+    let diag = engine.diagnostics();
+    assert!(diag.global_paused);
+    assert!(
+        diag.pause_remaining_secs >= 1,
+        "Required server hitting temporary 502 limit must enter timed recoverable pause, got diag={diag:?}"
+    );
+    assert_eq!(
+        fill_state.sessions_opened.load(Ordering::SeqCst),
+        0,
+        "Required server limit must NOT fail over to lower-priority fill server"
+    );
+    let job = engine.store.get_job(&nzo_id).unwrap().unwrap();
+    assert_eq!(job.status, JobStatus::Queued);
+    assert!(job.fail_message.contains(ip_limit_line));
+
+    // Clear limit, wait for timed pause expiry, and confirm automatic recovery
+    *req_state.auth_error_always.lock() = None;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert!(engine.check_timed_pause_expiry());
+    engine.run_until_idle().await.unwrap();
+
+    let done = engine.store.get_job(&nzo_id).unwrap().unwrap();
+    assert_eq!(done.status, JobStatus::Completed);
+    assert_eq!(fill_state.sessions_opened.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        sha256_hex(&std::fs::read(done.final_dir.unwrap().join("payload.bin")).unwrap()),
+        THREE_PART_SHA256
+    );
+    req_srv.shutdown();
+    fill_srv.shutdown();
+}
+
+/// Verifies that persistent 502 simultaneous IP limits escalate timed pause intervals across
+/// auto-retry rounds, deduplicate warnings/notifications for the same provider+reason, and
+/// transition to manual-resume pause once auto-retry rounds are exhausted.
+#[tokio::test]
+async fn test_persistent_502_limit_escalates_backoff_dedups_warnings_and_caps_auto_retries() {
+    let tmp = TempDir::new().unwrap();
+    let fix = build_three_part_fixture();
+    let ip_limit_line = "502 max number of simultaneous IP addresses reached: 2";
+
+    let nntp_state = Arc::new(MockNntpState::default());
+    nntp_state.insert_articles(fix.articles.clone());
+    *nntp_state.auth_error_always.lock() = Some(ip_limit_line.to_string());
+    let nntp = MockNntpServer::start_plain(nntp_state.clone()).await;
+
+    let mut cfg = Config::with_base_dir(tmp.path().join("persistent_502_escalate"));
+    cfg.notifications = vec![NotificationChannel {
+        name: "pause_audit_webhook".into(),
+        enabled: true,
+        kind: NotificationChannelKind::Webhook {
+            url: "http://127.0.0.1:1/unreachable".into(),
+            headers: std::collections::HashMap::new(),
+        },
+        events: vec![NotifyEvent::PauseResume],
+        categories: vec![],
+    }];
+    let mut srv = local_srv("escalate_srv", nntp.addr.port(), 2, 0);
+    srv.username = "alice".into();
+    srv.password = "secret".into();
+    cfg.servers = vec![srv];
+    cfg.max_art_tries = 1;
+
+    let engine = NzbEngine::new(cfg).unwrap();
+    engine
+        .pool
+        .set_connection_limit_backoff_base(Duration::from_millis(10));
+
+    let add = engine
+        .add_nzb_bytes(
+            "escalate.nzb",
+            fix.nzb_xml.as_bytes(),
+            AddJobOptions {
+                name: Some("escalate_job".into()),
+                pp: Some(PostProcessLevel::Delete),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let nzo_id = add.nzo_ids[0].clone();
+
+    let mut observed_pauses = Vec::new();
+    let mut hit_manual_resume = false;
+    for _ in 0..10 {
+        let ran = engine.download_next_job().await.unwrap();
+        assert!(ran);
+        let diag = engine.diagnostics();
+        assert!(diag.global_paused);
+        if diag.pause_remaining_secs == 0 {
+            hit_manual_resume = true;
+            break;
+        }
+        observed_pauses.push(diag.pause_remaining_secs);
+        // Simulate timed pause expiry without sleeping for minutes by expiring the pause timer
+        // through the same auto-retry path (`clear_provider_backoffs_for_auto_retry` via `pause_global_for(1)` -> expiry).
+        // Wait: test real escalation directly by waiting for the first short timer, and for later rounds
+        // calling `pause_global_for(0)` would reset rounds, so instead force-expire via 1s wait on round 1
+        // and verify strict growth on rounds 1 -> 2 -> 3!
+        if observed_pauses.len() == 1 {
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+            assert!(engine.check_timed_pause_expiry());
+        } else if observed_pauses.len() == 2 {
+            tokio::time::sleep(Duration::from_millis(2100)).await;
+            assert!(engine.check_timed_pause_expiry());
+        } else {
+            break;
+        }
+    }
+
+    assert!(
+        !hit_manual_resume && observed_pauses.len() >= 3,
+        "expected at least 3 escalating auto-retry rounds, got {:?} (manual={hit_manual_resume})",
+        observed_pauses
+    );
+    assert!(
+        observed_pauses[1] > observed_pauses[0] && observed_pauses[2] > observed_pauses[1],
+        "pause intervals must strictly escalate across persistent 502 rounds, got {:?}",
+        observed_pauses
+    );
+    assert_eq!(
+        engine.store.list_warnings().unwrap().len(),
+        1,
+        "repeated identical 502 pauses must deduplicate store warnings"
+    );
+    assert_eq!(
+        engine.notification_records().len(),
+        1,
+        "repeated identical 502 pauses must deduplicate pause notifications"
+    );
+    let job = engine.store.get_job(&nzo_id).unwrap().unwrap();
+    assert_eq!(job.warnings.len(), 1);
+
+    // Exhaust remaining auto-retry rounds via direct backoff helper to confirm manual-resume cap
+    for _ in 0..8 {
+        let _ = engine.pool.next_escalated_pause_for_server_name("escalate_srv");
+    }
+    let (_, manual_required) = engine
+        .pool
+        .next_escalated_pause_for_server_name("escalate_srv");
+    assert!(
+        manual_required,
+        "persistent 502 rounds must cap auto-retries and require manual resume"
+    );
+    nntp.shutdown();
+}
+
+/// Verifies on-demand PAR2 recovery volume fetching during post-processing when the primary
+/// server is in temporary 502 backoff and the backup server lacks the recovery volume (`430`):
+/// the job MUST pause recoverably in `Verifying` instead of failing PAR2 repair as unrepairable,
+/// and then fetch, repair, and complete cleanly once the primary recovers.
+#[tokio::test]
+async fn test_par2_recovery_fetch_during_primary_backoff_does_not_fail_on_backup_430() {
+    let tmp = TempDir::new().unwrap();
+    let src_dir = tmp.path().join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+
+    let slice_size = 16_384usize;
+    let payload = make_deterministic_payload(6 * slice_size);
+    let expected_sha = sha256_hex(&payload);
+    let payload_path = src_dir.join("payload.bin");
+    std::fs::write(&payload_path, &payload).unwrap();
+
+    let par2_paths =
+        create_par2_set(&[payload_path], &src_dir, "recover", slice_size as u64, &[(0, 2)])
+            .unwrap();
+    let idx_bytes = std::fs::read(&par2_paths[0]).unwrap();
+    let vol_bytes = std::fs::read(&par2_paths[1]).unwrap();
+
+    let files: Vec<(&str, &[u8])> = vec![
+        ("recover.par2", idx_bytes.as_slice()),
+        ("payload.bin", payload.as_slice()),
+        ("recover.vol00-02.par2", vol_bytes.as_slice()),
+    ];
+    let (nzb_xml, all_articles) = build_nzb_for_files(
+        "par2-backoff",
+        &files,
+        slice_size,
+        NzbMeta::default(),
+        "alt.binaries.test",
+        1_700_000_000,
+    );
+    let payload_mids = collect_file_message_ids(&nzb_xml, "payload.bin");
+    let vol_mids = collect_file_message_ids(&nzb_xml, "recover.vol00-02.par2");
+    assert_eq!(payload_mids.len(), 6);
+    assert!(!vol_mids.is_empty());
+
+    // Primary has everything EXCEPT payload segment 2 (so PAR2 repair is genuinely needed),
+    // and primary IS the only server that holds the recovery volume!
+    let primary_state = Arc::new(MockNntpState::default());
+    primary_state.insert_articles(all_articles.clone());
+    primary_state.articles.lock().remove(&payload_mids[2]);
+    let primary = MockNntpServer::start_plain(primary_state.clone()).await;
+
+    // Backup has the base par2 and payload (except seg 2), but does NOT have the recovery volume (430).
+    let backup_state = Arc::new(MockNntpState::default());
+    backup_state.insert_articles(all_articles);
+    backup_state.articles.lock().remove(&payload_mids[2]);
+    for mid in &vol_mids {
+        backup_state.articles.lock().remove(mid);
+    }
+    let backup = MockNntpServer::start_plain(backup_state.clone()).await;
+
+    let mut cfg = Config::with_base_dir(tmp.path().join("par2_backoff_recovery"));
+    let mut srv_primary = local_srv("primary_par2", primary.addr.port(), 2, 0);
+    srv_primary.username = "alice".into();
+    srv_primary.password = "secret".into();
+    let srv_backup = local_srv("backup_no_vol", backup.addr.port(), 2, 1);
+    cfg.servers = vec![srv_primary, srv_backup];
+    cfg.max_art_tries = 1;
+
+    let engine = NzbEngine::new(cfg).unwrap();
+    engine
+        .pool
+        .set_connection_limit_backoff_base(Duration::from_millis(15));
+
+    let add = engine
+        .add_nzb_bytes(
+            "par2-backoff.nzb",
+            nzb_xml.as_bytes(),
+            AddJobOptions {
+                name: Some("par2_backoff_job".into()),
+                pp: Some(PostProcessLevel::Delete),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let nzo_id = add.nzo_ids[0].clone();
+
+    // Download phase succeeds (with 1 missing data segment; recovery volume held back for PP).
+    assert!(engine.download_next_job().await.unwrap());
+    let mid_job = engine.store.get_job(&nzo_id).unwrap().unwrap();
+    assert_eq!(mid_job.status, JobStatus::Verifying);
+
+    // Disconnect idle connections and put primary under 502 simultaneous IP limit right before PP!
+    engine.pool.disconnect_idle().await;
+    *primary_state.auth_error_always.lock() =
+        Some("502 max number of simultaneous IP addresses reached: 2".to_string());
+
+    // Post-processing attempts on-demand PAR2 recovery fetch; primary hits 502 and backup returns 430.
+    // Job must NOT fail as unrepairable — it must pause recoverably in Verifying!
+    assert!(engine.postproc_next_job().await.unwrap());
+    let paused_job = engine.store.get_job(&nzo_id).unwrap().unwrap();
+    assert_eq!(
+        paused_job.status,
+        JobStatus::Verifying,
+        "PAR2 recovery fetch blocked by primary 502 + backup 430 must stay Verifying, not Failed"
+    );
+    assert!(engine.is_global_paused());
+    assert!(
+        !engine.postproc_next_job().await.unwrap(),
+        "paused PAR2 job must not busy-loop while provider backoff is active"
+    );
+
+    // Primary recovers and timed pause expires -> postproc fetches recovery volume, repairs, and completes!
+    *primary_state.auth_error_always.lock() = None;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert!(engine.check_timed_pause_expiry());
+    engine.run_until_idle().await.unwrap();
+
+    let done = engine.store.get_job(&nzo_id).unwrap().unwrap();
+    assert_eq!(done.status, JobStatus::Completed);
+    assert!(done.fail_message.is_empty());
+    assert_eq!(
+        sha256_hex(&read_published_payload(&done.final_dir.unwrap())),
+        expected_sha
+    );
+
+    primary.shutdown();
+    backup.shutdown();
+}
+
+/// Verifies that an automatic temporary provider limit pause never overwrites or shortens an
+/// existing manual indefinite global pause into an auto-expiring timer.
+#[tokio::test]
+async fn test_temporary_provider_limit_does_not_shorten_existing_manual_pause() {
+    let tmp = TempDir::new().unwrap();
+    let fix = build_three_part_fixture();
+
+    let nntp_state = Arc::new(MockNntpState::default());
+    nntp_state.insert_articles(fix.articles.clone());
+    *nntp_state.auth_error_always.lock() =
+        Some("502 max number of simultaneous IP addresses reached: 2".to_string());
+    let nntp = MockNntpServer::start_plain(nntp_state.clone()).await;
+
+    let mut cfg = Config::with_base_dir(tmp.path().join("manual_pause_preserve"));
+    let mut srv = local_srv("limit_srv", nntp.addr.port(), 2, 0);
+    srv.username = "alice".into();
+    srv.password = "secret".into();
+    cfg.servers = vec![srv];
+    cfg.max_art_tries = 1;
+
+    let engine = NzbEngine::new(cfg).unwrap();
+    engine
+        .pool
+        .set_connection_limit_backoff_base(Duration::from_millis(15));
+
+    // User manually pauses indefinitely while a Force job still executes and hits a temporary 502 limit.
+    engine.pause_global(Some("Manual user pause".into())).await;
+    let add = engine
+        .add_nzb_bytes(
+            "force-during-manual-pause.nzb",
+            fix.nzb_xml.as_bytes(),
+            AddJobOptions {
+                name: Some("force_manual_pause_job".into()),
+                priority: Some(Priority::Force),
+                pp: Some(PostProcessLevel::Delete),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let _nzo_id = add.nzo_ids[0].clone();
+
+    assert!(engine.download_next_job().await.unwrap());
+
+    let diag = engine.diagnostics();
+    assert!(diag.global_paused);
+    assert!(
+        diag.pause_until_ts.is_none(),
+        "automatic provider limit backoff must NOT convert an indefinite manual pause into a timed auto-resume"
+    );
+    assert_eq!(diag.last_pause_reason.as_deref(), Some("Manual user pause"));
+    nntp.shutdown();
+}
+
+/// Verifies that a single transient `AuthFailed` on a lower-priority or optional backup server
+/// does NOT permanently disable it for subsequent jobs (Job 2 probes and completes cleanly),
+/// while repeated auth failures on the backup enter bounded cooldown and surface per-job warnings
+/// without silently failing or hammering credentials.
+#[tokio::test]
+async fn test_transient_backup_auth_failure_recovers_on_next_job_and_repeated_failures_cooldown() {
+    let tmp = TempDir::new().unwrap();
+    let fix1 = build_three_part_fixture();
+    let fix2 = build_three_part_fixture();
+
+    // --- Part A: Single transient auth error on backup recovers on Job 2 (both optional=false/true) ---
+    for backup_optional in [false, true] {
+        let primary_state = Arc::new(MockNntpState::default());
+        primary_state.insert_articles(fix1.articles.clone());
+        primary_state.articles.lock().remove("part2@nzbrush.invalid");
+        let primary = MockNntpServer::start_plain(primary_state.clone()).await;
+
+        let backup_state = Arc::new(MockNntpState::default());
+        backup_state.insert_articles(fix1.articles.clone());
+        // Only a single transient authentication error during Job 1
+        backup_state
+            .auth_error_queue
+            .lock()
+            .push_back("502 Authentication failed".to_string());
+        let backup = MockNntpServer::start_plain(backup_state.clone()).await;
+
+        let mut cfg = Config::with_base_dir(
+            tmp.path()
+                .join(format!("backup_transient_auth_{backup_optional}")),
+        );
+        let srv_primary = local_srv("primary", primary.addr.port(), 2, 0);
+        let mut srv_backup = local_srv("backup", backup.addr.port(), 1, 1);
+        srv_backup.optional = backup_optional;
+        srv_backup.username = "bob".into();
+        srv_backup.password = "secret".into();
+        cfg.servers = vec![srv_primary, srv_backup];
+        let engine = NzbEngine::new(cfg).unwrap();
+
+        // Job 1 hits primary 430 + backup's single transient auth error -> Job 1 fails, queue stays unpaused
+        let add1 = engine
+            .add_nzb_bytes(
+                "job1.nzb",
+                fix1.nzb_xml.as_bytes(),
+                AddJobOptions {
+                    name: Some(format!("job1_opt_{backup_optional}")),
+                    pp: Some(PostProcessLevel::Delete),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let nzo1 = add1.nzo_ids[0].clone();
+        engine.run_until_idle().await.unwrap();
+        assert!(!engine.is_global_paused());
+        assert_eq!(engine.store.get_job(&nzo1).unwrap().unwrap().status, JobStatus::Failed);
+        let sessions_after_job1 = backup_state.sessions_opened.load(Ordering::SeqCst);
+        assert_eq!(sessions_after_job1, 1);
+
+        // Job 2 starts immediately: backup MUST be probed again, authenticate cleanly, and supply part2!
+        let add2 = engine
+            .add_nzb_bytes(
+                "job2.nzb",
+                fix2.nzb_xml.as_bytes(),
+                AddJobOptions {
+                    name: Some(format!("job2_opt_{backup_optional}")),
+                    pp: Some(PostProcessLevel::Delete),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let nzo2 = add2.nzo_ids[0].clone();
+        engine.run_until_idle().await.unwrap();
+
+        let job2 = engine.store.get_job(&nzo2).unwrap().unwrap();
+        assert_eq!(
+            job2.status,
+            JobStatus::Completed,
+            "Job 2 must recover via backup after transient Job 1 auth error (optional={backup_optional})"
+        );
+        assert!(
+            backup_state.sessions_opened.load(Ordering::SeqCst) > sessions_after_job1,
+            "backup must be probed on Job 2"
+        );
+        assert_eq!(
+            sha256_hex(&std::fs::read(job2.final_dir.unwrap().join("payload.bin")).unwrap()),
+            THREE_PART_SHA256
+        );
+
+        primary.shutdown();
+        backup.shutdown();
+    }
+
+    // --- Part B: Persistent wrong credentials on backup enter cooldown after 2nd failure with per-job warning ---
+    {
+        let primary_state = Arc::new(MockNntpState::default());
+        primary_state.insert_articles(fix1.articles.clone());
+        primary_state.articles.lock().remove("part2@nzbrush.invalid");
+        let primary = MockNntpServer::start_plain(primary_state.clone()).await;
+
+        let backup_state = Arc::new(MockNntpState::default());
+        *backup_state.auth_error_always.lock() = Some("502 Authentication failed".to_string());
+        let backup = MockNntpServer::start_plain(backup_state.clone()).await;
+
+        let mut cfg = Config::with_base_dir(tmp.path().join("backup_persistent_auth_cooldown"));
+        let srv_primary = local_srv("primary", primary.addr.port(), 2, 0);
+        let mut srv_backup = local_srv("backup_bad", backup.addr.port(), 1, 1);
+        srv_backup.username = "bob".into();
+        srv_backup.password = "wrong".into();
+        cfg.servers = vec![srv_primary, srv_backup];
+        let engine = NzbEngine::new(cfg).unwrap();
+
+        for idx in 1..=3 {
+            let add = engine
+                .add_nzb_bytes(
+                    &format!("persist_{idx}.nzb"),
+                    fix1.nzb_xml.as_bytes(),
+                    AddJobOptions {
+                        name: Some(format!("persist_job_{idx}")),
+                        pp: Some(PostProcessLevel::Delete),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let nzo = add.nzo_ids[0].clone();
+            engine.run_until_idle().await.unwrap();
+            assert!(!engine.is_global_paused());
+            let j = engine.store.get_job(&nzo).unwrap().unwrap();
+            assert_eq!(j.status, JobStatus::Failed);
+            assert!(
+                j.warnings.iter().any(|w| w.contains("backup_bad")),
+                "job {idx} must record a per-job warning when backup auth fails or is in cooldown, got {:?}",
+                j.warnings
+            );
+        }
+
+        // Only Job 1 and Job 2 probed backup_bad; Job 3 skipped it during cooldown (no lockout storm!)
+        assert_eq!(
+            backup_state.sessions_opened.load(Ordering::SeqCst),
+            2,
+            "persistent bad backup credentials must cool down after 2nd failure instead of hammering every job"
+        );
+
+        primary.shutdown();
+        backup.shutdown();
     }
 }

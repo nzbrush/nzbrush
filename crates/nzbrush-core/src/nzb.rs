@@ -99,7 +99,7 @@ pub fn parse_par2_volume_spec(filename: &str) -> Option<Par2VolumeSpec> {
         }
         let start_slice = start_str.parse::<usize>().ok()?;
         let slice_count = count_str.parse::<usize>().ok()?;
-        if slice_count == 0 {
+        if slice_count == 0 || start_slice.checked_add(slice_count).is_none() {
             return None;
         }
         return Some(Par2VolumeSpec {
@@ -1437,6 +1437,7 @@ mod tests {
             "proof.vol1-2-3.par2",
             "proof.vol1+2+3.par2",
             "proof.volabc+1.par2",
+            "proof.vol18446744073709551615+1.par2",
             "proof.vol0-999999999999999999999999999999.par2",
             "proof.vol0+1.par2.rar",
             "proof.vol0-1.par2.txt",

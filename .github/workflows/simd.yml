@@ -23,7 +23,7 @@ jobs:
       # Log which levels the differential tests below actually cover on this runner
       # (hosted x86 runners vary between AVX2-only and AVX-512/GFNI parts).
       - run: cargo +stable-${{ matrix.target }} test --release --locked -p nzbrush-core --lib -- --ignored --nocapture report_detected_caps
-      - run: cargo +stable-${{ matrix.target }} test --release --locked -p nzbrush-core -p nzbrush-nntp --lib
+      - run: cargo +stable-${{ matrix.target }} test --release --locked -p nzbrush-core -p nzbrush-nntp -p nzbrush-engine --lib
 
   clippy:
     strategy:
@@ -50,8 +50,8 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal
       - run: cargo +stable test --release --locked -p nzbrush-core --lib -- --ignored --nocapture report_detected_caps
-      - run: cargo +stable test --release --locked -p nzbrush-core --lib
-      - run: cargo +stable test --release --locked -p nzbrush-testkit --test fault_tolerance --test prop_fuzz_tests
+      - run: cargo +stable test --release --locked -p nzbrush-core -p nzbrush-engine --lib
+      - run: cargo +stable test --release --locked -p nzbrush-testkit --test fault_tolerance --test prop_fuzz_tests --test par2_naming_and_nntp_limits
 
   # Deterministic AVX-512 / GFNI / VBMI2 coverage under Intel SDE (Sapphire Rapids model).
   # Set the repository variable SDE_URL to an SDE "lin" tarball accepted under Intel's license.
