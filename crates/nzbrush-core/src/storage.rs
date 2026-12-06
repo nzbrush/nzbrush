@@ -452,8 +452,23 @@ impl FileAssembler {
         &self.verified_ranges
     }
 
-    pub fn written_ranges(&self) -> &RangeSet {
-        &self.written_ranges
+    /// Snapshot the flushed on-disk ranges and metadata for a clean resume checkpoint.
+    /// Returns `None` if no bytes have been flushed to disk yet.
+    pub fn resume_checkpoint(&self) -> Option<FileResumeCheckpoint> {
+        if self.written_ranges.covered_bytes() == 0 {
+            return None;
+        }
+        let ranges = self
+            .written_ranges
+            .intervals()
+            .into_iter()
+            .map(|r| (r.start, r.end - r.start))
+            .collect();
+        Some(FileResumeCheckpoint {
+            ranges,
+            total_size: self.total_size,
+            declared_crc32: self.declared_file_crc32,
+        })
     }
 
     pub fn verified_segments(&self) -> &BTreeMap<u32, VerifiedSegmentRecord> {
@@ -924,7 +939,7 @@ impl FileAssembler {
             if cursor == 0 {
                 combined_crc = seg.crc32;
             } else {
-                combined_crc = crc32_combine(combined_crc, seg.crc32, seg.len);
+                combined_crc = crate::checksum::crc32_combine(combined_crc, seg.crc32, seg.len);
             }
             cursor += seg.len;
         }
@@ -936,82 +951,12 @@ impl FileAssembler {
     }
 }
 
-/// Mathematical GF(2) CRC32-combine (IEEE 802.3 polynomial 0xEDB88320):
-/// Given `crc1 = crc32(A)` and `crc2 = crc32(B)` with `len2 = B.len()`, returns `crc32(A || B)`.
-const fn gf2_matrix_times_const(mat: &[u32; 32], mut vec: u32) -> u32 {
-    let mut sum = 0u32;
-    let mut idx = 0usize;
-    while vec != 0 {
-        if (vec & 1) != 0 {
-            sum ^= mat[idx];
-        }
-        vec >>= 1;
-        idx += 1;
-    }
-    sum
-}
-
-const fn gf2_matrix_square_const(mat: &[u32; 32]) -> [u32; 32] {
-    let mut square = [0u32; 32];
-    let mut n = 0usize;
-    while n < 32 {
-        square[n] = gf2_matrix_times_const(mat, mat[n]);
-        n += 1;
-    }
-    square
-}
-
-/// Precomputed GF(2) CRC32 zero-extension operator matrices:
-/// `CRC32_ZERO_MATS[k]` advances a CRC32 state by `2^k` zero bytes.
-const CRC32_ZERO_MATS: [[u32; 32]; 64] = {
-    let mut odd = [0u32; 32];
-    odd[0] = 0xEDB8_8320;
-    let mut row = 1u32;
-    let mut i = 1usize;
-    while i < 32 {
-        odd[i] = row;
-        row <<= 1;
-        i += 1;
-    }
-    let m2 = gf2_matrix_square_const(&odd); // 2 bits
-    let m4 = gf2_matrix_square_const(&m2); // 4 bits
-    let mut mats = [[0u32; 32]; 64];
-    mats[0] = gf2_matrix_square_const(&m4); // 8 bits = 1 byte
-    let mut k = 1usize;
-    while k < 64 {
-        mats[k] = gf2_matrix_square_const(&mats[k - 1]);
-        k += 1;
-    }
-    mats
-};
-
-pub fn crc32_combine(mut crc1: u32, crc2: u32, mut len2: u64) -> u32 {
-    if len2 == 0 {
-        return crc1;
-    }
-    let mut bit = 0usize;
-    while len2 != 0 {
-        if (len2 & 1) != 0 {
-            crc1 = gf2_matrix_times(&CRC32_ZERO_MATS[bit], crc1);
-        }
-        len2 >>= 1;
-        bit += 1;
-    }
-    crc1 ^ crc2
-}
-
-#[inline(always)]
-fn gf2_matrix_times(mat: &[u32; 32], mut vec: u32) -> u32 {
-    let mut sum = 0u32;
-    let mut idx = 0usize;
-    while vec != 0 {
-        if (vec & 1) != 0 {
-            sum ^= mat[idx];
-        }
-        vec >>= 1;
-        idx += 1;
-    }
-    sum
+/// Flushed on-disk byte-range checkpoint exported by `FileAssembler` for clean resume/restart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileResumeCheckpoint {
+    pub ranges: Vec<(u64, u64)>,
+    pub total_size: Option<u64>,
+    pub declared_crc32: Option<u32>,
 }
 
 impl Drop for FileAssembler {

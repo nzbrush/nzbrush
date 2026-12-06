@@ -1,5 +1,6 @@
 pub mod archive;
 pub mod category;
+pub mod checksum;
 pub mod config;
 pub mod dedup;
 pub mod error;

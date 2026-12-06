@@ -2451,16 +2451,7 @@ fn find_magic(haystack: &[u8]) -> Option<usize> {
 
 const ZERO_PAD: [u8; 4096] = [0u8; 4096];
 
-/// Extend an IEEE 802.3 CRC32 over `pad_len` trailing zero bytes in O(log(pad_len)) with zero heap allocation.
-#[inline]
-fn crc32_pad_zeros(crc: u32, pad_len: u64) -> u32 {
-    if pad_len == 0 {
-        return crc;
-    }
-    // IEEE 802.3 CRC32 uses init = !0 and xorout = !0, so appending `pad_len` zero bytes
-    // advances the un-finalized state `!crc` by `pad_len` zero bytes and re-finalizes with `^ !0`.
-    crate::storage::crc32_combine(!crc, !0u32, pad_len)
-}
+use crate::checksum::{crc32_combine, crc32_pad_zeros};
 
 /// Compute padded PAR2 slice CRC32 (zero-padded to `slice_size` for the final partial slice)
 /// with zero heap allocation.
@@ -2526,7 +2517,7 @@ impl RollingCrc32 {
         let mut remove_table = [0u32; 256];
         for (b, slot) in remove_table.iter_mut().enumerate() {
             let single = crc32fast::hash(&[b as u8]);
-            *slot = crate::storage::crc32_combine(single, 0, window_len as u64);
+            *slot = crc32_combine(single, 0, window_len as u64);
         }
         Self {
             remove_table,
@@ -3205,8 +3196,7 @@ impl StreamingPar2Verifier {
                         let (s1, l1, c1) = runs[pos];
                         let (s2, l2, c2) = runs[pos + 1];
                         if s1 + l1 == s2 {
-                            runs[pos] =
-                                (s1, l1 + l2, crate::storage::crc32_combine(c1, c2, l2 as u64));
+                            runs[pos] = (s1, l1 + l2, crc32_combine(c1, c2, l2 as u64));
                             runs.remove(pos + 1);
                         }
                     }
@@ -3214,8 +3204,7 @@ impl StreamingPar2Verifier {
                         let (s1, l1, c1) = runs[pos - 1];
                         let (s2, l2, c2) = runs[pos];
                         if s1 + l1 == s2 {
-                            runs[pos - 1] =
-                                (s1, l1 + l2, crate::storage::crc32_combine(c1, c2, l2 as u64));
+                            runs[pos - 1] = (s1, l1 + l2, crc32_combine(c1, c2, l2 as u64));
                             runs.remove(pos);
                         }
                     }
@@ -7004,7 +6993,7 @@ mod tests {
             let c1 = crc32fast::hash(&data[..cut]);
             let c2 = crc32fast::hash(&data[cut..]);
             assert_eq!(
-                crate::storage::crc32_combine(c1, c2, (data.len() - cut) as u64),
+                crate::checksum::crc32_combine(c1, c2, (data.len() - cut) as u64),
                 expected,
                 "2-part crc32_combine mismatch at cut={cut}"
             );
@@ -7017,14 +7006,14 @@ mod tests {
         let c0 = crc32fast::hash(p0);
         let c1 = crc32fast::hash(p1);
         let c2 = crc32fast::hash(p2);
-        let left_assoc = crate::storage::crc32_combine(
-            crate::storage::crc32_combine(c0, c1, p1.len() as u64),
+        let left_assoc = crate::checksum::crc32_combine(
+            crate::checksum::crc32_combine(c0, c1, p1.len() as u64),
             c2,
             p2.len() as u64,
         );
-        let right_assoc = crate::storage::crc32_combine(
+        let right_assoc = crate::checksum::crc32_combine(
             c0,
-            crate::storage::crc32_combine(c1, c2, p2.len() as u64),
+            crate::checksum::crc32_combine(c1, c2, p2.len() as u64),
             (p1.len() + p2.len()) as u64,
         );
         assert_eq!(left_assoc, expected);
@@ -7053,7 +7042,7 @@ mod tests {
                     let (s2, l2, c2) = runs[pos + 1];
                     if s1 + l1 == s2 {
                         runs[pos] =
-                            (s1, l1 + l2, crate::storage::crc32_combine(c1, c2, l2 as u64));
+                            (s1, l1 + l2, crate::checksum::crc32_combine(c1, c2, l2 as u64));
                         runs.remove(pos + 1);
                     }
                 }
@@ -7062,7 +7051,7 @@ mod tests {
                     let (s2, l2, c2) = runs[pos];
                     if s1 + l1 == s2 {
                         runs[pos - 1] =
-                            (s1, l1 + l2, crate::storage::crc32_combine(c1, c2, l2 as u64));
+                            (s1, l1 + l2, crate::checksum::crc32_combine(c1, c2, l2 as u64));
                         runs.remove(pos);
                     }
                 }

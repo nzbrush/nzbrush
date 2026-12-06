@@ -661,27 +661,18 @@ impl NzbEngine {
                     streaming_par2.clear_file_state(&af.file.filename);
                     continue;
                 }
-                if af.verified_segment_count == 0
-                    || af.assembler.written_ranges().covered_bytes() == 0
-                {
+                if af.verified_segment_count == 0 {
                     continue;
                 }
+                let Some(checkpoint) = af.assembler.resume_checkpoint() else {
+                    continue;
+                };
                 let Some(sig) = capture_disk_file_signature(&af.fpath) else {
                     streaming_par2.clear_file_state(&af.file.filename);
                     continue;
                 };
-                let ranges: Vec<(u64, u64)> = af
-                    .assembler
-                    .written_ranges()
-                    .intervals()
-                    .into_iter()
-                    .map(|r| (r.start, r.end - r.start))
-                    .collect();
-                let total_size = af.assembler.total_size().or(af.last_total_size);
-                let declared_crc32 = af
-                    .assembler
-                    .declared_file_crc32()
-                    .or(af.last_declared_crc32);
+                let total_size = checkpoint.total_size.or(af.last_total_size);
+                let declared_crc32 = checkpoint.declared_crc32.or(af.last_declared_crc32);
                 records_by_idx.insert(
                     file_idx,
                     CleanRestartFileRecord {
@@ -698,7 +689,7 @@ impl NzbEngine {
                         verified_segment_count: af.verified_segment_count,
                         total_size,
                         declared_crc32,
-                        ranges,
+                        ranges: checkpoint.ranges,
                     },
                 );
             }
@@ -779,26 +770,17 @@ impl NzbEngine {
         if af.assembler.flush_all().is_err() || af.assembler.cached_bytes() != 0 {
             return;
         }
-        if af.verified_segment_count == 0
-            || af.assembler.written_ranges().covered_bytes() == 0
-        {
+        if af.verified_segment_count == 0 {
             return;
         }
+        let Some(checkpoint) = af.assembler.resume_checkpoint() else {
+            return;
+        };
         let Ok(meta) = std::fs::metadata(&af.fpath) else {
             return;
         };
-        let ranges: Vec<(u64, u64)> = af
-            .assembler
-            .written_ranges()
-            .intervals()
-            .into_iter()
-            .map(|r| (r.start, r.end - r.start))
-            .collect();
-        let total_size = af.assembler.total_size().or(af.last_total_size);
-        let declared_crc32 = af
-            .assembler
-            .declared_file_crc32()
-            .or(af.last_declared_crc32);
+        let total_size = checkpoint.total_size.or(af.last_total_size);
+        let declared_crc32 = checkpoint.declared_crc32.or(af.last_declared_crc32);
         let mut cache = self.clean_resume_cache.lock();
         let open_assemblers = cache.values().filter(|v| v.assembler.is_some()).count();
         let keep_assembler = if open_assemblers < MAX_CACHED_ASSEMBLERS {
@@ -811,7 +793,7 @@ impl NzbEngine {
             CleanFileResumeState {
                 filename: af.file.filename.clone(),
                 assembler: keep_assembler,
-                ranges,
+                ranges: checkpoint.ranges,
                 verified_segment_count: af.verified_segment_count,
                 file_len: meta.len(),
                 modified: meta.modified().ok(),
