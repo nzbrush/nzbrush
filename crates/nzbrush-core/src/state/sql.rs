@@ -1,0 +1,545 @@
+use super::*;
+use crate::nzb::{NzbFile, NzbSegment};
+use rusqlite::{Params, Row, Transaction};
+
+pub(super) const JOB_SELECT_COLS: &str =
+    "nzo_id, name, source_json, category, priority, pp_level, script, password,
+     status, paused, fail_message, recovered_incomplete, recovered_files,
+     recovered_segments, warnings_json, content_hash, failure_url, work_dir,
+     final_dir, queue_order, created_at, completed_at, bytes_total,
+     bytes_downloaded, post_date, retry_count, pre_check_done, duplicate_of,
+     published, stage_log_json";
+
+pub(super) const HISTORY_SELECT_COLS: &str =
+    "nzo_id, name, nzb_name, category, pp, script, status, fail_message,
+     bytes, storage, path, completed, download_time, postproc_time,
+     archived, stage_log_json, retry_count, password, failure_url, content_hash";
+
+pub(super) fn db_err(e: rusqlite::Error) -> NzbError {
+    NzbError::Database(e.to_string())
+}
+
+pub(super) fn query_rows<T, P, F>(conn: &Connection, sql: &str, params: P, map: F) -> Result<Vec<T>>
+where
+    P: Params,
+    F: FnMut(&Row<'_>) -> rusqlite::Result<T>,
+{
+    let mut stmt = conn.prepare(sql).map_err(db_err)?;
+    let rows = stmt.query_map(params, map).map_err(db_err)?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(db_err)?);
+    }
+    Ok(out)
+}
+
+pub(super) fn row_to_job(r: &Row<'_>) -> rusqlite::Result<JobRecord> {
+    let source_s: String = r.get(2)?;
+    let source: JobSource = serde_json::from_str(&source_s).unwrap_or(JobSource {
+        kind: "unknown".into(),
+        origin: String::new(),
+        original_filename: None,
+    });
+    let warnings_s: String = r.get(14)?;
+    let warnings: Vec<String> = serde_json::from_str(&warnings_s).unwrap_or_default();
+    let stage_s: String = r.get(29)?;
+    let stage_log: Vec<StageLogEntry> = serde_json::from_str(&stage_s).unwrap_or_default();
+    let final_dir_s: Option<String> = r.get(18)?;
+    let status_s: String = r.get(8)?;
+
+    Ok(JobRecord {
+        nzo_id: r.get(0)?,
+        name: r.get(1)?,
+        source,
+        category: r.get(3)?,
+        priority: Priority::from_i32(r.get(4)?).unwrap_or(Priority::Normal),
+        pp_level: PostProcessLevel::from_i32(r.get(5)?).unwrap_or(PostProcessLevel::Delete),
+        script: r.get(6)?,
+        password: r.get(7)?,
+        status: JobStatus::parse(&status_s),
+        paused: r.get::<_, i32>(9)? != 0,
+        fail_message: r.get(10)?,
+        recovered_incomplete: r.get::<_, i32>(11)? != 0,
+        recovered_files: r.get::<_, i64>(12)? as usize,
+        recovered_segments: r.get::<_, i64>(13)? as usize,
+        warnings,
+        content_hash: r.get(15)?,
+        failure_url: r.get(16)?,
+        work_dir: PathBuf::from(r.get::<_, String>(17)?),
+        final_dir: final_dir_s.map(PathBuf::from),
+        queue_order: r.get(19)?,
+        created_at: r.get(20)?,
+        completed_at: r.get(21)?,
+        bytes_total: r.get::<_, i64>(22)? as u64,
+        bytes_downloaded: r.get::<_, i64>(23)? as u64,
+        post_date: r.get(24)?,
+        retry_count: r.get::<_, i64>(25)? as u32,
+        pre_check_done: r.get::<_, i32>(26)? != 0,
+        duplicate_of: r.get(27)?,
+        published: r.get::<_, i32>(28)? != 0,
+        stage_log,
+    })
+}
+
+pub(super) fn row_to_fetching_job(r: &Row<'_>) -> rusqlite::Result<(JobRecord, Option<PendingFetch>)> {
+    let job = row_to_job(r)?;
+    let raw_url: Option<String> = r.get(30)?;
+    let opts_json: Option<String> = r.get(31)?;
+    let fetch = match (raw_url, opts_json) {
+        (Some(u), Some(o)) if !u.is_empty() => Some(PendingFetch {
+            raw_url: u,
+            opts_json: o,
+        }),
+        (Some(u), None) if !u.is_empty() => Some(PendingFetch {
+            raw_url: u,
+            opts_json: "{}".into(),
+        }),
+        _ => None,
+    };
+    Ok((job, fetch))
+}
+
+pub(super) fn row_to_job_file(r: &Row<'_>) -> rusqlite::Result<JobFileRecord> {
+    let groups_s: String = r.get(9)?;
+    let groups: Vec<String> = serde_json::from_str(&groups_s).unwrap_or_default();
+    let actual_total: Option<i64> = r.get(7)?;
+    let declared_crc: Option<i64> = r.get(8)?;
+    Ok(JobFileRecord {
+        nzo_id: r.get(0)?,
+        file_index: r.get::<_, i64>(1)? as usize,
+        filename: r.get(2)?,
+        subject: r.get(3)?,
+        poster: r.get(4)?,
+        post_date: r.get(5)?,
+        declared_bytes: r.get::<_, i64>(6)? as u64,
+        actual_total_size: actual_total.map(|v| v as u64),
+        declared_crc32: declared_crc.map(|v| v as u32),
+        groups,
+        is_par2: r.get::<_, i32>(10)? != 0,
+        is_par2_recovery: r.get::<_, i32>(11)? != 0,
+        completed: r.get::<_, i32>(12)? != 0,
+        deleted: r.get::<_, i32>(13)? != 0,
+    })
+}
+
+pub(super) fn row_to_segment(r: &Row<'_>) -> rusqlite::Result<JobSegmentRecord> {
+    let st: String = r.get(5)?;
+    let off: Option<i64> = r.get(6)?;
+    let dlen: Option<i64> = r.get(7)?;
+    let crc: Option<i64> = r.get(8)?;
+    Ok(JobSegmentRecord {
+        nzo_id: r.get(0)?,
+        file_index: r.get::<_, i64>(1)? as usize,
+        seg_number: r.get::<_, i64>(2)? as u32,
+        message_id: r.get(3)?,
+        declared_bytes: r.get::<_, i64>(4)? as u64,
+        state: SegmentState::parse(&st),
+        offset: off.map(|v| v as u64),
+        decoded_len: dlen.map(|v| v as u64),
+        crc32: crc.map(|v| v as u32),
+        attempts: r.get::<_, i64>(9)? as u32,
+    })
+}
+
+pub(super) fn row_to_history(r: &Row<'_>) -> rusqlite::Result<HistoryRecord> {
+    let sl_s: String = r.get(15)?;
+    let stage_log: Vec<StageLogEntry> = serde_json::from_str(&sl_s).unwrap_or_default();
+    Ok(HistoryRecord {
+        nzo_id: r.get(0)?,
+        name: r.get(1)?,
+        nzb_name: r.get(2)?,
+        category: r.get(3)?,
+        pp: r.get(4)?,
+        script: r.get(5)?,
+        status: r.get(6)?,
+        fail_message: r.get(7)?,
+        bytes: r.get::<_, i64>(8)? as u64,
+        storage: r.get(9)?,
+        path: r.get(10)?,
+        completed: r.get(11)?,
+        download_time: r.get::<_, i64>(12)? as u64,
+        postproc_time: r.get::<_, i64>(13)? as u64,
+        archived: r.get::<_, i32>(14)? != 0,
+        stage_log,
+        retry_count: r.get::<_, i64>(16)? as u32,
+        password: r.get(17)?,
+        failure_url: r.get(18)?,
+        content_hash: r.get(19)?,
+    })
+}
+
+pub(super) fn row_to_script_log(r: &Row<'_>) -> rusqlite::Result<ScriptLogRecord> {
+    Ok(ScriptLogRecord {
+        id: r.get(0)?,
+        nzo_id: r.get(1)?,
+        script_name: r.get(2)?,
+        stage: r.get(3)?,
+        exit_code: r.get(4)?,
+        output: r.get(5)?,
+        started_at: r.get(6)?,
+        finished_at: r.get(7)?,
+    })
+}
+
+pub(super) fn row_to_warning(r: &Row<'_>) -> rusqlite::Result<WarningEntry> {
+    Ok(WarningEntry {
+        r#type: r.get(0)?,
+        text: r.get(1)?,
+        time: r.get(2)?,
+    })
+}
+
+pub(super) fn row_to_server_stats(r: &Row<'_>) -> rusqlite::Result<ServerStatsRecord> {
+    Ok(ServerStatsRecord {
+        server_name: r.get(0)?,
+        bytes_total: r.get::<_, i64>(1)? as u64,
+        bytes_day: r.get::<_, i64>(2)? as u64,
+        bytes_week: r.get::<_, i64>(3)? as u64,
+        bytes_month: r.get::<_, i64>(4)? as u64,
+        articles_tried: r.get::<_, i64>(5)? as u64,
+        articles_success: r.get::<_, i64>(6)? as u64,
+        articles_failed: r.get::<_, i64>(7)? as u64,
+        last_error: r.get(8)?,
+    })
+}
+
+pub(super) fn row_to_rss_item(r: &Row<'_>) -> rusqlite::Result<RssItemRecord> {
+    Ok(RssItemRecord {
+        feed_name: r.get(0)?,
+        guid: r.get(1)?,
+        title: r.get(2)?,
+        url: r.get(3)?,
+        pub_date: r.get(4)?,
+        size_bytes: r.get::<_, i64>(5)? as u64,
+        category: r.get(6)?,
+        status: r.get(7)?,
+        nzo_id: r.get(8)?,
+    })
+}
+
+pub(super) fn row_to_clean_restart_file(r: &Row<'_>) -> rusqlite::Result<CleanRestartFileRecord> {
+    let ranges_s: String = r.get(13)?;
+    let ranges: Vec<(u64, u64)> = serde_json::from_str(&ranges_s).unwrap_or_default();
+    Ok(CleanRestartFileRecord {
+        file_index: r.get::<_, i64>(0)? as usize,
+        filename: r.get(1)?,
+        completed: r.get::<_, i32>(2)? != 0,
+        file_len: r.get::<_, i64>(3)? as u64,
+        mtime_sec: r.get(4)?,
+        mtime_nsec: r.get::<_, Option<i64>>(5)?.map(|v| v as u32),
+        ctime_sec: r.get(6)?,
+        ctime_nsec: r.get::<_, Option<i64>>(7)?.map(|v| v as u32),
+        dev: r.get(8)?,
+        ino: r.get(9)?,
+        verified_segment_count: r.get::<_, i64>(10)? as usize,
+        total_size: r.get::<_, Option<i64>>(11)?.map(|v| v as u64),
+        declared_crc32: r.get::<_, Option<i64>>(12)?.map(|v| v as u32),
+        ranges,
+    })
+}
+
+pub(super) fn insert_job_row(conn: &Connection, job: &JobRecord, nzb_xml: &str) -> Result<()> {
+    let source_json = serde_json::to_string(&job.source).unwrap_or_default();
+    let warnings_json = serde_json::to_string(&job.warnings).unwrap_or_else(|_| "[]".into());
+    let stage_log_json = serde_json::to_string(&job.stage_log).unwrap_or_else(|_| "[]".into());
+
+    conn.execute(
+        r#"
+        INSERT INTO jobs (
+            nzo_id, name, source_json, category, priority, pp_level, script, password,
+            status, paused, fail_message, recovered_incomplete, recovered_files,
+            recovered_segments, warnings_json, content_hash, failure_url, work_dir,
+            final_dir, queue_order, created_at, completed_at, bytes_total,
+            bytes_downloaded, post_date, retry_count, pre_check_done, duplicate_of,
+            published, stage_log_json, nzb_xml
+        ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+            ?9, ?10, ?11, ?12, ?13,
+            ?14, ?15, ?16, ?17, ?18,
+            ?19, ?20, ?21, ?22, ?23,
+            ?24, ?25, ?26, ?27, ?28,
+            ?29, ?30, ?31
+        )
+        "#,
+        params![
+            job.nzo_id,
+            job.name,
+            source_json,
+            job.category,
+            job.priority.as_i32(),
+            job.pp_level.as_i32(),
+            job.script,
+            job.password,
+            job.status.as_str(),
+            job.paused as i32,
+            job.fail_message,
+            job.recovered_incomplete as i32,
+            job.recovered_files as i64,
+            job.recovered_segments as i64,
+            warnings_json,
+            job.content_hash,
+            job.failure_url,
+            job.work_dir.to_string_lossy().to_string(),
+            job.final_dir
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_string()),
+            job.queue_order,
+            job.created_at,
+            job.completed_at,
+            job.bytes_total as i64,
+            job.bytes_downloaded as i64,
+            job.post_date,
+            job.retry_count as i64,
+            job.pre_check_done as i32,
+            job.duplicate_of,
+            job.published as i32,
+            stage_log_json,
+            nzb_xml,
+        ],
+    )
+    .map_err(db_err)?;
+    Ok(())
+}
+
+pub(super) fn insert_job_file_row(
+    tx: &Transaction<'_>,
+    nzo_id: &str,
+    fidx: usize,
+    file: &NzbFile,
+) -> Result<()> {
+    let groups_json = serde_json::to_string(&file.groups).unwrap_or_else(|_| "[]".into());
+    tx.execute(
+        r#"
+        INSERT INTO job_files (
+            nzo_id, file_index, file_order, filename, subject, poster, post_date,
+            declared_bytes, groups_json, is_par2, is_par2_recovery
+        ) VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+        "#,
+        params![
+            nzo_id,
+            fidx as i64,
+            file.filename,
+            file.subject,
+            file.poster,
+            file.date,
+            file.declared_bytes() as i64,
+            groups_json,
+            file.is_par2() as i32,
+            file.is_par2_recovery_volume() as i32,
+        ],
+    )
+    .map_err(db_err)?;
+    Ok(())
+}
+
+pub(super) fn insert_job_segment_row(
+    tx: &Transaction<'_>,
+    nzo_id: &str,
+    fidx: usize,
+    seg: &NzbSegment,
+) -> Result<()> {
+    tx.execute(
+        r#"
+        INSERT INTO job_segments (
+            nzo_id, file_index, seg_number, message_id, declared_bytes, state
+        ) VALUES (?1, ?2, ?3, ?4, ?5, 'pending')
+        "#,
+        params![
+            nzo_id,
+            fidx as i64,
+            seg.number as i64,
+            seg.message_id,
+            seg.bytes as i64,
+        ],
+    )
+    .map_err(db_err)?;
+    Ok(())
+}
+
+pub(super) fn insert_nzb_files_and_segments(
+    tx: &Transaction<'_>,
+    nzo_id: &str,
+    nzb: &NzbDocument,
+) -> Result<()> {
+    for (fidx, file) in nzb.files.iter().enumerate() {
+        insert_job_file_row(tx, nzo_id, fidx, file)?;
+        for seg in &file.segments {
+            insert_job_segment_row(tx, nzo_id, fidx, seg)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn persist_job_file_order(
+    conn: &mut Connection,
+    nzo_id: &str,
+    order: &[usize],
+) -> Result<()> {
+    let tx = conn.transaction().map_err(db_err)?;
+    for (ord, &fidx) in order.iter().enumerate() {
+        tx.execute(
+            "UPDATE job_files SET file_order = ?3 WHERE nzo_id = ?1 AND file_index = ?2",
+            params![nzo_id, fidx as i64, ord as i64],
+        )
+        .map_err(db_err)?;
+    }
+    tx.commit().map_err(db_err)?;
+    Ok(())
+}
+
+pub(super) fn collect_par2_flag_updates(
+    conn: &Connection,
+    nzo_id: Option<&str>,
+) -> Result<Vec<(String, i64, i32, i32)>> {
+    let map_row = |r: &Row<'_>| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, i32>(3)? != 0,
+            r.get::<_, i32>(4)? != 0,
+        ))
+    };
+    let rows = match nzo_id {
+        Some(id) => query_rows(
+            conn,
+            "SELECT nzo_id, file_index, filename, is_par2, is_par2_recovery
+             FROM job_files WHERE nzo_id = ?1",
+            params![id],
+            map_row,
+        )?,
+        None => query_rows(
+            conn,
+            "SELECT nzo_id, file_index, filename, is_par2, is_par2_recovery
+             FROM job_files",
+            [],
+            map_row,
+        )?,
+    };
+    let mut updates = Vec::new();
+    for (row_nzo, fidx, fname, cur_par2, cur_rec) in rows {
+        let exp_par2 = crate::nzb::is_par2_filename(&fname);
+        let exp_rec = crate::nzb::is_par2_recovery_filename(&fname);
+        if exp_par2 != cur_par2 || exp_rec != cur_rec {
+            updates.push((row_nzo, fidx, exp_par2 as i32, exp_rec as i32));
+        }
+    }
+    Ok(updates)
+}
+
+pub(super) fn delete_clean_restart_rows(tx: &Transaction<'_>, nzo_id: &str) -> Result<()> {
+    tx.execute(
+        "DELETE FROM clean_restart_files WHERE nzo_id = ?1",
+        params![nzo_id],
+    )
+    .map_err(db_err)?;
+    tx.execute(
+        "DELETE FROM clean_restart_par2 WHERE nzo_id = ?1",
+        params![nzo_id],
+    )
+    .map_err(db_err)?;
+    Ok(())
+}
+
+pub(super) fn run_sqlite_backup(src: &Connection, dst: &mut Connection) -> Result<()> {
+    let backup = rusqlite::backup::Backup::new(src, dst).map_err(db_err)?;
+    backup
+        .run_to_completion(100, std::time::Duration::from_millis(5), None)
+        .map_err(db_err)?;
+    Ok(())
+}
+
+pub(super) fn resolve_safe_backup_dest(
+    db_path: &Path,
+    dest_path: &Path,
+) -> Result<(PathBuf, PathBuf)> {
+    if let Some(parent) = dest_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let parent = dest_path.parent().unwrap_or_else(|| Path::new("."));
+    let fname = dest_path
+        .file_name()
+        .ok_or_else(|| NzbError::Storage("Backup destination must include a file name".into()))?;
+    let canon_parent = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+    let resolved_dest = canon_parent.join(fname);
+
+    let canon_db = std::fs::canonicalize(db_path).unwrap_or_else(|_| db_path.to_path_buf());
+    let db_name = canon_db
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let wal_path = canon_db.with_file_name(format!("{db_name}-wal"));
+    let shm_path = canon_db.with_file_name(format!("{db_name}-shm"));
+    if resolved_dest == canon_db || resolved_dest == wal_path || resolved_dest == shm_path {
+        return Err(NzbError::Storage(
+            "Backup destination cannot overwrite the active state database".into(),
+        ));
+    }
+
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_name = format!(
+        ".{}.tmp.{}.{unique}",
+        fname.to_string_lossy(),
+        std::process::id()
+    );
+    let tmp_path = canon_parent.join(tmp_name);
+    {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        opts.open(&tmp_path)?;
+    }
+
+    Ok((resolved_dest, tmp_path))
+}
+
+pub(super) fn build_orphan_job_record(
+    orphan: &Path,
+    resolved: ResolvedOrphanMetadata,
+    parsed: &crate::nzb::NzbParseReport,
+    queue_order: i64,
+) -> JobRecord {
+    JobRecord {
+        nzo_id: format!("NZBrush_nzo_{}", uuid::Uuid::new_v4().simple()),
+        name: resolved.name,
+        source: JobSource {
+            kind: "orphan_recovery".into(),
+            origin: orphan.to_string_lossy().into_owned(),
+            original_filename: resolved.original_filename,
+        },
+        category: "*".into(),
+        priority: Priority::Normal,
+        pp_level: PostProcessLevel::Delete,
+        script: String::new(),
+        password: parsed.document.meta.password.clone(),
+        status: JobStatus::Paused,
+        paused: true,
+        fail_message: String::new(),
+        recovered_incomplete: parsed.recovered_incomplete,
+        recovered_files: parsed.recovered_files,
+        recovered_segments: parsed.recovered_segments,
+        warnings: parsed.warnings.clone(),
+        content_hash: parsed.document.content_hash.clone(),
+        failure_url: None,
+        work_dir: orphan.to_path_buf(),
+        final_dir: None,
+        queue_order,
+        created_at: Timestamp::now().as_second(),
+        completed_at: None,
+        bytes_total: parsed.document.total_declared_bytes(),
+        bytes_downloaded: 0,
+        post_date: parsed.document.oldest_post_date(),
+        retry_count: 0,
+        pre_check_done: false,
+        duplicate_of: None,
+        published: false,
+        stage_log: Vec::new(),
+    }
+}

@@ -1,5 +1,8 @@
 mod jobs;
 mod records;
+mod sql;
+
+use sql::{collect_par2_flag_updates, db_err};
 
 use crate::config::{PostProcessLevel, Priority};
 use crate::error::{NzbError, Result};
@@ -65,10 +68,6 @@ impl JobStatus {
             "Deleted" => Self::Deleted,
             _ => Self::Queued,
         }
-    }
-
-    pub fn is_terminal(self) -> bool {
-        matches!(self, Self::Completed | Self::Failed | Self::Deleted)
     }
 
     pub fn is_postproc(self) -> bool {
@@ -332,63 +331,7 @@ impl StateStore {
         conn: &Connection,
         nzo_id: Option<&str>,
     ) -> Result<usize> {
-        let mut updates: Vec<(String, i64, i32, i32)> = Vec::new();
-        if let Some(id) = nzo_id {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT nzo_id, file_index, filename, is_par2, is_par2_recovery
-                     FROM job_files WHERE nzo_id = ?1",
-                )
-                .map_err(|e| NzbError::Database(e.to_string()))?;
-            let rows = stmt
-                .query_map(params![id], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, i32>(3)? != 0,
-                        r.get::<_, i32>(4)? != 0,
-                    ))
-                })
-                .map_err(|e| NzbError::Database(e.to_string()))?;
-            for row in rows {
-                let (row_nzo, fidx, fname, cur_par2, cur_rec) =
-                    row.map_err(|e| NzbError::Database(e.to_string()))?;
-                let exp_par2 = crate::nzb::is_par2_filename(&fname);
-                let exp_rec = crate::nzb::is_par2_recovery_filename(&fname);
-                if exp_par2 != cur_par2 || exp_rec != cur_rec {
-                    updates.push((row_nzo, fidx, exp_par2 as i32, exp_rec as i32));
-                }
-            }
-        } else {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT nzo_id, file_index, filename, is_par2, is_par2_recovery
-                     FROM job_files",
-                )
-                .map_err(|e| NzbError::Database(e.to_string()))?;
-            let rows = stmt
-                .query_map([], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, i32>(3)? != 0,
-                        r.get::<_, i32>(4)? != 0,
-                    ))
-                })
-                .map_err(|e| NzbError::Database(e.to_string()))?;
-            for row in rows {
-                let (row_nzo, fidx, fname, cur_par2, cur_rec) =
-                    row.map_err(|e| NzbError::Database(e.to_string()))?;
-                let exp_par2 = crate::nzb::is_par2_filename(&fname);
-                let exp_rec = crate::nzb::is_par2_recovery_filename(&fname);
-                if exp_par2 != cur_par2 || exp_rec != cur_rec {
-                    updates.push((row_nzo, fidx, exp_par2 as i32, exp_rec as i32));
-                }
-            }
-        }
-
+        let updates = collect_par2_flag_updates(conn, nzo_id)?;
         let updated = updates.len();
         for (row_nzo, fidx, exp_par2, exp_rec) in updates {
             conn.execute(
@@ -396,7 +339,7 @@ impl StateStore {
                  WHERE nzo_id = ?3 AND file_index = ?4",
                 params![exp_par2, exp_rec, row_nzo, fidx],
             )
-            .map_err(|e| NzbError::Database(e.to_string()))?;
+            .map_err(db_err)?;
         }
         Ok(updated)
     }
@@ -623,54 +566,6 @@ pub struct QueueRepairReport {
     pub finalized_published_ids: Vec<String>,
     pub recovered_orphans: Vec<String>,
     pub unrecoverable_orphans: Vec<PathBuf>,
-}
-
-fn row_to_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<JobRecord> {
-    let source_s: String = r.get(2)?;
-    let source: JobSource = serde_json::from_str(&source_s).unwrap_or(JobSource {
-        kind: "unknown".into(),
-        origin: String::new(),
-        original_filename: None,
-    });
-    let warnings_s: String = r.get(14)?;
-    let warnings: Vec<String> = serde_json::from_str(&warnings_s).unwrap_or_default();
-    let stage_s: String = r.get(29)?;
-    let stage_log: Vec<StageLogEntry> = serde_json::from_str(&stage_s).unwrap_or_default();
-    let final_dir_s: Option<String> = r.get(18)?;
-    let status_s: String = r.get(8)?;
-
-    Ok(JobRecord {
-        nzo_id: r.get(0)?,
-        name: r.get(1)?,
-        source,
-        category: r.get(3)?,
-        priority: Priority::from_i32(r.get(4)?).unwrap_or(Priority::Normal),
-        pp_level: PostProcessLevel::from_i32(r.get(5)?).unwrap_or(PostProcessLevel::Delete),
-        script: r.get(6)?,
-        password: r.get(7)?,
-        status: JobStatus::parse(&status_s),
-        paused: r.get::<_, i32>(9)? != 0,
-        fail_message: r.get(10)?,
-        recovered_incomplete: r.get::<_, i32>(11)? != 0,
-        recovered_files: r.get::<_, i64>(12)? as usize,
-        recovered_segments: r.get::<_, i64>(13)? as usize,
-        warnings,
-        content_hash: r.get(15)?,
-        failure_url: r.get(16)?,
-        work_dir: PathBuf::from(r.get::<_, String>(17)?),
-        final_dir: final_dir_s.map(PathBuf::from),
-        queue_order: r.get(19)?,
-        created_at: r.get(20)?,
-        completed_at: r.get(21)?,
-        bytes_total: r.get::<_, i64>(22)? as u64,
-        bytes_downloaded: r.get::<_, i64>(23)? as u64,
-        post_date: r.get(24)?,
-        retry_count: r.get::<_, i64>(25)? as u32,
-        pre_check_done: r.get::<_, i32>(26)? != 0,
-        duplicate_of: r.get(27)?,
-        published: r.get::<_, i32>(28)? != 0,
-        stage_log,
-    })
 }
 
 #[cfg(test)]

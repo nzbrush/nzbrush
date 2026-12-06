@@ -1,7 +1,11 @@
+use super::sql::{
+    build_orphan_job_record, db_err, delete_clean_restart_rows, query_rows,
+    resolve_safe_backup_dest, row_to_clean_restart_file, row_to_history, row_to_rss_item,
+    row_to_script_log, row_to_server_stats, row_to_warning, run_sqlite_backup, HISTORY_SELECT_COLS,
+};
 use super::*;
 
 impl StateStore {
-
     pub fn upsert_history(&self, rec: &HistoryRecord) -> Result<()> {
         let conn = self.conn.lock();
         let stage_log_json = serde_json::to_string(&rec.stage_log).unwrap_or_else(|_| "[]".into());
@@ -40,7 +44,7 @@ impl StateStore {
                 rec.content_hash,
             ],
         )
-        .map_err(|e| NzbError::Database(e.to_string()))?;
+        .map_err(db_err)?;
         Ok(())
     }
 
@@ -52,47 +56,13 @@ impl StateStore {
         search: Option<&str>,
     ) -> Result<Vec<HistoryRecord>> {
         let conn = self.conn.lock();
-        let mut stmt = conn
-            .prepare(
-                "SELECT nzo_id, name, nzb_name, category, pp, script, status, fail_message,
-                        bytes, storage, path, completed, download_time, postproc_time,
-                        archived, stage_log_json, retry_count, password, failure_url, content_hash
-                 FROM history
-                 WHERE archived = ?1
-                 ORDER BY completed DESC",
-            )
-            .map_err(|e| NzbError::Database(e.to_string()))?;
-        let rows = stmt
-            .query_map(params![archived as i32], |r| {
-                let sl_s: String = r.get(15)?;
-                let stage_log: Vec<StageLogEntry> = serde_json::from_str(&sl_s).unwrap_or_default();
-                Ok(HistoryRecord {
-                    nzo_id: r.get(0)?,
-                    name: r.get(1)?,
-                    nzb_name: r.get(2)?,
-                    category: r.get(3)?,
-                    pp: r.get(4)?,
-                    script: r.get(5)?,
-                    status: r.get(6)?,
-                    fail_message: r.get(7)?,
-                    bytes: r.get::<_, i64>(8)? as u64,
-                    storage: r.get(9)?,
-                    path: r.get(10)?,
-                    completed: r.get(11)?,
-                    download_time: r.get::<_, i64>(12)? as u64,
-                    postproc_time: r.get::<_, i64>(13)? as u64,
-                    archived: r.get::<_, i32>(14)? != 0,
-                    stage_log,
-                    retry_count: r.get::<_, i64>(16)? as u32,
-                    password: r.get(17)?,
-                    failure_url: r.get(18)?,
-                    content_hash: r.get(19)?,
-                })
-            })
-            .map_err(|e| NzbError::Database(e.to_string()))?;
-        let mut out = Vec::new();
-        for r in rows {
-            let rec = r.map_err(|e| NzbError::Database(e.to_string()))?;
+        let sql = format!(
+            "SELECT {HISTORY_SELECT_COLS} FROM history WHERE archived = ?1 ORDER BY completed DESC"
+        );
+        let rows = query_rows(&conn, &sql, params![archived as i32], row_to_history)?;
+        let search_lower = search.filter(|q| !q.is_empty()).map(str::to_ascii_lowercase);
+        let mut out = Vec::with_capacity(rows.len());
+        for rec in rows {
             if failed_only && rec.status != "Failed" {
                 continue;
             }
@@ -101,8 +71,8 @@ impl StateStore {
                     continue;
                 }
             }
-            if let Some(q) = search {
-                if !q.is_empty() && !rec.name.to_ascii_lowercase().contains(&q.to_ascii_lowercase()) {
+            if let Some(ref q) = search_lower {
+                if !rec.name.to_ascii_lowercase().contains(q) {
                     continue;
                 }
             }
@@ -112,12 +82,11 @@ impl StateStore {
     }
 
     pub fn get_history_item(&self, nzo_id: &str) -> Result<Option<HistoryRecord>> {
-        let all = self.list_history(false, false, None, None)?;
-        if let Some(found) = all.into_iter().find(|h| h.nzo_id == nzo_id) {
-            return Ok(Some(found));
-        }
-        let arch = self.list_history(true, false, None, None)?;
-        Ok(arch.into_iter().find(|h| h.nzo_id == nzo_id))
+        let conn = self.conn.lock();
+        let sql = format!("SELECT {HISTORY_SELECT_COLS} FROM history WHERE nzo_id = ?1");
+        conn.query_row(&sql, params![nzo_id], row_to_history)
+            .optional()
+            .map_err(db_err)
     }
 
     pub fn archive_history_item(&self, nzo_id: &str, archived: bool) -> Result<bool> {
@@ -127,7 +96,7 @@ impl StateStore {
                 "UPDATE history SET archived = ?2 WHERE nzo_id = ?1",
                 params![nzo_id, archived as i32],
             )
-            .map_err(|e| NzbError::Database(e.to_string()))?;
+            .map_err(db_err)?;
         Ok(n > 0)
     }
 
@@ -135,7 +104,7 @@ impl StateStore {
         let conn = self.conn.lock();
         let n = conn
             .execute("DELETE FROM history WHERE nzo_id = ?1", params![nzo_id])
-            .map_err(|e| NzbError::Database(e.to_string()))?;
+            .map_err(db_err)?;
         Ok(n > 0)
     }
 
@@ -143,7 +112,7 @@ impl StateStore {
         let conn = self.conn.lock();
         let n = conn
             .execute("DELETE FROM history WHERE archived = 0", [])
-            .map_err(|e| NzbError::Database(e.to_string()))?;
+            .map_err(db_err)?;
         Ok(n)
     }
 
@@ -162,37 +131,19 @@ impl StateStore {
                 rec.finished_at,
             ],
         )
-        .map_err(|e| NzbError::Database(e.to_string()))?;
+        .map_err(db_err)?;
         Ok(())
     }
 
     pub fn get_script_logs(&self, nzo_id: &str) -> Result<Vec<ScriptLogRecord>> {
         let conn = self.conn.lock();
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, nzo_id, script_name, stage, exit_code, output, started_at, finished_at
-                 FROM script_logs WHERE nzo_id = ?1 ORDER BY id ASC",
-            )
-            .map_err(|e| NzbError::Database(e.to_string()))?;
-        let rows = stmt
-            .query_map(params![nzo_id], |r| {
-                Ok(ScriptLogRecord {
-                    id: r.get(0)?,
-                    nzo_id: r.get(1)?,
-                    script_name: r.get(2)?,
-                    stage: r.get(3)?,
-                    exit_code: r.get(4)?,
-                    output: r.get(5)?,
-                    started_at: r.get(6)?,
-                    finished_at: r.get(7)?,
-                })
-            })
-            .map_err(|e| NzbError::Database(e.to_string()))?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r.map_err(|e| NzbError::Database(e.to_string()))?);
-        }
-        Ok(out)
+        query_rows(
+            &conn,
+            "SELECT id, nzo_id, script_name, stage, exit_code, output, started_at, finished_at
+             FROM script_logs WHERE nzo_id = ?1 ORDER BY id ASC",
+            params![nzo_id],
+            row_to_script_log,
+        )
     }
 
     pub fn get_last_script_line(&self, nzo_id: &str) -> Result<String> {
@@ -218,7 +169,7 @@ impl StateStore {
             "INSERT INTO app_warnings (kind, text, created_at) VALUES (?1, ?2, ?3)",
             params![kind, text, now],
         )
-        .map_err(|e| NzbError::Database(e.to_string()))?;
+        .map_err(db_err)?;
         // Keep bounded history of the most recent 200 warnings.
         let _ = conn.execute(
             "DELETE FROM app_warnings WHERE id NOT IN (SELECT id FROM app_warnings ORDER BY id DESC LIMIT 200)",
@@ -229,29 +180,18 @@ impl StateStore {
 
     pub fn list_warnings(&self) -> Result<Vec<WarningEntry>> {
         let conn = self.conn.lock();
-        let mut stmt = conn
-            .prepare("SELECT kind, text, created_at FROM app_warnings ORDER BY id DESC LIMIT 200")
-            .map_err(|e| NzbError::Database(e.to_string()))?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok(WarningEntry {
-                    r#type: r.get(0)?,
-                    text: r.get(1)?,
-                    time: r.get(2)?,
-                })
-            })
-            .map_err(|e| NzbError::Database(e.to_string()))?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r.map_err(|e| NzbError::Database(e.to_string()))?);
-        }
-        Ok(out)
+        query_rows(
+            &conn,
+            "SELECT kind, text, created_at FROM app_warnings ORDER BY id DESC LIMIT 200",
+            [],
+            row_to_warning,
+        )
     }
 
     pub fn clear_warnings(&self) -> Result<()> {
         let conn = self.conn.lock();
         conn.execute("DELETE FROM app_warnings", [])
-            .map_err(|e| NzbError::Database(e.to_string()))?;
+            .map_err(db_err)?;
         Ok(())
     }
 
@@ -276,39 +216,20 @@ impl StateStore {
                 stats.last_error,
             ],
         )
-        .map_err(|e| NzbError::Database(e.to_string()))?;
+        .map_err(db_err)?;
         Ok(())
     }
 
     pub fn list_server_stats(&self) -> Result<Vec<ServerStatsRecord>> {
         let conn = self.conn.lock();
-        let mut stmt = conn
-            .prepare(
-                "SELECT server_name, bytes_total, bytes_day, bytes_week, bytes_month,
-                        articles_tried, articles_success, articles_failed, last_error
-                 FROM server_stats",
-            )
-            .map_err(|e| NzbError::Database(e.to_string()))?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok(ServerStatsRecord {
-                    server_name: r.get(0)?,
-                    bytes_total: r.get::<_, i64>(1)? as u64,
-                    bytes_day: r.get::<_, i64>(2)? as u64,
-                    bytes_week: r.get::<_, i64>(3)? as u64,
-                    bytes_month: r.get::<_, i64>(4)? as u64,
-                    articles_tried: r.get::<_, i64>(5)? as u64,
-                    articles_success: r.get::<_, i64>(6)? as u64,
-                    articles_failed: r.get::<_, i64>(7)? as u64,
-                    last_error: r.get(8)?,
-                })
-            })
-            .map_err(|e| NzbError::Database(e.to_string()))?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r.map_err(|e| NzbError::Database(e.to_string()))?);
-        }
-        Ok(out)
+        query_rows(
+            &conn,
+            "SELECT server_name, bytes_total, bytes_day, bytes_week, bytes_month,
+                    articles_tried, articles_success, articles_failed, last_error
+             FROM server_stats",
+            [],
+            row_to_server_stats,
+        )
     }
 
     pub fn upsert_rss_item(&self, item: &RssItemRecord) -> Result<()> {
@@ -331,49 +252,30 @@ impl StateStore {
                 item.nzo_id,
             ],
         )
-        .map_err(|e| NzbError::Database(e.to_string()))?;
+        .map_err(db_err)?;
         Ok(())
     }
 
     pub fn list_rss_items(&self, feed_name: &str) -> Result<Vec<RssItemRecord>> {
         let conn = self.conn.lock();
-        let mut stmt = conn
-            .prepare(
-                "SELECT feed_name, guid, title, url, pub_date, size_bytes, category, status, nzo_id
-                 FROM rss_items WHERE feed_name = ?1 ORDER BY pub_date DESC",
-            )
-            .map_err(|e| NzbError::Database(e.to_string()))?;
-        let rows = stmt
-            .query_map(params![feed_name], |r| {
-                Ok(RssItemRecord {
-                    feed_name: r.get(0)?,
-                    guid: r.get(1)?,
-                    title: r.get(2)?,
-                    url: r.get(3)?,
-                    pub_date: r.get(4)?,
-                    size_bytes: r.get::<_, i64>(5)? as u64,
-                    category: r.get(6)?,
-                    status: r.get(7)?,
-                    nzo_id: r.get(8)?,
-                })
-            })
-            .map_err(|e| NzbError::Database(e.to_string()))?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r.map_err(|e| NzbError::Database(e.to_string()))?);
-        }
-        Ok(out)
+        query_rows(
+            &conn,
+            "SELECT feed_name, guid, title, url, pub_date, size_bytes, category, status, nzo_id
+             FROM rss_items WHERE feed_name = ?1 ORDER BY pub_date DESC",
+            params![feed_name],
+            row_to_rss_item,
+        )
     }
 
     pub fn clear_rss_items(&self, feed_name: &str) -> Result<()> {
         let conn = self.conn.lock();
         conn.execute("DELETE FROM rss_items WHERE feed_name = ?1", params![feed_name])
-            .map_err(|e| NzbError::Database(e.to_string()))?;
+            .map_err(db_err)?;
         Ok(())
     }
 
     /// Detect orphaned job directories in `download_dir` not tracked in active jobs.
-    pub fn find_orphan_dirs(&self, download_dir: &Path) -> Result<Vec<PathBuf>> {
+    fn find_orphan_dirs(&self, download_dir: &Path) -> Result<Vec<PathBuf>> {
         if !download_dir.exists() {
             return Ok(Vec::new());
         }
@@ -595,44 +497,8 @@ impl StateStore {
                     if let Ok(parsed) = crate::nzb::parse_nzb(&bytes, true) {
                         let resolved =
                             self.resolve_orphan_metadata(&orphan, &nzb_path, &parsed.document)?;
-                        let nzo_id = format!("NZBrush_nzo_{}", uuid::Uuid::new_v4().simple());
                         let order = self.next_queue_order()?;
-                        let rec = JobRecord {
-                            nzo_id,
-                            name: resolved.name,
-                            source: JobSource {
-                                kind: "orphan_recovery".into(),
-                                origin: orphan.to_string_lossy().into_owned(),
-                                original_filename: resolved.original_filename,
-                            },
-                            category: "*".into(),
-                            priority: Priority::Normal,
-                            pp_level: PostProcessLevel::Delete,
-                            script: String::new(),
-                            password: parsed.document.meta.password.clone(),
-                            status: JobStatus::Paused,
-                            paused: true,
-                            fail_message: String::new(),
-                            recovered_incomplete: parsed.recovered_incomplete,
-                            recovered_files: parsed.recovered_files,
-                            recovered_segments: parsed.recovered_segments,
-                            warnings: parsed.warnings,
-                            content_hash: parsed.document.content_hash.clone(),
-                            failure_url: None,
-                            work_dir: orphan.clone(),
-                            final_dir: None,
-                            queue_order: order,
-                            created_at: Timestamp::now().as_second(),
-                            completed_at: None,
-                            bytes_total: parsed.document.total_declared_bytes(),
-                            bytes_downloaded: 0,
-                            post_date: parsed.document.oldest_post_date(),
-                            retry_count: 0,
-                            pre_check_done: false,
-                            duplicate_of: None,
-                            published: false,
-                            stage_log: Vec::new(),
-                        };
+                        let rec = build_orphan_job_record(&orphan, resolved, &parsed, order);
                         self.insert_job(&rec, &parsed.document)?;
                         report.recovered_orphans.push(rec.nzo_id);
                     }
@@ -648,60 +514,12 @@ impl StateStore {
     /// Create a consistent SQLite backup file atomically with owner-only (`0600`) permissions.
     /// Refuses overwriting the active database or its WAL/SHM sidecar files.
     pub fn backup_to(&self, dest_path: &Path) -> Result<()> {
-        if let Some(parent) = dest_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let parent = dest_path.parent().unwrap_or_else(|| Path::new("."));
-        let fname = dest_path
-            .file_name()
-            .ok_or_else(|| NzbError::Storage("Backup destination must include a file name".into()))?;
-        let canon_parent = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
-        let resolved_dest = canon_parent.join(fname);
-
-        let canon_db = std::fs::canonicalize(&self.db_path).unwrap_or_else(|_| self.db_path.clone());
-        let db_name = canon_db
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let wal_path = canon_db.with_file_name(format!("{db_name}-wal"));
-        let shm_path = canon_db.with_file_name(format!("{db_name}-shm"));
-        if resolved_dest == canon_db || resolved_dest == wal_path || resolved_dest == shm_path {
-            return Err(NzbError::Storage(
-                "Backup destination cannot overwrite the active state database".into(),
-            ));
-        }
-
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let tmp_name = format!(
-            ".{}.tmp.{}.{unique}",
-            fname.to_string_lossy(),
-            std::process::id()
-        );
-        let tmp_path = canon_parent.join(tmp_name);
-        {
-            let mut opts = std::fs::OpenOptions::new();
-            opts.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            opts.open(&tmp_path)?;
-        }
+        let (resolved_dest, tmp_path) = resolve_safe_backup_dest(&self.db_path, dest_path)?;
 
         let backup_res = (|| -> Result<()> {
             let conn = self.conn.lock();
-            let mut dst = Connection::open(&tmp_path)
-                .map_err(|e| NzbError::Database(e.to_string()))?;
-            let backup = rusqlite::backup::Backup::new(&conn, &mut dst)
-                .map_err(|e| NzbError::Database(e.to_string()))?;
-            backup
-                .run_to_completion(100, std::time::Duration::from_millis(5), None)
-                .map_err(|e| NzbError::Database(e.to_string()))?;
-            Ok(())
+            let mut dst = Connection::open(&tmp_path).map_err(db_err)?;
+            run_sqlite_backup(&conn, &mut dst)
         })();
         if let Err(e) = backup_res {
             let _ = std::fs::remove_file(&tmp_path);
@@ -723,16 +541,8 @@ impl StateStore {
             )));
         }
         let mut conn = self.conn.lock();
-        // Open backup and copy tables atomically via sqlite backup API
-        let src = Connection::open(backup_path).map_err(|e| NzbError::Database(e.to_string()))?;
-        {
-            let backup = rusqlite::backup::Backup::new(&src, &mut conn)
-                .map_err(|e| NzbError::Database(e.to_string()))?;
-            backup
-                .run_to_completion(100, std::time::Duration::from_millis(5), None)
-                .map_err(|e| NzbError::Database(e.to_string()))?;
-        }
-        Ok(())
+        let src = Connection::open(backup_path).map_err(db_err)?;
+        run_sqlite_backup(&src, &mut conn)
     }
 
     /// Persist clean-shutdown file checkpoints and streaming PAR2 snapshot for a job atomically.
@@ -743,19 +553,8 @@ impl StateStore {
         par2_snapshot_json: Option<&str>,
     ) -> Result<()> {
         let mut conn = self.conn.lock();
-        let tx = conn
-            .transaction()
-            .map_err(|e| NzbError::Database(e.to_string()))?;
-        tx.execute(
-            "DELETE FROM clean_restart_files WHERE nzo_id = ?1",
-            params![nzo_id],
-        )
-        .map_err(|e| NzbError::Database(e.to_string()))?;
-        tx.execute(
-            "DELETE FROM clean_restart_par2 WHERE nzo_id = ?1",
-            params![nzo_id],
-        )
-        .map_err(|e| NzbError::Database(e.to_string()))?;
+        let tx = conn.transaction().map_err(db_err)?;
+        delete_clean_restart_rows(&tx, nzo_id)?;
 
         if !files.is_empty() {
             let mut stmt = tx
@@ -766,7 +565,7 @@ impl StateStore {
                         verified_segment_count, total_size, declared_crc32, ranges_json
                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                 )
-                .map_err(|e| NzbError::Database(e.to_string()))?;
+                .map_err(db_err)?;
             for rec in files {
                 let ranges_json = serde_json::to_string(&rec.ranges)
                     .map_err(|e| NzbError::Database(e.to_string()))?;
@@ -787,7 +586,7 @@ impl StateStore {
                     rec.declared_crc32.map(|v| v as i64),
                     ranges_json,
                 ])
-                .map_err(|e| NzbError::Database(e.to_string()))?;
+                .map_err(db_err)?;
             }
         }
 
@@ -796,10 +595,10 @@ impl StateStore {
                 "INSERT INTO clean_restart_par2 (nzo_id, snapshot_json) VALUES (?1, ?2)",
                 params![nzo_id, snap_json],
             )
-            .map_err(|e| NzbError::Database(e.to_string()))?;
+            .map_err(db_err)?;
         }
 
-        tx.commit().map_err(|e| NzbError::Database(e.to_string()))?;
+        tx.commit().map_err(db_err)?;
         Ok(())
     }
 
@@ -808,49 +607,22 @@ impl StateStore {
     pub fn take_clean_restart_state(
         &self,
         nzo_id: &str,
-    ) -> Result<(
-        std::collections::HashMap<usize, CleanRestartFileRecord>,
-        Option<String>,
-    )> {
+    ) -> Result<(HashMap<usize, CleanRestartFileRecord>, Option<String>)> {
         let mut conn = self.conn.lock();
-        let mut files = std::collections::HashMap::new();
-        {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT file_index, filename, completed, file_len,
-                            mtime_sec, mtime_nsec, ctime_sec, ctime_nsec, dev, ino,
-                            verified_segment_count, total_size, declared_crc32, ranges_json
-                     FROM clean_restart_files WHERE nzo_id = ?1",
-                )
-                .map_err(|e| NzbError::Database(e.to_string()))?;
-            let rows = stmt
-                .query_map(params![nzo_id], |r| {
-                    let ranges_s: String = r.get(13)?;
-                    let ranges: Vec<(u64, u64)> =
-                        serde_json::from_str(&ranges_s).unwrap_or_default();
-                    Ok(CleanRestartFileRecord {
-                        file_index: r.get::<_, i64>(0)? as usize,
-                        filename: r.get(1)?,
-                        completed: r.get::<_, i32>(2)? != 0,
-                        file_len: r.get::<_, i64>(3)? as u64,
-                        mtime_sec: r.get(4)?,
-                        mtime_nsec: r.get::<_, Option<i64>>(5)?.map(|v| v as u32),
-                        ctime_sec: r.get(6)?,
-                        ctime_nsec: r.get::<_, Option<i64>>(7)?.map(|v| v as u32),
-                        dev: r.get(8)?,
-                        ino: r.get(9)?,
-                        verified_segment_count: r.get::<_, i64>(10)? as usize,
-                        total_size: r.get::<_, Option<i64>>(11)?.map(|v| v as u64),
-                        declared_crc32: r.get::<_, Option<i64>>(12)?.map(|v| v as u32),
-                        ranges,
-                    })
-                })
-                .map_err(|e| NzbError::Database(e.to_string()))?;
-            for row in rows {
-                let rec = row.map_err(|e| NzbError::Database(e.to_string()))?;
-                files.insert(rec.file_index, rec);
-            }
-        }
+        let file_rows = query_rows(
+            &conn,
+            "SELECT file_index, filename, completed, file_len,
+                    mtime_sec, mtime_nsec, ctime_sec, ctime_nsec, dev, ino,
+                    verified_segment_count, total_size, declared_crc32, ranges_json
+             FROM clean_restart_files WHERE nzo_id = ?1",
+            params![nzo_id],
+            row_to_clean_restart_file,
+        )?;
+        let files: HashMap<usize, CleanRestartFileRecord> = file_rows
+            .into_iter()
+            .map(|rec| (rec.file_index, rec))
+            .collect();
+
         let snapshot_json: Option<String> = conn
             .query_row(
                 "SELECT snapshot_json FROM clean_restart_par2 WHERE nzo_id = ?1",
@@ -858,26 +630,15 @@ impl StateStore {
                 |r| r.get(0),
             )
             .optional()
-            .map_err(|e| NzbError::Database(e.to_string()))?;
+            .map_err(db_err)?;
 
         if files.is_empty() && snapshot_json.is_none() {
             return Ok((files, None));
         }
 
-        let tx = conn
-            .transaction()
-            .map_err(|e| NzbError::Database(e.to_string()))?;
-        tx.execute(
-            "DELETE FROM clean_restart_files WHERE nzo_id = ?1",
-            params![nzo_id],
-        )
-        .map_err(|e| NzbError::Database(e.to_string()))?;
-        tx.execute(
-            "DELETE FROM clean_restart_par2 WHERE nzo_id = ?1",
-            params![nzo_id],
-        )
-        .map_err(|e| NzbError::Database(e.to_string()))?;
-        tx.commit().map_err(|e| NzbError::Database(e.to_string()))?;
+        let tx = conn.transaction().map_err(db_err)?;
+        delete_clean_restart_rows(&tx, nzo_id)?;
+        tx.commit().map_err(db_err)?;
 
         Ok((files, snapshot_json))
     }
@@ -893,24 +654,13 @@ impl StateStore {
                 params![nzo_id],
                 |r| r.get(0),
             )
-            .map_err(|e| NzbError::Database(e.to_string()))?;
+            .map_err(db_err)?;
         if has_any == 0 {
             return Ok(());
         }
-        let tx = conn
-            .transaction()
-            .map_err(|e| NzbError::Database(e.to_string()))?;
-        tx.execute(
-            "DELETE FROM clean_restart_files WHERE nzo_id = ?1",
-            params![nzo_id],
-        )
-        .map_err(|e| NzbError::Database(e.to_string()))?;
-        tx.execute(
-            "DELETE FROM clean_restart_par2 WHERE nzo_id = ?1",
-            params![nzo_id],
-        )
-        .map_err(|e| NzbError::Database(e.to_string()))?;
-        tx.commit().map_err(|e| NzbError::Database(e.to_string()))?;
+        let tx = conn.transaction().map_err(db_err)?;
+        delete_clean_restart_rows(&tx, nzo_id)?;
+        tx.commit().map_err(db_err)?;
         Ok(())
     }
 
@@ -928,7 +678,7 @@ impl StateStore {
                 |r| r.get::<_, String>(0),
             )
             .optional()
-            .map_err(|e| NzbError::Database(e.to_string()))?
+            .map_err(db_err)?
         {
             return Ok(Some(id));
         }
@@ -939,11 +689,10 @@ impl StateStore {
                 |r| r.get::<_, String>(0),
             )
             .optional()
-            .map_err(|e| NzbError::Database(e.to_string()))?
+            .map_err(db_err)?
         {
             return Ok(Some(id));
         }
         Ok(None)
     }
 }
-
