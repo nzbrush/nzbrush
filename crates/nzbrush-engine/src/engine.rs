@@ -2289,19 +2289,28 @@ impl NzbEngine {
                 })
             }
             "add" => {
-                let mut found_nzb = None;
-                for sub in std::fs::read_dir(&target)?.flatten() {
-                    let sp = sub.path();
-                    if sp.is_file()
-                        && sp
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .is_some_and(|e| e.eq_ignore_ascii_case("nzb"))
-                    {
-                        found_nzb = Some(sp);
-                        break;
-                    }
-                }
+                let mut nzb_candidates: Vec<PathBuf> = std::fs::read_dir(&target)?
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|sp| {
+                        sp.is_file()
+                            && sp
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .is_some_and(|e| e.eq_ignore_ascii_case("nzb"))
+                    })
+                    .collect();
+                nzb_candidates.sort();
+                // Deterministically prefer a user-named `.nzb` over internal `__nzbrush_job.nzb`.
+                let found_nzb = nzb_candidates
+                    .iter()
+                    .find(|p| {
+                        p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| !nzbrush_core::nzb::is_internal_saved_nzb_filename(n))
+                    })
+                    .cloned()
+                    .or_else(|| nzb_candidates.into_iter().next());
                 let Some(nzb_path) = found_nzb else {
                     return Ok(OrphanActionResult {
                         folder: cleaned.to_string(),
@@ -2316,14 +2325,30 @@ impl NzbEngine {
                     .file_name()
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_else(|| format!("{cleaned}.nzb"));
+                let (resolved_name, resolved_orig_filename) =
+                    match parse_nzb(&bytes, cfg.allow_incomplete_nzb) {
+                        Ok(report) => {
+                            let resolved = self.store.resolve_orphan_metadata(
+                                &target,
+                                &nzb_path,
+                                &report.document,
+                            )?;
+                            (resolved.name, resolved.original_filename)
+                        }
+                        Err(_) => (cleaned.to_string(), Some(fname.clone())),
+                    };
+                let entry_name = resolved_orig_filename
+                    .as_deref()
+                    .unwrap_or(&fname)
+                    .to_string();
                 let opts = AddJobOptions {
-                    name: Some(cleaned.to_string()),
+                    name: Some(resolved_name),
                     source_kind: "orphan".into(),
                     source_origin: nzb_path.to_string_lossy().into_owned(),
-                    original_filename: Some(fname.clone()),
+                    original_filename: resolved_orig_filename,
                     ..Default::default()
                 };
-                let outcome = self.add_nzb_bytes(&fname, &bytes, opts).await?;
+                let outcome = self.add_nzb_bytes(&entry_name, &bytes, opts).await?;
                 if outcome.accepted {
                     let first_id = outcome.nzo_ids.first().cloned();
                     self.record_log(

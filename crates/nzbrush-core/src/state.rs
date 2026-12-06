@@ -2189,18 +2189,168 @@ impl StateStore {
             return Ok(Vec::new());
         }
         let active: Vec<JobRecord> = self.list_active_jobs()?;
-        let active_dirs: std::collections::HashSet<PathBuf> =
-            active.into_iter().map(|j| j.work_dir).collect();
+        let mut active_dirs: std::collections::HashSet<PathBuf> =
+            std::collections::HashSet::with_capacity(active.len() * 2);
+        for j in active {
+            if let Ok(canon) = std::fs::canonicalize(&j.work_dir) {
+                active_dirs.insert(canon);
+            }
+            active_dirs.insert(j.work_dir);
+        }
 
         let mut orphans = Vec::new();
         for entry in std::fs::read_dir(download_dir)? {
             let entry = entry?;
             let path = entry.path();
-            if path.is_dir() && !active_dirs.contains(&path) {
+            if !path.is_dir() {
+                continue;
+            }
+            let fname = entry.file_name().to_string_lossy().into_owned();
+            if fname.starts_with('.') || fname.starts_with("_UNPACK_") {
+                continue;
+            }
+            let is_active = active_dirs.contains(&path)
+                || std::fs::canonicalize(&path)
+                    .map(|c| active_dirs.contains(&c))
+                    .unwrap_or(false);
+            if !is_active {
                 orphans.push(path);
             }
         }
+        orphans.sort();
         Ok(orphans)
+    }
+
+    /// Resolve a safe display name and original `.nzb` filename for an orphan directory.
+    ///
+    /// Resolution order:
+    /// 1. If the directory basename matches a prior `jobs` or `history` record (`nzo_id`) AND
+    ///    the parsed NZB `content_hash` matches that record, restore that record's display name
+    ///    (preserving user renames) and original `.nzb` filename. Never matches unrelated rows
+    ///    solely by `content_hash`.
+    /// 2. Otherwise (true orphan or ID/hash mismatch), fall back safely to:
+    ///    a) trusted `<meta type="title">` when unambiguous (`!title_conflict`),
+    ///    b) non-internal `.nzb` filename stem inside the orphan directory,
+    ///    c) unanimous bracketed release name across multiple `<file subject="...">` entries,
+    ///    d) safe sanitized folder basename, or `"orphan_job"`.
+    pub fn resolve_orphan_metadata(
+        &self,
+        orphan_dir: &Path,
+        nzb_path: &Path,
+        parsed: &NzbDocument,
+    ) -> Result<ResolvedOrphanMetadata> {
+        let folder_name = orphan_dir
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let nzb_basename = nzb_path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+
+        // Tier 1: Exact ID lookup in `jobs` / `history` cross-checked against NZB `content_hash`.
+        if !folder_name.is_empty() && !parsed.content_hash.is_empty() {
+            if let Some(old_job) = self.get_job(&folder_name)? {
+                if !old_job.content_hash.is_empty() && old_job.content_hash == parsed.content_hash {
+                    if let Some(restored_name) =
+                        crate::nzb::sanitize_safe_job_name(&old_job.name)
+                            .filter(|n| !crate::nzb::is_internal_job_id(n))
+                    {
+                        let mut orig_nzb = old_job
+                            .source
+                            .original_filename
+                            .as_deref()
+                            .and_then(crate::nzb::sanitize_safe_job_name)
+                            .filter(|f| !crate::nzb::is_internal_saved_nzb_filename(f));
+                        if orig_nzb.is_none() {
+                            if let Some(old_hist) = self.get_history_item(&folder_name)? {
+                                if old_hist.content_hash == parsed.content_hash {
+                                    orig_nzb = crate::nzb::sanitize_safe_job_name(&old_hist.nzb_name)
+                                        .filter(|f| !crate::nzb::is_internal_saved_nzb_filename(f));
+                                }
+                            }
+                        }
+                        let original_filename =
+                            orig_nzb.or_else(|| Some(format!("{restored_name}.nzb")));
+                        return Ok(ResolvedOrphanMetadata {
+                            name: restored_name,
+                            original_filename,
+                            matched_previous_nzo_id: Some(old_job.nzo_id),
+                        });
+                    }
+                }
+            } else if let Some(old_hist) = self.get_history_item(&folder_name)? {
+                if !old_hist.content_hash.is_empty() && old_hist.content_hash == parsed.content_hash
+                {
+                    if let Some(restored_name) =
+                        crate::nzb::sanitize_safe_job_name(&old_hist.name)
+                            .filter(|n| !crate::nzb::is_internal_job_id(n))
+                    {
+                        let orig_nzb = crate::nzb::sanitize_safe_job_name(&old_hist.nzb_name)
+                            .filter(|f| !crate::nzb::is_internal_saved_nzb_filename(f));
+                        let original_filename =
+                            orig_nzb.or_else(|| Some(format!("{restored_name}.nzb")));
+                        return Ok(ResolvedOrphanMetadata {
+                            name: restored_name,
+                            original_filename,
+                            matched_previous_nzo_id: Some(old_hist.nzo_id),
+                        });
+                    }
+                }
+            }
+        }
+
+        // Tier 2: Safe orphan fallbacks (never matching unrelated records solely by content_hash).
+        let explicit_nzb_file = crate::nzb::sanitize_safe_job_name(&nzb_basename)
+            .filter(|f| !crate::nzb::is_internal_saved_nzb_filename(f));
+        let explicit_nzb_stem = explicit_nzb_file.as_deref().and_then(|f| {
+            let stem = f
+                .strip_suffix(".nzb")
+                .or_else(|| f.strip_suffix(".NZB"))
+                .unwrap_or(f);
+            crate::nzb::is_trusted_orphan_title(stem)
+        });
+        let trusted_meta_title = if !parsed.meta.title_conflict {
+            parsed
+                .meta
+                .title
+                .as_deref()
+                .and_then(crate::nzb::is_trusted_orphan_title)
+        } else {
+            None
+        };
+        let consistent_subject_name =
+            crate::nzb::extract_consistent_subject_release_name(&parsed.files);
+        let safe_folder_name = crate::nzb::sanitize_safe_job_name(&folder_name);
+
+        let (name, derived_meaningful_name) = if let Some(title) = trusted_meta_title {
+            (title, true)
+        } else if let Some(stem) = explicit_nzb_stem {
+            (stem, true)
+        } else if let Some(subj_release) = consistent_subject_name {
+            (subj_release, true)
+        } else if let Some(folder) = safe_folder_name {
+            let meaningful = !crate::nzb::is_internal_job_id(&folder);
+            (folder, meaningful)
+        } else {
+            ("orphan_job".to_string(), false)
+        };
+
+        let original_filename = if let Some(real_nzb) = explicit_nzb_file {
+            Some(real_nzb)
+        } else if derived_meaningful_name {
+            Some(format!("{name}.nzb"))
+        } else if !nzb_basename.is_empty() {
+            Some(nzb_basename)
+        } else {
+            Some("__nzbrush_job.nzb".to_string())
+        };
+
+        Ok(ResolvedOrphanMetadata {
+            name,
+            original_filename,
+            matched_previous_nzo_id: None,
+        })
     }
 
     /// Perform Queue Repair: reset interrupted jobs to Queued/Paused, reconcile disk, recover orphans.
@@ -2247,26 +2397,24 @@ impl StateStore {
             }
         }
 
-        // Check orphan dirs containing a saved `job.nzb` for recovery
+        // Check orphan dirs containing a saved `__nzbrush_job.nzb` for recovery
         let orphans = self.find_orphan_dirs(download_dir)?;
         for orphan in orphans {
             let nzb_path = orphan.join("__nzbrush_job.nzb");
             if nzb_path.exists() {
                 if let Ok(bytes) = std::fs::read(&nzb_path) {
                     if let Ok(parsed) = crate::nzb::parse_nzb(&bytes, true) {
-                        let name = orphan
-                            .file_name()
-                            .map(|s| s.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| "orphan_job".to_string());
+                        let resolved =
+                            self.resolve_orphan_metadata(&orphan, &nzb_path, &parsed.document)?;
                         let nzo_id = format!("NZBrush_nzo_{}", uuid::Uuid::new_v4().simple());
                         let order = self.next_queue_order()?;
                         let rec = JobRecord {
                             nzo_id,
-                            name,
+                            name: resolved.name,
                             source: JobSource {
                                 kind: "orphan_recovery".into(),
                                 origin: orphan.to_string_lossy().into_owned(),
-                                original_filename: Some("__nzbrush_job.nzb".into()),
+                                original_filename: resolved.original_filename,
                             },
                             category: "*".into(),
                             priority: Priority::Normal,
@@ -2608,6 +2756,13 @@ impl StateStore {
         }
         Ok(None)
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedOrphanMetadata {
+    pub name: String,
+    pub original_filename: Option<String>,
+    pub matched_previous_nzo_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

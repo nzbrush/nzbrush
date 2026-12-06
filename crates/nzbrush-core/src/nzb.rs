@@ -14,6 +14,9 @@ use std::sync::OnceLock;
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NzbMeta {
     pub title: Option<String>,
+    /// True when `<head>` contained multiple `<meta type="title">` tags with conflicting values.
+    #[serde(default)]
+    pub title_conflict: bool,
     pub password: Option<String>,
     pub category: Option<String>,
     pub tags: Vec<String>,
@@ -587,7 +590,17 @@ pub fn parse_nzb(raw: &[u8], allow_incomplete: bool) -> Result<NzbParseReport> {
                         if let Some(mt) = in_meta_type.take() {
                             let val = text_buf.trim().to_string();
                             match mt.to_ascii_lowercase().as_str() {
-                                "title" => meta.title = Some(val),
+                                "title" => {
+                                    if !val.is_empty() {
+                                        if let Some(ref existing) = meta.title {
+                                            if existing != &val {
+                                                meta.title_conflict = true;
+                                            }
+                                        } else {
+                                            meta.title = Some(val);
+                                        }
+                                    }
+                                }
                                 "password" => meta.password = Some(val),
                                 "category" => meta.category = Some(val),
                                 "tag" => meta.tags.push(val),
@@ -798,6 +811,199 @@ pub fn sanitize_filename(name: &str) -> String {
     } else {
         trimmed.to_string()
     }
+}
+
+/// Returns `true` if `name` looks like an internal NZBrush job identifier (`NZBrush_nzo_<id>`).
+pub fn is_internal_job_id(name: &str) -> bool {
+    let trimmed = name.trim();
+    let Some(rest) = trimmed.strip_prefix("NZBrush_nzo_") else {
+        return false;
+    };
+    !rest.is_empty()
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Returns `true` if `filename` is an internal NZBrush saved NZB name rather than a user-supplied
+/// `.nzb` filename (e.g. `__nzbrush_job.nzb` or `NZBrush_nzo_<id>.nzb`).
+pub fn is_internal_saved_nzb_filename(filename: &str) -> bool {
+    let trimmed = filename.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "__nzbrush_job.nzb" {
+        return true;
+    }
+    if let Some(stem) = trimmed
+        .strip_suffix(".nzb")
+        .or_else(|| trimmed.strip_suffix(".NZB"))
+    {
+        if is_internal_job_id(stem) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Validate that a candidate display/release name is a safe single path component (cannot escape
+/// `complete_dir` via separators, NULs, control characters, or dot-only segments).
+pub fn sanitize_safe_job_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.chars().all(|c| c == '.')
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return None;
+    }
+    let safe_path = sanitize_filename(trimmed);
+    if safe_path.is_empty() || (safe_path == "unnamed.bin" && trimmed != "unnamed.bin") {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+/// Validate a candidate title/release name for orphan recovery fallback: must be safe, non-empty,
+/// not an internal job ID, and not a generic placeholder.
+pub fn is_trusted_orphan_title(raw: &str) -> Option<String> {
+    let stripped = strip_braced_password(raw);
+    let safe = sanitize_safe_job_name(&stripped)?;
+    if is_internal_job_id(&safe) {
+        return None;
+    }
+    let lower = safe.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "__nzbrush_job" | "__nzbrush_job.nzb" | "unnamed_job" | "orphan_job" | "unnamed.bin"
+    ) {
+        return None;
+    }
+    Some(safe)
+}
+
+fn is_subject_counter_bracket(tok: &str) -> bool {
+    let t = tok.trim();
+    if t.is_empty() {
+        return true;
+    }
+    if t.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if let Some((a, b)) = t.split_once('/') {
+        let a = a.trim();
+        let b = b.trim();
+        if !a.is_empty()
+            && !b.is_empty()
+            && a.bytes().all(|c| c.is_ascii_digit())
+            && b.bytes().all(|c| c.is_ascii_digit())
+        {
+            return true;
+        }
+    }
+    if let Some((a, b)) = t.split_once('-') {
+        let a = a.trim();
+        let b = b.trim();
+        if !a.is_empty()
+            && !b.is_empty()
+            && a.bytes().all(|c| c.is_ascii_digit())
+            && b.bytes().all(|c| c.is_ascii_digit())
+        {
+            return true;
+        }
+    }
+    let lower = t.to_ascii_lowercase();
+    if let Some((a, b)) = lower.split_once(" of ") {
+        let a = a.trim();
+        let b = b.trim();
+        if !a.is_empty()
+            && !b.is_empty()
+            && a.bytes().all(|c| c.is_ascii_digit())
+            && b.bytes().all(|c| c.is_ascii_digit())
+        {
+            return true;
+        }
+    }
+    if let Some(rest) = lower
+        .strip_prefix("part ")
+        .or_else(|| lower.strip_prefix("file "))
+    {
+        let r = rest.trim();
+        if !r.is_empty() && r.bytes().all(|c| c.is_ascii_digit()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn subject_prefix_before_filename(subject: &str) -> &str {
+    // Prefer slicing strictly before the quoted filename `"..."` so brackets inside a filename
+    // (e.g. `"Episode [1080p].mp4"`) are never mistaken for the post's release-name header.
+    if let Some(first_quote) = subject.find('"') {
+        if subject[first_quote + 1..].contains('"') {
+            return &subject[..first_quote];
+        }
+    }
+    subject.split("yEnc").next().unwrap_or(subject)
+}
+
+fn extract_bracketed_release_tokens(subject: &str) -> Option<Vec<String>> {
+    let prefix = subject_prefix_before_filename(subject);
+    let mut tokens = Vec::new();
+    let mut rest = prefix;
+    while let Some(open) = rest.find('[') {
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find(']') else {
+            break;
+        };
+        let raw_tok = after_open[..close].trim();
+        rest = &after_open[close + 1..];
+        if raw_tok.is_empty() || is_subject_counter_bracket(raw_tok) {
+            continue;
+        }
+        // Reject nested brackets or unsafe/path-escaping tokens immediately.
+        if raw_tok.contains('[') {
+            return None;
+        }
+        let trusted = is_trusted_orphan_title(raw_tok)?;
+        if trusted.len() < 3 {
+            continue;
+        }
+        tokens.push(trusted);
+    }
+    if tokens.is_empty() {
+        None
+    } else {
+        Some(tokens)
+    }
+}
+
+/// Extract a unanimous bracketed release name across multiple NZB `<file subject="...">` entries.
+///
+/// Requires at least two files and unanimous agreement on the non-counter bracketed header
+/// token list across every file in the NZB, rejecting conflicting subjects or unsafe path tokens.
+pub fn extract_consistent_subject_release_name(files: &[NzbFile]) -> Option<String> {
+    if files.len() < 2 {
+        return None;
+    }
+    let baseline = extract_bracketed_release_tokens(&files[0].subject)?;
+    for file in &files[1..] {
+        let current = extract_bracketed_release_tokens(&file.subject)?;
+        if current != baseline {
+            return None;
+        }
+    }
+    // When multiple unanimous bracketed tags appear (e.g. `[SiteTag] [Actual.Release.2026.1080p]`),
+    // prefer the most specific (longest) token.
+    baseline
+        .into_iter()
+        .max_by_key(|s| s.len())
+        .filter(|s| s.len() >= 3)
 }
 
 /// Maximum allowed decompressed byte size for an NZB container entry (128 MiB).
@@ -1478,5 +1684,108 @@ mod tests {
         assert!(mk("set.vol31-63.par2").is_par2_recovery_volume());
         assert!(mk("set.vol31+32.par2").is_par2_recovery_volume());
         assert!(!mk("set.vol31-31.par2").is_par2_recovery_volume());
+    }
+
+    #[test]
+    fn test_orphan_release_name_and_title_conflict_helpers() {
+        assert!(is_internal_job_id("NZBrush_nzo_0123456789abcdefaccc16e2"));
+        assert!(!is_internal_job_id("My.Release.2026.1080p"));
+        assert!(is_internal_saved_nzb_filename("__nzbrush_job.nzb"));
+        assert!(is_internal_saved_nzb_filename("NZBrush_nzo_accc16e2.nzb"));
+        assert!(!is_internal_saved_nzb_filename("My.Release.2026.nzb"));
+
+        // Safe vs unsafe titles
+        assert_eq!(
+            is_trusted_orphan_title("My.Release.2026.1080p"),
+            Some("My.Release.2026.1080p".to_string())
+        );
+        for bad in [
+            "",
+            "   ",
+            ".",
+            "..",
+            "...",
+            "../escape",
+            "../../etc/passwd",
+            "nested/subdir",
+            r"win\path",
+            "bad\0null",
+            "bad\nline",
+            "NZBrush_nzo_accc16e2",
+            "__nzbrush_job",
+        ] {
+            assert!(
+                is_trusted_orphan_title(bad).is_none(),
+                "expected None for untrusted title '{bad:?}'"
+            );
+        }
+
+        let mk_file = |subj: &str| NzbFile {
+            poster: "p".into(),
+            date: 1_700_000_000,
+            subject: subj.into(),
+            filename: "part.rar".into(),
+            groups: vec!["alt.binaries.test".into()],
+            segments: vec![NzbSegment {
+                number: 1,
+                bytes: 1024,
+                message_id: "m1@example".into(),
+            }],
+        };
+
+        // Consistent bracketed release name across 54 files with [01/54] counters
+        let many: Vec<NzbFile> = (1..=54)
+            .map(|i| {
+                mk_file(&format!(
+                    "[Sample.Release.2026.1080p.WEB-DL] - [{i:02}/54] - \"sample.part{i:02}.rar\" yEnc (1/20)"
+                ))
+            })
+            .collect();
+        assert_eq!(
+            extract_consistent_subject_release_name(&many),
+            Some("Sample.Release.2026.1080p.WEB-DL".to_string())
+        );
+
+        // Single file does not qualify as multi-subject consensus
+        assert_eq!(extract_consistent_subject_release_name(&many[..1]), None);
+
+        // Conflicting bracketed subjects must return None
+        let conflicting = vec![
+            mk_file("[Release.Alpha.2026] - [1/2] - \"a.rar\" yEnc (1/1)"),
+            mk_file("[Release.Beta.2026] - [2/2] - \"b.rar\" yEnc (1/1)"),
+        ];
+        assert_eq!(extract_consistent_subject_release_name(&conflicting), None);
+
+        // Shared site tag + conflicting release names must also return None
+        let partial_conflict = vec![
+            mk_file("[PRiVATE] [Release.Alpha] - [1/2] - \"a.rar\" yEnc (1/1)"),
+            mk_file("[PRiVATE] [Release.Beta] - [2/2] - \"b.rar\" yEnc (1/1)"),
+        ];
+        assert_eq!(
+            extract_consistent_subject_release_name(&partial_conflict),
+            None
+        );
+
+        // Path traversal inside bracketed subjects must be rejected
+        let traversal = vec![
+            mk_file("[../../escape] - [1/2] - \"a.rar\" yEnc (1/1)"),
+            mk_file("[../../escape] - [2/2] - \"b.rar\" yEnc (1/1)"),
+        ];
+        assert_eq!(extract_consistent_subject_release_name(&traversal), None);
+
+        // Conflicting <meta type="title"> tags set title_conflict=true
+        let conflict_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+  <head>
+    <meta type="title">Release.One</meta>
+    <meta type="title">Release.Two</meta>
+  </head>
+  <file poster="p" date="1700000000" subject="&quot;a.bin&quot; yEnc (1/1)">
+    <groups><group>alt.binaries.test</group></groups>
+    <segments><segment bytes="10" number="1">m1@test</segment></segments>
+  </file>
+</nzb>"#;
+        let parsed = parse_nzb(conflict_xml, true).unwrap();
+        assert!(parsed.document.meta.title_conflict);
     }
 }
