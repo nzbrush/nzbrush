@@ -177,7 +177,7 @@ async fn offline_download_out_of_order_chunking_dot_unstuff_and_corrupt_checks()
             .unwrap();
         engine.run_until_idle().await.unwrap();
 
-        let hist = engine.store.get_history_item(&add.nzo_ids[0]).unwrap().unwrap();
+        let hist = engine.get_history_item(&add.nzo_ids[0]).unwrap().unwrap();
         assert_eq!(hist.status, "Failed");
         assert!(!dir.path().join("complete/three-part-v1/payload.bin").exists());
         srv.shutdown();
@@ -388,7 +388,7 @@ async fn multi_server_priority_required_optional_quota_and_tls() {
             .await
             .unwrap();
         eng_bad.run_until_idle().await.unwrap();
-        let h_bad = eng_bad.store.get_history_item(&add_bad.nzo_ids[0]).unwrap().unwrap();
+        let h_bad = eng_bad.get_history_item(&add_bad.nzo_ids[0]).unwrap().unwrap();
         assert_eq!(h_bad.status, "Failed", "Untrusted TLS cert must fail verification");
 
         // Second: trusted custom CA + correct credentials -> succeeds!
@@ -452,7 +452,7 @@ async fn nzb_tolerance_containers_watch_url_failure_and_missing_only_retry() {
         .add_nzb_bytes("trunc.nzb", truncated.as_bytes(), AddJobOptions::default())
         .await
         .unwrap();
-    let tjob = engine.store.get_job(&trunc_add.nzo_ids[0]).unwrap().unwrap();
+    let tjob = engine.get_job(&trunc_add.nzo_ids[0]).unwrap().unwrap();
     assert_eq!(tjob.status, JobStatus::Paused);
     assert!(tjob.recovered_incomplete);
     assert_eq!(tjob.recovered_segments, 3);
@@ -535,7 +535,7 @@ async fn nzb_tolerance_containers_watch_url_failure_and_missing_only_retry() {
     assert_eq!(st_nntp.requests_for("part2@nzbrush.invalid"), 0);
     assert_eq!(st_nntp.requests_for("part3@nzbrush.invalid"), 1);
     assert_eq!(
-        engine.store.get_history_item(&nzo_id).unwrap().unwrap().status,
+        engine.get_history_item(&nzo_id).unwrap().unwrap().status,
         "Failed"
     );
 
@@ -621,7 +621,7 @@ async fn crash_recovery_disk_full_and_cross_fs_publish() {
     let nzo_id = add.nzo_ids[0].clone();
     engine1.run_until_idle().await.unwrap();
 
-    let paused_job = engine1.store.get_job(&nzo_id).unwrap().unwrap();
+    let paused_job = engine1.get_job(&nzo_id).unwrap().unwrap();
     assert_eq!(paused_job.status, JobStatus::Paused);
     assert!(paused_job.fail_message.to_ascii_lowercase().contains("disk full"));
 
@@ -634,7 +634,7 @@ async fn crash_recovery_disk_full_and_cross_fs_publish() {
     // 2. Inject complete-disk-full at publish boundary -> job pauses without losing downloaded temp files!
     engine2.faults.disk_full_complete.store(true, std::sync::atomic::Ordering::SeqCst);
     engine2.run_until_idle().await.unwrap();
-    let paused_pub = engine2.store.get_job(&nzo_id).unwrap().unwrap();
+    let paused_pub = engine2.get_job(&nzo_id).unwrap().unwrap();
     assert_eq!(paused_pub.status, JobStatus::Paused);
     assert!(!dir.path().join("complete/three-part-v1/payload.bin").exists());
 

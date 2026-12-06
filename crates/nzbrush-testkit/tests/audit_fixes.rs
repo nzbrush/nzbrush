@@ -251,14 +251,14 @@ async fn test_queue_migration_nested_admin_nzb_gz_and_empty_job_guard() {
     engine.run_until_idle().await.unwrap();
 
     // Verify all 7 files of the 2 migrated jobs completed with exact SHA-256 hashes
-    let h1 = engine.store.get_history_item("leg_nzo_1").unwrap().unwrap();
+    let h1 = engine.get_history_item("leg_nzo_1").unwrap().unwrap();
     assert_eq!(h1.status, "Completed");
     for (fname, expected) in &files1 {
         let actual = std::fs::read(Path::new(&h1.storage).join(fname)).unwrap();
         assert_eq!(sha256_hex(&actual), sha256_hex(expected));
     }
 
-    let h2 = engine.store.get_history_item("leg_nzo_2").unwrap().unwrap();
+    let h2 = engine.get_history_item("leg_nzo_2").unwrap().unwrap();
     assert_eq!(h2.status, "Completed");
     for (fname, expected) in &files2 {
         let actual = std::fs::read(Path::new(&h2.storage).join(fname)).unwrap();
@@ -266,7 +266,7 @@ async fn test_queue_migration_nested_admin_nzb_gz_and_empty_job_guard() {
     }
 
     // Hollow 0-file job must FAIL, never falsely complete!
-    let h_hollow = engine.store.get_history_item("hollow_0").unwrap().unwrap();
+    let h_hollow = engine.get_history_item("hollow_0").unwrap().unwrap();
     assert_eq!(h_hollow.status, "Failed");
 
     nntp.shutdown();
@@ -352,7 +352,7 @@ async fn test_corrupt_crc_primary_provider_fails_over_to_backup() {
     let nzo_id = &add.nzo_ids[0];
     engine.run_until_idle().await.unwrap();
 
-    let hist = engine.store.get_history_item(nzo_id).unwrap().unwrap();
+    let hist = engine.get_history_item(nzo_id).unwrap().unwrap();
     assert_eq!(hist.status, "Completed", "Backup provider must repair bad CRC segment");
     let final_path = if Path::new(&hist.storage).is_file() {
         std::path::PathBuf::from(&hist.storage)
@@ -479,7 +479,7 @@ async fn test_global_pause_stops_mid_download_after_inflight_article() {
 
     let mut completed = false;
     for _ in 0..150 {
-        if let Some(h) = engine.store.get_history_item(&nzo_id).unwrap() {
+        if let Some(h) = engine.get_history_item(&nzo_id).unwrap() {
             if h.status == "Completed" {
                 for (fname, expected) in &files {
                     let actual = std::fs::read(Path::new(&h.storage).join(fname)).unwrap();
@@ -723,8 +723,9 @@ async fn test_runtime_config_persists_across_restart() {
     cfg.api_key = "k_persist".into();
     cfg.save_toml(&cfg_path).unwrap();
 
-    let engine = NzbEngine::new(Config::load_toml(&cfg_path).unwrap()).unwrap();
-    engine.set_config_path(cfg_path.clone());
+    let engine =
+        NzbEngine::with_config_path(Config::load_toml(&cfg_path).unwrap(), cfg_path.clone())
+            .unwrap();
     let (addr, srv_h) = spawn_http_server(engine.clone(), "127.0.0.1:0").await.unwrap();
     let base = format!("http://{addr}/api");
     let client = reqwest::Client::new();
@@ -791,8 +792,8 @@ async fn test_runtime_config_persists_across_restart() {
         "Restarted engine must enforce 100% of persisted bandwidth_max_bps"
     );
     assert!(restarted
-        .pool
-        .all_stats()
+        
+        .server_stats()
         .iter()
         .any(|s| s.server_name == "newprov"));
 }
@@ -874,7 +875,7 @@ async fn test_queue_switch_by_id_move_nzf_bulk_get_files_and_rolling_stats() {
     assert_eq!(sw_json["result"]["position"], 0);
     assert_eq!(sw_json["result"]["priority"], 0);
 
-    let active = engine.store.list_active_jobs().unwrap();
+    let active = engine.list_active_jobs().unwrap();
     assert_eq!(active[0].nzo_id, id2);
     assert_eq!(active[1].nzo_id, id1);
 

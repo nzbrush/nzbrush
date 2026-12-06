@@ -159,8 +159,8 @@ async fn main() -> Result<()> {
             let cfg = load_or_default_config(cli.config.as_deref(), &cli.data_dir)?;
             let engine = NzbEngine::new(cfg.clone())?;
             let diag = engine.diagnostics();
-            let active = engine.store.list_active_jobs()?;
-            let hist = engine.store.list_history(false, false, None, None)?;
+            let active = engine.list_active_jobs()?;
+            let hist = engine.list_history(false, false, None, None)?;
             let out = serde_json::json!({
                 "version": env!("CARGO_PKG_VERSION"),
                 "api_version": nzbrush_api::handlers::API_VERSION,
@@ -169,7 +169,7 @@ async fn main() -> Result<()> {
                 "active_jobs": active.len(),
                 "history_count": hist.len(),
                 "diagnostics": diag,
-                "servers": engine.pool.all_stats(),
+                "servers": engine.server_stats(),
             });
             println!("{}", serde_json::to_string_pretty(&out)?);
             Ok(())
@@ -195,8 +195,7 @@ async fn main() -> Result<()> {
                 } else {
                     format!("{raw_host}:{}", cfg.port)
                 };
-                let engine = NzbEngine::new(cfg.clone())?;
-                engine.set_config_path(config_path.clone());
+                let engine = NzbEngine::with_config_path(cfg.clone(), config_path.clone())?;
                 let _ = engine.queue_repair();
 
                 let (local_addr, server_handle) =
@@ -245,7 +244,7 @@ async fn main() -> Result<()> {
 
                 bg_loops.abort_all();
                 server_handle.abort();
-                engine.pool.disconnect_idle().await;
+                engine.disconnect_idle_connections().await;
 
                 if !should_restart {
                     break;

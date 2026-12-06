@@ -154,7 +154,7 @@ async fn test_orphan_recovery_from_failed_job_restores_renamed_title_and_publish
         .unwrap());
 
     engine.run_until_idle().await.unwrap();
-    let failed_job = engine.store.get_job(&old_nzo_id).unwrap().unwrap();
+    let failed_job = engine.get_job(&old_nzo_id).unwrap().unwrap();
     assert_eq!(failed_job.status, JobStatus::Failed);
     assert!(failed_job.work_dir.join("__nzbrush_job.nzb").exists());
 
@@ -167,7 +167,7 @@ async fn test_orphan_recovery_from_failed_job_restores_renamed_title_and_publish
         let manual = engine.handle_orphan(&old_nzo_id, "add").await.unwrap();
         assert!(manual.ok, "handle_orphan add failed: {:?}", manual);
         let manual_id = manual.nzo_id.unwrap();
-        let manual_job = engine.store.get_job(&manual_id).unwrap().unwrap();
+        let manual_job = engine.get_job(&manual_id).unwrap().unwrap();
         assert_eq!(manual_job.name, renamed_title);
         assert_eq!(
             manual_job.source.original_filename.as_deref(),
@@ -184,7 +184,7 @@ async fn test_orphan_recovery_from_failed_job_restores_renamed_title_and_publish
     let recovered_id = report.recovered_orphans[0].clone();
     assert_ne!(recovered_id, old_nzo_id);
 
-    let rec_job = engine.store.get_job(&recovered_id).unwrap().unwrap();
+    let rec_job = engine.get_job(&recovered_id).unwrap().unwrap();
     assert_eq!(rec_job.status, JobStatus::Paused);
     assert!(rec_job.paused);
     assert_eq!(rec_job.source.kind, "orphan_recovery");
@@ -212,7 +212,7 @@ async fn test_orphan_recovery_from_failed_job_restores_renamed_title_and_publish
     assert!(engine.resume_job(&recovered_id).unwrap());
     engine.run_until_idle().await.unwrap();
 
-    let done = engine.store.get_job(&recovered_id).unwrap().unwrap();
+    let done = engine.get_job(&recovered_id).unwrap().unwrap();
     assert_eq!(done.status, JobStatus::Completed);
     assert_eq!(done.name, renamed_title);
     let final_dir = done.final_dir.clone().expect("final_dir must be set");
@@ -231,7 +231,7 @@ async fn test_orphan_recovery_from_failed_job_restores_renamed_title_and_publish
 
     // 5. Verify SQLite history and Web UI/API history show the restored name, original nzb_name,
     //    and real publish directory.
-    let hist_db = engine.store.get_history_item(&recovered_id).unwrap().unwrap();
+    let hist_db = engine.get_history_item(&recovered_id).unwrap().unwrap();
     assert_eq!(hist_db.name, renamed_title);
     assert_eq!(hist_db.nzb_name, "Ocean.Documentary.2026.2160p.WEB-DL.nzb");
     assert!(hist_db.path.ends_with(renamed_title));
@@ -304,10 +304,10 @@ async fn test_orphan_recovery_without_prior_record_uses_consistent_subjects_not_
         .unwrap();
     let unrelated_id = unrelated.nzo_ids[0].clone();
     // Mark unrelated job failed & remove its work_dir so only our true orphan folder exists
-    let mut uj = engine.store.get_job(&unrelated_id).unwrap().unwrap();
+    let mut uj = engine.get_job(&unrelated_id).unwrap().unwrap();
     let _ = std::fs::remove_dir_all(&uj.work_dir);
     uj.status = JobStatus::Failed;
-    engine.store.update_job(&uj).unwrap();
+    engine.update_job_record(&uj).unwrap();
 
     // Create an orphan folder with an internal ID absent from the DB
     let orphan_id = "NZBrush_nzo_0000000000000000accc16e2";
@@ -319,7 +319,7 @@ async fn test_orphan_recovery_without_prior_record_uses_consistent_subjects_not_
     let manual = engine.handle_orphan(orphan_id, "add").await.unwrap();
     assert!(manual.ok, "manual orphan add failed: {:?}", manual);
     let manual_id = manual.nzo_id.unwrap();
-    let manual_job = engine.store.get_job(&manual_id).unwrap().unwrap();
+    let manual_job = engine.get_job(&manual_id).unwrap().unwrap();
     assert_eq!(manual_job.name, release_name);
     assert_ne!(manual_job.name, "Unrelated Same Hash Job");
     assert_eq!(
@@ -332,7 +332,7 @@ async fn test_orphan_recovery_without_prior_record_uses_consistent_subjects_not_
     let rep = engine.queue_repair().unwrap();
     assert_eq!(rep.recovered_orphans.len(), 1);
     let rec_job = engine
-        .store
+        
         .get_job(&rep.recovered_orphans[0])
         .unwrap()
         .unwrap();
@@ -382,9 +382,9 @@ async fn test_orphan_recovery_rejects_id_hash_mismatch_title_conflicts_and_path_
         .await
         .unwrap();
     let mismatched_id = add_old.nzo_ids[0].clone();
-    let mut old_job = engine.store.get_job(&mismatched_id).unwrap().unwrap();
+    let mut old_job = engine.get_job(&mismatched_id).unwrap().unwrap();
     old_job.status = JobStatus::Failed;
-    engine.store.update_job(&old_job).unwrap();
+    engine.update_job_record(&old_job).unwrap();
 
     // Overwrite __nzbrush_job.nzb inside old_job.work_dir with a DIFFERENT NZB (different hash)
     // that has conflicting `<meta type="title">` tags AND conflicting bracketed subjects!
@@ -412,7 +412,7 @@ async fn test_orphan_recovery_rejects_id_hash_mismatch_title_conflicts_and_path_
     let rep_a = engine.queue_repair().unwrap();
     assert_eq!(rep_a.recovered_orphans.len(), 1);
     let rec_a = engine
-        .store
+        
         .get_job(&rep_a.recovered_orphans[0])
         .unwrap()
         .unwrap();
@@ -454,7 +454,7 @@ async fn test_orphan_recovery_rejects_id_hash_mismatch_title_conflicts_and_path_
     let rep_b = engine.queue_repair().unwrap();
     assert_eq!(rep_b.recovered_orphans.len(), 1);
     let esc_job_id = rep_b.recovered_orphans[0].clone();
-    let esc_job = engine.store.get_job(&esc_job_id).unwrap().unwrap();
+    let esc_job = engine.get_job(&esc_job_id).unwrap().unwrap();
     assert!(!esc_job.name.contains(".."));
     assert!(!esc_job.name.contains('/'));
     assert!(!esc_job.name.contains('\\'));
@@ -463,7 +463,7 @@ async fn test_orphan_recovery_rejects_id_hash_mismatch_title_conflicts_and_path_
     // Resume and publish to confirm final_dir stays strictly within complete_dir
     assert!(engine.resume_job(&esc_job_id).unwrap());
     engine.run_until_idle().await.unwrap();
-    let esc_done = engine.store.get_job(&esc_job_id).unwrap().unwrap();
+    let esc_done = engine.get_job(&esc_job_id).unwrap().unwrap();
     assert_eq!(esc_done.status, JobStatus::Completed);
     let complete_dir = std::fs::canonicalize(&engine.config_snapshot().complete_dir).unwrap();
     let final_dir = std::fs::canonicalize(esc_done.final_dir.unwrap()).unwrap();
@@ -519,7 +519,7 @@ async fn test_orphan_recovery_repeated_queue_repair_and_restart_are_idempotent()
             rep2.recovered_orphans.is_empty(),
             "repeated queue_repair must not duplicate already-recovered orphan"
         );
-        assert_eq!(eng1.store.list_active_jobs().unwrap().len(), 1);
+        assert_eq!(eng1.list_active_jobs().unwrap().len(), 1);
         rec_id
     };
 
@@ -530,7 +530,7 @@ async fn test_orphan_recovery_repeated_queue_repair_and_restart_are_idempotent()
         rep3.recovered_orphans.is_empty(),
         "restart queue_repair must not duplicate already-recovered orphan"
     );
-    let active = eng2.store.list_active_jobs().unwrap();
+    let active = eng2.list_active_jobs().unwrap();
     assert_eq!(active.len(), 1);
     assert_eq!(active[0].nzo_id, recovered_id);
     assert_eq!(active[0].name, release_name);
@@ -619,7 +619,7 @@ async fn test_orphan_ui_add_succeeds_after_compressed_nzb_uploads() {
 
         // Fail initial attempt so work_dir becomes an orphan containing plain XML __nzbrush_job.nzb
         engine.run_until_idle().await.unwrap();
-        let failed = engine.store.get_job(&old_id).unwrap().unwrap();
+        let failed = engine.get_job(&old_id).unwrap().unwrap();
         assert_eq!(failed.status, JobStatus::Failed);
 
         // UI manual add MUST succeed on plain XML bytes even though original upload was compressed
@@ -630,14 +630,14 @@ async fn test_orphan_ui_add_succeeds_after_compressed_nzb_uploads() {
             manual
         );
         let new_id = manual.nzo_id.unwrap();
-        let new_job = engine.store.get_job(&new_id).unwrap().unwrap();
+        let new_job = engine.get_job(&new_id).unwrap().unwrap();
         assert_eq!(new_job.name, failed.name);
         assert_ne!(new_job.name, old_id);
 
         // Populate articles and verify the re-added job completes cleanly
         nntp_state.insert_articles(articles.clone());
         engine.run_until_idle().await.unwrap();
-        let done = engine.store.get_job(&new_id).unwrap().unwrap();
+        let done = engine.get_job(&new_id).unwrap().unwrap();
         assert_eq!(done.status, JobStatus::Completed);
         nntp.shutdown();
     }
@@ -687,7 +687,7 @@ async fn test_overlong_title_publishes_cleanly_on_orphan_recovery_and_normal_add
     assert!(engine.resume_job(&orphan_job_id).unwrap());
     engine.run_until_idle().await.unwrap();
 
-    let done1 = engine.store.get_job(&orphan_job_id).unwrap().unwrap();
+    let done1 = engine.get_job(&orphan_job_id).unwrap().unwrap();
     assert_eq!(done1.status, JobStatus::Completed);
     let dir1 = done1.final_dir.unwrap();
     assert!(dir1.file_name().unwrap().len() <= 255);
@@ -712,7 +712,7 @@ async fn test_overlong_title_publishes_cleanly_on_orphan_recovery_and_normal_add
     let id2 = add2.nzo_ids[0].clone();
     engine.run_until_idle().await.unwrap();
 
-    let done2 = engine.store.get_job(&id2).unwrap().unwrap();
+    let done2 = engine.get_job(&id2).unwrap().unwrap();
     assert_eq!(done2.status, JobStatus::Completed);
     let dir2 = done2.final_dir.unwrap();
     assert!(dir2.file_name().unwrap().len() <= 255);
@@ -812,7 +812,7 @@ async fn test_long_multivolume_and_over255_filenames_preserve_uniqueness_without
         .await
         .unwrap();
     let id_a = add_a.nzo_ids[0].clone();
-    let db_files_a = engine.store.get_job_files(&id_a).unwrap();
+    let db_files_a = engine.get_job_files(&id_a).unwrap();
     let unique_a: std::collections::HashSet<&str> =
         db_files_a.iter().map(|f| f.filename.as_str()).collect();
     assert_eq!(unique_a.len(), 5, "all 5 long multi-volume filenames must be unique");
@@ -836,7 +836,7 @@ async fn test_long_multivolume_and_over255_filenames_preserve_uniqueness_without
         .await
         .unwrap();
     let id_b = add_b.nzo_ids[0].clone();
-    let db_files_b = engine.store.get_job_files(&id_b).unwrap();
+    let db_files_b = engine.get_job_files(&id_b).unwrap();
     let unique_b: std::collections::HashSet<&str> =
         db_files_b.iter().map(|f| f.filename.as_str()).collect();
     assert_eq!(unique_b.len(), 3, "all 3 overlong sibling filenames must be unique");
@@ -846,14 +846,14 @@ async fn test_long_multivolume_and_over255_filenames_preserve_uniqueness_without
 
     engine.run_until_idle().await.unwrap();
 
-    let done_a = engine.store.get_job(&id_a).unwrap().unwrap();
+    let done_a = engine.get_job(&id_a).unwrap().unwrap();
     assert_eq!(done_a.status, JobStatus::Completed);
     let dir_a = done_a.final_dir.unwrap();
     assert_eq!(std::fs::read(dir_a.join(&rar1_name)).unwrap(), rar1_data);
     assert_eq!(std::fs::read(dir_a.join(&rar2_name)).unwrap(), rar2_data);
     assert_eq!(std::fs::read(dir_a.join(&rar3_name)).unwrap(), rar3_data);
 
-    let done_b = engine.store.get_job(&id_b).unwrap().unwrap();
+    let done_b = engine.get_job(&id_b).unwrap().unwrap();
     assert_eq!(done_b.status, JobStatus::Completed);
     let dir_b = done_b.final_dir.unwrap();
     let published_mkvs: Vec<std::path::PathBuf> = std::fs::read_dir(&dir_b)

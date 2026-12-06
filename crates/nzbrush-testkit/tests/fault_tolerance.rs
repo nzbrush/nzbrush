@@ -1324,7 +1324,7 @@ async fn test_multiset_on_demand_recovery_fetch_end_to_end() {
         engine.run_until_idle().await.unwrap();
 
         let h = engine
-            .store
+            
             .get_history_item(&add.nzo_ids[0])
             .unwrap()
             .unwrap();
@@ -1397,7 +1397,7 @@ async fn test_multiset_on_demand_recovery_fetch_end_to_end() {
         engine.run_until_idle().await.unwrap();
 
         let h = engine
-            .store
+            
             .get_history_item(&add.nzo_ids[0])
             .unwrap()
             .unwrap();

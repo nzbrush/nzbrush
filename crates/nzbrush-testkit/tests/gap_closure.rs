@@ -120,7 +120,7 @@ async fn test_rar5_compressed_crypto_and_direct_unpack() {
         .unwrap();
     let nzo_id = out.nzo_ids[0].clone();
     engine.run_until_idle().await.unwrap();
-    let paused_job = engine.store.get_job(&nzo_id).unwrap().unwrap();
+    let paused_job = engine.get_job(&nzo_id).unwrap().unwrap();
     assert_eq!(paused_job.status, JobStatus::Paused);
 
     // Update password to the real one & resume -> must unpack exact SHA-256 payloads!
@@ -129,7 +129,7 @@ async fn test_rar5_compressed_crypto_and_direct_unpack() {
         .unwrap();
     engine.resume_job(&nzo_id).unwrap();
     engine.run_until_idle().await.unwrap();
-    let done_job = engine.store.get_job(&nzo_id).unwrap().unwrap();
+    let done_job = engine.get_job(&nzo_id).unwrap().unwrap();
     assert_eq!(done_job.status, JobStatus::Completed);
     let final_dir = done_job.final_dir.unwrap();
     assert_eq!(
@@ -191,7 +191,7 @@ async fn test_rar5_compressed_crypto_and_direct_unpack() {
         .unwrap();
     let du_id = du_out.nzo_ids[0].clone();
     eng_du.run_until_idle().await.unwrap();
-    let du_done = eng_du.store.get_job(&du_id).unwrap().unwrap();
+    let du_done = eng_du.get_job(&du_id).unwrap().unwrap();
     assert_eq!(du_done.status, JobStatus::Completed);
     assert!(
         du_done.stage_log.iter().any(|s| {
@@ -259,7 +259,7 @@ async fn test_rar5_compressed_crypto_and_direct_unpack() {
         .await
         .unwrap();
     eng_du.run_until_idle().await.unwrap();
-    let r4_done = eng_du.store.get_job(&r4_out.nzo_ids[0]).unwrap().unwrap();
+    let r4_done = eng_du.get_job(&r4_out.nzo_ids[0]).unwrap().unwrap();
     assert_eq!(r4_done.status, JobStatus::Completed);
     assert_eq!(
         sha256_hex(&std::fs::read(r4_done.final_dir.unwrap().join("doc.txt")).unwrap()),
@@ -731,14 +731,14 @@ async fn test_concurrency_zero_reread_expiry_and_tls_levels() {
     for _ in 0..100 {
         tokio::time::sleep(Duration::from_millis(25)).await;
         if marker_started.exists() && !marker_finished.exists() {
-            if let Some(j2_rec) = engine.store.get_job(&j2).unwrap() {
+            if let Some(j2_rec) = engine.get_job(&j2).unwrap() {
                 if j2_rec.status == JobStatus::Verifying || j2_rec.status == JobStatus::Completed {
                     job2_downloaded_while_job1_in_pp = true;
                 }
             }
         }
-        let s1 = engine.store.get_job(&j1).unwrap().unwrap().status;
-        let s2 = engine.store.get_job(&j2).unwrap().unwrap().status;
+        let s1 = engine.get_job(&j1).unwrap().unwrap().status;
+        let s2 = engine.get_job(&j2).unwrap().unwrap().status;
         if s1 == JobStatus::Completed && s2 == JobStatus::Completed {
             break;
         }

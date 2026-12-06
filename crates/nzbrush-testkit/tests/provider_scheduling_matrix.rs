@@ -160,7 +160,7 @@ async fn test_default_backup_481_and_502_defer_job_a_complete_job_b_and_recover_
 
         let engine = NzbEngine::new(cfg).unwrap();
         engine
-            .pool
+            
             .set_connection_limit_backoff_base(Duration::from_millis(15));
 
         let id_a = engine
@@ -199,7 +199,7 @@ async fn test_default_backup_481_and_502_defer_job_a_complete_job_b_and_recover_
             !engine.is_global_paused(),
             "{label}: backup temporary outage must not pause global queue"
         );
-        let jb = engine.store.get_job(&id_b).unwrap().unwrap();
+        let jb = engine.get_job(&id_b).unwrap().unwrap();
         assert_eq!(jb.status, JobStatus::Completed, "{label}: Job B must complete immediately");
         assert_eq!(
             sha256_hex(&read_single_bin(&jb.final_dir.unwrap(), "beta.bin")),
@@ -207,7 +207,7 @@ async fn test_default_backup_481_and_502_defer_job_a_complete_job_b_and_recover_
         );
 
         // Job A MUST be deferred per-job with 3 verified segments and m2 still Pending.
-        let ja = engine.store.get_job(&id_a).unwrap().unwrap();
+        let ja = engine.get_job(&id_a).unwrap().unwrap();
         assert_eq!(ja.status, JobStatus::Queued, "{label}: Job A must stay Queued");
         assert!(engine.is_job_provider_deferred(&id_a));
         assert!(
@@ -215,7 +215,7 @@ async fn test_default_backup_481_and_502_defer_job_a_complete_job_b_and_recover_
             "{label}: unexpected Job A status message: {}",
             ja.fail_message
         );
-        let segs_mid = engine.store.get_file_segments(&id_a, 0).unwrap();
+        let segs_mid = engine.get_file_segments(&id_a, 0).unwrap();
         assert_eq!(segs_mid[0].state, SegmentState::Verified);
         assert_eq!(segs_mid[1].state, SegmentState::Pending);
         assert_eq!(segs_mid[2].state, SegmentState::Verified);
@@ -234,7 +234,7 @@ async fn test_default_backup_481_and_502_defer_job_a_complete_job_b_and_recover_
         assert!(engine.check_timed_pause_expiry());
         engine.run_until_idle().await.unwrap();
 
-        let ja_done = engine.store.get_job(&id_a).unwrap().unwrap();
+        let ja_done = engine.get_job(&id_a).unwrap().unwrap();
         assert_eq!(ja_done.status, JobStatus::Completed, "{label}: Job A must recover & complete");
         assert!(ja_done.fail_message.is_empty());
         assert_eq!(
@@ -293,7 +293,7 @@ async fn test_optional_backup_481_and_502_skip_without_pausing_while_job_b_compl
 
         let engine = NzbEngine::new(cfg).unwrap();
         engine
-            .pool
+            
             .set_connection_limit_backoff_base(Duration::from_millis(15));
 
         let id_a = engine
@@ -329,16 +329,16 @@ async fn test_optional_backup_481_and_502_skip_without_pausing_while_job_b_compl
 
         assert!(!engine.is_global_paused());
         assert_eq!(engine.deferred_job_count(), 0);
-        let ja = engine.store.get_job(&id_a).unwrap().unwrap();
+        let ja = engine.get_job(&id_a).unwrap().unwrap();
         assert_eq!(ja.status, JobStatus::Failed);
         assert_eq!(ja.fail_message, "Download failed - Not on your server(s)");
-        let jb = engine.store.get_job(&id_b).unwrap().unwrap();
+        let jb = engine.get_job(&id_b).unwrap().unwrap();
         assert_eq!(jb.status, JobStatus::Completed);
         assert_eq!(
             sha256_hex(&read_single_bin(&jb.final_dir.unwrap(), "beta.bin")),
             fx.job_b_sha
         );
-        let warnings = engine.store.list_warnings().unwrap();
+        let warnings = engine.list_warnings().unwrap();
         assert!(warnings.iter().any(|w| w.text.contains("backup_opt")));
 
         primary.shutdown();
@@ -382,7 +382,7 @@ async fn test_required_backup_481_and_502_pause_globally_and_recover_job_a() {
 
         let engine = NzbEngine::new(cfg).unwrap();
         engine
-            .pool
+            
             .set_connection_limit_backoff_base(Duration::from_millis(15));
 
         let id_a = engine
@@ -416,8 +416,8 @@ async fn test_required_backup_481_and_502_pause_globally_and_recover_job_a() {
 
         engine.download_next_job().await.unwrap();
         assert!(engine.is_global_paused(), "{label}: required backup must pause globally");
-        assert_eq!(engine.store.get_job(&id_a).unwrap().unwrap().status, JobStatus::Queued);
-        let segs = engine.store.get_file_segments(&id_a, 0).unwrap();
+        assert_eq!(engine.get_job(&id_a).unwrap().unwrap().status, JobStatus::Queued);
+        let segs = engine.get_file_segments(&id_a, 0).unwrap();
         assert_eq!(segs[1].state, SegmentState::Pending);
 
         *backup_state.auth_error_always.lock() = None;
@@ -425,8 +425,8 @@ async fn test_required_backup_481_and_502_pause_globally_and_recover_job_a() {
         assert!(engine.check_timed_pause_expiry());
         engine.run_until_idle().await.unwrap();
 
-        let ja = engine.store.get_job(&id_a).unwrap().unwrap();
-        let jb = engine.store.get_job(&id_b).unwrap().unwrap();
+        let ja = engine.get_job(&id_a).unwrap().unwrap();
+        let jb = engine.get_job(&id_b).unwrap().unwrap();
         assert_eq!(ja.status, JobStatus::Completed);
         assert_eq!(jb.status, JobStatus::Completed);
         assert_eq!(
@@ -481,7 +481,7 @@ async fn test_retention_excluded_primary_makes_backup_sole_eligible_without_bloc
 
         let engine = NzbEngine::new(cfg).unwrap();
         engine
-            .pool
+            
             .set_connection_limit_backoff_base(Duration::from_millis(15));
 
         let id_a = engine
@@ -519,21 +519,21 @@ async fn test_retention_excluded_primary_makes_backup_sole_eligible_without_bloc
             !engine.is_global_paused(),
             "{label}: fresh Job B must not be globally paused by old Job A's backup outage"
         );
-        let jb = engine.store.get_job(&id_b).unwrap().unwrap();
+        let jb = engine.get_job(&id_b).unwrap().unwrap();
         assert_eq!(jb.status, JobStatus::Completed);
         assert_eq!(
             sha256_hex(&read_single_bin(&jb.final_dir.unwrap(), "beta.bin")),
             fx.job_b_sha
         );
 
-        let ja = engine.store.get_job(&id_a).unwrap().unwrap();
+        let ja = engine.get_job(&id_a).unwrap().unwrap();
         assert_eq!(
             ja.status,
             JobStatus::Queued,
             "{label}: sole-eligible backup outage must defer old Job A rather than failing it"
         );
         assert!(engine.is_job_provider_deferred(&id_a));
-        let segs_a = engine.store.get_file_segments(&id_a, 0).unwrap();
+        let segs_a = engine.get_file_segments(&id_a, 0).unwrap();
         assert!(segs_a.iter().all(|s| s.state == SegmentState::Pending));
 
         // Primary must NEVER have been queried for old Job A's articles.
@@ -549,7 +549,7 @@ async fn test_retention_excluded_primary_makes_backup_sole_eligible_without_bloc
         assert!(engine.check_timed_pause_expiry());
         engine.run_until_idle().await.unwrap();
 
-        let ja_done = engine.store.get_job(&id_a).unwrap().unwrap();
+        let ja_done = engine.get_job(&id_a).unwrap().unwrap();
         assert_eq!(ja_done.status, JobStatus::Completed);
         assert_eq!(
             sha256_hex(&read_single_bin(&ja_done.final_dir.unwrap(), "alpha.bin")),
@@ -624,10 +624,10 @@ async fn test_all_430_and_optional_primary_502_backup_430_confirm_missing_immedi
 
         assert!(!engine.is_global_paused());
         assert_eq!(engine.deferred_job_count(), 0);
-        let ja = engine.store.get_job(&id_a).unwrap().unwrap();
+        let ja = engine.get_job(&id_a).unwrap().unwrap();
         assert_eq!(ja.status, JobStatus::Failed);
         assert_eq!(ja.fail_message, "Download failed - Not on your server(s)");
-        let jb = engine.store.get_job(&id_b).unwrap().unwrap();
+        let jb = engine.get_job(&id_b).unwrap().unwrap();
         assert_eq!(jb.status, JobStatus::Completed);
         assert_eq!(
             sha256_hex(&read_single_bin(&jb.final_dir.unwrap(), "beta.bin")),
@@ -694,7 +694,7 @@ async fn test_all_430_and_optional_primary_502_backup_430_confirm_missing_immedi
 
         engine.run_until_idle().await.unwrap();
         assert!(!engine.is_global_paused());
-        let ja = engine.store.get_job(&id_a).unwrap().unwrap();
+        let ja = engine.get_job(&id_a).unwrap().unwrap();
         assert_eq!(ja.status, JobStatus::Failed);
         assert_eq!(ja.fail_message, "Download failed - Not on your server(s)");
 
@@ -732,7 +732,7 @@ async fn test_job_only_provider_wait_exhaustion_fails_honestly_without_global_pa
 
     let engine = NzbEngine::new(cfg).unwrap();
     engine
-        .pool
+        
         .set_connection_limit_backoff_base(Duration::from_millis(10));
 
     let id_a = engine
@@ -759,7 +759,7 @@ async fn test_job_only_provider_wait_exhaustion_fails_honestly_without_global_pa
             !engine.is_global_paused(),
             "JobOnly backup outage must never pause global queue on any retry round"
         );
-        let j = engine.store.get_job(&id_a).unwrap().unwrap();
+        let j = engine.get_job(&id_a).unwrap().unwrap();
         final_status = j.status;
         if final_status == JobStatus::Failed {
             assert!(
@@ -885,7 +885,7 @@ async fn test_par2_on_demand_recovery_volume_uses_job_only_wait_without_blocking
 
     let engine = NzbEngine::new(cfg).unwrap();
     engine
-        .pool
+        
         .set_connection_limit_backoff_base(Duration::from_millis(15));
 
     // Phase 1: Download Job A's data (primary+backup both return 430 on data_missing_mid -> moves to Verifying)
@@ -905,13 +905,13 @@ async fn test_par2_on_demand_recovery_volume_uses_job_only_wait_without_blocking
         .remove(0);
     engine.download_next_job().await.unwrap();
     assert_eq!(
-        engine.store.get_job(&id_a).unwrap().unwrap().status,
+        engine.get_job(&id_a).unwrap().unwrap().status,
         JobStatus::Verifying
     );
 
     // Phase 2: Close warm idle connections so Backup must authenticate fresh, inject 502 BEFORE
     // Job A's PAR2 recovery fetch, and enqueue Job B!
-    engine.pool.disconnect_idle().await;
+    engine.disconnect_idle_connections().await;
     *backup_state.auth_error_always.lock() = Some(ERR_502_IP_LIMIT.to_string());
     let id_b = engine
         .add_nzb_bytes(
@@ -932,7 +932,7 @@ async fn test_par2_on_demand_recovery_volume_uses_job_only_wait_without_blocking
 
     // Global queue MUST NOT pause; Job B MUST complete BOTH download AND post-processing!
     assert!(!engine.is_global_paused());
-    let jb = engine.store.get_job(&id_b).unwrap().unwrap();
+    let jb = engine.get_job(&id_b).unwrap().unwrap();
     assert_eq!(jb.status, JobStatus::Completed);
     assert_eq!(
         sha256_hex(&read_single_bin(&jb.final_dir.unwrap(), "beta.bin")),
@@ -940,7 +940,7 @@ async fn test_par2_on_demand_recovery_volume_uses_job_only_wait_without_blocking
     );
 
     // Job A MUST stay deferred in Verifying waiting for backup_par2.
-    let ja = engine.store.get_job(&id_a).unwrap().unwrap();
+    let ja = engine.get_job(&id_a).unwrap().unwrap();
     assert_eq!(ja.status, JobStatus::Verifying);
     assert!(engine.is_job_provider_deferred(&id_a));
 
@@ -950,7 +950,7 @@ async fn test_par2_on_demand_recovery_volume_uses_job_only_wait_without_blocking
     assert!(engine.check_timed_pause_expiry());
     engine.run_until_idle().await.unwrap();
 
-    let ja_done = engine.store.get_job(&id_a).unwrap().unwrap();
+    let ja_done = engine.get_job(&id_a).unwrap().unwrap();
     assert_eq!(ja_done.status, JobStatus::Completed);
     assert_eq!(
         sha256_hex(&read_single_bin(&ja_done.final_dir.unwrap(), "alpha.bin")),
@@ -1009,7 +1009,7 @@ async fn test_multiple_jobs_sharing_degraded_backup_preserve_budget_and_wake_tog
 
     let engine = NzbEngine::new(cfg).unwrap();
     engine
-        .pool
+        
         .set_connection_limit_backoff_base(Duration::from_millis(20));
 
     let mut ids = Vec::new();
@@ -1053,7 +1053,7 @@ async fn test_multiple_jobs_sharing_degraded_backup_preserve_budget_and_wake_tog
         engine.run_until_idle().await.unwrap();
         assert!(!engine.is_global_paused(), "wave {wave}: must not pause globally");
         if wave == 1 {
-            let jb = engine.store.get_job(&id_b).unwrap().unwrap();
+            let jb = engine.get_job(&id_b).unwrap().unwrap();
             assert_eq!(jb.status, JobStatus::Completed);
             assert_eq!(
                 sha256_hex(&read_single_bin(&jb.final_dir.unwrap(), "beta.bin")),
@@ -1061,7 +1061,7 @@ async fn test_multiple_jobs_sharing_degraded_backup_preserve_budget_and_wake_tog
             );
         }
         for id in &ids {
-            let j = engine.store.get_job(id).unwrap().unwrap();
+            let j = engine.get_job(id).unwrap().unwrap();
             assert_eq!(
                 j.status,
                 JobStatus::Queued,
@@ -1106,7 +1106,7 @@ async fn test_multiple_jobs_sharing_degraded_backup_preserve_budget_and_wake_tog
     engine.run_until_idle().await.unwrap();
 
     for (idx, id) in ids.iter().enumerate() {
-        let j = engine.store.get_job(id).unwrap().unwrap();
+        let j = engine.get_job(id).unwrap().unwrap();
         assert_eq!(
             j.status,
             JobStatus::Completed,
@@ -1201,7 +1201,7 @@ async fn test_healthy_job_b_completes_promptly_behind_degraded_backup_jobs_with_
     let elapsed = t0.elapsed();
 
     assert!(!engine.is_global_paused());
-    let jb = engine.store.get_job(&id_b).unwrap().unwrap();
+    let jb = engine.get_job(&id_b).unwrap().unwrap();
     assert_eq!(jb.status, JobStatus::Completed);
     assert_eq!(
         sha256_hex(&read_single_bin(&jb.final_dir.unwrap(), "beta.bin")),
@@ -1286,7 +1286,7 @@ async fn test_default_backoff_oneshot_481_completes_job_b_subsecond_and_recovers
     let elapsed_b = t0.elapsed();
 
     assert!(!engine.is_global_paused());
-    let jb = engine.store.get_job(&id_b).unwrap().unwrap();
+    let jb = engine.get_job(&id_b).unwrap().unwrap();
     assert_eq!(jb.status, JobStatus::Completed);
     assert_eq!(
         sha256_hex(&read_single_bin(&jb.final_dir.unwrap(), "beta.bin")),
@@ -1298,7 +1298,7 @@ async fn test_default_backoff_oneshot_481_completes_job_b_subsecond_and_recovers
         elapsed_b
     );
 
-    let ja_mid = engine.store.get_job(&id_a).unwrap().unwrap();
+    let ja_mid = engine.get_job(&id_a).unwrap().unwrap();
     assert_eq!(ja_mid.status, JobStatus::Queued);
     assert!(engine.is_job_provider_deferred(&id_a));
 
@@ -1317,7 +1317,7 @@ async fn test_default_backoff_oneshot_481_completes_job_b_subsecond_and_recovers
     let elapsed_a = t0.elapsed();
 
     assert!(!engine.is_global_paused());
-    let ja_done = engine.store.get_job(&id_a).unwrap().unwrap();
+    let ja_done = engine.get_job(&id_a).unwrap().unwrap();
     assert_eq!(ja_done.status, JobStatus::Completed);
     assert_eq!(
         sha256_hex(&read_single_bin(&ja_done.final_dir.unwrap(), "alpha.bin")),
@@ -1373,7 +1373,7 @@ async fn test_natural_wave_recovery_wakes_all_deferred_jobs_without_manual_resum
 
     let engine = NzbEngine::new(cfg).unwrap();
     engine
-        .pool
+        
         .set_connection_limit_backoff_base(Duration::from_millis(20));
 
     let mut ids = Vec::with_capacity(job_count);
@@ -1400,7 +1400,7 @@ async fn test_natural_wave_recovery_wakes_all_deferred_jobs_without_manual_resum
         engine.run_until_idle().await.unwrap();
         assert!(!engine.is_global_paused(), "wave {wave}: must not pause globally");
         for id in &ids {
-            let j = engine.store.get_job(id).unwrap().unwrap();
+            let j = engine.get_job(id).unwrap().unwrap();
             assert_eq!(j.status, JobStatus::Queued, "wave {wave}: job {id} must stay Queued");
             assert!(engine.is_job_provider_deferred(id));
         }
@@ -1424,7 +1424,7 @@ async fn test_natural_wave_recovery_wakes_all_deferred_jobs_without_manual_resum
     assert!(!engine.is_global_paused());
     assert_eq!(engine.deferred_job_count(), 0);
     for (idx, id) in ids.iter().enumerate() {
-        let j = engine.store.get_job(id).unwrap().unwrap();
+        let j = engine.get_job(id).unwrap().unwrap();
         assert_eq!(
             j.status,
             JobStatus::Completed,
@@ -1484,7 +1484,7 @@ async fn test_late_arriving_job_gets_independent_8_wave_budget_with_single_probe
 
     let engine = NzbEngine::new(cfg).unwrap();
     engine
-        .pool
+        
         .set_connection_limit_backoff_base(Duration::from_millis(20));
 
     let mut early_ids = Vec::new();
@@ -1542,13 +1542,13 @@ async fn test_late_arriving_job_gets_independent_8_wave_budget_with_single_probe
 
         if wave < 9 {
             for id in &early_ids {
-                let j = engine.store.get_job(id).unwrap().unwrap();
+                let j = engine.get_job(id).unwrap().unwrap();
                 assert_eq!(j.status, JobStatus::Queued, "wave {wave}: early job {id} must stay Queued");
                 assert!(engine.is_job_provider_deferred(id));
             }
         } else if wave == 9 {
             for id in &early_ids {
-                let j = engine.store.get_job(id).unwrap().unwrap();
+                let j = engine.get_job(id).unwrap().unwrap();
                 assert_eq!(j.status, JobStatus::Failed, "wave 9: early job {id} must exhaust 8-wave budget");
                 assert!(
                     j.fail_message
@@ -1560,7 +1560,7 @@ async fn test_late_arriving_job_gets_independent_8_wave_budget_with_single_probe
         }
 
         if let Some(ref lid) = late_id {
-            let jl = engine.store.get_job(lid).unwrap().unwrap();
+            let jl = engine.get_job(lid).unwrap().unwrap();
             if wave < 13 {
                 assert_eq!(
                     jl.status,
@@ -1625,7 +1625,7 @@ async fn test_flapping_backup_without_job_progress_still_exhausts_8_wave_budget(
 
     let engine = NzbEngine::new(cfg).unwrap();
     engine
-        .pool
+        
         .set_connection_limit_backoff_base(Duration::from_millis(20));
 
     let target_id = engine
@@ -1646,7 +1646,7 @@ async fn test_flapping_backup_without_job_progress_still_exhausts_8_wave_budget(
     // Wave 1: target job hits 481 on backup and defers.
     engine.run_until_idle().await.unwrap();
     assert!(!engine.is_global_paused());
-    assert_eq!(engine.store.get_job(&target_id).unwrap().unwrap().status, JobStatus::Queued);
+    assert_eq!(engine.get_job(&target_id).unwrap().unwrap().status, JobStatus::Queued);
     assert!(engine.is_job_provider_deferred(&target_id));
 
     for wave in 2..=9usize {
@@ -1666,10 +1666,10 @@ async fn test_flapping_backup_without_job_progress_still_exhausts_8_wave_budget(
             );
             backup_state.insert_articles(peer_articles);
 
-            let epoch_before = engine.pool.provider_success_epoch("backup_flap");
+            let epoch_before = engine.provider_success_epoch("backup_flap");
             let bodies_before = backup_state.bodies_completed.load(Ordering::SeqCst);
             *backup_state.auth_error_always.lock() = None;
-            engine.pool.clear_provider_backoff_for_server("backup_flap");
+            engine.clear_provider_backoff_for_server("backup_flap");
 
             engine
                 .add_nzb_bytes(
@@ -1690,11 +1690,11 @@ async fn test_flapping_backup_without_job_progress_still_exhausts_8_wave_budget(
                 "wave {wave}: peer job must fetch from backup_flap to simulate flap recovery"
             );
             assert!(
-                engine.pool.provider_success_epoch("backup_flap") > epoch_before,
+                engine.provider_success_epoch("backup_flap") > epoch_before,
                 "wave {wave}: peer success must advance provider_success_epoch"
             );
 
-            engine.pool.disconnect_idle().await;
+            engine.disconnect_idle_connections().await;
             *backup_state.auth_error_always.lock() = Some(ERR_481_TEMP_AUTH.to_string());
             assert!(
                 !engine.is_job_provider_deferred(&target_id),
@@ -1707,7 +1707,7 @@ async fn test_flapping_backup_without_job_progress_still_exhausts_8_wave_budget(
         engine.run_until_idle().await.unwrap();
         assert!(!engine.is_global_paused(), "wave {wave}: must never pause globally");
 
-        let jt = engine.store.get_job(&target_id).unwrap().unwrap();
+        let jt = engine.get_job(&target_id).unwrap().unwrap();
         if wave < 9 {
             assert_eq!(
                 jt.status,
@@ -1715,7 +1715,7 @@ async fn test_flapping_backup_without_job_progress_still_exhausts_8_wave_budget(
                 "wave {wave}: target job must stay Queued within its 8-wave budget"
             );
             assert!(engine.is_job_provider_deferred(&target_id));
-            let segs = engine.store.get_file_segments(&target_id, 0).unwrap();
+            let segs = engine.get_file_segments(&target_id, 0).unwrap();
             assert_eq!(
                 segs[1].state,
                 SegmentState::Pending,
@@ -1792,7 +1792,7 @@ async fn test_large_job_finishes_all_healthy_primary_segments_in_wave_1_before_j
 
     let engine = NzbEngine::new(cfg).unwrap();
     engine
-        .pool
+        
         .set_connection_limit_backoff_base(Duration::from_millis(20));
 
     let job_id = engine
@@ -1821,7 +1821,7 @@ async fn test_large_job_finishes_all_healthy_primary_segments_in_wave_1_before_j
             "wave {wave}: JobOnly backup outage must never pause global queue"
         );
 
-        let segs = engine.store.get_file_segments(&job_id, 0).unwrap();
+        let segs = engine.get_file_segments(&job_id, 0).unwrap();
         let verified = segs
             .iter()
             .filter(|s| s.state == SegmentState::Verified)
@@ -1844,7 +1844,7 @@ async fn test_large_job_finishes_all_healthy_primary_segments_in_wave_1_before_j
             "wave {wave}: primary must serve exactly 199 bodies with zero redownloads"
         );
 
-        let j = engine.store.get_job(&job_id).unwrap().unwrap();
+        let j = engine.get_job(&job_id).unwrap().unwrap();
         if wave < 9 {
             assert_eq!(j.status, JobStatus::Queued, "wave {wave}: must stay Queued");
             assert!(engine.is_job_provider_deferred(&job_id));
@@ -1970,7 +1970,7 @@ async fn test_three_tier_chain_skips_dead_middle_provider_and_completes_in_wave_
 
             let engine = NzbEngine::new(cfg).unwrap();
             engine
-                .pool
+                
                 .set_connection_limit_backoff_base(Duration::from_millis(20));
 
             let job_id = engine
@@ -1995,14 +1995,14 @@ async fn test_three_tier_chain_skips_dead_middle_provider_and_completes_in_wave_
                 !engine.is_global_paused(),
                 "M21 ({label}, {seg_count}): must never pause global queue"
             );
-            let j = engine.store.get_job(&job_id).unwrap().unwrap();
+            let j = engine.get_job(&job_id).unwrap().unwrap();
             assert_eq!(
                 j.status,
                 JobStatus::Completed,
                 "M21 ({label}, {seg_count}): must complete in wave 1 via b2, fail_message={:?}",
                 j.fail_message
             );
-            let segs = engine.store.get_file_segments(&job_id, 0).unwrap();
+            let segs = engine.get_file_segments(&job_id, 0).unwrap();
             assert!(
                 segs.iter().all(|s| s.state == SegmentState::Verified),
                 "M21 ({label}, {seg_count}): all segments must be Verified with zero Missing"
@@ -2119,7 +2119,7 @@ async fn test_par2_fetcher_drains_healthy_primary_segments_before_job_only_481_d
 
     let engine = NzbEngine::new(cfg).unwrap();
     engine
-        .pool
+        
         .set_connection_limit_backoff_base(Duration::from_millis(20));
 
     let job_id = engine
@@ -2139,11 +2139,11 @@ async fn test_par2_fetcher_drains_healthy_primary_segments_before_job_only_481_d
 
     // Phase 1: Download data + .par2 index (both primary and backup 430 on data_missing_mid).
     engine.download_next_job().await.unwrap();
-    let j1 = engine.store.get_job(&job_id).unwrap().unwrap();
+    let j1 = engine.get_job(&job_id).unwrap().unwrap();
     assert_eq!(j1.status, JobStatus::Verifying);
 
     // Inject persistent 481 on backup before PAR2 on-demand recovery volume fetch.
-    engine.pool.disconnect_idle().await;
+    engine.disconnect_idle_connections().await;
     *backup_state.auth_error_always.lock() = Some(ERR_481_TEMP_AUTH.to_string());
     let primary_bodies_before_par2 = primary_state.bodies_completed.load(Ordering::SeqCst);
 
@@ -2152,7 +2152,7 @@ async fn test_par2_fetcher_drains_healthy_primary_segments_before_job_only_481_d
     engine.run_until_idle().await.unwrap();
     assert!(!engine.is_global_paused());
     assert!(engine.is_job_provider_deferred(&job_id));
-    let j2 = engine.store.get_job(&job_id).unwrap().unwrap();
+    let j2 = engine.get_job(&job_id).unwrap().unwrap();
     assert_eq!(j2.status, JobStatus::Verifying);
 
     let expected_primary_vol_segs = vol_mids.len() - 1;
@@ -2162,7 +2162,7 @@ async fn test_par2_fetcher_drains_healthy_primary_segments_before_job_only_481_d
         expected_primary_vol_segs,
         "PAR2 fetcher must finish all healthy-primary recovery volume segments in wave 1"
     );
-    let vol_segs = engine.store.get_file_segments(&job_id, vol_file_idx).unwrap();
+    let vol_segs = engine.get_file_segments(&job_id, vol_file_idx).unwrap();
     let vol_verified = vol_segs
         .iter()
         .filter(|s| s.state == SegmentState::Verified)
@@ -2178,7 +2178,7 @@ async fn test_par2_fetcher_drains_healthy_primary_segments_before_job_only_481_d
     assert!(engine.expire_provider_waits_for_auto_retry());
     engine.run_until_idle().await.unwrap();
 
-    let j3 = engine.store.get_job(&job_id).unwrap().unwrap();
+    let j3 = engine.get_job(&job_id).unwrap().unwrap();
     assert_eq!(
         j3.status,
         JobStatus::Completed,

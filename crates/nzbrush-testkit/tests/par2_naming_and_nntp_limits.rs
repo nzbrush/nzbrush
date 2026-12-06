@@ -145,7 +145,7 @@ async fn test_par2_range_and_plus_recovery_volume_equivalence_when_optional_volu
         let nzo_id = add.nzo_ids[0].clone();
 
         // Confirm classification stored in SQLite
-        let db_files = engine.store.get_job_files(&nzo_id).unwrap();
+        let db_files = engine.get_job_files(&nzo_id).unwrap();
         let idx_rec = db_files.iter().find(|f| f.filename == "proof.par2").unwrap();
         assert!(idx_rec.is_par2 && !idx_rec.is_par2_recovery);
         let vol_rec = db_files.iter().find(|f| f.filename == vol_name).unwrap();
@@ -153,7 +153,7 @@ async fn test_par2_range_and_plus_recovery_volume_equivalence_when_optional_volu
 
         engine.run_until_idle().await.unwrap();
 
-        let job = engine.store.get_job(&nzo_id).unwrap().unwrap();
+        let job = engine.get_job(&nzo_id).unwrap().unwrap();
         assert_eq!(
             job.status,
             JobStatus::Completed,
@@ -253,7 +253,7 @@ async fn test_par2_range_recovery_volume_fetches_by_missing_slice_count_and_repa
 
     engine.run_until_idle().await.unwrap();
 
-    let job = engine.store.get_job(&nzo_id).unwrap().unwrap();
+    let job = engine.get_job(&nzo_id).unwrap().unwrap();
     assert_eq!(
         job.status,
         JobStatus::Completed,
@@ -353,7 +353,7 @@ async fn test_historical_misclassified_range_par2_reclassifies_on_retry_and_rest
             .await
             .unwrap();
         let nzo_id = add.nzo_ids[0].clone();
-        let job = engine.store.get_job(&nzo_id).unwrap().unwrap();
+        let job = engine.get_job(&nzo_id).unwrap().unwrap();
         std::fs::create_dir_all(&job.work_dir).unwrap();
 
         // Simulate pre-fix state: segment 1 of payload.bin was already verified on disk,
@@ -363,7 +363,7 @@ async fn test_historical_misclassified_range_par2_reclassifies_on_retry_and_rest
         std::fs::write(job.work_dir.join("payload.bin"), &partial).unwrap();
 
         let seg1_crc = crc32fast::hash(&payload[..slice_size]);
-        let db_files = engine.store.get_job_files(&nzo_id).unwrap();
+        let db_files = engine.get_job_files(&nzo_id).unwrap();
         let payload_fidx = db_files
             .iter()
             .find(|f| f.filename == "payload.bin")
@@ -376,7 +376,7 @@ async fn test_historical_misclassified_range_par2_reclassifies_on_retry_and_rest
             .file_index;
 
         engine
-            .store
+            
             .mark_segments_verified_batch(
                 &nzo_id,
                 payload_fidx,
@@ -385,7 +385,7 @@ async fn test_historical_misclassified_range_par2_reclassifies_on_retry_and_rest
             )
             .unwrap();
         engine
-            .store
+            
             .update_job_file_meta(
                 &nzo_id,
                 payload_fidx,
@@ -397,7 +397,7 @@ async fn test_historical_misclassified_range_par2_reclassifies_on_retry_and_rest
 
         // Directly corrupt job_files.is_par2_recovery = 0 and fail job via rusqlite
         {
-            let raw_conn = rusqlite::Connection::open(engine.store.db_path()).unwrap();
+            let raw_conn = rusqlite::Connection::open(engine.state_db_path()).unwrap();
             raw_conn
                 .execute(
                     "UPDATE job_files SET is_par2_recovery = 0 WHERE nzo_id = ?1 AND file_index = ?2",
@@ -422,7 +422,7 @@ async fn test_historical_misclassified_range_par2_reclassifies_on_retry_and_rest
         let retried = engine.retry_job(&nzo_id, None, None).unwrap();
         assert!(retried);
 
-        let files_after_retry = engine.store.get_job_files(&nzo_id).unwrap();
+        let files_after_retry = engine.get_job_files(&nzo_id).unwrap();
         let vol_after = files_after_retry
             .iter()
             .find(|f| f.filename == "legacy.vol31-63.par2")
@@ -432,7 +432,7 @@ async fn test_historical_misclassified_range_par2_reclassifies_on_retry_and_rest
             "normal Retry must reclassify legacy.vol31-63.par2 as is_par2_recovery=true"
         );
         let payload_segs = engine
-            .store
+            
             .get_file_segments(&nzo_id, payload_fidx)
             .unwrap();
         assert_eq!(
@@ -443,7 +443,7 @@ async fn test_historical_misclassified_range_par2_reclassifies_on_retry_and_rest
 
         engine.run_until_idle().await.unwrap();
 
-        let done = engine.store.get_job(&nzo_id).unwrap().unwrap();
+        let done = engine.get_job(&nzo_id).unwrap().unwrap();
         assert_eq!(done.status, JobStatus::Completed);
         assert_eq!(
             sha256_hex(&read_published_payload(&done.final_dir.unwrap())),
@@ -490,14 +490,14 @@ async fn test_historical_misclassified_range_par2_reclassifies_on_retry_and_rest
                 .await
                 .unwrap();
             let nzo_id = add.nzo_ids[0].clone();
-            let job = eng1.store.get_job(&nzo_id).unwrap().unwrap();
+            let job = eng1.get_job(&nzo_id).unwrap().unwrap();
             std::fs::create_dir_all(&job.work_dir).unwrap();
 
             let mut partial = vec![0u8; payload.len()];
             partial[..slice_size].copy_from_slice(&payload[..slice_size]);
             std::fs::write(job.work_dir.join("payload.bin"), &partial).unwrap();
 
-            let db_files = eng1.store.get_job_files(&nzo_id).unwrap();
+            let db_files = eng1.get_job_files(&nzo_id).unwrap();
             let payload_fidx = db_files
                 .iter()
                 .find(|f| f.filename == "payload.bin")
@@ -509,7 +509,7 @@ async fn test_historical_misclassified_range_par2_reclassifies_on_retry_and_rest
                 .unwrap()
                 .file_index;
 
-            eng1.store
+            eng1
                 .mark_segments_verified_batch(
                     &nzo_id,
                     payload_fidx,
@@ -517,7 +517,7 @@ async fn test_historical_misclassified_range_par2_reclassifies_on_retry_and_rest
                     slice_size as u64,
                 )
                 .unwrap();
-            eng1.store
+            eng1
                 .update_job_file_meta(
                     &nzo_id,
                     payload_fidx,
@@ -527,7 +527,7 @@ async fn test_historical_misclassified_range_par2_reclassifies_on_retry_and_rest
                 )
                 .unwrap();
 
-            let raw_conn = rusqlite::Connection::open(eng1.store.db_path()).unwrap();
+            let raw_conn = rusqlite::Connection::open(eng1.state_db_path()).unwrap();
             raw_conn
                 .execute(
                     "UPDATE job_files SET is_par2_recovery = 0 WHERE nzo_id = ?1 AND file_index = ?2",
@@ -540,7 +540,7 @@ async fn test_historical_misclassified_range_par2_reclassifies_on_retry_and_rest
 
         // Restart: opening a fresh NzbEngine/StateStore reconciles persisted is_par2_recovery flags
         let eng2 = NzbEngine::new(make_cfg()).unwrap();
-        let files_reopened = eng2.store.get_job_files(&nzo_id).unwrap();
+        let files_reopened = eng2.get_job_files(&nzo_id).unwrap();
         let vol_reopened = files_reopened
             .iter()
             .find(|f| f.filename == "legacy.vol31-63.par2")
@@ -550,13 +550,13 @@ async fn test_historical_misclassified_range_par2_reclassifies_on_retry_and_rest
             "restart read-back must reclassify legacy.vol31-63.par2 as is_par2_recovery=true"
         );
         let segs_reopened = eng2
-            .store
+            
             .get_file_segments(&nzo_id, payload_fidx)
             .unwrap();
         assert_eq!(segs_reopened[0].state, SegmentState::Verified);
 
         eng2.run_until_idle().await.unwrap();
-        let done = eng2.store.get_job(&nzo_id).unwrap().unwrap();
+        let done = eng2.get_job(&nzo_id).unwrap().unwrap();
         assert_eq!(done.status, JobStatus::Completed);
         assert_eq!(
             sha256_hex(&read_published_payload(&done.final_dir.unwrap())),
@@ -606,7 +606,7 @@ async fn test_nntp_502_simultaneous_ip_limit_recovers_pauses_and_contrasts_with_
 
         let engine = NzbEngine::new(cfg).unwrap();
         engine
-            .pool
+            
             .set_connection_limit_backoff_base(Duration::from_millis(15));
 
         let add = engine
@@ -625,7 +625,7 @@ async fn test_nntp_502_simultaneous_ip_limit_recovers_pauses_and_contrasts_with_
 
         engine.run_until_idle().await.unwrap();
 
-        let job = engine.store.get_job(&nzo_id).unwrap().unwrap();
+        let job = engine.get_job(&nzo_id).unwrap().unwrap();
         assert_eq!(job.status, JobStatus::Completed);
         assert!(job.fail_message.is_empty());
         assert_eq!(
@@ -653,7 +653,7 @@ async fn test_nntp_502_simultaneous_ip_limit_recovers_pauses_and_contrasts_with_
 
         let engine = NzbEngine::new(cfg).unwrap();
         engine
-            .pool
+            
             .set_connection_limit_backoff_base(Duration::from_millis(15));
 
         let add = engine
@@ -675,7 +675,7 @@ async fn test_nntp_502_simultaneous_ip_limit_recovers_pauses_and_contrasts_with_
         assert!(handled);
 
         // Job must stay Queued (NOT Failed into history!) and all 3 segments must stay Pending
-        let job = engine.store.get_job(&nzo_id).unwrap().unwrap();
+        let job = engine.get_job(&nzo_id).unwrap().unwrap();
         assert_eq!(job.status, JobStatus::Queued);
         assert!(
             job.fail_message.contains(ip_limit_line),
@@ -683,10 +683,10 @@ async fn test_nntp_502_simultaneous_ip_limit_recovers_pauses_and_contrasts_with_
             job.fail_message
         );
         assert!(
-            engine.store.get_history_item(&nzo_id).unwrap().is_none(),
+            engine.get_history_item(&nzo_id).unwrap().is_none(),
             "temporary 502 limit must NOT fail the job into history"
         );
-        let segs = engine.store.get_file_segments(&nzo_id, 0).unwrap();
+        let segs = engine.get_file_segments(&nzo_id, 0).unwrap();
         assert_eq!(segs.len(), 3);
         for seg in &segs {
             assert_eq!(
@@ -765,7 +765,7 @@ async fn test_nntp_502_simultaneous_ip_limit_recovers_pauses_and_contrasts_with_
         engine.resume_global().await;
         engine.run_until_idle().await.unwrap();
 
-        let done = engine.store.get_job(&nzo_id).unwrap().unwrap();
+        let done = engine.get_job(&nzo_id).unwrap().unwrap();
         assert_eq!(done.status, JobStatus::Completed);
         assert!(done.fail_message.is_empty());
         assert_eq!(
@@ -813,7 +813,7 @@ async fn test_nntp_502_simultaneous_ip_limit_recovers_pauses_and_contrasts_with_
 
         engine.download_next_job().await.unwrap();
 
-        let job = engine.store.get_job(&nzo_id).unwrap().unwrap();
+        let job = engine.get_job(&nzo_id).unwrap().unwrap();
         assert_eq!(job.status, JobStatus::Queued);
         assert!(job.fail_message.contains("502 Authentication failed"));
         let diag = engine.diagnostics();
@@ -822,7 +822,7 @@ async fn test_nntp_502_simultaneous_ip_limit_recovers_pauses_and_contrasts_with_
             diag.pause_remaining_secs, 0,
             "credential error should pause until fixed rather than timed auto-retry"
         );
-        let segs = engine.store.get_file_segments(&nzo_id, 0).unwrap();
+        let segs = engine.get_file_segments(&nzo_id, 0).unwrap();
         assert!(segs.iter().all(|s| s.state == SegmentState::Pending));
         nntp.shutdown();
     }
@@ -855,13 +855,13 @@ async fn test_nntp_502_simultaneous_ip_limit_recovers_pauses_and_contrasts_with_
 
         engine.run_until_idle().await.unwrap();
 
-        let job = engine.store.get_job(&nzo_id).unwrap().unwrap();
+        let job = engine.get_job(&nzo_id).unwrap().unwrap();
         assert_eq!(job.status, JobStatus::Failed);
         assert_eq!(job.fail_message, "Download failed - Not on your server(s)");
-        let hist = engine.store.get_history_item(&nzo_id).unwrap().unwrap();
+        let hist = engine.get_history_item(&nzo_id).unwrap().unwrap();
         assert_eq!(hist.status, "Failed");
         assert_eq!(hist.fail_message, "Download failed - Not on your server(s)");
-        let segs = engine.store.get_file_segments(&nzo_id, 0).unwrap();
+        let segs = engine.get_file_segments(&nzo_id, 0).unwrap();
         assert_eq!(segs[1].state, SegmentState::Missing);
         assert!(!engine.is_global_paused());
         nntp.shutdown();
@@ -931,10 +931,10 @@ async fn test_force_priority_job_with_auth_failure_does_not_busy_loop() {
         nntp_state.sessions_opened.load(Ordering::SeqCst)
     );
     assert!(engine.is_global_paused());
-    let job = engine.store.get_job(&nzo_id).unwrap().unwrap();
+    let job = engine.get_job(&nzo_id).unwrap().unwrap();
     assert_eq!(job.status, JobStatus::Queued);
     assert!(job.fail_message.contains("502 Authentication failed"));
-    assert_eq!(engine.store.list_warnings().unwrap().len(), 1);
+    assert_eq!(engine.list_warnings().unwrap().len(), 1);
     assert_eq!(engine.notification_records().len(), 1);
 
     // Fix credentials via live `upsert_server`: Force job should immediately become runnable
@@ -944,7 +944,7 @@ async fn test_force_priority_job_with_auth_failure_does_not_busy_loop() {
     engine.upsert_server(srv);
     engine.run_until_idle().await.unwrap();
 
-    let done = engine.store.get_job(&nzo_id).unwrap().unwrap();
+    let done = engine.get_job(&nzo_id).unwrap().unwrap();
     assert_eq!(done.status, JobStatus::Completed);
     assert!(done.fail_message.is_empty());
     assert!(done.warnings.is_empty());
@@ -1006,13 +1006,13 @@ async fn test_healthy_primary_430_with_optional_or_backup_auth_failure_does_not_
             !engine.is_global_paused(),
             "backup auth failure (optional={backup_optional}) must not freeze global queue when primary returned healthy 430"
         );
-        let job = engine.store.get_job(&nzo_id).unwrap().unwrap();
+        let job = engine.get_job(&nzo_id).unwrap().unwrap();
         assert_eq!(job.status, JobStatus::Failed);
         assert_eq!(job.fail_message, "Download failed - Not on your server(s)");
-        let segs = engine.store.get_file_segments(&nzo_id, 0).unwrap();
+        let segs = engine.get_file_segments(&nzo_id, 0).unwrap();
         assert_eq!(segs[1].state, SegmentState::Missing);
 
-        let warnings = engine.store.list_warnings().unwrap();
+        let warnings = engine.list_warnings().unwrap();
         assert!(
             warnings
                 .iter()
@@ -1070,7 +1070,7 @@ async fn test_primary_auth_failure_with_backup_430_surfaces_auth_error_not_missi
 
     engine.download_next_job().await.unwrap();
 
-    let job = engine.store.get_job(&nzo_id).unwrap().unwrap();
+    let job = engine.get_job(&nzo_id).unwrap().unwrap();
     assert_eq!(
         job.status,
         JobStatus::Queued,
@@ -1083,7 +1083,7 @@ async fn test_primary_auth_failure_with_backup_430_surfaces_auth_error_not_missi
         job.fail_message
     );
     assert!(engine.is_global_paused());
-    let segs = engine.store.get_file_segments(&nzo_id, 0).unwrap();
+    let segs = engine.get_file_segments(&nzo_id, 0).unwrap();
     assert_eq!(
         segs[1].state,
         SegmentState::Pending,
@@ -1097,7 +1097,7 @@ async fn test_primary_auth_failure_with_backup_430_surfaces_auth_error_not_missi
     engine.resume_global().await;
     engine.run_until_idle().await.unwrap();
 
-    let done = engine.store.get_job(&nzo_id).unwrap().unwrap();
+    let done = engine.get_job(&nzo_id).unwrap().unwrap();
     assert_eq!(done.status, JobStatus::Completed);
     assert_eq!(
         sha256_hex(&std::fs::read(done.final_dir.unwrap().join("payload.bin")).unwrap()),
@@ -1135,7 +1135,7 @@ async fn test_required_server_transient_502_limit_recovers_via_timed_pause() {
 
     let engine = NzbEngine::new(cfg).unwrap();
     engine
-        .pool
+        
         .set_connection_limit_backoff_base(Duration::from_millis(15));
 
     let add = engine
@@ -1165,7 +1165,7 @@ async fn test_required_server_transient_502_limit_recovers_via_timed_pause() {
         0,
         "Required server limit must NOT fail over to lower-priority fill server"
     );
-    let job = engine.store.get_job(&nzo_id).unwrap().unwrap();
+    let job = engine.get_job(&nzo_id).unwrap().unwrap();
     assert_eq!(job.status, JobStatus::Queued);
     assert!(job.fail_message.contains(ip_limit_line));
 
@@ -1175,7 +1175,7 @@ async fn test_required_server_transient_502_limit_recovers_via_timed_pause() {
     assert!(engine.check_timed_pause_expiry());
     engine.run_until_idle().await.unwrap();
 
-    let done = engine.store.get_job(&nzo_id).unwrap().unwrap();
+    let done = engine.get_job(&nzo_id).unwrap().unwrap();
     assert_eq!(done.status, JobStatus::Completed);
     assert_eq!(fill_state.sessions_opened.load(Ordering::SeqCst), 0);
     assert_eq!(
@@ -1219,7 +1219,7 @@ async fn test_persistent_502_limit_escalates_backoff_dedups_warnings_and_caps_au
 
     let engine = NzbEngine::new(cfg).unwrap();
     engine
-        .pool
+        
         .set_connection_limit_backoff_base(Duration::from_millis(10));
 
     let add = engine
@@ -1275,7 +1275,7 @@ async fn test_persistent_502_limit_escalates_backoff_dedups_warnings_and_caps_au
         observed_pauses
     );
     assert_eq!(
-        engine.store.list_warnings().unwrap().len(),
+        engine.list_warnings().unwrap().len(),
         1,
         "repeated identical 502 pauses must deduplicate store warnings"
     );
@@ -1284,15 +1284,15 @@ async fn test_persistent_502_limit_escalates_backoff_dedups_warnings_and_caps_au
         1,
         "repeated identical 502 pauses must deduplicate pause notifications"
     );
-    let job = engine.store.get_job(&nzo_id).unwrap().unwrap();
+    let job = engine.get_job(&nzo_id).unwrap().unwrap();
     assert_eq!(job.warnings.len(), 1);
 
     // Exhaust remaining auto-retry rounds via direct backoff helper to confirm manual-resume cap
     for _ in 0..8 {
-        let _ = engine.pool.next_escalated_pause_for_server_name("escalate_srv");
+        let _ = engine.next_escalated_pause_for_server_name("escalate_srv");
     }
     let (_, manual_required, _) = engine
-        .pool
+        
         .next_escalated_pause_for_server_name("escalate_srv");
     assert!(
         manual_required,
@@ -1367,7 +1367,7 @@ async fn test_par2_recovery_fetch_during_primary_backoff_does_not_fail_on_backup
 
     let engine = NzbEngine::new(cfg).unwrap();
     engine
-        .pool
+        
         .set_connection_limit_backoff_base(Duration::from_millis(15));
 
     let add = engine
@@ -1386,18 +1386,18 @@ async fn test_par2_recovery_fetch_during_primary_backoff_does_not_fail_on_backup
 
     // Download phase succeeds (with 1 missing data segment; recovery volume held back for PP).
     assert!(engine.download_next_job().await.unwrap());
-    let mid_job = engine.store.get_job(&nzo_id).unwrap().unwrap();
+    let mid_job = engine.get_job(&nzo_id).unwrap().unwrap();
     assert_eq!(mid_job.status, JobStatus::Verifying);
 
     // Disconnect idle connections and put primary under 502 simultaneous IP limit right before PP!
-    engine.pool.disconnect_idle().await;
+    engine.disconnect_idle_connections().await;
     *primary_state.auth_error_always.lock() =
         Some("502 max number of simultaneous IP addresses reached: 2".to_string());
 
     // Post-processing attempts on-demand PAR2 recovery fetch; primary hits 502 and backup returns 430.
     // Job must NOT fail as unrepairable — it must pause recoverably in Verifying!
     assert!(engine.postproc_next_job().await.unwrap());
-    let paused_job = engine.store.get_job(&nzo_id).unwrap().unwrap();
+    let paused_job = engine.get_job(&nzo_id).unwrap().unwrap();
     assert_eq!(
         paused_job.status,
         JobStatus::Verifying,
@@ -1415,7 +1415,7 @@ async fn test_par2_recovery_fetch_during_primary_backoff_does_not_fail_on_backup
     assert!(engine.check_timed_pause_expiry());
     engine.run_until_idle().await.unwrap();
 
-    let done = engine.store.get_job(&nzo_id).unwrap().unwrap();
+    let done = engine.get_job(&nzo_id).unwrap().unwrap();
     assert_eq!(done.status, JobStatus::Completed);
     assert!(done.fail_message.is_empty());
     assert_eq!(
@@ -1449,7 +1449,7 @@ async fn test_temporary_provider_limit_does_not_shorten_existing_manual_pause() 
 
     let engine = NzbEngine::new(cfg).unwrap();
     engine
-        .pool
+        
         .set_connection_limit_backoff_base(Duration::from_millis(15));
 
     // User manually pauses indefinitely while a Force job still executes and hits a temporary 502 limit.
@@ -1535,7 +1535,7 @@ async fn test_transient_backup_auth_failure_recovers_on_next_job_and_repeated_fa
         let nzo1 = add1.nzo_ids[0].clone();
         engine.run_until_idle().await.unwrap();
         assert!(!engine.is_global_paused());
-        assert_eq!(engine.store.get_job(&nzo1).unwrap().unwrap().status, JobStatus::Failed);
+        assert_eq!(engine.get_job(&nzo1).unwrap().unwrap().status, JobStatus::Failed);
         let sessions_after_job1 = backup_state.sessions_opened.load(Ordering::SeqCst);
         assert_eq!(sessions_after_job1, 1);
 
@@ -1555,7 +1555,7 @@ async fn test_transient_backup_auth_failure_recovers_on_next_job_and_repeated_fa
         let nzo2 = add2.nzo_ids[0].clone();
         engine.run_until_idle().await.unwrap();
 
-        let job2 = engine.store.get_job(&nzo2).unwrap().unwrap();
+        let job2 = engine.get_job(&nzo2).unwrap().unwrap();
         assert_eq!(
             job2.status,
             JobStatus::Completed,
@@ -1609,7 +1609,7 @@ async fn test_transient_backup_auth_failure_recovers_on_next_job_and_repeated_fa
             let nzo = add.nzo_ids[0].clone();
             engine.run_until_idle().await.unwrap();
             assert!(!engine.is_global_paused());
-            let j = engine.store.get_job(&nzo).unwrap().unwrap();
+            let j = engine.get_job(&nzo).unwrap().unwrap();
             assert_eq!(j.status, JobStatus::Failed);
             assert!(
                 j.warnings.iter().any(|w| w.contains("backup_bad")),
@@ -1683,7 +1683,7 @@ async fn test_auth_errors_with_try_again_pause_without_retry_storm_and_temp_outa
             sessions <= 4,
             "reply '{line}' must NOT cause an auth retry storm (got {sessions} sessions)"
         );
-        let job = engine.store.get_job(&nzo_id).unwrap().unwrap();
+        let job = engine.get_job(&nzo_id).unwrap().unwrap();
         assert_eq!(
             job.status,
             JobStatus::Queued,
@@ -1695,7 +1695,7 @@ async fn test_auth_errors_with_try_again_pause_without_retry_storm_and_temp_outa
             diag.pause_remaining_secs, 0,
             "reply '{line}' must enter credential pause requiring user fix"
         );
-        let segs = engine.store.get_file_segments(&nzo_id, 0).unwrap();
+        let segs = engine.get_file_segments(&nzo_id, 0).unwrap();
         assert!(segs.iter().all(|s| s.state == SegmentState::Pending));
 
         nntp.shutdown();
@@ -1718,7 +1718,7 @@ async fn test_auth_errors_with_try_again_pause_without_retry_storm_and_temp_outa
         cfg.max_art_tries = 2;
         let engine = NzbEngine::new(cfg).unwrap();
         engine
-            .pool
+            
             .set_connection_limit_backoff_base(Duration::from_millis(15));
 
         let add = engine
@@ -1742,7 +1742,7 @@ async fn test_auth_errors_with_try_again_pause_without_retry_storm_and_temp_outa
             sessions <= 6,
             "temporary auth outage must stay bounded via provider backoff (got {sessions})"
         );
-        let job = engine.store.get_job(&nzo_id).unwrap().unwrap();
+        let job = engine.get_job(&nzo_id).unwrap().unwrap();
         assert_eq!(job.status, JobStatus::Queued);
         let diag = engine.diagnostics();
         assert!(diag.global_paused);
@@ -1750,7 +1750,7 @@ async fn test_auth_errors_with_try_again_pause_without_retry_storm_and_temp_outa
             diag.pause_remaining_secs >= 1,
             "temporary auth backend outage must enter timed recoverable pause"
         );
-        let segs = engine.store.get_file_segments(&nzo_id, 0).unwrap();
+        let segs = engine.get_file_segments(&nzo_id, 0).unwrap();
         assert!(segs.iter().all(|s| s.state == SegmentState::Pending));
 
         // Backend recovers -> timed expiry auto-resumes and completes cleanly
@@ -1759,7 +1759,7 @@ async fn test_auth_errors_with_try_again_pause_without_retry_storm_and_temp_outa
         assert!(engine.check_timed_pause_expiry());
         engine.run_until_idle().await.unwrap();
 
-        let done = engine.store.get_job(&nzo_id).unwrap().unwrap();
+        let done = engine.get_job(&nzo_id).unwrap().unwrap();
         assert_eq!(done.status, JobStatus::Completed);
         assert_eq!(
             sha256_hex(&std::fs::read(done.final_dir.unwrap().join("payload.bin")).unwrap()),
@@ -1832,7 +1832,7 @@ async fn test_multi_connection_backup_concurrent_auth_glitch_recovers_on_next_jo
     let nzo1 = add1.nzo_ids[0].clone();
     engine.run_until_idle().await.unwrap();
     assert!(!engine.is_global_paused());
-    let j1 = engine.store.get_job(&nzo1).unwrap().unwrap();
+    let j1 = engine.get_job(&nzo1).unwrap().unwrap();
     assert_eq!(j1.status, JobStatus::Failed);
     assert!(
         !j1.warnings
@@ -1863,7 +1863,7 @@ async fn test_multi_connection_backup_concurrent_auth_glitch_recovers_on_next_jo
     let nzo2 = add2.nzo_ids[0].clone();
     engine.run_until_idle().await.unwrap();
 
-    let j2 = engine.store.get_job(&nzo2).unwrap().unwrap();
+    let j2 = engine.get_job(&nzo2).unwrap().unwrap();
     assert_eq!(
         j2.status,
         JobStatus::Completed,
@@ -1910,7 +1910,7 @@ async fn test_retention_promoted_backup_transient_auth_recovers_automatically() 
 
     let engine = NzbEngine::new(cfg).unwrap();
     engine
-        .pool
+        
         .set_connection_limit_backoff_base(Duration::from_millis(15));
 
     let add = engine
@@ -1940,7 +1940,7 @@ async fn test_retention_promoted_backup_transient_auth_recovers_automatically() 
         reason.contains("auto-retry once") && reason.contains("backup_long_ret"),
         "expected single-retry auth pause reason, got: {reason:?}"
     );
-    let job = engine.store.get_job(&nzo_id).unwrap().unwrap();
+    let job = engine.get_job(&nzo_id).unwrap().unwrap();
     assert_eq!(job.status, JobStatus::Queued);
 
     // Wait for timed expiry -> automatic probe on backup succeeds and job completes!
@@ -1948,7 +1948,7 @@ async fn test_retention_promoted_backup_transient_auth_recovers_automatically() 
     assert!(engine.check_timed_pause_expiry());
     engine.run_until_idle().await.unwrap();
 
-    let done = engine.store.get_job(&nzo_id).unwrap().unwrap();
+    let done = engine.get_job(&nzo_id).unwrap().unwrap();
     assert_eq!(done.status, JobStatus::Completed);
     assert_eq!(
         sha256_hex(&std::fs::read(done.final_dir.unwrap().join("payload.bin")).unwrap()),
@@ -1985,7 +1985,7 @@ async fn test_retention_promoted_backup_persistent_auth_transitions_to_manual_pa
 
     let engine = NzbEngine::new(cfg).unwrap();
     engine
-        .pool
+        
         .set_connection_limit_backoff_base(Duration::from_millis(15));
 
     let add = engine
@@ -2035,9 +2035,9 @@ async fn test_retention_promoted_backup_persistent_auth_transitions_to_manual_pa
         reason2.starts_with("Provider 'backup_long_ret' authentication failed"),
         "round 2 unexpected pause reason: {reason2:?}"
     );
-    let job = engine.store.get_job(&nzo_id).unwrap().unwrap();
+    let job = engine.get_job(&nzo_id).unwrap().unwrap();
     assert_eq!(job.status, JobStatus::Queued);
-    let segs = engine.store.get_file_segments(&nzo_id, 0).unwrap();
+    let segs = engine.get_file_segments(&nzo_id, 0).unwrap();
     assert!(segs.iter().all(|s| s.state == SegmentState::Pending));
 
     primary.shutdown();
@@ -2074,7 +2074,7 @@ async fn test_retention_promoted_backup_temp_481_defers_and_recovers_automatical
 
     let engine = NzbEngine::new(cfg).unwrap();
     engine
-        .pool
+        
         .set_connection_limit_backoff_base(Duration::from_millis(250));
 
     let add = engine
@@ -2102,7 +2102,7 @@ async fn test_retention_promoted_backup_temp_481_defers_and_recovers_automatical
         engine.is_job_provider_deferred(&nzo_id),
         "old post must be deferred for timed auto-retry on backup_long_ret"
     );
-    let job = engine.store.get_job(&nzo_id).unwrap().unwrap();
+    let job = engine.get_job(&nzo_id).unwrap().unwrap();
     assert_eq!(job.status, JobStatus::Queued);
 
     // Wait for timed expiry -> automatic probe on backup succeeds and job completes!
@@ -2110,7 +2110,7 @@ async fn test_retention_promoted_backup_temp_481_defers_and_recovers_automatical
     assert!(engine.check_timed_pause_expiry());
     engine.run_until_idle().await.unwrap();
 
-    let done = engine.store.get_job(&nzo_id).unwrap().unwrap();
+    let done = engine.get_job(&nzo_id).unwrap().unwrap();
     assert_eq!(done.status, JobStatus::Completed);
     assert_eq!(
         sha256_hex(&std::fs::read(done.final_dir.unwrap().join("payload.bin")).unwrap()),
@@ -2182,7 +2182,7 @@ async fn test_backup_temp_auth_outage_and_optional_limit_do_not_pause_queue_or_b
 
         let engine = NzbEngine::new(cfg).unwrap();
         engine
-            .pool
+            
             .set_connection_limit_backoff_base(Duration::from_millis(15));
 
         let add1 = engine
@@ -2219,7 +2219,7 @@ async fn test_backup_temp_auth_outage_and_optional_limit_do_not_pause_queue_or_b
             !engine.is_global_paused(),
             "scenario '{label}' must NOT pause the global queue"
         );
-        let j2 = engine.store.get_job(&nzo2).unwrap().unwrap();
+        let j2 = engine.get_job(&nzo2).unwrap().unwrap();
         assert_eq!(
             j2.status,
             JobStatus::Completed,
@@ -2230,7 +2230,7 @@ async fn test_backup_temp_auth_outage_and_optional_limit_do_not_pause_queue_or_b
             job2_sha
         );
 
-        let j1 = engine.store.get_job(&nzo1).unwrap().unwrap();
+        let j1 = engine.get_job(&nzo1).unwrap().unwrap();
         if !backup_optional {
             assert_eq!(
                 j1.status,
@@ -2238,7 +2238,7 @@ async fn test_backup_temp_auth_outage_and_optional_limit_do_not_pause_queue_or_b
                 "scenario '{label}': non-optional backup temporary outage must defer job1 per-job rather than failing as missing"
             );
             assert!(engine.is_job_provider_deferred(&nzo1));
-            let segs = engine.store.get_file_segments(&nzo1, 0).unwrap();
+            let segs = engine.get_file_segments(&nzo1, 0).unwrap();
             assert_eq!(segs[1].state, SegmentState::Pending);
 
             // Once the backup auth backend recovers and the deferral expires, job1 completes cleanly.
@@ -2248,7 +2248,7 @@ async fn test_backup_temp_auth_outage_and_optional_limit_do_not_pause_queue_or_b
             assert!(engine.check_timed_pause_expiry());
             engine.run_until_idle().await.unwrap();
 
-            let j1_done = engine.store.get_job(&nzo1).unwrap().unwrap();
+            let j1_done = engine.get_job(&nzo1).unwrap().unwrap();
             assert_eq!(j1_done.status, JobStatus::Completed);
             assert_eq!(
                 sha256_hex(&std::fs::read(j1_done.final_dir.unwrap().join("payload.bin")).unwrap()),
@@ -2262,7 +2262,7 @@ async fn test_backup_temp_auth_outage_and_optional_limit_do_not_pause_queue_or_b
             );
         }
 
-        let warnings = engine.store.list_warnings().unwrap();
+        let warnings = engine.list_warnings().unwrap();
         assert!(
             warnings.iter().any(|w| w.text.contains("backup_degraded")),
             "scenario '{label}' should record a warning for backup_degraded, got {:?}",
@@ -2306,7 +2306,7 @@ async fn test_required_backup_temp_auth_outage_pauses_and_recovers() {
 
     let engine = NzbEngine::new(cfg).unwrap();
     engine
-        .pool
+        
         .set_connection_limit_backoff_base(Duration::from_millis(15));
 
     let add = engine
@@ -2331,13 +2331,13 @@ async fn test_required_backup_temp_auth_outage_pauses_and_recovers() {
         "required backup temp auth outage must enter timed recoverable pause, got {:?}",
         diag
     );
-    let job = engine.store.get_job(&nzo_id).unwrap().unwrap();
+    let job = engine.get_job(&nzo_id).unwrap().unwrap();
     assert_eq!(
         job.status,
         JobStatus::Queued,
         "job must stay Queued rather than permanently failing as Missing"
     );
-    let segs = engine.store.get_file_segments(&nzo_id, 0).unwrap();
+    let segs = engine.get_file_segments(&nzo_id, 0).unwrap();
     assert_eq!(segs[1].state, SegmentState::Pending);
 
     // Clear the transient auth outage, expire timed pause, and verify clean completion
@@ -2346,7 +2346,7 @@ async fn test_required_backup_temp_auth_outage_pauses_and_recovers() {
     assert!(engine.check_timed_pause_expiry());
     engine.run_until_idle().await.unwrap();
 
-    let done = engine.store.get_job(&nzo_id).unwrap().unwrap();
+    let done = engine.get_job(&nzo_id).unwrap().unwrap();
     assert_eq!(done.status, JobStatus::Completed);
     assert_eq!(
         sha256_hex(&std::fs::read(done.final_dir.unwrap().join("payload.bin")).unwrap()),
@@ -2392,7 +2392,7 @@ async fn test_sole_optional_server_transient_limit_and_temp_auth_recover_without
 
         let engine = NzbEngine::new(cfg).unwrap();
         engine
-            .pool
+            
             .set_connection_limit_backoff_base(Duration::from_millis(15));
 
         let add = engine
@@ -2416,7 +2416,7 @@ async fn test_sole_optional_server_transient_limit_and_temp_auth_recover_without
             engine.run_until_idle().await.unwrap();
         }
 
-        let done = engine.store.get_job(&nzo_id).unwrap().unwrap();
+        let done = engine.get_job(&nzo_id).unwrap().unwrap();
         assert_eq!(
             done.status,
             JobStatus::Completed,

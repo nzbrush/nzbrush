@@ -99,7 +99,7 @@ async fn streaming_par2_verify_on_demand_fetch_inplace_repair_multiset_and_unico
         .unwrap();
     engine.run_until_idle().await.unwrap();
 
-    let hist = engine.store.get_history_item(&add.nzo_ids[0]).unwrap().unwrap();
+    let hist = engine.get_history_item(&add.nzo_ids[0]).unwrap().unwrap();
     assert_eq!(hist.status, "Completed");
     // Verify streaming verification reported reread=0B in stage log!
     let stage_text = serde_json::to_string(&hist.stage_log).unwrap();
@@ -146,7 +146,7 @@ async fn streaming_par2_verify_on_demand_fetch_inplace_repair_multiset_and_unico
         .unwrap();
     engine2.run_until_idle().await.unwrap();
 
-    let hist2 = engine2.store.get_history_item(&add2.nzo_ids[0]).unwrap().unwrap();
+    let hist2 = engine2.get_history_item(&add2.nzo_ids[0]).unwrap().unwrap();
     assert_eq!(hist2.status, "Completed", "PAR2 repair should succeed: {:?}", hist2.fail_message);
     assert_eq!(
         sha256_hex(&std::fs::read(dir.path().join("repair/complete/par2-repaired/set1_alpha.bin")).unwrap()),
@@ -175,7 +175,7 @@ async fn streaming_par2_verify_on_demand_fetch_inplace_repair_multiset_and_unico
         .await
         .unwrap();
     engine3.run_until_idle().await.unwrap();
-    let hist3 = engine3.store.get_history_item(&add3.nzo_ids[0]).unwrap().unwrap();
+    let hist3 = engine3.get_history_item(&add3.nzo_ids[0]).unwrap().unwrap();
     assert_eq!(hist3.status, "Failed");
     assert!(hist3.fail_message.contains("PAR2 repair failed"));
 
@@ -289,7 +289,7 @@ async fn direct_unpack_fallback_passwords_formats_levels_and_cleanup() {
         assert!(!out_dir.join("trash.nfo").exists(), "Cleanup pattern removed .nfo");
         assert!(!out_dir.join("rel.part1.rar").exists(), "Level 3 deleted source RARs");
 
-        let hist = engine.store.get_history_item(&nzo_id).unwrap().unwrap();
+        let hist = engine.get_history_item(&nzo_id).unwrap().unwrap();
         let slog = serde_json::to_string(&hist.stage_log).unwrap();
         assert!(slog.contains("Direct Unpack completed"), "Stage log: {slog}");
         srv.shutdown();
@@ -335,7 +335,7 @@ async fn direct_unpack_fallback_passwords_formats_levels_and_cleanup() {
         let nzo_id = add.nzo_ids[0].clone();
         engine.run_until_idle().await.unwrap();
 
-        let paused = engine.store.get_job(&nzo_id).unwrap().unwrap();
+        let paused = engine.get_job(&nzo_id).unwrap().unwrap();
         assert_eq!(paused.status, JobStatus::Paused);
 
         // Supply correct password via retry and complete!
@@ -414,7 +414,7 @@ async fn direct_unpack_fallback_passwords_formats_levels_and_cleanup() {
             .await
             .unwrap();
         eng2.run_until_idle().await.unwrap();
-        let h2 = eng2.store.get_history_item(&add2.nzo_ids[0]).unwrap().unwrap();
+        let h2 = eng2.get_history_item(&add2.nzo_ids[0]).unwrap().unwrap();
         assert_eq!(h2.status, "Failed");
         assert!(h2.fail_message.contains("Unwanted extension"));
 
@@ -582,11 +582,11 @@ async fn category_conflict_matrix_queue_control_and_sorting() {
     // Only Force job runs while globally paused!
     engine.run_until_idle().await.unwrap();
     assert_eq!(
-        engine.store.get_history_item(&add_force.nzo_ids[0]).unwrap().unwrap().status,
+        engine.get_history_item(&add_force.nzo_ids[0]).unwrap().unwrap().status,
         "Completed"
     );
     assert!(
-        engine.store.get_job(&add_norm.nzo_ids[0]).unwrap().is_some(),
+        engine.get_job(&add_norm.nzo_ids[0]).unwrap().is_some(),
         "Normal job must remain queued while globally paused"
     );
 

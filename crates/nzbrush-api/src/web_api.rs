@@ -510,10 +510,7 @@ pub fn handle_reset_server_stats(
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| matches!(s.as_str(), "day" | "week" | "month" | "all"))
         .unwrap_or_else(|| "all".to_string());
-    let updated = engine.pool.reset_server_stats(server, &scope);
-    for st in &updated {
-        let _ = engine.store.upsert_server_stats(st);
-    }
+    let _ = engine.reset_server_stats(server, &scope);
     (
         StatusCode::OK,
         json!({
@@ -1343,7 +1340,7 @@ pub fn handle_rss_items(
         .or_else(|| params.get("value"))
         .map(|s| s.trim())
         .unwrap_or("");
-    match engine.store.list_rss_items(name) {
+    match engine.list_rss_items(name) {
         Ok(items) => {
             let safe: Vec<Value> = items
                 .into_iter()
@@ -2106,7 +2103,7 @@ pub fn validate_backup_destination(
         p.to_path_buf()
     };
 
-    let live_db = norm(engine.store.db_path());
+    let live_db = norm(engine.state_db_path());
     let live_db_name = live_db
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())

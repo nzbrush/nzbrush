@@ -41,7 +41,8 @@ use nzbrush_core::par2::{
 use nzbrush_core::schedule::{due_schedules_at, startup_effective_actions};
 use nzbrush_core::state::{
     CleanRestartFileRecord, HistoryRecord, JobFileRecord, JobRecord, JobSegmentRecord, JobSource,
-    JobStatus, QueueRepairReport, RssItemRecord, SegmentState, StageLogEntry, StateStore,
+    JobStatus, QueueRepairReport, RssItemRecord, ScriptLogRecord, SegmentState, ServerStatsRecord,
+    StageLogEntry, StateStore, WarningEntry,
 };
 use nzbrush_core::storage::{FileAssembler, ResourceLimiter};
 use nzbrush_core::yenc::{decode_yenc, YencFrame};
@@ -351,9 +352,9 @@ struct DeferredJobWait {
 /// PAR2, Direct Unpack, watch folder, RSS, indexers, schedules, scripts, and notifications.
 pub struct NzbEngine {
     pub config: Mutex<Config>,
-    config_path: Mutex<Option<PathBuf>>,
-    pub store: Arc<StateStore>,
-    pub pool: Arc<ProviderPool>,
+    config_path: Option<PathBuf>,
+    store: Arc<StateStore>,
+    pool: Arc<ProviderPool>,
     pub limiter: Arc<ResourceLimiter>,
     pub faults: Arc<FaultInjector>,
     pub notifier: Arc<Notifier>,
@@ -425,7 +426,17 @@ pub struct NzbEngine {
 }
 
 impl NzbEngine {
-    pub fn new(mut cfg: Config) -> Result<Arc<Self>> {
+    pub fn new(cfg: Config) -> Result<Arc<Self>> {
+        Self::new_inner(cfg, None)
+    }
+
+    /// Construct an engine bound to a TOML configuration path so runtime config mutations persist
+    /// across restarts.
+    pub fn with_config_path(cfg: Config, config_path: PathBuf) -> Result<Arc<Self>> {
+        Self::new_inner(cfg, Some(config_path))
+    }
+
+    fn new_inner(mut cfg: Config, config_path: Option<PathBuf>) -> Result<Arc<Self>> {
         cfg.ensure_dirs()?;
         // Clean up any leftover upload temp files from an abrupt previous shutdown.
         let _ = std::fs::remove_dir_all(cfg.admin_dir.join("upload_tmp"));
@@ -453,7 +464,7 @@ impl NzbEngine {
 
         let engine = Arc::new(Self {
             config: Mutex::new(cfg),
-            config_path: Mutex::new(None),
+            config_path,
             store,
             pool,
             limiter,
@@ -516,27 +527,195 @@ impl NzbEngine {
         Ok(engine)
     }
 
-    /// Bind a TOML configuration path so runtime config mutations persist across restarts.
-    pub fn set_config_path(&self, path: PathBuf) {
-        *self.config_path.lock() = Some(path);
-    }
-
     /// Return the bound configuration file path if explicitly set.
     pub fn config_path(&self) -> Option<PathBuf> {
-        self.config_path.lock().clone()
+        self.config_path.clone()
     }
 
     /// Persist the current in-memory configuration to `config_path` if configured.
     /// Runtime-only speedlimit percentage and active limit are excluded so they reset on restart,
     /// while `bandwidth_max_bps` persists in TOML.
     pub fn persist_config(&self) -> Result<()> {
-        let Some(path) = self.config_path.lock().clone() else {
+        let Some(ref path) = self.config_path else {
             return Ok(());
         };
         let mut cfg = self.config.lock().clone();
         cfg.speedlimit_percent = None;
         cfg.bandwidth_limit_bps = 0;
-        cfg.save_toml(&path)
+        cfg.save_toml(path)
+    }
+
+    // ── Queue, history, warnings, RSS & state DB facade ────────────────────────
+
+    pub fn list_active_jobs(&self) -> Result<Vec<JobRecord>> {
+        self.store.list_active_jobs()
+    }
+
+    pub fn get_job(&self, nzo_id: &str) -> Result<Option<JobRecord>> {
+        self.store.get_job(nzo_id)
+    }
+
+    pub fn update_job_record(&self, job: &JobRecord) -> Result<()> {
+        self.store.update_job(job)
+    }
+
+    pub fn get_job_files(&self, nzo_id: &str) -> Result<Vec<JobFileRecord>> {
+        self.store.get_job_files(nzo_id)
+    }
+
+    pub fn update_job_file_meta(
+        &self,
+        nzo_id: &str,
+        file_index: usize,
+        actual_total_size: Option<u64>,
+        declared_crc32: Option<u32>,
+        completed: bool,
+    ) -> Result<()> {
+        self.store.update_job_file_meta(
+            nzo_id,
+            file_index,
+            actual_total_size,
+            declared_crc32,
+            completed,
+        )
+    }
+
+    pub fn get_file_segments(
+        &self,
+        nzo_id: &str,
+        file_index: usize,
+    ) -> Result<Vec<JobSegmentRecord>> {
+        self.store.get_file_segments(nzo_id, file_index)
+    }
+
+    pub fn mark_segments_verified_batch(
+        &self,
+        nzo_id: &str,
+        file_index: usize,
+        updates: &[(u32, u64, u64, u32)],
+        delta_job_bytes: u64,
+    ) -> Result<()> {
+        self.store
+            .mark_segments_verified_batch(nzo_id, file_index, updates, delta_job_bytes)
+    }
+
+    pub fn list_history(
+        &self,
+        archived: bool,
+        failed_only: bool,
+        category: Option<&str>,
+        search: Option<&str>,
+    ) -> Result<Vec<HistoryRecord>> {
+        self.store
+            .list_history(archived, failed_only, category, search)
+    }
+
+    pub fn get_history_item(&self, nzo_id: &str) -> Result<Option<HistoryRecord>> {
+        self.store.get_history_item(nzo_id)
+    }
+
+    pub fn upsert_history_record(&self, rec: &HistoryRecord) -> Result<()> {
+        self.store.upsert_history(rec)
+    }
+
+    pub fn archive_history_item(&self, nzo_id: &str, archived: bool) -> Result<bool> {
+        self.store.archive_history_item(nzo_id, archived)
+    }
+
+    pub fn purge_history(&self) -> Result<usize> {
+        self.store.purge_history()
+    }
+
+    pub fn record_warning(&self, kind: &str, text: &str) -> Result<()> {
+        self.store.record_warning(kind, text)
+    }
+
+    pub fn list_warnings(&self) -> Result<Vec<WarningEntry>> {
+        self.store.list_warnings()
+    }
+
+    pub fn clear_warnings(&self) -> Result<()> {
+        self.store.clear_warnings()
+    }
+
+    pub fn insert_script_log(&self, rec: &ScriptLogRecord) -> Result<()> {
+        self.store.insert_script_log(rec)
+    }
+
+    pub fn get_script_logs(&self, nzo_id: &str) -> Result<Vec<ScriptLogRecord>> {
+        self.store.get_script_logs(nzo_id)
+    }
+
+    pub fn get_last_script_line(&self, nzo_id: &str) -> Result<String> {
+        self.store.get_last_script_line(nzo_id)
+    }
+
+    pub fn list_rss_items(&self, feed_name: &str) -> Result<Vec<RssItemRecord>> {
+        self.store.list_rss_items(feed_name)
+    }
+
+    pub fn state_db_path(&self) -> &Path {
+        self.store.db_path()
+    }
+
+    pub fn backup_state_db(&self, dest_path: &Path) -> Result<()> {
+        self.store.backup_to(dest_path)
+    }
+
+    /// Restore the state database from a backup and invalidate in-memory resume/PAR2/unpack
+    /// caches so runtime state cannot diverge from the restored database.
+    pub fn restore_state_db(&self, backup_path: &Path) -> Result<()> {
+        self.store.restore_from(backup_path)?;
+        self.clean_resume_cache.lock().clear();
+        self.clean_par2_cache.lock().clear();
+        self.paused_direct_unpack_cache.lock().clear();
+        self.deferred_jobs.lock().clear();
+        self.deferred_job_rounds.lock().clear();
+        Ok(())
+    }
+
+    // ── NNTP provider pool facade ──────────────────────────────────────────────
+
+    pub fn server_stats(&self) -> Vec<ServerStatsRecord> {
+        self.pool.all_stats()
+    }
+
+    pub fn server_runtime_metrics(&self) -> HashMap<String, (usize, usize, u64)> {
+        self.pool.server_runtime_metrics()
+    }
+
+    /// Reset runtime statistics for one named server or all servers and persist the reset
+    /// snapshot into the state store atomically.
+    pub fn reset_server_stats(
+        &self,
+        server_name: Option<&str>,
+        scope: &str,
+    ) -> Vec<ServerStatsRecord> {
+        let updated = self.pool.reset_server_stats(server_name, scope);
+        for st in &updated {
+            let _ = self.store.upsert_server_stats(st);
+        }
+        updated
+    }
+
+    pub async fn disconnect_idle_connections(&self) {
+        self.pool.disconnect_idle().await;
+    }
+
+    pub fn set_connection_limit_backoff_base(&self, base: Duration) {
+        self.pool.set_connection_limit_backoff_base(base);
+    }
+
+    pub fn provider_success_epoch(&self, server_name: &str) -> u64 {
+        self.pool.provider_success_epoch(server_name)
+    }
+
+    pub fn clear_provider_backoff_for_server(&self, server_name: &str) {
+        self.pool.clear_provider_backoff_for_server(server_name);
+    }
+
+    pub fn next_escalated_pause_for_server_name(&self, server_name: &str) -> (u64, bool, u64) {
+        self.pool.next_escalated_pause_for_server_name(server_name)
     }
 
     pub fn config_snapshot(&self) -> Config {
@@ -8192,8 +8371,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let cfg_path = tmp.path().join("nzbrush.toml");
         let cfg = Config::with_base_dir(tmp.path().join("data"));
-        let engine = NzbEngine::new(cfg).unwrap();
-        engine.set_config_path(cfg_path.clone());
+        let engine = NzbEngine::with_config_path(cfg, cfg_path.clone()).unwrap();
 
         engine.set_bandwidth_max(50 * 1024 * 1024);
         engine.set_speed_limit_spec(20 * 1024 * 1024, Some(40));
@@ -8879,8 +9057,7 @@ mod tests {
         let mut init_cfg = Config::with_base_dir(tmp.path().join("data"));
         init_cfg.bandwidth_max_bps = 50 * 1024 * 1024;
         init_cfg.bandwidth_limit_bps = 0;
-        let engine = NzbEngine::new(init_cfg).unwrap();
-        engine.set_config_path(cfg_path.clone());
+        let engine = NzbEngine::with_config_path(init_cfg, cfg_path.clone()).unwrap();
         assert_eq!(
             engine.diagnostics().bandwidth_limit_bps,
             50 * 1024 * 1024,

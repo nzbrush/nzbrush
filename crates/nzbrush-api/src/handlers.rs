@@ -405,7 +405,7 @@ fn multipart_error_response(
     let err_str = redact_urls_in_text(&err.to_string());
     let msg = format!("Multipart upload error: {err_str}");
     if authenticated {
-        let _ = engine.store.record_warning("WARNING", &msg);
+        let _ = engine.record_warning("WARNING", &msg);
     }
     let output_fmt = params
         .get("output")
@@ -1047,7 +1047,7 @@ async fn dispatch_api(
         "server_stats" => handle_server_stats(&engine),
         "reset_server_stats" => web_api::handle_reset_server_stats(&engine, &params),
         "disconnect" => {
-            engine.pool.disconnect_idle().await;
+            engine.disconnect_idle_connections().await;
             (StatusCode::OK, json!({ "status": true }))
         }
         "test_server" => web_api::handle_test_server(&engine, &params).await,
@@ -1343,7 +1343,7 @@ async fn dispatch_api(
                         StatusCode::BAD_REQUEST,
                         json!({ "status": false, "error": e }),
                     ),
-                    Ok(()) => match engine.store.backup_to(&dest) {
+                    Ok(()) => match engine.backup_state_db(&dest) {
                         Ok(()) => (
                             StatusCode::OK,
                             json!({
@@ -1383,7 +1383,7 @@ async fn dispatch_api(
                     StatusCode::FORBIDDEN,
                     json!({ "status": false, "error": format!("Restore path rejected: {e}") }),
                 ),
-                Ok(src) => match engine.store.restore_from(&src) {
+                Ok(src) => match engine.restore_state_db(&src) {
                     Ok(()) => (
                         StatusCode::OK,
                         json!({
@@ -1485,7 +1485,7 @@ async fn handle_addfile(
 ) -> (StatusCode, Value) {
     let Some((fname, bytes)) = uploaded else {
         let msg = "Missing multipart NZB file (name or nzbfile)";
-        let _ = engine.store.record_warning("WARNING", msg);
+        let _ = engine.record_warning("WARNING", msg);
         return (
             StatusCode::OK,
             json!({ "status": false, "nzo_ids": [], "error": msg }),
@@ -1504,12 +1504,12 @@ async fn handle_addfile(
                 let msg = safe_rejected
                     .clone()
                     .unwrap_or_else(|| format!("Invalid NZB file '{fname}'"));
-                let _ = engine.store.record_warning("WARNING", &msg);
+                let _ = engine.record_warning("WARNING", &msg);
             } else if safe_warnings.iter().any(|w| {
                 w.contains("salvaged") || w.contains("Truncated") || w.contains("trailing")
             }) {
                 let detail = safe_warnings.join("; ");
-                let _ = engine.store.record_warning(
+                let _ = engine.record_warning(
                     "WARNING",
                     &format!("Incomplete NZB file '{fname}' salvaged: {detail}"),
                 );
@@ -1527,7 +1527,7 @@ async fn handle_addfile(
         Err(e) => {
             let err_str = redact_urls_in_text(&e.to_string());
             let msg = format!("Invalid NZB file '{fname}': {err_str}");
-            let _ = engine.store.record_warning("WARNING", &msg);
+            let _ = engine.record_warning("WARNING", &msg);
             (
                 StatusCode::OK,
                 json!({ "status": false, "nzo_ids": [], "error": msg }),
@@ -1559,7 +1559,7 @@ fn handle_addurl(
         Err(e) => {
             let err_str = redact_urls_in_text(&e.to_string().replace(url, &safe_url));
             let msg = format!("URL Fetching failed; {err_str}");
-            let _ = engine.store.record_warning("WARNING", &msg);
+            let _ = engine.record_warning("WARNING", &msg);
             (
                 StatusCode::OK,
                 json!({
@@ -1600,12 +1600,12 @@ async fn handle_addlocalfile(
                 let msg = safe_rejected
                     .clone()
                     .unwrap_or_else(|| format!("Invalid NZB file {fname}"));
-                let _ = engine.store.record_warning("WARNING", &msg);
+                let _ = engine.record_warning("WARNING", &msg);
             } else if safe_warnings.iter().any(|w| {
                 w.contains("salvaged") || w.contains("Truncated") || w.contains("trailing")
             }) {
                 let detail = safe_warnings.join("; ");
-                let _ = engine.store.record_warning(
+                let _ = engine.record_warning(
                     "WARNING",
                     &format!("Incomplete NZB file '{fname}' salvaged: {detail}"),
                 );
@@ -1623,7 +1623,7 @@ async fn handle_addlocalfile(
         Err(e) => {
             let err_str = redact_urls_in_text(&e.to_string());
             let msg = format!("Invalid NZB file {fname}, skipping ({err_str})");
-            let _ = engine.store.record_warning("WARNING", &msg);
+            let _ = engine.record_warning("WARNING", &msg);
             (
                 StatusCode::OK,
                 json!({ "status": false, "nzo_ids": [], "error": msg }),
@@ -1675,7 +1675,7 @@ async fn handle_queue(
                     .unwrap_or(false);
                 let target_ids: Vec<String> = if value == "all" {
                     engine
-                        .store
+                        
                         .list_active_jobs()
                         .unwrap_or_default()
                         .into_iter()
@@ -1891,7 +1891,7 @@ async fn handle_queue(
         }
     }
 
-    let all_jobs = engine.store.list_active_jobs().unwrap_or_default();
+    let all_jobs = engine.list_active_jobs().unwrap_or_default();
     let total_unfiltered = all_jobs.len();
     let has_active_download = all_jobs.iter().any(|j| {
         matches!(
@@ -1972,7 +1972,7 @@ async fn handle_queue(
     } else {
         query_disk_space_gb(&cfg_snap.complete_dir)
     };
-    let warnings_count = engine.store.list_warnings().map(|w| w.len()).unwrap_or(0);
+    let warnings_count = engine.list_warnings().map(|w| w.len()).unwrap_or(0);
     let have_quota = cfg_snap.quota_size_bytes > 0;
     let left_quota_bytes = if have_quota {
         cfg_snap
@@ -2193,7 +2193,7 @@ fn handle_move_nzf_bulk(engine: &NzbEngine, params: &HashMap<String, String>) ->
         .move_job_files_direction(nzo_id, nzf_ids, direction, size)
         .unwrap_or(false);
     let current_nzf_ids: Vec<String> = engine
-        .store
+        
         .get_job_files(nzo_id)
         .unwrap_or_default()
         .into_iter()
@@ -2226,14 +2226,14 @@ fn handle_get_files(engine: &NzbEngine, params: &HashMap<String, String>) -> (St
             json!({ "status": false, "error": "Missing 'value' nzo_id" }),
         );
     };
-    let job = engine.store.get_job(nzo_id).ok().flatten();
+    let job = engine.get_job(nzo_id).ok().flatten();
     let now_ts = jiff::Timestamp::now().as_second();
     let job_age = job
         .as_ref()
         .map(|j| format_age_short(now_ts.saturating_sub(j.post_date.unwrap_or(j.created_at))))
         .unwrap_or_else(|| "0s".to_string());
 
-    let files = engine.store.get_job_files(nzo_id).unwrap_or_default();
+    let files = engine.get_job_files(nzo_id).unwrap_or_default();
     let list: Vec<Value> = files
         .into_iter()
         .filter(|f| !f.deleted)
@@ -2242,7 +2242,7 @@ fn handle_get_files(engine: &NzbEngine, params: &HashMap<String, String>) -> (St
                 0u64
             } else {
                 let verified_bytes: u64 = engine
-                    .store
+                    
                     .get_file_segments(&f.nzo_id, f.file_index)
                     .unwrap_or_default()
                     .into_iter()
@@ -2311,11 +2311,11 @@ fn handle_warnings(engine: &NzbEngine, params: &HashMap<String, String>) -> (Sta
         .map(|s| s.eq_ignore_ascii_case("clear"))
         .unwrap_or(false)
     {
-        let _ = engine.store.clear_warnings();
+        let _ = engine.clear_warnings();
         return (StatusCode::OK, json!({ "status": true }));
     }
     let warnings: Vec<_> = engine
-        .store
+        
         .list_warnings()
         .unwrap_or_default()
         .into_iter()
@@ -2343,13 +2343,13 @@ fn handle_history(engine: &NzbEngine, params: &HashMap<String, String>) -> (Stat
                 let target_ids: Vec<String> = match value {
                     "all" => {
                         let mut list = engine
-                            .store
+                            
                             .list_history(false, false, None, None)
                             .unwrap_or_default();
                         if include_archived {
                             list.extend(
                                 engine
-                                    .store
+                                    
                                     .list_history(true, false, None, None)
                                     .unwrap_or_default(),
                             );
@@ -2358,13 +2358,13 @@ fn handle_history(engine: &NzbEngine, params: &HashMap<String, String>) -> (Stat
                     }
                     "failed" => {
                         let mut list = engine
-                            .store
+                            
                             .list_history(false, true, None, None)
                             .unwrap_or_default();
                         if include_archived {
                             list.extend(
                                 engine
-                                    .store
+                                    
                                     .list_history(true, true, None, None)
                                     .unwrap_or_default(),
                             );
@@ -2373,13 +2373,13 @@ fn handle_history(engine: &NzbEngine, params: &HashMap<String, String>) -> (Stat
                     }
                     "completed" => {
                         let mut list = engine
-                            .store
+                            
                             .list_history(false, false, None, None)
                             .unwrap_or_default();
                         if include_archived {
                             list.extend(
                                 engine
-                                    .store
+                                    
                                     .list_history(true, false, None, None)
                                     .unwrap_or_default(),
                             );
@@ -2454,7 +2454,7 @@ fn handle_history(engine: &NzbEngine, params: &HashMap<String, String>) -> (Stat
                     .collect();
                 let mut ok = !ids.is_empty();
                 for id in ids {
-                    ok &= engine.store.archive_history_item(id, true).unwrap_or(false);
+                    ok &= engine.archive_history_item(id, true).unwrap_or(false);
                 }
                 return (StatusCode::OK, json!({ "status": ok }));
             }
@@ -2466,7 +2466,7 @@ fn handle_history(engine: &NzbEngine, params: &HashMap<String, String>) -> (Stat
                     .collect();
                 let mut ok = !ids.is_empty();
                 for id in ids {
-                    ok &= engine.store.archive_history_item(id, false).unwrap_or(false);
+                    ok &= engine.archive_history_item(id, false).unwrap_or(false);
                 }
                 return (StatusCode::OK, json!({ "status": ok }));
             }
@@ -2490,7 +2490,7 @@ fn handle_history(engine: &NzbEngine, params: &HashMap<String, String>) -> (Stat
     let search = params.get("search").map(|s| s.as_str()).filter(|s| !s.trim().is_empty());
 
     let all_in_view = engine
-        .store
+        
         .list_history(archived, false, None, None)
         .unwrap_or_default();
     let total_unfiltered = all_in_view.len();
@@ -2538,7 +2538,7 @@ fn handle_history(engine: &NzbEngine, params: &HashMap<String, String>) -> (Stat
     }
 
     let ppslots = engine
-        .store
+        
         .list_active_jobs()
         .unwrap_or_default()
         .iter()
@@ -2587,7 +2587,7 @@ fn handle_history(engine: &NzbEngine, params: &HashMap<String, String>) -> (Stat
 /// omits deprecated fields `completeness`, `meta`, `series`, `id`, `script_log`.
 fn history_to_slot(engine: &NzbEngine, h: &HistoryRecord) -> Value {
     let script_line = engine
-        .store
+        
         .get_last_script_line(&h.nzo_id)
         .unwrap_or_default();
     let time_added = h
@@ -2668,7 +2668,7 @@ fn handle_scriptlog(engine: &NzbEngine, params: &HashMap<String, String>) -> (St
         .or_else(|| params.get("value"))
         .map(|s| s.as_str())
         .unwrap_or("");
-    let logs = engine.store.get_script_logs(nzo_id).unwrap_or_default();
+    let logs = engine.get_script_logs(nzo_id).unwrap_or_default();
     let combined: String = logs
         .iter()
         .map(|l| format!("[{}:{}] (exit={})\n{}", l.stage, l.script_name, l.exit_code, l.output))
@@ -2686,9 +2686,9 @@ fn handle_scriptlog(engine: &NzbEngine, params: &HashMap<String, String>) -> (St
 fn handle_status(engine: &NzbEngine, full: bool) -> (StatusCode, Value) {
     let cfg = engine.config_snapshot();
     let diag = engine.diagnostics();
-    let active_jobs = engine.store.list_active_jobs().unwrap_or_default();
+    let active_jobs = engine.list_active_jobs().unwrap_or_default();
     let warnings: Vec<_> = engine
-        .store
+        
         .list_warnings()
         .unwrap_or_default()
         .into_iter()
@@ -2713,12 +2713,12 @@ fn handle_status(engine: &NzbEngine, full: bool) -> (StatusCode, Value) {
         0
     };
     let stats_by_name: HashMap<String, _> = engine
-        .pool
-        .all_stats()
+        
+        .server_stats()
         .into_iter()
         .map(|s| (s.server_name.clone(), s))
         .collect();
-    let live_by_name = engine.pool.server_runtime_metrics();
+    let live_by_name = engine.server_runtime_metrics();
     let servers_status: Vec<Value> = cfg
         .servers
         .iter()
@@ -2909,7 +2909,7 @@ fn local_today_key() -> String {
 
 /// `server_stats` endpoint exposing per-server byte totals, daily breakdown, and `articles_failed` counters.
 fn handle_server_stats(engine: &NzbEngine) -> (StatusCode, Value) {
-    let stats = engine.pool.all_stats();
+    let stats = engine.server_stats();
     let today = local_today_key();
     let mut servers_map = serde_json::Map::new();
     let mut grand_total = 0u64;
@@ -5068,8 +5068,7 @@ mod tests {
             ..Default::default()
         }];
         cfg.save_toml(&cfg_path).unwrap();
-        let engine = NzbEngine::new(cfg).unwrap();
-        engine.set_config_path(cfg_path);
+        let engine = NzbEngine::with_config_path(cfg, cfg_path).unwrap();
         let (addr, handle) = spawn_http_server(engine.clone(), "127.0.0.1:0")
             .await
             .unwrap();
@@ -5477,9 +5476,9 @@ mod tests {
             failure_url: None,
             content_hash: "abcdef0123456789".into(),
         };
-        engine.store.upsert_history(&rec).unwrap();
+        engine.upsert_history_record(&rec).unwrap();
         engine
-            .store
+            
             .insert_script_log(&ScriptLogRecord {
                 id: 0,
                 nzo_id: "hist-1".into(),
@@ -5826,9 +5825,9 @@ mod tests {
             assert_eq!(body["nzo_ids"], serde_json::json!([]));
             assert!(body["error"].as_str().is_some());
         }
-        assert!(engine.store.list_active_jobs().unwrap().is_empty());
-        assert!(engine.store.list_history(false, false, None, None).unwrap().is_empty());
-        assert_eq!(engine.store.list_warnings().unwrap().len(), 4);
+        assert!(engine.list_active_jobs().unwrap().is_empty());
+        assert!(engine.list_history(false, false, None, None).unwrap().is_empty());
+        assert_eq!(engine.list_warnings().unwrap().len(), 4);
 
         // 2. addurl on each malformed variant -> HTTP 200, status=true, nzo_ids=[id], Failed history entry
         for (fname, _) in &variants {
@@ -5848,7 +5847,7 @@ mod tests {
 
             let mut entry = None;
             for _ in 0..100 {
-                let hist = engine.store.list_history(false, false, None, None).unwrap();
+                let hist = engine.list_history(false, false, None, None).unwrap();
                 if let Some(found) = hist.into_iter().find(|h| h.nzo_id == id) {
                     entry = Some(found);
                     break;
@@ -5862,8 +5861,8 @@ mod tests {
                 format!("URL Fetching failed; Empty NZB file {fname}")
             );
         }
-        assert!(engine.store.list_active_jobs().unwrap().is_empty());
-        assert_eq!(engine.store.list_warnings().unwrap().len(), 8);
+        assert!(engine.list_active_jobs().unwrap().is_empty());
+        assert_eq!(engine.list_warnings().unwrap().len(), 8);
 
         // 3. addurl on valid NZB -> HTTP 200, status=true, enqueued
         let ok_url = format!("http://{file_addr}/valid.nzb");
@@ -5877,7 +5876,7 @@ mod tests {
         let ok_body: Value = ok_resp.json().await.unwrap();
         assert_eq!(ok_body["status"], true);
         assert_eq!(ok_body["nzo_ids"].as_array().unwrap().len(), 1);
-        assert_eq!(engine.store.list_active_jobs().unwrap().len(), 1);
+        assert_eq!(engine.list_active_jobs().unwrap().len(), 1);
 
         file_handle.abort();
         handle.abort();
@@ -6009,7 +6008,7 @@ mod tests {
         // Wait briefly for both background addurl fetches to fail into history.
         for _ in 0..150 {
             if engine
-                .store
+                
                 .list_history(false, false, None, None)
                 .unwrap()
                 .len()
@@ -6059,7 +6058,7 @@ mod tests {
         }
 
         // Also assert persisted store records themselves do not hold the raw secret.
-        let stored_hist = engine.store.list_history(false, false, None, None).unwrap();
+        let stored_hist = engine.list_history(false, false, None, None).unwrap();
         assert_eq!(stored_hist.len(), 2);
         for rec in &stored_hist {
             for secret in [secret_refused, secret_404] {
@@ -6072,7 +6071,7 @@ mod tests {
                 }
             }
         }
-        let stored_warnings = engine.store.list_warnings().unwrap();
+        let stored_warnings = engine.list_warnings().unwrap();
         assert!(stored_warnings.len() >= 2);
         for w in &stored_warnings {
             for secret in [secret_refused, secret_404] {
@@ -6303,7 +6302,7 @@ mod tests {
             "must not fall through to missing multipart error: {err}"
         );
 
-        let warnings = engine.store.list_warnings().unwrap();
+        let warnings = engine.list_warnings().unwrap();
         assert!(
             warnings
                 .iter()
@@ -6371,7 +6370,7 @@ mod tests {
             failure_url: None,
             content_hash: "hash1".to_string(),
         };
-        engine.store.upsert_history(&hist_rec).unwrap();
+        engine.upsert_history_record(&hist_rec).unwrap();
 
         // 1. queue (no params) -> 3 slots, noofslots=3, noofslots_total=3
         let q_default: Value = client
@@ -6538,9 +6537,9 @@ mod tests {
             .unwrap();
         let nzo_id = add_resp["nzo_ids"][0].as_str().unwrap().to_string();
 
-        let mut job = engine.store.get_job(&nzo_id).unwrap().unwrap();
+        let mut job = engine.get_job(&nzo_id).unwrap().unwrap();
         job.status = nzbrush_core::state::JobStatus::Fetching;
-        engine.store.update_job(&job).unwrap();
+        engine.update_job_record(&job).unwrap();
 
         let q: Value = client
             .get(format!("{base}?mode=queue&apikey=test-api-key"))
@@ -6608,7 +6607,7 @@ mod tests {
         assert_eq!(parsed["status"], false);
         assert_eq!(parsed["error"], "API Key Required");
 
-        let warnings = engine.store.list_warnings().unwrap();
+        let warnings = engine.list_warnings().unwrap();
         assert!(
             warnings.is_empty(),
             "unauthenticated multipart upload must not record warnings, got: {warnings:?}"
@@ -6662,7 +6661,7 @@ mod tests {
         assert_eq!(parsed["status"], false);
         assert_eq!(parsed["error"], "API Key Incorrect");
 
-        let warnings = engine.store.list_warnings().unwrap();
+        let warnings = engine.list_warnings().unwrap();
         assert!(
             warnings.is_empty(),
             "invalid apikey rejection must not record warnings, got: {warnings:?}"
@@ -6773,8 +6772,7 @@ mod tests {
             ..Default::default()
         }];
         cfg.save_toml(&cfg_path).unwrap();
-        let engine = NzbEngine::new(cfg).unwrap();
-        engine.set_config_path(cfg_path);
+        let engine = NzbEngine::with_config_path(cfg, cfg_path).unwrap();
 
         let mut state = crate::ApiState::new(engine);
         customize(&mut state);
@@ -7072,7 +7070,7 @@ mod tests {
         assert_eq!(body["status"], true);
         let nzo_id = body["nzo_ids"][0].as_str().unwrap();
 
-        let job = engine.store.get_job(nzo_id).unwrap().unwrap();
+        let job = engine.get_job(nzo_id).unwrap().unwrap();
         assert_eq!(job.category, "tv");
         assert_eq!(job.name, "FromFormName");
 
@@ -7095,7 +7093,7 @@ mod tests {
         let body2: Value = resp2.json().await.unwrap();
         assert_eq!(body2["status"], true);
         let nzo_id2 = body2["nzo_ids"][0].as_str().unwrap();
-        let job2 = engine.store.get_job(nzo_id2).unwrap().unwrap();
+        let job2 = engine.get_job(nzo_id2).unwrap().unwrap();
         assert_eq!(job2.category, "music");
 
         handle.abort();
@@ -7863,8 +7861,8 @@ mod tests {
         let now = jiff::Timestamp::now().as_second();
         for (id, name) in [("h_tv_1", "Show.S01E01"), ("h_tv_2", "Show.S01E02")] {
             engine
-                .store
-                .upsert_history(&HistoryRecord {
+                
+                .upsert_history_record(&HistoryRecord {
                     nzo_id: id.into(),
                     name: name.into(),
                     nzb_name: format!("{name}.nzb"),
@@ -8257,7 +8255,7 @@ mod tests {
     async fn test_backup_protects_live_db_and_existing_external_files_with_0600() {
         let (_tmp, engine, base, handle) = setup_test_api(false).await;
         let cfg = engine.config_snapshot();
-        let live_db = engine.store.db_path().to_path_buf();
+        let live_db = engine.state_db_path().to_path_buf();
         let live_db_size_before = std::fs::metadata(&live_db).unwrap().len();
         assert!(live_db_size_before > 0);
 

@@ -69,7 +69,7 @@ async fn test_inflight_limit_1_with_2_connections_no_deadlock() {
     res.unwrap();
 
     assert_eq!(nntp_state.bodies_completed.load(Ordering::SeqCst), 3);
-    let job = engine.store.get_job(&nzo_id).unwrap().unwrap();
+    let job = engine.get_job(&nzo_id).unwrap().unwrap();
     assert_eq!(job.status, JobStatus::Completed);
     let final_file = job.final_dir.unwrap().join("payload.bin");
     assert_eq!(sha256_hex(&std::fs::read(final_file).unwrap()), THREE_PART_SHA256);
@@ -180,14 +180,14 @@ async fn test_real_rar_unicode_multivol_crc_rar29_and_streaming_du() {
 
     engine.run_until_idle().await.unwrap();
 
-    let j5 = engine.store.get_job(&id5).unwrap().unwrap();
+    let j5 = engine.get_job(&id5).unwrap().unwrap();
     assert_eq!(j5.status, JobStatus::Completed);
     assert_eq!(
         sha256_hex(&std::fs::read(j5.final_dir.unwrap().join("影片_测试_äöü.txt")).unwrap()),
         expected_sha
     );
 
-    let j4 = engine.store.get_job(&id4).unwrap().unwrap();
+    let j4 = engine.get_job(&id4).unwrap().unwrap();
     assert_eq!(j4.status, JobStatus::Completed);
     assert_eq!(
         sha256_hex(&std::fs::read(j4.final_dir.unwrap().join("legacy_v29.txt")).unwrap()),

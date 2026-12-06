@@ -135,7 +135,7 @@ async fn outbound_socks5_http_connect_tls_and_inbound_reverse_proxy() {
             0,
             "MUST NOT bypass failing SOCKS5 proxy with direct connection"
         );
-        let h = engine.store.get_history_item(&add.nzo_ids[0]).unwrap().unwrap();
+        let h = engine.get_history_item(&add.nzo_ids[0]).unwrap().unwrap();
         assert_eq!(h.status, "Failed");
         direct_srv.shutdown();
     }
@@ -413,7 +413,7 @@ exit 0
         .await
         .unwrap();
     let nzo_ok = add_ok.nzo_ids[0].clone();
-    let j_ok = engine.store.get_job(&nzo_ok).unwrap().unwrap();
+    let j_ok = engine.get_job(&nzo_ok).unwrap().unwrap();
     assert_eq!(j_ok.name, "PreRenamedJob");
     assert_eq!(j_ok.category, "special");
     assert_eq!(j_ok.script, "post.sh");
@@ -437,16 +437,16 @@ exit 0
 
     // Assert results
     assert_eq!(
-        engine.store.get_history_item(&nzo_ok).unwrap().unwrap().status,
+        engine.get_history_item(&nzo_ok).unwrap().unwrap().status,
         "Completed"
     );
     assert_eq!(
-        engine.store.get_history_item(&nzo_fail).unwrap().unwrap().status,
+        engine.get_history_item(&nzo_fail).unwrap().unwrap().status,
         "Failed"
     );
 
     // Verify scriptlog redacted the API key secret!
-    let logs = engine.store.get_script_logs(&nzo_ok).unwrap();
+    let logs = engine.get_script_logs(&nzo_ok).unwrap();
     assert_eq!(logs.len(), 1);
     assert!(logs[0].output.contains("***REDACTED***"));
     assert!(!logs[0].output.contains("apikey-secret-999"));
@@ -639,7 +639,7 @@ async fn rss_multi_feed_rules_dedup_cart_and_builtin_indexers() {
     assert!(p2.items_enqueued.iter().any(|(_, t, _)| t.contains("WEB")));
     assert!(p2.items_enqueued.iter().any(|(_, t, _)| t.contains("Cart.Release")));
     assert!(
-        engine.store.list_rss_items("f2_cart").unwrap().is_empty(),
+        engine.list_rss_items("f2_cart").unwrap().is_empty(),
         "Cart feed clears stored items after fetch"
     );
 
@@ -932,7 +932,7 @@ async fn api_contract_auth_backup_schedule_migration_and_client_flow() {
     assert!(backup_path.exists());
 
     // Delete history, then restore from backup -> history returns without re-publishing!
-    engine.store.purge_history().unwrap();
+    engine.purge_history().unwrap();
     let r_resp: Value = client
         .get(format!(
             "{base}?mode=restore&value={}&apikey=full-api-key",
@@ -945,7 +945,7 @@ async fn api_contract_auth_backup_schedule_migration_and_client_flow() {
         .await
         .unwrap();
     assert_eq!(r_resp["status"], true);
-    assert_eq!(engine.store.list_history(false, false, None, None).unwrap().len(), 1);
+    assert_eq!(engine.list_history(false, false, None, None).unwrap().len(), 1);
 
     // Schedule boundary test at local 00:00
     let midnight = local_timezone()
