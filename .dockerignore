@@ -1,0 +1,12 @@
+.git
+.github
+.claude
+.idea
+target
+parity_docs
+nzbrush_data
+**/*.db
+**/*.db-shm
+**/*.db-wal
+*.log
+.DS_Store

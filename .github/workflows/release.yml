@@ -1,0 +1,193 @@
+name: Linux Release & GHCR
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux-musl-binaries:
+    name: Build static musl (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            rustflags: '-C target-feature=+crt-static'
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            rustflags: '--cfg aes_armv8 -C target-feature=+crt-static'
+    runs-on: ${{ matrix.runner }}
+    container:
+      image: rust:alpine
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install musl build toolchain
+        run: apk add --no-cache musl-dev gcc g++ make perl file tar
+      - name: Build static Linux musl binary (with jemalloc)
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+        run: |
+          cargo build --release --locked --target ${{ matrix.target }} -p nzbrush-cli --bin nzbrush
+          BIN="target/${{ matrix.target }}/release/nzbrush"
+          file "$BIN" | grep -Eq 'statically linked|static-pie linked'
+          strip "$BIN"
+          "$BIN" --version
+          "$BIN" version
+      - name: Package release tarball
+        run: |
+          VERSION="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then
+            SHORT_SHA="$(printf '%s' "${GITHUB_SHA}" | cut -c1-7)"
+            VERSION="sha-${SHORT_SHA}"
+          fi
+          ARCHIVE="nzbrush-${VERSION}-${{ matrix.target }}.tar.gz"
+          mkdir -p dist/pkg
+          cp "target/${{ matrix.target }}/release/nzbrush" dist/pkg/nzbrush
+          cp README.md LICENSE dist/pkg/
+          tar -czf "dist/${ARCHIVE}" -C dist/pkg nzbrush README.md LICENSE
+          (cd dist && sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256")
+          ls -lh dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-musl-${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+          if-no-files-found: error
+
+  github-release:
+    name: Publish GitHub Release
+    needs: linux-musl-binaries
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: linux-musl-*
+          merge-multiple: true
+          path: release-assets
+      - name: Generate combined SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          sha256sum *.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release-assets/*.tar.gz
+            release-assets/SHA256SUMS.txt
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+
+  ghcr-build:
+    name: Build GHCR image (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            platform: linux/amd64
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            platform: linux/arm64
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set lowercased image name
+        id: image
+        run: echo "name=ghcr.io/$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push arch image by digest
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=${{ steps.image.outputs.name }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=ghcr-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=ghcr-${{ matrix.arch }}
+      - name: Export digest
+        run: |
+          mkdir -p /tmp/digests
+          digest="${{ steps.build.outputs.digest }}"
+          touch "/tmp/digests/${digest#sha256:}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ghcr-digest-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+
+  ghcr-merge:
+    name: Merge multi-arch GHCR manifest
+    needs: ghcr-build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set lowercased image name
+        id: image
+        run: echo "name=ghcr.io/$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ghcr-digest-*
+          merge-multiple: true
+          path: /tmp/digests
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Compute image tags
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.image.outputs.name }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}
+            type=sha,prefix=sha-
+      - name: Create and push multi-arch manifest
+        working-directory: /tmp/digests
+        env:
+          IMAGE_NAME: ${{ steps.image.outputs.name }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          TAG_ARGS=()
+          FIRST_TAG=""
+          while IFS= read -r tag; do
+            [ -z "$tag" ] && continue
+            TAG_ARGS+=(-t "$tag")
+            if [ -z "$FIRST_TAG" ]; then
+              FIRST_TAG="$tag"
+            fi
+          done <<< "$TAGS"
+          docker buildx imagetools create \
+            "${TAG_ARGS[@]}" \
+            $(printf "${IMAGE_NAME}@sha256:%s " *)
+          docker buildx imagetools inspect "$FIRST_TAG"

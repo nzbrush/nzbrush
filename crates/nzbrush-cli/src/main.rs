@@ -10,6 +10,17 @@ use nzbrush_engine::engine::NzbEngine;
 use std::path::PathBuf;
 use tracing_subscriber::EnvFilter;
 
+#[cfg(all(target_os = "linux", target_env = "musl"))]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+#[cfg(all(target_os = "linux", target_env = "musl"))]
+#[allow(non_upper_case_globals)]
+#[used]
+#[export_name = "_rjem_malloc_conf"]
+pub static malloc_conf: Option<&'static u8> =
+    Some(&b"dirty_decay_ms:1000,muzzy_decay_ms:1000\0"[0]);
+
 #[derive(Parser)]
 #[command(
     name = "nzbrush",
