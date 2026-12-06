@@ -1,0 +1,109 @@
+mod formats;
+mod io_helpers;
+mod rar_extract;
+#[cfg(test)]
+mod tests;
+
+pub use crate::rar::{create_rar4_volumes_real, create_rar5_volumes};
+pub use io_helpers::{
+    detect_archive_format, resolve_password_candidates, safe_join_extract_path, ArchiveFormat,
+    ExtractOptions, ExtractOutcome, ExtractReport, PasswordCandidate,
+};
+pub use rar_extract::{
+    create_rar4_volumes, discover_rar_volumes, is_first_rar_volume, rar_volume_order,
+    read_rar_stored_entries, DirectUnpacker,
+};
+
+use crate::error::{NzbError, Result};
+use bzip2::read::BzDecoder;
+use flate2::read::GzDecoder;
+use formats::{extract_7z, extract_tar, extract_zip};
+use io_helpers::{check_cancelled, CancellableReader};
+use rar_extract::{discover_rar_volumes_cancellable, extract_rar_volumes};
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+
+pub fn extract_archive_set(
+    first_volume: &Path,
+    all_dir_files: &[PathBuf],
+    dest_dir: &Path,
+    flat: bool,
+    passwords: &[PasswordCandidate],
+) -> Result<ExtractOutcome> {
+    extract_archive_set_with_options(
+        first_volume,
+        all_dir_files,
+        dest_dir,
+        ExtractOptions {
+            flat,
+            keep_broken: false,
+        },
+        passwords,
+        None,
+    )
+}
+
+/// Extract an archive with cooperative cancellation via `cancel`.
+/// Returns `Err(NzbError::Cancelled)` promptly when `cancel` becomes `true`.
+pub fn extract_archive_set_cancellable(
+    first_volume: &Path,
+    all_dir_files: &[PathBuf],
+    dest_dir: &Path,
+    flat: bool,
+    passwords: &[PasswordCandidate],
+    cancel: Option<&AtomicBool>,
+) -> Result<ExtractOutcome> {
+    extract_archive_set_with_options(
+        first_volume,
+        all_dir_files,
+        dest_dir,
+        ExtractOptions {
+            flat,
+            keep_broken: false,
+        },
+        passwords,
+        cancel,
+    )
+}
+
+/// Extract an archive with full extraction options (`flat`, `keep_broken`) and cooperative
+/// cancellation via `cancel`.
+pub fn extract_archive_set_with_options(
+    first_volume: &Path,
+    all_dir_files: &[PathBuf],
+    dest_dir: &Path,
+    options: ExtractOptions,
+    passwords: &[PasswordCandidate],
+    cancel: Option<&AtomicBool>,
+) -> Result<ExtractOutcome> {
+    check_cancelled(cancel)?;
+    std::fs::create_dir_all(dest_dir)?;
+    let fmt = detect_archive_format(first_volume)
+        .ok_or_else(|| NzbError::Archive(format!("Unrecognized archive: {}", first_volume.display())))?;
+
+    match fmt {
+        ArchiveFormat::Tar => extract_tar(
+            CancellableReader::new(File::open(first_volume)?, cancel),
+            first_volume,
+            dest_dir,
+            options,
+            fmt,
+            cancel,
+        ),
+        ArchiveFormat::TarGz => {
+            let dec = GzDecoder::new(CancellableReader::new(File::open(first_volume)?, cancel));
+            extract_tar(dec, first_volume, dest_dir, options, fmt, cancel)
+        }
+        ArchiveFormat::TarBz2 => {
+            let dec = BzDecoder::new(CancellableReader::new(File::open(first_volume)?, cancel));
+            extract_tar(dec, first_volume, dest_dir, options, fmt, cancel)
+        }
+        ArchiveFormat::Zip => extract_zip(first_volume, dest_dir, options, passwords, cancel),
+        ArchiveFormat::SevenZ => extract_7z(first_volume, dest_dir, options, passwords, cancel),
+        ArchiveFormat::Rar4 | ArchiveFormat::Rar5 => {
+            let volumes = discover_rar_volumes_cancellable(first_volume, all_dir_files, cancel)?;
+            extract_rar_volumes(&volumes, dest_dir, options, passwords, fmt, cancel)
+        }
+    }
+}
