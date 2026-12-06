@@ -192,6 +192,9 @@ pub struct TemporaryProviderUnavailable {
     /// Provider's `success_epoch` snapshot captured before/at the moment this temporary failure
     /// was classified, so the engine can detect any concurrent recovery that raced with deferral.
     pub success_epoch_at_failure: u64,
+    /// When `true`, indicates a single bounded timed auto-retry before escalating to manual
+    /// intervention (e.g. a retention-promoted sole backup's first authentication rejection).
+    pub single_retry_only: bool,
 }
 
 /// Unified scheduling decision for a temporary provider failure (`ConnectionLimit` or
@@ -1083,13 +1086,11 @@ impl ProviderPool {
             if let Some(until) = backoff_until {
                 if now < until {
                     let rem = until.saturating_duration_since(now);
-                    let rem_secs = (rem.as_secs() + u64::from(rem.subsec_nanos() > 0)).max(1);
-                    let reason = p.last_error.lock().clone().unwrap_or_else(|| {
-                        format!(
-                            "Provider '{}' waiting for retry window ({}s)",
-                            name, rem_secs
-                        )
-                    });
+                    let reason = p
+                        .last_error
+                        .lock()
+                        .clone()
+                        .unwrap_or_else(|| "Waiting for provider retry window".to_string());
                     if best.as_ref().is_none_or(|(d, _, _, _, _)| rem < *d) {
                         best = Some((rem, p, name, reason, success_epoch_at_failure));
                     }
@@ -1136,6 +1137,7 @@ impl ProviderPool {
                 wave_id,
                 from_active_backoff: true,
                 success_epoch_at_failure,
+                single_retry_only: false,
             }
         })
     }
@@ -1698,6 +1700,7 @@ impl ProviderPool {
                                                 wave_id: 0,
                                                 from_active_backoff: false,
                                                 success_epoch_at_failure,
+                                                single_retry_only: false,
                                             };
                                             for &idx in &pending_indices[cursor..] {
                                                 if limit_hit_by_slot[idx].is_none() {
@@ -1730,6 +1733,7 @@ impl ProviderPool {
                                                 wave_id,
                                                 from_active_backoff: false,
                                                 success_epoch_at_failure,
+                                                single_retry_only: false,
                                             };
                                             for &idx in &pending_indices[cursor..] {
                                                 results[idx] = Some(Err(e.clone()));
@@ -1907,6 +1911,7 @@ impl ProviderPool {
                                             wave_id: 0,
                                             from_active_backoff: false,
                                             success_epoch_at_failure,
+                                            single_retry_only: false,
                                         };
                                         for &idx in &pending_indices[cursor..] {
                                             if !matches!(results[idx], Some(Ok(_)))
@@ -1939,6 +1944,7 @@ impl ProviderPool {
                                                 wave_id,
                                                 from_active_backoff: false,
                                                 success_epoch_at_failure,
+                                                single_retry_only: false,
                                             };
                                             for &idx in &pending_indices[cursor..] {
                                                 if !matches!(results[idx], Some(Ok(_)))
@@ -3860,6 +3866,7 @@ impl ProviderPool {
                         wave_id: 0,
                         from_active_backoff: false,
                         success_epoch_at_failure,
+                        single_retry_only: false,
                     };
                     st.alive_providers[p_idx] = false;
                     if st.group_limit_hit.is_none() {
@@ -3919,6 +3926,103 @@ impl ProviderPool {
                 }
                 TemporaryProviderDecision::WaitProvider { scope } => {
                     let success_epoch_at_failure = provider.success_epoch.load(Ordering::Acquire);
+                    if scope == ProviderWaitScope::JobOnly {
+                        // Defer only segments that require this unavailable backup provider; keep
+                        // healthy higher-priority groups running so all primary segments finish in
+                        // wave 1 without aborting or redownloading in-flight bodies.
+                        let already_dead = !st.alive_providers[p_idx];
+                        let escalated_tu = if already_dead {
+                            st.group_limit_hit
+                                .clone()
+                                .or_else(|| st.temporary_unavailable.clone())
+                                .unwrap_or_else(|| {
+                                    let cooldown =
+                                        self.apply_connection_limit_backoff(provider, &err);
+                                    let (secs, manual, wave_id) = self
+                                        .next_escalated_pause_for_provider(
+                                            provider, cooldown, scope,
+                                        );
+                                    TemporaryProviderUnavailable {
+                                        server_name: srv_name.to_string(),
+                                        reason: err.to_string(),
+                                        retry_after_secs: secs,
+                                        manual_resume_required: manual,
+                                        scope,
+                                        wave_id,
+                                        from_active_backoff: false,
+                                        success_epoch_at_failure,
+                                        single_retry_only: false,
+                                    }
+                                })
+                        } else {
+                            let cooldown = self.apply_connection_limit_backoff(provider, &err);
+                            let (secs, manual, wave_id) =
+                                self.next_escalated_pause_for_provider(provider, cooldown, scope);
+                            TemporaryProviderUnavailable {
+                                server_name: srv_name.to_string(),
+                                reason: err.to_string(),
+                                retry_after_secs: secs,
+                                manual_resume_required: manual,
+                                scope,
+                                wave_id,
+                                from_active_backoff: false,
+                                success_epoch_at_failure,
+                                single_retry_only: false,
+                            }
+                        };
+                        st.alive_providers[p_idx] = false;
+                        if st.temporary_unavailable.is_none() {
+                            st.temporary_unavailable = Some(escalated_tu.clone());
+                        }
+                        if st.group_limit_hit.is_none() {
+                            st.group_limit_hit = Some(escalated_tu.clone());
+                        }
+                        for mut item in collateral.into_iter().rev() {
+                            item.attempts_by_provider[p_idx] =
+                                item.attempts_by_provider[p_idx].saturating_sub(1);
+                            if item.connection_limit_hit.is_none() {
+                                item.connection_limit_hit = Some(escalated_tu.clone());
+                            }
+                            st.queue.push_front(item);
+                        }
+                        if let Some(mut h) = head {
+                            h.done_providers[p_idx] = true;
+                            if h.connection_limit_hit.is_none() {
+                                h.connection_limit_hit = Some(escalated_tu.clone());
+                            }
+                            route_dynamic_after_provider_done(
+                                &mut st,
+                                h,
+                                next_group,
+                                control,
+                                internal_stop,
+                                terminal_errors,
+                            );
+                        }
+                        let mut keep = VecDeque::with_capacity(st.queue.len());
+                        while let Some(mut item) = st.queue.pop_front() {
+                            item.done_providers[p_idx] = true;
+                            if item.connection_limit_hit.is_none() {
+                                item.connection_limit_hit = Some(escalated_tu.clone());
+                            }
+                            if st.has_untried_alive_provider(&item) {
+                                keep.push_back(item);
+                            } else {
+                                route_dynamic_after_provider_done(
+                                    &mut st,
+                                    item,
+                                    next_group,
+                                    control,
+                                    internal_stop,
+                                    terminal_errors,
+                                );
+                            }
+                        }
+                        st.queue = keep;
+                        work_notify.notify_waiters();
+                        return true;
+                    }
+
                     let cooldown = self.apply_connection_limit_backoff(provider, &err);
                     let fail_tu = TemporaryProviderUnavailable {
                         server_name: srv_name.to_string(),
@@ -3929,11 +4033,10 @@ impl ProviderPool {
                         wave_id: 0,
                         from_active_backoff: false,
                         success_epoch_at_failure,
+                        single_retry_only: false,
                     };
                     // Last/only (or Required) provider hit temporary limit/auth outage:
-                    // - For `JobOnly` backup waits, escalate immediately without blocking unrelated
-                    //   healthy-primary jobs on in-stream retries.
-                    // - For `GlobalQueue`, retry in-stream up to `max_tries` before escalating.
+                    // retry in-stream up to `max_tries` before escalating to a global pause.
                     for mut item in collateral.into_iter().rev() {
                         item.attempts_by_provider[p_idx] =
                             item.attempts_by_provider[p_idx].saturating_sub(1);
@@ -3943,9 +4046,7 @@ impl ProviderPool {
                         st.queue.push_front(item);
                     }
                     if let Some(mut h) = head {
-                        if scope == ProviderWaitScope::JobOnly
-                            || h.attempts_by_provider[p_idx] >= max_tries
-                        {
+                        if h.attempts_by_provider[p_idx] >= max_tries {
                             let (secs, manual, wave_id) =
                                 self.next_escalated_pause_for_provider(provider, cooldown, scope);
                             let escalated_tu = TemporaryProviderUnavailable {
@@ -3957,6 +4058,7 @@ impl ProviderPool {
                                 wave_id,
                                 from_active_backoff: false,
                                 success_epoch_at_failure,
+                                single_retry_only: false,
                             };
                             if st.temporary_unavailable.is_none() {
                                 st.temporary_unavailable = Some(escalated_tu);
@@ -4042,12 +4144,36 @@ impl ProviderPool {
         }
 
         let is_auth_err = matches!(err, NntpError::AuthFailed(_));
+        let is_backup_prio = self.is_backup_priority_provider(provider);
+        let transient_sole_backup_tu = if is_auth_err
+            && is_backup_prio
+            && !is_optional
+            && g_idx == 0
+            && !st.has_other_alive_provider(p_idx)
+            && next_group.is_none()
+            && provider.auth_fail_rounds.load(Ordering::Relaxed) <= 1
+        {
+            let base = *self.connection_limit_backoff_base.lock();
+            Some(TemporaryProviderUnavailable {
+                server_name: srv_name.to_string(),
+                reason: err.to_string(),
+                retry_after_secs: self.pause_secs_for_cooldown(base),
+                manual_resume_required: false,
+                scope: ProviderWaitScope::GlobalQueue,
+                wave_id: 0,
+                from_active_backoff: false,
+                success_epoch_at_failure: provider.success_epoch.load(Ordering::Acquire),
+                single_retry_only: true,
+            })
+        } else {
+            None
+        };
         let auth_hit = if is_auth_err {
             let warn_msg = format!("Provider '{}' authentication failed: {}", srv_name, err);
             if !st.provider_warnings.contains(&warn_msg) {
                 st.provider_warnings.push(warn_msg);
             }
-            if !is_optional {
+            if !is_optional && transient_sole_backup_tu.is_none() {
                 let af = ProviderAuthFailure {
                     server_name: srv_name.to_string(),
                     reason: err.to_string(),
@@ -4067,7 +4193,11 @@ impl ProviderPool {
         let mut attach_and_route = |st: &mut DynamicGroupState, mut item: DynamicQueuedItem| {
             item.done_providers[p_idx] = true;
             if is_auth_err {
-                if let Some(ref af) = auth_hit {
+                if let Some(ref tu) = transient_sole_backup_tu {
+                    if !item.saw_healthy_430 && item.connection_limit_hit.is_none() {
+                        item.connection_limit_hit = Some(tu.clone());
+                    }
+                } else if let Some(ref af) = auth_hit {
                     if (g_idx == 0 || !item.saw_healthy_430) && item.primary_auth_hit.is_none() {
                         item.primary_auth_hit = Some(af.clone());
                     }
@@ -4642,6 +4772,7 @@ impl ProviderPool {
                         wave_id: 0,
                         from_active_backoff: false,
                         success_epoch_at_failure,
+                        single_retry_only: false,
                     };
                     st.alive_providers[p_idx] = false;
                     if let Some(mut h) = head {
@@ -4676,6 +4807,7 @@ impl ProviderPool {
                         wave_id: 0,
                         from_active_backoff: false,
                         success_epoch_at_failure,
+                        single_retry_only: false,
                     };
                     for mut item in collateral.into_iter().rev() {
                         item.attempts_by_provider[p_idx] =
@@ -4700,6 +4832,7 @@ impl ProviderPool {
                                 wave_id,
                                 from_active_backoff: false,
                                 success_epoch_at_failure,
+                                single_retry_only: false,
                             };
                             if st.temporary_unavailable.is_none() {
                                 st.temporary_unavailable = Some(escalated_tu);
@@ -5209,6 +5342,12 @@ impl DynamicGroupState {
             .any(|(&alive, &done)| alive && !done)
     }
 
+    fn has_blocking_temporary_unavailable(&self) -> bool {
+        self.temporary_unavailable
+            .as_ref()
+            .is_some_and(|tu| tu.scope != ProviderWaitScope::JobOnly)
+    }
+
     fn pop_for_provider(
         &mut self,
         p_idx: usize,
@@ -5216,7 +5355,7 @@ impl DynamicGroupState {
     ) -> Option<DynamicQueuedItem> {
         if !self.alive_providers[p_idx]
             || self.required_failure.is_some()
-            || self.temporary_unavailable.is_some()
+            || self.has_blocking_temporary_unavailable()
             || self.auth_failure.is_some()
         {
             return None;
@@ -5346,7 +5485,7 @@ async fn pop_or_wait_dynamic_work(
             let mut st = shared.lock();
             if is_dynamic_stop_sending(control, internal_stop)
                 || st.required_failure.is_some()
-                || st.temporary_unavailable.is_some()
+                || st.has_blocking_temporary_unavailable()
                 || st.auth_failure.is_some()
                 || !st.alive_providers[p_idx]
             {
@@ -5379,28 +5518,86 @@ fn route_dynamic_after_provider_done(
     if st.has_untried_alive_provider(&item) {
         st.queue.push_back(item);
     } else if let Some((ref next_st, ref next_notify, next_len)) = next_group {
-        let forwarded = DynamicQueuedItem {
-            item: item.item,
-            group: item.group,
-            attempts_by_provider: vec![0; *next_len],
-            done_providers: vec![false; *next_len],
-            last_error: item.last_error,
-            connection_limit_hit: item.connection_limit_hit,
-            primary_auth_hit: item.primary_auth_hit,
-            saw_healthy_430: item.saw_healthy_430,
-        };
-        next_st.lock().queue.push_back(forwarded);
-        next_notify.notify_waiters();
+        let mut nst = next_st.lock();
+        if nst.alive_providers.iter().any(|&a| a) {
+            let forwarded = DynamicQueuedItem {
+                item: item.item,
+                group: item.group,
+                attempts_by_provider: vec![0; *next_len],
+                done_providers: vec![false; *next_len],
+                last_error: item.last_error,
+                connection_limit_hit: item.connection_limit_hit,
+                primary_auth_hit: item.primary_auth_hit,
+                saw_healthy_430: item.saw_healthy_430,
+            };
+            nst.queue.push_back(forwarded);
+            drop(nst);
+            next_notify.notify_waiters();
+        } else if let Some(tu) = nst
+            .group_limit_hit
+            .clone()
+            .or_else(|| nst.temporary_unavailable.clone())
+            .or(item.connection_limit_hit)
+        {
+            if nst.temporary_unavailable.is_none() {
+                nst.temporary_unavailable = Some(tu.clone());
+            }
+            if tu.scope == ProviderWaitScope::JobOnly {
+                drop(nst);
+                terminal_errors.push((
+                    item.item,
+                    Some((
+                        tu.server_name,
+                        NntpError::TemporaryAuthUnavailable(tu.reason),
+                    )),
+                ));
+            } else {
+                nst.cancelled_out.push(item.item);
+                drop(nst);
+                internal_stop.store(true, Ordering::SeqCst);
+                control.notify.notify_waiters();
+            }
+        } else if let Some(af) = nst
+            .group_auth_hit
+            .clone()
+            .or_else(|| nst.auth_failure.clone())
+            .or(item.primary_auth_hit)
+        {
+            if nst.auth_failure.is_none() {
+                nst.auth_failure = Some(af);
+            }
+            nst.cancelled_out.push(item.item);
+            drop(nst);
+            internal_stop.store(true, Ordering::SeqCst);
+            control.notify.notify_waiters();
+        } else {
+            drop(nst);
+            if item.saw_healthy_430 {
+                terminal_errors.push((item.item, Some((String::new(), NntpError::ArticleNotFound))));
+            } else {
+                terminal_errors.push((item.item, item.last_error));
+            }
+        }
     } else if let Some(tu) = item.connection_limit_hit {
         // An earlier provider was skipped due to temporary concurrent IP/connection limits
         // and fallback servers could not supply the article: keep this segment retryable
         // instead of emitting a terminal ArticleNotFound.
         if st.temporary_unavailable.is_none() {
-            st.temporary_unavailable = Some(tu);
+            st.temporary_unavailable = Some(tu.clone());
         }
-        st.cancelled_out.push(item.item);
-        internal_stop.store(true, Ordering::SeqCst);
-        control.notify.notify_waiters();
+        if tu.scope == ProviderWaitScope::JobOnly {
+            terminal_errors.push((
+                item.item,
+                Some((
+                    tu.server_name,
+                    NntpError::TemporaryAuthUnavailable(tu.reason),
+                )),
+            ));
+        } else {
+            st.cancelled_out.push(item.item);
+            internal_stop.store(true, Ordering::SeqCst);
+            control.notify.notify_waiters();
+        }
     } else if let Some(af) = item.primary_auth_hit {
         // A primary/sole non-optional provider failed authentication and fallback servers could
         // not supply the article: keep segments retryable and surface the real credential error.

@@ -767,6 +767,74 @@ impl NzbEngine {
         }
     }
 
+    fn save_clean_resume_state_for_file(
+        &self,
+        nzo_id: &str,
+        file_idx: usize,
+        mut af: ActiveFileState,
+        direct_write: bool,
+        cache_limit_bytes: usize,
+    ) {
+        const MAX_CACHED_ASSEMBLERS: usize = 16;
+        if af.assembler.flush_all().is_err() || af.assembler.cached_bytes() != 0 {
+            return;
+        }
+        if af.verified_segment_count == 0
+            || af.assembler.written_ranges().covered_bytes() == 0
+        {
+            return;
+        }
+        let Ok(meta) = std::fs::metadata(&af.fpath) else {
+            return;
+        };
+        let ranges: Vec<(u64, u64)> = af
+            .assembler
+            .written_ranges()
+            .intervals()
+            .into_iter()
+            .map(|r| (r.start, r.end - r.start))
+            .collect();
+        let total_size = af.assembler.total_size().or(af.last_total_size);
+        let declared_crc32 = af
+            .assembler
+            .declared_file_crc32()
+            .or(af.last_declared_crc32);
+        let mut cache = self.clean_resume_cache.lock();
+        let open_assemblers = cache.values().filter(|v| v.assembler.is_some()).count();
+        let keep_assembler = if open_assemblers < MAX_CACHED_ASSEMBLERS {
+            Some(af.assembler)
+        } else {
+            None
+        };
+        cache.insert(
+            (nzo_id.to_string(), file_idx),
+            CleanFileResumeState {
+                filename: af.file.filename.clone(),
+                assembler: keep_assembler,
+                ranges,
+                verified_segment_count: af.verified_segment_count,
+                file_len: meta.len(),
+                modified: meta.modified().ok(),
+                #[cfg(unix)]
+                ctime: {
+                    use std::os::unix::fs::MetadataExt;
+                    u32::try_from(meta.ctime_nsec())
+                        .ok()
+                        .map(|ns| (meta.ctime(), ns))
+                },
+                #[cfg(unix)]
+                dev_ino: {
+                    use std::os::unix::fs::MetadataExt;
+                    Some((meta.dev(), meta.ino()))
+                },
+                total_size,
+                declared_crc32,
+                direct_write,
+                cache_limit_bytes,
+            },
+        );
+    }
+
     fn save_clean_resume_state(
         &self,
         nzo_id: &str,
@@ -775,70 +843,18 @@ impl NzbEngine {
         direct_write: bool,
         cache_limit_bytes: usize,
     ) {
-        const MAX_CACHED_ASSEMBLERS: usize = 16;
-        let mut cache = self.clean_resume_cache.lock();
         let keys: Vec<usize> = active_files.keys().copied().collect();
         for file_idx in keys {
-            if let Some(mut af) = active_files.remove(&file_idx) {
-                if af.assembler.flush_all().is_err() || af.assembler.cached_bytes() != 0 {
-                    continue;
-                }
-                if af.verified_segment_count == 0
-                    || af.assembler.written_ranges().covered_bytes() == 0
-                {
-                    continue;
-                }
-                let Ok(meta) = std::fs::metadata(&af.fpath) else {
-                    continue;
-                };
-                let ranges: Vec<(u64, u64)> = af
-                    .assembler
-                    .written_ranges()
-                    .intervals()
-                    .into_iter()
-                    .map(|r| (r.start, r.end - r.start))
-                    .collect();
-                let total_size = af.assembler.total_size().or(af.last_total_size);
-                let declared_crc32 = af
-                    .assembler
-                    .declared_file_crc32()
-                    .or(af.last_declared_crc32);
-                let open_assemblers = cache.values().filter(|v| v.assembler.is_some()).count();
-                let keep_assembler = if open_assemblers < MAX_CACHED_ASSEMBLERS {
-                    Some(af.assembler)
-                } else {
-                    None
-                };
-                cache.insert(
-                    (nzo_id.to_string(), file_idx),
-                    CleanFileResumeState {
-                        filename: af.file.filename.clone(),
-                        assembler: keep_assembler,
-                        ranges,
-                        verified_segment_count: af.verified_segment_count,
-                        file_len: meta.len(),
-                        modified: meta.modified().ok(),
-                        #[cfg(unix)]
-                        ctime: {
-                            use std::os::unix::fs::MetadataExt;
-                            u32::try_from(meta.ctime_nsec())
-                                .ok()
-                                .map(|ns| (meta.ctime(), ns))
-                        },
-                        #[cfg(unix)]
-                        dev_ino: {
-                            use std::os::unix::fs::MetadataExt;
-                            Some((meta.dev(), meta.ino()))
-                        },
-                        total_size,
-                        declared_crc32,
-                        direct_write,
-                        cache_limit_bytes,
-                    },
+            if let Some(af) = active_files.remove(&file_idx) {
+                self.save_clean_resume_state_for_file(
+                    nzo_id,
+                    file_idx,
+                    af,
+                    direct_write,
+                    cache_limit_bytes,
                 );
             }
         }
-        drop(cache);
         self.clean_par2_cache
             .lock()
             .insert(nzo_id.to_string(), streaming_par2);
@@ -1641,6 +1657,11 @@ impl NzbEngine {
         let msg = if tu.manual_resume_required {
             format!(
                 "Paused after repeated provider limits (manual resume required) - provider '{}': {}",
+                tu.server_name, tu.reason
+            )
+        } else if tu.single_retry_only {
+            format!(
+                "Temporarily paused (auto-retry once) - provider '{}': {}",
                 tu.server_name, tu.reason
             )
         } else {
@@ -5676,6 +5697,8 @@ impl NzbEngine {
         let mut last_db_flush = Instant::now();
         let mut stats_dirty_segs = 0usize;
         let mut early_outcome: Option<DownloadPhaseOutcome> = None;
+        let mut deferred_job_only_tu: Option<TemporaryProviderUnavailable> = None;
+        let mut deferred_job_only_fallback: Option<(String, String)> = None;
         let mut poll_tick = tokio::time::interval(Duration::from_millis(250));
         poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -5861,6 +5884,7 @@ impl NzbEngine {
                             assembler,
                             _handle_permit: handle_permit,
                             remaining_segments: 0,
+                            deferred_segments: 0,
                             verified_segment_count,
                             pending_db_verified: Vec::new(),
                             pending_db_states: Vec::new(),
@@ -5933,6 +5957,7 @@ impl NzbEngine {
                             assembler,
                             _handle_permit: handle_permit,
                             remaining_segments,
+                            deferred_segments: 0,
                             verified_segment_count,
                             pending_db_verified: Vec::with_capacity(DB_BATCH_SIZE),
                             pending_db_states: Vec::new(),
@@ -6116,18 +6141,60 @@ impl NzbEngine {
 
                             if err.is_temporary_provider_backoff() {
                                 // Temporary concurrent IP/connection limit or temporary auth
-                                // backend outage: preserve this and all untried segments as
-                                // Pending and pause for recoverable retry.
+                                // backend outage: preserve this segment as Pending.
                                 let srv = if work_res.provider_id.is_empty() {
                                     "NNTP provider".to_string()
                                 } else {
                                     work_res.provider_id.clone()
                                 };
-                                let (retry_after_secs, manual_resume_required, wave_id) =
-                                    self.pool.next_escalated_pause_for_server_name(&srv);
                                 let scope = self.pool.wait_scope_for_server_name(&srv);
+                                if scope == ProviderWaitScope::JobOnly {
+                                    // Keep draining all segments served by healthy providers in
+                                    // this wave; defer only after the stream finishes naturally.
+                                    if deferred_job_only_fallback.is_none() {
+                                        deferred_job_only_fallback = Some((srv, err.to_string()));
+                                    }
+                                    let file_idx = meta.file_index;
+                                    let mut finished_deferred_file = false;
+                                    if let Some(af) = active_files.get_mut(&file_idx) {
+                                        af.deferred_segments += 1;
+                                        af.remaining_segments =
+                                            af.remaining_segments.saturating_sub(1);
+                                        finished_deferred_file = af.remaining_segments == 0;
+                                    }
+                                    if finished_deferred_file {
+                                        if let Some(mut af) = active_files.remove(&file_idx) {
+                                            flush_segment_db_batches(
+                                                &self.store,
+                                                &job.nzo_id,
+                                                af.file.file_index,
+                                                &mut af.pending_db_verified,
+                                                &mut af.pending_delta_bytes,
+                                                &mut af.pending_db_states,
+                                                &mut af.file_meta_dirty,
+                                                af.last_total_size,
+                                                af.last_declared_crc32,
+                                            )?;
+                                            let is_par2 = af.file.is_par2;
+                                            self.save_clean_resume_state_for_file(
+                                                &job.nzo_id,
+                                                file_idx,
+                                                af,
+                                                cfg.direct_write,
+                                                cfg.article_cache_limit_bytes,
+                                            );
+                                            if is_par2 && cfg.par2_streaming_verify {
+                                                par2_pending_files =
+                                                    par2_pending_files.saturating_sub(1);
+                                            }
+                                        }
+                                    }
+                                    continue;
+                                }
                                 let success_epoch_at_failure =
                                     self.pool.provider_success_epoch(&srv);
+                                let (retry_after_secs, manual_resume_required, wave_id) =
+                                    self.pool.next_escalated_pause_for_server_name(&srv);
                                 control.request_stop_sending();
                                 early_outcome = Some(
                                     DownloadPhaseOutcome::PausedByTemporaryProviderLimit(
@@ -6140,6 +6207,7 @@ impl NzbEngine {
                                             wave_id,
                                             from_active_backoff: false,
                                             success_epoch_at_failure,
+                                            single_retry_only: false,
                                         },
                                     ),
                                 );
@@ -6195,24 +6263,51 @@ impl NzbEngine {
                             }
                             if finished_file {
                                 if let Some(mut af) = active_files.remove(&file_idx) {
-                                    if let Some(fail_out) = finalize_active_file(
-                                        &self.store,
-                                        &self.faults,
-                                        &cfg,
-                                        &job.nzo_id,
-                                        &mut af,
-                                        &mut streaming_par2,
-                                        &mut direct_unpacker,
-                                        &mut completed_for_du,
-                                        &mut next_du_order,
-                                        has_par2_recovery,
-                                    )? {
-                                        control.request_abort();
-                                        early_outcome = Some(fail_out);
-                                        break;
-                                    }
-                                    if af.file.is_par2 && cfg.par2_streaming_verify {
-                                        par2_pending_files = par2_pending_files.saturating_sub(1);
+                                    if af.deferred_segments > 0 {
+                                        flush_segment_db_batches(
+                                            &self.store,
+                                            &job.nzo_id,
+                                            af.file.file_index,
+                                            &mut af.pending_db_verified,
+                                            &mut af.pending_delta_bytes,
+                                            &mut af.pending_db_states,
+                                            &mut af.file_meta_dirty,
+                                            af.last_total_size,
+                                            af.last_declared_crc32,
+                                        )?;
+                                        let is_par2 = af.file.is_par2;
+                                        self.save_clean_resume_state_for_file(
+                                            &job.nzo_id,
+                                            file_idx,
+                                            af,
+                                            cfg.direct_write,
+                                            cfg.article_cache_limit_bytes,
+                                        );
+                                        if is_par2 && cfg.par2_streaming_verify {
+                                            par2_pending_files =
+                                                par2_pending_files.saturating_sub(1);
+                                        }
+                                    } else {
+                                        if let Some(fail_out) = finalize_active_file(
+                                            &self.store,
+                                            &self.faults,
+                                            &cfg,
+                                            &job.nzo_id,
+                                            &mut af,
+                                            &mut streaming_par2,
+                                            &mut direct_unpacker,
+                                            &mut completed_for_du,
+                                            &mut next_du_order,
+                                            has_par2_recovery,
+                                        )? {
+                                            control.request_abort();
+                                            early_outcome = Some(fail_out);
+                                            break;
+                                        }
+                                        if af.file.is_par2 && cfg.par2_streaming_verify {
+                                            par2_pending_files =
+                                                par2_pending_files.saturating_sub(1);
+                                        }
                                     }
                                 }
                             }
@@ -6331,6 +6426,47 @@ impl NzbEngine {
                                 break;
                             }
                             if let Some(tu) = temp_unavail_hit {
+                                if tu.scope == ProviderWaitScope::JobOnly {
+                                    if deferred_job_only_tu.is_none() {
+                                        deferred_job_only_tu = Some(tu);
+                                    }
+                                    let file_idx = meta.file_index;
+                                    let mut finished_deferred_file = false;
+                                    if let Some(af) = active_files.get_mut(&file_idx) {
+                                        af.deferred_segments += 1;
+                                        af.remaining_segments =
+                                            af.remaining_segments.saturating_sub(1);
+                                        finished_deferred_file = af.remaining_segments == 0;
+                                    }
+                                    if finished_deferred_file {
+                                        if let Some(mut af) = active_files.remove(&file_idx) {
+                                            flush_segment_db_batches(
+                                                &self.store,
+                                                &job.nzo_id,
+                                                af.file.file_index,
+                                                &mut af.pending_db_verified,
+                                                &mut af.pending_delta_bytes,
+                                                &mut af.pending_db_states,
+                                                &mut af.file_meta_dirty,
+                                                af.last_total_size,
+                                                af.last_declared_crc32,
+                                            )?;
+                                            let is_par2 = af.file.is_par2;
+                                            self.save_clean_resume_state_for_file(
+                                                &job.nzo_id,
+                                                file_idx,
+                                                af,
+                                                cfg.direct_write,
+                                                cfg.article_cache_limit_bytes,
+                                            );
+                                            if is_par2 && cfg.par2_streaming_verify {
+                                                par2_pending_files =
+                                                    par2_pending_files.saturating_sub(1);
+                                            }
+                                        }
+                                    }
+                                    continue;
+                                }
                                 control.request_stop_sending();
                                 early_outcome = Some(
                                     DownloadPhaseOutcome::PausedByTemporaryProviderLimit(tu),
@@ -6494,24 +6630,49 @@ impl NzbEngine {
 
                     if finished_file {
                         if let Some(mut af) = active_files.remove(&file_idx) {
-                            if let Some(fail_out) = finalize_active_file(
-                                &self.store,
-                                &self.faults,
-                                &cfg,
-                                &job.nzo_id,
-                                &mut af,
-                                &mut streaming_par2,
-                                &mut direct_unpacker,
-                                &mut completed_for_du,
-                                &mut next_du_order,
-                                has_par2_recovery,
-                            )? {
-                                control.request_abort();
-                                early_outcome = Some(fail_out);
-                                break;
-                            }
-                            if af.file.is_par2 && cfg.par2_streaming_verify {
-                                par2_pending_files = par2_pending_files.saturating_sub(1);
+                            if af.deferred_segments > 0 {
+                                flush_segment_db_batches(
+                                    &self.store,
+                                    &job.nzo_id,
+                                    af.file.file_index,
+                                    &mut af.pending_db_verified,
+                                    &mut af.pending_delta_bytes,
+                                    &mut af.pending_db_states,
+                                    &mut af.file_meta_dirty,
+                                    af.last_total_size,
+                                    af.last_declared_crc32,
+                                )?;
+                                let is_par2 = af.file.is_par2;
+                                self.save_clean_resume_state_for_file(
+                                    &job.nzo_id,
+                                    file_idx,
+                                    af,
+                                    cfg.direct_write,
+                                    cfg.article_cache_limit_bytes,
+                                );
+                                if is_par2 && cfg.par2_streaming_verify {
+                                    par2_pending_files = par2_pending_files.saturating_sub(1);
+                                }
+                            } else {
+                                if let Some(fail_out) = finalize_active_file(
+                                    &self.store,
+                                    &self.faults,
+                                    &cfg,
+                                    &job.nzo_id,
+                                    &mut af,
+                                    &mut streaming_par2,
+                                    &mut direct_unpacker,
+                                    &mut completed_for_du,
+                                    &mut next_du_order,
+                                    has_par2_recovery,
+                                )? {
+                                    control.request_abort();
+                                    early_outcome = Some(fail_out);
+                                    break;
+                                }
+                                if af.file.is_par2 && cfg.par2_streaming_verify {
+                                    par2_pending_files = par2_pending_files.saturating_sub(1);
+                                }
                             }
                         }
                     } else if should_flush_db {
@@ -6639,7 +6800,29 @@ impl NzbEngine {
             return Ok(DownloadPhaseOutcome::PausedByRequiredServer(req_fail));
         }
 
-        if let Some(temp_unavail) = summary.temporary_unavailable {
+        let final_temp_unavail = summary
+            .temporary_unavailable
+            .or(deferred_job_only_tu)
+            .or_else(|| {
+                deferred_job_only_fallback.map(|(srv, reason)| {
+                    let success_epoch_at_failure = self.pool.provider_success_epoch(&srv);
+                    let (retry_after_secs, manual_resume_required, wave_id) =
+                        self.pool.next_escalated_pause_for_server_name(&srv);
+                    let scope = self.pool.wait_scope_for_server_name(&srv);
+                    TemporaryProviderUnavailable {
+                        server_name: srv,
+                        reason,
+                        retry_after_secs,
+                        manual_resume_required,
+                        scope,
+                        wave_id,
+                        from_active_backoff: false,
+                        success_epoch_at_failure,
+                        single_retry_only: false,
+                    }
+                })
+            });
+        if let Some(temp_unavail) = final_temp_unavail {
             self.save_clean_resume_state(
                 &job.nzo_id,
                 &mut active_files,
@@ -7190,6 +7373,8 @@ impl<'a> Par2VolumeFetcher for EnginePar2Fetcher<'a> {
                 });
 
                 let mut stream_pause: Option<Par2FetchPause> = None;
+                let mut deferred_par2_tu: Option<TemporaryProviderUnavailable> = None;
+                let mut deferred_par2_fallback: Option<(String, String)> = None;
                 let mut stream_summary = nzbrush_nntp::pool::FetchStreamSummary::default();
 
                 while let Some(res) = res_rx.recv().await {
@@ -7211,11 +7396,17 @@ impl<'a> Par2VolumeFetcher for EnginePar2Fetcher<'a> {
                         } else {
                             res.provider_id.clone()
                         };
-                        let (retry_after_secs, manual_resume_required, wave_id) =
-                            self.engine.pool.next_escalated_pause_for_server_name(&srv);
                         let scope = self.engine.pool.wait_scope_for_server_name(&srv);
+                        if scope == ProviderWaitScope::JobOnly {
+                            if deferred_par2_fallback.is_none() {
+                                deferred_par2_fallback = Some((srv, reason.clone()));
+                            }
+                            continue;
+                        }
                         let success_epoch_at_failure =
                             self.engine.pool.provider_success_epoch(&srv);
+                        let (retry_after_secs, manual_resume_required, wave_id) =
+                            self.engine.pool.next_escalated_pause_for_server_name(&srv);
                         stream_pause = Some(Par2FetchPause::TemporaryLimit(
                             TemporaryProviderUnavailable {
                                 server_name: srv,
@@ -7226,6 +7417,7 @@ impl<'a> Par2VolumeFetcher for EnginePar2Fetcher<'a> {
                                 wave_id,
                                 from_active_backoff: false,
                                 success_epoch_at_failure,
+                                single_retry_only: false,
                             },
                         ));
                         control.request_stop_sending();
@@ -7270,6 +7462,12 @@ impl<'a> Par2VolumeFetcher for EnginePar2Fetcher<'a> {
                                 break;
                             }
                             if let Some(tu) = retry.temporary_unavailable {
+                                if tu.scope == ProviderWaitScope::JobOnly {
+                                    if deferred_par2_tu.is_none() {
+                                        deferred_par2_tu = Some(tu);
+                                    }
+                                    continue;
+                                }
                                 stream_pause = Some(Par2FetchPause::TemporaryLimit(tu));
                                 control.request_stop_sending();
                                 break;
@@ -7321,7 +7519,32 @@ impl<'a> Par2VolumeFetcher for EnginePar2Fetcher<'a> {
                     if stream_pause.is_none() {
                         if let Some(rf) = summary.required_failure.clone() {
                             stream_pause = Some(Par2FetchPause::RequiredServer(rf));
-                        } else if let Some(tu) = summary.temporary_unavailable.clone() {
+                        } else if let Some(tu) = summary
+                            .temporary_unavailable
+                            .clone()
+                            .or(deferred_par2_tu)
+                            .or_else(|| {
+                                deferred_par2_fallback.map(|(srv, reason)| {
+                                    let success_epoch_at_failure =
+                                        self.engine.pool.provider_success_epoch(&srv);
+                                    let (retry_after_secs, manual_resume_required, wave_id) =
+                                        self.engine.pool.next_escalated_pause_for_server_name(&srv);
+                                    let scope =
+                                        self.engine.pool.wait_scope_for_server_name(&srv);
+                                    TemporaryProviderUnavailable {
+                                        server_name: srv,
+                                        reason,
+                                        retry_after_secs,
+                                        manual_resume_required,
+                                        scope,
+                                        wave_id,
+                                        from_active_backoff: false,
+                                        success_epoch_at_failure,
+                                        single_retry_only: false,
+                                    }
+                                })
+                            })
+                        {
                             stream_pause = Some(Par2FetchPause::TemporaryLimit(tu));
                         } else if let Some(af) = summary.auth_failure.clone() {
                             stream_pause = Some(Par2FetchPause::AuthFailure(af));
@@ -7511,6 +7734,7 @@ struct ActiveFileState {
     assembler: FileAssembler,
     _handle_permit: tokio::sync::OwnedSemaphorePermit,
     remaining_segments: usize,
+    deferred_segments: usize,
     verified_segment_count: usize,
     pending_db_verified: Vec<(u32, u64, u64, u32)>,
     pending_db_states: Vec<(u32, SegmentState, u32)>,

@@ -1740,3 +1740,130 @@ async fn test_flapping_backup_without_job_progress_still_exhausts_8_wave_budget(
     primary.shutdown();
     backup.shutdown();
 }
+
+/// M20: A large (200-segment) job missing an early segment on Primary while Backup persistently
+/// returns `481` MUST finish downloading all 199 healthy-primary segments in wave 1 without
+/// aborting the primary stream or redownloading in-flight bodies, defer only the 1 backup segment,
+/// and exhaust its 8-wave budget cleanly on wave 9 without ever pausing the global queue.
+#[tokio::test]
+async fn test_large_job_finishes_all_healthy_primary_segments_in_wave_1_before_job_only_deferral() {
+    let tmp = TempDir::new().unwrap();
+    let now_ts = Timestamp::now().as_second();
+
+    let payload = make_deterministic_bytes(200 * 4 * 1024, 0x2020_0200);
+    let files: Vec<(&str, &[u8])> = vec![("large.bin", payload.as_slice())];
+    let (nzb_xml, articles) = build_nzb_for_files(
+        "m20-large",
+        &files,
+        4 * 1024,
+        NzbMeta::default(),
+        "alt.binaries.test",
+        now_ts - 3600,
+    );
+    let parsed = parse_nzb(nzb_xml.as_bytes(), false).unwrap();
+    let mids: Vec<String> = parsed.document.files[0]
+        .segments
+        .iter()
+        .map(|s| s.message_id.clone())
+        .collect();
+    assert_eq!(mids.len(), 200);
+    let missing_mid = mids[1].clone();
+
+    let primary_state = Arc::new(MockNntpState::default());
+    let backup_state = Arc::new(MockNntpState::default());
+    for (mid, body) in &articles {
+        if mid != &missing_mid {
+            primary_state.articles.lock().insert(mid.clone(), body.clone());
+        }
+        backup_state.articles.lock().insert(mid.clone(), body.clone());
+    }
+    *backup_state.auth_error_always.lock() = Some(ERR_481_TEMP_AUTH.to_string());
+
+    let primary = MockNntpServer::start_plain(primary_state.clone()).await;
+    let backup = MockNntpServer::start_plain(backup_state.clone()).await;
+
+    let mut cfg = Config::with_base_dir(tmp.path().join("m20_large_wave1_drain"));
+    cfg.max_art_tries = 1;
+    let srv_p = local_srv("primary", primary.addr.port(), 4, 0);
+    let mut srv_b = local_srv("backup_m20", backup.addr.port(), 1, 1);
+    srv_b.username = "u2".into();
+    srv_b.password = "p2".into();
+    cfg.servers = vec![srv_p, srv_b];
+
+    let engine = NzbEngine::new(cfg).unwrap();
+    engine
+        .pool
+        .set_connection_limit_backoff_base(Duration::from_millis(20));
+
+    let job_id = engine
+        .add_nzb_bytes(
+            "m20_large.nzb",
+            nzb_xml.as_bytes(),
+            AddJobOptions {
+                name: Some("M20LargeJob".into()),
+                pp: Some(PostProcessLevel::Delete),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .nzo_ids
+        .remove(0);
+
+    for wave in 1..=9usize {
+        if wave > 1 {
+            assert!(engine.expire_provider_waits_for_auto_retry());
+        }
+        engine.run_until_idle().await.unwrap();
+
+        assert!(
+            !engine.is_global_paused(),
+            "wave {wave}: JobOnly backup outage must never pause global queue"
+        );
+
+        let segs = engine.store.get_file_segments(&job_id, 0).unwrap();
+        let verified = segs
+            .iter()
+            .filter(|s| s.state == SegmentState::Verified)
+            .count();
+        let pending = segs
+            .iter()
+            .filter(|s| s.state == SegmentState::Pending)
+            .count();
+        assert_eq!(
+            verified, 199,
+            "wave {wave}: all 199 primary segments must finish in wave 1 and stay Verified"
+        );
+        assert_eq!(
+            pending, 1,
+            "wave {wave}: only the 1 backup-only segment may remain Pending"
+        );
+        assert_eq!(
+            primary_state.bodies_completed.load(Ordering::SeqCst),
+            199,
+            "wave {wave}: primary must serve exactly 199 bodies with zero redownloads"
+        );
+
+        let j = engine.store.get_job(&job_id).unwrap().unwrap();
+        if wave < 9 {
+            assert_eq!(j.status, JobStatus::Queued, "wave {wave}: must stay Queued");
+            assert!(engine.is_job_provider_deferred(&job_id));
+        } else {
+            assert_eq!(
+                j.status,
+                JobStatus::Failed,
+                "wave 9: must exhaust 8-wave budget on wave 9 without budget reset"
+            );
+            assert!(
+                j.fail_message
+                    .contains("temporarily unavailable after repeated retries"),
+                "wave 9: unexpected fail_message: {:?}",
+                j.fail_message
+            );
+            assert!(!j.fail_message.contains("Not on your server(s)"));
+        }
+    }
+
+    primary.shutdown();
+    backup.shutdown();
+}
