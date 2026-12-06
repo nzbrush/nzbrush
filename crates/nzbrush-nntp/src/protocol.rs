@@ -20,6 +20,8 @@ pub enum NntpError {
     ConnectionLimit(String),
     #[error("Authentication service temporarily unavailable: {0}")]
     TemporaryAuthUnavailable(String),
+    #[error("{0}")]
+    ProviderDeferred(String),
     #[error("Server quota or limit exceeded: {0}")]
     QuotaExceeded(String),
     #[error("Service temporarily unavailable: {0}")]
@@ -61,7 +63,9 @@ impl NntpError {
     pub fn is_temporary_provider_backoff(&self) -> bool {
         matches!(
             self,
-            Self::ConnectionLimit(_) | Self::TemporaryAuthUnavailable(_)
+            Self::ConnectionLimit(_)
+                | Self::TemporaryAuthUnavailable(_)
+                | Self::ProviderDeferred(_)
         )
     }
 
@@ -76,6 +80,7 @@ impl NntpError {
                 | Self::ServiceUnavailable(_)
                 | Self::ConnectionLimit(_)
                 | Self::TemporaryAuthUnavailable(_)
+                | Self::ProviderDeferred(_)
                 | Self::QuotaExceeded(_)
                 | Self::AuthFailed(_)
                 | Self::Tls(_)

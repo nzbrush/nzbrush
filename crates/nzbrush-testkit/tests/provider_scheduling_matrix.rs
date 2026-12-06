@@ -1867,3 +1867,332 @@ async fn test_large_job_finishes_all_healthy_primary_segments_in_wave_1_before_j
     primary.shutdown();
     backup.shutdown();
 }
+
+/// M21: In a 3-tier provider chain (`primary` -> `b1` -> `b2`) where `primary` is missing half
+/// of a 64- or 200-segment job and `b2` holds all segments, when middle tier `b1` fails mid-stream
+/// (port closed, permanent `481` auth failure, optional `502` skip, non-optional `502` limit, or
+/// non-optional `481` temp auth), later `430` failovers from `primary` MUST skip dead `b1` and
+/// route directly to `b2` without closing `b2`'s input early, completing in wave 1 with exact
+/// SHA-256, `b2.bodies_completed == missing_count`, zero `Missing` segments, and `global_paused == false`.
+#[tokio::test]
+async fn test_three_tier_chain_skips_dead_middle_provider_and_completes_in_wave_1() {
+    #[derive(Clone, Copy)]
+    enum MidFault {
+        PortClosed,
+        PermanentAuth481,
+        Optional502,
+        NonOptional502,
+        NonOptional481Temp,
+    }
+
+    let cases = [
+        ("port_closed", MidFault::PortClosed),
+        ("perm_auth_481", MidFault::PermanentAuth481),
+        ("opt_502", MidFault::Optional502),
+        ("nonopt_502", MidFault::NonOptional502),
+        ("nonopt_481_temp", MidFault::NonOptional481Temp),
+    ];
+
+    for seg_count in [64usize, 200usize] {
+        for (label, fault) in cases {
+            let tmp = TempDir::new().unwrap();
+            let now_ts = Timestamp::now().as_second();
+
+            let payload = make_deterministic_bytes(seg_count * 4 * 1024, 0x2100_0000 + seg_count as u64);
+            let expected_sha = sha256_hex(&payload);
+            let files: Vec<(&str, &[u8])> = vec![("tier3.bin", payload.as_slice())];
+            let (nzb_xml, articles) = build_nzb_for_files(
+                &format!("m21-{label}-{seg_count}"),
+                &files,
+                4 * 1024,
+                NzbMeta::default(),
+                "alt.binaries.test",
+                now_ts - 3600,
+            );
+            let parsed = parse_nzb(nzb_xml.as_bytes(), false).unwrap();
+            let mids: Vec<String> = parsed.document.files[0]
+                .segments
+                .iter()
+                .map(|s| s.message_id.clone())
+                .collect();
+            assert_eq!(mids.len(), seg_count);
+
+            let primary_state = Arc::new(MockNntpState::default());
+            let b2_state = Arc::new(MockNntpState::default());
+            let mut missing_count = 0usize;
+            for (idx, mid) in mids.iter().enumerate() {
+                let body = articles[mid].clone();
+                if idx % 2 == 0 {
+                    primary_state.articles.lock().insert(mid.clone(), body.clone());
+                } else {
+                    missing_count += 1;
+                }
+                b2_state.articles.lock().insert(mid.clone(), body);
+            }
+            let primary = MockNntpServer::start_plain(primary_state.clone()).await;
+            let b2 = MockNntpServer::start_plain(b2_state.clone()).await;
+
+            let (b1_port, b1_server_opt) = match fault {
+                MidFault::PortClosed => {
+                    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                    let closed_port = listener.local_addr().unwrap().port();
+                    drop(listener);
+                    (closed_port, None)
+                }
+                _ => {
+                    let b1_state = Arc::new(MockNntpState::default());
+                    let err_msg = match fault {
+                        MidFault::PermanentAuth481 => "481 Authentication rejected",
+                        MidFault::Optional502 | MidFault::NonOptional502 => ERR_502_IP_LIMIT,
+                        MidFault::NonOptional481Temp => ERR_481_TEMP_AUTH,
+                        MidFault::PortClosed => unreachable!(),
+                    };
+                    *b1_state.auth_error_always.lock() = Some(err_msg.to_string());
+                    let srv = MockNntpServer::start_plain(b1_state).await;
+                    let p = srv.addr.port();
+                    (p, Some(srv))
+                }
+            };
+
+            let mut cfg = Config::with_base_dir(tmp.path().join(format!("m21_{label}_{seg_count}")));
+            cfg.max_art_tries = 1;
+            let srv_p = local_srv("primary", primary.addr.port(), 4, 0);
+            let mut srv_b1 = local_srv("b1_mid", b1_port, 2, 1);
+            if !matches!(fault, MidFault::PortClosed) {
+                srv_b1.username = "u_b1".into();
+                srv_b1.password = "p_b1".into();
+            }
+            if matches!(fault, MidFault::Optional502) {
+                srv_b1.optional = true;
+            }
+            let srv_b2 = local_srv("b2_fill", b2.addr.port(), 2, 2);
+            cfg.servers = vec![srv_p, srv_b1, srv_b2];
+
+            let engine = NzbEngine::new(cfg).unwrap();
+            engine
+                .pool
+                .set_connection_limit_backoff_base(Duration::from_millis(20));
+
+            let job_id = engine
+                .add_nzb_bytes(
+                    "tier3.nzb",
+                    nzb_xml.as_bytes(),
+                    AddJobOptions {
+                        name: Some(format!("M21_{label}_{seg_count}")),
+                        pp: Some(PostProcessLevel::Delete),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap()
+                .nzo_ids
+                .remove(0);
+
+            // Must complete in wave 1 with zero deferrals and zero Missing segments!
+            engine.run_until_idle().await.unwrap();
+
+            assert!(
+                !engine.is_global_paused(),
+                "M21 ({label}, {seg_count}): must never pause global queue"
+            );
+            let j = engine.store.get_job(&job_id).unwrap().unwrap();
+            assert_eq!(
+                j.status,
+                JobStatus::Completed,
+                "M21 ({label}, {seg_count}): must complete in wave 1 via b2, fail_message={:?}",
+                j.fail_message
+            );
+            let segs = engine.store.get_file_segments(&job_id, 0).unwrap();
+            assert!(
+                segs.iter().all(|s| s.state == SegmentState::Verified),
+                "M21 ({label}, {seg_count}): all segments must be Verified with zero Missing"
+            );
+            assert_eq!(
+                b2_state.bodies_completed.load(Ordering::SeqCst),
+                missing_count,
+                "M21 ({label}, {seg_count}): b2 must serve exact missing segment count"
+            );
+            let final_bytes = read_single_bin(j.final_dir.as_ref().unwrap(), "tier3.bin");
+            assert_eq!(
+                sha256_hex(&final_bytes),
+                expected_sha,
+                "M21 ({label}, {seg_count}): published SHA-256 mismatch"
+            );
+
+            primary.shutdown();
+            if let Some(b1) = b1_server_opt {
+                b1.shutdown();
+            }
+            b2.shutdown();
+        }
+    }
+}
+
+/// M22: On-demand PAR2 recovery volume fetcher with a multi-segment `.vol` file split across
+/// healthy Primary and a `481`-degraded `JobOnly` Backup MUST finish all healthy-primary PAR2
+/// segments in wave 1 without aborting early or redownloading them, defer in `Verifying` with
+/// `global_paused == false`, and complete in-place PAR2 repair with exact SHA-256 once Backup
+/// recovers.
+#[tokio::test]
+async fn test_par2_fetcher_drains_healthy_primary_segments_before_job_only_481_deferral_and_repairs()
+{
+    let tmp = TempDir::new().unwrap();
+    let now_ts = Timestamp::now().as_second();
+    let src_dir = tmp.path().join("src_m22");
+    std::fs::create_dir_all(&src_dir).unwrap();
+
+    let alpha = make_deterministic_bytes(64 * 1024, 0x2200_2200);
+    let alpha_sha = sha256_hex(&alpha);
+    let alpha_path = src_dir.join("alpha.bin");
+    std::fs::write(&alpha_path, &alpha).unwrap();
+
+    // 16 KiB slices with 2 recovery blocks -> ~33 KiB .vol file -> ~9 segments at 4 KiB each.
+    let par2_paths =
+        create_par2_set(&[alpha_path], &src_dir, "alpha", 16 * 1024, &[(0, 2)]).unwrap();
+    let idx_bytes = std::fs::read(&par2_paths[0]).unwrap();
+    let vol_bytes = std::fs::read(&par2_paths[1]).unwrap();
+
+    let files: Vec<(&str, &[u8])> = vec![
+        ("alpha.bin", &alpha),
+        ("alpha.par2", &idx_bytes),
+        ("alpha.vol00-02.par2", &vol_bytes),
+    ];
+    let (nzb_xml, articles) = build_nzb_for_files(
+        "m22-par2-drain",
+        &files,
+        4 * 1024,
+        NzbMeta::default(),
+        "alt.binaries.test",
+        now_ts - 3600,
+    );
+    let parsed = parse_nzb(nzb_xml.as_bytes(), false).unwrap();
+    let data_missing_mid = parsed
+        .document
+        .files
+        .iter()
+        .find(|f| f.filename == "alpha.bin")
+        .unwrap()
+        .segments[1]
+        .message_id
+        .clone();
+    let vol_file_idx = parsed
+        .document
+        .files
+        .iter()
+        .position(|f| f.filename == "alpha.vol00-02.par2")
+        .unwrap();
+    let vol_mids: Vec<String> = parsed.document.files[vol_file_idx]
+        .segments
+        .iter()
+        .map(|s| s.message_id.clone())
+        .collect();
+    assert!(
+        vol_mids.len() >= 4,
+        "expected multi-segment PAR2 recovery volume, got {} segments",
+        vol_mids.len()
+    );
+    let vol_backup_only_mid = vol_mids[1].clone();
+
+    // Primary misses 1 data segment (requiring PAR2 repair) and 1 early PAR2 volume segment.
+    let primary_state = Arc::new(MockNntpState::default());
+    primary_state.insert_articles(articles.clone());
+    primary_state.articles.lock().remove(&data_missing_mid);
+    primary_state.articles.lock().remove(&vol_backup_only_mid);
+    let primary = MockNntpServer::start_plain(primary_state.clone()).await;
+
+    // Backup also lacks data_missing_mid (so repair is required) and holds the missing PAR2
+    // volume segment, initially failing with 481 temporary auth.
+    let backup_state = Arc::new(MockNntpState::default());
+    backup_state.articles.lock().insert(
+        vol_backup_only_mid.clone(),
+        articles[&vol_backup_only_mid].clone(),
+    );
+    let backup = MockNntpServer::start_plain(backup_state.clone()).await;
+
+    let mut cfg = Config::with_base_dir(tmp.path().join("m22_par2_drain"));
+    cfg.max_art_tries = 1;
+    let srv_p = local_srv("primary", primary.addr.port(), 2, 0);
+    let mut srv_b = local_srv("backup_par2_m22", backup.addr.port(), 1, 1);
+    srv_b.username = "u2".into();
+    srv_b.password = "p2".into();
+    cfg.servers = vec![srv_p, srv_b];
+
+    let engine = NzbEngine::new(cfg).unwrap();
+    engine
+        .pool
+        .set_connection_limit_backoff_base(Duration::from_millis(20));
+
+    let job_id = engine
+        .add_nzb_bytes(
+            "m22_par2.nzb",
+            nzb_xml.as_bytes(),
+            AddJobOptions {
+                name: Some("M22Par2Drain".into()),
+                pp: Some(PostProcessLevel::Delete),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .nzo_ids
+        .remove(0);
+
+    // Phase 1: Download data + .par2 index (both primary and backup 430 on data_missing_mid).
+    engine.download_next_job().await.unwrap();
+    let j1 = engine.store.get_job(&job_id).unwrap().unwrap();
+    assert_eq!(j1.status, JobStatus::Verifying);
+
+    // Inject persistent 481 on backup before PAR2 on-demand recovery volume fetch.
+    engine.pool.disconnect_idle().await;
+    *backup_state.auth_error_always.lock() = Some(ERR_481_TEMP_AUTH.to_string());
+    let primary_bodies_before_par2 = primary_state.bodies_completed.load(Ordering::SeqCst);
+
+    // Phase 2 (wave 1): Must fetch all (vol_mids.len() - 1) healthy primary PAR2 segments without
+    // aborting early, then defer in Verifying with global_paused == false.
+    engine.run_until_idle().await.unwrap();
+    assert!(!engine.is_global_paused());
+    assert!(engine.is_job_provider_deferred(&job_id));
+    let j2 = engine.store.get_job(&job_id).unwrap().unwrap();
+    assert_eq!(j2.status, JobStatus::Verifying);
+
+    let expected_primary_vol_segs = vol_mids.len() - 1;
+    let primary_bodies_after_w1 = primary_state.bodies_completed.load(Ordering::SeqCst);
+    assert_eq!(
+        primary_bodies_after_w1 - primary_bodies_before_par2,
+        expected_primary_vol_segs,
+        "PAR2 fetcher must finish all healthy-primary recovery volume segments in wave 1"
+    );
+    let vol_segs = engine.store.get_file_segments(&job_id, vol_file_idx).unwrap();
+    let vol_verified = vol_segs
+        .iter()
+        .filter(|s| s.state == SegmentState::Verified)
+        .count();
+    assert_eq!(
+        vol_verified, expected_primary_vol_segs,
+        "healthy-primary PAR2 volume segments must be persisted Verified before deferral"
+    );
+
+    // Phase 3: Clear backup 481, expire wait, and verify repair completes with zero redundant
+    // primary PAR2 fetches and exact SHA-256!
+    *backup_state.auth_error_always.lock() = None;
+    assert!(engine.expire_provider_waits_for_auto_retry());
+    engine.run_until_idle().await.unwrap();
+
+    let j3 = engine.store.get_job(&job_id).unwrap().unwrap();
+    assert_eq!(
+        j3.status,
+        JobStatus::Completed,
+        "PAR2 repair must complete after backup recovery, fail_message={:?}",
+        j3.fail_message
+    );
+    assert_eq!(
+        primary_state.bodies_completed.load(Ordering::SeqCst),
+        primary_bodies_after_w1,
+        "already-verified primary PAR2 volume segments must not be redownloaded after recovery"
+    );
+    let repaired_bytes = read_single_bin(j3.final_dir.as_ref().unwrap(), "alpha.bin");
+    assert_eq!(sha256_hex(&repaired_bytes), alpha_sha);
+
+    primary.shutdown();
+    backup.shutdown();
+}

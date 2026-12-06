@@ -2330,7 +2330,9 @@ impl NzbEngine {
                 let category = match &err {
                     NntpError::AuthFailed(_) => "auth_failed",
                     NntpError::ConnectionLimit(_) => "connection_limit",
-                    NntpError::TemporaryAuthUnavailable(_) => "service_unavailable",
+                    NntpError::TemporaryAuthUnavailable(_) | NntpError::ProviderDeferred(_) => {
+                        "service_unavailable"
+                    }
                     NntpError::QuotaExceeded(_) => "quota_exceeded",
                     NntpError::Tls(_) => "tls_error",
                     NntpError::Timeout => "timeout",
@@ -5343,6 +5345,7 @@ impl NzbEngine {
                     Err(
                         NntpError::ConnectionLimit(_)
                         | NntpError::TemporaryAuthUnavailable(_)
+                        | NntpError::ProviderDeferred(_)
                         | NntpError::AuthFailed(_),
                     ) => {
                         // Temporary connection/IP limit, temporary auth outage, or credential
@@ -5698,7 +5701,7 @@ impl NzbEngine {
         let mut stats_dirty_segs = 0usize;
         let mut early_outcome: Option<DownloadPhaseOutcome> = None;
         let mut deferred_job_only_tu: Option<TemporaryProviderUnavailable> = None;
-        let mut deferred_job_only_fallback: Option<(String, String)> = None;
+        let mut deferred_job_only_fallback: Option<(String, String, u64)> = None;
         let mut poll_tick = tokio::time::interval(Duration::from_millis(250));
         poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -6152,7 +6155,9 @@ impl NzbEngine {
                                     // Keep draining all segments served by healthy providers in
                                     // this wave; defer only after the stream finishes naturally.
                                     if deferred_job_only_fallback.is_none() {
-                                        deferred_job_only_fallback = Some((srv, err.to_string()));
+                                        let epoch = self.pool.provider_success_epoch(&srv);
+                                        deferred_job_only_fallback =
+                                            Some((srv, err.to_string(), epoch));
                                     }
                                     let file_idx = meta.file_index;
                                     let mut finished_deferred_file = false;
@@ -6804,8 +6809,7 @@ impl NzbEngine {
             .temporary_unavailable
             .or(deferred_job_only_tu)
             .or_else(|| {
-                deferred_job_only_fallback.map(|(srv, reason)| {
-                    let success_epoch_at_failure = self.pool.provider_success_epoch(&srv);
+                deferred_job_only_fallback.map(|(srv, reason, success_epoch_at_failure)| {
                     let (retry_after_secs, manual_resume_required, wave_id) =
                         self.pool.next_escalated_pause_for_server_name(&srv);
                     let scope = self.pool.wait_scope_for_server_name(&srv);
@@ -6903,6 +6907,47 @@ impl NzbEngine {
             );
             self.store.update_job(job)?;
             return Ok(DownloadPhaseOutcome::PausedByUser);
+        }
+
+        if !summary.cancelled_items.is_empty() {
+            // Defensive safeguard: if the stream returned unfinished segments without an explicit
+            // pause, stop, or provider failure, preserve verified progress and schedule a bounded
+            // per-job retry rather than falsely finalizing pending segments as missing.
+            let msg = format!(
+                "Download stream left {} segment(s) unfinished; retrying",
+                summary.cancelled_items.len()
+            );
+            if !job.warnings.iter().any(|w| w == &msg) {
+                job.warnings.push(msg.clone());
+            }
+            self.save_clean_resume_state(
+                &job.nzo_id,
+                &mut active_files,
+                streaming_par2,
+                cfg.direct_write,
+                cfg.article_cache_limit_bytes,
+            );
+            self.save_paused_direct_unpack(
+                &job.nzo_id,
+                &mut direct_unpacker,
+                next_du_order,
+                completed_for_du,
+                cfg.flat_unpack,
+            );
+            self.store.update_job(job)?;
+            return Ok(DownloadPhaseOutcome::PausedByTemporaryProviderLimit(
+                TemporaryProviderUnavailable {
+                    server_name: "NNTP pool".to_string(),
+                    reason: msg,
+                    retry_after_secs: 1,
+                    manual_resume_required: false,
+                    scope: ProviderWaitScope::JobOnly,
+                    wave_id: 0,
+                    from_active_backoff: false,
+                    success_epoch_at_failure: 0,
+                    single_retry_only: false,
+                },
+            ));
         }
 
         // Finalize any leftover active files (defensive fallback if all segments finished)
@@ -7279,6 +7324,7 @@ impl<'a> Par2VolumeFetcher for EnginePar2Fetcher<'a> {
                 Vec::with_capacity(batch_vols.len());
             let mut vol_bytes: Vec<u64> = vec![0u64; batch_vols.len()];
             let mut vol_expected_segs: Vec<usize> = vec![0usize; batch_vols.len()];
+            let mut vol_prior_verified: Vec<usize> = vec![0usize; batch_vols.len()];
             let mut vol_paths: Vec<PathBuf> = Vec::with_capacity(batch_vols.len());
             let mut work_items: Vec<DynamicWorkItem> = Vec::new();
             let mut work_meta: Vec<RecoverySegMeta> = Vec::new();
@@ -7294,17 +7340,59 @@ impl<'a> Par2VolumeFetcher for EnginePar2Fetcher<'a> {
                     default_group = grp.clone();
                 }
                 let fpath = self.work_dir.join(&vol.filename);
-                assemblers.push(FileAssembler::new(
+                let mut asm = FileAssembler::new(
                     fpath.clone(),
                     cfg.direct_write,
                     cfg.article_cache_limit_bytes,
                     self.engine.limiter.metrics.clone(),
-                ));
+                );
+                let persisted_verified = self
+                    .engine
+                    .store
+                    .get_verified_segments_for_file(&self.nzo_id, vol.file_index)?;
+                let mut kept_segs: HashSet<u32> = HashSet::new();
+                if !persisted_verified.is_empty() {
+                    let file_total_size = vol.actual_total_size;
+                    let file_declared_crc32 = vol.declared_crc32;
+                    let (reconciled_asm, rep) = tokio::task::spawn_blocking(move || {
+                        let rep = asm.reconcile_from_disk(
+                            file_total_size,
+                            file_declared_crc32,
+                            persisted_verified,
+                        );
+                        rep.map(|r| (asm, r))
+                    })
+                    .await
+                    .map_err(|je| {
+                        NzbError::Storage(format!("PAR2 disk reconcile worker panicked: {je}"))
+                    })??;
+                    asm = reconciled_asm;
+                    for seg_num in rep.kept_segments {
+                        kept_segs.insert(seg_num);
+                    }
+                    if !rep.invalidated_segments.is_empty() {
+                        let reset_batch: Vec<(u32, SegmentState, u32)> = rep
+                            .invalidated_segments
+                            .into_iter()
+                            .map(|bad_seg| (bad_seg, SegmentState::Pending, 0))
+                            .collect();
+                        self.engine.store.mark_segments_state_batch(
+                            &self.nzo_id,
+                            vol.file_index,
+                            &reset_batch,
+                        )?;
+                    }
+                }
+                vol_prior_verified[vol_idx] = kept_segs.len();
+                assemblers.push(asm);
                 verified_batches.push(Vec::with_capacity(segs.len()));
                 vol_paths.push(fpath);
                 vol_expected_segs[vol_idx] = segs.len();
 
                 for seg in segs {
+                    if kept_segs.contains(&seg.seg_number) {
+                        continue;
+                    }
                     let mid = format!(
                         "<{}>",
                         seg.message_id.trim_matches(|c| c == '<' || c == '>')
@@ -7374,7 +7462,7 @@ impl<'a> Par2VolumeFetcher for EnginePar2Fetcher<'a> {
 
                 let mut stream_pause: Option<Par2FetchPause> = None;
                 let mut deferred_par2_tu: Option<TemporaryProviderUnavailable> = None;
-                let mut deferred_par2_fallback: Option<(String, String)> = None;
+                let mut deferred_par2_fallback: Option<(String, String, u64)> = None;
                 let mut stream_summary = nzbrush_nntp::pool::FetchStreamSummary::default();
 
                 while let Some(res) = res_rx.recv().await {
@@ -7388,7 +7476,8 @@ impl<'a> Par2VolumeFetcher for EnginePar2Fetcher<'a> {
 
                     if let Err(
                         NntpError::ConnectionLimit(ref reason)
-                        | NntpError::TemporaryAuthUnavailable(ref reason),
+                        | NntpError::TemporaryAuthUnavailable(ref reason)
+                        | NntpError::ProviderDeferred(ref reason),
                     ) = res.outcome
                     {
                         let srv = if res.provider_id.is_empty() {
@@ -7399,7 +7488,8 @@ impl<'a> Par2VolumeFetcher for EnginePar2Fetcher<'a> {
                         let scope = self.engine.pool.wait_scope_for_server_name(&srv);
                         if scope == ProviderWaitScope::JobOnly {
                             if deferred_par2_fallback.is_none() {
-                                deferred_par2_fallback = Some((srv, reason.clone()));
+                                let epoch = self.engine.pool.provider_success_epoch(&srv);
+                                deferred_par2_fallback = Some((srv, reason.clone(), epoch));
                             }
                             continue;
                         }
@@ -7524,25 +7614,27 @@ impl<'a> Par2VolumeFetcher for EnginePar2Fetcher<'a> {
                             .clone()
                             .or(deferred_par2_tu)
                             .or_else(|| {
-                                deferred_par2_fallback.map(|(srv, reason)| {
-                                    let success_epoch_at_failure =
-                                        self.engine.pool.provider_success_epoch(&srv);
-                                    let (retry_after_secs, manual_resume_required, wave_id) =
-                                        self.engine.pool.next_escalated_pause_for_server_name(&srv);
-                                    let scope =
-                                        self.engine.pool.wait_scope_for_server_name(&srv);
-                                    TemporaryProviderUnavailable {
-                                        server_name: srv,
-                                        reason,
-                                        retry_after_secs,
-                                        manual_resume_required,
-                                        scope,
-                                        wave_id,
-                                        from_active_backoff: false,
-                                        success_epoch_at_failure,
-                                        single_retry_only: false,
-                                    }
-                                })
+                                deferred_par2_fallback.map(
+                                    |(srv, reason, success_epoch_at_failure)| {
+                                        let (retry_after_secs, manual_resume_required, wave_id) =
+                                            self.engine
+                                                .pool
+                                                .next_escalated_pause_for_server_name(&srv);
+                                        let scope =
+                                            self.engine.pool.wait_scope_for_server_name(&srv);
+                                        TemporaryProviderUnavailable {
+                                            server_name: srv,
+                                            reason,
+                                            retry_after_secs,
+                                            manual_resume_required,
+                                            scope,
+                                            wave_id,
+                                            from_active_backoff: false,
+                                            success_epoch_at_failure,
+                                            single_retry_only: false,
+                                        }
+                                    },
+                                )
                             })
                         {
                             stream_pause = Some(Par2FetchPause::TemporaryLimit(tu));
@@ -7574,7 +7666,8 @@ impl<'a> Par2VolumeFetcher for EnginePar2Fetcher<'a> {
                                 vbytes,
                             );
                         }
-                        if vbatch.len() >= vol_expected_segs[vol_idx]
+                        let total_verified = vol_prior_verified[vol_idx] + vbatch.len();
+                        if total_verified >= vol_expected_segs[vol_idx]
                             && vol_expected_segs[vol_idx] > 0
                             && asm.finalize().is_ok()
                         {
@@ -7584,6 +7677,15 @@ impl<'a> Par2VolumeFetcher for EnginePar2Fetcher<'a> {
                                 asm.total_size(),
                                 asm.declared_file_crc32(),
                                 true,
+                            );
+                        } else if !vbatch.is_empty() {
+                            let _ = asm.flush_all();
+                            let _ = self.engine.store.update_job_file_meta(
+                                &self.nzo_id,
+                                vol.file_index,
+                                asm.total_size(),
+                                asm.declared_file_crc32(),
+                                false,
                             );
                         }
                     }
