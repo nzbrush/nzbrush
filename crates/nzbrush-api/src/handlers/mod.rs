@@ -1,0 +1,1324 @@
+mod config;
+mod history;
+mod queue;
+mod status;
+mod upload;
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod tests_upload;
+
+pub use upload::{
+    MAX_CONCURRENT_NZB_UPLOAD_STREAMS, MAX_CONCURRENT_UPLOADS, MAX_CONCURRENT_UPLOAD_STREAMS,
+    UPLOAD_CHUNK_IDLE_TIMEOUT, UPLOAD_MIN_RATE_BYTES, UPLOAD_MIN_RATE_WINDOW,
+    UPLOAD_PERMIT_WAIT_TIMEOUT, UPLOAD_TOTAL_TIMEOUT,
+};
+
+use config::{
+    handle_del_category, handle_del_config, handle_del_server, handle_get_config,
+    handle_set_category, handle_set_config, handle_set_server, list_scripts,
+};
+use history::{handle_history, handle_retry, handle_scriptlog, handle_warnings};
+use queue::{handle_get_files, handle_move_nzf_bulk, handle_queue, handle_switch};
+use status::{handle_server_stats, handle_status};
+use upload::{
+    acquire_upload_permit, handle_addfile, handle_addlocalfile, handle_addurl,
+    multipart_error_response, too_many_uploads_response, upload_timeout_response, StreamedUpload,
+    UploadMemoryReliefGuard, UploadRateTracker,
+};
+
+use crate::auth::{
+    auth_failure_status, authorize_api_call, authorize_file_upload, evaluate_key,
+    extract_provided_key, extract_session_id, is_auth_enabled, is_session_readonly_mode,
+    resolve_client_access, validate_early_request_auth, verify_session_csrf, KeyScope,
+};
+use crate::format::format_api_response;
+use crate::web_api;
+use crate::{ApiState, MAX_FORM_TEXT_BYTES, MAX_UPLOAD_FILE_BYTES};
+use axum::body::to_bytes;
+use axum::extract::{ConnectInfo, FromRequest, Multipart, Query, Request, State};
+use axum::http::header::CONTENT_TYPE;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::Response;
+use nzbrush_core::config::{redact_url_secrets, redact_urls_in_text, Config};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::Instant;
+use uuid::Uuid;
+
+static PROCESS_START: OnceLock<Instant> = OnceLock::new();
+
+pub const API_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+fn has_nonempty_apikey(params: &HashMap<String, String>) -> bool {
+    params
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("apikey") && !v.trim().is_empty())
+}
+
+fn merge_form_param(
+    params: &mut HashMap<String, String>,
+    key: String,
+    value: String,
+    query_has_apikey: bool,
+) {
+    if key.eq_ignore_ascii_case("apikey") && query_has_apikey {
+        return;
+    }
+    params.insert(key, value);
+}
+
+fn process_uptime() -> String {
+    let start = PROCESS_START.get_or_init(Instant::now);
+    let secs = start.elapsed().as_secs();
+    let days = secs / 86_400;
+    let hours = (secs % 86_400) / 3600;
+    let mins = (secs % 3600) / 60;
+    if days > 0 {
+        format!("{days}d {hours}h {mins}m")
+    } else if hours > 0 {
+        format!("{hours}h {mins}m")
+    } else {
+        format!("{mins}m")
+    }
+}
+
+/// Unified GET `/api` handler.
+pub async fn api_get_handler(
+    State(state): State<ApiState>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    dispatch_api(
+        state,
+        connect_info.map(|c| c.0),
+        headers,
+        params,
+        None,
+        false,
+    )
+    .await
+}
+
+fn auth_error_response(
+    params: &HashMap<String, String>,
+    code: StatusCode,
+    err_msg: &str,
+) -> Response {
+    let output_fmt = params
+        .get("output")
+        .map(|s| s.as_str())
+        .unwrap_or("json");
+    format_api_response(
+        code,
+        output_fmt,
+        json!({
+            "status": false,
+            "error": err_msg,
+        }),
+    )
+}
+
+
+/// Unified POST `/api` handler supporting three request body modes:
+///
+/// 1. `multipart/form-data` (case-insensitive): validates query/`X-Api-Key` credentials before
+///    consuming the body, enforces a 30s per-chunk/per-field idle read timeout
+///    (`UPLOAD_CHUNK_IDLE_TIMEOUT`), a minimum sustained transfer rate of 64 KiB per 30s window
+///    (`UPLOAD_MIN_RATE_BYTES` / `UPLOAD_MIN_RATE_WINDOW`), and an 1800s total upload timeout
+///    (`UPLOAD_TOTAL_TIMEOUT`, returning HTTP 408 on expiration), streams non-file form fields up
+///    to `MAX_FORM_TEXT_BYTES` (64 KiB cumulative) with form parameters overriding query
+///    parameters (except a non-empty query `apikey`), re-validates authorization before reading
+///    any file field (`name`, `nzbfile`, or any field with a filename), bounds concurrent
+///    in-flight streams via privilege-isolated pools (`MAX_CONCURRENT_UPLOAD_STREAMS` = 24 for
+///    full API key / UI and `MAX_CONCURRENT_NZB_UPLOAD_STREAMS` = 8 for NZB key), streams file
+///    bytes up to `MAX_UPLOAD_FILE_BYTES` (256 MiB) keeping payloads `<= 2 MiB` in memory and
+///    spilling larger files to temporary files inside `<admin_dir>/upload_tmp`, and acquires a
+///    queued parse-phase concurrency permit (`MAX_CONCURRENT_UPLOADS` = 2, waiting up to 60s
+///    before returning HTTP 503) only after streaming finishes and right before materialization
+///    and dispatch.
+/// 2. `application/x-www-form-urlencoded` (case-insensitive): validates any query/`X-Api-Key`
+///    credentials early, reads the body up to `MAX_FORM_TEXT_BYTES` (64 KiB) within
+///    `UPLOAD_CHUNK_IDLE_TIMEOUT` (30s, returning HTTP 408 on timeout), parses form parameters
+///    so form fields override query parameters (except a non-empty query `apikey`), and
+///    dispatches.
+/// 3. Any other `Content-Type`, empty body, or missing `Content-Type` (e.g., `application/json`
+///    or query-only POST such as `POST /api?mode=pause&apikey=...`): dispatches directly using
+///    query parameters and headers without reading the request body.
+pub async fn api_post_handler(
+    State(state): State<ApiState>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    Query(mut params): Query<HashMap<String, String>>,
+    req: Request,
+) -> Response {
+    let engine = state.engine.clone();
+    let peer = connect_info.map(|c| c.0);
+    let content_type_lower = headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if content_type_lower.starts_with("multipart/form-data") {
+        let cfg = engine.config_snapshot();
+        let client = resolve_client_access(&cfg, peer, &headers);
+        let has_explicit_key = extract_provided_key(&params, &headers).is_some();
+        let session_info = if has_explicit_key {
+            None
+        } else {
+            resolve_session_scope(&state, &cfg, &headers)
+        };
+        let session_authed = session_info.is_some();
+        if let Some((_, ref csrf_tok)) = session_info {
+            if let Err(msg) = verify_session_csrf(&headers, csrf_tok, client.peer_is_trusted_proxy)
+            {
+                return auth_error_response(&params, StatusCode::FORBIDDEN, msg);
+            }
+        }
+        let mut authenticated = if session_authed {
+            true
+        } else {
+            match validate_early_request_auth(&cfg, &params, &headers, &client) {
+                Ok(is_authed) => is_authed,
+                Err((code, msg)) => return auth_error_response(&params, code, msg),
+            }
+        };
+
+        let query_has_apikey = has_nonempty_apikey(&params);
+        let upload_tmp_dir = cfg.admin_dir.join("upload_tmp");
+        let upload_start = tokio::time::Instant::now();
+        let upload_deadline = upload_start + state.upload_total_timeout;
+        let mut rate_tracker = UploadRateTracker::new(
+            state.upload_min_rate_window,
+            state.upload_min_rate_bytes,
+            upload_start,
+        );
+
+        let mut multipart = match Multipart::from_request(req, &state).await {
+            Ok(mp) => mp,
+            Err(e) => return multipart_error_response(&engine, &params, e, authenticated),
+        };
+
+        let mut _stream_permit: Option<tokio::sync::SemaphorePermit<'_>> = None;
+        let mut streamed_file: Option<(String, StreamedUpload)> = None;
+        let mut text_bytes_total: usize = 0;
+
+        loop {
+            let Some(wait) = rate_tracker
+                .next_read_timeout(state.upload_chunk_idle_timeout, upload_deadline)
+            else {
+                drop(streamed_file);
+                return upload_timeout_response(&params);
+            };
+            let mut field = match tokio::time::timeout(wait, multipart.next_field()).await {
+                Err(_) => {
+                    drop(streamed_file);
+                    return upload_timeout_response(&params);
+                }
+                Ok(Ok(Some(f))) => f,
+                Ok(Ok(None)) => break,
+                Ok(Err(e)) => return multipart_error_response(&engine, &params, e, authenticated),
+            };
+            let field_name = field.name().unwrap_or("").to_string();
+            let file_name = field.file_name().map(String::from);
+            let is_file_field = file_name.is_some()
+                || field_name.eq_ignore_ascii_case("nzbfile")
+                || (field_name.eq_ignore_ascii_case("name")
+                    && params
+                        .get("mode")
+                        .map(|m| m.eq_ignore_ascii_case("addfile") || m.eq_ignore_ascii_case("retry"))
+                        .unwrap_or(false));
+
+            if is_file_field {
+                let key_scope = if session_authed {
+                    let mode_l = params
+                        .get("mode")
+                        .map(|s| s.to_ascii_lowercase())
+                        .unwrap_or_else(|| "addfile".into());
+                    let eff_mode = if mode_l.is_empty() { "addfile" } else { mode_l.as_str() };
+                    match authorize_api_call(&cfg, eff_mode, KeyScope::ApiKey, &client) {
+                        Ok(()) => KeyScope::ApiKey,
+                        Err(msg) => return auth_error_response(&params, StatusCode::FORBIDDEN, msg),
+                    }
+                } else {
+                    match authorize_file_upload(&cfg, &params, &headers, &client) {
+                        Ok(scope) => scope,
+                        Err((code, msg)) => return auth_error_response(&params, code, msg),
+                    }
+                };
+                authenticated = true;
+
+                if _stream_permit.is_none() {
+                    let stream_sem = match key_scope {
+                        KeyScope::NzbKey => &state.nzb_upload_stream_semaphore,
+                        _ => &state.upload_stream_semaphore,
+                    };
+                    match acquire_upload_permit(stream_sem, state.upload_permit_wait_timeout).await
+                    {
+                        Ok(permit) => {
+                            _stream_permit = Some(permit);
+                            rate_tracker.reset(tokio::time::Instant::now());
+                        }
+                        Err(()) => {
+                            drop(streamed_file);
+                            return too_many_uploads_response(&params);
+                        }
+                    }
+                }
+
+                let mut streamed: Option<StreamedUpload> = None;
+                loop {
+                    let Some(wait) = rate_tracker
+                        .next_read_timeout(state.upload_chunk_idle_timeout, upload_deadline)
+                    else {
+                        drop(streamed);
+                        drop(streamed_file);
+                        return upload_timeout_response(&params);
+                    };
+                    match tokio::time::timeout(wait, field.chunk()).await {
+                        Err(_) => {
+                            drop(streamed);
+                            drop(streamed_file);
+                            return upload_timeout_response(&params);
+                        }
+                        Ok(Ok(Some(chunk))) => {
+                            if chunk.is_empty() {
+                                continue;
+                            }
+                            if !rate_tracker.record_bytes(chunk.len(), tokio::time::Instant::now())
+                            {
+                                drop(streamed);
+                                drop(streamed_file);
+                                return upload_timeout_response(&params);
+                            }
+                            let target = streamed.get_or_insert_with(|| {
+                                streamed_file = None;
+                                StreamedUpload::new()
+                            });
+                            if let Err(e) =
+                                target.append(&chunk, MAX_UPLOAD_FILE_BYTES, &upload_tmp_dir)
+                            {
+                                drop(streamed);
+                                drop(streamed_file);
+                                return multipart_error_response(
+                                    &engine,
+                                    &params,
+                                    e,
+                                    authenticated,
+                                );
+                            }
+                        }
+                        Ok(Ok(None)) => break,
+                        Ok(Err(e)) => {
+                            drop(streamed);
+                            drop(streamed_file);
+                            return multipart_error_response(&engine, &params, e, authenticated);
+                        }
+                    }
+                }
+
+                let fname = file_name.unwrap_or_else(|| "upload.nzb".to_string());
+                if let Some(s) = streamed {
+                    streamed_file = Some((fname, s));
+                } else if streamed_file.is_none() {
+                    streamed_file = Some((fname, StreamedUpload::new()));
+                }
+            } else {
+                let mut text_buf = Vec::new();
+                loop {
+                    let Some(wait) = rate_tracker
+                        .next_read_timeout(state.upload_chunk_idle_timeout, upload_deadline)
+                    else {
+                        drop(streamed_file);
+                        return upload_timeout_response(&params);
+                    };
+                    match tokio::time::timeout(wait, field.chunk()).await {
+                        Err(_) => {
+                            drop(streamed_file);
+                            return upload_timeout_response(&params);
+                        }
+                        Ok(Ok(Some(chunk))) => {
+                            if !chunk.is_empty()
+                                && !rate_tracker
+                                    .record_bytes(chunk.len(), tokio::time::Instant::now())
+                            {
+                                drop(streamed_file);
+                                return upload_timeout_response(&params);
+                            }
+                            text_bytes_total = match text_bytes_total.checked_add(chunk.len()) {
+                                Some(n) if n <= MAX_FORM_TEXT_BYTES => n,
+                                _ => {
+                                    drop(streamed_file);
+                                    return multipart_error_response(
+                                        &engine,
+                                        &params,
+                                        format!(
+                                            "Form fields exceed maximum cumulative size of {MAX_FORM_TEXT_BYTES} bytes"
+                                        ),
+                                        authenticated,
+                                    );
+                                }
+                            };
+                            text_buf.extend_from_slice(&chunk);
+                        }
+                        Ok(Ok(None)) => break,
+                        Ok(Err(e)) => {
+                            drop(streamed_file);
+                            return multipart_error_response(&engine, &params, e, authenticated);
+                        }
+                    }
+                }
+                let text = match String::from_utf8(text_buf) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        drop(streamed_file);
+                        return multipart_error_response(&engine, &params, e, authenticated);
+                    }
+                };
+                merge_form_param(&mut params, field_name, text, query_has_apikey);
+                if !authenticated && authorize_file_upload(&cfg, &params, &headers, &client).is_ok()
+                {
+                    authenticated = true;
+                }
+            }
+        }
+
+        // Drop order (reverse of declaration): `uploaded` is moved into `dispatch_api` and
+        // dropped before `relief_guard` runs OS memory relief, and `_parse_permit` is released
+        // last so concurrent parse-phase memory remains bounded.
+        let _parse_permit: Option<tokio::sync::SemaphorePermit<'_>>;
+        let mut relief_guard = UploadMemoryReliefGuard::new();
+        let uploaded = if let Some((fname, streamed)) = streamed_file {
+            match acquire_upload_permit(&state.upload_semaphore, state.upload_permit_wait_timeout)
+                .await
+            {
+                Ok(permit) => _parse_permit = Some(permit),
+                Err(()) => {
+                    drop(streamed);
+                    return too_many_uploads_response(&params);
+                }
+            }
+            let bytes = match streamed.into_bytes(&fname) {
+                Ok(bytes) => {
+                    relief_guard.note_bytes(bytes.capacity().max(bytes.len()));
+                    bytes
+                }
+                Err(e) => {
+                    return multipart_error_response(&engine, &params, e, authenticated);
+                }
+            };
+            drop(_stream_permit);
+            Some((fname, bytes))
+        } else {
+            _parse_permit = None;
+            drop(_stream_permit);
+            None
+        };
+
+        return dispatch_api(state.clone(), peer, headers, params, uploaded, true).await;
+    }
+
+    if content_type_lower.starts_with("application/x-www-form-urlencoded") {
+        let cfg = engine.config_snapshot();
+        let client = resolve_client_access(&cfg, peer, &headers);
+        if let Err((code, msg)) = validate_early_request_auth(&cfg, &params, &headers, &client) {
+            return auth_error_response(&params, code, msg);
+        }
+
+        let query_has_apikey = has_nonempty_apikey(&params);
+
+        let body_bytes = match tokio::time::timeout(
+            state.upload_chunk_idle_timeout,
+            to_bytes(req.into_body(), MAX_FORM_TEXT_BYTES),
+        )
+        .await
+        {
+            Ok(Ok(b)) => b,
+            Ok(Err(e)) => {
+                let err_str = redact_urls_in_text(&e.to_string());
+                let status = if err_str.contains("length limit exceeded") {
+                    StatusCode::PAYLOAD_TOO_LARGE
+                } else {
+                    StatusCode::BAD_REQUEST
+                };
+                let output_fmt = params
+                    .get("output")
+                    .map(|s| s.as_str())
+                    .unwrap_or("json");
+                return format_api_response(
+                    status,
+                    output_fmt,
+                    json!({
+                        "status": false,
+                        "error": format!("Form body error: {err_str}"),
+                    }),
+                );
+            }
+            Err(_) => return upload_timeout_response(&params),
+        };
+
+        for (k, v) in url::form_urlencoded::parse(&body_bytes) {
+            merge_form_param(&mut params, k.into_owned(), v.into_owned(), query_has_apikey);
+        }
+
+        return dispatch_api(state, peer, headers, params, None, true).await;
+    }
+
+    // Any other Content-Type, empty body, or missing Content-Type: do not read the body.
+    drop(req);
+    dispatch_api(state, peer, headers, params, None, true).await
+}
+
+fn resolve_session_scope(
+    state: &ApiState,
+    cfg: &Config,
+    headers: &HeaderMap,
+) -> Option<(String, String)> {
+    if cfg.web_username.trim().is_empty() || cfg.web_password.is_empty() {
+        return None;
+    }
+    let sid = extract_session_id(headers)?;
+    let now = jiff::Timestamp::now().as_second();
+    let mut guard = state.sessions.lock();
+    if let Some(sess) = guard.get(sid) {
+        if now >= sess.expires_at {
+            guard.remove(sid);
+            return None;
+        }
+    }
+    let sess = guard.get_mut(sid)?;
+    sess.last_seen = now;
+    Some((sess.username.clone(), sess.csrf_token.clone()))
+}
+
+async fn dispatch_api(
+    state: ApiState,
+    peer: Option<SocketAddr>,
+    headers: HeaderMap,
+    mut params: HashMap<String, String>,
+    uploaded: Option<(String, Vec<u8>)>,
+    is_post: bool,
+) -> Response {
+    let engine = state.engine.clone();
+    let output_fmt = params
+        .get("output")
+        .cloned()
+        .unwrap_or_else(|| "json".to_string());
+    let mode = params
+        .get("mode")
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let cfg = engine.config_snapshot();
+    let client = resolve_client_access(&cfg, peer, &headers);
+    let provided_key = extract_provided_key(&params, &headers);
+    let key_scope = evaluate_key(&cfg, provided_key);
+    let session_info = if key_scope == KeyScope::None {
+        resolve_session_scope(&state, &cfg, &headers)
+    } else {
+        None
+    };
+    let (session_user, session_csrf) = match session_info {
+        Some((u, c)) => (Some(u), Some(c)),
+        None => (None, None),
+    };
+    let (scope, auth_via) = if session_user.is_some() {
+        (KeyScope::ApiKey, "session")
+    } else {
+        match key_scope {
+            KeyScope::ApiKey => (KeyScope::ApiKey, "apikey"),
+            KeyScope::NzbKey => (KeyScope::NzbKey, "nzbkey"),
+            KeyScope::Invalid => (KeyScope::Invalid, "invalid"),
+            KeyScope::None => (KeyScope::None, "none"),
+        }
+    };
+
+    if mode == "login" {
+        if !is_post {
+            return auth_error_response(
+                &params,
+                StatusCode::METHOD_NOT_ALLOWED,
+                "Web login requires HTTP POST",
+            );
+        }
+        let (st, payload, cookie) = web_api::handle_login(&state, &params, &headers, &client);
+        let resp = format_api_response(st, &output_fmt, payload);
+        return web_api::attach_set_cookie(resp, cookie);
+    }
+    if mode == "logout" {
+        if let Some(ref csrf_tok) = session_csrf {
+            if !is_post {
+                return auth_error_response(
+                    &params,
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    "Session logout requires HTTP POST",
+                );
+            }
+            if let Err(msg) = verify_session_csrf(&headers, csrf_tok, client.peer_is_trusted_proxy)
+            {
+                return auth_error_response(&params, StatusCode::FORBIDDEN, msg);
+            }
+        }
+        let (st, payload, cookie) = web_api::handle_logout(&state, &headers, &client);
+        let resp = format_api_response(st, &output_fmt, payload);
+        return web_api::attach_set_cookie(resp, cookie);
+    }
+
+    // Enforce method + CSRF protection for cookie-authenticated web sessions on all non-readonly modes.
+    if auth_via == "session" && !is_session_readonly_mode(&mode, &params) {
+        if !is_post {
+            return auth_error_response(
+                &params,
+                StatusCode::METHOD_NOT_ALLOWED,
+                "Session-authenticated state-changing requests require HTTP POST",
+            );
+        }
+        let csrf_tok = session_csrf.as_deref().unwrap_or("");
+        if let Err(msg) = verify_session_csrf(&headers, csrf_tok, client.peer_is_trusted_proxy) {
+            return auth_error_response(&params, StatusCode::FORBIDDEN, msg);
+        }
+    }
+
+    if let Err(err_msg) = authorize_api_call(&cfg, &mode, scope, &client) {
+        return auth_error_response(&params, auth_failure_status(scope), err_msg);
+    }
+
+    let (status, payload) = match mode.as_str() {
+        "version" => (StatusCode::OK, json!({ "version": API_VERSION })),
+        "auth" => {
+            let has_web_login = !cfg.web_username.trim().is_empty() && !cfg.web_password.is_empty();
+            let scope_label = match scope {
+                KeyScope::ApiKey => "api",
+                KeyScope::NzbKey => "nzb",
+                KeyScope::Invalid => "invalid",
+                KeyScope::None => "none",
+            };
+            let can_add_nzb = authorize_api_call(&cfg, "addfile", scope, &client).is_ok();
+            let can_manage_queue = authorize_api_call(&cfg, "queue", scope, &client).is_ok();
+            let can_write_config = authorize_api_call(&cfg, "set_config", scope, &client).is_ok();
+            (
+                StatusCode::OK,
+                json!({
+                    "auth": if has_web_login { "login" } else { "apikey" },
+                    "auth_enabled": is_auth_enabled(&cfg),
+                    "has_web_login": has_web_login,
+                    "scope": scope_label,
+                    "authenticated_via": auth_via,
+                    "username": session_user,
+                    "csrf_token": session_csrf,
+                    "client_local": client.is_local,
+                    "via_trusted_proxy": client.via_trusted_proxy,
+                    "config_lock": cfg.config_lock,
+                    "inet_exposure": cfg.inet_exposure as u8,
+                    "can_add_nzb": can_add_nzb,
+                    "can_manage_queue": can_manage_queue,
+                    "can_write_config": can_write_config,
+                    "needs_setup": cfg.servers.is_empty(),
+                    "url_base": crate::ui::normalize_url_base(&cfg.url_base),
+                    "language": cfg.language,
+                    "color_scheme": cfg.ui_color_scheme,
+                    "ui_refresh_secs": cfg.ui_refresh_secs,
+                    "search_enabled": cfg.search_enabled,
+                    "version": API_VERSION,
+                }),
+            )
+        }
+        "sessions" => web_api::handle_list_sessions(&state, &headers),
+        "revoke_session" => web_api::handle_revoke_session(&state, &params),
+        "addfile" => handle_addfile(&engine, &params, uploaded).await,
+        "addurl" => {
+            if let Some(tok) = params.get("download_token").cloned().filter(|s| !s.trim().is_empty()) {
+                if scope != KeyScope::ApiKey {
+                    return auth_error_response(
+                        &params,
+                        StatusCode::FORBIDDEN,
+                        "download_token requires full API key or web session",
+                    );
+                }
+                let now_ts = jiff::Timestamp::now().as_second();
+                let resolved = {
+                    let mut guard = state.search_tokens.lock();
+                    guard
+                        .remove(&tok)
+                        .filter(|(_, ts)| now_ts.saturating_sub(*ts) < 3600)
+                        .map(|(u, _)| u)
+                };
+                match resolved {
+                    Some(real_url) => {
+                        params.insert("name".into(), real_url);
+                    }
+                    None => {
+                        return format_api_response(
+                            StatusCode::BAD_REQUEST,
+                            &output_fmt,
+                            json!({ "status": false, "error": "Expired, used, or unknown search download_token; run search again" }),
+                        );
+                    }
+                }
+            }
+            handle_addurl(&engine, &params)
+        }
+        "addlocalfile" => handle_addlocalfile(&engine, &params).await,
+        "queue" => handle_queue(&engine, &params).await,
+        "get_files" => handle_get_files(&engine, &params),
+        "move_nzf_bulk" => handle_move_nzf_bulk(&engine, &params),
+        "switch" => handle_switch(&engine, &params),
+        "pause" => match parse_pause_duration_secs(params.get("value")) {
+            Ok(Some(secs)) => {
+                engine.pause_global_for(secs, None).await;
+                (StatusCode::OK, json!({ "status": true, "pause_secs": secs }))
+            }
+            Ok(None) => {
+                engine.pause_global(Some("Manual pause".into())).await;
+                (StatusCode::OK, json!({ "status": true }))
+            }
+            Err(msg) => (
+                StatusCode::BAD_REQUEST,
+                json!({ "status": false, "error": msg }),
+            ),
+        },
+        "resume" => {
+            engine.resume_global().await;
+            (StatusCode::OK, json!({ "status": true }))
+        }
+        "pause_all" => {
+            engine.pause_global(Some("Manual pause all".into())).await;
+            engine.pause_pp();
+            (StatusCode::OK, json!({ "status": true }))
+        }
+        "resume_all" => {
+            engine.resume_global().await;
+            engine.resume_pp();
+            (StatusCode::OK, json!({ "status": true }))
+        }
+        "pause_pp" => {
+            engine.pause_pp();
+            (StatusCode::OK, json!({ "status": true }))
+        }
+        "resume_pp" => {
+            engine.resume_pp();
+            (StatusCode::OK, json!({ "status": true }))
+        }
+        "warnings" => handle_warnings(&engine, &params),
+        "history" => handle_history(&engine, &params),
+        "retry" => handle_retry(&engine, &params, uploaded),
+        "retry_all" => match engine.retry_all_failed() {
+            Ok(ids) => (StatusCode::OK, json!({ "status": true, "nzo_ids": ids })),
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({ "status": false, "error": e.to_string() }),
+            ),
+        },
+        "scriptlog" => handle_scriptlog(&engine, &params),
+        "status" | "fullstatus" => handle_status(&engine, mode == "fullstatus"),
+        "server_stats" => handle_server_stats(&engine),
+        "reset_server_stats" => web_api::handle_reset_server_stats(&engine, &params),
+        "disconnect" => {
+            engine.disconnect_idle_connections().await;
+            (StatusCode::OK, json!({ "status": true }))
+        }
+        "test_server" => web_api::handle_test_server(&engine, &params).await,
+        "get_cats" => {
+            let cats: Vec<String> = cfg.categories.iter().map(|c| c.name.clone()).collect();
+            (StatusCode::OK, json!({ "categories": cats }))
+        }
+        "get_scripts" => {
+            let scripts = list_scripts(&cfg);
+            (StatusCode::OK, json!({ "scripts": scripts }))
+        }
+        "get_config" => handle_get_config(&engine, &cfg, &params),
+        "set_config" | "config" => handle_set_config(&state, &params),
+        "del_config" => handle_del_config(&engine, &params),
+        "set_server" => handle_set_server(&engine, &params),
+        "del_server" => handle_del_server(&engine, &params),
+        "set_category" => handle_set_category(&engine, &params),
+        "del_category" => handle_del_category(&engine, &params),
+        "set_sorting" => web_api::handle_set_sorting(&engine, &params),
+        "del_sorting" => web_api::handle_del_sorting(&engine, &params),
+        "reorder_sorting" => web_api::handle_reorder_sorting(&engine, &params),
+        "preview_sorting" => web_api::handle_preview_sorting(&engine, &params),
+        "set_notification" => web_api::handle_set_notification(&engine, &params),
+        "del_notification" => web_api::handle_del_notification(&engine, &params),
+        "test_notification" => web_api::handle_test_notification(&engine, &params).await,
+        "notification_records" => {
+            let mut records = engine.notification_records();
+            for r in &mut records {
+                r.error = r.error.as_deref().map(redact_urls_in_text);
+            }
+            (StatusCode::OK, json!({ "status": true, "records": records }))
+        }
+        "set_schedule" => web_api::handle_set_schedule(&engine, &params),
+        "del_schedule" => web_api::handle_del_schedule(&engine, &params),
+        "get_rss" => {
+            let feeds: Vec<_> = cfg
+                .rss_feeds
+                .iter()
+                .map(|f| {
+                    let mut safe = f.clone();
+                    safe.uri = redact_url_secrets(&f.uri);
+                    safe.uris = f.uris.iter().map(|u| redact_url_secrets(u)).collect();
+                    safe
+                })
+                .collect();
+            (StatusCode::OK, json!({ "status": true, "feeds": feeds }))
+        }
+        "set_rss" => web_api::handle_set_rss(&engine, &params),
+        "del_rss" => web_api::handle_del_rss(&engine, &params),
+        "rss_preview" => web_api::handle_rss_preview(&engine, &params).await,
+        "rss_read" => web_api::handle_rss_read(&engine, &params, false).await,
+        "rss_force_download" => web_api::handle_rss_read(&engine, &params, true).await,
+        "rss_clear_downloaded" => web_api::handle_rss_clear_downloaded(&engine, &params),
+        "rss_items" => web_api::handle_rss_items(&engine, &params),
+        "set_indexer" => web_api::handle_set_indexer(&engine, &params),
+        "del_indexer" => web_api::handle_del_indexer(&engine, &params),
+        "test_indexer" => web_api::handle_test_indexer(&engine, &params).await,
+        "set_proxy" => web_api::handle_set_proxy(&engine, &params),
+        "proxy_explain" => web_api::handle_proxy_explain(&engine, &params),
+        "proxy_test" => web_api::handle_proxy_test(&engine, &params).await,
+        "special_meta" => web_api::handle_special_meta(&cfg),
+        "reset_special" => web_api::handle_reset_special(&engine, &params),
+        "browse_dir" => web_api::handle_browse_dir(&engine, &params),
+        "benchmark" => {
+            let target = params
+                .get("target")
+                .or_else(|| params.get("value"))
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_else(|| "download".into());
+            match target.as_str() {
+                "both" => {
+                    let d = engine.benchmark_directory("download");
+                    let c = engine.benchmark_directory("complete");
+                    match (d, c) {
+                        (Ok(dr), Ok(cr)) => (
+                            StatusCode::OK,
+                            json!({ "status": true, "download": dr, "complete": cr }),
+                        ),
+                        (Err(e), _) | (_, Err(e)) => (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            json!({ "status": false, "error": e.to_string() }),
+                        ),
+                    }
+                }
+                other => match engine.benchmark_directory(other) {
+                    Ok(res) => (StatusCode::OK, json!({ "status": true, "benchmark": res })),
+                    Err(e) => (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({ "status": false, "error": e.to_string() }),
+                    ),
+                },
+            }
+        }
+        "orphans" => match engine.list_orphans() {
+            Ok(list) => (StatusCode::OK, json!({ "status": true, "orphans": list })),
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({ "status": false, "error": e.to_string() }),
+            ),
+        },
+        "orphan_action" => {
+            let folder = params
+                .get("folder")
+                .or_else(|| params.get("value"))
+                .map(|s| s.as_str())
+                .unwrap_or("");
+            let action = params
+                .get("action")
+                .or_else(|| params.get("name"))
+                .map(|s| s.as_str())
+                .unwrap_or("");
+            match engine.handle_orphan(folder, action).await {
+                Ok(res) => (StatusCode::OK, json!({ "status": res.ok, "result": res })),
+                Err(e) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "status": false, "error": e.to_string() }),
+                ),
+            }
+        }
+        "set_loglevel" => {
+            let lvl = params
+                .get("level")
+                .or_else(|| params.get("value"))
+                .and_then(|s| s.trim().parse::<u8>().ok())
+                .unwrap_or(1)
+                .min(2);
+            engine.set_log_level(lvl);
+            (StatusCode::OK, json!({ "status": true, "loglevel": lvl }))
+        }
+        "get_logs" => {
+            let lvl = params
+                .get("level")
+                .and_then(|s| s.trim().parse::<u8>().ok())
+                .unwrap_or_else(|| engine.log_level());
+            let limit = params
+                .get("limit")
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or(100);
+            let logs = engine.recent_logs(lvl, limit);
+            (
+                StatusCode::OK,
+                json!({
+                    "status": true,
+                    "loglevel": engine.log_level(),
+                    "output_mode": "stderr + in-memory ring buffer",
+                    "logfile": cfg.admin_dir.join("nzbrush.log").to_string_lossy(),
+                    "entries": logs,
+                }),
+            )
+        }
+        "get_ui_prefs" => web_api::handle_get_ui_prefs(&engine),
+        "set_ui_prefs" => web_api::handle_set_ui_prefs(&engine, &params),
+        "get_schedules" => (
+            StatusCode::OK,
+            json!({
+                "status": true,
+                "timezone": nzbrush_core::schedule::local_timezone().iana_name().unwrap_or("Local"),
+                "schedules": cfg.schedules,
+            }),
+        ),
+        "queue_repair" => match engine.queue_repair() {
+            Ok(rep) => (StatusCode::OK, json!({ "status": true, "report": rep })),
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({ "status": false, "error": e.to_string() }),
+            ),
+        },
+        "restart" => {
+            engine.request_restart();
+            (StatusCode::OK, json!({ "status": true }))
+        }
+        "shutdown" => {
+            engine.request_shutdown();
+            (StatusCode::OK, json!({ "status": true }))
+        }
+        "rss_now" => match engine.poll_rss(false).await {
+            Ok(mut rep) => {
+                rep.feeds_failed = rep
+                    .feeds_failed
+                    .into_iter()
+                    .map(|(n, e)| (n, redact_urls_in_text(&e)))
+                    .collect();
+                rep.warnings = rep
+                    .warnings
+                    .into_iter()
+                    .map(|w| redact_urls_in_text(&w))
+                    .collect();
+                (StatusCode::OK, json!({ "status": true, "report": rep }))
+            }
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({ "status": false, "error": redact_urls_in_text(&e.to_string()) }),
+            ),
+        },
+        "watched_now" => match engine.scan_watch_dir(false).await {
+            Ok(rep) => (StatusCode::OK, json!({ "status": true, "report": rep })),
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({ "status": false, "error": e.to_string() }),
+            ),
+        },
+        "search_indexers" => {
+            let q = params.get("q").map(|s| s.as_str()).unwrap_or("");
+            let cat = params.get("cat").map(|s| s.as_str());
+            let offset = params
+                .get("offset")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            let limit = params
+                .get("limit")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(50);
+            let enabled_count = cfg.indexers.iter().filter(|i| i.enabled).count();
+            let res = engine.search_indexers(q, cat, offset, limit).await;
+            let now_ts = jiff::Timestamp::now().as_second();
+            let mut token_map = state.search_tokens.lock();
+            // Prune stale tokens older than 1 hour and evict oldest FIFO if cap exceeded
+            token_map.retain(|_, (_, ts)| now_ts.saturating_sub(*ts) < 3600);
+            const MAX_SEARCH_TOKENS: usize = 2000;
+            if token_map.len().saturating_add(res.items.len()) > MAX_SEARCH_TOKENS {
+                let target_len = MAX_SEARCH_TOKENS.saturating_sub(res.items.len());
+                let mut by_age: Vec<(String, i64)> = token_map
+                    .iter()
+                    .map(|(k, (_, ts))| (k.clone(), *ts))
+                    .collect();
+                by_age.sort_by_key(|(_, ts)| *ts);
+                let to_evict = token_map.len().saturating_sub(target_len);
+                for (k, _) in by_age.into_iter().take(to_evict) {
+                    token_map.remove(&k);
+                }
+            }
+            let safe_items: Vec<Value> = res
+                .items
+                .into_iter()
+                .map(|it| {
+                    let tok = format!("st_{}", Uuid::new_v4().simple());
+                    let safe_url = redact_url_secrets(&it.download_url);
+                    token_map.insert(tok.clone(), (it.download_url, now_ts));
+                    json!({
+                        "indexer": it.indexer,
+                        "guid": it.guid,
+                        "title": it.title,
+                        "download_url": safe_url,
+                        "download_token": tok,
+                        "category": it.category,
+                        "size_bytes": it.size_bytes,
+                        "pub_date": it.pub_date,
+                    })
+                })
+                .collect();
+            let safe_errors: Vec<(String, String)> = res
+                .errors
+                .into_iter()
+                .map(|(n, e)| (n, redact_urls_in_text(&e)))
+                .collect();
+            (
+                StatusCode::OK,
+                json!({
+                    "status": true,
+                    "search": {
+                        "enabled": cfg.search_enabled,
+                        "enabled_indexers": enabled_count,
+                        "items": safe_items,
+                        "errors": safe_errors,
+                    }
+                }),
+            )
+        }
+        "backup" => {
+            let _ = std::fs::create_dir_all(&cfg.admin_dir);
+            let mut roots = vec![cfg.admin_dir.clone()];
+            roots.extend(cfg.allowed_root_dirs.iter().cloned());
+            let raw_dest = params
+                .get("value")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    let p = PathBuf::from(s);
+                    if p.is_relative() {
+                        cfg.admin_dir.join(p)
+                    } else {
+                        p
+                    }
+                })
+                .unwrap_or_else(|| cfg.admin_dir.join("manual_backup.db"));
+            match web_api::resolve_path_within_roots(&raw_dest, &roots, false) {
+                Err(e) => (
+                    StatusCode::FORBIDDEN,
+                    json!({ "status": false, "error": format!("Backup path rejected: {e}") }),
+                ),
+                Ok(dest) => match web_api::validate_backup_destination(&dest, &engine, &cfg) {
+                    Err(e) => (
+                        StatusCode::BAD_REQUEST,
+                        json!({ "status": false, "error": e }),
+                    ),
+                    Ok(()) => match engine.backup_state_db(&dest) {
+                        Ok(()) => (
+                            StatusCode::OK,
+                            json!({
+                                "status": true,
+                                "scope": "state_database",
+                                "path": dest.to_string_lossy(),
+                                "timestamp": jiff::Timestamp::now().as_second(),
+                                "note": "Contains SQLite queue, history, server stats, RSS seen items, and warnings. Configuration TOML is backed up separately via mode=backup_config.",
+                            }),
+                        ),
+                        Err(e) => (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            json!({ "status": false, "error": e.to_string() }),
+                        ),
+                    },
+                },
+            }
+        }
+        "restore" => {
+            let mut roots = vec![cfg.admin_dir.clone()];
+            roots.extend(cfg.allowed_root_dirs.iter().cloned());
+            let raw_src = params
+                .get("value")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    let p = PathBuf::from(s);
+                    if p.is_relative() {
+                        cfg.admin_dir.join(p)
+                    } else {
+                        p
+                    }
+                })
+                .unwrap_or_else(|| cfg.admin_dir.join("manual_backup.db"));
+            match web_api::resolve_path_within_roots(&raw_src, &roots, true) {
+                Err(e) => (
+                    StatusCode::FORBIDDEN,
+                    json!({ "status": false, "error": format!("Restore path rejected: {e}") }),
+                ),
+                Ok(src) => match engine.restore_state_db(&src) {
+                    Ok(()) => (
+                        StatusCode::OK,
+                        json!({
+                            "status": true,
+                            "scope": "state_database",
+                            "path": src.to_string_lossy(),
+                            "restart_required": false,
+                        }),
+                    ),
+                    Err(e) => (
+                        StatusCode::BAD_REQUEST,
+                        json!({ "status": false, "error": e.to_string() }),
+                    ),
+                },
+            }
+        }
+        "backup_config" => web_api::handle_backup_config(&engine, &params),
+        "restore_config" => web_api::handle_restore_config(&state, &params),
+        _ => (
+            StatusCode::BAD_REQUEST,
+            json!({ "status": false, "error": format!("not implemented: '{mode}'") }),
+        ),
+    };
+
+    format_api_response(status, &output_fmt, payload)
+}
+
+fn parse_pause_duration_secs(raw: Option<&String>) -> Result<Option<u64>, String> {
+    const MAX_PAUSE_SECS: u64 = 365 * 24 * 3600;
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    let s = val.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return Ok(None);
+    }
+    let parsed: Option<u64> = if let Some(num) = s.strip_suffix('s') {
+        num.trim().parse::<u64>().ok()
+    } else if let Some(num) = s.strip_suffix('m') {
+        num.trim()
+            .parse::<u64>()
+            .ok()
+            .and_then(|m| m.checked_mul(60))
+    } else if let Some(num) = s.strip_suffix('h') {
+        num.trim()
+            .parse::<u64>()
+            .ok()
+            .and_then(|h| h.checked_mul(3600))
+    } else {
+        // Plain number follows minutes convention
+        s.parse::<u64>().ok().and_then(|m| m.checked_mul(60))
+    };
+    match parsed {
+        Some(secs) if secs > 0 && secs <= MAX_PAUSE_SECS => Ok(Some(secs)),
+        _ => Err(format!(
+            "Invalid pause duration '{val}' (use positive minutes or suffix s/m/h, e.g. 15, 30s, 2h)"
+        )),
+    }
+}
+
+fn format_pause_int(remaining_secs: u64) -> String {
+    if remaining_secs == 0 {
+        return "0".to_string();
+    }
+    let h = remaining_secs / 3600;
+    let m = (remaining_secs % 3600) / 60;
+    let s = remaining_secs % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
+fn parse_bool_param(val: Option<&String>, default: bool) -> bool {
+    match val.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "true" | "yes" | "on") => true,
+        Some("0" | "false" | "no" | "off") => false,
+        _ => default,
+    }
+}
+
+/// Parse speedlimit value into `(effective_bps, optional_percent)`:
+/// - `"0"` or `"0%"` -> `(0, Some(0))` (unlimited)
+/// - `<N>%` or bare `1..=100` (when `allow_bare_percent`) -> percentage of `bandwidth_max_bps`
+/// - `<N>K/M/G` or bare `> 100` -> absolute bytes/sec
+fn parse_speed_limit_spec(
+    raw: &str,
+    bandwidth_max_bps: u64,
+    allow_bare_percent: bool,
+) -> Option<(u64, Option<u8>)> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let up = s.to_ascii_uppercase();
+    if let Some(num) = up.strip_suffix('%') {
+        let pct_f: f64 = num.trim().parse().ok()?;
+        let pct = pct_f.round().clamp(0.0, 100.0) as u8;
+        if pct == 0 {
+            return Some((0, Some(0)));
+        }
+        let eff = if bandwidth_max_bps > 0 {
+            ((bandwidth_max_bps as u128 * pct as u128) / 100) as u64
+        } else {
+            0
+        };
+        return Some((eff, Some(pct)));
+    }
+    for (suffix, mult) in [
+        ("GIB", 1024u64 * 1024 * 1024),
+        ("GB", 1024u64 * 1024 * 1024),
+        ("G", 1024u64 * 1024 * 1024),
+        ("MIB", 1024u64 * 1024),
+        ("MB", 1024u64 * 1024),
+        ("M", 1024u64 * 1024),
+        ("KIB", 1024u64),
+        ("KB", 1024u64),
+        ("K", 1024u64),
+    ] {
+        if let Some(num) = up.strip_suffix(suffix) {
+            let v: f64 = num.trim().parse().ok()?;
+            return Some(((v * mult as f64).round().max(0.0) as u64, None));
+        }
+    }
+    let n = s.parse::<u64>().ok()?;
+    if n == 0 {
+        return Some((0, Some(0)));
+    }
+    if allow_bare_percent && n <= 100 {
+        let pct = n as u8;
+        let eff = if bandwidth_max_bps > 0 {
+            ((bandwidth_max_bps as u128 * pct as u128) / 100) as u64
+        } else {
+            0
+        };
+        return Some((eff, Some(pct)));
+    }
+    Some((n, None))
+}
+
+fn format_speed(bps: f64) -> String {
+    if bps >= 1_048_576.0 {
+        format!("{:.2} M", bps / 1_048_576.0)
+    } else if bps >= 1024.0 {
+        format!("{:.1} K", bps / 1024.0)
+    } else {
+        format!("{:.0} B", bps)
+    }
+}
+
+fn format_mb(bytes: u64) -> String {
+    let mb = bytes as f64 / 1_048_576.0;
+    format!("{mb:.2} MB")
+}
+
+fn format_short_bytes(bytes: u64) -> String {
+    if bytes == 0 {
+        "0 B".to_string()
+    } else if bytes >= 1_073_741_824 {
+        format!("{:.1} G", bytes as f64 / 1_073_741_824.0)
+    } else if bytes >= 1_048_576 {
+        format!("{:.1} M", bytes as f64 / 1_048_576.0)
+    } else if bytes >= 1024 {
+        format!("{:.0} K", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_bandwidth_max(bps: u64) -> String {
+    if bps == 0 {
+        String::new()
+    } else if bps.is_multiple_of(1024 * 1024 * 1024) {
+        format!("{}G", bps / (1024 * 1024 * 1024))
+    } else if bps.is_multiple_of(1024 * 1024) {
+        format!("{}M", bps / (1024 * 1024))
+    } else if bps.is_multiple_of(1024) {
+        format!("{}K", bps / 1024)
+    } else {
+        bps.to_string()
+    }
+}
+
+fn format_disk_norm(gb: f64) -> String {
+    if gb >= 1024.0 {
+        format!("{:.1} T", gb / 1024.0)
+    } else {
+        format!("{gb:.1} G")
+    }
+}
+
+fn estimate_cache_art(cache_bytes: usize) -> String {
+    if cache_bytes == 0 {
+        "0".to_string()
+    } else {
+        cache_bytes.div_ceil(768_000).to_string()
+    }
+}
+
+fn effective_speedlimit_bps(cfg: &Config, diag_bandwidth_limit_bps: u64) -> u64 {
+    if diag_bandwidth_limit_bps > 0 {
+        diag_bandwidth_limit_bps
+    } else if cfg.speedlimit_percent.is_none() && cfg.bandwidth_max_bps > 0 {
+        cfg.bandwidth_max_bps
+    } else {
+        0
+    }
+}
+
+fn compute_speedlimit_display(cfg: &Config, effective_limit_bps: u64) -> String {
+    if let Some(p) = cfg.speedlimit_percent {
+        p.to_string()
+    } else if effective_limit_bps == 0 {
+        "0".to_string()
+    } else if cfg.bandwidth_max_bps > 0 {
+        let pct = ((effective_limit_bps as u128 * 100) / cfg.bandwidth_max_bps as u128).clamp(1, 100);
+        pct.to_string()
+    } else {
+        effective_limit_bps.to_string()
+    }
+}
+
+/// Query filesystem free and total space in GiB for `path` (falling back to nearest existing ancestor).
+fn query_disk_space_gb(path: &Path) -> (f64, f64) {
+    #[cfg(unix)]
+    {
+        let mut probe = path;
+        while !probe.exists() {
+            match probe.parent() {
+                Some(p) => probe = p,
+                None => return (0.0, 0.0),
+            }
+        }
+        let Ok(out) = std::process::Command::new("df")
+            .args(["-Pk"])
+            .arg(probe)
+            .output()
+        else {
+            return (0.0, 0.0);
+        };
+        if !out.status.success() {
+            return (0.0, 0.0);
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        for line in stdout.lines().skip(1) {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if let Some(pct_idx) = cols.iter().position(|c| c.ends_with('%')) {
+                if pct_idx >= 3 {
+                    let total_kib = cols[pct_idx - 3].parse::<u64>().unwrap_or(0);
+                    let avail_kib = cols[pct_idx - 1].parse::<u64>().unwrap_or(0);
+                    return (
+                        avail_kib as f64 / 1_048_576.0,
+                        total_kib as f64 / 1_048_576.0,
+                    );
+                }
+            }
+        }
+        (0.0, 0.0)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        (0.0, 0.0)
+    }
+}
