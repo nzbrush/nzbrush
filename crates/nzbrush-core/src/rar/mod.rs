@@ -1,0 +1,35 @@
+//! Pure-Rust, MIT-licensed RAR4 and RAR5 parser, decompressor, real AES-CBC/PBKDF2 decryptor,
+//! multi-volume assembler, Direct Unpack streamer, and spec-compliant archive writer.
+
+mod blake2sp;
+mod codec;
+mod crypto;
+mod decode;
+mod headers;
+#[cfg(test)]
+mod tests;
+
+pub use blake2sp::Blake2spHasher;
+pub use codec::{
+    compress_rar5_stream, decompress_rar4_stream, decompress_rar4_stream_to_writer,
+    decompress_rar4_stream_with_state, decompress_rar5_stream, rar5_dict_size, Rar5StreamDecoder, RarArchiveDecoderState,
+    RAR4_DICT_SIZE, RAR5_DICT_UNKNOWN,
+};
+pub use crypto::{
+    aes_cbc_decrypt, aes_cbc_encrypt, rar4_derive_aes128_key_iv, rar4_derive_aes128_key_iv_ex,
+    rar5_derive_keys, rar5_mac_blake2, rar5_mac_crc32, AesCbcStreamDecryptor, AesCbcStreamReader,
+    Rar5DerivedKeys,
+};
+pub use decode::{
+    decode_rar_file_payload, decode_rar_file_payload_ex, decode_rar_file_to_file,
+    decode_rar_file_to_file_cancellable, decode_rar_file_to_file_with_options,
+    RarDecodeFailure, RarFileStreamSpec,
+};
+pub use headers::{
+    create_rar4_volumes_real, create_rar5_volumes, parse_any_rar_volume,
+    parse_any_rar_volume_with_password, parse_rar4_unified, parse_rar4_unified_with_password,
+    parse_rar5_volume, parse_rar5_volume_with_password, parse_rar_volume_headers_from_file,
+    parse_rar_volume_headers_from_file_cancellable, MultiVolumeChunkReader, Rar5EncryptionInfo,
+    RarChunkDiskSlice, RarChunkHeaderRef, RarVolumeHeaderInfo, UnifiedRarChunk, UnifiedRarVolume,
+    RAR4_SIGNATURE, RAR5_SIGNATURE,
+};

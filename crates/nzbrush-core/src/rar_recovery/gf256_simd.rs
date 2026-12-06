@@ -283,7 +283,7 @@ mod tests {
 
     #[test]
     fn gmul_matches_log_exp_tables() {
-        let gf = super::super::gf256();
+        let gf = super::super::galois::gf256();
         for a in 0..=255u8 {
             for b in 0..=255u8 {
                 assert_eq!(gmul(a, b), gf.mul(a, b));
