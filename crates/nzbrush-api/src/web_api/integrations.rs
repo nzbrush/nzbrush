@@ -1,0 +1,1174 @@
+use super::helpers::{
+    parse_bool_opt, rehydrate_masked_url, rehydrate_masked_url_list, url_target_identity,
+};
+use axum::http::StatusCode;
+use nzbrush_core::config::{
+    mask_secret, redact_url_secrets, redact_urls_in_text, IndexerConfig, NotificationChannel, NotificationChannelKind, NotifyEvent,
+    PostProcessLevel, Priority, RssFeedConfig, RssFilterAction, RssFilterRule, ScheduleAction,
+    ScheduleItem, SmtpTlsMode, SortType, SortingRule, SECRET_MASK,
+};
+use nzbrush_core::sorting::{parse_media_name, plan_file_sort, ParsedMedia};
+use nzbrush_engine::engine::NzbEngine;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use uuid::Uuid;
+
+
+pub fn handle_set_sorting(
+    engine: &NzbEngine,
+    params: &HashMap<String, String>,
+) -> (StatusCode, Value) {
+    let Some(name) = params
+        .get("name")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    else {
+        return (
+            StatusCode::BAD_REQUEST,
+            json!({ "status": false, "error": "Missing sorting rule 'name'" }),
+        );
+    };
+    let template = params
+        .get("template")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    if template.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            json!({ "status": false, "error": "Sorting template cannot be empty" }),
+        );
+    }
+    let sort_type = match params
+        .get("sort_type")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("movie") => SortType::Movie,
+        Some("tv") => SortType::Tv,
+        Some("date") => SortType::Date,
+        _ => SortType::Generic,
+    };
+    let enabled = parse_bool_opt(params.get("enabled")).unwrap_or(true);
+    let categories: Vec<String> = params
+        .get("categories")
+        .map(|c| {
+            c.split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let min_size_bytes = params
+        .get("min_size_bytes")
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    let multipart_label = params
+        .get("multipart_label")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+
+    let rule = SortingRule {
+        name: name.to_string(),
+        enabled,
+        sort_type,
+        template,
+        categories,
+        min_size_bytes,
+        multipart_label,
+    };
+    engine.upsert_sorting_rule(rule.clone());
+    (StatusCode::OK, json!({ "status": true, "rule": rule }))
+}
+
+pub fn handle_del_sorting(
+    engine: &NzbEngine,
+    params: &HashMap<String, String>,
+) -> (StatusCode, Value) {
+    let name = params
+        .get("name")
+        .or_else(|| params.get("value"))
+        .map(|s| s.trim())
+        .unwrap_or("");
+    let ok = engine.remove_sorting_rule(name);
+    (StatusCode::OK, json!({ "status": ok }))
+}
+
+pub fn handle_reorder_sorting(
+    engine: &NzbEngine,
+    params: &HashMap<String, String>,
+) -> (StatusCode, Value) {
+    let order: Vec<String> = params
+        .get("order")
+        .or_else(|| params.get("value"))
+        .map(|s| {
+            s.split(',')
+                .map(|p| p.trim().to_string())
+                .filter(|p| !p.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    if order.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            json!({ "status": false, "error": "Missing 'order' CSV of sorter names" }),
+        );
+    }
+    engine.reorder_sorting_rules(&order);
+    let cfg = engine.config_snapshot();
+    (
+        StatusCode::OK,
+        json!({ "status": true, "sorting": cfg.sorting }),
+    )
+}
+
+pub fn handle_preview_sorting(
+    engine: &NzbEngine,
+    params: &HashMap<String, String>,
+) -> (StatusCode, Value) {
+    let sample_name = params
+        .get("sample")
+        .or_else(|| params.get("name"))
+        .map(|s| s.trim())
+        .unwrap_or("");
+    if sample_name.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            json!({ "status": false, "error": "Missing 'sample' filename or release name" }),
+        );
+    }
+    let category = params
+        .get("category")
+        .or_else(|| params.get("cat"))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("*");
+    let ext = params
+        .get("ext")
+        .map(|s| s.trim().trim_start_matches('.'))
+        .filter(|s| !s.is_empty())
+        .unwrap_or("mkv");
+    let size_bytes = params
+        .get("size_bytes")
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(1_500_000_000);
+
+    let mut cfg = engine.config_snapshot();
+    // Optional draft template preview without mutating config
+    if let Some(draft_tpl) = params.get("template").filter(|s| !s.trim().is_empty()) {
+        let draft_type = match params
+            .get("sort_type")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("movie") => SortType::Movie,
+            Some("tv") => SortType::Tv,
+            Some("date") => SortType::Date,
+            _ => SortType::Generic,
+        };
+        let draft_cats: Vec<String> = params
+            .get("categories")
+            .map(|c| {
+                c.split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        cfg.sorting = vec![SortingRule {
+            name: params
+                .get("rule_name")
+                .cloned()
+                .unwrap_or_else(|| "Draft Rule".into()),
+            enabled: true,
+            sort_type: draft_type,
+            template: draft_tpl.clone(),
+            categories: draft_cats,
+            min_size_bytes: 0,
+            multipart_label: String::new(),
+        }];
+    }
+
+    let parsed = parse_media_name(sample_name);
+    let sample_file = PathBuf::from(format!("{sample_name}.{ext}"));
+    let plan = plan_file_sort(sample_name, category, &sample_file, size_bytes, &cfg);
+    let matched_rule = plan.matched_rule.clone();
+    let planned_path = Some(plan.relative_output_path.to_string_lossy().into_owned());
+    let reason = if matched_rule.is_some() {
+        String::new()
+    } else if cfg.sorting.iter().all(|r| !r.enabled) {
+        "No enabled sorting rules configured".into()
+    } else if parsed.is_none() {
+        "Could not extract movie/TV/date metadata from sample name".into()
+    } else {
+        "No enabled sorting rule matched both category, media type, and minimum size (or template produced an unsafe path)".into()
+    };
+
+    let parsed_json = parsed.map(|p| match p {
+        ParsedMedia::Tv {
+            show,
+            season,
+            episode,
+            ep_title,
+        } => json!({
+            "type": "tv",
+            "show": show,
+            "season": season,
+            "episode": episode,
+            "ep_title": ep_title,
+        }),
+        ParsedMedia::Date {
+            show,
+            year,
+            month,
+            day,
+        } => json!({
+            "type": "date",
+            "show": show,
+            "year": year,
+            "month": month,
+            "day": day,
+        }),
+        ParsedMedia::Movie { title, year } => json!({
+            "type": "movie",
+            "title": title,
+            "year": year,
+        }),
+    });
+
+    (
+        StatusCode::OK,
+        json!({
+            "status": true,
+            "matched": matched_rule.is_some(),
+            "matched_rule": matched_rule,
+            "preview_path": planned_path,
+            "reason": reason,
+            "parsed": parsed_json,
+        }),
+    )
+}
+
+pub fn handle_set_notification(
+    engine: &NzbEngine,
+    params: &HashMap<String, String>,
+) -> (StatusCode, Value) {
+    match handle_set_notification_inner(engine, params) {
+        Ok(ch) => {
+            engine.upsert_notification(ch.clone());
+            (StatusCode::OK, json!({ "status": true, "name": ch.name }))
+        }
+        Err(msg) => (
+            StatusCode::BAD_REQUEST,
+            json!({ "status": false, "error": msg }),
+        ),
+    }
+}
+
+pub fn handle_del_notification(
+    engine: &NzbEngine,
+    params: &HashMap<String, String>,
+) -> (StatusCode, Value) {
+    let name = params
+        .get("name")
+        .or_else(|| params.get("value"))
+        .map(|s| s.trim())
+        .unwrap_or("");
+    let ok = engine.remove_notification(name);
+    (StatusCode::OK, json!({ "status": ok }))
+}
+
+pub async fn handle_test_notification(
+    engine: &NzbEngine,
+    params: &HashMap<String, String>,
+) -> (StatusCode, Value) {
+    let use_saved = parse_bool_opt(params.get("use_saved")).unwrap_or(false);
+    let ch = if use_saved {
+        let name = params
+            .get("name")
+            .or_else(|| params.get("value"))
+            .map(|s| s.trim())
+            .unwrap_or("");
+        let cfg = engine.config_snapshot();
+        match cfg
+            .notifications
+            .into_iter()
+            .find(|c| c.name.eq_ignore_ascii_case(name))
+        {
+            Some(found) => found,
+            None => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    json!({ "status": false, "error": format!("Saved notification channel '{name}' not found") }),
+                );
+            }
+        }
+    } else {
+        match parse_notification_channel_from_params(engine, params, true) {
+            Ok(draft) => draft,
+            Err(msg) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    json!({ "status": false, "error": msg }),
+                );
+            }
+        }
+    };
+
+    let mut rec = engine.test_notification(&ch).await;
+    rec.error = rec.error.map(|e| redact_urls_in_text(&e));
+    (
+        StatusCode::OK,
+        json!({
+            "status": rec.success,
+            "tested_source": if use_saved { "saved" } else { "draft" },
+            "record": rec,
+        }),
+    )
+}
+
+pub fn handle_set_notification_inner(
+    engine: &NzbEngine,
+    params: &HashMap<String, String>,
+) -> std::result::Result<NotificationChannel, String> {
+    parse_notification_channel_from_params(engine, params, false)
+}
+
+fn parse_notification_channel_from_params(
+    engine: &NzbEngine,
+    params: &HashMap<String, String>,
+    for_test: bool,
+) -> std::result::Result<NotificationChannel, String> {
+    let name = params
+        .get("name")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Missing notification channel 'name'".to_string())?;
+    let cfg_snap = engine.config_snapshot();
+    let existing = cfg_snap
+        .notifications
+        .iter()
+        .find(|c| c.name.eq_ignore_ascii_case(name));
+
+    let kind_str = params
+        .get("kind")
+        .or_else(|| params.get("type"))
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| "webhook".into());
+
+    let enabled = parse_bool_opt(params.get("enabled")).unwrap_or(true);
+    let mut events: Vec<NotifyEvent> = Vec::new();
+    if let Some(ev_str) = params.get("events") {
+        for raw_tok in ev_str.split(',') {
+            let tok = raw_tok.trim();
+            if tok.is_empty() {
+                continue;
+            }
+            match parse_notify_event(tok) {
+                Some(ev) => events.push(ev),
+                None => {
+                    return Err(format!("Unknown notification event '{tok}'"));
+                }
+            }
+        }
+    }
+    let categories: Vec<String> = params
+        .get("categories")
+        .map(|s| {
+            s.split(',')
+                .map(|c| c.trim().to_string())
+                .filter(|c| !c.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let kind = match kind_str.as_str() {
+        "smtp" | "email" => {
+            let prev = existing.and_then(|c| match &c.kind {
+                NotificationChannelKind::Smtp {
+                    host,
+                    port,
+                    password,
+                    tls_mode,
+                    custom_ca_pem,
+                    ..
+                } => Some((host.clone(), *port, password.clone(), *tls_mode, custom_ca_pem.clone())),
+                _ => None,
+            });
+            let host = params
+                .get("host")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "SMTP host is required".to_string())?;
+            let port = params
+                .get("port")
+                .and_then(|s| s.trim().parse::<u16>().ok())
+                .unwrap_or(25);
+            let tls_mode = match params
+                .get("tls_mode")
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("starttls") => SmtpTlsMode::StartTls,
+                Some("implicit_tls") => SmtpTlsMode::ImplicitTls,
+                _ => SmtpTlsMode::Plain,
+            };
+            let target_changed = for_test
+                && prev.as_ref().is_some_and(|(ph, pp, _, pt, _)| {
+                    !ph.trim().eq_ignore_ascii_case(host.trim()) || *pp != port || *pt != tls_mode
+                });
+            let username = params.get("username").cloned().unwrap_or_default();
+            let password = if parse_bool_opt(params.get("clear_password")).unwrap_or(false) {
+                String::new()
+            } else if target_changed {
+                match params.get("password") {
+                    Some(pw) if pw == SECRET_MASK => {
+                        return Err("Cannot reuse stored SMTP password when testing a different host, port, or TLS mode".into());
+                    }
+                    Some(pw) => pw.clone(),
+                    None => String::new(),
+                }
+            } else {
+                match params.get("password") {
+                    Some(pw) if pw == SECRET_MASK || (pw.is_empty() && prev.is_some()) => {
+                        prev.as_ref().map(|(_, _, p, _, _)| p.clone()).unwrap_or_default()
+                    }
+                    Some(pw) => pw.clone(),
+                    None => prev.as_ref().map(|(_, _, p, _, _)| p.clone()).unwrap_or_default(),
+                }
+            };
+            let from = params
+                .get("from")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "nzbrush@localhost".into());
+            let to: Vec<String> = params
+                .get("to")
+                .map(|s| {
+                    s.split(',')
+                        .map(|t| t.trim().to_string())
+                        .filter(|t| !t.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if to.is_empty() {
+                return Err("SMTP recipient ('to') is required".into());
+            }
+            NotificationChannelKind::Smtp {
+                host,
+                port,
+                username,
+                password,
+                from,
+                to,
+                template: params.get("template").cloned().filter(|s| !s.is_empty()),
+                tls_mode,
+                custom_ca_pem: prev.and_then(|(_, _, _, _, ca)| ca),
+            }
+        }
+        "apprise" => {
+            let prev_urls = existing
+                .and_then(|c| match &c.kind {
+                    NotificationChannelKind::Apprise { urls } => Some(urls.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            let raw = params.get("urls").map(|s| s.trim()).unwrap_or("");
+            let urls: Vec<String> = if raw.is_empty() {
+                prev_urls
+            } else {
+                let submitted: Vec<String> = raw
+                    .split(['\n', ','])
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                rehydrate_masked_url_list(&submitted, &prev_urls, for_test)?
+            };
+            if urls.is_empty() {
+                return Err("At least one Apprise URL is required".into());
+            }
+            NotificationChannelKind::Apprise { urls }
+        }
+        "script" => {
+            let script_name = params
+                .get("script_name")
+                .or_else(|| params.get("script"))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "Notification script name is required".to_string())?;
+            NotificationChannelKind::Script { script_name }
+        }
+        "desktop" => NotificationChannelKind::Desktop,
+        _ => {
+            let prev_url = existing.and_then(|c| match &c.kind {
+                NotificationChannelKind::Webhook { url, .. } => Some(url.clone()),
+                _ => None,
+            });
+            let raw_url = params.get("url").map(|s| s.trim()).unwrap_or("");
+            let url = if raw_url.is_empty() {
+                prev_url.unwrap_or_default()
+            } else if raw_url.contains(SECRET_MASK) {
+                rehydrate_masked_url(raw_url, prev_url.as_deref(), for_test)?
+            } else {
+                raw_url.to_string()
+            };
+            if url.is_empty() {
+                return Err("Webhook URL is required".into());
+            }
+            NotificationChannelKind::Webhook {
+                url,
+                headers: HashMap::new(),
+            }
+        }
+    };
+
+    Ok(NotificationChannel {
+        name: name.to_string(),
+        enabled,
+        kind,
+        events,
+        categories,
+    })
+}
+
+fn parse_notify_event(tok: &str) -> Option<NotifyEvent> {
+    match tok.to_ascii_lowercase().as_str() {
+        "startup" => Some(NotifyEvent::Startup),
+        "shutdown" => Some(NotifyEvent::Shutdown),
+        "pause_resume" => Some(NotifyEvent::PauseResume),
+        "download" | "nzb_added" => Some(NotifyEvent::NzbAdded),
+        "pp" | "post_process_start" => Some(NotifyEvent::PostProcessStart),
+        "complete" => Some(NotifyEvent::Complete),
+        "failed" => Some(NotifyEvent::Failed),
+        "queue_done" => Some(NotifyEvent::QueueDone),
+        "new_login" | "login_failed" => Some(NotifyEvent::LoginFailed),
+        "warning" => Some(NotifyEvent::Warning),
+        "error" => Some(NotifyEvent::Error),
+        "disk_full" => Some(NotifyEvent::DiskFull),
+        "quota" | "quota_reached" => Some(NotifyEvent::QuotaReached),
+        "other" => Some(NotifyEvent::Other),
+        _ => None,
+    }
+}
+
+pub fn handle_set_schedule(
+    engine: &NzbEngine,
+    params: &HashMap<String, String>,
+) -> (StatusCode, Value) {
+    let id = params
+        .get("id")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("sched_{}", &Uuid::new_v4().simple().to_string()[..8]));
+    let enabled = parse_bool_opt(params.get("enabled")).unwrap_or(true);
+    let hour = params
+        .get("hour")
+        .and_then(|s| s.trim().parse::<u8>().ok())
+        .filter(|&h| h <= 23)
+        .unwrap_or(0);
+    let minute = params
+        .get("minute")
+        .and_then(|s| s.trim().parse::<u8>().ok())
+        .filter(|&m| m <= 59)
+        .unwrap_or(0);
+    let days: Vec<u8> = params
+        .get("days")
+        .map(|s| {
+            s.split(',')
+                .filter_map(|d| d.trim().parse::<u8>().ok())
+                .filter(|&d| (1..=7).contains(&d))
+                .collect()
+        })
+        .unwrap_or_default();
+    let action_name = params
+        .get("action")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let arg = params
+        .get("arg")
+        .or_else(|| params.get("value"))
+        .map(|s| s.trim())
+        .unwrap_or("");
+    let arg2 = params
+        .get("arg2")
+        .or_else(|| params.get("value2"))
+        .map(|s| s.trim())
+        .unwrap_or("");
+
+    let action = match action_name.as_str() {
+        "pause_download" | "pause" => ScheduleAction::PauseDownload,
+        "resume_download" | "resume" => ScheduleAction::ResumeDownload,
+        "pause_post_proc" | "pause_pp" => ScheduleAction::PausePostProc,
+        "resume_post_proc" | "resume_pp" => ScheduleAction::ResumePostProc,
+        "speed_limit" | "speedlimit" => {
+            let bps = arg.parse::<u64>().unwrap_or(0);
+            ScheduleAction::SpeedLimit { bps }
+        }
+        "enable_server" => ScheduleAction::EnableServer {
+            server: arg.to_string(),
+        },
+        "disable_server" => ScheduleAction::DisableServer {
+            server: arg.to_string(),
+        },
+        "pause_category" => ScheduleAction::PauseCategory {
+            category: arg.to_string(),
+        },
+        "resume_category" => ScheduleAction::ResumeCategory {
+            category: arg.to_string(),
+        },
+        "set_priority" => {
+            let prio = arg2
+                .parse::<i32>()
+                .ok()
+                .and_then(Priority::from_i32)
+                .unwrap_or(Priority::Normal);
+            ScheduleAction::SetPriority {
+                category: arg.to_string(),
+                priority: prio,
+            }
+        }
+        "scan_watch_dir" => ScheduleAction::ScanWatchDir,
+        "read_rss" => ScheduleAction::ReadRss,
+        "backup" => ScheduleAction::Backup,
+        "purge_history" => ScheduleAction::PurgeHistory,
+        "reset_quota" => ScheduleAction::ResetQuota,
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                json!({ "status": false, "error": format!("Unknown schedule action '{action_name}'") }),
+            );
+        }
+    };
+
+    let item = ScheduleItem {
+        id,
+        enabled,
+        days,
+        hour,
+        minute,
+        priority: params
+            .get("priority")
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .unwrap_or(0),
+        action,
+    };
+    engine.upsert_schedule(item.clone());
+    (StatusCode::OK, json!({ "status": true, "schedule": item }))
+}
+
+pub fn handle_del_schedule(
+    engine: &NzbEngine,
+    params: &HashMap<String, String>,
+) -> (StatusCode, Value) {
+    let id = params
+        .get("id")
+        .or_else(|| params.get("value"))
+        .map(|s| s.trim())
+        .unwrap_or("");
+    let ok = engine.remove_schedule(id);
+    (StatusCode::OK, json!({ "status": ok }))
+}
+
+pub fn handle_set_rss(
+    engine: &NzbEngine,
+    params: &HashMap<String, String>,
+) -> (StatusCode, Value) {
+    match parse_rss_feed_from_params(engine, params, false) {
+        Ok(feed) => {
+            engine.upsert_rss_feed(feed.clone());
+            (
+                StatusCode::OK,
+                json!({
+                    "status": true,
+                    "feed": {
+                        "name": feed.name,
+                        "uri": redact_url_secrets(&feed.uri),
+                        "uris": feed.uris.iter().map(|u| redact_url_secrets(u)).collect::<Vec<_>>(),
+                        "enabled": feed.enabled,
+                        "is_cart": feed.is_cart,
+                        "allow_duplicates": feed.allow_duplicates,
+                        "filters": feed.filters,
+                    }
+                }),
+            )
+        }
+        Err(msg) => (
+            StatusCode::BAD_REQUEST,
+            json!({ "status": false, "error": msg }),
+        ),
+    }
+}
+
+pub fn handle_del_rss(
+    engine: &NzbEngine,
+    params: &HashMap<String, String>,
+) -> (StatusCode, Value) {
+    let name = params
+        .get("name")
+        .or_else(|| params.get("value"))
+        .map(|s| s.trim())
+        .unwrap_or("");
+    let ok = engine.remove_rss_feed(name);
+    (StatusCode::OK, json!({ "status": ok }))
+}
+
+pub async fn handle_rss_preview(
+    engine: &NzbEngine,
+    params: &HashMap<String, String>,
+) -> (StatusCode, Value) {
+    let feed = if params.contains_key("uri")
+        || params.contains_key("uris")
+        || params.contains_key("filters_json")
+    {
+        match parse_rss_feed_from_params(engine, params, true) {
+            Ok(f) => f,
+            Err(msg) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    json!({ "status": false, "error": msg }),
+                );
+            }
+        }
+    } else {
+        let name = params
+            .get("name")
+            .or_else(|| params.get("value"))
+            .map(|s| s.trim())
+            .unwrap_or("");
+        let cfg = engine.config_snapshot();
+        match cfg
+            .rss_feeds
+            .into_iter()
+            .find(|f| f.name.eq_ignore_ascii_case(name))
+        {
+            Some(f) => f,
+            None => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    json!({ "status": false, "error": format!("RSS feed '{name}' not found") }),
+                );
+            }
+        }
+    };
+
+    match engine.preview_rss_feed(&feed).await {
+        Ok(mut report) => {
+            report.url_errors = report
+                .url_errors
+                .into_iter()
+                .map(|(u, e)| (redact_url_secrets(&u), redact_urls_in_text(&e)))
+                .collect();
+            (StatusCode::OK, json!({ "status": true, "preview": report }))
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({ "status": false, "error": redact_urls_in_text(&e.to_string()) }),
+        ),
+    }
+}
+
+pub async fn handle_rss_read(
+    engine: &NzbEngine,
+    params: &HashMap<String, String>,
+    force_download: bool,
+) -> (StatusCode, Value) {
+    let name = params
+        .get("name")
+        .or_else(|| params.get("value"))
+        .map(|s| s.trim())
+        .unwrap_or("");
+    if name.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            json!({ "status": false, "error": "Missing RSS feed 'name'" }),
+        );
+    }
+    match engine.poll_single_rss_feed(name, force_download).await {
+        Ok(mut rep) => {
+            rep.feeds_failed = rep
+                .feeds_failed
+                .into_iter()
+                .map(|(n, e)| (n, redact_urls_in_text(&e)))
+                .collect();
+            rep.warnings = rep
+                .warnings
+                .into_iter()
+                .map(|w| redact_urls_in_text(&w))
+                .collect();
+            (StatusCode::OK, json!({ "status": true, "report": rep }))
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            json!({ "status": false, "error": redact_urls_in_text(&e.to_string()) }),
+        ),
+    }
+}
+
+pub fn handle_rss_clear_downloaded(
+    engine: &NzbEngine,
+    params: &HashMap<String, String>,
+) -> (StatusCode, Value) {
+    let name = params
+        .get("name")
+        .or_else(|| params.get("value"))
+        .map(|s| s.trim())
+        .unwrap_or("");
+    match engine.clear_rss_feed_history(name) {
+        Ok(cleared) => (
+            StatusCode::OK,
+            json!({ "status": true, "feed": name, "cleared": cleared }),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({ "status": false, "error": e.to_string() }),
+        ),
+    }
+}
+
+pub fn handle_rss_items(
+    engine: &NzbEngine,
+    params: &HashMap<String, String>,
+) -> (StatusCode, Value) {
+    let name = params
+        .get("name")
+        .or_else(|| params.get("value"))
+        .map(|s| s.trim())
+        .unwrap_or("");
+    match engine.list_rss_items(name) {
+        Ok(items) => {
+            let safe: Vec<Value> = items
+                .into_iter()
+                .map(|it| {
+                    json!({
+                        "feed_name": it.feed_name,
+                        "guid": it.guid,
+                        "title": it.title,
+                        "url": redact_url_secrets(&it.url),
+                        "pub_date": it.pub_date,
+                        "size_bytes": it.size_bytes,
+                        "category": it.category,
+                        "status": it.status,
+                        "nzo_id": it.nzo_id,
+                    })
+                })
+                .collect();
+            (StatusCode::OK, json!({ "status": true, "items": safe }))
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({ "status": false, "error": e.to_string() }),
+        ),
+    }
+}
+
+fn parse_rss_feed_from_params(
+    engine: &NzbEngine,
+    params: &HashMap<String, String>,
+    for_test: bool,
+) -> std::result::Result<RssFeedConfig, String> {
+    let name = params
+        .get("name")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Missing RSS feed 'name'".to_string())?;
+    let cfg_snap = engine.config_snapshot();
+    let existing = cfg_snap
+        .rss_feeds
+        .iter()
+        .find(|f| f.name.eq_ignore_ascii_case(name));
+    let prev_uris: Vec<String> = existing.map(|f| f.effective_uris()).unwrap_or_default();
+
+    let raw_uris = params
+        .get("uris")
+        .or_else(|| params.get("uri"))
+        .map(|s| s.trim())
+        .unwrap_or("");
+    let mut url_list: Vec<String> = if raw_uris.is_empty() {
+        prev_uris
+    } else {
+        let submitted: Vec<String> = raw_uris
+            .split('\n')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        rehydrate_masked_url_list(&submitted, &prev_uris, for_test)?
+    };
+    if url_list.is_empty() {
+        return Err("At least one RSS feed URL is required".into());
+    }
+    let primary_uri = url_list.remove(0);
+
+    let filters: Vec<RssFilterRule> = if let Some(fj) = params.get("filters_json") {
+        if fj.trim().is_empty() {
+            Vec::new()
+        } else {
+            let parsed: Vec<Value> =
+                serde_json::from_str(fj).map_err(|e| format!("Invalid filters_json: {e}"))?;
+            let mut rules = Vec::with_capacity(parsed.len());
+            for v in &parsed {
+                rules.push(parse_rss_filter_value(v)?);
+            }
+            rules
+        }
+    } else {
+        existing.map(|f| f.filters.clone()).unwrap_or_default()
+    };
+
+    Ok(RssFeedConfig {
+        name: name.to_string(),
+        uri: primary_uri,
+        uris: url_list,
+        enabled: parse_bool_opt(params.get("enabled"))
+            .unwrap_or_else(|| existing.map(|f| f.enabled).unwrap_or(true)),
+        category: params
+            .get("category")
+            .or_else(|| params.get("cat"))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s != "*")
+            .or_else(|| {
+                if params.contains_key("category") || params.contains_key("cat") {
+                    None
+                } else {
+                    existing.and_then(|f| f.category.clone())
+                }
+            }),
+        pp: params
+            .get("pp")
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .and_then(PostProcessLevel::from_i32)
+            .or_else(|| {
+                if params.contains_key("pp") {
+                    None
+                } else {
+                    existing.and_then(|f| f.pp)
+                }
+            }),
+        script: params
+            .get("script")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none") && !s.eq_ignore_ascii_case("default"))
+            .or_else(|| {
+                if params.contains_key("script") {
+                    None
+                } else {
+                    existing.and_then(|f| f.script.clone())
+                }
+            }),
+        priority: params
+            .get("priority")
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .and_then(Priority::from_i32)
+            .or_else(|| {
+                if params.contains_key("priority") {
+                    None
+                } else {
+                    existing.and_then(|f| f.priority)
+                }
+            }),
+        filters,
+        is_cart: parse_bool_opt(params.get("is_cart"))
+            .unwrap_or_else(|| existing.map(|f| f.is_cart).unwrap_or(false)),
+        allow_duplicates: parse_bool_opt(params.get("allow_duplicates"))
+            .unwrap_or_else(|| existing.map(|f| f.allow_duplicates).unwrap_or(false)),
+    })
+}
+
+fn parse_rss_filter_value(v: &Value) -> std::result::Result<RssFilterRule, String> {
+    let action_s = v
+        .get("action")
+        .and_then(|x| x.as_str())
+        .ok_or_else(|| "RSS filter rule missing string 'action'".to_string())?
+        .trim()
+        .to_ascii_lowercase();
+    let action = match action_s.as_str() {
+        "accept" => RssFilterAction::Accept,
+        "reject" => RssFilterAction::Reject,
+        "requires" => RssFilterAction::Requires,
+        "requires_cat" => RssFilterAction::RequiresCat,
+        "min_size" => RssFilterAction::MinSize,
+        "max_size" => RssFilterAction::MaxSize,
+        "max_age" => RssFilterAction::MaxAge,
+        "from_season_episode" => RssFilterAction::FromSeasonEpisode,
+        _ => {
+            return Err(format!(
+                "Unknown RSS filter action '{action_s}' (expected accept, reject, requires, requires_cat, min_size, max_size, max_age, or from_season_episode)"
+            ));
+        }
+    };
+    let pattern = v
+        .get("pattern")
+        .and_then(|x| x.as_str())
+        .ok_or_else(|| "RSS filter rule missing string 'pattern'".to_string())?
+        .to_string();
+    Ok(RssFilterRule {
+        action,
+        pattern,
+        category: v
+            .get("category")
+            .and_then(|x| x.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s != "*"),
+        pp: v
+            .get("pp")
+            .and_then(|x| x.as_i64())
+            .and_then(|n| PostProcessLevel::from_i32(n as i32)),
+        script: v
+            .get("script")
+            .and_then(|x| x.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        priority: v
+            .get("priority")
+            .and_then(|x| x.as_i64())
+            .and_then(|n| Priority::from_i32(n as i32)),
+        enabled: v.get("enabled").and_then(|x| x.as_bool()).unwrap_or(true),
+    })
+}
+
+pub fn handle_set_indexer(
+    engine: &NzbEngine,
+    params: &HashMap<String, String>,
+) -> (StatusCode, Value) {
+    match parse_indexer_from_params(engine, params, false) {
+        Ok(idx) => {
+            engine.upsert_indexer(idx.clone());
+            (
+                StatusCode::OK,
+                json!({
+                    "status": true,
+                    "indexer": {
+                        "name": idx.name,
+                        "url": redact_url_secrets(&idx.url),
+                        "api_key": mask_secret(&idx.api_key),
+                        "enabled": idx.enabled,
+                        "categories": idx.categories,
+                    }
+                }),
+            )
+        }
+        Err(msg) => (
+            StatusCode::BAD_REQUEST,
+            json!({ "status": false, "error": msg }),
+        ),
+    }
+}
+
+pub fn handle_del_indexer(
+    engine: &NzbEngine,
+    params: &HashMap<String, String>,
+) -> (StatusCode, Value) {
+    let name = params
+        .get("name")
+        .or_else(|| params.get("value"))
+        .map(|s| s.trim())
+        .unwrap_or("");
+    let ok = engine.remove_indexer(name);
+    (StatusCode::OK, json!({ "status": ok }))
+}
+
+pub async fn handle_test_indexer(
+    engine: &NzbEngine,
+    params: &HashMap<String, String>,
+) -> (StatusCode, Value) {
+    let idx = match parse_indexer_from_params(engine, params, true) {
+        Ok(i) => i,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                json!({ "status": false, "error": msg }),
+            );
+        }
+    };
+    match engine.test_indexer_config(&idx).await {
+        Ok((count, latency_ms)) => (
+            StatusCode::OK,
+            json!({
+                "status": true,
+                "items_found": count,
+                "latency_ms": latency_ms,
+                "message": format!("Indexer '{}' reachable ({count} sample items in {latency_ms} ms)", idx.name),
+            }),
+        ),
+        Err(err) => (
+            StatusCode::OK,
+            json!({
+                "status": false,
+                "error": redact_urls_in_text(&err),
+            }),
+        ),
+    }
+}
+
+fn parse_indexer_from_params(
+    engine: &NzbEngine,
+    params: &HashMap<String, String>,
+    for_test: bool,
+) -> std::result::Result<IndexerConfig, String> {
+    let name = params
+        .get("name")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Missing indexer 'name'".to_string())?;
+    let cfg_snap = engine.config_snapshot();
+    let existing = cfg_snap
+        .indexers
+        .iter()
+        .find(|i| i.name.eq_ignore_ascii_case(name));
+    let raw_url = params.get("url").map(|s| s.trim()).unwrap_or("");
+    let url = if raw_url.is_empty() {
+        existing.map(|i| i.url.clone()).unwrap_or_default()
+    } else if raw_url.contains(SECRET_MASK) {
+        rehydrate_masked_url(raw_url, existing.map(|i| i.url.as_str()), for_test)?
+    } else {
+        raw_url.to_string()
+    };
+    if url.is_empty() {
+        return Err("Indexer URL is required".into());
+    }
+
+    let url_target_changed = for_test
+        && existing.is_some_and(|ex| url_target_identity(&url) != url_target_identity(&ex.url));
+
+    let api_key = if parse_bool_opt(params.get("clear_api_key")).unwrap_or(false) {
+        String::new()
+    } else if url_target_changed {
+        match params.get("api_key").or_else(|| params.get("key")) {
+            Some(k) if k == SECRET_MASK => {
+                return Err(
+                    "Cannot reuse stored indexer API key when testing a different URL; provide explicit api_key"
+                        .into(),
+                );
+            }
+            Some(k) => k.trim().to_string(),
+            None => String::new(),
+        }
+    } else {
+        match params.get("api_key").or_else(|| params.get("key")) {
+            Some(k) if k == SECRET_MASK || (k.is_empty() && existing.is_some()) => {
+                existing.map(|i| i.api_key.clone()).unwrap_or_default()
+            }
+            Some(k) => k.trim().to_string(),
+            None => existing.map(|i| i.api_key.clone()).unwrap_or_default(),
+        }
+    };
+    let enabled = parse_bool_opt(params.get("enabled"))
+        .unwrap_or_else(|| existing.map(|i| i.enabled).unwrap_or(true));
+    let categories: Vec<String> = params
+        .get("categories")
+        .map(|s| {
+            s.split(',')
+                .map(|c| c.trim().to_string())
+                .filter(|c| !c.is_empty())
+                .collect()
+        })
+        .unwrap_or_else(|| existing.map(|i| i.categories.clone()).unwrap_or_default());
+
+    Ok(IndexerConfig {
+        name: name.to_string(),
+        url,
+        api_key,
+        enabled,
+        categories,
+    })
+}
+

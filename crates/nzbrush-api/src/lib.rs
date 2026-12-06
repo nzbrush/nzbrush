@@ -2,7 +2,7 @@ pub mod auth;
 pub mod format;
 pub mod handlers;
 pub mod ui;
-pub mod web_api;
+pub(crate) mod web_api;
 
 use crate::handlers::{
     api_get_handler, api_post_handler, MAX_CONCURRENT_NZB_UPLOAD_STREAMS, MAX_CONCURRENT_UPLOADS,
