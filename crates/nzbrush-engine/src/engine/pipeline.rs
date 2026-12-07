@@ -606,7 +606,7 @@ impl NzbEngine {
             job.stage_log.extend(stages);
             job.paused = false;
             let pp_time = pp_start.elapsed().as_secs();
-            self.finalize_failed_job(
+            self.finalize_aborted_job(
                 &mut job,
                 "Post-processing was aborted".into(),
                 download_time,

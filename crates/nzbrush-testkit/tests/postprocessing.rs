@@ -11,6 +11,7 @@ use nzbrush_engine::engine::{AddJobOptions, NzbEngine};
 use nzbrush_testkit::fixtures::{
     build_nzb_for_files, sevenz_from_dir, sha256_hex, tar_entries, zip_entries,
 };
+use nzbrush_testkit::mock_http::{MockHttpReply, MockHttpServer, MockHttpState};
 use nzbrush_testkit::mock_nntp::{MockNntpServer, MockNntpState, ScriptedResponse};
 use std::sync::Arc;
 use std::time::Duration;
@@ -834,6 +835,14 @@ async fn cancel_pp_kills_a_running_script_and_keeps_published_files() {
     st.insert_articles(articles);
     let srv = MockNntpServer::start_plain(st).await;
 
+    // An aborted attempt did not fail on its own: its failure URL is never fetched.
+    let http_state = Arc::new(MockHttpState::default());
+    let http_srv = MockHttpServer::start(http_state.clone()).await;
+    http_state.set_sticky(
+        "/nzb/replacement",
+        MockHttpReply::ok("application/x-nzb", nzb_xml.as_bytes().to_vec()),
+    );
+
     let base = dir.path().join("cancel_script");
     let script_dir = base.join("scripts");
     let mark = dir.path().join("mark");
@@ -848,6 +857,7 @@ async fn cancel_pp_kills_a_running_script_and_keeps_published_files() {
     let mut cfg = Config::with_base_dir(&base);
     cfg.script_dir = Some(script_dir);
     cfg.default_pp = PostProcessLevel::Delete;
+    cfg.new_nzb_on_failure = true;
     cfg.servers.push(srv_cfg(srv.addr));
     let engine = NzbEngine::new(cfg).unwrap();
     let nzo_id = engine
@@ -856,6 +866,7 @@ async fn cancel_pp_kills_a_running_script_and_keeps_published_files() {
             nzb_xml.as_bytes(),
             AddJobOptions {
                 script: Some("slow.sh".into()),
+                failure_url: Some(http_srv.url("/nzb/replacement")),
                 ..Default::default()
             },
         )
@@ -904,6 +915,11 @@ async fn cancel_pp_kills_a_running_script_and_keeps_published_files() {
     assert!(slog.contains("aborted by the user"), "Stage log: {slog}");
     assert!(!engine.cancel_postproc(&nzo_id), "a final job is not PP");
     assert!(!mark.with_extension("end").exists(), "script was killed");
+    assert!(
+        http_state.requests_log.lock().is_empty(),
+        "failure URL not fetched after an abort"
+    );
+    assert_eq!(engine.list_active_jobs().unwrap().len(), 0);
 
     // A plain retry says why it is refused and changes nothing; a replacement NZB starts a
     // new attempt and takes the published failure's job row with it.

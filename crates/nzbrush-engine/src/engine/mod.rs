@@ -759,6 +759,31 @@ impl NzbEngine {
         download_time: u64,
         postproc_time: u64,
     ) -> Result<()> {
+        self.finalize_failed_job_with(job, reason, download_time, postproc_time, true)
+            .await
+    }
+
+    /// Fails a job whose post-processing the user aborted. The job did not fail on its
+    /// own, so no replacement NZB is fetched from its failure URL.
+    pub(super) async fn finalize_aborted_job(
+        &self,
+        job: &mut JobRecord,
+        reason: String,
+        download_time: u64,
+        postproc_time: u64,
+    ) -> Result<()> {
+        self.finalize_failed_job_with(job, reason, download_time, postproc_time, false)
+            .await
+    }
+
+    async fn finalize_failed_job_with(
+        &self,
+        job: &mut JobRecord,
+        reason: String,
+        download_time: u64,
+        postproc_time: u64,
+        fetch_replacement: bool,
+    ) -> Result<()> {
         let cfg = self.config_snapshot();
         let clean_reason = sanitize_error_paths_for_config(&reason, &cfg);
         job.status = JobStatus::Failed;
@@ -781,7 +806,7 @@ impl NzbEngine {
             .await;
 
         // If `new_nzb_on_failure` is enabled and `X-DNZB-Failure` URL exists, enqueue replacement NZB!
-        if cfg.new_nzb_on_failure {
+        if cfg.new_nzb_on_failure && fetch_replacement {
             if let Some(ref fail_url) = job.failure_url {
                 let opts = AddJobOptions {
                     name: Some(job.name.clone()),
