@@ -394,12 +394,31 @@ impl NzbEngine {
             return Ok(false);
         };
 
+        struct PostProcCancelGuard<'a> {
+            map: &'a Mutex<HashMap<String, PostProcCancel>>,
+            nzo_id: String,
+        }
+        impl Drop for PostProcCancelGuard<'_> {
+            fn drop(&mut self) {
+                self.map.lock().remove(&self.nzo_id);
+            }
+        }
+        // The cancel handle is registered with the claim, before the History row shows the
+        // job as running, so a `cancel_pp` that sees it running always reaches the worker.
+        let pp_cancel = PostProcCancel::default();
         {
             let mut active = self.active_postproc_ids.lock();
             if !active.insert(job.nzo_id.clone()) {
                 return Ok(false);
             }
+            self.postproc_cancel
+                .lock()
+                .insert(job.nzo_id.clone(), pp_cancel.clone());
         }
+        let _pp_cancel_guard = PostProcCancelGuard {
+            map: &self.postproc_cancel,
+            nzo_id: job.nzo_id.clone(),
+        };
         // Claiming and releasing a PP slot changes the History row ("Queued" waiting vs. a
         // running stage) without necessarily writing the job, so bump the update marker on
         // both edges. Declared before `_guard` so it drops after the claim is released.
@@ -469,23 +488,6 @@ impl NzbEngine {
             nzo_id: job.nzo_id.clone(),
         };
 
-        struct PostProcCancelGuard<'a> {
-            map: &'a Mutex<HashMap<String, PostProcCancel>>,
-            nzo_id: String,
-        }
-        impl Drop for PostProcCancelGuard<'_> {
-            fn drop(&mut self) {
-                self.map.lock().remove(&self.nzo_id);
-            }
-        }
-        let pp_cancel = PostProcCancel::default();
-        self.postproc_cancel
-            .lock()
-            .insert(job.nzo_id.clone(), pp_cancel.clone());
-        let _pp_cancel_guard = PostProcCancelGuard {
-            map: &self.postproc_cancel,
-            nzo_id: job.nzo_id.clone(),
-        };
         // `request_shutdown` raises the flags it finds registered; cover one made just before.
         if self.is_shutdown_requested() {
             pp_cancel.stop.store(true, Ordering::SeqCst);
