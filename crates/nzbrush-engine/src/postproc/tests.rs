@@ -254,3 +254,38 @@ fn copy_file_cancellable_preserves_permissions_and_mtime() {
         );
     }
 }
+
+#[test]
+fn par2_detection_sniffs_split_volume_extensions_but_skips_named_media() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut par2_like = b"PAR2\0PKT".to_vec();
+    par2_like.resize(128, 0);
+    let mut plain = b"Rar!\x1a\x07\x01\x00".to_vec();
+    plain.resize(128, 0);
+
+    for name in [
+        "obf.001", "obf.r41", "obf.s00", "obf.t99", "a1b2c3d4", "obf.bin",
+    ] {
+        let p = dir.path().join(name);
+        std::fs::write(&p, &par2_like).unwrap();
+        assert!(
+            is_par2_file_path(&p),
+            "{name}: PAR2 magic behind an obfuscated/split-volume name must be detected"
+        );
+        std::fs::write(&p, &plain).unwrap();
+        assert!(
+            !is_par2_file_path(&p),
+            "{name}: non-PAR2 payload must not be detected"
+        );
+    }
+
+    // Named media/archive extensions are trusted by name and never sniffed.
+    let mkv = dir.path().join("movie.mkv");
+    std::fs::write(&mkv, &par2_like).unwrap();
+    assert!(!is_par2_file_path(&mkv));
+
+    // `.par2` is accepted by name alone.
+    let idx = dir.path().join("set.PAR2");
+    std::fs::write(&idx, b"x").unwrap();
+    assert!(is_par2_file_path(&idx));
+}

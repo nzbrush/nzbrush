@@ -497,11 +497,16 @@ pub(super) fn unique_file_path(base: &Path) -> PathBuf {
     base.to_path_buf()
 }
 
+/// Named extensions whose files are never sniffed for the PAR2 magic.
+///
+/// Numeric or split-volume style suffixes (`.001`, `.r00`, `.s00`, `.t00`, `.r41`, ...) are
+/// deliberately absent: obfuscated posts reuse them for every file, including PAR2 volumes, and
+/// sniffing costs only an `open` plus an 8-byte read.
 fn has_known_non_par2_extension(lower_name: &str) -> bool {
     let Some((_, ext)) = lower_name.rsplit_once('.') else {
         return false;
     };
-    if matches!(
+    matches!(
         ext,
         "rar"
             | "zip"
@@ -538,15 +543,7 @@ fn has_known_non_par2_extension(lower_name: &str) -> bool {
             | "gz"
             | "bz2"
             | "xz"
-    ) {
-        return true;
-    }
-    let bytes = ext.as_bytes();
-    // `.r00`..`.r99`, `.s00`..`.s99`, `.t00`..`.t99`, or numeric `.001`..`.999` split volumes
-    bytes.len() == 3
-        && (matches!(bytes[0], b'r' | b's' | b't') || bytes[0].is_ascii_digit())
-        && bytes[1].is_ascii_digit()
-        && bytes[2].is_ascii_digit()
+    )
 }
 
 pub(crate) fn is_par2_file_path(path: &Path) -> bool {

@@ -508,24 +508,36 @@ fn is_known_metadata_packet_type(pkt_type: &[u8; 16]) -> bool {
 /// Stream-scan a single `.par2` file without loading the entire file into memory.
 /// Metadata packets are verified and parsed immediately; recovery slice packets are verified
 /// in parallel with bounded RAM and recorded as `Par2RecoverySliceData::File` entries.
+///
+/// With `verify_recovery_slices == false`, `RecvSlic` bodies are skipped by their unverified
+/// `pkt_len`. Returns `true` when that skip cannot be trusted (the skipped packet does not end at
+/// EOF or at another packet magic, or skips consumed the file without yielding any metadata), so
+/// the caller can rerun the full pass whose failed-candidate rescan recovers metadata packets
+/// hidden inside a bogus length. Always returns `false` in full verification mode.
 fn load_par2_file_streaming(
     path: &Path,
     sets: &mut HashMap<[u8; 16], Par2Set>,
     verify_recovery_slices: bool,
-) -> std::io::Result<()> {
+) -> std::io::Result<bool> {
     const SCAN_BUF_LEN: usize = 64 * 1024;
     const MAX_DIRECT_META_PKT: u64 = 16 * 1024 * 1024;
 
     let mut file = File::open(path)?;
     let file_len = file.metadata()?.len();
     if file_len < 64 {
-        return Ok(());
+        return Ok(false);
     }
 
     let mut scan_buf = vec![0u8; SCAN_BUF_LEN];
     let mut meta_buf: Vec<u8> = Vec::new();
     let mut hdr = [0u8; 68];
     let mut recv_candidates: Vec<RecvSliceCandidate> = Vec::new();
+    // Metadata-only mode: whether any unverified `RecvSlic` skip was taken, whether one of those
+    // skips landed somewhere other than EOF / the next packet magic, and whether any metadata
+    // packet was accepted from this file.
+    let mut skipped_recv_slices = false;
+    let mut untrusted_skip = false;
+    let mut accepted_metadata = false;
 
     let mut pos = 0u64;
     while pos + 64 <= file_len {
@@ -562,6 +574,18 @@ fn load_par2_file_streaming(
                 if !already_have {
                     recv_candidates.push((pos, pkt_len, set_id, exponent, expected_hash));
                 }
+            } else {
+                skipped_recv_slices = true;
+                let end = pos + pkt_len;
+                if !untrusted_skip && end < file_len {
+                    let mut next_magic = [0u8; 8];
+                    untrusted_skip = end + 8 > file_len
+                        || file
+                            .seek(SeekFrom::Start(end))
+                            .and_then(|_| file.read_exact(&mut next_magic))
+                            .is_err()
+                        || &next_magic != PAR2_MAGIC;
+                }
             }
             pos = pos.saturating_add(pkt_len);
             continue;
@@ -581,6 +605,7 @@ fn load_par2_file_streaming(
                 .entry(set_id)
                 .or_insert_with(|| Par2Set::new_empty(set_id));
             apply_par2_metadata_packet(entry, &pkt_type, &meta_buf[32..]);
+            accepted_metadata = true;
             pos = pos.saturating_add(pkt_len);
         } else {
             let actual_hash = stream_md5_file_range(&mut file, pos + 32, pkt_len - 32, &mut scan_buf)?;
@@ -591,12 +616,13 @@ fn load_par2_file_streaming(
             let _ = sets
                 .entry(set_id)
                 .or_insert_with(|| Par2Set::new_empty(set_id));
+            accepted_metadata = true;
             pos = pos.saturating_add(pkt_len);
         }
     }
 
     if !verify_recovery_slices {
-        return Ok(());
+        return Ok(untrusted_skip || (skipped_recv_slices && !accepted_metadata));
     }
 
     let (verified, failed) = verify_recovery_candidates_in_file(path, &mut file, &recv_candidates);
@@ -677,7 +703,7 @@ fn load_par2_file_streaming(
         }
     }
 
-    Ok(())
+    Ok(false)
 }
 
 pub fn load_par2_files(paths: &[PathBuf]) -> Result<HashMap<[u8; 16], Par2Set>> {
@@ -691,10 +717,16 @@ pub fn load_par2_files(paths: &[PathBuf]) -> Result<HashMap<[u8; 16], Par2Set>> 
 /// Scan `.par2` files for metadata packets (`Main`, `FileDesc`, `IFSC`, `Creator`) while skipping
 /// `RecvSlic` payload verification via `seek`. Ideal for download-phase `StreamingPar2Verifier`
 /// registration where recovery slice payloads are not needed.
+///
+/// A skipped `RecvSlic` length is not MD5-verified, so a damaged header could hide genuine
+/// metadata packets. When the fast pass reports an untrusted skip for a file, that file is
+/// rescanned with the full loader, whose failed-candidate rescan recovers those packets.
 pub fn load_par2_metadata_files(paths: &[PathBuf]) -> Result<HashMap<[u8; 16], Par2Set>> {
     let mut sets = HashMap::new();
     for p in paths {
-        let _ = load_par2_file_streaming(p, &mut sets, false);
+        if let Ok(true) = load_par2_file_streaming(p, &mut sets, false) {
+            let _ = load_par2_file_streaming(p, &mut sets, true);
+        }
     }
     Ok(sets)
 }

@@ -1198,3 +1198,68 @@ fn test_par2_metadata_only_loader_generation_and_no_basename_collision() {
     assert_eq!(bound.length, 40_000);
     assert_eq!(sv.file_spec("nested/vol1.bin").unwrap().length, 40_000);
 }
+
+#[test]
+fn test_par2_metadata_only_loader_rescans_metadata_hidden_by_bogus_recvslic_length() {
+    let dir = tempdir().unwrap();
+    let f1 = dir.path().join("hidden.bin");
+    let d1: Vec<u8> = (0..40_000).map(|i| ((i * 7 + 3) & 0xFF) as u8).collect();
+    std::fs::write(&f1, &d1).unwrap();
+    let par2_paths = create_par2_set(
+        std::slice::from_ref(&f1),
+        dir.path(),
+        "hidden",
+        16_384,
+        &[(0, 1)],
+    )
+    .unwrap();
+    let index = par2_paths
+        .iter()
+        .find(|p| !p.to_string_lossy().contains(".vol"))
+        .unwrap();
+    let idx_bytes = std::fs::read(index).unwrap();
+    let clean = load_par2_files(std::slice::from_ref(index)).unwrap();
+    let clean_set = clean.values().next().unwrap();
+    assert_eq!(clean_set.files.len(), 1);
+
+    // A `RecvSlic` header with a zero MD5 and an in-bounds bogus `pkt_len` that spans over every
+    // genuine metadata packet of the index file.
+    let bogus_header = |pkt_len: u64| {
+        let mut h = Vec::with_capacity(68);
+        h.extend_from_slice(b"PAR2\0PKT");
+        h.extend_from_slice(&pkt_len.to_le_bytes());
+        h.extend_from_slice(&[0u8; 16]);
+        h.extend_from_slice(&clean_set.set_id);
+        h.extend_from_slice(b"PAR 2.0\0RecvSlic");
+        h.extend_from_slice(&0u32.to_le_bytes());
+        h
+    };
+    let idx_len = idx_bytes.len() as u64;
+    let cases = [
+        // Skip lands 4 bytes into trailing junk (not on a packet magic).
+        ("lands_in_junk", 68 + idx_len + 4, vec![0xEEu8; 16]),
+        // Skip ends exactly at EOF, swallowing every metadata packet in the file.
+        ("swallows_to_eof", 68 + idx_len, Vec::new()),
+    ];
+    for (label, pkt_len, trailer) in cases {
+        let mut raw = bogus_header(pkt_len);
+        raw.extend_from_slice(&idx_bytes);
+        raw.extend_from_slice(&trailer);
+        let path = dir.path().join(format!("{label}.par2"));
+        std::fs::write(&path, &raw).unwrap();
+
+        let meta = load_par2_metadata_files(std::slice::from_ref(&path)).unwrap();
+        let set = meta
+            .get(&clean_set.set_id)
+            .unwrap_or_else(|| panic!("{label}: metadata hidden by bogus RecvSlic not recovered"));
+        assert_eq!(set.slice_size, clean_set.slice_size, "{label}");
+        assert_eq!(
+            set.recovery_file_ids, clean_set.recovery_file_ids,
+            "{label}"
+        );
+        assert_eq!(set.files.len(), 1, "{label}");
+        let desc = set.files.values().next().unwrap();
+        assert_eq!(desc.length, 40_000, "{label}");
+        assert_eq!(desc.filename, "hidden.bin", "{label}");
+    }
+}

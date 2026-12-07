@@ -77,34 +77,59 @@ pub(super) async fn register_existing_par2_in_dir_async(
     }
 }
 
-pub(super) fn resolve_par2_spec_for_disk_file(
+/// Leading bytes of a completed on-disk data file, read off the async worker so phase start never
+/// blocks a Tokio thread on per-file disk I/O or MD5 hashing.
+pub(super) struct DiskPrefixProbe {
+    file_len: u64,
+    starts_with_par2_magic: bool,
+    /// MD5 of the first 16,384 bytes when the file is at least that long.
+    digest_16k: Option<[u8; 16]>,
+    /// Entire file contents when it is shorter than 16,384 bytes.
+    short_prefix: Vec<u8>,
+}
+
+/// Blocking: read up to 16 KiB from `fpath` and hash it. Returns `None` if the file is unreadable.
+pub(super) fn probe_disk_prefix(fpath: &Path) -> Option<DiskPrefixProbe> {
+    let mut f = std::fs::File::open(fpath).ok()?;
+    let file_len = f.metadata().ok()?.len();
+    let to_read = file_len.min(16384) as usize;
+    let mut buf = vec![0u8; to_read];
+    if to_read > 0 {
+        std::io::Read::read_exact(&mut f, &mut buf).ok()?;
+    }
+    let starts_with_par2_magic = buf.len() >= 8 && &buf[..8] == b"PAR2\0PKT";
+    let digest_16k = StreamingPar2Verifier::compute_prefix_16k_md5(&buf);
+    if digest_16k.is_some() {
+        buf = Vec::new();
+    }
+    Some(DiskPrefixProbe {
+        file_len,
+        starts_with_par2_magic,
+        digest_16k,
+        short_prefix: buf,
+    })
+}
+
+/// Resolve the PAR2 descriptor of a completed on-disk file from a [`probe_disk_prefix`] result,
+/// binding obfuscated names by `hash_16k` (or the exact short-file MD5 and length).
+pub(super) fn resolve_par2_spec_from_probe(
     streaming_par2: &mut StreamingPar2Verifier,
     filename: &str,
-    fpath: &Path,
-    exact_if_complete: bool,
+    probe: Option<&DiskPrefixProbe>,
 ) -> Option<Arc<Par2FileSpec>> {
     if let Some(spec) = streaming_par2.file_spec(filename) {
         return Some(spec);
     }
-    if !streaming_par2.has_registered_specs() {
+    let probe = probe?;
+    if probe.starts_with_par2_magic || !streaming_par2.has_registered_specs() {
         return None;
     }
-    let Ok(mut f) = std::fs::File::open(fpath) else {
-        return None;
-    };
-    let Ok(meta) = f.metadata() else {
-        return None;
-    };
-    let file_len = meta.len();
-    let to_read = (file_len.min(16384)) as usize;
-    let mut buf = vec![0u8; to_read];
-    if to_read > 0 && std::io::Read::read_exact(&mut f, &mut buf).is_err() {
-        return None;
+    match probe.digest_16k {
+        Some(digest) => streaming_par2.try_bind_by_digest_16k(filename, digest),
+        None => {
+            streaming_par2.try_bind_by_prefix(filename, &probe.short_prefix, Some(probe.file_len))
+        }
     }
-    if buf.len() >= 8 && &buf[..8] == b"PAR2\0PKT" {
-        return None;
-    }
-    streaming_par2.try_bind_by_prefix(filename, &buf, exact_if_complete.then_some(file_len))
 }
 
 pub(super) fn resolve_par2_spec_for_assembler(

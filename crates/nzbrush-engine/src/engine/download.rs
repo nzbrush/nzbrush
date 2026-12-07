@@ -2,10 +2,11 @@ use super::checkpoint::{
     apply_par2_spec_to_active_file, backfill_par2_for_assembler_async, cached_resume_matches_disk,
     compute_streaming_par2_slice_work, compute_streaming_par2_work, disk_signature_matches,
     drain_direct_unpack_ordered, finalize_or_defer_active_file,
-    finalize_unmatched_deferred_files, flush_segment_db_batches,
+    finalize_unmatched_deferred_files, flush_segment_db_batches, probe_disk_prefix,
     register_existing_par2_in_dir_async, resolve_par2_spec_for_assembler,
-    resolve_par2_spec_for_disk_file, resolve_par2_spec_with_gen_cache, validate_frame_against_spec,
-    ActiveFileState, DeferredTentativeFile, DownloadPhaseOutcome, StreamingPar2Work,
+    resolve_par2_spec_from_probe, resolve_par2_spec_with_gen_cache, validate_frame_against_spec,
+    ActiveFileState, DeferredTentativeFile, DiskPrefixProbe, DownloadPhaseOutcome,
+    StreamingPar2Work,
 };
 use super::*;
 
@@ -167,17 +168,42 @@ impl NzbEngine {
         // (skipping `RecvSlic` bodies via `seek`) before inspecting or admitting data files.
         register_existing_par2_in_dir_async(job.work_dir.clone(), &mut streaming_par2).await;
 
+        // Completed data files whose names do not match a registered descriptor need their leading
+        // 16 KiB read and hashed for `hash_16k` binding; do that disk I/O off the async worker.
+        let mut disk_prefix_probes: HashMap<usize, DiskPrefixProbe> = HashMap::new();
+        if streaming_par2.has_registered_specs() {
+            let probe_targets: Vec<(usize, PathBuf)> = ordered_files
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| {
+                    f.completed && !f.is_par2 && streaming_par2.file_spec(&f.filename).is_none()
+                })
+                .map(|(order_idx, f)| (order_idx, job.work_dir.join(&f.filename)))
+                .collect();
+            if !probe_targets.is_empty() {
+                disk_prefix_probes = tokio::task::spawn_blocking(move || {
+                    probe_targets
+                        .into_iter()
+                        .filter_map(|(order_idx, p)| {
+                            probe_disk_prefix(&p).map(|probe| (order_idx, probe))
+                        })
+                        .collect()
+                })
+                .await
+                .unwrap_or_default();
+            }
+        }
+
         // Pre-filter already completed on-disk files (fast-path for resumed/migrated jobs)
         let mut pending_files: VecDeque<(usize, JobFileRecord)> = VecDeque::new();
         for (order_idx, mut file) in ordered_files.into_iter().enumerate() {
             let fpath = job.work_dir.join(&file.filename);
             if file.completed && fpath.is_file() {
                 let auth_spec = if !file.is_par2 {
-                    resolve_par2_spec_for_disk_file(
+                    resolve_par2_spec_from_probe(
                         &mut streaming_par2,
                         &file.filename,
-                        &fpath,
-                        true,
+                        disk_prefix_probes.get(&order_idx),
                     )
                 } else {
                     None
