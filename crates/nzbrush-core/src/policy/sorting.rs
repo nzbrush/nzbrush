@@ -60,9 +60,31 @@ fn is_archive_or_aux_extension(ext: &str) -> bool {
     ) {
         return true;
     }
-    // Legacy split RAR extensions `.r00`..`.z99`
+    // Legacy split RAR extensions `.r00`..`.r99`
     let b = lower.as_bytes();
-    b.len() == 3 && (b'r'..=b'z').contains(&b[0]) && b[1].is_ascii_digit() && b[2].is_ascii_digit()
+    b.len() == 3 && b[0] == b'r' && b[1].is_ascii_digit() && b[2].is_ascii_digit()
+}
+
+/// Rolled-over legacy RAR volume extensions `.s00`..`.z99`.
+fn is_rolled_over_rar_extension(ext: &str) -> bool {
+    let b = ext.as_bytes();
+    b.len() == 3
+        && (b's'..=b'z').contains(&b[0].to_ascii_lowercase())
+        && b[1].is_ascii_digit()
+        && b[2].is_ascii_digit()
+}
+
+/// Archive or auxiliary file by extension. Rolled-over RAR extensions share their shape with
+/// real formats (`.w64` audio, `.z80` snapshots, `.s19` S-records), so those count only when
+/// the file carries a RAR signature.
+fn is_archive_or_aux_file(path: &Path, ext: &str) -> bool {
+    !ext.is_empty()
+        && (is_archive_or_aux_extension(ext)
+            || (is_rolled_over_rar_extension(ext)
+                && matches!(
+                    crate::archive::detect_archive_format(path),
+                    Some(crate::archive::ArchiveFormat::Rar4 | crate::archive::ArchiveFormat::Rar5)
+                )))
 }
 
 fn is_disc_structure_dir_name(name: &str) -> bool {
@@ -209,7 +231,7 @@ fn is_auxiliary_file(path: &Path) -> bool {
         .extension()
         .map(|e| e.to_string_lossy().into_owned())
         .unwrap_or_default();
-    if !ext.is_empty() && is_archive_or_aux_extension(&ext) {
+    if is_archive_or_aux_file(path, &ext) {
         return true;
     }
     let stem = path
@@ -311,7 +333,7 @@ fn should_deobfuscate_single_file(
     if is_in_auxiliary_dir(file_path) || is_auxiliary_stem(stem) {
         return false;
     }
-    if !ext.is_empty() && is_archive_or_aux_extension(ext) {
+    if is_archive_or_aux_file(file_path, ext) {
         return false;
     }
     is_meaningless_single_word(stem, job_name) && is_sole_payload_file(file_path)
@@ -373,7 +395,7 @@ pub fn select_deobfuscation_target(
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
 
-        if !ext.is_empty() && is_archive_or_aux_extension(&ext) {
+        if is_archive_or_aux_file(path, &ext) {
             continue;
         }
         let is_obf = is_obfuscated_filename(&stem);
@@ -638,7 +660,7 @@ pub fn plan_file_sort_in_root(
         Some(true) => {
             !is_in_auxiliary_dir(file_path)
                 && !is_auxiliary_stem(&stem)
-                && (ext.is_empty() || !is_archive_or_aux_extension(&ext))
+                && !is_archive_or_aux_file(file_path, &ext)
                 && (is_obfuscated_filename(&stem)
                     || (file_size >= SINGLE_FILE_DEOBF_MIN_BYTES
                         && is_meaningless_single_word(&stem, job_name)))
@@ -1221,12 +1243,36 @@ mod tests {
     }
 
     #[test]
-    fn test_legacy_rar_rollover_extensions_are_archive_extensions() {
-        for ext in ["r00", "r99", "s00", "S00", "t99", "u81", "z99", "rar", "RAR"] {
-            assert!(is_archive_or_aux_extension(ext), "{ext} must be an archive extension");
+    fn test_legacy_rar_rollover_extensions_are_archive_files_only_with_rar_signature() {
+        let dir = tempdir().unwrap();
+        let mut rar = b"Rar!\x1a\x07\x00".to_vec();
+        rar.resize(64, 0);
+        let other = vec![0x42u8; 64];
+
+        // `.rNN` and named archive extensions count by name alone.
+        for ext in ["r00", "r99", "R42", "rar", "RAR", "par2"] {
+            let p = dir.path().join(format!("plain.{ext}"));
+            std::fs::write(&p, &other).unwrap();
+            assert!(is_archive_or_aux_file(&p, ext), "{ext} must count by name");
         }
-        for ext in ["q99", "a00", "s0", "s000", "s0a", "001", "mkv"] {
-            assert!(!is_archive_or_aux_extension(ext), "{ext} must not be an archive extension");
+        // Rolled-over volumes count only with a RAR signature.
+        for ext in ["s00", "S00", "t99", "u81", "w64", "z80", "s19", "x86", "z99"] {
+            let p = dir.path().join(format!("vol.{ext}"));
+            std::fs::write(&p, &rar).unwrap();
+            assert!(is_archive_or_aux_file(&p, ext), "{ext} with RAR signature");
+            std::fs::write(&p, &other).unwrap();
+            assert!(
+                !is_archive_or_aux_file(&p, ext),
+                "{ext} without RAR signature"
+            );
+        }
+        for ext in ["", "q99", "a00", "s0", "s000", "s0a", "001", "mkv"] {
+            let p = dir.path().join(format!("misc.{ext}"));
+            std::fs::write(&p, &rar).unwrap();
+            assert!(
+                !is_archive_or_aux_file(&p, ext),
+                "{ext:?} is not an archive extension"
+            );
         }
     }
 }
