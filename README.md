@@ -42,6 +42,8 @@ cargo test --workspace
 
 In the extension settings, set **SABnzbd URL** to `http://127.0.0.1:8080/sabconnect` and enter the full NZBrush API key. Substitute your host and port. With a reverse proxy prefix such as `/nzb`, use `https://your-host/nzb/sabconnect`.
 
+Timed pause uses the full API key and requires `config_lock = false`. Through a trusted reverse proxy, external clients can set the timer at exposure levels 2–5. A zero or non-integer duration clears the user pause. Quota holds and provider retry limits remain in effect.
+
 The popup’s **Recent downloads** shows recent and archived jobs together. The ordinary `/api` endpoint retains its archive-only filter for other clients.
 
 For notifications on the machine hosting NZBrush, the Web UI also offers **Config → Notifications → OS Desktop Notification**.

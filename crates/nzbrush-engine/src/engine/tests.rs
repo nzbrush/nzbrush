@@ -1609,3 +1609,83 @@ async fn test_recover_pending_fetches_resumes_and_cleans_legacy_placeholders() {
     srv.abort();
 }
 
+#[tokio::test]
+async fn queue_timer_cancellation_and_expiry_preserve_automatic_holds() {
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = NzbEngine::new(Config::with_base_dir(tmp.path())).unwrap();
+    for hold in [&engine.quota_paused, &engine.provider_auth_paused] {
+        hold.store(true, Ordering::SeqCst);
+        engine.pause_global(Some("Automatic hold".into())).await;
+        for expire in [false, true] {
+            engine.pause_global_for(120, None).await;
+            if expire {
+                *engine.pause_until.lock() = Some(Timestamp::now());
+                engine.check_timed_pause_expiry();
+            } else {
+                engine.clear_queue_pause().await;
+            }
+            assert!(engine.is_global_paused());
+            assert!(hold.load(Ordering::SeqCst));
+            assert!(engine.pause_until.lock().is_none());
+            assert_eq!(
+                engine.last_pause_reason.lock().as_deref(),
+                Some("Automatic hold")
+            );
+        }
+        engine.resume_global().await;
+        assert!(!hold.load(Ordering::SeqCst));
+    }
+
+    // An earlier retry deadline can expire while credentials still require attention.
+    engine.provider_auth_paused.store(true, Ordering::SeqCst);
+    engine.pause_global(Some("Authentication failed".into())).await;
+    engine.pp_provider_paused_jobs.lock().insert("pp".into());
+    *engine.provider_limit_backoff_until.lock() = Some(Timestamp::now());
+    engine.check_timed_pause_expiry();
+    assert!(engine.is_global_paused());
+    assert!(engine.pp_provider_paused_jobs.lock().contains("pp"));
+}
+
+#[tokio::test]
+async fn queue_timer_preserves_provider_retry_deadlines_and_deferred_jobs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = NzbEngine::new(Config::with_base_dir(tmp.path())).unwrap();
+    let later = Timestamp::now() + jiff::SignedDuration::from_secs(300);
+    *engine.provider_limit_backoff_until.lock() = Some(later);
+    engine.pp_provider_paused_jobs.lock().insert("pp".into());
+    engine.deferred_jobs.lock().insert(
+        "waiting".into(),
+        DeferredJobWait {
+            server_name: "provider".into(),
+            until: Instant::now() + Duration::from_secs(300),
+            server_success_epoch: 0,
+        },
+    );
+    engine
+        .deferred_job_rounds
+        .lock()
+        .insert("waiting".into(), (2, 0, 0));
+    engine.pause_global_for(30, None).await;
+    *engine.pause_until.lock() = Some(Timestamp::now());
+    engine.check_timed_pause_expiry();
+    assert_eq!(*engine.pause_until.lock(), Some(later));
+    engine.clear_queue_pause().await;
+    assert!(engine.is_global_paused());
+    assert_eq!(*engine.provider_limit_backoff_until.lock(), Some(later));
+    assert!(engine.pp_provider_paused_jobs.lock().contains("pp"));
+    // The provider may recover before a later user timer finishes.
+    engine.pause_global_for(600, None).await;
+    *engine.provider_limit_backoff_until.lock() = Some(Timestamp::now());
+    assert!(engine.check_timed_pause_expiry());
+    assert!(engine.is_global_paused());
+    assert!(engine.pp_provider_paused_jobs.lock().is_empty());
+    engine.clear_queue_pause().await;
+    assert!(!engine.is_global_paused());
+    assert!(engine.is_job_provider_deferred("waiting"));
+    assert_eq!(
+        engine.deferred_job_rounds.lock().get("waiting"),
+        Some(&(2, 0, 0))
+    );
+    engine.resume_global().await;
+    assert!(!engine.is_job_provider_deferred("waiting"));
+}

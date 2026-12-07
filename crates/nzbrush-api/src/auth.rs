@@ -360,7 +360,12 @@ pub fn validate_early_request_auth(
         return Err((StatusCode::UNAUTHORIZED, "API Key Incorrect"));
     }
     if !mode.is_empty() {
-        authorize_api_call(cfg, &mode, scope, client)
+        // The config subcommand can arrive later in a form field. For the
+        // preliminary check allow the timer's exposure levels; dispatch checks
+        // the merged parameters, and file parts have a separate upload check.
+        let name = params.get("name").map(String::as_str)
+            .or_else(|| (mode == "config").then_some("set_pause"));
+        authorize_api_action(cfg, &mode, name, scope, client)
             .map_err(|msg| (auth_failure_status(scope), msg))?;
         return Ok(true);
     }
@@ -404,6 +409,20 @@ pub fn authorize_api_call(
     scope: KeyScope,
     client: &ClientAccess,
 ) -> Result<(), &'static str> {
+    authorize_api_action(cfg, mode, None, scope, client)
+}
+
+pub(crate) fn is_config_pause(mode: &str, name: Option<&str>) -> bool {
+    mode == "config" && name.is_some_and(|s| s.eq_ignore_ascii_case("set_pause"))
+}
+
+pub(crate) fn authorize_api_action(
+    cfg: &Config,
+    mode: &str,
+    name: Option<&str>,
+    scope: KeyScope,
+    client: &ClientAccess,
+) -> Result<(), &'static str> {
     // Public endpoints
     if matches!(mode, "version" | "auth" | "login" | "logout") {
         return Ok(());
@@ -419,7 +438,11 @@ pub fn authorize_api_call(
                 }
             }
             InetExposure::ApiOnly | InetExposure::FullApi | InetExposure::FullWebNoConfig => {
-                if is_config_write_mode(mode) || mode == "revoke_session" {
+                // RC3 allows the queue timer at these exposure levels but still
+                // subjects it to config_lock below.
+                if (is_config_write_mode(mode) && !is_config_pause(mode, name))
+                    || mode == "revoke_session"
+                {
                     return Err("External configuration modification denied");
                 }
             }

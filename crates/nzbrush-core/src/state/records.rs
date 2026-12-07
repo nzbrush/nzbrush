@@ -92,7 +92,7 @@ impl StateStore {
     ) -> Result<Vec<HistoryRecord>> {
         let conn = self.conn.lock();
         let sql = format!(
-            "SELECT {HISTORY_SELECT_COLS} FROM history WHERE archived = ?1 ORDER BY completed DESC"
+            "SELECT {HISTORY_SELECT_COLS} FROM history WHERE archived = ?1 ORDER BY completed DESC, nzo_id"
         );
         let rows = query_rows(&conn, &sql, params![archived as i32], row_to_history)?;
         let search_lower = search.filter(|q| !q.is_empty()).map(str::to_ascii_lowercase);

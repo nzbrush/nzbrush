@@ -62,10 +62,13 @@ impl NzbEngine {
     }
 
     async fn pause_global_inner(&self, reason: Option<String>, emit_notification: bool) {
-        self.global_paused.store(true, Ordering::SeqCst);
-        *self.pause_until.lock() = None;
+        {
+            let mut timer = self.pause_until.lock();
+            *timer = None;
+            self.global_paused.store(true, Ordering::SeqCst);
+            *self.last_pause_reason.lock() = reason.clone();
+        }
         self.stop_active_streams_global();
-        *self.last_pause_reason.lock() = reason.clone();
         self.record_log(
             1,
             "queue",
@@ -106,23 +109,22 @@ impl NzbEngine {
         }
         let until = Timestamp::now() + jiff::SignedDuration::from_secs(duration_secs as i64);
         let eff_reason = reason.unwrap_or_else(|| format_timed_pause_reason(duration_secs));
-        let preserved_existing = if respect_existing_longer
-            && self.global_paused.load(Ordering::SeqCst)
-        {
-            let guard = self.pause_until.lock();
-            match *guard {
-                None => true,
-                Some(existing) if existing >= until => true,
-                Some(_) => false,
+        let preserved_existing = {
+            let mut timer = self.pause_until.lock();
+            let preserve = respect_existing_longer
+                && self.global_paused.load(Ordering::SeqCst)
+                && timer.is_none_or(|existing| existing >= until);
+            if !preserve {
+                *timer = Some(until);
+                self.global_paused.store(true, Ordering::SeqCst);
+                if respect_existing_longer
+                    || (!self.quota_or_auth_paused() && !self.provider_backoff_active())
+                {
+                    *self.last_pause_reason.lock() = Some(eff_reason.clone());
+                }
             }
-        } else {
-            false
+            preserve
         };
-        if !preserved_existing {
-            self.global_paused.store(true, Ordering::SeqCst);
-            *self.pause_until.lock() = Some(until);
-            *self.last_pause_reason.lock() = Some(eff_reason.clone());
-        }
         self.stop_active_streams_global();
         self.record_log(1, "queue", &eff_reason);
         self.pool.disconnect_idle().await;
@@ -430,14 +432,44 @@ impl NzbEngine {
         if self.provider_auth_paused.load(Ordering::SeqCst) {
             return true;
         }
-        let mut limit_until = self.provider_limit_backoff_until.lock();
-        if let Some(until) = *limit_until {
-            if Timestamp::now() < until {
-                return true;
-            }
-            *limit_until = None;
+        self.provider_backoff_active() || self.global_paused.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn provider_backoff_active(&self) -> bool {
+        self.provider_limit_backoff_until
+            .lock()
+            .is_some_and(|until| until > Timestamp::now())
+    }
+
+    fn quota_or_auth_paused(&self) -> bool {
+        self.quota_paused.load(Ordering::SeqCst) || self.provider_auth_paused.load(Ordering::SeqCst)
+    }
+
+    /// Release a user pause while preserving quota holds, provider failures and retry deadlines.
+    pub async fn clear_queue_pause(&self) {
+        let resumed = {
+            let mut timer = self.pause_until.lock();
+            self.release_user_pause(&mut timer, *self.provider_limit_backoff_until.lock())
+        };
+        if resumed {
+            self.notify_queue_resumed().await;
         }
-        self.global_paused.load(Ordering::SeqCst)
+    }
+
+    fn release_user_pause(
+        &self,
+        timer: &mut Option<Timestamp>,
+        provider_until: Option<Timestamp>,
+    ) -> bool {
+        *timer = provider_until;
+        if provider_until.is_some() || self.quota_or_auth_paused() {
+            return false;
+        }
+        let resumed = self.global_paused.swap(false, Ordering::SeqCst);
+        if resumed {
+            *self.last_pause_reason.lock() = None;
+        }
+        resumed
     }
 
     /// Cancel any active timed-pause expiry timer while leaving the queue paused (or resumed if not paused).
@@ -451,25 +483,23 @@ impl NzbEngine {
     /// If a timed global pause or any per-job provider deferral has expired, resume immediately
     /// and return `true`.
     pub fn check_timed_pause_expiry(&self) -> bool {
-        let global_expired = {
-            let mut guard = self.pause_until.lock();
-            if let Some(until) = *guard {
-                if Timestamp::now() >= until {
-                    *guard = None;
-                    true
-                } else {
-                    false
+        let now = Timestamp::now();
+        let (resumed, provider_expired) = {
+            let mut timer = self.pause_until.lock();
+            let mut provider = self.provider_limit_backoff_until.lock();
+            let provider_expired = provider.is_some_and(|until| until <= now);
+            if provider_expired {
+                *provider = None;
+                if !self.provider_auth_paused.load(Ordering::SeqCst) {
+                    self.pp_provider_paused_jobs.lock().clear();
+                    self.pool.clear_provider_backoffs_for_auto_retry();
                 }
-            } else {
-                false
             }
+            let resumed = timer.is_some_and(|until| until <= now)
+                && self.release_user_pause(&mut timer, *provider);
+            (resumed, provider_expired)
         };
-        if global_expired {
-            self.global_paused.store(false, Ordering::SeqCst);
-            *self.last_pause_reason.lock() = None;
-            *self.provider_limit_backoff_until.lock() = None;
-            self.pp_provider_paused_jobs.lock().clear();
-            self.pool.clear_provider_backoffs_for_auto_retry();
+        if resumed {
             self.record_log(1, "queue", "Timed pause expired; global download resumed");
         }
 
@@ -505,7 +535,7 @@ impl NzbEngine {
         }
 
         let recovered_woken = self.wake_deferred_jobs_for_recovered_providers();
-        if global_expired || deferred_expired || recovered_woken {
+        if resumed || provider_expired || deferred_expired || recovered_woken {
             self.notify_queue();
             true
         } else {
@@ -514,18 +544,25 @@ impl NzbEngine {
     }
 
     pub async fn resume_global(&self) {
-        self.global_paused.store(false, Ordering::SeqCst);
-        self.quota_paused.store(false, Ordering::SeqCst);
-        self.provider_auth_paused.store(false, Ordering::SeqCst);
-        *self.pause_until.lock() = None;
-        *self.last_pause_reason.lock() = None;
-        *self.provider_limit_backoff_until.lock() = None;
+        {
+            let mut timer = self.pause_until.lock();
+            *timer = None;
+            self.global_paused.store(false, Ordering::SeqCst);
+            self.quota_paused.store(false, Ordering::SeqCst);
+            self.provider_auth_paused.store(false, Ordering::SeqCst);
+            *self.provider_limit_backoff_until.lock() = None;
+            *self.last_pause_reason.lock() = None;
+        }
         *self.last_provider_pause_key.lock() = None;
         self.recorded_provider_warnings.lock().clear();
         self.pp_provider_paused_jobs.lock().clear();
         self.deferred_jobs.lock().clear();
         self.deferred_job_rounds.lock().clear();
         self.pool.reset_provider_failures_on_manual_resume();
+        self.notify_queue_resumed().await;
+    }
+
+    async fn notify_queue_resumed(&self) {
         self.record_log(1, "queue", "Global download queue resumed");
         self.notify_queue();
         let cfg = self.config_snapshot();

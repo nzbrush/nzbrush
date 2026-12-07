@@ -30,8 +30,8 @@ use upload::{
 };
 
 use crate::auth::{
-    auth_failure_status, authorize_api_call, authorize_file_upload, evaluate_key,
-    extract_provided_key, extract_session_id, is_auth_enabled, is_session_readonly_mode,
+    auth_failure_status, authorize_api_action, authorize_api_call, authorize_file_upload, evaluate_key,
+    extract_provided_key, extract_session_id, is_auth_enabled, is_config_pause, is_session_readonly_mode,
     resolve_client_access, validate_early_request_auth, verify_session_csrf, KeyScope,
 };
 use crate::format::format_api_response;
@@ -586,7 +586,8 @@ async fn dispatch_api(
         }
     }
 
-    if let Err(err_msg) = authorize_api_call(&cfg, &mode, scope, &client) {
+    let action_name = params.get("name").map(String::as_str);
+    if let Err(err_msg) = authorize_api_action(&cfg, &mode, action_name, scope, &client) {
         return auth_error_response(&params, auth_failure_status(scope), err_msg);
     }
 
@@ -730,15 +731,16 @@ async fn dispatch_api(
             (StatusCode::OK, json!({ "scripts": scripts }))
         }
         "get_config" => handle_get_config(&engine, &cfg, &params),
-        "config" if params.get("name").is_some_and(|s| s.eq_ignore_ascii_case("set_pause")) => {
+        "config" if is_config_pause(&mode, action_name) => {
             let value = params.get("value").map(String::as_str).unwrap_or("").trim();
             match value.parse::<u64>() {
+                Ok(0) => engine.clear_queue_pause().await,
                 Ok(minutes) if minutes <= MAX_PAUSE_SECS / 60 => {
                     engine.pause_global_for(minutes * 60, None).await;
                 }
                 Err(e) if *e.kind() != std::num::IntErrorKind::PosOverflow => {
-                    // RC3 clears the timer on an empty, negative or non-numeric value.
-                    engine.resume_global().await;
+                    // RC3 clears the user pause on an empty, negative or non-integer value.
+                    engine.clear_queue_pause().await;
                 }
                 _ => return format_api_response(
                     StatusCode::BAD_REQUEST,

@@ -116,6 +116,18 @@ async fn sabconnect_history_and_notification_contract_under_url_base() {
     assert_eq!(slots[0]["category"], "tv");
     assert_eq!(slots[1]["status"], "Failed");
     assert_eq!(slots[1]["fail_message"], "Missing articles");
+    // Insert in reverse ID order, with the same completion second on both pages.
+    for id in ["job-2", "job-1", "job-0"] {
+        let mut rec = engine.get_history_item(id).unwrap().unwrap();
+        rec.completed = now;
+        engine.upsert_history_record(&rec).unwrap();
+    }
+    for url in [&ordinary, &extension] {
+        for (start, name) in [(0, "recent"), (1, "missing")] {
+            let query = format!("mode=history&archive=0&cat=tv&start={start}&limit=1");
+            assert_eq!(names(&call(url, &query).await), [name]);
+        }
+    }
     let unauthorized = reqwest::get(format!("{extension}?mode=history&apikey=incorrect"))
         .await
         .unwrap();
@@ -127,7 +139,7 @@ async fn sabconnect_history_and_notification_contract_under_url_base() {
 async fn sabconnect_timed_pause_and_cancel() {
     let (_tmp, _engine, base, task) = setup_test_api(false).await;
     let base = base.replace("/api", "/sabconnect/api");
-    for cancel in ["0", "", "invalid"] {
+    for cancel in ["0", "", "invalid", "15.5", "-1"] {
         assert_eq!(
             call(&base, "mode=config&name=set_pause&value=15").await,
             json!({"status": true})
@@ -181,4 +193,76 @@ fn sabconnect_speed_with_client_suffix() {
             label
         );
     }
+}
+
+#[tokio::test]
+async fn set_pause_through_trusted_proxy_obeys_exposure_key_and_lock() {
+    use nzbrush_core::config::InetExposure::*;
+    let (_tmp, engine, base, task) = setup_test_api(false).await;
+    let base = base.replace("/api", "/sabconnect/api");
+    let client = reqwest::Client::new();
+    let remote = |req: reqwest::RequestBuilder| req.header("X-Forwarded-For", "203.0.113.15");
+    engine.update_config(|cfg| {
+        cfg.xff_trusted_hosts = vec!["127.0.0.1".into()];
+        cfg.nzb_key = "add-only-key".into();
+    });
+    for (level, allowed) in [
+        (LocalOnly, false),
+        (AddNzb, false),
+        (ApiOnly, true),
+        (FullApi, true),
+        (FullWebNoConfig, true),
+        (FullWeb, true),
+    ] {
+        engine.update_config(|cfg| cfg.inet_exposure = level);
+        let req = client.get(&base).query(&[
+            ("mode", "config"),
+            ("name", "set_pause"),
+            ("value", "1"),
+            ("apikey", "test-api-key"),
+        ]);
+        let resp = remote(req).send().await.unwrap();
+        assert_eq!(
+            resp.status().as_u16(),
+            if allowed { 200 } else { 403 },
+            "{level:?}"
+        );
+        assert_eq!(engine.is_global_paused(), allowed);
+        engine.resume_global().await;
+    }
+    engine.update_config(|cfg| cfg.inet_exposure = FullWebNoConfig);
+    let config_url = format!("{base}?mode=config&apikey=test-api-key");
+    let form = |name| {
+        client
+            .post(&config_url)
+            .form(&[("name", name), ("value", "15")])
+    };
+    assert_eq!(
+        remote(form("set_pause")).send().await.unwrap().status(),
+        200
+    );
+    assert!(engine.is_global_paused());
+    engine.resume_global().await;
+    assert_eq!(
+        remote(form("speedlimit")).send().await.unwrap().status(),
+        403
+    );
+    let limited = format!("{base}?mode=config&name=set_pause&value=1&apikey=add-only-key");
+    assert_eq!(
+        remote(client.get(limited)).send().await.unwrap().status(),
+        403
+    );
+    engine.update_config(|cfg| cfg.config_lock = true);
+    assert_eq!(
+        remote(form("set_pause")).send().await.unwrap().status(),
+        403
+    );
+    assert!(!engine.is_global_paused());
+    let ordinary = format!("{base}?mode=pause&apikey=test-api-key");
+    assert_eq!(
+        remote(client.get(ordinary)).send().await.unwrap().status(),
+        200
+    );
+    assert!(engine.is_global_paused());
+    task.abort();
 }

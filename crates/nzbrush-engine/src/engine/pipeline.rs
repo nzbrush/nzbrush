@@ -11,14 +11,8 @@ impl NzbEngine {
         if self.provider_auth_paused.load(Ordering::SeqCst) {
             return Ok(None);
         }
-        {
-            let mut limit_until = self.provider_limit_backoff_until.lock();
-            if let Some(until) = *limit_until {
-                if Timestamp::now() < until {
-                    return Ok(None);
-                }
-                *limit_until = None;
-            }
+        if self.provider_backoff_active() {
+            return Ok(None);
         }
         let jobs = self.store.list_active_jobs()?;
         if jobs.is_empty() {
