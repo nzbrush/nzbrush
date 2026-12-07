@@ -539,11 +539,20 @@ async fn nzb_tolerance_containers_watch_url_failure_and_missing_only_retry() {
         "Failed"
     );
 
-    // Retry by supplying the complete 3-part NZB
-    engine
+    // Retry by supplying the complete 3-part NZB: the failed attempt continues as a new one.
+    let retry_id = engine
         .retry_job(&nzo_id, Some(fixture.nzb_xml.as_bytes()), None)
-        .unwrap();
+        .unwrap()
+        .started()
+        .unwrap()
+        .to_owned();
+    assert_ne!(retry_id, nzo_id);
+    assert!(engine.get_history_item(&nzo_id).unwrap().is_none());
     engine.run_until_idle().await.unwrap();
+    assert_eq!(
+        engine.get_history_item(&retry_id).unwrap().unwrap().status,
+        "Completed"
+    );
 
     // Crucial assertion: part1 and part3 were reused from disk, NOT re-requested over NNTP!
     assert_eq!(st_nntp.requests_for("part1@nzbrush.invalid"), 1);
@@ -660,4 +669,146 @@ async fn crash_recovery_disk_full_and_cross_fs_publish() {
     );
 
     srv.shutdown();
+}
+
+async fn wait_history_status(engine: &Arc<NzbEngine>, nzo_id: &str, status: &str) {
+    for _ in 0..400 {
+        if engine
+            .get_history_item(nzo_id)
+            .unwrap()
+            .is_some_and(|h| h.status == status)
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("{nzo_id} never reached {status}");
+}
+
+/// Retry contract: each failed attempt continues under a new ID the caller can follow.
+/// A URL failure replays the saved request (one more HTTP hit, no NNTP); a download with a
+/// missing article reuses verified segments and fetches only the missing one; retrying the
+/// old ID again, or `retry_all` with nothing left, creates nothing.
+#[tokio::test]
+async fn retry_follows_new_attempt_ids_and_replays_url_requests() {
+    let fixture = build_three_part_fixture();
+    let dir = tempdir().unwrap();
+    let st_nntp = Arc::new(MockNntpState::default());
+    let mut available = fixture.articles.clone();
+    let part2 = available
+        .remove("part2@nzbrush.invalid")
+        .expect("fixture has part2");
+    st_nntp.insert_articles(available);
+    let nntp = MockNntpServer::start_plain(st_nntp.clone()).await;
+    let http_state = Arc::new(MockHttpState::default());
+    let http = MockHttpServer::start(http_state.clone()).await;
+
+    let mut cfg = Config::with_base_dir(dir.path());
+    cfg.default_pp = PostProcessLevel::Download;
+    cfg.servers.push(make_server_cfg("s1", nntp.addr, 0, 2));
+    let engine = NzbEngine::new(cfg).unwrap();
+
+    // 1. URL 404: the first failure is retryable; Retry fetches the same URL again under a
+    //    new ID, and a later 200 completes the next attempt.
+    let url = http.url("/get/three.nzb");
+    let url_hits = || {
+        http_state
+            .requests_log
+            .lock()
+            .iter()
+            .filter(|p| p.starts_with("/get/three.nzb"))
+            .count()
+    };
+    let first = engine
+        .enqueue_add_url_async(url.clone(), AddJobOptions::default())
+        .unwrap();
+    wait_history_status(&engine, &first, "Failed").await;
+    assert_eq!(url_hits(), 1);
+    assert!(engine.history_retry_available(&first));
+    let second = engine
+        .retry_job(&first, None, None)
+        .unwrap()
+        .started()
+        .expect("URL failure is retryable")
+        .to_owned();
+    assert_ne!(second, first);
+    // Retrying the same old attempt again creates nothing.
+    assert!(engine
+        .retry_job(&first, None, None)
+        .unwrap()
+        .started()
+        .is_none());
+    wait_history_status(&engine, &second, "Failed").await;
+    assert_eq!(url_hits(), 2);
+    assert!(engine.get_history_item(&first).unwrap().is_none());
+    assert!(
+        st_nntp.requested_ids.lock().is_empty(),
+        "URL failures touch no NNTP"
+    );
+
+    http_state.set_sticky(
+        "/get/three.nzb",
+        MockHttpReply::ok("application/x-nzb", fixture.nzb_xml.as_bytes().to_vec()),
+    );
+    let third = engine
+        .retry_job(&second, None, None)
+        .unwrap()
+        .started()
+        .unwrap()
+        .to_owned();
+    assert_ne!(third, second);
+    for _ in 0..400 {
+        let fetching = engine
+            .get_job(&third)
+            .unwrap()
+            .is_some_and(|j| j.status == JobStatus::Fetching);
+        if !fetching {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    // part2 is still missing, so this attempt fails in transfer.
+    engine.run_until_idle().await.unwrap();
+    wait_history_status(&engine, &third, "Failed").await;
+    assert_eq!(url_hits(), 3);
+    assert_eq!(st_nntp.requests_for("part1@nzbrush.invalid"), 1);
+    assert_eq!(st_nntp.requests_for("part3@nzbrush.invalid"), 1);
+    let failed = engine.get_job(&third).unwrap().unwrap();
+    assert_eq!(failed.status, JobStatus::Failed);
+    assert!(engine.history_retry_available(&third));
+
+    // 2. Missing article: once it is available, Retry continues in the same directory under
+    //    a new ID and requests only the missing article.
+    let mut map = std::collections::HashMap::new();
+    map.insert("part2@nzbrush.invalid".to_string(), part2);
+    st_nntp.insert_articles(map);
+    let retried = engine.retry_all_failed().unwrap();
+    assert_eq!(retried.len(), 1);
+    let fourth = retried[0].clone();
+    assert_ne!(fourth, third);
+    assert!(engine.get_job(&third).unwrap().is_none());
+    assert_eq!(
+        engine.get_job(&fourth).unwrap().unwrap().work_dir,
+        failed.work_dir
+    );
+    engine.run_until_idle().await.unwrap();
+    wait_history_status(&engine, &fourth, "Completed").await;
+    assert_eq!(st_nntp.requests_for("part1@nzbrush.invalid"), 1);
+    assert_eq!(
+        st_nntp.requests_for("part2@nzbrush.invalid"),
+        2,
+        "one miss, one fetch"
+    );
+    assert_eq!(st_nntp.requests_for("part3@nzbrush.invalid"), 1);
+    assert_eq!(url_hits(), 3, "a download retry does not refetch the URL");
+    assert!(!engine.history_retry_available(&fourth));
+    assert!(engine
+        .retry_job(&fourth, None, None)
+        .unwrap()
+        .started()
+        .is_none());
+    assert!(engine.retry_all_failed().unwrap().is_empty());
+
+    http.shutdown();
+    nntp.shutdown();
 }

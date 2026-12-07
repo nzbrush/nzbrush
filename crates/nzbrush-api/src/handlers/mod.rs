@@ -707,9 +707,10 @@ async fn dispatch_api(
         }
         "warnings" => handle_warnings(&engine, &params),
         "history" => handle_history(&engine, &params, state.sabconnect_compat),
-        "retry" => handle_retry(&engine, &params, uploaded),
+        "retry" => handle_retry(&engine, &params, uploaded).await,
+        // RC3 answers with the list of new attempt IDs as `status` (`[]` when none).
         "retry_all" => match engine.retry_all_failed() {
-            Ok(ids) => (StatusCode::OK, json!({ "status": true, "nzo_ids": ids })),
+            Ok(ids) => (StatusCode::OK, json!({ "status": ids })),
             Err(e) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 json!({ "status": false, "error": e.to_string() }),

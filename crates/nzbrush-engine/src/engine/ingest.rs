@@ -420,7 +420,7 @@ impl NzbEngine {
         if self.cancelled_jobs.lock().contains(nzo_id) {
             return;
         }
-        let Ok(Some(mut placeholder)) = self.store.take_fetching_placeholder_job(nzo_id) else {
+        let Ok(Some(mut placeholder)) = self.store.take_failed_fetch_placeholder(nzo_id) else {
             return;
         };
         let cfg = self.config_snapshot();

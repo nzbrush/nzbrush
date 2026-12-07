@@ -422,7 +422,10 @@ async fn test_historical_misclassified_range_par2_reclassifies_on_retry_and_rest
 
         // Normal Retry (no replacement NZB) must reclassify vol31-63, preserve verified seg 1, and complete!
         let retried = engine.retry_job(&nzo_id, None, None).unwrap();
-        assert!(retried);
+        let nzo_id = retried
+            .started()
+            .expect("failed job is retryable")
+            .to_owned();
 
         let files_after_retry = engine.get_job_files(&nzo_id).unwrap();
         let vol_after = files_after_retry

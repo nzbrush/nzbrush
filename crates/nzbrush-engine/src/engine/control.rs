@@ -920,6 +920,7 @@ impl NzbEngine {
             download_dir_bench: Mutex::new(None),
             complete_dir_bench: Mutex::new(None),
             indexer_passwords: Mutex::new(HashMap::new()),
+            retry_gate: Mutex::new(HashSet::new()),
             queue_was_active: AtomicBool::new(false),
             completed_since_idle: AtomicUsize::new(0),
             processed_since_idle: AtomicUsize::new(0),

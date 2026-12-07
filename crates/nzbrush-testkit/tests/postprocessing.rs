@@ -338,10 +338,11 @@ async fn direct_unpack_fallback_passwords_formats_levels_and_cleanup() {
         let paused = engine.get_job(&nzo_id).unwrap().unwrap();
         assert_eq!(paused.status, JobStatus::Paused);
 
-        // Supply correct password via retry and complete!
-        engine
+        // Supply correct password via retry and complete; a queued job keeps its ID.
+        let resumed = engine
             .retry_job(&nzo_id, None, Some("correct-horse".into()))
             .unwrap();
+        assert_eq!(resumed.started(), Some(nzo_id.as_str()));
         engine.run_until_idle().await.unwrap();
 
         let out_dir = dir.path().join("enc_pw/complete/enc-release");

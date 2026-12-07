@@ -1290,17 +1290,125 @@ impl NzbEngine {
 
     /// Retry a failed/incomplete job from history: re-fetches ONLY missing segments,
     /// optionally merging a supplemental NZB or updating password.
+    /// Retry a failed attempt. A failed job keeps its working directory and verified segments
+    /// but continues under a new public ID; a failed URL fetch replays the saved request as a
+    /// new attempt. A job still in the queue (e.g. paused for a password) resumes in place
+    /// under its own ID. The old History row is removed only once the new attempt exists.
     pub fn retry_job(
+        self: &Arc<Self>,
+        nzo_id: &str,
+        supplemental_nzb: Option<&[u8]>,
+        new_password: Option<String>,
+    ) -> Result<RetryOutcome> {
+        let gate = self.retry_gate.lock();
+        if gate.contains(nzo_id) {
+            return Ok(RetryOutcome::Refused(
+                "A retry of this job is already starting".into(),
+            ));
+        }
+        if let Some(job) = self.store.get_job(nzo_id)? {
+            return match job.status {
+                JobStatus::Failed => self.retry_failed_job(&job, supplemental_nzb, new_password),
+                JobStatus::Queued | JobStatus::Paused => {
+                    self.retry_in_place(nzo_id, supplemental_nzb, new_password)?;
+                    Ok(RetryOutcome::Started(nzo_id.to_string()))
+                }
+                _ => Ok(RetryOutcome::Refused(format!(
+                    "Job is {}, not a failed attempt",
+                    job.status.as_str()
+                ))),
+            };
+        }
+        if let Some(source) = self.store.retry_source(nzo_id)? {
+            let mut opts: AddJobOptions =
+                serde_json::from_str(&source.opts_json).unwrap_or_default();
+            if new_password.is_some() {
+                opts.password = new_password;
+            }
+            let new_id = self.enqueue_add_url_async(source.raw_url, opts)?;
+            let _ = self.store.delete_history_item(nzo_id);
+            return Ok(RetryOutcome::Started(new_id));
+        }
+        Ok(RetryOutcome::Refused(
+            match self.store.get_history_item(nzo_id)? {
+                None => "No such failed job",
+                Some(h) if h.status != "Failed" => "Only failed jobs can be retried",
+                Some(_) => "Nothing left to retry from: the job data and source request are gone",
+            }
+            .to_string(),
+        ))
+    }
+
+    fn retry_failed_job(
+        &self,
+        job: &JobRecord,
+        supplemental_nzb: Option<&[u8]>,
+        new_password: Option<String>,
+    ) -> Result<RetryOutcome> {
+        let old_id = job.nzo_id.as_str();
+        if self.active_download_ids.lock().contains(old_id)
+            || self.active_postproc_ids.lock().contains(old_id)
+        {
+            return Ok(RetryOutcome::Refused(
+                "The failed attempt is still shutting down".into(),
+            ));
+        }
+        // Validate a supplemental NZB before anything changes.
+        let parsed = match supplemental_nzb {
+            Some(raw) => {
+                let allow_inc = self.config.lock().allow_incomplete_nzb;
+                Some(parse_nzb(raw, allow_inc)?)
+            }
+            None => None,
+        };
+        self.pending_postproc.lock().remove(old_id);
+        self.clear_clean_resume_cache_for_job(old_id);
+        let new_id = format!("NZBrush_nzo_{}", uuid::Uuid::new_v4().simple());
+        if !self.store.rekey_failed_job_for_retry(old_id, &new_id)? {
+            return Ok(RetryOutcome::Refused("No such failed job".into()));
+        }
+        // Runtime state keyed by the old attempt.
+        self.cancelled_jobs.lock().remove(old_id);
+        self.paused_jobs.lock().remove(old_id);
+        self.deferred_jobs.lock().remove(old_id);
+        self.deferred_job_rounds.lock().remove(old_id);
+        {
+            let mut pws = self.indexer_passwords.lock();
+            if let Some(pw) = pws.remove(old_id) {
+                pws.insert(new_id.clone(), pw);
+            }
+        }
+        // Direct Unpack staging is named after the attempt; carry its progress over.
+        let old_staging = job.work_dir.join(format!("_UNPACK_{old_id}"));
+        if old_staging.is_dir() {
+            let _ = std::fs::rename(&old_staging, job.work_dir.join(format!("_UNPACK_{new_id}")));
+        }
+        match parsed {
+            Some(parsed) => {
+                self.store.merge_retry_nzb(&new_id, &parsed.document)?;
+                if let Some(pw) = new_password {
+                    self.change_job_options(&new_id, None, None, None, Some(pw))?;
+                }
+            }
+            None => {
+                self.store
+                    .reset_missing_segments_for_retry(&new_id, new_password)?;
+            }
+        }
+        self.queue_was_active.store(true, Ordering::SeqCst);
+        self.notify_queue();
+        Ok(RetryOutcome::Started(new_id))
+    }
+
+    /// Resume a job that never left the queue (e.g. paused for a password) under its own ID.
+    fn retry_in_place(
         &self,
         nzo_id: &str,
         supplemental_nzb: Option<&[u8]>,
         new_password: Option<String>,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         self.pending_postproc.lock().remove(nzo_id);
         self.clear_clean_resume_cache_for_job(nzo_id);
-        let Some(_job) = self.store.get_job(nzo_id)? else {
-            return Ok(false);
-        };
         if let Some(raw) = supplemental_nzb {
             let allow_inc = self.config.lock().allow_incomplete_nzb;
             let parsed = parse_nzb(raw, allow_inc)?;
@@ -1308,22 +1416,73 @@ impl NzbEngine {
             if let Some(pw) = new_password {
                 self.change_job_options(nzo_id, None, None, None, Some(pw))?;
             }
-            let _ = self.store.delete_history_item(nzo_id);
         } else {
             self.store
                 .reset_missing_segments_for_retry(nzo_id, new_password)?;
         }
         self.queue_was_active.store(true, Ordering::SeqCst);
         self.notify_queue();
-        Ok(true)
+        Ok(())
     }
 
-    pub fn retry_all_failed(&self) -> Result<Vec<String>> {
+    /// Retry a failed History row from a replacement NZB when nothing is left to resume
+    /// from (e.g. a URL failure recorded before its request was kept). The NZB becomes the
+    /// new attempt with the row's name and category; the old row goes once it is accepted.
+    pub async fn retry_with_replacement_nzb(
+        self: &Arc<Self>,
+        nzo_id: &str,
+        filename: &str,
+        raw: &[u8],
+        password: Option<String>,
+    ) -> Result<RetryOutcome> {
+        let hist = {
+            let mut gate = self.retry_gate.lock();
+            let hist = match self.store.get_history_item(nzo_id)? {
+                Some(h) if h.status == "Failed" => h,
+                _ => return Ok(RetryOutcome::Refused("No such failed job".into())),
+            };
+            if !gate.insert(nzo_id.to_string()) {
+                return Ok(RetryOutcome::Refused(
+                    "A retry of this job is already starting".into(),
+                ));
+            }
+            hist
+        };
+        let opts = AddJobOptions {
+            name: Some(hist.name.clone()).filter(|n| !n.starts_with("Trying to fetch NZB from ")),
+            category: Some(hist.category.clone()).filter(|c| !c.is_empty()),
+            script: Some(hist.script.clone()).filter(|s| !s.is_empty()),
+            password,
+            failure_url: hist.failure_url.clone(),
+            ..Default::default()
+        };
+        let added = self.add_nzb_bytes(filename, raw, opts).await;
+        self.retry_gate.lock().remove(nzo_id);
+        let added = added?;
+        match added.nzo_ids.first() {
+            Some(id) if added.accepted => {
+                let _ = self.store.delete_history_item(nzo_id);
+                Ok(RetryOutcome::Started(id.clone()))
+            }
+            _ => Ok(RetryOutcome::Refused(added.rejected_reason.unwrap_or_else(
+                || "The replacement NZB was not accepted".into(),
+            ))),
+        }
+    }
+
+    /// Whether a History row can be retried right now (see [`Self::retry_job`]).
+    pub fn history_retry_available(&self, nzo_id: &str) -> bool {
+        self.store.history_retry_available(nzo_id).unwrap_or(false)
+            && !self.active_download_ids.lock().contains(nzo_id)
+    }
+
+    /// Retry every retryable failed History row; returns the new attempt IDs.
+    pub fn retry_all_failed(self: &Arc<Self>) -> Result<Vec<String>> {
         let failed = self.store.list_history(false, true, None, None)?;
         let mut retried = Vec::new();
         for h in failed {
-            if self.retry_job(&h.nzo_id, None, None)? {
-                retried.push(h.nzo_id);
+            if let RetryOutcome::Started(id) = self.retry_job(&h.nzo_id, None, None)? {
+                retried.push(id);
             }
         }
         Ok(retried)

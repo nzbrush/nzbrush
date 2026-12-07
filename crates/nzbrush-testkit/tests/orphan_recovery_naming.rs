@@ -1137,11 +1137,19 @@ async fn test_duplicate_orphan_recovery_pruning_shared_delete_guard_and_same_nam
         let sib_rec = eng.get_job(&sibling_id).unwrap().unwrap();
         assert_ne!(sib_rec.work_dir, orig_work_dir);
 
-        // Retry original failed job with the same ID and verify completion
-        assert!(eng.retry_job(&orig_id, None, None).unwrap());
+        // Retry the original failed job; it continues as a new attempt in its own directory.
+        let retry_id = eng
+            .retry_job(&orig_id, None, None)
+            .unwrap()
+            .started()
+            .unwrap()
+            .to_owned();
+        assert_ne!(retry_id, orig_id);
+        assert!(eng.get_job(&orig_id).unwrap().is_none());
         eng.run_until_idle().await.unwrap();
 
-        let done_orig = eng.get_job(&orig_id).unwrap().unwrap();
+        let done_orig = eng.get_job(&retry_id).unwrap().unwrap();
+        assert_eq!(done_orig.work_dir, orig_work_dir);
         assert_eq!(done_orig.status, JobStatus::Completed);
         assert_eq!(done_orig.category, "games");
         let done_sib = eng.get_job(&sibling_id).unwrap().unwrap();

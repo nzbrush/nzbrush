@@ -184,6 +184,117 @@ impl StateStore {
         Ok(existing)
     }
 
+    /// Like [`Self::take_fetching_placeholder_job`] for a fetch that failed: in the same
+    /// transaction the placeholder's replayable request moves to `retry_sources`, so the
+    /// History row written next can be retried with the original URL and options.
+    pub fn take_failed_fetch_placeholder(&self, nzo_id: &str) -> Result<Option<JobRecord>> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction().map_err(db_err)?;
+        let sql =
+            format!("SELECT {JOB_SELECT_COLS} FROM jobs WHERE nzo_id = ?1 AND status = 'Fetching'");
+        let existing = tx
+            .query_row(&sql, params![nzo_id], row_to_job)
+            .optional()
+            .map_err(db_err)?;
+        if existing.is_some() {
+            tx.execute(
+                "INSERT OR REPLACE INTO retry_sources (nzo_id, raw_url, opts_json)
+                 SELECT nzo_id, raw_url, opts_json FROM pending_fetches WHERE nzo_id = ?1",
+                params![nzo_id],
+            )
+            .map_err(db_err)?;
+            tx.execute(
+                "DELETE FROM jobs WHERE nzo_id = ?1 AND status = 'Fetching'",
+                params![nzo_id],
+            )
+            .map_err(db_err)?;
+        }
+        tx.commit().map_err(db_err)?;
+        Ok(existing)
+    }
+
+    /// The replayable request saved for a failed URL attempt, if any.
+    pub fn retry_source(&self, nzo_id: &str) -> Result<Option<PendingFetch>> {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT raw_url, opts_json FROM retry_sources WHERE nzo_id = ?1",
+            params![nzo_id],
+            |r| {
+                Ok(PendingFetch {
+                    raw_url: r.get(0)?,
+                    opts_json: r.get(1)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(db_err)
+    }
+
+    /// Whether a failed History row has the inputs a Retry needs: a retained failed job
+    /// (its NZB, segment states and working directory) or a replayable URL request.
+    pub fn history_retry_available(&self, nzo_id: &str) -> Result<bool> {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM jobs WHERE nzo_id = ?1 AND status = 'Failed')
+                 OR EXISTS (SELECT 1 FROM retry_sources WHERE nzo_id = ?1)",
+            params![nzo_id],
+            |r| r.get(0),
+        )
+        .map_err(db_err)
+    }
+
+    /// Hand a `Failed` job over to a new public attempt ID for Retry. In one transaction the
+    /// job and every row keyed by it (files, segments, restart snapshots, script logs, RSS
+    /// links) move to `new_id` and the old History row is removed; the working directory and
+    /// verified segments stay where they are. Returns `false` (and changes nothing) unless
+    /// `old_id` is a `Failed` job and `new_id` is unused.
+    pub fn rekey_failed_job_for_retry(&self, old_id: &str, new_id: &str) -> Result<bool> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction().map_err(db_err)?;
+        let status: Option<String> = tx
+            .query_row(
+                "SELECT status FROM jobs WHERE nzo_id = ?1",
+                params![old_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_err)?;
+        let taken: bool = tx
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM jobs WHERE nzo_id = ?1)
+                     OR EXISTS (SELECT 1 FROM history WHERE nzo_id = ?1)",
+                params![new_id],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        if status.as_deref() != Some("Failed") || taken {
+            return Ok(false);
+        }
+        // Children reference `jobs(nzo_id)`; check the keys once every table has moved.
+        tx.execute_batch("PRAGMA defer_foreign_keys = ON")
+            .map_err(db_err)?;
+        for table in [
+            "jobs",
+            "job_files",
+            "job_segments",
+            "clean_restart_files",
+            "clean_restart_par2",
+            "pending_fetches",
+            "script_logs",
+            "rss_items",
+        ] {
+            tx.execute(
+                &format!("UPDATE {table} SET nzo_id = ?2 WHERE nzo_id = ?1"),
+                params![old_id, new_id],
+            )
+            .map_err(db_err)?;
+        }
+        tx.execute("DELETE FROM history WHERE nzo_id = ?1", params![old_id])
+            .map_err(db_err)?;
+        tx.commit().map_err(db_err)?;
+        Ok(true)
+    }
+
     pub fn next_queue_order(&self) -> Result<i64> {
         let conn = self.conn.lock();
         let max: Option<i64> = conn
@@ -682,7 +793,7 @@ impl StateStore {
 
         tx.execute(
             "UPDATE jobs SET bytes_total = ?2, status = 'Queued', paused = 0, fail_message = '',
-                             completed_at = NULL, retry_count = retry_count + 1
+                             completed_at = NULL, published = 0, retry_count = retry_count + 1
              WHERE nzo_id = ?1",
             params![nzo_id, total],
         )
@@ -721,7 +832,7 @@ impl StateStore {
 
         tx.execute(
             "UPDATE jobs SET status = 'Queued', paused = 0, fail_message = '',
-                             completed_at = NULL, retry_count = retry_count + 1
+                             completed_at = NULL, published = 0, retry_count = retry_count + 1
              WHERE nzo_id = ?1",
             params![nzo_id],
         )

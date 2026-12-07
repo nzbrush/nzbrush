@@ -589,6 +589,18 @@ impl StateStore {
             BEGIN
                 UPDATE state_meta SET value = value + 1 WHERE key = 'history_update';
             END;
+
+            -- Replayable request of a failed URL attempt, kept with its History row so Retry
+            -- can fetch the original (unredacted) URL again after the placeholder job is gone.
+            CREATE TABLE IF NOT EXISTS retry_sources (
+                nzo_id TEXT PRIMARY KEY,
+                raw_url TEXT NOT NULL,
+                opts_json TEXT NOT NULL
+            );
+            CREATE TRIGGER IF NOT EXISTS trg_retry_sources_history_del AFTER DELETE ON history
+            BEGIN
+                DELETE FROM retry_sources WHERE nzo_id = OLD.nzo_id;
+            END;
             "#,
         )
         .map_err(|e| NzbError::Database(e.to_string()))?;
@@ -733,5 +745,231 @@ mod tests {
         let (files2, snap2) = store.take_clean_restart_state(&job.nzo_id).unwrap();
         assert!(files2.is_empty());
         assert!(snap2.is_none());
+    }
+
+    /// Retry hands a failed job to a new attempt ID in one transaction: files, segment states,
+    /// script logs and the working directory move with it, the old History row goes, and a
+    /// stale `published` flag is cleared so restart repair cannot finalize the new attempt.
+    #[test]
+    fn rekey_failed_job_for_retry_moves_rows_and_clears_published() {
+        let dir = tempdir().unwrap();
+        let store = StateStore::open(dir.path().join("state.db")).unwrap();
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+ <file poster="p" date="1700000000" subject="&quot;a.bin&quot; yEnc (1/2)">
+  <groups><group>alt.test</group></groups>
+  <segments>
+   <segment bytes="100" number="1">a1@test.invalid</segment>
+   <segment bytes="100" number="2">a2@test.invalid</segment>
+  </segments>
+ </file>
+</nzb>"#;
+        let doc = crate::nzb::parse_nzb(xml.as_bytes(), false)
+            .unwrap()
+            .document;
+        let job = JobRecord {
+            nzo_id: "old_attempt".into(),
+            name: "RetryJob".into(),
+            source: JobSource {
+                kind: "upload".into(),
+                origin: String::new(),
+                original_filename: Some("a.nzb".into()),
+            },
+            category: "*".into(),
+            priority: Priority::Normal,
+            pp_level: PostProcessLevel::Delete,
+            script: String::new(),
+            password: None,
+            status: JobStatus::Failed,
+            paused: false,
+            fail_message: "Download failed".into(),
+            recovered_incomplete: false,
+            recovered_files: 0,
+            recovered_segments: 0,
+            warnings: Vec::new(),
+            content_hash: String::new(),
+            failure_url: None,
+            work_dir: dir.path().join("work"),
+            final_dir: None,
+            queue_order: 1,
+            created_at: 1_700_000_000,
+            completed_at: Some(1_700_000_100),
+            bytes_total: 200,
+            bytes_downloaded: 100,
+            post_date: None,
+            retry_count: 0,
+            pre_check_done: false,
+            duplicate_of: None,
+            published: true,
+            stage_log: Vec::new(),
+        };
+        store.insert_job(&job, &doc).unwrap();
+        store
+            .mark_segment_verified("old_attempt", 0, 1, 0, 100, 7)
+            .unwrap();
+        store
+            .insert_script_log(&ScriptLogRecord {
+                id: 0,
+                nzo_id: "old_attempt".into(),
+                script_name: "s.sh".into(),
+                stage: "post".into(),
+                exit_code: 1,
+                output: "boom".into(),
+                started_at: 1,
+                finished_at: 2,
+            })
+            .unwrap();
+        let hist = HistoryRecord {
+            nzo_id: "old_attempt".into(),
+            name: "RetryJob".into(),
+            nzb_name: "a.nzb".into(),
+            category: "*".into(),
+            pp: "D".into(),
+            script: String::new(),
+            status: "Failed".into(),
+            fail_message: "Download failed".into(),
+            bytes: 100,
+            storage: String::new(),
+            path: String::new(),
+            completed: 1_700_000_100,
+            download_time: 1,
+            postproc_time: 0,
+            archived: false,
+            stage_log: vec![],
+            retry_count: 0,
+            password: None,
+            failure_url: None,
+            content_hash: String::new(),
+        };
+        store.upsert_history(&hist).unwrap();
+        assert!(store.history_retry_available("old_attempt").unwrap());
+
+        // A new ID that is already in use, or a job that is not Failed, changes nothing.
+        assert!(!store
+            .rekey_failed_job_for_retry("old_attempt", "old_attempt")
+            .unwrap());
+        assert!(!store
+            .rekey_failed_job_for_retry("nope", "new_attempt")
+            .unwrap());
+
+        assert!(store
+            .rekey_failed_job_for_retry("old_attempt", "new_attempt")
+            .unwrap());
+        assert!(store.get_job("old_attempt").unwrap().is_none());
+        assert!(store.get_history_item("old_attempt").unwrap().is_none());
+        assert!(store.get_job_files("old_attempt").unwrap().is_empty());
+        let moved = store.get_job("new_attempt").unwrap().unwrap();
+        assert_eq!(moved.work_dir, job.work_dir);
+        assert_eq!(store.get_job_files("new_attempt").unwrap().len(), 1);
+        assert_eq!(store.get_script_logs("new_attempt").unwrap().len(), 1);
+        // A second rekey of the old attempt finds nothing to move.
+        assert!(!store
+            .rekey_failed_job_for_retry("old_attempt", "third_attempt")
+            .unwrap());
+
+        store
+            .reset_missing_segments_for_retry("new_attempt", None)
+            .unwrap();
+        let segs = store.get_file_segments("new_attempt", 0).unwrap();
+        assert_eq!(segs[0].state, SegmentState::Verified);
+        assert_eq!(segs[1].state, SegmentState::Pending);
+        let queued = store.get_job("new_attempt").unwrap().unwrap();
+        assert_eq!(queued.status, JobStatus::Queued);
+        assert!(!queued.published, "retry must clear a stale published flag");
+        assert_eq!(queued.retry_count, 1);
+
+        // Restart repair keeps the retried attempt queued instead of finalizing it.
+        let report = store.queue_repair(&dir.path().join("downloads")).unwrap();
+        assert!(report.finalized_published_ids.is_empty());
+        assert_eq!(
+            store.get_job("new_attempt").unwrap().unwrap().status,
+            JobStatus::Queued
+        );
+    }
+
+    /// A failed URL fetch keeps its replayable request with the History row; deleting the
+    /// row drops it.
+    #[test]
+    fn failed_fetch_placeholder_keeps_retry_source_until_history_delete() {
+        let dir = tempdir().unwrap();
+        let store = StateStore::open(dir.path().join("state.db")).unwrap();
+        let mut job = JobRecord {
+            nzo_id: "url_attempt".into(),
+            name: "Trying to fetch NZB from http://idx.invalid/get".into(),
+            source: JobSource {
+                kind: "url".into(),
+                origin: "http://idx.invalid/get".into(),
+                original_filename: None,
+            },
+            category: "*".into(),
+            priority: Priority::Normal,
+            pp_level: PostProcessLevel::Delete,
+            script: String::new(),
+            password: None,
+            status: JobStatus::Fetching,
+            paused: false,
+            fail_message: String::new(),
+            recovered_incomplete: false,
+            recovered_files: 0,
+            recovered_segments: 0,
+            warnings: Vec::new(),
+            content_hash: String::new(),
+            failure_url: None,
+            work_dir: dir.path().join("url_attempt"),
+            final_dir: None,
+            queue_order: 1,
+            created_at: 1_700_000_000,
+            completed_at: None,
+            bytes_total: 0,
+            bytes_downloaded: 0,
+            post_date: None,
+            retry_count: 0,
+            pre_check_done: false,
+            duplicate_of: None,
+            published: false,
+            stage_log: Vec::new(),
+        };
+        store
+            .insert_placeholder_job_with_fetch(&job, "http://idx.invalid/get?apikey=SECRET", "{}")
+            .unwrap();
+        assert!(store
+            .take_failed_fetch_placeholder("url_attempt")
+            .unwrap()
+            .is_some());
+        assert!(store.get_job("url_attempt").unwrap().is_none());
+        let src = store.retry_source("url_attempt").unwrap().unwrap();
+        assert_eq!(src.raw_url, "http://idx.invalid/get?apikey=SECRET");
+        assert!(store.history_retry_available("url_attempt").unwrap());
+
+        job.status = JobStatus::Failed;
+        let hist = HistoryRecord {
+            nzo_id: "url_attempt".into(),
+            name: job.name.clone(),
+            nzb_name: String::new(),
+            category: "*".into(),
+            pp: "D".into(),
+            script: String::new(),
+            status: "Failed".into(),
+            fail_message: "URL Fetching failed".into(),
+            bytes: 0,
+            storage: String::new(),
+            path: String::new(),
+            completed: 1_700_000_100,
+            download_time: 0,
+            postproc_time: 0,
+            archived: false,
+            stage_log: vec![],
+            retry_count: 0,
+            password: None,
+            failure_url: None,
+            content_hash: String::new(),
+        };
+        store.upsert_history(&hist).unwrap();
+        // Re-writing the row (INSERT OR REPLACE) keeps the source.
+        store.upsert_history(&hist).unwrap();
+        assert!(store.retry_source("url_attempt").unwrap().is_some());
+        assert!(store.delete_history_item("url_attempt").unwrap());
+        assert!(store.retry_source("url_attempt").unwrap().is_none());
+        assert!(!store.history_retry_available("url_attempt").unwrap());
     }
 }

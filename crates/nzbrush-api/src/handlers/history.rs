@@ -3,9 +3,10 @@ use crate::web_api;
 use axum::http::StatusCode;
 use nzbrush_core::config::{redact_url_secrets, redact_urls_in_text};
 use nzbrush_core::state::{HistoryRecord, HistoryTotals, StageLogEntry};
-use nzbrush_engine::engine::{ActiveHistoryRow, DeleteItemReport, NzbEngine};
+use nzbrush_engine::engine::{ActiveHistoryRow, DeleteItemReport, NzbEngine, RetryOutcome};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 pub(super) fn handle_warnings(engine: &NzbEngine, params: &HashMap<String, String>) -> (StatusCode, Value) {
     if params
@@ -398,26 +399,40 @@ fn history_to_slot(engine: &NzbEngine, h: &HistoryRecord) -> Value {
         "duplicate_key": Value::Null,
         "archive": h.archived,
         "loaded": false,
-        "retry": h.retry_count > 0,
+        "retry": h.status == "Failed" && engine.history_retry_available(&h.nzo_id),
         "stage_log": safe_stage_log,
     })
 }
 
-pub(super) fn handle_retry(
-    engine: &NzbEngine,
+/// `retry`: answers `{"status": true, "nzo_id": NEW}` with the attempt to follow, or
+/// `{"status": false, "error": ...}` when there is nothing to retry. A failed row with no
+/// job data or replayable request left can still be retried by uploading its NZB.
+pub(super) async fn handle_retry(
+    engine: &Arc<NzbEngine>,
     params: &HashMap<String, String>,
     uploaded: Option<(String, Vec<u8>)>,
 ) -> (StatusCode, Value) {
     let Some(nzo_id) = params.get("value").filter(|s| !s.is_empty()) else {
         return (
-            StatusCode::BAD_REQUEST,
-            json!({ "status": false, "error": "Missing 'value' nzo_id" }),
+            StatusCode::OK,
+            json!({ "status": false, "error": "item does not exist" }),
         );
     };
     let password = params.get("password").cloned().filter(|s| !s.is_empty());
     let nzb_bytes = uploaded.as_ref().map(|(_, b)| b.as_slice());
-    match engine.retry_job(nzo_id, nzb_bytes, password) {
-        Ok(ok) => (StatusCode::OK, json!({ "status": ok })),
+    let mut outcome = engine.retry_job(nzo_id, nzb_bytes, password.clone());
+    if let (Ok(RetryOutcome::Refused(_)), Some((name, bytes))) = (&outcome, &uploaded) {
+        if !engine.history_retry_available(nzo_id) {
+            outcome = engine
+                .retry_with_replacement_nzb(nzo_id, name, bytes, password)
+                .await;
+        }
+    }
+    match outcome {
+        Ok(RetryOutcome::Started(id)) => (StatusCode::OK, json!({ "status": true, "nzo_id": id })),
+        Ok(RetryOutcome::Refused(reason)) => {
+            (StatusCode::OK, json!({ "status": false, "error": reason }))
+        }
         Err(e) => (
             StatusCode::BAD_REQUEST,
             json!({ "status": false, "error": e.to_string() }),

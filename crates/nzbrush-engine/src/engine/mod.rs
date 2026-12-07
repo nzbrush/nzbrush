@@ -109,6 +109,25 @@ pub struct ActiveHistoryRow {
     pub running: bool,
 }
 
+/// Result of a Retry request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RetryOutcome {
+    /// The attempt to follow from now on: a new ID for a failed attempt, or the same ID
+    /// for a queued job resumed in place.
+    Started(String),
+    /// Nothing was retried, with the reason.
+    Refused(String),
+}
+
+impl RetryOutcome {
+    pub fn started(&self) -> Option<&str> {
+        match self {
+            Self::Started(id) => Some(id),
+            Self::Refused(_) => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeleteItemReport {
     pub nzo_id: String,
@@ -330,6 +349,9 @@ pub struct NzbEngine {
     complete_dir_bench: Mutex<Option<DirBenchmarkResult>>,
     /// Maps nzo_id -> indexer header password (not persisted in plain logs)
     indexer_passwords: Mutex<HashMap<String, String>>,
+    /// Serializes Retry so one failed attempt yields at most one new attempt; holds the
+    /// IDs whose retry is still awaiting an asynchronous add.
+    retry_gate: Mutex<HashSet<String>>,
     /// Tracks whether queue was previously non-empty to fire end-of-queue script/notification exactly once
     queue_was_active: AtomicBool,
     completed_since_idle: AtomicUsize,

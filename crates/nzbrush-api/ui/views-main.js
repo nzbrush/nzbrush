@@ -1171,7 +1171,7 @@
                 <td data-label="Actions">
                   <div class="action-group">
                     <button type="button" class="secondary sm" data-h-act="toggle" data-id="${esc(item.nzo_id)}" aria-expanded="${expanded ? "true" : "false"}">${expanded ? "Hide" : "Details"}</button>
-                    ${isFailed ? `<button type="button" class="ok sm" data-h-act="retry" data-id="${esc(item.nzo_id)}">Retry</button>` : ""}
+                    ${isFailed && item.retry ? `<button type="button" class="ok sm" data-h-act="retry" data-id="${esc(item.nzo_id)}">Retry</button>` : ""}
                     ${isFailed ? `<button type="button" class="secondary sm" data-h-act="retry-opts" data-id="${esc(item.nzo_id)}">Retry + PW/NZB</button>` : ""}
                     ${
                       isActive
@@ -1259,7 +1259,7 @@
               document.getElementById("retry-err").textContent = res.error || "Retry failed";
               return true;
             }
-            APP.showToast(`Re-queued "${item.name}" for retry.`, "ok");
+            APP.showToast(`Retrying "${item.name}" as ${(res.data && res.data.nzo_id) || item.nzo_id}.`, "ok");
             await APP.refreshActiveView(true);
           },
         },
@@ -1822,7 +1822,7 @@
     document.getElementById("btn-h-retry-all").addEventListener("click", async () => {
       const r = await APP.apiRequest("retry_all", {}, { method: "POST" });
       if (!r.ok) APP.showToast(r.error, "danger", true);
-      else APP.showToast(`Re-queued ${(r.data.nzo_ids || []).length} failed job(s).`, "ok");
+      else APP.showToast(`Re-queued ${(Array.isArray(r.data.status) ? r.data.status : []).length} failed job(s).`, "ok");
       await APP.refreshActiveView(true);
     });
     document.getElementById("btn-h-purge-page").addEventListener("click", (ev) => {
@@ -1948,7 +1948,7 @@
       } else if (act === "retry") {
         const r = await APP.apiRequest("retry", { value: id }, { method: "POST" });
         if (!r.ok) APP.showToast(r.error, "danger", true);
-        else APP.showToast(`Re-queued "${item ? item.name : id}"`, "ok");
+        else APP.showToast(`Retrying "${item ? item.name : id}" as ${(r.data && r.data.nzo_id) || id}`, "ok");
         await APP.refreshActiveView(true);
       } else if (act === "retry-opts" && item) {
         openRetryWithOptsModal(item, btn);
