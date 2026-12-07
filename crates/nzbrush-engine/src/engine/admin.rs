@@ -983,7 +983,7 @@ impl NzbEngine {
         cfg.notifications = vec![test_ch];
         let before = self.notifier.records().len();
         self.notifier
-            .dispatch(
+            .deliver(
                 &cfg,
                 NotifyEvent::Other,
                 "NZBrush Test Notification",

@@ -13,6 +13,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
 use tokio::net::TcpStream;
+use tokio::sync::broadcast;
 use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
 use url::Url;
@@ -31,16 +32,46 @@ pub struct NotificationDeliveryRecord {
     pub timestamp: i64,
 }
 
+/// One dispatched notification, as published to in-process subscribers (see
+/// [`Notifier::subscribe`]) before channel filtering.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Notice {
+    pub event: NotifyEvent,
+    pub title: String,
+    pub message: String,
+    pub category: Option<String>,
+    pub nzo_id: Option<String>,
+    pub timestamp: i64,
+}
+
+/// Notices a slow subscriber may fall behind by before it misses the oldest ones.
+const NOTICE_BACKLOG: usize = 256;
+
 /// Multi-channel notification dispatcher with per-channel event/category filtering
 /// and fault isolation.
-#[derive(Default)]
 pub struct Notifier {
     deliveries: Mutex<Vec<NotificationDeliveryRecord>>,
+    notices: broadcast::Sender<Notice>,
+}
+
+impl Default for Notifier {
+    fn default() -> Self {
+        Self {
+            deliveries: Mutex::new(Vec::new()),
+            notices: broadcast::channel(NOTICE_BACKLOG).0,
+        }
+    }
 }
 
 impl Notifier {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Receive every notification the engine dispatches from now on, whatever the
+    /// configured channels. An embedding host uses it for desktop notifications.
+    pub fn subscribe(&self) -> broadcast::Receiver<Notice> {
+        self.notices.subscribe()
     }
 
     pub fn records(&self) -> Vec<NotificationDeliveryRecord> {
@@ -51,9 +82,33 @@ impl Notifier {
         self.deliveries.lock().clear();
     }
 
-    /// Dispatch an event to all matching channels independently (failure on one channel
-    /// NEVER prevents delivery on other channels).
+    /// Publish an event to subscribers and dispatch it to all matching channels
+    /// independently (failure on one channel NEVER prevents delivery on other channels).
     pub async fn dispatch(
+        &self,
+        cfg: &Config,
+        event: NotifyEvent,
+        title: &str,
+        message: &str,
+        category: Option<&str>,
+        nzo_id: Option<&str>,
+    ) -> Vec<NotificationDeliveryRecord> {
+        // A send error only means nobody is subscribed.
+        let _ = self.notices.send(Notice {
+            event,
+            title: title.to_string(),
+            message: message.to_string(),
+            category: category.map(String::from),
+            nzo_id: nzo_id.map(String::from),
+            timestamp: Timestamp::now().as_second(),
+        });
+        self.deliver(cfg, event, title, message, category, nzo_id)
+            .await
+    }
+
+    /// Deliver an event to the matching channels of `cfg` without publishing it to
+    /// subscribers (used for channel tests).
+    pub(crate) async fn deliver(
         &self,
         cfg: &Config,
         event: NotifyEvent,
@@ -966,6 +1021,39 @@ fn format_rfc5322_utc(ts: Timestamp) -> String {
 mod tests {
     use super::*;
     use tokio::net::TcpListener;
+
+    /// Subscribers get every dispatched notification, even with no channel configured;
+    /// channel tests (`deliver`) are not published.
+    #[tokio::test]
+    async fn subscribers_receive_dispatched_notices_without_channels() {
+        let notifier = Notifier::new();
+        let mut rx = notifier.subscribe();
+        let cfg = Config::with_base_dir(std::env::temp_dir().join("nzbrush-notice-test"));
+        assert!(cfg.notifications.is_empty());
+
+        let delivered = notifier
+            .dispatch(
+                &cfg,
+                NotifyEvent::Complete,
+                "Job done",
+                "Downloaded 1 file",
+                Some("tv"),
+                Some("NZB_1"),
+            )
+            .await;
+        assert!(delivered.is_empty());
+        let notice = rx.try_recv().unwrap();
+        assert_eq!(notice.event, NotifyEvent::Complete);
+        assert_eq!(notice.title, "Job done");
+        assert_eq!(notice.message, "Downloaded 1 file");
+        assert_eq!(notice.category.as_deref(), Some("tv"));
+        assert_eq!(notice.nzo_id.as_deref(), Some("NZB_1"));
+
+        notifier
+            .deliver(&cfg, NotifyEvent::Other, "Test", "Test", None, None)
+            .await;
+        assert!(rx.try_recv().is_err());
+    }
 
     #[test]
     fn rfc5322_utc_date_formatting() {

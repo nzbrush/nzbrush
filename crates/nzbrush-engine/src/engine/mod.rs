@@ -13,7 +13,7 @@ use checkpoint::CleanFileResumeState;
 use crate::fault::FaultInjector;
 use crate::http_client::{explain_http_proxy_route, fetch_nzb_url};
 use crate::indexer::{search_indexers, test_indexer, IndexerSearchResponse};
-use crate::notify::{NotificationDeliveryRecord, Notifier};
+use crate::notify::{Notice, NotificationDeliveryRecord, Notifier};
 use crate::postproc::{
     run_post_processing, sanitize_error_paths_for_config, Par2VolumeFetcher, PostProcResult,
 };
@@ -705,6 +705,11 @@ impl NzbEngine {
 
     pub fn notification_records(&self) -> Vec<NotificationDeliveryRecord> {
         self.notifier.records()
+    }
+
+    /// Receive every notification the engine dispatches from now on (see [`Notifier::subscribe`]).
+    pub fn subscribe_notices(&self) -> tokio::sync::broadcast::Receiver<Notice> {
+        self.notifier.subscribe()
     }
 
     pub fn record_log(&self, level: u8, component: &str, message: &str) {
