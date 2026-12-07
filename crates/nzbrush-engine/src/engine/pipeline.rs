@@ -375,6 +375,28 @@ impl NzbEngine {
             nzo_id: job.nzo_id.clone(),
         };
 
+        struct PostProcCancelGuard<'a> {
+            map: &'a Mutex<HashMap<String, PostProcCancel>>,
+            nzo_id: String,
+        }
+        impl Drop for PostProcCancelGuard<'_> {
+            fn drop(&mut self) {
+                self.map.lock().remove(&self.nzo_id);
+            }
+        }
+        let pp_cancel = PostProcCancel::default();
+        self.postproc_cancel
+            .lock()
+            .insert(job.nzo_id.clone(), pp_cancel.clone());
+        let _pp_cancel_guard = PostProcCancelGuard {
+            map: &self.postproc_cancel,
+            nzo_id: job.nzo_id.clone(),
+        };
+        // `request_shutdown` raises the flags it finds registered; cover one made just before.
+        if self.is_shutdown_requested() {
+            pp_cancel.stop.store(true, Ordering::SeqCst);
+        }
+
         let pp_start = Instant::now();
         let cfg = self.config_snapshot();
         self.notifier
@@ -396,7 +418,7 @@ impl NzbEngine {
             store: Arc::clone(&self.store),
             pool: Arc::clone(&self.pool),
             limiter: Arc::clone(&self.limiter),
-            shutdown_requested: Arc::clone(&self.shutdown_requested),
+            shutdown_requested: Arc::clone(&pp_cancel.stop),
             nzo_id: job.nzo_id.clone(),
             work_dir: job.work_dir.clone(),
             post_date: job.post_date,
@@ -413,25 +435,90 @@ impl NzbEngine {
                     .find_map(|f| f.groups.into_iter().find(|g| !g.trim().is_empty()))
             })
             .unwrap_or_default();
-        let pp_outcome = run_post_processing(
-            &pp_cfg,
-            &self.store,
-            &mut job,
-            &primary_group,
-            download_time,
-            download_duration_ms,
-            bytes_tried,
-            streaming_par2.clone(),
-            direct_unpack_report,
-            idx_pw.as_deref(),
-            &fetcher,
-            &self.faults,
-            Arc::clone(&self.shutdown_requested),
-        )
-        .await;
+        let job_id = job.nzo_id.clone();
+        let pp_outcome = {
+            let pp = run_post_processing(
+                &pp_cfg,
+                &self.store,
+                &mut job,
+                &primary_group,
+                download_time,
+                download_duration_ms,
+                bytes_tried,
+                streaming_par2.clone(),
+                direct_unpack_report,
+                idx_pw.as_deref(),
+                &fetcher,
+                &self.faults,
+                Arc::clone(&pp_cancel.stop),
+            );
+            tokio::pin!(pp);
+            // The stages poll `stop` themselves; the post-processing script does not, so a
+            // `cancel_pp` that arrives while it runs drops the future, which kills the script.
+            let mut tick = tokio::time::interval(Duration::from_millis(100));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    res = &mut pp => break res,
+                    _ = tick.tick() => {
+                        if pp_cancel.user.load(Ordering::SeqCst)
+                            && matches!(
+                                self.store.get_job(&job_id),
+                                Ok(Some(ref j)) if j.status == JobStatus::RunningScript
+                            )
+                        {
+                            break Err(NzbError::Cancelled);
+                        }
+                    }
+                }
+            }
+        };
         let par2_warnings = std::mem::take(&mut *fetcher.provider_warnings.lock());
         if !par2_warnings.is_empty() {
             self.record_provider_warnings(&par2_warnings);
+        }
+        let finished = matches!(
+            pp_outcome,
+            Ok(PostProcResult::Completed { .. } | PostProcResult::CompletedPartial { .. })
+        );
+        if !finished && pp_cancel.user.load(Ordering::SeqCst) && !self.is_shutdown_requested() {
+            // `cancel_pp`: whatever stage stopped (or failed because it was stopped), the
+            // attempt ends here. A pending provider pause no longer applies.
+            fetcher.paused_outcome.lock().take();
+            let (mut stages, script_log) = match pp_outcome {
+                Ok(PostProcResult::Failed {
+                    stages, script_log, ..
+                }) => (stages, script_log),
+                Ok(PostProcResult::Paused { stages, .. }) => (stages, None),
+                _ => (Vec::new(), None),
+            };
+            if let Some(ref sl) = script_log {
+                let _ = self.store.insert_script_log(sl);
+            }
+            // Publishing may have committed inside the dropped future.
+            if let Ok(Some(stored)) = self.store.get_job(&job_id) {
+                if stored.published {
+                    job.published = true;
+                    job.final_dir = stored.final_dir;
+                }
+            }
+            stages.push(StageLogEntry {
+                name: "Abort".into(),
+                actions: vec!["Post-processing was aborted by the user".into()],
+            });
+            job.stage_log.extend(stages);
+            job.paused = false;
+            let pp_time = pp_start.elapsed().as_secs();
+            self.finalize_failed_job(
+                &mut job,
+                "Post-processing was aborted".into(),
+                download_time,
+                pp_time,
+            )
+            .await?;
+            drop(_guard);
+            self.check_idle_and_end_of_queue().await?;
+            return Ok(true);
         }
         match pp_outcome {
             Ok(PostProcResult::Completed {

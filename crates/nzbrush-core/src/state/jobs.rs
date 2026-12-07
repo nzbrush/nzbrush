@@ -230,12 +230,15 @@ impl StateStore {
         .map_err(db_err)
     }
 
-    /// Whether a failed History row has the inputs a Retry needs: a retained failed job
-    /// (its NZB, segment states and working directory) or a replayable URL request.
+    /// Whether a failed History row has the inputs a Retry needs: a retained, unpublished
+    /// failed job (its NZB, segment states and working directory) or a replayable URL
+    /// request. Publishing moves the output away and removes the working directory, so a
+    /// published attempt has nothing left to continue from.
     pub fn history_retry_available(&self, nzo_id: &str) -> Result<bool> {
         let conn = self.conn.lock();
         conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM jobs WHERE nzo_id = ?1 AND status = 'Failed')
+            "SELECT EXISTS (SELECT 1 FROM jobs
+                            WHERE nzo_id = ?1 AND status = 'Failed' AND published = 0)
                  OR EXISTS (SELECT 1 FROM retry_sources WHERE nzo_id = ?1)",
             params![nzo_id],
             |r| r.get(0),
@@ -247,13 +250,13 @@ impl StateStore {
     /// job and every row keyed by it (files, segments, restart snapshots, script logs, RSS
     /// links) move to `new_id` and the old History row is removed; the working directory and
     /// verified segments stay where they are. Returns `false` (and changes nothing) unless
-    /// `old_id` is a `Failed` job and `new_id` is unused.
+    /// `old_id` is an unpublished `Failed` job and `new_id` is unused.
     pub fn rekey_failed_job_for_retry(&self, old_id: &str, new_id: &str) -> Result<bool> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction().map_err(db_err)?;
         let status: Option<String> = tx
             .query_row(
-                "SELECT status FROM jobs WHERE nzo_id = ?1",
+                "SELECT status FROM jobs WHERE nzo_id = ?1 AND published = 0",
                 params![old_id],
                 |r| r.get(0),
             )

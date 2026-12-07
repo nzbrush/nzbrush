@@ -745,6 +745,9 @@ impl NzbEngine {
     /// flush their in-memory article cache to disk, commit pending SQLite updates, and exit cleanly.
     pub fn request_shutdown(&self) {
         self.shutdown_requested.store(true, Ordering::SeqCst);
+        for c in self.postproc_cancel.lock().values() {
+            c.stop.store(true, Ordering::SeqCst);
+        }
         self.stop_all_active_streams();
         self.persist_in_memory_clean_caches();
         self.shutdown_notify.notify_waiters();
@@ -901,6 +904,7 @@ impl NzbEngine {
             local_unpack_ids: Mutex::new(HashSet::new()),
             direct_unpack_progress: Mutex::new(HashMap::new()),
             active_postproc_ids: Mutex::new(HashSet::new()),
+            postproc_cancel: Mutex::new(HashMap::new()),
             global_paused: AtomicBool::new(false),
             pp_paused: AtomicBool::new(false),
             quota_paused: AtomicBool::new(false),

@@ -796,3 +796,277 @@ async fn direct_unpack_progress_is_reported_while_downloading() {
     );
     srv.shutdown();
 }
+
+fn write_exec_script(dir: &std::path::Path, name: &str, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(dir).unwrap();
+    let p = dir.join(name);
+    std::fs::write(&p, body).unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+async fn wait_for(what: &str, mut cond: impl FnMut() -> bool) {
+    for _ in 0..1000 {
+        if cond() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+/// `cancel_pp` on a running script kills it and ends the attempt as Failed with
+/// "Post-processing was aborted"; the published output stays and the row cannot be
+/// retried from the server (its working directory is gone).
+#[tokio::test]
+async fn cancel_pp_kills_a_running_script_and_keeps_published_files() {
+    let dir = tempdir().unwrap();
+    let payload: Vec<u8> = (0..6000usize).map(|i| (i * 7 % 251) as u8).collect();
+    let (nzb_xml, articles) = build_nzb_for_files(
+        "cancel-script",
+        &[("data.bin", payload.as_slice())],
+        2048,
+        NzbMeta::default(),
+        "alt.binaries.test",
+        1_700_000_000,
+    );
+    let st = Arc::new(MockNntpState::default());
+    st.insert_articles(articles);
+    let srv = MockNntpServer::start_plain(st).await;
+
+    let base = dir.path().join("cancel_script");
+    let script_dir = base.join("scripts");
+    let mark = dir.path().join("mark");
+    write_exec_script(
+        &script_dir,
+        "slow.sh",
+        &format!(
+            "#!/bin/sh\ntouch \"{m}.start\"\nsleep 30\ntouch \"{m}.end\"\n",
+            m = mark.display()
+        ),
+    );
+    let mut cfg = Config::with_base_dir(&base);
+    cfg.script_dir = Some(script_dir);
+    cfg.default_pp = PostProcessLevel::Delete;
+    cfg.servers.push(srv_cfg(srv.addr));
+    let engine = NzbEngine::new(cfg).unwrap();
+    let nzo_id = engine
+        .add_nzb_bytes(
+            "cancel-script.nzb",
+            nzb_xml.as_bytes(),
+            AddJobOptions {
+                script: Some("slow.sh".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .nzo_ids[0]
+        .clone();
+    assert!(
+        !engine.cancel_postproc(&nzo_id),
+        "a queued download is not PP"
+    );
+
+    let runner = {
+        let engine = engine.clone();
+        tokio::spawn(async move { engine.run_until_idle().await.unwrap() })
+    };
+    let start = mark.with_extension("start");
+    wait_for("script start", || start.exists()).await;
+    assert_eq!(
+        engine.get_job(&nzo_id).unwrap().unwrap().status,
+        JobStatus::RunningScript
+    );
+    let t0 = std::time::Instant::now();
+    assert!(engine.cancel_postproc(&nzo_id));
+    tokio::time::timeout(Duration::from_secs(10), runner)
+        .await
+        .expect("PP worker stops promptly")
+        .unwrap();
+    assert!(t0.elapsed() < Duration::from_secs(10));
+
+    let hist = engine.get_history_item(&nzo_id).unwrap().unwrap();
+    assert_eq!(hist.status, "Failed");
+    assert_eq!(hist.fail_message, "Post-processing was aborted");
+    let out = base.join("complete/cancel-script/data.bin");
+    assert_eq!(std::fs::read(&out).unwrap(), payload, "published file kept");
+    let job = engine.get_job(&nzo_id).unwrap().unwrap();
+    assert!(job.published);
+    assert_eq!(job.status, JobStatus::Failed);
+    assert!(!engine.history_retry_available(&nzo_id));
+    let slog = serde_json::to_string(&hist.stage_log).unwrap();
+    assert!(slog.contains("aborted by the user"), "Stage log: {slog}");
+    assert!(!engine.cancel_postproc(&nzo_id), "a final job is not PP");
+    assert!(!mark.with_extension("end").exists(), "script was killed");
+    srv.shutdown();
+}
+
+/// `cancel_pp` before publishing (here while a PAR2 volume is being fetched) leaves the
+/// working directory in place, so the Failed row can still be retried.
+#[tokio::test]
+async fn cancel_pp_during_par2_fetch_fails_the_attempt_and_keeps_it_retryable() {
+    let dir = tempdir().unwrap();
+    let src_dir = tempdir().unwrap();
+    let data: Vec<u8> = (0..3072).map(|i| ((i * 13 + 7) % 256) as u8).collect();
+    let src = src_dir.path().join("alpha.bin");
+    std::fs::write(&src, &data).unwrap();
+    let par2 = create_par2_set(
+        std::slice::from_ref(&src),
+        src_dir.path(),
+        "alpha",
+        512,
+        &[(0, 2), (2, 2)],
+    )
+    .unwrap();
+    let mut entries: Vec<(String, Vec<u8>)> = vec![("alpha.bin".into(), data.clone())];
+    for p in &par2 {
+        entries.push((
+            p.file_name().unwrap().to_string_lossy().into_owned(),
+            std::fs::read(p).unwrap(),
+        ));
+    }
+    let refs: Vec<(&str, &[u8])> = entries
+        .iter()
+        .map(|(n, b)| (n.as_str(), b.as_slice()))
+        .collect();
+    let (nzb_xml, articles) = build_nzb_for_files(
+        "cancel-par2",
+        &refs,
+        512,
+        NzbMeta::default(),
+        "alt.binaries.test",
+        1_700_000_000,
+    );
+    let doc = nzbrush_core::nzb::parse_nzb(nzb_xml.as_bytes(), false)
+        .unwrap()
+        .document;
+    let alpha = doc
+        .files
+        .iter()
+        .find(|f| f.filename == "alpha.bin")
+        .unwrap();
+    let missing = alpha.segments[1].message_id.clone();
+    let st = Arc::new(MockNntpState::default());
+    st.insert_articles(articles.clone());
+    st.articles.lock().remove(&missing);
+    // Hold every recovery volume article.
+    let gate = Arc::new(Notify::new());
+    let mut vol_ids = Vec::new();
+    for f in doc.files.iter().filter(|f| f.filename.contains(".vol")) {
+        for seg in &f.segments {
+            st.push_script(
+                &seg.message_id,
+                ScriptedResponse::BarrierThen {
+                    barrier: gate.clone(),
+                    inner: Box::new(ScriptedResponse::Body(articles[&seg.message_id].clone())),
+                },
+            );
+            vol_ids.push(seg.message_id.clone());
+        }
+    }
+    let srv = MockNntpServer::start_plain(st.clone()).await;
+
+    let base = dir.path().join("cancel_par2");
+    let mut cfg = Config::with_base_dir(&base);
+    cfg.default_pp = PostProcessLevel::Repair;
+    cfg.servers.push(srv_cfg(srv.addr));
+    let engine = NzbEngine::new(cfg).unwrap();
+    let nzo_id = engine
+        .add_nzb_bytes(
+            "cancel-par2.nzb",
+            nzb_xml.as_bytes(),
+            AddJobOptions::default(),
+        )
+        .await
+        .unwrap()
+        .nzo_ids[0]
+        .clone();
+    let runner = {
+        let engine = engine.clone();
+        tokio::spawn(async move { engine.run_until_idle().await.unwrap() })
+    };
+    wait_for("a recovery volume request", || {
+        vol_ids.iter().any(|id| st.requests_for(id) > 0)
+    })
+    .await;
+    assert!(engine
+        .get_job(&nzo_id)
+        .unwrap()
+        .unwrap()
+        .status
+        .is_postproc());
+    assert!(engine.cancel_postproc(&nzo_id));
+    for _ in 0..vol_ids.len() * 2 {
+        gate.notify_one();
+    }
+    tokio::time::timeout(Duration::from_secs(20), runner)
+        .await
+        .expect("PP worker stops")
+        .unwrap();
+
+    let hist = engine.get_history_item(&nzo_id).unwrap().unwrap();
+    assert_eq!(hist.status, "Failed");
+    assert_eq!(hist.fail_message, "Post-processing was aborted");
+    let job = engine.get_job(&nzo_id).unwrap().unwrap();
+    assert!(!job.published);
+    assert!(
+        job.work_dir.exists(),
+        "unpublished attempt keeps its working directory"
+    );
+    assert!(!base.join("complete/cancel-par2").exists());
+    assert!(engine.history_retry_available(&nzo_id));
+    srv.shutdown();
+}
+
+/// With `script_can_fail` off a failing script does not decide the result: the job
+/// completes and the script log keeps the exit code.
+#[tokio::test]
+async fn failing_script_without_script_can_fail_completes_and_keeps_exit_code() {
+    let dir = tempdir().unwrap();
+    let payload: Vec<u8> = (0..3000usize).map(|i| (i * 11 % 241) as u8).collect();
+    let (nzb_xml, articles) = build_nzb_for_files(
+        "script-exit",
+        &[("data.bin", payload.as_slice())],
+        2048,
+        NzbMeta::default(),
+        "alt.binaries.test",
+        1_700_000_000,
+    );
+    let st = Arc::new(MockNntpState::default());
+    st.insert_articles(articles);
+    let srv = MockNntpServer::start_plain(st).await;
+    let base = dir.path().join("script_exit");
+    let script_dir = base.join("scripts");
+    write_exec_script(&script_dir, "fail.sh", "#!/bin/sh\necho failing\nexit 3\n");
+    let mut cfg = Config::with_base_dir(&base);
+    cfg.script_dir = Some(script_dir);
+    cfg.script_can_fail = false;
+    cfg.default_pp = PostProcessLevel::Delete;
+    cfg.servers.push(srv_cfg(srv.addr));
+    let engine = NzbEngine::new(cfg).unwrap();
+    let nzo_id = engine
+        .add_nzb_bytes(
+            "script-exit.nzb",
+            nzb_xml.as_bytes(),
+            AddJobOptions {
+                script: Some("fail.sh".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .nzo_ids[0]
+        .clone();
+    engine.run_until_idle().await.unwrap();
+
+    let hist = engine.get_history_item(&nzo_id).unwrap().unwrap();
+    assert_eq!(hist.status, "Completed");
+    let logs = engine.get_script_logs(&nzo_id).unwrap();
+    assert_eq!(logs.len(), 1);
+    assert_eq!(logs[0].exit_code, 3);
+    assert!(logs[0].output.contains("failing"));
+    let slog = serde_json::to_string(&hist.stage_log).unwrap();
+    assert!(slog.contains("exited with code 3"), "Stage log: {slog}");
+    srv.shutdown();
+}

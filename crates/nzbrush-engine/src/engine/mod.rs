@@ -323,6 +323,8 @@ pub struct NzbEngine {
     /// volume count when the NZB names a single RAR set.
     direct_unpack_progress: Mutex<HashMap<String, DirectUnpackProgress>>,
     active_postproc_ids: Mutex<HashSet<String>>,
+    /// Stop flags of running post-processing workers (see [`PostProcCancel`]).
+    postproc_cancel: Mutex<HashMap<String, PostProcCancel>>,
 
     global_paused: AtomicBool,
     pp_paused: AtomicBool,
@@ -407,6 +409,24 @@ impl NzbEngine {
         let (counter, total) = guard.get(nzo_id)?;
         let done = counter.load(Ordering::Relaxed);
         format_direct_unpack_progress(done, *total)
+    }
+
+    /// SAB `cancel_pp`: abort the running post-processing of `nzo_id`. The worker stops at
+    /// its next checkpoint (a running script is killed) and records the job as Failed with
+    /// "Post-processing was aborted"; files already published stay in place. Returns whether
+    /// `nzo_id` is a post-processing job. A job still waiting for a PP slot is reported but
+    /// left alone, as in SABnzbd.
+    pub fn cancel_postproc(&self, nzo_id: &str) -> bool {
+        let is_pp = matches!(
+            self.store.get_job(nzo_id),
+            Ok(Some(ref job)) if job.status.is_postproc()
+        );
+        if let Some(c) = self.postproc_cancel.lock().get(nzo_id) {
+            c.user.store(true, Ordering::SeqCst);
+            c.stop.store(true, Ordering::SeqCst);
+            return true;
+        }
+        is_pp
     }
 
     /// IDs a post-processing worker currently owns. A job in `Verifying` that is not in
@@ -875,6 +895,15 @@ fn redact_urls_in_text(text: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// Stop flags of one running post-processing worker. `stop` is what the PP stages and PAR2
+/// fetches poll; shutdown and `cancel_pp` both raise it. `user` is set only by `cancel_pp`,
+/// which turns the stop into a Failed result instead of a resumable interruption.
+#[derive(Clone, Default)]
+struct PostProcCancel {
+    stop: Arc<AtomicBool>,
+    user: Arc<AtomicBool>,
 }
 
 /// Consumed-volume counter of a live Direct Unpack session and its set's volume count.

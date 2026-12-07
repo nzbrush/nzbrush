@@ -748,8 +748,9 @@ mod tests {
     }
 
     /// Retry hands a failed job to a new attempt ID in one transaction: files, segment states,
-    /// script logs and the working directory move with it, the old History row goes, and a
-    /// stale `published` flag is cleared so restart repair cannot finalize the new attempt.
+    /// script logs and the working directory move with it, and the old History row goes. A
+    /// published attempt has nothing left to retry from, and a retried attempt never carries
+    /// `published`, so restart repair cannot finalize it.
     #[test]
     fn rekey_failed_job_for_retry_moves_rows_and_clears_published() {
         let dir = tempdir().unwrap();
@@ -842,6 +843,13 @@ mod tests {
             content_hash: String::new(),
         };
         store.upsert_history(&hist).unwrap();
+        assert!(!store.history_retry_available("old_attempt").unwrap());
+        assert!(!store
+            .rekey_failed_job_for_retry("old_attempt", "new_attempt")
+            .unwrap());
+        let mut unpublished = store.get_job("old_attempt").unwrap().unwrap();
+        unpublished.published = false;
+        store.update_job(&unpublished).unwrap();
         assert!(store.history_retry_available("old_attempt").unwrap());
 
         // A new ID that is already in use, or a job that is not Failed, changes nothing.
@@ -875,7 +883,7 @@ mod tests {
         assert_eq!(segs[1].state, SegmentState::Pending);
         let queued = store.get_job("new_attempt").unwrap().unwrap();
         assert_eq!(queued.status, JobStatus::Queued);
-        assert!(!queued.published, "retry must clear a stale published flag");
+        assert!(!queued.published);
         assert_eq!(queued.retry_count, 1);
 
         // Restart repair keeps the retried attempt queued instead of finalizing it.

@@ -1172,6 +1172,7 @@
                 <td data-label="Actions">
                   <div class="action-group">
                     <button type="button" class="secondary sm" data-h-act="toggle" data-id="${esc(item.nzo_id)}" aria-expanded="${expanded ? "true" : "false"}">${expanded ? "Hide" : "Details"}</button>
+                    ${isActive && item.loaded ? `<button type="button" class="danger sm" data-h-act="cancel-pp" data-id="${esc(item.nzo_id)}" title="${esc(I18N.t("abortPostProcTitle"))}">${esc(I18N.t("abortPostProc"))}</button>` : ""}
                     ${isFailed && item.retry ? `<button type="button" class="ok sm" data-h-act="retry" data-id="${esc(item.nzo_id)}">Retry</button>` : ""}
                     ${isFailed ? `<button type="button" class="secondary sm" data-h-act="retry-opts" data-id="${esc(item.nzo_id)}">Retry + PW/NZB</button>` : ""}
                     ${
@@ -1950,6 +1951,11 @@
         const r = await APP.apiRequest("retry", { value: id }, { method: "POST" });
         if (!r.ok) APP.showToast(r.error, "danger", true);
         else APP.showToast(`Retrying "${item ? item.name : id}" as ${(r.data && r.data.nzo_id) || id}`, "ok");
+        await APP.refreshActiveView(true);
+      } else if (act === "cancel-pp") {
+        const r = await APP.apiRequest("cancel_pp", { value: id }, { method: "POST" });
+        if (!r.ok) APP.showToast(r.error, "danger", true);
+        else APP.showToast(I18N.t("abortPostProcSent"), "ok");
         await APP.refreshActiveView(true);
       } else if (act === "retry-opts" && item) {
         openRetryWithOptsModal(item, btn);

@@ -20,7 +20,7 @@ use config::{
     handle_del_category, handle_del_config, handle_del_server, handle_get_config,
     handle_set_category, handle_set_config, handle_set_server, list_scripts,
 };
-use history::{handle_history, handle_retry, handle_scriptlog, handle_warnings};
+use history::{handle_cancel_pp, handle_history, handle_retry, handle_scriptlog, handle_warnings};
 use queue::{handle_get_files, handle_move_nzf_bulk, handle_queue, handle_switch};
 use status::{handle_server_stats, handle_status};
 use upload::{
@@ -708,6 +708,7 @@ async fn dispatch_api(
         "warnings" => handle_warnings(&engine, &params),
         "history" => handle_history(&engine, &params, state.sabconnect_compat),
         "retry" => handle_retry(&engine, &params, uploaded).await,
+        "cancel_pp" => handle_cancel_pp(&engine, &params),
         // RC3 answers with the list of new attempt IDs as `status` (`[]` when none).
         "retry_all" => match engine.retry_all_failed() {
             Ok(ids) => (StatusCode::OK, json!({ "status": ids })),

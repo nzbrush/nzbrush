@@ -1918,3 +1918,71 @@ async fn test_retry_and_retry_all_response_shapes() {
     nf_handle.abort();
     handle.abort();
 }
+
+#[tokio::test]
+async fn test_cancel_pp_response_shapes() {
+    let (_tmp, engine, base, handle) = setup_test_api(false).await;
+    let client = reqwest::Client::new();
+    let api = |q: &str| format!("{base}?apikey=test-api-key&output=json&{q}");
+    let get_json = |url: String| {
+        let client = client.clone();
+        async move {
+            let resp = client.get(url).send().await.unwrap();
+            assert_eq!(resp.status(), 200);
+            resp.json::<Value>().await.unwrap()
+        }
+    };
+    let not_found = serde_json::json!({"status": false, "error": "item does not exist"});
+
+    assert_eq!(get_json(api("mode=cancel_pp")).await, not_found);
+    assert_eq!(
+        get_json(api("mode=cancel_pp&value=NZBrush_nzo_bogus")).await,
+        not_found
+    );
+
+    // A job waiting for a post-processing slot is reported, as in SABnzbd, and left alone.
+    engine.pause_global(None).await;
+    engine.pause_pp();
+    let add = engine
+        .add_nzb_bytes(
+            "sample.nzb",
+            sample_nzb().as_bytes(),
+            AddJobOptions::default(),
+        )
+        .await
+        .unwrap();
+    let id = add.nzo_ids[0].clone();
+    let mut job = engine.get_job(&id).unwrap().unwrap();
+    job.status = nzbrush_core::state::JobStatus::Verifying;
+    job.paused = false;
+    engine.update_job_record(&job).unwrap();
+    assert_eq!(
+        get_json(api(&format!("mode=cancel_pp&value={id},NZBrush_nzo_bogus"))).await,
+        serde_json::json!({"status": true, "nzo_ids": [id]})
+    );
+    assert_eq!(
+        engine.get_job(&id).unwrap().unwrap().status,
+        nzbrush_core::state::JobStatus::Verifying
+    );
+
+    // A queued download is not post-processing.
+    let queued = engine
+        .add_nzb_bytes(
+            "sample2.nzb",
+            sample_nzb().as_bytes(),
+            AddJobOptions {
+                name: Some("other".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .nzo_ids[0]
+        .clone();
+    assert_eq!(
+        get_json(api(&format!("mode=cancel_pp&value={queued}"))).await,
+        not_found
+    );
+
+    handle.abort();
+}
