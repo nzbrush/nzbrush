@@ -432,3 +432,63 @@ async fn active_postproc_rows_merge_into_history_on_both_endpoints() {
     assert!(engine.history_update_seq() > seq);
     task.abort();
 }
+
+#[tokio::test]
+async fn cancel_pp_and_retry_answer_alike_on_both_endpoints_under_url_base() {
+    use nzbrush_core::state::JobStatus;
+    use nzbrush_engine::engine::AddJobOptions;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = Config::with_base_dir(tmp.path());
+    cfg.url_base = "/nzb/".into();
+    cfg.api_key = "test-api-key".into();
+    let engine = NzbEngine::new(cfg).unwrap();
+    let (addr, task) = spawn_http_server(engine.clone(), "127.0.0.1:0")
+        .await
+        .unwrap();
+    engine.pause_global(None).await;
+    engine.pause_pp();
+    let id = engine
+        .add_nzb_bytes(
+            "waiting.nzb",
+            super::tests::sample_nzb().as_bytes(),
+            AddJobOptions::default(),
+        )
+        .await
+        .unwrap()
+        .nzo_ids[0]
+        .clone();
+    let mut job = engine.get_job(&id).unwrap().unwrap();
+    job.status = JobStatus::Verifying;
+    job.paused = false;
+    engine.update_job_record(&job).unwrap();
+    let not_found = json!({"status": false, "error": "item does not exist"});
+    for path in ["/nzb/api", "/nzb/sabconnect/api"] {
+        let url = format!("http://{addr}{path}");
+        assert_eq!(call(&url, "mode=cancel_pp").await, not_found, "{path}");
+        assert_eq!(
+            call(
+                &url,
+                &format!("mode=cancel_pp&value={id},NZBrush_nzo_bogus")
+            )
+            .await,
+            json!({"status": true, "nzo_ids": [id]}),
+            "{path}"
+        );
+        assert_eq!(call(&url, "mode=retry").await, not_found, "{path}");
+        assert_eq!(
+            call(&url, "mode=retry_all").await,
+            json!({"status": []}),
+            "{path}"
+        );
+        let history = call(&url, "mode=history").await;
+        assert_eq!(history["history"]["ppslots"], 1, "{path}");
+        assert_eq!(history["history"]["slots"][0]["nzo_id"], id.as_str());
+        assert_eq!(history["history"]["slots"][0]["status"], "Queued");
+    }
+    // A waiting job is reported but left alone.
+    assert_eq!(
+        engine.get_job(&id).unwrap().unwrap().status,
+        JobStatus::Verifying
+    );
+    task.abort();
+}

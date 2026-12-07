@@ -1026,7 +1026,8 @@ async fn cancel_pp_during_par2_fetch_fails_the_attempt_and_keeps_it_retryable() 
 
 /// While post-processing fetches PAR2 recovery volumes the job is back in the Queue as
 /// `Fetching` under the same ID: its remaining work is the selected volume only, the missing
-/// data article shows in `mbmissing`, and History does not list the job twice.
+/// data article shows in `mbmissing`, and History does not list the job twice. Both the
+/// ordinary and the sabconnect++ endpoint behind a URL base agree.
 #[tokio::test]
 async fn par2_fetch_is_projected_into_the_queue_as_fetching() {
     let dir = tempdir().unwrap();
@@ -1091,16 +1092,18 @@ async fn par2_fetch_is_projected_into_the_queue_as_fetching() {
     let mut cfg = Config::with_base_dir(&base);
     cfg.default_pp = PostProcessLevel::Repair;
     cfg.api_key = "fetch_key".into();
+    cfg.url_base = "/nzb/".into();
     cfg.servers.push(srv_cfg(srv.addr));
     let engine = NzbEngine::new(cfg).unwrap();
     let (addr, http) = nzbrush_api::spawn_http_server(engine.clone(), "127.0.0.1:0")
         .await
         .unwrap();
-    let api = format!("http://{addr}/api");
+    let api = format!("http://{addr}/nzb/api");
+    let extension = format!("http://{addr}/nzb/sabconnect/api");
     let client = reqwest::Client::new();
-    let get = |mode: &'static str| {
+    let get = |base: &str, mode: &'static str| {
         let client = client.clone();
-        let url = format!("{api}?mode={mode}&output=json&apikey=fetch_key");
+        let url = format!("{base}?mode={mode}&output=json&apikey=fetch_key");
         async move {
             client
                 .get(url)
@@ -1131,44 +1134,46 @@ async fn par2_fetch_is_projected_into_the_queue_as_fetching() {
     })
     .await;
 
-    let q = get("queue").await;
-    let slots = q["queue"]["slots"].as_array().unwrap();
-    assert_eq!(slots.len(), 1, "{q}");
-    let slot = &slots[0];
-    assert_eq!(slot["nzo_id"], nzo_id.as_str());
-    assert_eq!(slot["status"], "Fetching");
-    assert_eq!(q["queue"]["status"], "Downloading");
-    let total = slot["bytes_total"].as_u64().unwrap();
-    let left = slot["bytes_left"].as_u64().unwrap();
-    assert!(
-        vol_sizes.contains(&left),
-        "remaining work is one selected volume: {left} of {vol_sizes:?}"
-    );
-    assert!(
-        left < *vol_sizes.iter().max().unwrap(),
-        "smallest volume first"
-    );
     let manifest: u64 = doc
         .files
         .iter()
         .flat_map(|f| &f.segments)
         .map(|s| s.bytes)
         .sum();
-    assert_eq!(total, manifest, "mb keeps the whole manifest");
-    assert_eq!(
-        slot["mbmissing"],
-        format!("{:.2}", missing.bytes as f64 / 1_048_576.0)
-    );
-    let h = get("history").await;
-    assert!(
-        h["history"]["slots"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|s| s["nzo_id"] != nzo_id.as_str()),
-        "{h}"
-    );
-    assert_eq!(h["history"]["ppslots"], 0);
+    for base in [&api, &extension] {
+        let q = get(base, "queue").await;
+        let slots = q["queue"]["slots"].as_array().unwrap();
+        assert_eq!(slots.len(), 1, "{q}");
+        let slot = &slots[0];
+        assert_eq!(slot["nzo_id"], nzo_id.as_str());
+        assert_eq!(slot["status"], "Fetching");
+        assert_eq!(q["queue"]["status"], "Downloading");
+        let total = slot["bytes_total"].as_u64().unwrap();
+        let left = slot["bytes_left"].as_u64().unwrap();
+        assert!(
+            vol_sizes.contains(&left),
+            "remaining work is one selected volume: {left} of {vol_sizes:?}"
+        );
+        assert!(
+            left < *vol_sizes.iter().max().unwrap(),
+            "smallest volume first"
+        );
+        assert_eq!(total, manifest, "mb keeps the whole manifest");
+        assert_eq!(
+            slot["mbmissing"],
+            format!("{:.2}", missing.bytes as f64 / 1_048_576.0)
+        );
+        let h = get(base, "history").await;
+        assert!(
+            h["history"]["slots"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|s| s["nzo_id"] != nzo_id.as_str()),
+            "{h}"
+        );
+        assert_eq!(h["history"]["ppslots"], 0);
+    }
 
     for _ in 0..vol_ids.len() * 2 {
         gate.notify_one();
@@ -1180,7 +1185,7 @@ async fn par2_fetch_is_projected_into_the_queue_as_fetching() {
     assert!(engine.par2_fetch_progress().is_empty());
     let hist = engine.get_history_item(&nzo_id).unwrap().unwrap();
     assert_eq!(hist.status, "Completed", "{}", hist.fail_message);
-    let q = get("queue").await;
+    let q = get(&api, "queue").await;
     assert_eq!(q["queue"]["noofslots"], 0, "{q}");
     http.abort();
     srv.shutdown();
