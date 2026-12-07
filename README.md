@@ -19,6 +19,8 @@
 | `crates/nzbrush-nntp` | Async NNTP RFC 3977 protocol parser, SOCKS5 & HTTP CONNECT proxies, TLS client, pipelining, provider priority pool, bandwidth throttle |
 | `crates/nzbrush-engine` | Download & post-processing orchestrator, fault injection, `NZBRUSH_*` script runner, watch scanner, RSS engine, Newznab indexer search, SMTP/Webhook/Script notifier |
 | `crates/nzbrush-api` | Axum HTTP API, auth & reverse-proxy trust checks, JSON/XML serializer, embedded Web UI |
+| `crates/nzbrush-host` | Shared serve lifecycle (config load, engine, optional HTTP server, restart/stop) used by the CLI and embedding hosts |
+| `crates/nzbrush-ffi` | C ABI and safe Rust API that run the engine inside native macOS/Windows clients |
 | `crates/nzbrush-cli` | Self-contained `nzbrush` CLI binary (`serve`, `init`, `migrate`, `diagnose`, `version`) |
 | `crates/nzbrush-testkit` | Offline deterministic fixtures, local NNTP/TLS, SOCKS5/HTTP proxy, HTTP, and SMTP simulators, black-box integration tests, and `proptest` fuzz suites |
 
