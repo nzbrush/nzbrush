@@ -419,6 +419,7 @@ impl NzbEngine {
             pool: Arc::clone(&self.pool),
             limiter: Arc::clone(&self.limiter),
             shutdown_requested: Arc::clone(&pp_cancel.stop),
+            progress: Arc::clone(&pp_cancel.fetch),
             nzo_id: job.nzo_id.clone(),
             work_dir: job.work_dir.clone(),
             post_date: job.post_date,
@@ -1090,6 +1091,7 @@ struct EnginePar2Fetcher {
     pool: Arc<ProviderPool>,
     limiter: Arc<ResourceLimiter>,
     shutdown_requested: Arc<AtomicBool>,
+    progress: Arc<Par2FetchProgress>,
     nzo_id: String,
     work_dir: PathBuf,
     post_date: Option<i64>,
@@ -1157,6 +1159,28 @@ impl Par2VolumeFetcher for EnginePar2Fetcher {
     ) -> Result<(usize, u64)> {
         let cfg = self.cfg.clone();
         let files = self.store.get_job_files(&self.nzo_id)?;
+        // Expose the transfer to the Queue for as long as recovery articles are in flight.
+        struct FetchActiveGuard<'a>(&'a Par2FetchProgress);
+        impl Drop for FetchActiveGuard<'_> {
+            fn drop(&mut self) {
+                self.0.active.store(false, Ordering::Release);
+            }
+        }
+        let progress = &*self.progress;
+        let _fetch_active = FetchActiveGuard(progress);
+        let mut missing_bytes = 0u64;
+        for f in files.iter().filter(|f| !f.deleted && !f.is_par2_recovery) {
+            for seg in self.store.get_file_segments(&self.nzo_id, f.file_index)? {
+                if matches!(seg.state, SegmentState::Missing | SegmentState::Failed) {
+                    missing_bytes = missing_bytes.saturating_add(seg.declared_bytes);
+                }
+            }
+        }
+        progress
+            .missing_bytes
+            .store(missing_bytes, Ordering::Relaxed);
+        progress.selected_bytes.store(0, Ordering::Relaxed);
+        progress.done_bytes.store(0, Ordering::Relaxed);
         let all_remaining: Vec<JobFileRecord> = files
             .into_iter()
             .filter(|f| !f.deleted && f.is_par2_recovery && !f.completed)
@@ -1210,6 +1234,7 @@ impl Par2VolumeFetcher for EnginePar2Fetcher {
                 seg_number: u32,
                 bracketed_mid: String,
                 group: Option<String>,
+                declared_bytes: u64,
             }
 
             let mut assemblers: Vec<FileAssembler> = Vec::with_capacity(batch_vols.len());
@@ -1294,6 +1319,7 @@ impl Par2VolumeFetcher for EnginePar2Fetcher {
                         seg_number: seg.seg_number,
                         bracketed_mid: mid.clone(),
                         group: grp.clone(),
+                        declared_bytes: seg.declared_bytes,
                     });
                     work_items.push(DynamicWorkItem {
                         item: FetchWorkItem {
@@ -1307,6 +1333,11 @@ impl Par2VolumeFetcher for EnginePar2Fetcher {
             }
 
             if !work_items.is_empty() {
+                let batch_bytes: u64 = work_meta.iter().map(|m| m.declared_bytes).sum();
+                progress
+                    .selected_bytes
+                    .fetch_add(batch_bytes, Ordering::Relaxed);
+                progress.active.store(true, Ordering::Release);
                 let total_items = work_items.len();
                 let chan_cap = total_items.clamp(32, 512);
                 let (work_tx, work_rx) = mpsc::channel::<DynamicWorkItem>(chan_cap);
@@ -1465,6 +1496,14 @@ impl Par2VolumeFetcher for EnginePar2Fetcher {
                         }
                         _ => None,
                     };
+                    progress
+                        .done_bytes
+                        .fetch_add(meta.declared_bytes, Ordering::Relaxed);
+                    if decoded_frame.is_none() {
+                        progress
+                            .missing_bytes
+                            .fetch_add(meta.declared_bytes, Ordering::Relaxed);
+                    }
 
                     if let Some(frame) = decoded_frame {
                         let decoded_len = frame.data.len() as u64;

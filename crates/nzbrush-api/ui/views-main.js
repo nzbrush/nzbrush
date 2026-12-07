@@ -462,11 +462,11 @@
             const checked = st.selectedQueueIds.has(s.nzo_id);
             const activity = s.activity || s.status;
             const stage = I18N.stageLabel(activity);
-            const showTransferProgress = ["Downloading", "Queued", "Paused", "Grabbing"].includes(activity);
+            const showTransferProgress = ["Downloading", "Queued", "Paused", "Grabbing", "Fetching"].includes(activity);
             const pillClass =
               s.status === "Paused"
                 ? "warn"
-                : s.status === "Downloading" || s.status === "Extracting" || s.status === "Verifying" || s.status === "Repairing"
+                : s.status === "Downloading" || s.status === "Fetching" || s.status === "Extracting" || s.status === "Verifying" || s.status === "Repairing"
                 ? "info"
                 : s.status === "Failed"
                 ? "danger"

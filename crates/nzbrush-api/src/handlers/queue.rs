@@ -282,13 +282,23 @@ pub(super) async fn handle_queue(
         }
     }
 
-    let (pp_jobs, all_jobs): (Vec<JobRecord>, Vec<JobRecord>) = engine
-        .list_active_jobs()
-        .unwrap_or_default()
-        .into_iter()
-        .partition(|j| j.status.is_postproc());
     // Jobs past their transfer belong to History (as `Queued` while they wait for a PP
-    // slot); the Queue lists only work the downloader owns.
+    // slot); the Queue lists only work the downloader owns, plus jobs fetching PAR2
+    // recovery volumes, whose transfer is the selected volumes only.
+    let fetching = engine.par2_fetch_progress();
+    let mut pp_jobs: Vec<JobRecord> = Vec::new();
+    let mut all_jobs: Vec<JobRecord> = Vec::new();
+    for mut j in engine.list_active_jobs().unwrap_or_default() {
+        if let Some(p) = fetching.get(&j.nzo_id) {
+            j.status = JobStatus::Downloading;
+            j.bytes_downloaded = j.bytes_total.saturating_sub(p.left_bytes());
+            all_jobs.push(j);
+        } else if j.status.is_postproc() {
+            pp_jobs.push(j);
+        } else {
+            all_jobs.push(j);
+        }
+    }
     let pp_running_ids = engine.active_postproc_jobs();
     let pp_waiting = pp_jobs
         .iter()
@@ -370,7 +380,15 @@ pub(super) async fn handle_queue(
         .sum();
     let paged: Vec<Value> = paged_jobs
         .into_iter()
-        .map(|(idx, j)| job_to_queue_slot(idx, j, engine, is_local_unpack(j)))
+        .map(|(idx, j)| {
+            let mut slot = job_to_queue_slot(idx, j, engine, is_local_unpack(j));
+            if let Some(p) = fetching.get(&j.nzo_id) {
+                slot["status"] = json!("Fetching");
+                slot["activity"] = json!("Fetching");
+                slot["mbmissing"] = json!(format!("{:.2}", p.missing_bytes as f64 / 1_048_576.0));
+            }
+            slot
+        })
         .collect();
 
     let cfg_snap = engine.config_snapshot();

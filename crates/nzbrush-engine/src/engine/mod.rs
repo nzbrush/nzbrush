@@ -111,6 +111,24 @@ pub struct ActiveHistoryRow {
     pub action_line: String,
 }
 
+/// Recovery volumes a post-processing worker is transferring for a job, in declared
+/// article bytes. While it runs the job is shown in the Queue as `Fetching`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Par2FetchSnapshot {
+    /// Articles of the volumes selected so far that had to be transferred.
+    pub selected_bytes: u64,
+    /// Selected articles already answered, whether or not they arrived intact.
+    pub done_bytes: u64,
+    /// Articles of the job that are known to be missing, data and recovery alike.
+    pub missing_bytes: u64,
+}
+
+impl Par2FetchSnapshot {
+    pub fn left_bytes(&self) -> u64 {
+        self.selected_bytes.saturating_sub(self.done_bytes)
+    }
+}
+
 /// Result of a Retry request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RetryOutcome {
@@ -429,6 +447,17 @@ impl NzbEngine {
             return true;
         }
         is_pp
+    }
+
+    /// Jobs whose post-processing worker is transferring recovery volumes right now.
+    /// They belong to the Queue until the transfer ends.
+    pub fn par2_fetch_progress(&self) -> HashMap<String, Par2FetchSnapshot> {
+        self.postproc_cancel
+            .lock()
+            .iter()
+            .filter(|(_, c)| c.fetch.active.load(Ordering::Acquire))
+            .map(|(id, c)| (id.clone(), c.fetch.snapshot()))
+            .collect()
     }
 
     /// IDs a post-processing worker currently owns. A job in `Verifying` that is not in
@@ -797,9 +826,10 @@ impl NzbEngine {
     /// their current stage under the public History names.
     pub fn active_postproc_history(&self) -> Result<Vec<ActiveHistoryRow>> {
         let running = self.active_postproc_ids.lock().clone();
+        let fetching = self.par2_fetch_progress();
         let mut out = Vec::new();
         for job in self.store.list_active_jobs()? {
-            if !job.status.is_postproc() {
+            if !job.status.is_postproc() || fetching.contains_key(&job.nzo_id) {
                 continue;
             }
             let running = running.contains(&job.nzo_id);
@@ -914,6 +944,27 @@ fn redact_urls_in_text(text: &str) -> String {
 struct PostProcCancel {
     stop: Arc<AtomicBool>,
     user: Arc<AtomicBool>,
+    fetch: Arc<Par2FetchProgress>,
+}
+
+/// Live counters behind [`Par2FetchSnapshot`]; `active` is raised only while recovery
+/// articles are in flight.
+#[derive(Default)]
+struct Par2FetchProgress {
+    active: AtomicBool,
+    selected_bytes: AtomicU64,
+    done_bytes: AtomicU64,
+    missing_bytes: AtomicU64,
+}
+
+impl Par2FetchProgress {
+    fn snapshot(&self) -> Par2FetchSnapshot {
+        Par2FetchSnapshot {
+            selected_bytes: self.selected_bytes.load(Ordering::Relaxed),
+            done_bytes: self.done_bytes.load(Ordering::Relaxed),
+            missing_bytes: self.missing_bytes.load(Ordering::Relaxed),
+        }
+    }
 }
 
 /// Consumed-volume counter of a live Direct Unpack session and its set's volume count.
