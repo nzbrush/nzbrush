@@ -894,6 +894,9 @@ async fn cancel_pp_kills_a_running_script_and_keeps_published_files() {
     assert!(row.running);
     assert_eq!(row.record.status, "Running");
     assert_eq!(row.action_line, "Running script: slow.sh");
+    // Nothing left to pause: the job is not flagged.
+    assert!(!engine.pause_job(&nzo_id).unwrap());
+    assert!(!engine.get_job(&nzo_id).unwrap().unwrap().paused);
     let t0 = std::time::Instant::now();
     assert!(engine.cancel_postproc(&nzo_id));
     tokio::time::timeout(Duration::from_secs(10), runner)

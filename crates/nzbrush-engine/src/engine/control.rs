@@ -665,6 +665,11 @@ impl NzbEngine {
     }
 
     pub fn pause_job(&self, nzo_id: &str) -> Result<bool> {
+        // A job in post-processing (including one fetching PAR2 volumes) has nothing left
+        // to pause; flagging it would only leave a stale pause on the finished job.
+        if matches!(self.store.get_job(nzo_id)?, Some(ref j) if j.status.is_postproc()) {
+            return Ok(false);
+        }
         self.paused_jobs.lock().insert(nzo_id.to_string());
         self.stop_active_streams_for_job(nzo_id);
         let Some(mut job) = self.store.get_job(nzo_id)? else {
