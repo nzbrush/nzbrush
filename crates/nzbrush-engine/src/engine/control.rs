@@ -690,6 +690,7 @@ impl NzbEngine {
         job.paused = false;
         if job.status == JobStatus::Paused {
             job.status = JobStatus::Queued;
+            job.fail_message.clear();
         }
         self.store.update_job(&job)?;
         self.notify_queue();

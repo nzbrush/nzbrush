@@ -455,13 +455,17 @@
                 : s.status === "Failed"
                 ? "danger"
                 : "";
-            const totalMb = Number(s.mb || 0);
-            const leftMb = Number(s.mbleft || 0);
-            const doneMb = Math.max(0, totalMb - leftMb);
-            const pct = Number(s.percentage || 0);
-            const unknownTotal = totalMb <= 0;
+            const total = s.bytes_total;
+            const done = s.bytes_downloaded;
+            const left = s.bytes_left;
+            const unknownTotal = !(total > 0);
+            const pct = unknownTotal ? 0 : Math.min(100, Math.floor(done / total * 1000) / 10);
+            const speed = q.sampledAtMs != null && Number.isFinite(s.payloadBps)
+              ? I18N.formatSpeed(s.payloadBps) : "—";
             const etaText =
-              leftMb <= 0
+              unknownTotal
+                ? I18N.t("etaUnknown")
+                : left <= 0
                 ? "0:00:00"
                 : !q.eta_known || s.status === "Paused"
                 ? I18N.t("etaUnknown")
@@ -483,8 +487,9 @@
                 <td data-label="Category">${esc(s.cat || "*")}</td>
                 <td data-label="Priority">${esc(s.priority || "Normal")}</td>
                 <td data-label="Progress">
-                  <div>${unknownTotal ? "Unknown size" : `${pct}% (${doneMb.toFixed(2)} / ${totalMb.toFixed(2)} MB, ${leftMb.toFixed(2)} MB left)`}</div>
+                  <div>${unknownTotal ? "Unknown size" : `${pct}% · ${I18N.formatBytes(done)} / ${I18N.formatBytes(total)} · ${I18N.formatBytes(left)} left`}</div>
                   <div class="progress-bar" aria-hidden="true"><div class="progress-fill ${unknownTotal ? "indeterminate" : ""}" style="width:${unknownTotal ? 40 : Math.min(100, pct)}%"></div></div>
+                  ${s.status === "Downloading" ? `<div class="muted" title="Downloaded payload since the previous sample">Speed ${esc(speed)}</div>` : ""}
                 </td>
                 <td data-label="ETA">${esc(etaText)}</td>
                 <td data-label="Age / Script" class="q-extra-col ${prefs.extraColumns ? "" : "hide-col"} col-hide-sm">
@@ -554,8 +559,8 @@
           <tr>
             <td data-label="Select"><input type="checkbox" class="f-select" data-nzf-id="${esc(f.nzf_id)}" aria-label="Select ${esc(f.filename)}" ${checked ? "checked" : ""} /></td>
             <td data-label="Filename" class="mono">${esc(f.filename)}</td>
-            <td data-label="Size">${esc(f.mb || "0")} MB</td>
-            <td data-label="Remaining">${esc(f.mbleft || "0")} MB</td>
+            <td data-label="Size">${esc(I18N.formatBytes(f.bytes))}</td>
+            <td data-label="Remaining">${esc(I18N.formatBytes(f.bytes_left))}</td>
             <td data-label="Status"><span class="pill">${esc(f.status)}</span></td>
             <td data-label="Actions">
               <div class="action-group">

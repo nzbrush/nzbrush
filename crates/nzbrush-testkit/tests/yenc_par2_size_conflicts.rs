@@ -1090,6 +1090,9 @@ async fn field_reproduction_326_segments_250mb_volume_resumed_from_seg1() {
     // Resume on a fresh engine instance
     let engine_resumed = NzbEngine::new(cfg).unwrap();
     engine_resumed.resume_job(&nzo_id).unwrap();
+    let resumed = engine_resumed.get_job(&nzo_id).unwrap().unwrap();
+    assert_eq!(resumed.status, JobStatus::Queued);
+    assert!(resumed.fail_message.is_empty());
     engine_resumed.run_until_idle().await.unwrap();
 
     let job_done = engine_resumed.get_job(&nzo_id).unwrap().unwrap();

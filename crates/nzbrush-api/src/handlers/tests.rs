@@ -198,6 +198,11 @@ async fn test_incomplete_label_and_queue_schema_fields() {
     let slots = queue["slots"].as_array().unwrap();
     let slot_ok = slots.iter().find(|s| s["nzo_id"] == ok_id).unwrap();
     let slot_inc = slots.iter().find(|s| s["nzo_id"] == inc_id).unwrap();
+    let job = engine.get_job(&ok_id).unwrap().unwrap();
+    assert!(job.bytes_total > 0);
+    assert_eq!(slot_ok["bytes_total"], job.bytes_total);
+    assert_eq!(slot_ok["bytes_downloaded"], job.bytes_downloaded);
+    assert_eq!(slot_ok["bytes_left"], job.bytes_total - job.bytes_downloaded);
     assert_eq!(slot_ok["labels"], serde_json::json!([]));
     assert_eq!(slot_inc["labels"], serde_json::json!(["INCOMPLETE"]));
     for key in [

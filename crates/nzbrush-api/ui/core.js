@@ -685,6 +685,30 @@
     return state.dirtyForms.size > 0;
   }
 
+  function sampleJobRates(queue, previous, refreshSecs) {
+    const now = performance.now();
+    queue.sampledAtMs = now;
+    if (previous?.sampledAtMs == null) return;
+    const priorSlots = new Map(previous.slots.map((s) => [s.nzo_id, s]));
+    for (const slot of queue.slots) {
+      const prior = priorSlots.get(slot.nzo_id);
+      if (slot.status !== "Downloading" || prior?.status !== "Downloading") continue;
+      const startMs = prior.rateStartMs ?? previous.sampledAtMs;
+      const startBytes = prior.rateStartBytes ?? prior.bytes_downloaded;
+      const delta = slot.bytes_downloaded - startBytes;
+      const seconds = (now - startMs) / 1000;
+      if (!Number.isFinite(delta) || delta < 0 || seconds > Math.max(10, refreshSecs * 3)) continue;
+      // Rapid manual refreshes share a baseline with the next scheduled poll.
+      if (seconds < 0.5) {
+        slot.rateStartMs = startMs;
+        slot.rateStartBytes = startBytes;
+        slot.payloadBps = prior.payloadBps;
+      } else {
+        slot.payloadBps = delta / seconds;
+      }
+    }
+  }
+
   async function refreshActiveView(force = false) {
     if (state.authStatus !== "authenticated") {
       renderAll();
@@ -712,10 +736,12 @@
         apiRequest("queue", qParams, { channel: "queue" }).then((r) => {
           if (r.stale) return;
           if (r.ok && r.data && r.data.queue) {
+            sampleJobRates(r.data.queue, state.queue, prefs.refreshSecs);
             state.queue = r.data.queue;
             state.lastSyncAt = Math.floor(Date.now() / 1000);
             state.lastSyncError = "";
           } else if (!r.aborted) {
+            if (state.queue) state.queue.sampledAtMs = null;
             state.lastSyncError = r.error || "Failed to fetch queue";
           }
         })

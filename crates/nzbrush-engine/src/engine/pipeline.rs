@@ -161,13 +161,7 @@ impl NzbEngine {
 
         // Download Phase
         job.status = JobStatus::Downloading;
-        if job.fail_message.starts_with("Temporarily paused")
-            || job.fail_message.starts_with("Paused after repeated provider limits")
-            || job.fail_message.starts_with("Waiting for provider '")
-            || job.fail_message.starts_with("Provider '")
-        {
-            job.fail_message.clear();
-        }
+        job.fail_message.clear();
         self.store.update_job(&job)?;
 
         let dl_outcome = self.download_job_files(&mut job).await?;
