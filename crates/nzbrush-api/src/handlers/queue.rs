@@ -534,7 +534,7 @@ fn job_to_queue_slot(index: usize, j: &JobRecord, engine: &NzbEngine, local_unpa
         "percentage": pct.to_string(),
         "size": format_mb(j.bytes_total),
         "sizeleft": format_mb(left),
-        "direct_unpack": Value::Null,
+        "direct_unpack": engine.direct_unpack_progress(&j.nzo_id),
         "timeleft": engine.format_timeleft(left),
         "avg_age": avg_age,
         "time_added": j.created_at,

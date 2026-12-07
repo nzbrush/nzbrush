@@ -16,7 +16,8 @@ use super::rar::{
 use std::fs::File;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
 
 /// Read entries from a single RAR4 or RAR5 archive in memory (stored or compressed, used by NZB container import).
 pub fn read_rar_stored_entries(data: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
@@ -775,6 +776,9 @@ pub struct DirectUnpacker {
     format: ArchiveFormat,
     abort_reason: Option<String>,
     consumed_volumes: Vec<PathBuf>,
+    /// Volumes consumed by the live session, shared with progress readers; `0` when idle,
+    /// aborted or finished.
+    progress: Arc<AtomicUsize>,
     active_files: std::collections::HashMap<String, DirectUnpackActiveFile>,
     finished_files: Vec<PathBuf>,
     collision_renames: usize,
@@ -806,6 +810,7 @@ impl DirectUnpacker {
             format: ArchiveFormat::Rar4,
             abort_reason: None,
             consumed_volumes: Vec::new(),
+            progress: Arc::new(AtomicUsize::new(0)),
             active_files: std::collections::HashMap::new(),
             finished_files: Vec::new(),
             collision_renames: 0,
@@ -868,6 +873,12 @@ impl DirectUnpacker {
     /// Number of RAR volumes consumed into this Direct Unpack session so far.
     pub fn consumed_volume_count(&self) -> usize {
         self.consumed_volumes.len()
+    }
+
+    /// Shared count of volumes this session has consumed, for progress display. It reads `0`
+    /// once the session aborts, finishes or is dropped.
+    pub fn progress_handle(&self) -> Arc<AtomicUsize> {
+        self.progress.clone()
     }
 
     /// Flush buffered output bytes of all active in-flight files to disk (used when pausing a job
@@ -1433,11 +1444,14 @@ impl DirectUnpacker {
         }
 
         self.consumed_volumes.push(volume_path.to_path_buf());
+        self.progress
+            .store(self.consumed_volumes.len(), Ordering::Relaxed);
         Ok(true)
     }
 
     pub fn abort(&mut self, reason: &str) {
         self.aborted = true;
+        self.progress.store(0, Ordering::Relaxed);
         self.abort_reason = Some(reason.to_string());
         self.active_files.clear();
         self.finished_files.clear();
@@ -1445,6 +1459,7 @@ impl DirectUnpacker {
     }
 
     pub fn finish(mut self) -> Option<ExtractReport> {
+        self.progress.store(0, Ordering::Relaxed);
         if !self.started || self.aborted || self.expecting_more_volumes || !self.active_files.is_empty() {
             self.active_files.clear();
             if self.unpack_dir.exists() {
@@ -1467,6 +1482,7 @@ impl DirectUnpacker {
 
 impl Drop for DirectUnpacker {
     fn drop(&mut self) {
+        self.progress.store(0, Ordering::Relaxed);
         if !self.committed && self.started {
             self.active_files.clear();
             let _ = std::fs::remove_dir_all(&self.unpack_dir);

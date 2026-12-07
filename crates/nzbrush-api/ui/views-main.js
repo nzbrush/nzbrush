@@ -508,6 +508,7 @@
                   <div>${esc(progressText)}</div>
                   ${showTransferProgress ? `<div class="progress-bar" aria-hidden="true"><div class="progress-fill ${unknownTotal ? "indeterminate" : ""}" style="width:${unknownTotal ? 40 : pct}%"></div></div>` : ""}
                   ${activity === "Downloading" ? `<div class="muted" title="${esc(I18N.t("speedHint"))}">${esc(I18N.t("downloadSpeed", { speed }))}</div>` : ""}
+                  ${s.direct_unpack ? `<div class="muted">${esc(I18N.t("directUnpackProgress", { progress: s.direct_unpack }))}</div>` : ""}
                 </td>
                 <td data-label="ETA">${esc(etaText)}</td>
                 <td data-label="Age / Script" class="q-extra-col ${prefs.extraColumns ? "" : "hide-col"} col-hide-sm">

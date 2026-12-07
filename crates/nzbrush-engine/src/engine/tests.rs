@@ -1689,3 +1689,39 @@ async fn queue_timer_preserves_provider_retry_deadlines_and_deferred_jobs() {
     engine.resume_global().await;
     assert!(!engine.is_job_provider_deferred("waiting"));
 }
+
+#[test]
+fn direct_unpack_progress_formats_known_and_unknown_set_sizes() {
+    assert_eq!(format_direct_unpack_progress(0, Some(12)), None);
+    assert_eq!(
+        format_direct_unpack_progress(3, Some(12)).as_deref(),
+        Some("03/12")
+    );
+    assert_eq!(
+        format_direct_unpack_progress(7, Some(120)).as_deref(),
+        Some("007/120")
+    );
+    assert_eq!(
+        format_direct_unpack_progress(5, None).as_deref(),
+        Some("05")
+    );
+    // A count past the known total (rename or late volume) falls back to the current volume.
+    assert_eq!(
+        format_direct_unpack_progress(13, Some(12)).as_deref(),
+        Some("13")
+    );
+
+    let one = [
+        "a.part1.rar",
+        "a.part2.rar",
+        "a.par2",
+        "A.part3.rar",
+        "a.nfo",
+    ];
+    assert_eq!(single_rar_set_volume_count(one.into_iter()), Some(3));
+    let legacy = ["b.rar", "b.r00", "b.r01"];
+    assert_eq!(single_rar_set_volume_count(legacy.into_iter()), Some(3));
+    let two = ["a.part1.rar", "b.part1.rar"];
+    assert_eq!(single_rar_set_volume_count(two.into_iter()), None);
+    assert_eq!(single_rar_set_volume_count(["x.mkv"].into_iter()), None);
+}

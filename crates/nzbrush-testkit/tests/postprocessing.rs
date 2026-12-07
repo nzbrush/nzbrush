@@ -684,3 +684,115 @@ async fn direct_unpack_legacy_rollover_volumes_from_alphabetical_nzb() {
     );
     srv.shutdown();
 }
+
+/// While a download is still transferring, the queue reports Direct Unpack progress as
+/// `current/total` volumes of the job's RAR set; it returns to `null` when the download ends.
+#[tokio::test]
+async fn direct_unpack_progress_is_reported_while_downloading() {
+    let dir = tempdir().unwrap();
+    let payload: Vec<u8> = (0..4 * 4096usize)
+        .map(|i| ((i.wrapping_mul(197) + 11) ^ (i >> 7)) as u8)
+        .collect();
+    let names: Vec<String> = (1..=4).map(|n| format!("rel.part{n}.rar")).collect();
+    let work_tmp = tempdir().unwrap();
+    let vols =
+        create_rar4_volumes(&[("video.mkv", &payload)], work_tmp.path(), &names, None).unwrap();
+    assert_eq!(vols.len(), 4);
+    let files: Vec<(String, Vec<u8>)> = names
+        .iter()
+        .zip(&vols)
+        .map(|(name, path)| (name.clone(), std::fs::read(path).unwrap()))
+        .collect();
+    let file_refs: Vec<(&str, &[u8])> = files
+        .iter()
+        .map(|(n, d)| (n.as_str(), d.as_slice()))
+        .collect();
+    let (nzb_xml, articles) = build_nzb_for_files(
+        "du-progress",
+        &file_refs,
+        4096,
+        NzbMeta::default(),
+        "alt.binaries.test",
+        1_700_000_000,
+    );
+
+    // Hold every article of the last volume until progress has been observed.
+    let doc = nzbrush_core::nzb::parse_nzb(nzb_xml.as_bytes(), false)
+        .unwrap()
+        .document;
+    let last = doc
+        .files
+        .iter()
+        .find(|f| f.filename == "rel.part4.rar")
+        .expect("last volume in NZB");
+    let st = Arc::new(MockNntpState::default());
+    let mut gates = Vec::new();
+    for seg in &last.segments {
+        let gate = Arc::new(Notify::new());
+        st.push_script(
+            &seg.message_id,
+            ScriptedResponse::BarrierThen {
+                barrier: gate.clone(),
+                inner: Box::new(ScriptedResponse::Body(articles[&seg.message_id].clone())),
+            },
+        );
+        gates.push(gate);
+    }
+    st.insert_articles(articles);
+    let srv = MockNntpServer::start_plain(st).await;
+
+    let mut cfg = Config::with_base_dir(dir.path().join("du_progress"));
+    cfg.direct_unpack = true;
+    cfg.default_pp = PostProcessLevel::Delete;
+    cfg.servers.push(srv_cfg(srv.addr));
+    let engine = NzbEngine::new(cfg).unwrap();
+    let nzo_id = engine
+        .add_nzb_bytes(
+            "du-progress.nzb",
+            nzb_xml.as_bytes(),
+            AddJobOptions::default(),
+        )
+        .await
+        .unwrap()
+        .nzo_ids[0]
+        .clone();
+    assert_eq!(engine.direct_unpack_progress(&nzo_id), None);
+
+    let runner = {
+        let engine = engine.clone();
+        tokio::spawn(async move { engine.run_until_idle().await.unwrap() })
+    };
+    let mut seen = None;
+    for _ in 0..400 {
+        seen = engine.direct_unpack_progress(&nzo_id);
+        if seen.as_deref() == Some("03/04") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        seen.as_deref(),
+        Some("03/04"),
+        "progress while part4 is held"
+    );
+    assert_eq!(
+        engine.get_job(&nzo_id).unwrap().unwrap().status,
+        JobStatus::Downloading
+    );
+    for gate in &gates {
+        gate.notify_one();
+    }
+    runner.await.unwrap();
+
+    assert_eq!(engine.direct_unpack_progress(&nzo_id), None);
+    let out_dir = dir.path().join("du_progress/complete/du-progress");
+    assert_eq!(std::fs::read(out_dir.join("video.mkv")).unwrap(), payload);
+    let hist = engine.get_history_item(&nzo_id).unwrap().unwrap();
+    assert_eq!(hist.status, "Completed");
+    let slog = serde_json::to_string(&hist.stage_log).unwrap();
+    assert!(
+        slog.contains("Direct Unpack completed"),
+        "Stage log: {slog}"
+    );
+    srv.shutdown();
+}

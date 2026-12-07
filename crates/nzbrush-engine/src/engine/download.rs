@@ -168,6 +168,21 @@ impl NzbEngine {
             drop(cached_du);
             None
         };
+        let _du_progress = direct_unpacker.as_ref().map(|du| {
+            let total = single_rar_set_volume_count(
+                all_files
+                    .iter()
+                    .filter(|f| !f.deleted && !f.is_par2 && !f.is_par2_recovery)
+                    .map(|f| f.filename.as_str()),
+            );
+            self.direct_unpack_progress
+                .lock()
+                .insert(job.nzo_id.clone(), (du.progress_handle(), total));
+            DirectUnpackProgressGuard {
+                map: &self.direct_unpack_progress,
+                nzo_id: job.nzo_id.clone(),
+            }
+        });
 
         // Always register any `.par2` metadata packets already present in `work_dir` once off-thread
         // (skipping `RecvSlic` bodies via `seek`) before inspecting or admitting data files.

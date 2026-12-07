@@ -319,6 +319,9 @@ pub struct NzbEngine {
     active_download_ids: Mutex<HashSet<String>>,
     /// Resumed jobs currently feeding a local RAR volume, before starting their NNTP stream.
     local_unpack_ids: Mutex<HashSet<String>>,
+    /// Live Direct Unpack sessions of running downloads: consumed-volume counter and the set's
+    /// volume count when the NZB names a single RAR set.
+    direct_unpack_progress: Mutex<HashMap<String, DirectUnpackProgress>>,
     active_postproc_ids: Mutex<HashSet<String>>,
 
     global_paused: AtomicBool,
@@ -395,6 +398,15 @@ impl NzbEngine {
 
     pub fn local_unpack_jobs(&self) -> HashSet<String> {
         self.local_unpack_ids.lock().clone()
+    }
+
+    /// SAB `direct_unpack` progress of a running download: `"03/12"` when the set size is
+    /// known, the current volume alone when it is not, `None` when Direct Unpack is idle.
+    pub fn direct_unpack_progress(&self, nzo_id: &str) -> Option<String> {
+        let guard = self.direct_unpack_progress.lock();
+        let (counter, total) = guard.get(nzo_id)?;
+        let done = counter.load(Ordering::Relaxed);
+        format_direct_unpack_progress(done, *total)
     }
 
     /// IDs a post-processing worker currently owns. A job in `Verifying` that is not in
@@ -863,6 +875,54 @@ fn redact_urls_in_text(text: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// Consumed-volume counter of a live Direct Unpack session and its set's volume count.
+type DirectUnpackProgress = (Arc<AtomicUsize>, Option<usize>);
+
+fn format_direct_unpack_progress(done: usize, total: Option<usize>) -> Option<String> {
+    if done == 0 {
+        return None;
+    }
+    Some(match total {
+        Some(total) if total >= done => {
+            let width = total.to_string().len().max(2);
+            format!("{done:0width$}/{total:0width$}")
+        }
+        _ => format!("{done:02}"),
+    })
+}
+
+/// Number of volumes in the job's RAR set when every RAR volume in the NZB belongs to one
+/// set; `None` when there is no set or several.
+fn single_rar_set_volume_count<'a>(names: impl Iterator<Item = &'a str>) -> Option<usize> {
+    let mut key: Option<(String, nzbrush_core::archive::RarVolumeScheme)> = None;
+    let mut count = 0usize;
+    for name in names {
+        let Some(v) = nzbrush_core::archive::parse_rar_volume_name(name) else {
+            continue;
+        };
+        let this = (v.stem.to_ascii_lowercase(), v.scheme);
+        match &key {
+            None => key = Some(this),
+            Some(k) if *k == this => {}
+            Some(_) => return None,
+        }
+        count += 1;
+    }
+    (count > 0).then_some(count)
+}
+
+/// Unregisters a download's Direct Unpack progress when the download phase ends.
+struct DirectUnpackProgressGuard<'a> {
+    map: &'a Mutex<HashMap<String, DirectUnpackProgress>>,
+    nzo_id: String,
+}
+
+impl Drop for DirectUnpackProgressGuard<'_> {
+    fn drop(&mut self) {
+        self.map.lock().remove(&self.nzo_id);
+    }
 }
 
 struct ActiveJobGuard<'a> {
