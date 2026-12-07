@@ -841,6 +841,7 @@ impl Rar29Decoder {
         }
 
         self.low_dist_rep_count = 0;
+        self.prev_low_dist = 0;
         let keep_old = br.read_bits(1)? != 0;
         if !keep_old {
             self.old_table = [0u8; TOTAL];
@@ -878,7 +879,7 @@ impl Rar29Decoder {
                 idx += 1;
             } else if sym < 18 {
                 let rep = if sym == 16 {
-                    br.read_bits(2)? as usize + 3
+                    br.read_bits(3)? as usize + 3
                 } else {
                     br.read_bits(7)? as usize + 11
                 };
@@ -1332,7 +1333,7 @@ pub fn compress_rar29_stream(data: &[u8]) -> Vec<u8> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1692,6 +1693,194 @@ mod tests {
         assert!(huff.decode(&mut msb_trunc).is_err());
         let mut sbr_trunc = StreamingBitReader::new(&trunc[..]);
         assert!(huff.decode(&mut sbr_trunc).is_err());
+    }
+
+    #[test]
+    fn test_rar29_precode_sym16_3bit_repeat_and_prev_low_dist_reset() {
+        let (stream, expected) = build_rar29_sym16_and_keep_old_fixture();
+        let mut dec = Rar29Decoder::new();
+        let decoded = dec.decode_file(&stream, expected.len(), false).unwrap();
+        assert_eq!(decoded, expected);
+
+        // Corrupting the compressed stream must still fail cleanly with an archive error.
+        let mut bad = stream.clone();
+        let flip_at = bad.len() / 2;
+        bad[flip_at] ^= 0xFF;
+        bad[flip_at + 1] ^= 0xAA;
+        let mut dec_bad = Rar29Decoder::new();
+        let bad_res = dec_bad.decode_file(&bad, expected.len(), false);
+        assert!(
+            bad_res.is_err() || bad_res.unwrap() != expected,
+            "corrupted RAR4 stream must not silently decode to the original payload"
+        );
+    }
+
+    /// Build a spec-compliant RAR 2.9 (`UnpVer == 29`) compressed stream exercising:
+    /// - `sym == 16` 3-bit repeat counts (`3..=10`), which failed under the old 2-bit bug;
+    /// - mid-stream table reload (`sym == 256`, `bit0 = 1`) with `keep_old = 1`;
+    /// - `prev_low_dist = 0` reset across table reloads verified via `low_dist == 16`.
+    pub(crate) fn build_rar29_sym16_and_keep_old_fixture() -> (Vec<u8>, Vec<u8>) {
+        let mut out = Vec::new();
+        let mut cur = 0u8;
+        let mut bits_in = 0u8;
+        let mut wb = |val: u32, n: usize| {
+            for i in (0..n).rev() {
+                cur = (cur << 1) | (((val >> i) & 1) as u8);
+                bits_in += 1;
+                if bits_in == 8 {
+                    out.push(cur);
+                    cur = 0;
+                    bits_in = 0;
+                }
+            }
+        };
+        let flush_align = |out: &mut Vec<u8>, cur: &mut u8, bits_in: &mut u8| {
+            if *bits_in > 0 {
+                out.push(*cur << (8 - *bits_in));
+                *cur = 0;
+                *bits_in = 0;
+            }
+        };
+
+        // Block 1: is_ppmd = 0, keep_old = 0
+        wb(0, 1);
+        wb(0, 1);
+        // Pre-table (20 x 4 bits): 8 symbols (0, 3, 4, 5, 8, 9, 16, 19) with length 3 -> Kraft = 1.0
+        let mut pre = [0u8; 20];
+        for &s in &[0usize, 3, 4, 5, 8, 9, 16, 19] {
+            pre[s] = 3;
+        }
+        for &l in &pre {
+            wb(l as u32, 4);
+        }
+        let wpre = |w: &mut dyn FnMut(u32, usize), sym: usize| {
+            let code = match sym {
+                0 => 0,
+                3 => 1,
+                4 => 2,
+                5 => 3,
+                8 => 4,
+                9 => 5,
+                16 => 6,
+                19 => 7,
+                _ => unreachable!(),
+            };
+            w(code, 3);
+        };
+        // Main (299): 0..248 -> 8 (via sym 16 3-bit repeats!), 248..257 -> 9 (via sym 16),
+        // 257..271 -> 0 (14 via sym 19), 271..278 -> 9 (via sym 16), 278..299 -> 0 (21 via sym 19)
+        wpre(&mut wb, 8);
+        for _ in 0..24 {
+            wpre(&mut wb, 16);
+            wb(7, 3); // 7 + 3 = 10 repeats
+        }
+        wpre(&mut wb, 16);
+        wb(4, 3); // 4 + 3 = 7 repeats (total 1 + 240 + 7 = 248)
+        wpre(&mut wb, 9);
+        wpre(&mut wb, 16);
+        wb(5, 3); // 5 + 3 = 8 repeats (total 9: 248..257)
+        wpre(&mut wb, 19);
+        wb(14 - 11, 7);
+        wpre(&mut wb, 9);
+        wpre(&mut wb, 16);
+        wb(3, 3); // 3 + 3 = 6 repeats (total 7: 271..278)
+        wpre(&mut wb, 19);
+        wb(21 - 11, 7);
+
+        // Dist (60): 0..16 -> 4 (1 + 10 + 5), 16..60 -> 0 (44 via sym 19)
+        wpre(&mut wb, 4);
+        wpre(&mut wb, 16);
+        wb(7, 3);
+        wpre(&mut wb, 16);
+        wb(2, 3);
+        wpre(&mut wb, 19);
+        wb(44 - 11, 7);
+
+        // Low-dist (17): 0..15 -> 4 (1 + 10 + 4), 15..17 -> 5 (so ld=16 has 5-bit code 11111)
+        wpre(&mut wb, 4);
+        wpre(&mut wb, 16);
+        wb(7, 3);
+        wpre(&mut wb, 16);
+        wb(1, 3);
+        wpre(&mut wb, 5);
+        wpre(&mut wb, 5);
+
+        // Rep-len (28): 0..8 -> 3 (1 + 7), 8..28 -> 0 (20 via sym 19)
+        wpre(&mut wb, 3);
+        wpre(&mut wb, 16);
+        wb(4, 3);
+        wpre(&mut wb, 19);
+        wb(20 - 11, 7);
+
+        // Block 1 payload: 48 distinct literals 0x20..0x50
+        let mut expected = Vec::new();
+        for b in 0x20u8..0x50u8 {
+            wb(b as u32, 8);
+            expected.push(b);
+        }
+        // Match sym 274 (code 0x1FC, 9 bits -> len = 6), dist_slot = 10 (code 10, 4 bits -> base 32+1=33),
+        // low_dist = 7 (code 0111, 4 bits) -> dist = 40; sets prev_low_dist = 7!
+        wb(0x1FC, 9);
+        wb(10, 4);
+        wb(7, 4);
+        for _ in 0..6 {
+            let b = expected[expected.len() - 40];
+            expected.push(b);
+        }
+        // End of Block 1 with table reload: sym 256 (code 0x1F8, 9 bits), bit0 = 1
+        wb(0x1F8, 9);
+        wb(1, 1);
+        drop(wb);
+        flush_align(&mut out, &mut cur, &mut bits_in);
+
+        // Block 2: is_ppmd = 0, keep_old = 1 (preserve all 404 table entries via 404 delta-0s)
+        let mut wb2 = |val: u32, n: usize| {
+            for i in (0..n).rev() {
+                cur = (cur << 1) | (((val >> i) & 1) as u8);
+                bits_in += 1;
+                if bits_in == 8 {
+                    out.push(cur);
+                    cur = 0;
+                    bits_in = 0;
+                }
+            }
+        };
+        wb2(0, 1);
+        wb2(1, 1);
+        // Pre-table: sym 0 -> len 1 (code 0), sym 1 -> len 1 (code 1)
+        let mut pre2 = [0u8; 20];
+        pre2[0] = 1;
+        pre2[1] = 1;
+        for &l in &pre2 {
+            wb2(l as u32, 4);
+        }
+        for _ in 0..404 {
+            wb2(0, 1);
+        }
+        // Immediately emit match sym 274 (len 6), dist_slot = 10 (base 33), low_dist = 16 (code 11111, 5 bits).
+        // Because `read_tables29` MUST reset `prev_low_dist = 0`, dist == 33 (NOT 40!).
+        wb2(0x1FC, 9);
+        wb2(10, 4);
+        wb2(0b11111, 5);
+        for _ in 0..6 {
+            let b = expected[expected.len() - 33];
+            expected.push(b);
+        }
+        // Emit one more match using the active `low_dist_rep_count` (still 0 -> dist = 33, len = 6)
+        wb2(0x1FC, 9);
+        wb2(10, 4);
+        for _ in 0..6 {
+            let b = expected[expected.len() - 33];
+            expected.push(b);
+        }
+        // End of file: sym 256 (0x1F8), bit0 = 0, bit1 = 1
+        wb2(0x1F8, 9);
+        wb2(0, 1);
+        wb2(1, 1);
+        drop(wb2);
+        flush_align(&mut out, &mut cur, &mut bits_in);
+
+        (out, expected)
     }
 }
 

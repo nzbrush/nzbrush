@@ -1586,6 +1586,139 @@ fn test_rar_legacy_volume_rollover_383_volumes_and_edge_cases() {
     );
 }
 
+fn write_raw_rar4_multivolume(
+    dir: &Path,
+    vol_names: &[&str],
+    inner_name: &str,
+    compressed_stream: &[u8],
+    unpacked_len: u64,
+    file_crc32: u32,
+    method: u8,
+) -> Vec<PathBuf> {
+    let mut out_paths = Vec::with_capacity(vol_names.len());
+    let chunk_sz = compressed_stream.len().div_ceil(vol_names.len()).max(1);
+    for (vidx, vname) in vol_names.iter().enumerate() {
+        let start = (vidx * chunk_sz).min(compressed_stream.len());
+        let end = ((vidx + 1) * chunk_sz).min(compressed_stream.len());
+        let slice = &compressed_stream[start..end];
+        let split_before = vidx > 0;
+        let split_after = vidx + 1 < vol_names.len();
+
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"Rar!\x1a\x07\x00");
+
+        // Main header (0x73)
+        let mut main_body = vec![0x73u8];
+        let mut mflags: u16 = 0x0001; // MHD_VOLUME
+        if vidx == 0 {
+            mflags |= 0x0100; // MHD_FIRSTVOLUME
+        }
+        main_body.extend_from_slice(&mflags.to_le_bytes());
+        main_body.extend_from_slice(&13u16.to_le_bytes());
+        main_body.extend_from_slice(&[0u8; 6]);
+        let mcrc = (crc32fast::hash(&main_body) & 0xFFFF) as u16;
+        buf.extend_from_slice(&mcrc.to_le_bytes());
+        buf.extend_from_slice(&main_body);
+
+        // File header (0x74) with method=0x31 and unp_ver=29
+        let name_bytes = inner_name.as_bytes();
+        let hsize = (32 + name_bytes.len()) as u16;
+        let mut fflags: u16 = 0x8000 | 0x0040; // LHD_LONG_BLOCK | 1 MiB dict
+        if split_before {
+            fflags |= 0x0001;
+        }
+        if split_after {
+            fflags |= 0x0002;
+        }
+        let mut fbody = vec![0x74u8];
+        fbody.extend_from_slice(&fflags.to_le_bytes());
+        fbody.extend_from_slice(&hsize.to_le_bytes());
+        fbody.extend_from_slice(&(slice.len() as u32).to_le_bytes());
+        fbody.extend_from_slice(&(unpacked_len as u32).to_le_bytes());
+        fbody.push(2); // host_os = Win32
+        fbody.extend_from_slice(&file_crc32.to_le_bytes());
+        fbody.extend_from_slice(&0u32.to_le_bytes()); // ftime
+        fbody.push(29); // unp_ver = 29 (RAR 2.9 / RAR4)
+        fbody.push(method); // e.g. 0x31 (Fastest)
+        fbody.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        fbody.extend_from_slice(&0x20u32.to_le_bytes()); // attr
+        fbody.extend_from_slice(name_bytes);
+        let fcrc = (crc32fast::hash(&fbody) & 0xFFFF) as u16;
+        buf.extend_from_slice(&fcrc.to_le_bytes());
+        buf.extend_from_slice(&fbody);
+        buf.extend_from_slice(slice);
+
+        // End of archive header (0x7B)
+        let mut ebody = vec![0x7Bu8];
+        let eflags: u16 = if split_after { 0x0001 } else { 0x0000 };
+        ebody.extend_from_slice(&eflags.to_le_bytes());
+        ebody.extend_from_slice(&7u16.to_le_bytes());
+        let ecrc = (crc32fast::hash(&ebody) & 0xFFFF) as u16;
+        buf.extend_from_slice(&ecrc.to_le_bytes());
+        buf.extend_from_slice(&ebody);
+
+        let p = dir.join(vname);
+        std::fs::write(&p, &buf).unwrap();
+        out_paths.push(p);
+    }
+    out_paths
+}
+
+#[test]
+fn test_rar4_method_0x31_sym16_multivolume_and_corrupt_control() {
+    let (stream, expected) = super::rar::lz::tests::build_rar29_sym16_and_keep_old_fixture();
+    let expected_crc = crc32fast::hash(&expected);
+
+    let dir = tempdir().unwrap();
+    let ok_dir = dir.path().join("ok_vols");
+    std::fs::create_dir_all(&ok_dir).unwrap();
+    let vols = write_raw_rar4_multivolume(
+        &ok_dir,
+        &["sample.rar", "sample.r00", "sample.r01"],
+        "payload.iso",
+        &stream,
+        expected.len() as u64,
+        expected_crc,
+        0x31,
+    );
+
+    let out_ok = dir.path().join("out_ok");
+    match extract_archive_set(&vols[0], &vols, &out_ok, false, &[]).unwrap() {
+        ExtractOutcome::Success(rep) => {
+            assert_eq!(rep.format, ArchiveFormat::Rar4);
+            assert_eq!(rep.extracted_files, vec![out_ok.join("payload.iso")]);
+            assert_eq!(std::fs::read(&rep.extracted_files[0]).unwrap(), expected);
+        }
+        other => panic!("expected Success for RAR4 method 0x31 sym16 multivolume, got {other:?}"),
+    }
+
+    // Corrupt control sample: flip bits inside the compressed stream and verify extraction fails
+    // without publishing a partial output file.
+    let mut bad_stream = stream.clone();
+    bad_stream[20] ^= 0xFF;
+    bad_stream[21] ^= 0x55;
+    let bad_dir = dir.path().join("bad_vols");
+    std::fs::create_dir_all(&bad_dir).unwrap();
+    let bad_vols = write_raw_rar4_multivolume(
+        &bad_dir,
+        &["sample.rar", "sample.r00", "sample.r01"],
+        "payload.iso",
+        &bad_stream,
+        expected.len() as u64,
+        expected_crc,
+        0x31,
+    );
+    let out_bad = dir.path().join("out_bad");
+    match extract_archive_set(&bad_vols[0], &bad_vols, &out_bad, false, &[]).unwrap() {
+        ExtractOutcome::Corrupt(_) => {}
+        other => panic!("corrupted RAR4 compressed stream must return Corrupt, got {other:?}"),
+    }
+    assert!(
+        !out_bad.join("payload.iso").exists(),
+        "corrupted RAR4 archive must not leave a partial payload.iso published"
+    );
+}
+
 #[test]
 fn test_rar_legacy_set_starting_at_r00_is_detected_by_first_volume_flag() {
     let dir = tempdir().unwrap();
