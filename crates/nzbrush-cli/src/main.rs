@@ -1,12 +1,12 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use nzbrush_api::spawn_http_server;
 use nzbrush_core::config::Config;
 use nzbrush_core::migrate::{
     import_legacy_history_json, import_legacy_ini_with_context, import_legacy_queue_json_detailed,
 };
 use nzbrush_core::state::StateStore;
 use nzbrush_engine::engine::NzbEngine;
+use nzbrush_host::{load_or_default_config, serve, ServeOptions};
 use std::path::PathBuf;
 use tracing_subscriber::EnvFilter;
 
@@ -175,88 +175,17 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Commands::Serve { host, port } => {
-            let config_path = cli
-                .config
-                .clone()
-                .unwrap_or_else(|| cli.data_dir.join("nzbrush.toml"));
-            loop {
-                let mut cfg = load_or_default_config(Some(&config_path), &cli.data_dir)?;
-                if let Some(ref h) = host {
-                    cfg.host = h.clone();
-                }
-                if let Some(p) = port {
-                    cfg.port = p;
-                }
-                let raw_host = cfg.host.trim();
-                let bind_addr = if raw_host.contains(':')
-                    && !(raw_host.starts_with('[') && raw_host.ends_with(']'))
-                {
-                    format!("[{raw_host}]:{}", cfg.port)
-                } else {
-                    format!("{raw_host}:{}", cfg.port)
-                };
-                let engine = NzbEngine::with_config_path(cfg.clone(), config_path.clone())?;
-                let _ = engine.queue_repair();
-
-                let (local_addr, mut server_handle) =
-                    spawn_http_server(engine.clone(), &bind_addr).await?;
-                tracing::info!("NZBrush listening on http://{}", local_addr);
-
-                // Dispatch daemon startup notification across configured channels
-                engine.notify_startup().await;
-
-                // Check provider account expiry warnings on startup
-                let expiry_warnings = engine.check_and_notify_server_expiries().await;
-                for w in expiry_warnings {
-                    tracing::warn!("{w}");
-                }
-
-                // Spawn all 5 background daemon loops:
-                // 1. Download worker
-                // 2. Concurrent Post-Processing worker
-                // 3. Watch-folder scanner
-                // 4. Periodic RSS poller (yields to enabled ReadRss schedules)
-                // 5. Periodic Schedule ticker
-                let bg_loops = engine.spawn_background_loops();
-
-                let should_restart = tokio::select! {
-                    _ = wait_for_termination_signal() => {
-                        tracing::info!("Shutting down NZBrush gracefully...");
-                        false
-                    }
-                    _ = engine.wait_for_shutdown() => engine.restart_requested(),
-                };
-                if should_restart {
-                    tracing::info!("Restarting NZBrush with the saved configuration");
-                    let _ = engine.persist_config();
-                }
-
-                // Emit initial shutdown notification before draining/flushing active workers
-                engine.notify_shutting_down().await;
-                // Gracefully stop active downloads & post-processing so cached segments flush to disk and SQLite commits cleanly
-                engine.request_shutdown();
-                engine
-                    .wait_for_active_flush(std::time::Duration::from_secs(5))
-                    .await;
-                engine.notify_shutdown().await;
-
-                bg_loops.abort_all();
-                if tokio::time::timeout(std::time::Duration::from_secs(5), &mut server_handle)
-                    .await
-                    .is_err()
-                {
-                    server_handle.abort();
-                    let _ = server_handle.await;
-                }
-                engine.disconnect_idle_connections().await;
-
-                if !should_restart {
-                    break;
-                }
-                // Brief pause so OS releases listening socket before re-binding
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            }
-            Ok(())
+            let opts = ServeOptions {
+                config_path: cli
+                    .config
+                    .clone()
+                    .unwrap_or_else(|| cli.data_dir.join("nzbrush.toml")),
+                data_dir: cli.data_dir.clone(),
+                host,
+                port,
+                http: true,
+            };
+            serve(&opts, wait_for_termination_signal(), |_| {}).await
         }
     }
 }
@@ -280,14 +209,4 @@ async fn wait_for_termination_signal() {
     {
         let _ = tokio::signal::ctrl_c().await;
     }
-}
-
-fn load_or_default_config(config_path: Option<&std::path::Path>, data_dir: &std::path::Path) -> Result<Config> {
-    if let Some(p) = config_path {
-        if p.exists() {
-            return Ok(Config::load_toml(p)?);
-        }
-    }
-    let cfg = Config::with_base_dir(data_dir);
-    Ok(cfg)
 }

@@ -1398,6 +1398,7 @@ dependencies = [
  "nzbrush-api",
  "nzbrush-core",
  "nzbrush-engine",
+ "nzbrush-host",
  "reqwest",
  "serde_json",
  "tempfile",
@@ -1463,6 +1464,19 @@ dependencies = [
  "url",
  "uuid",
  "webpki-roots 0.26.11",
+]
+
+[[package]]
+name = "nzbrush-host"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "nzbrush-api",
+ "nzbrush-core",
+ "nzbrush-engine",
+ "tempfile",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

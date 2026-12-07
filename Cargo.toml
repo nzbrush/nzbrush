@@ -5,6 +5,7 @@ members = [
     "crates/nzbrush-nntp",
     "crates/nzbrush-engine",
     "crates/nzbrush-api",
+    "crates/nzbrush-host",
     "crates/nzbrush-cli",
     "crates/nzbrush-testkit",
 ]
@@ -64,6 +65,7 @@ nzbrush-core = { path = "crates/nzbrush-core" }
 nzbrush-nntp = { path = "crates/nzbrush-nntp" }
 nzbrush-engine = { path = "crates/nzbrush-engine" }
 nzbrush-api = { path = "crates/nzbrush-api" }
+nzbrush-host = { path = "crates/nzbrush-host" }
 
 [profile.release]
 lto = "thin"
