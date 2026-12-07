@@ -333,9 +333,8 @@ pub fn evaluate_key(cfg: &Config, provided: Option<&str>) -> KeyScope {
 /// Validate credentials already present in query parameters or `X-Api-Key` before reading
 /// a POST request body.
 ///
-/// Returns `Ok(true)` if a valid key has already passed authorization, `Ok(false)` if no key
-/// has been supplied yet (or the endpoint is public), or `Err((status, message))` if a supplied
-/// key is invalid or unauthorized.
+/// Returns `Ok(true)` after authorization and `Ok(false)` for a public endpoint or when the
+/// key or config subcommand is still pending. Invalid or unauthorized requests return an error.
 pub fn validate_early_request_auth(
     cfg: &Config,
     params: &HashMap<String, String>,
@@ -360,14 +359,18 @@ pub fn validate_early_request_auth(
         return Err((StatusCode::UNAUTHORIZED, "API Key Incorrect"));
     }
     if !mode.is_empty() {
-        // The config subcommand can arrive later in a form field. For the
-        // preliminary check allow the timer's exposure levels; dispatch checks
-        // the merged parameters, and file parts have a separate upload check.
-        let name = params.get("name").map(String::as_str)
-            .or_else(|| (mode == "config").then_some("set_pause"));
-        authorize_api_action(cfg, &mode, name, scope, client)
-            .map_err(|msg| (auth_failure_status(scope), msg))?;
-        return Ok(true);
+        let name = params.get("name").map(String::as_str);
+        let auth = authorize_api_action(cfg, &mode, name, scope, client);
+        if auth.is_err() && mode == "config" && name.is_none() {
+            // A form may still supply set_pause. Read its text fields, but do not
+            // mark it authorized before dispatch sees the actual subcommand.
+            authorize_api_action(cfg, &mode, Some("set_pause"), scope, client)
+                .map_err(|msg| (auth_failure_status(scope), msg))?;
+            return Ok(false);
+        }
+        return auth
+            .map(|()| true)
+            .map_err(|msg| (auth_failure_status(scope), msg));
     }
     if !client.is_local && cfg.inet_exposure == InetExposure::LocalOnly {
         return Err((StatusCode::FORBIDDEN, "Access denied from external address"));
@@ -583,6 +586,22 @@ mod tests {
         assert_eq!(
             authorize_file_upload(&cfg, &empty_params, &good_headers, &local),
             Ok(KeyScope::NzbKey)
+        );
+
+        let external = ClientAccess { is_local: false, ..local };
+        cfg.inet_exposure = InetExposure::FullWebNoConfig;
+        let mut timer_form = HashMap::from([
+            ("mode".to_owned(), "config".to_owned()),
+            ("apikey".to_owned(), "full-key".to_owned()),
+        ]);
+        assert_eq!(
+            validate_early_request_auth(&cfg, &timer_form, &empty_headers, &external),
+            Ok(false)
+        );
+        timer_form.insert("name".to_owned(), "set_pause".to_owned());
+        assert_eq!(
+            validate_early_request_auth(&cfg, &timer_form, &empty_headers, &external),
+            Ok(true)
         );
 
         // nzb_key cannot upload to non-add modes like retry -> 403 Forbidden.
