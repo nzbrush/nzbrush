@@ -92,10 +92,13 @@ pub(super) fn discover_rar_volumes_cancellable(
         .unwrap_or_default();
 
     let first_parsed = parse_rar_volume_name(&first_name);
+    // Volumes of one set live side by side. Callers pass a recursive job listing, so a
+    // same-named set in a sibling directory (`CD1/x.r00`, `CD2/x.r00`) must not be mixed in.
+    let first_dir = first_volume.parent();
 
     for p in all_files {
         check_cancelled(cancel)?;
-        if !p.exists() {
+        if p.parent() != first_dir || !p.exists() {
             continue;
         }
         let fname = p
@@ -147,16 +150,13 @@ pub(super) fn discover_rar_volumes_cancellable(
     }
 
     // The same volume can appear twice under one lowercased name: case variants on a
-    // case-sensitive filesystem (`x.r00` and `x.R00`) or a copy in a subdirectory. Feeding
+    // case-sensitive filesystem (`x.r00` and `x.R00`) or a repeated input entry. Feeding
     // both would duplicate a volume, so keep one per (order, lowercased name), preferring
-    // the caller's first volume, then the first volume's directory, then the byte-wise
-    // smallest path for determinism.
-    let first_dir = first_volume.parent();
+    // the caller's first volume and then the byte-wise smallest path for determinism.
     candidates.sort_by(|a, b| {
         a.0.cmp(&b.0)
             .then_with(|| a.1.cmp(&b.1))
             .then_with(|| (a.2 != first_volume).cmp(&(b.2 != first_volume)))
-            .then_with(|| (a.2.parent() != first_dir).cmp(&(b.2.parent() != first_dir)))
             .then_with(|| a.2.cmp(&b.2))
     });
     candidates.dedup_by(|later, kept| later.0 == kept.0 && later.1 == kept.1);

@@ -1776,40 +1776,41 @@ fn test_rar_legacy_set_starting_at_r00_is_detected_by_first_volume_flag() {
 }
 
 #[test]
-fn test_rar_discovery_drops_case_variant_and_subdirectory_duplicates() {
+fn test_rar_discovery_stays_in_first_volume_dir_and_drops_duplicate_entries() {
     let dir = tempdir().unwrap();
-    let payload: Vec<u8> = (0..48u32).map(|i| (i * 13 + 5) as u8).collect();
-    let vols = create_rar4_volumes(
-        &[("dup.bin", &payload)],
-        dir.path(),
-        &["dup.rar".into(), "dup.r00".into(), "dup.r01".into()],
-        None,
-    )
-    .unwrap();
-    // A case-variant copy of `.r00` in a subdirectory shares the lowercased name and order.
-    let sub = dir.path().join("sub");
-    std::fs::create_dir_all(&sub).unwrap();
-    let dup_r00 = sub.join("dup.R00");
-    std::fs::copy(&vols[1], &dup_r00).unwrap();
+    let make_set = |sub: &str, seed: u32, count: usize| {
+        let set_dir = dir.path().join(sub);
+        std::fs::create_dir_all(&set_dir).unwrap();
+        let mut names = vec!["x.rar".to_string()];
+        names.extend((0..count - 1).map(|i| format!("x.r{i:02}")));
+        let payload: Vec<u8> = (0..16 * count as u32)
+            .map(|i| (i * 13 + seed) as u8)
+            .collect();
+        let vols = create_rar4_volumes(&[("x.bin", &payload)], &set_dir, &names, None).unwrap();
+        (vols, payload)
+    };
+    // Multi-disc layout with identical volume names; CD2 has more volumes than CD1.
+    let (cd1, cd1_payload) = make_set("CD1", 5, 3);
+    let (cd2, cd2_payload) = make_set("CD2", 9, 5);
 
-    let all = vec![
-        dup_r00.clone(),
-        vols[2].clone(),
-        vols[1].clone(),
-        vols[0].clone(),
-    ];
-    let discovered = discover_rar_volumes(&vols[0], &all).unwrap();
-    assert_eq!(
-        discovered, vols,
-        "the first volume's directory wins a duplicate slot"
-    );
+    // A repeated input entry for CD1's `.r00` shares the lowercased name and order.
+    let mut all: Vec<PathBuf> = cd2.iter().rev().cloned().collect();
+    all.extend(cd1.iter().cloned());
+    all.push(cd1[1].clone());
 
-    let out = dir.path().join("out_dup");
-    match extract_archive_set(&vols[0], &all, &out, false, &[]).unwrap() {
-        ExtractOutcome::Success(rep) => {
-            assert_eq!(std::fs::read(&rep.extracted_files[0]).unwrap(), payload);
+    assert_eq!(discover_rar_volumes(&cd1[0], &all).unwrap(), cd1);
+    assert_eq!(discover_rar_volumes(&cd2[0], &all).unwrap(), cd2);
+
+    for (first, payload, out) in [
+        (&cd1[0], &cd1_payload, "out_cd1"),
+        (&cd2[0], &cd2_payload, "out_cd2"),
+    ] {
+        match extract_archive_set(first, &all, &dir.path().join(out), false, &[]).unwrap() {
+            ExtractOutcome::Success(rep) => {
+                assert_eq!(&std::fs::read(&rep.extracted_files[0]).unwrap(), payload);
+            }
+            other => panic!("expected Success for {out}, got {other:?}"),
         }
-        other => panic!("expected Success with a duplicated volume present, got {other:?}"),
     }
 }
 
