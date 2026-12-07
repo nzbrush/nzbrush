@@ -10,9 +10,9 @@ use nzbrush_core::config::{Config, PostProcessLevel};
 use nzbrush_core::error::{NzbError, Result};
 use nzbrush_core::par2::{
     load_par2_files, par2_report_owned_paths, repair_par2_set_cancellable,
-    verify_par2_set_cancellable, verify_par2_set_phase1_cancellable,
-    verify_par2_set_phase2_cancellable, verify_par2_set_with_exclusions_cancellable,
-    Par2RepairReport, Par2Set, Par2VerifyReport,
+    verify_par2_set_phase1_with_threads_cancellable, verify_par2_set_phase2_cancellable,
+    verify_par2_set_with_exclusions_and_threads_cancellable,
+    verify_par2_set_with_threads_cancellable, Par2RepairReport, Par2Set, Par2VerifyReport,
 };
 use nzbrush_core::rar_recovery::{attempt_rar_recovery, is_rar_rev_file, RarRecoveryReport};
 use nzbrush_core::sorting::collect_files_recursive;
@@ -135,6 +135,7 @@ pub(super) async fn run_nested_par2_verify_and_repair(
         let mut all_dir_sets_ok = true;
         let mut dir_rar_recovery_attempted = false;
         let full_md5 = cfg.par2_full_md5_verify;
+        let par2_verify_threads = cfg.par2_threads;
         let multi_set = set_ids.len() > 1;
         let mut prepared_inner: Vec<([u8; 16], Par2Set, Par2VerifyReport)> =
             Vec::with_capacity(set_ids.len());
@@ -150,11 +151,12 @@ pub(super) async fn run_nested_par2_verify_and_repair(
                 let dir_v = dir.clone();
                 let cancel_v = Arc::clone(cancel);
                 let (set, vrep) = tokio::task::spawn_blocking(move || {
-                    let vrep = verify_par2_set_phase1_cancellable(
+                    let vrep = verify_par2_set_phase1_with_threads_cancellable(
                         &set,
                         &dir_v,
                         None,
                         full_md5,
+                        par2_verify_threads,
                         Some(&cancel_v),
                     )?;
                     Ok::<_, NzbError>((set, vrep))
@@ -177,11 +179,12 @@ pub(super) async fn run_nested_par2_verify_and_repair(
                 let dir_v = dir.clone();
                 let cancel_v = Arc::clone(cancel);
                 let (set, vrep) = tokio::task::spawn_blocking(move || {
-                    let vrep = verify_par2_set_cancellable(
+                    let vrep = verify_par2_set_with_threads_cancellable(
                         &set,
                         &dir_v,
                         None,
                         full_md5,
+                        par2_verify_threads,
                         Some(&cancel_v),
                     )?;
                     Ok::<_, NzbError>((set, vrep))
@@ -253,12 +256,13 @@ pub(super) async fn run_nested_par2_verify_and_repair(
                             let dir_v2 = dir.clone();
                             let cancel_v2 = Arc::clone(cancel);
                             let (re_set, re_vrep) = tokio::task::spawn_blocking(move || {
-                                let rv = verify_par2_set_with_exclusions_cancellable(
+                                let rv = verify_par2_set_with_exclusions_and_threads_cancellable(
                                     &set,
                                     &dir_v2,
                                     None,
                                     full_md5,
                                     &exclude_extra,
+                                    par2_verify_threads,
                                     Some(&cancel_v2),
                                 )?;
                                 Ok::<_, NzbError>((set, rv))

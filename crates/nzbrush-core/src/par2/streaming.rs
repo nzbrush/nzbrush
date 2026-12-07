@@ -104,6 +104,27 @@ impl RollingCrc32 {
     }
 }
 
+/// 32 KiB L1d-resident 262,144-bit bloom/bitmap pre-filter for `RollingCrc32` sliding-window scans.
+pub(super) type Crc32Bitmap = [u64; 4096];
+
+#[inline(always)]
+fn crc_bitmap_slot(crc: u32) -> (usize, u64) {
+    let mixed = crc ^ (crc >> 18);
+    (((mixed >> 6) & 4095) as usize, 1u64 << (mixed & 63))
+}
+
+#[inline(always)]
+pub(super) fn crc_bitmap_set(bitmap: &mut Crc32Bitmap, crc: u32) {
+    let (word, mask) = crc_bitmap_slot(crc);
+    bitmap[word] |= mask;
+}
+
+#[inline(always)]
+pub(super) fn crc_bitmap_contains(bitmap: &Crc32Bitmap, crc: u32) -> bool {
+    let (word, mask) = crc_bitmap_slot(crc);
+    (bitmap[word] & mask) != 0
+}
+
 /// Sanitize and resolve a PAR2 descriptor filename strictly inside `work_dir`.
 ///
 /// - Normalizes Windows `\` separators to `/`.
@@ -267,14 +288,20 @@ impl RepairMd5 {
     }
 }
 
+/// Maximum per-worker multi-lane verification scratch buffer (4 MiB).
+pub(super) const MAX_GROUP_SCRATCH_BYTES: usize = 4 * 1024 * 1024;
+
 /// Verify `expected.len()` (<= `md5_lanes::MAX_LANES`) full, adjacent equal-sized slices with
 /// multi-buffer MD5, without altering the last-slice zero padding rules.
 pub(super) fn verify_slice_group(data: &[u8], size: usize, expected: &[Par2SliceChecksum]) -> Vec<bool> {
-    let slices: Vec<&[u8]> = (0..expected.len())
-        .map(|i| &data[i * size..(i + 1) * size])
-        .collect();
-    let md5 = md5_lanes::digest_many(&slices);
-    slices
+    let g = expected.len();
+    debug_assert!((1..=md5_lanes::MAX_LANES).contains(&g));
+    let mut slices: [&[u8]; md5_lanes::MAX_LANES] = [&[]; md5_lanes::MAX_LANES];
+    for (i, slot) in slices.iter_mut().take(g).enumerate() {
+        *slot = &data[i * size..(i + 1) * size];
+    }
+    let md5 = md5_lanes::digest_many(&slices[..g]);
+    slices[..g]
         .iter()
         .zip(expected)
         .zip(md5)
@@ -282,12 +309,122 @@ pub(super) fn verify_slice_group(data: &[u8], size: usize, expected: &[Par2Slice
         .collect()
 }
 
-/// Slices per multi-buffer verification group: the MD5 kernel's natural width, capped so a
-/// group of `slice_size` slices stays within 4 MiB of scratch (never below 4 slices).
-pub(super) fn slice_group_len(slice_size: usize) -> usize {
+/// Natural SIMD multi-buffer MD5 lane width (16 on NEON/AVX2/AVX-512, 8 on SSE2).
+#[inline]
+pub(super) fn max_md5_group_width() -> usize {
     md5_lanes::group_width()
-        .min((4 * 1024 * 1024) / slice_size.max(1))
-        .max(4)
+}
+
+/// Contiguous sequential multi-buffer group width capped at 8 MiB scratch for single-pass
+/// sequential extra-file verification where whole-file MD5 is updated alongside slice groups.
+#[inline]
+pub(super) fn sequential_slice_group_len(slice_size: usize) -> usize {
+    md5_lanes::group_width().min((8 * 1024 * 1024) / slice_size.max(1))
+}
+
+/// Positioned file reader abstracting lock-free `pread` on Unix and `seek + read_exact` elsewhere.
+pub(super) struct PositionedReader<'a> {
+    #[cfg(unix)]
+    file: &'a std::fs::File,
+    #[cfg(not(unix))]
+    file: &'a mut std::fs::File,
+}
+
+impl<'a> PositionedReader<'a> {
+    #[cfg(unix)]
+    #[inline]
+    pub(super) fn new(file: &'a std::fs::File) -> Self {
+        Self { file }
+    }
+
+    #[cfg(not(unix))]
+    #[inline]
+    pub(super) fn new(file: &'a mut std::fs::File) -> Self {
+        Self { file }
+    }
+
+    #[inline]
+    pub(super) fn read_exact_at(&mut self, offset: u64, dst: &mut [u8]) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            self.file.read_exact_at(dst, offset)
+        }
+        #[cfg(not(unix))]
+        {
+            use std::io::{Read, Seek, SeekFrom};
+            self.file.seek(SeekFrom::Start(offset))?;
+            self.file.read_exact(dst)
+        }
+    }
+}
+
+/// Verify `expected.len()` (`4..=md5_lanes::MAX_LANES`) full, adjacent equal-sized slices starting
+/// at `base_offset` using SIMD multi-lane MD5 + CRC32 while keeping `scratch` bounded to 4 MiB
+/// regardless of `slice_size`.
+///
+/// Returns `(per_lane_valid, bytes_read, scratch_holds_contiguous_slices)`.
+pub(super) fn verify_slice_group_at(
+    reader: &mut PositionedReader<'_>,
+    base_offset: u64,
+    slice_size: usize,
+    expected: &[Par2SliceChecksum],
+    scratch: &mut Vec<u8>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<(Vec<bool>, u64, bool)> {
+    let g = expected.len();
+    debug_assert!((1..=md5_lanes::MAX_LANES).contains(&g));
+    let total_bytes = g * slice_size;
+    if total_bytes <= MAX_GROUP_SCRATCH_BYTES {
+        if scratch.len() < total_bytes {
+            scratch.resize(total_bytes, 0);
+        }
+        reader.read_exact_at(base_offset, &mut scratch[..total_bytes])?;
+        let res = verify_slice_group(&scratch[..total_bytes], slice_size, expected);
+        return Ok((res, total_bytes as u64, true));
+    }
+
+    let chunk_cap = ((MAX_GROUP_SCRATCH_BYTES / g) & !63usize)
+        .max(64 * 1024)
+        .min(slice_size);
+    let need_scratch = g * chunk_cap;
+    if scratch.len() < need_scratch {
+        scratch.resize(need_scratch, 0);
+    }
+
+    let mut multi_md5 = md5_lanes::MultiMd5::new(g);
+    let mut crcs: [crc32fast::Hasher; md5_lanes::MAX_LANES] =
+        std::array::from_fn(|_| crc32fast::Hasher::new());
+    let mut chunk_off = 0usize;
+    let mut bytes_read = 0u64;
+
+    while chunk_off < slice_size {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err(NzbError::Cancelled);
+        }
+        let step = (slice_size - chunk_off).min(chunk_cap);
+        for (lane, crc) in crcs.iter_mut().take(g).enumerate() {
+            let file_off = base_offset + (lane * slice_size + chunk_off) as u64;
+            let dst = &mut scratch[lane * step..(lane + 1) * step];
+            reader.read_exact_at(file_off, dst)?;
+            bytes_read += step as u64;
+            crc.update(dst);
+        }
+        let mut lane_slices: [&[u8]; md5_lanes::MAX_LANES] = [&[]; md5_lanes::MAX_LANES];
+        for (lane, slot) in lane_slices.iter_mut().take(g).enumerate() {
+            *slot = &scratch[lane * step..(lane + 1) * step];
+        }
+        multi_md5.update(&lane_slices[..g]);
+        chunk_off += step;
+    }
+
+    let md5_digests = multi_md5.finish();
+    let mut out = Vec::with_capacity(g);
+    for lane in 0..g {
+        let crc_ok = crcs[lane].clone().finalize() == expected[lane].crc32;
+        out.push(md5_digests[lane] == expected[lane].md5 && crc_ok);
+    }
+    Ok((out, bytes_read, false))
 }
 
 use std::sync::Arc;

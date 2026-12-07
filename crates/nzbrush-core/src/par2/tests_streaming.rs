@@ -522,6 +522,8 @@ fn test_par2_sliding_window_respects_cancellation() {
     let mut roller = RollingCrc32::new(slice_size as usize);
     let mut full_crc_map: FullSliceCrcMap = HashMap::new();
     full_crc_map.insert(0xDEAD_BEEF, vec![(0, 0, [0u8; 16])]);
+    let mut crc_bitmap: Crc32Bitmap = [0u64; 4096];
+    crc_bitmap_set(&mut crc_bitmap, 0xDEAD_BEEF);
     let mut still_damaged = std::collections::HashSet::from([(0usize, 0usize)]);
     let mut hits = Vec::new();
     let mut scan_buf = Vec::new();
@@ -530,6 +532,7 @@ fn test_par2_sliding_window_respects_cancellation() {
     let cancel = AtomicBool::new(true);
     let mut ctx = SlidingScanContext {
         slice_size: slice_size as usize,
+        crc_bitmap: &crc_bitmap,
         full_crc_map: &full_crc_map,
         still_damaged: &mut still_damaged,
         hits: &mut hits,
@@ -969,4 +972,58 @@ fn test_par2_phase2_exclusion_skips_other_sets_files() {
         vrep_no_excl.disk_reread_bytes >= vrep_with_excl.disk_reread_bytes + data_b.len() as u64,
         "unexcluded verify should have scanned set_b_large.bin"
     );
+}
+
+#[test]
+fn test_large_slice_chunked_multilane_and_parallel_phase1_verify() {
+    // 6 x 1.5 MiB slices = 9 MiB (> 4 MiB threshold and slice_size > 1 MiB) exercises BOTH
+    // chunked multi-lane `verify_slice_group_at` AND multi-threaded Phase 1 verification.
+    let dir = tempdir().unwrap();
+    let slice_size = 1_572_864u64; // 1.5 MiB
+    let file_path = dir.path().join("large_slices.bin");
+    let total_len = (6 * slice_size as usize) + 65_536; // 6 full slices + 1 partial tail slice
+    let data: Vec<u8> = (0..total_len)
+        .map(|i| ((i.wrapping_mul(131).wrapping_add(17) ^ (i >> 9)) & 0xFF) as u8)
+        .collect();
+    std::fs::write(&file_path, &data).unwrap();
+
+    let par2_paths = create_par2_set(
+        std::slice::from_ref(&file_path),
+        dir.path(),
+        "large_multilane",
+        slice_size,
+        &[(0, 2)],
+    )
+    .unwrap();
+    let sets = load_par2_files(&par2_paths).unwrap();
+    let set = sets.values().next().unwrap();
+
+    let v1 =
+        verify_par2_set_with_threads_cancellable(set, dir.path(), None, true, 1, None).unwrap();
+    let v4 =
+        verify_par2_set_with_threads_cancellable(set, dir.path(), None, true, 4, None).unwrap();
+    assert!(!v1.needs_repair);
+    assert!(!v4.needs_repair);
+    assert_eq!(v1.valid_slices, 7);
+    assert_eq!(v4.valid_slices, 7);
+    assert_eq!(v1.disk_reread_bytes, total_len as u64);
+    assert_eq!(v4.disk_reread_bytes, total_len as u64);
+
+    // Corrupt slice 3 inside the 6-slice chunked multi-lane group and verify detection + repair
+    let mut damaged = data.clone();
+    damaged[3 * (slice_size as usize) + 900_123] ^= 0x80;
+    std::fs::write(&file_path, &damaged).unwrap();
+
+    let vd1 = verify_par2_set_phase1_with_threads_cancellable(set, dir.path(), None, true, 1, None)
+        .unwrap();
+    let vd4 = verify_par2_set_phase1_with_threads_cancellable(set, dir.path(), None, true, 4, None)
+        .unwrap();
+    assert_eq!(vd1.files[0].damaged_slices, vec![3]);
+    assert_eq!(vd4.files[0].damaged_slices, vec![3]);
+    assert_eq!(vd1.disk_reread_bytes, vd4.disk_reread_bytes);
+
+    let rrep = repair_par2_set_cancellable(set, dir.path(), &vd4, true, 2, 64, None).unwrap();
+    assert_eq!(rrep.repaired_slices, 1);
+    assert!(rrep.verified_after_repair);
+    assert_eq!(std::fs::read(&file_path).unwrap(), data);
 }

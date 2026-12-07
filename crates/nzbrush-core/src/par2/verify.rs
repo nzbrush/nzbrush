@@ -1,12 +1,15 @@
 use super::packets::{load_recovery_slices_from_files, Par2Set, Par2SliceChecksum};
 use super::streaming::{
-    compute_slice_checksum, compute_slice_crc32, safe_par2_target_path, slice_group_len,
-    verify_slice_group, RollingCrc32, StreamingPar2Verifier,
+    compute_slice_checksum, compute_slice_crc32, crc_bitmap_contains, crc_bitmap_set,
+    safe_par2_target_path, sequential_slice_group_len, verify_slice_group, Crc32Bitmap,
+    RollingCrc32, StreamingPar2Verifier,
 };
+use super::verify_phase1::{verify_par2_set_phase1_inner, Phase1DamagedCache};
+pub use super::verify_phase1::{Par2FileVerifyStatus, Par2SliceLocation, Par2VerifyReport};
 use crate::error::{NzbError, Result};
 use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -47,47 +50,6 @@ pub fn refresh_recovery_slices(
     Ok(added)
 }
 
-
-/// Source location of a verified PAR2 slice found outside its canonical path or offset.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Par2SliceLocation {
-    pub source_path: PathBuf,
-    pub byte_offset: u64,
-    pub byte_len: usize,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Par2FileVerifyStatus {
-    pub filename: String,
-    pub present: bool,
-    pub total_slices: usize,
-    pub valid_slices: usize,
-    pub damaged_slices: Vec<usize>,
-    pub verified_without_reread: bool,
-    #[serde(default)]
-    pub matched_source_path: Option<PathBuf>,
-    #[serde(default)]
-    pub relocated_slices: BTreeMap<usize, Par2SliceLocation>,
-    #[serde(default)]
-    pub needs_reconstruction: bool,
-    #[serde(default)]
-    pub unsafe_path: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Par2VerifyReport {
-    pub set_id: String,
-    pub total_slices: usize,
-    pub valid_slices: usize,
-    pub missing_or_damaged_slices: usize,
-    pub available_recovery_slices: usize,
-    pub repairable: bool,
-    pub needs_repair: bool,
-    pub disk_reread_bytes: u64,
-    pub files: Vec<Par2FileVerifyStatus>,
-    #[serde(default)]
-    pub full_md5_verified: bool,
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Par2RepairReport {
@@ -284,6 +246,7 @@ struct DamagedByteInterval {
 
 pub(super) struct SlidingScanContext<'a> {
     pub(super) slice_size: usize,
+    pub(super) crc_bitmap: &'a Crc32Bitmap,
     pub(super) full_crc_map: &'a FullSliceCrcMap,
     pub(super) still_damaged: &'a mut std::collections::HashSet<(usize, usize)>,
     pub(super) hits: &'a mut Vec<SlidingScanHit>,
@@ -319,35 +282,55 @@ fn scan_buffer_sliding_window(
             seeded = true;
             bytes_since_cancel += w;
         }
-        let crc = roller.value();
-        if let Some(cands) = ctx.full_crc_map.get(&crc) {
-            if cands
-                .iter()
-                .any(|&(fi, si, _)| ctx.still_damaged.contains(&(fi, si)))
-            {
-                let md5: [u8; 16] = Md5::digest(&data[cursor..cursor + w]).into();
-                let mut matched_any = false;
-                let file_off = base_offset + cursor as u64;
-                for &(fi, si, expected_md5) in cands {
-                    if expected_md5 == md5 && ctx.still_damaged.remove(&(fi, si)) {
-                        ctx.hits.push(SlidingScanHit {
-                            file_idx: fi,
-                            local_idx: si,
-                            source_path: source_path.to_path_buf(),
-                            byte_offset: file_off,
-                            byte_len: w,
-                        });
-                        matched_any = true;
-                    }
+
+        let max_steps = (data.len() - w - cursor)
+            .min((256 * 1024usize).saturating_sub(bytes_since_cancel).max(1));
+        if max_steps > 0 {
+            let outs = &data[cursor..cursor + max_steps];
+            let ins = &data[cursor + w..cursor + w + max_steps];
+            let mut step = 0usize;
+            while step < max_steps {
+                if crc_bitmap_contains(ctx.crc_bitmap, roller.value()) {
+                    break;
                 }
-                if matched_any {
-                    *last_match_end = Some(file_off + w as u64);
-                    if ctx.still_damaged.is_empty() {
-                        return Ok(());
+                roller.roll(outs[step], ins[step]);
+                step += 1;
+            }
+            cursor += step;
+            bytes_since_cancel += step;
+        }
+
+        let crc = roller.value();
+        if crc_bitmap_contains(ctx.crc_bitmap, crc) {
+            if let Some(cands) = ctx.full_crc_map.get(&crc) {
+                if cands
+                    .iter()
+                    .any(|&(fi, si, _)| ctx.still_damaged.contains(&(fi, si)))
+                {
+                    let md5: [u8; 16] = Md5::digest(&data[cursor..cursor + w]).into();
+                    let mut matched_any = false;
+                    let file_off = base_offset + cursor as u64;
+                    for &(fi, si, expected_md5) in cands {
+                        if expected_md5 == md5 && ctx.still_damaged.remove(&(fi, si)) {
+                            ctx.hits.push(SlidingScanHit {
+                                file_idx: fi,
+                                local_idx: si,
+                                source_path: source_path.to_path_buf(),
+                                byte_offset: file_off,
+                                byte_len: w,
+                            });
+                            matched_any = true;
+                        }
                     }
-                    cursor += w;
-                    seeded = false;
-                    continue;
+                    if matched_any {
+                        *last_match_end = Some(file_off + w as u64);
+                        if ctx.still_damaged.is_empty() {
+                            return Ok(());
+                        }
+                        cursor += w;
+                        seeded = false;
+                        continue;
+                    }
                 }
             }
         }
@@ -458,35 +441,55 @@ pub(super) fn scan_file_range_sliding_window(
                 seeded = true;
                 bytes_since_cancel += w;
             }
-            let crc = roller.value();
-            if let Some(cands) = ctx.full_crc_map.get(&crc) {
-                if cands
-                    .iter()
-                    .any(|&(fi, si, _)| ctx.still_damaged.contains(&(fi, si)))
-                {
-                    let md5: [u8; 16] = Md5::digest(&buf[cursor..cursor + w]).into();
-                    let mut matched_any = false;
-                    let file_off = buf_file_off + cursor as u64;
-                    for &(fi, si, expected_md5) in cands {
-                        if expected_md5 == md5 && ctx.still_damaged.remove(&(fi, si)) {
-                            ctx.hits.push(SlidingScanHit {
-                                file_idx: fi,
-                                local_idx: si,
-                                source_path: path.to_path_buf(),
-                                byte_offset: file_off,
-                                byte_len: w,
-                            });
-                            matched_any = true;
-                        }
+
+            let max_steps = (valid_len - w - cursor)
+                .min((256 * 1024usize).saturating_sub(bytes_since_cancel).max(1));
+            if max_steps > 0 {
+                let outs = &buf[cursor..cursor + max_steps];
+                let ins = &buf[cursor + w..cursor + w + max_steps];
+                let mut step = 0usize;
+                while step < max_steps {
+                    if crc_bitmap_contains(ctx.crc_bitmap, roller.value()) {
+                        break;
                     }
-                    if matched_any {
-                        *last_match_end = Some(file_off + w as u64);
-                        if ctx.still_damaged.is_empty() {
-                            return Ok(());
+                    roller.roll(outs[step], ins[step]);
+                    step += 1;
+                }
+                cursor += step;
+                bytes_since_cancel += step;
+            }
+
+            let crc = roller.value();
+            if crc_bitmap_contains(ctx.crc_bitmap, crc) {
+                if let Some(cands) = ctx.full_crc_map.get(&crc) {
+                    if cands
+                        .iter()
+                        .any(|&(fi, si, _)| ctx.still_damaged.contains(&(fi, si)))
+                    {
+                        let md5: [u8; 16] = Md5::digest(&buf[cursor..cursor + w]).into();
+                        let mut matched_any = false;
+                        let file_off = buf_file_off + cursor as u64;
+                        for &(fi, si, expected_md5) in cands {
+                            if expected_md5 == md5 && ctx.still_damaged.remove(&(fi, si)) {
+                                ctx.hits.push(SlidingScanHit {
+                                    file_idx: fi,
+                                    local_idx: si,
+                                    source_path: path.to_path_buf(),
+                                    byte_offset: file_off,
+                                    byte_len: w,
+                                });
+                                matched_any = true;
+                            }
                         }
-                        cursor += w;
-                        seeded = false;
-                        continue;
+                        if matched_any {
+                            *last_match_end = Some(file_off + w as u64);
+                            if ctx.still_damaged.is_empty() {
+                                return Ok(());
+                            }
+                            cursor += w;
+                            seeded = false;
+                            continue;
+                        }
                     }
                 }
             }
@@ -594,8 +597,6 @@ fn check_tail_targets_in_file(
     Ok(())
 }
 
-type Phase1DamagedCache = HashMap<(usize, usize), Vec<u8>>;
-
 /// Return the canonical on-disk paths of files in `vrep` that exist on disk and matched at least
 /// one valid slice during verification (used to exclude files owned by other PAR2 sets during
 /// Phase 2 extra-file scanning).
@@ -612,272 +613,6 @@ pub fn par2_report_owned_paths(work_dir: &Path, vrep: &Par2VerifyReport) -> Vec<
         }
     }
     out
-}
-
-/// Phase 1 verification only: canonical paths + `StreamingPar2Verifier`, zero extra-file scanning.
-fn verify_par2_set_phase1_inner(
-    set: &Par2Set,
-    work_dir: &Path,
-    streaming: Option<&StreamingPar2Verifier>,
-    full_md5_verify: bool,
-    cancel: Option<&AtomicBool>,
-) -> Result<(Par2VerifyReport, Phase1DamagedCache)> {
-    if set.slice_size == 0 {
-        return Err(NzbError::Par2("PAR2 set missing Main packet / slice_size".into()));
-    }
-    const MAX_PHASE1_DAMAGED_CACHE_BYTES: usize = 4 * 1024 * 1024;
-
-    let slice_size = set.slice_size as usize;
-    let mut total_slices = 0usize;
-    let mut valid_slices = 0usize;
-    let mut missing_or_damaged = 0usize;
-    let mut disk_reread_bytes = 0u64;
-    let mut file_statuses = Vec::new();
-    let mut phase1_damaged_cache: Phase1DamagedCache = HashMap::new();
-    let mut phase1_cache_bytes = 0usize;
-
-    for fid in &set.recovery_file_ids {
-        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-            return Err(NzbError::Cancelled);
-        }
-        let Some(desc) = set.files.get(fid) else {
-            continue;
-        };
-        let f_idx = file_statuses.len();
-        let expected = set.checksums.get(fid);
-        let num_slices = desc.length.div_ceil(set.slice_size) as usize;
-        total_slices += num_slices;
-
-        let Ok(fpath) = safe_par2_target_path(work_dir, &desc.filename) else {
-            missing_or_damaged += num_slices;
-            file_statuses.push(Par2FileVerifyStatus {
-                filename: desc.filename.clone(),
-                present: false,
-                total_slices: num_slices,
-                valid_slices: 0,
-                damaged_slices: (0..num_slices).collect(),
-                verified_without_reread: false,
-                matched_source_path: None,
-                relocated_slices: BTreeMap::new(),
-                needs_reconstruction: false,
-                unsafe_path: true,
-            });
-            continue;
-        };
-
-        if !fpath.is_file() {
-            missing_or_damaged += num_slices;
-            file_statuses.push(Par2FileVerifyStatus {
-                filename: desc.filename.clone(),
-                present: false,
-                total_slices: num_slices,
-                valid_slices: 0,
-                damaged_slices: (0..num_slices).collect(),
-                verified_without_reread: false,
-                matched_source_path: None,
-                relocated_slices: BTreeMap::new(),
-                needs_reconstruction: false,
-                unsafe_path: false,
-            });
-            continue;
-        }
-
-        let cached_map = streaming.and_then(|sv| sv.get_cached_slice_status(&desc.filename));
-
-        // Fast path: if streaming verifier already checked every slice and on-disk length matches
-        if let Some(cached) = cached_map {
-            if cached.len() == num_slices {
-                let meta_len = std::fs::metadata(&fpath)?.len();
-                if meta_len == desc.length {
-                    let mut damaged = Vec::new();
-                    let mut ok_cnt = 0usize;
-                    for sidx in 0..num_slices {
-                        if cached.get(&sidx).copied().unwrap_or(false) {
-                            ok_cnt += 1;
-                        } else {
-                            damaged.push(sidx);
-                        }
-                    }
-                    valid_slices += ok_cnt;
-                    missing_or_damaged += damaged.len();
-                    file_statuses.push(Par2FileVerifyStatus {
-                        filename: desc.filename.clone(),
-                        present: true,
-                        total_slices: num_slices,
-                        valid_slices: ok_cnt,
-                        damaged_slices: damaged,
-                        verified_without_reread: true,
-                        matched_source_path: None,
-                        relocated_slices: BTreeMap::new(),
-                        needs_reconstruction: false,
-                        unsafe_path: false,
-                    });
-                    continue;
-                }
-            }
-        }
-
-        // Per-slice check: reuse any streaming-verified valid slice that lies within `file_len`
-        // and only seek/read slices that were not verified in memory.
-        let mut f = File::open(&fpath)?;
-        let file_len = f.metadata()?.len();
-        let mut damaged = Vec::new();
-        let mut ok_cnt = 0usize;
-        let mut file_reread_bytes = 0u64;
-        let mut buf: Vec<u8> = Vec::new();
-
-        let mut next_slice = 0;
-        while next_slice < num_slices {
-            let sidx = next_slice;
-            next_slice += 1;
-            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                return Err(NzbError::Cancelled);
-            }
-            let offset = (sidx as u64) * set.slice_size;
-            let want_len = ((desc.length - offset).min(set.slice_size)) as usize;
-            if offset >= file_len || (file_len - offset) < (want_len as u64) {
-                damaged.push(sidx);
-                continue;
-            }
-            if cached_map.and_then(|m| m.get(&sidx)) == Some(&true) {
-                ok_cnt += 1;
-                continue;
-            }
-
-            // Bound scratch to 4 MiB and retain sparse-cache and cancellation behavior.
-            let g = if (full_md5_verify || !damaged.is_empty() || file_len != desc.length)
-                && slice_size <= 1024 * 1024
-            {
-                let full = ((desc.length - offset) / set.slice_size)
-                    .min((file_len - offset) / set.slice_size)
-                    .min(slice_group_len(slice_size) as u64) as usize;
-                (0..full)
-                    .take_while(|i| cached_map.and_then(|m| m.get(&(sidx + i))) != Some(&true))
-                    .count()
-            } else {
-                0
-            };
-            if g >= 4 {
-                if let Some(group) = expected.and_then(|e| e.get(sidx..sidx + g)) {
-                    let n = g * slice_size;
-                    buf.resize(n, 0);
-                    f.seek(SeekFrom::Start(offset))?;
-                    f.read_exact(&mut buf[..n])?;
-                    file_reread_bytes += n as u64;
-                    for (i, ok) in verify_slice_group(&buf, slice_size, group)
-                        .into_iter()
-                        .enumerate()
-                    {
-                        if ok {
-                            ok_cnt += 1;
-                        } else {
-                            damaged.push(sidx + i);
-                            if phase1_cache_bytes + slice_size <= MAX_PHASE1_DAMAGED_CACHE_BYTES {
-                                phase1_damaged_cache.insert(
-                                    (f_idx, sidx + i),
-                                    buf[i * slice_size..(i + 1) * slice_size].to_vec(),
-                                );
-                                phase1_cache_bytes += slice_size;
-                            }
-                        }
-                    }
-                    next_slice += g - 1;
-                    continue;
-                }
-            }
-
-            if buf.len() < slice_size {
-                buf.resize(slice_size, 0);
-            }
-            f.seek(SeekFrom::Start(offset))?;
-            f.read_exact(&mut buf[..want_len])?;
-            file_reread_bytes += want_len as u64;
-
-            if let Some(csums) = expected {
-                if sidx < csums.len() {
-                    let use_crc_only =
-                        !full_md5_verify && file_len == desc.length && damaged.is_empty();
-                    let ok = if use_crc_only {
-                        compute_slice_crc32(&buf[..want_len], slice_size) == csums[sidx].crc32
-                    } else {
-                        compute_slice_checksum(&buf[..want_len], slice_size) == csums[sidx]
-                    };
-                    if ok {
-                        ok_cnt += 1;
-                    } else {
-                        damaged.push(sidx);
-                        if phase1_cache_bytes + want_len <= MAX_PHASE1_DAMAGED_CACHE_BYTES {
-                            phase1_damaged_cache.insert((f_idx, sidx), buf[..want_len].to_vec());
-                            phase1_cache_bytes += want_len;
-                        }
-                    }
-                } else {
-                    damaged.push(sidx);
-                }
-            } else {
-                ok_cnt += 1;
-            }
-        }
-
-        // Also check trailing junk bytes beyond desc.length
-        if file_len > desc.length && damaged.is_empty() {
-            let mut md5 = Md5::new();
-            let mut stream_buf = vec![0u8; 256 * 1024];
-            f.seek(SeekFrom::Start(0))?;
-            let mut left = desc.length;
-            while left > 0 {
-                let n = (left as usize).min(stream_buf.len());
-                f.read_exact(&mut stream_buf[..n])?;
-                file_reread_bytes += n as u64;
-                md5.update(&stream_buf[..n]);
-                left -= n as u64;
-            }
-            let actual_full: [u8; 16] = md5.finalize().into();
-            if actual_full != desc.hash_full && num_slices > 0 {
-                damaged.push(num_slices - 1);
-                ok_cnt = ok_cnt.saturating_sub(1);
-            }
-        }
-
-        disk_reread_bytes += file_reread_bytes;
-        valid_slices += ok_cnt;
-        missing_or_damaged += damaged.len();
-        file_statuses.push(Par2FileVerifyStatus {
-            filename: desc.filename.clone(),
-            present: true,
-            total_slices: num_slices,
-            valid_slices: ok_cnt,
-            damaged_slices: damaged,
-            verified_without_reread: file_reread_bytes == 0,
-            matched_source_path: None,
-            relocated_slices: BTreeMap::new(),
-            needs_reconstruction: false,
-            unsafe_path: false,
-        });
-    }
-
-    let available_recovery_slices = set.recovery_slices.len();
-    let has_unsafe = file_statuses.iter().any(|f| f.unsafe_path);
-    let needs_repair = missing_or_damaged > 0
-        || has_unsafe
-        || file_statuses.iter().any(|f| f.needs_reconstruction);
-    let repairable = !has_unsafe && (!needs_repair || available_recovery_slices >= missing_or_damaged);
-
-    Ok((
-        Par2VerifyReport {
-            set_id: set.set_id_hex(),
-            total_slices,
-            valid_slices,
-            missing_or_damaged_slices: missing_or_damaged,
-            available_recovery_slices,
-            repairable,
-            needs_repair,
-            disk_reread_bytes,
-            files: file_statuses,
-            full_md5_verified: full_md5_verify,
-        },
-        phase1_damaged_cache,
-    ))
 }
 
 /// Phase 2 verification: cross-file rename discovery (`hash_16k`) + O(1) Rolling CRC32
@@ -1030,9 +765,9 @@ fn verify_par2_set_phase2_inner(
                         let offset = (sidx as u64) * set.slice_size;
                         let want_len = ((desc.length - offset).min(set.slice_size)) as usize;
 
-                        let g = if full_md5_verify && slice_size <= 1024 * 1024 {
+                        let g = if full_md5_verify {
                             ((desc.length - offset) / set.slice_size)
-                                .min(slice_group_len(slice_size) as u64)
+                                .min(sequential_slice_group_len(slice_size) as u64)
                                 .min(csums.len().saturating_sub(sidx) as u64)
                                 as usize
                         } else {
@@ -1198,6 +933,10 @@ fn verify_par2_set_phase2_inner(
     // Step 2b: O(1) Rolling CRC32 sliding-window byte scan for shifted or unindexed slices.
     if vrep.missing_or_damaged_slices > 0 && slice_size >= 4 {
         let mut full_crc_map: FullSliceCrcMap = HashMap::new();
+        let mut crc_bitmap: Box<Crc32Bitmap> = vec![0u64; 4096]
+            .into_boxed_slice()
+            .try_into()
+            .expect("4096 u64 words");
         let mut tail_targets: Vec<TailSliceTarget> = Vec::new();
         let mut still_damaged: HashSet<(usize, usize)> = HashSet::new();
 
@@ -1221,7 +960,9 @@ fn verify_par2_set_phase2_inner(
                 let offset = (sidx as u64) * set.slice_size;
                 let expected_len = ((desc.length - offset).min(set.slice_size)) as usize;
                 if expected_len == slice_size {
-                    full_crc_map.entry(csums[sidx].crc32).or_default().push((
+                    let crc = csums[sidx].crc32;
+                    crc_bitmap_set(&mut crc_bitmap, crc);
+                    full_crc_map.entry(crc).or_default().push((
                         f_idx,
                         sidx,
                         csums[sidx].md5,
@@ -1324,6 +1065,7 @@ fn verify_par2_set_phase2_inner(
                 if let Some(r) = roller.as_mut() {
                     let mut ctx = SlidingScanContext {
                         slice_size,
+                        crc_bitmap: &crc_bitmap,
                         full_crc_map: &full_crc_map,
                         still_damaged: &mut still_damaged,
                         hits: &mut hits,
@@ -1417,6 +1159,7 @@ fn verify_par2_set_phase2_inner(
                 if let Some(r) = roller.as_mut() {
                     let mut ctx = SlidingScanContext {
                         slice_size,
+                        crc_bitmap: &crc_bitmap,
                         full_crc_map: &full_crc_map,
                         still_damaged: &mut still_damaged,
                         hits: &mut hits,
@@ -1518,6 +1261,21 @@ fn verify_par2_set_phase2_inner(
 }
 
 /// Run Phase 1 PAR2 verification only (fast canonical-path + streaming verification, zero
+/// extra-file scanning) with explicit worker thread limit (`0` = auto).
+pub fn verify_par2_set_phase1_with_threads_cancellable(
+    set: &Par2Set,
+    work_dir: &Path,
+    streaming: Option<&StreamingPar2Verifier>,
+    full_md5: bool,
+    max_threads: usize,
+    cancel: Option<&AtomicBool>,
+) -> Result<Par2VerifyReport> {
+    let (vrep, _) =
+        verify_par2_set_phase1_inner(set, work_dir, streaming, full_md5, max_threads, cancel)?;
+    Ok(vrep)
+}
+
+/// Run Phase 1 PAR2 verification only (fast canonical-path + streaming verification, zero
 /// extra-file scanning). Useful for multi-set jobs to verify all sets' canonical files first
 /// before running Phase 2 with cross-set exclusions.
 pub fn verify_par2_set_phase1_cancellable(
@@ -1527,8 +1285,7 @@ pub fn verify_par2_set_phase1_cancellable(
     full_md5: bool,
     cancel: Option<&AtomicBool>,
 ) -> Result<Par2VerifyReport> {
-    let (vrep, _) = verify_par2_set_phase1_inner(set, work_dir, streaming, full_md5, cancel)?;
-    Ok(vrep)
+    verify_par2_set_phase1_with_threads_cancellable(set, work_dir, streaming, full_md5, 0, cancel)
 }
 
 /// Run Phase 2 PAR2 verification (`hash_16k` rename match + rolling CRC32 sliding window) on an
@@ -1545,17 +1302,19 @@ pub fn verify_par2_set_phase2_cancellable(
 }
 
 /// Verify all recovery files in a PAR2 set (Phase 1 followed by Phase 2 if repair is needed),
-/// skipping any extra files in `exclude_extra_files` during Phase 2.
-pub fn verify_par2_set_with_exclusions_cancellable(
+/// skipping any extra files in `exclude_extra_files` during Phase 2, with explicit worker thread
+/// limit (`0` = auto).
+pub fn verify_par2_set_with_exclusions_and_threads_cancellable(
     set: &Par2Set,
     work_dir: &Path,
     streaming: Option<&StreamingPar2Verifier>,
     full_md5: bool,
     exclude_extra_files: &HashSet<PathBuf>,
+    max_threads: usize,
     cancel: Option<&AtomicBool>,
 ) -> Result<Par2VerifyReport> {
     let (mut vrep, phase1_damaged_cache) =
-        verify_par2_set_phase1_inner(set, work_dir, streaming, full_md5, cancel)?;
+        verify_par2_set_phase1_inner(set, work_dir, streaming, full_md5, max_threads, cancel)?;
     if vrep.needs_repair {
         verify_par2_set_phase2_inner(
             set,
@@ -1569,6 +1328,48 @@ pub fn verify_par2_set_with_exclusions_cancellable(
     Ok(vrep)
 }
 
+/// Verify all recovery files in a PAR2 set (Phase 1 followed by Phase 2 if repair is needed),
+/// skipping any extra files in `exclude_extra_files` during Phase 2.
+pub fn verify_par2_set_with_exclusions_cancellable(
+    set: &Par2Set,
+    work_dir: &Path,
+    streaming: Option<&StreamingPar2Verifier>,
+    full_md5: bool,
+    exclude_extra_files: &HashSet<PathBuf>,
+    cancel: Option<&AtomicBool>,
+) -> Result<Par2VerifyReport> {
+    verify_par2_set_with_exclusions_and_threads_cancellable(
+        set,
+        work_dir,
+        streaming,
+        full_md5,
+        exclude_extra_files,
+        0,
+        cancel,
+    )
+}
+
+/// Verify all recovery files in a PAR2 set with explicit worker thread limit (`0` = auto) and
+/// optional cooperative cancellation.
+pub fn verify_par2_set_with_threads_cancellable(
+    set: &Par2Set,
+    work_dir: &Path,
+    streaming: Option<&StreamingPar2Verifier>,
+    full_md5_verify: bool,
+    max_threads: usize,
+    cancel: Option<&AtomicBool>,
+) -> Result<Par2VerifyReport> {
+    verify_par2_set_with_exclusions_and_threads_cancellable(
+        set,
+        work_dir,
+        streaming,
+        full_md5_verify,
+        &HashSet::new(),
+        max_threads,
+        cancel,
+    )
+}
+
 /// Verify all recovery files in a PAR2 set with optional cooperative cancellation.
 pub fn verify_par2_set_cancellable(
     set: &Par2Set,
@@ -1577,12 +1378,12 @@ pub fn verify_par2_set_cancellable(
     full_md5_verify: bool,
     cancel: Option<&AtomicBool>,
 ) -> Result<Par2VerifyReport> {
-    verify_par2_set_with_exclusions_cancellable(
+    verify_par2_set_with_threads_cancellable(
         set,
         work_dir,
         streaming,
         full_md5_verify,
-        &HashSet::new(),
+        0,
         cancel,
     )
 }

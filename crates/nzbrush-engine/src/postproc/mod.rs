@@ -29,9 +29,10 @@ use nzbrush_core::error::{NzbError, Result};
 use nzbrush_core::nzb::extract_braced_password;
 use nzbrush_core::par2::{
     load_par2_files, par2_report_owned_paths, refresh_recovery_slices, repair_par2_set_cancellable,
-    verify_par2_set_cancellable, verify_par2_set_phase1_cancellable,
-    verify_par2_set_phase2_cancellable, verify_par2_set_with_exclusions_cancellable,
-    Par2RepairReport, Par2Set, Par2VerifyReport, StreamingPar2Verifier,
+    verify_par2_set_phase1_with_threads_cancellable, verify_par2_set_phase2_cancellable,
+    verify_par2_set_with_exclusions_and_threads_cancellable,
+    verify_par2_set_with_threads_cancellable, Par2RepairReport, Par2Set, Par2VerifyReport,
+    StreamingPar2Verifier,
 };
 use nzbrush_core::rar_recovery::is_rar_rev_file;
 use nzbrush_core::sorting::{
@@ -148,6 +149,7 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                 Vec::with_capacity(set_ids.len());
             let mut owned_by_set: HashMap<[u8; 16], Vec<PathBuf>> = HashMap::new();
 
+            let par2_verify_threads = cfg.par2_threads;
             if multi_set {
                 for &sid in &set_ids {
                     if cancel.load(Ordering::Relaxed) {
@@ -158,11 +160,12 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                     let sv_v = streaming_par2.clone();
                     let cancel_v = Arc::clone(&cancel);
                     let (set, vrep) = tokio::task::spawn_blocking(move || {
-                        let vrep = verify_par2_set_phase1_cancellable(
+                        let vrep = verify_par2_set_phase1_with_threads_cancellable(
                             &set,
                             &work_dir_v,
                             sv_v.as_deref(),
                             full_md5,
+                            par2_verify_threads,
                             Some(&cancel_v),
                         )?;
                         Ok::<_, NzbError>((set, vrep))
@@ -185,11 +188,12 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                     let sv_v = streaming_par2.clone();
                     let cancel_v = Arc::clone(&cancel);
                     let (set, vrep) = tokio::task::spawn_blocking(move || {
-                        let vrep = verify_par2_set_cancellable(
+                        let vrep = verify_par2_set_with_threads_cancellable(
                             &set,
                             &work_dir_v,
                             sv_v.as_deref(),
                             full_md5,
+                            par2_verify_threads,
                             Some(&cancel_v),
                         )?;
                         Ok::<_, NzbError>((set, vrep))
@@ -329,12 +333,13 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                                 let work_dir_v2 = job.work_dir.clone();
                                 let cancel_v2 = Arc::clone(&cancel);
                                 let (re_set, re_vrep) = tokio::task::spawn_blocking(move || {
-                                    let rv = verify_par2_set_with_exclusions_cancellable(
+                                    let rv = verify_par2_set_with_exclusions_and_threads_cancellable(
                                         &set,
                                         &work_dir_v2,
                                         None,
                                         full_md5,
                                         &exclude_extra,
+                                        par2_verify_threads,
                                         Some(&cancel_v2),
                                     )?;
                                     Ok::<_, NzbError>((set, rv))

@@ -4,6 +4,7 @@ mod packets;
 mod repair;
 mod streaming;
 mod verify;
+mod verify_phase1;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -26,7 +27,9 @@ pub use streaming::{
 pub use verify::{
     par2_report_owned_paths, refresh_recovery_slices, update_report_recovery_slices,
     verify_par2_set, verify_par2_set_cancellable, verify_par2_set_phase1_cancellable,
-    verify_par2_set_phase2_cancellable, verify_par2_set_with_exclusions_cancellable,
-    verify_par2_set_with_mode, Par2FileVerifyStatus, Par2RepairReport, Par2SliceLocation,
-    Par2VerifyReport,
+    verify_par2_set_phase1_with_threads_cancellable, verify_par2_set_phase2_cancellable,
+    verify_par2_set_with_exclusions_and_threads_cancellable,
+    verify_par2_set_with_exclusions_cancellable, verify_par2_set_with_mode,
+    verify_par2_set_with_threads_cancellable, Par2FileVerifyStatus, Par2RepairReport,
+    Par2SliceLocation, Par2VerifyReport,
 };
