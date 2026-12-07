@@ -232,8 +232,29 @@ impl NzbEngine {
     }
 
     /// Delete an active job from the queue and optionally delete its working directory,
-    /// explicitly reporting filesystem deletion failures instead of ignoring them.
+    /// explicitly reporting filesystem deletion failures instead of ignoring them. A job a
+    /// post-processing worker holds (including one fetching PAR2 volumes, which the Queue
+    /// lists as Fetching) is refused: it must be cancelled first so the worker never loses
+    /// its files mid-stage.
     pub fn delete_job_detailed(&self, nzo_id: &str, del_files: bool) -> Result<DeleteItemReport> {
+        if self.active_postproc_ids.lock().contains(nzo_id) {
+            let name = self
+                .store
+                .get_job(nzo_id)?
+                .map(|j| j.name)
+                .unwrap_or_default();
+            return Ok(DeleteItemReport {
+                nzo_id: nzo_id.to_string(),
+                name,
+                record_removed: false,
+                files_requested: del_files,
+                files_deleted: false,
+                target_path: None,
+                file_error: Some(
+                    "Post-processing is running; cancel it before deleting".to_string(),
+                ),
+            });
+        }
         self.cancelled_jobs.lock().insert(nzo_id.to_string());
         self.abort_active_streams_for_job(nzo_id);
         self.deferred_jobs.lock().remove(nzo_id);
@@ -317,26 +338,12 @@ impl NzbEngine {
         del_files: bool,
     ) -> Result<DeleteItemReport> {
         // Active History rows are jobs the PP side owns. A waiting one can be dropped like
-        // a queue item; a running one must be cancelled first so a worker never loses its
-        // files mid-stage.
-        if let Some(job) = self
+        // a queue item; the queue delete refuses a running one.
+        if self
             .store
             .get_job(nzo_id)?
-            .filter(|j| j.status.is_postproc())
+            .is_some_and(|j| j.status.is_postproc())
         {
-            if self.active_postproc_ids.lock().contains(nzo_id) {
-                return Ok(DeleteItemReport {
-                    nzo_id: nzo_id.to_string(),
-                    name: job.name,
-                    record_removed: false,
-                    files_requested: del_files,
-                    files_deleted: false,
-                    target_path: None,
-                    file_error: Some(
-                        "Post-processing is running; cancel it before deleting".to_string(),
-                    ),
-                });
-            }
             return self.delete_job_detailed(nzo_id, del_files);
         }
         let Some(rec) = self.store.get_history_item(nzo_id)? else {

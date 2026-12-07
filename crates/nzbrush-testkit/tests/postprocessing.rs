@@ -1174,6 +1174,21 @@ async fn par2_fetch_is_projected_into_the_queue_as_fetching() {
         );
         assert_eq!(h["history"]["ppslots"], 0);
     }
+    // The Fetching row belongs to the PP worker: a Queue delete is refused and keeps files.
+    let work_dir = engine.get_job(&nzo_id).unwrap().unwrap().work_dir;
+    let del: serde_json::Value = client
+        .get(format!(
+            "{api}?mode=queue&name=delete&value={nzo_id}&del_files=1&output=json&apikey=fetch_key"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(del["status"], false, "{del}");
+    assert!(work_dir.exists(), "working directory kept");
+    assert!(engine.get_job(&nzo_id).unwrap().is_some());
 
     for _ in 0..vol_ids.len() * 2 {
         gate.notify_one();

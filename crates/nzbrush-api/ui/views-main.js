@@ -491,6 +491,24 @@
             const labelsHtml = (s.labels || []).map((l) => `<span class="pill warn">${esc(l)}</span>`).join(" ");
             const pwBadge = s.password ? `<span class="pill">PW</span>` : "";
             const isPaused = s.status === "Paused";
+            // A PAR2 volume fetch belongs to post-processing: it can be aborted, not paused,
+            // moved or deleted from the queue.
+            const isFetching = s.status === "Fetching";
+            const actionsHtml = isFetching
+              ? `<button type="button" class="secondary sm" data-q-act="files" data-id="${esc(s.nzo_id)}">Files</button>
+                    <button type="button" class="danger sm" data-q-act="cancel-pp" data-id="${esc(s.nzo_id)}" title="${esc(I18N.t("abortPostProcTitle"))}">${esc(I18N.t("abortPostProc"))}</button>`
+              : `${
+                      isPaused
+                        ? `<button type="button" class="ok sm" data-q-act="resume" data-id="${esc(s.nzo_id)}">Resume</button>`
+                        : `<button type="button" class="secondary sm" data-q-act="pause" data-id="${esc(s.nzo_id)}">Pause</button>`
+                    }
+                    <button type="button" class="secondary sm" data-q-act="edit" data-id="${esc(s.nzo_id)}">Edit</button>
+                    <button type="button" class="secondary sm" data-q-act="files" data-id="${esc(s.nzo_id)}">Files</button>
+                    <button type="button" class="secondary sm" data-q-act="up" data-id="${esc(s.nzo_id)}" data-idx="${s.index}" aria-label="Move ${esc(s.filename)} up">↑</button>
+                    <button type="button" class="secondary sm" data-q-act="down" data-id="${esc(s.nzo_id)}" data-idx="${s.index}" aria-label="Move ${esc(s.filename)} down">↓</button>
+                    <button type="button" class="secondary sm" data-q-act="top" data-id="${esc(s.nzo_id)}" aria-label="Move ${esc(s.filename)} to top">Top</button>
+                    <button type="button" class="secondary sm" data-q-act="bottom" data-id="${esc(s.nzo_id)}" aria-label="Move ${esc(s.filename)} to bottom">Bot</button>
+                    <button type="button" class="danger sm" data-q-act="delete" data-id="${esc(s.nzo_id)}">Delete</button>`;
             return `
               <tr data-nzo-id="${esc(s.nzo_id)}" class="${checked ? "selected-row" : ""}">
                 <td data-label="Select">
@@ -517,18 +535,7 @@
                 </td>
                 <td data-label="Actions">
                   <div class="action-group">
-                    ${
-                      isPaused
-                        ? `<button type="button" class="ok sm" data-q-act="resume" data-id="${esc(s.nzo_id)}">Resume</button>`
-                        : `<button type="button" class="secondary sm" data-q-act="pause" data-id="${esc(s.nzo_id)}">Pause</button>`
-                    }
-                    <button type="button" class="secondary sm" data-q-act="edit" data-id="${esc(s.nzo_id)}">Edit</button>
-                    <button type="button" class="secondary sm" data-q-act="files" data-id="${esc(s.nzo_id)}">Files</button>
-                    <button type="button" class="secondary sm" data-q-act="up" data-id="${esc(s.nzo_id)}" data-idx="${s.index}" aria-label="Move ${esc(s.filename)} up">↑</button>
-                    <button type="button" class="secondary sm" data-q-act="down" data-id="${esc(s.nzo_id)}" data-idx="${s.index}" aria-label="Move ${esc(s.filename)} down">↓</button>
-                    <button type="button" class="secondary sm" data-q-act="top" data-id="${esc(s.nzo_id)}" aria-label="Move ${esc(s.filename)} to top">Top</button>
-                    <button type="button" class="secondary sm" data-q-act="bottom" data-id="${esc(s.nzo_id)}" aria-label="Move ${esc(s.filename)} to bottom">Bot</button>
-                    <button type="button" class="danger sm" data-q-act="delete" data-id="${esc(s.nzo_id)}">Delete</button>
+                    ${actionsHtml}
                   </div>
                 </td>
               </tr>
@@ -1744,6 +1751,11 @@
             : Math.min(Math.max(0, total - 1), idx + 1);
         const r = await APP.apiRequest("switch", { value: id, value2: target }, { method: "POST" });
         if (!r.ok) APP.showToast(r.error, "danger", true);
+        await APP.refreshActiveView(true);
+      } else if (act === "cancel-pp") {
+        const r = await APP.apiRequest("cancel_pp", { value: id }, { method: "POST" });
+        if (!r.ok) APP.showToast(r.error, "danger", true);
+        else APP.showToast(I18N.t("abortPostProcSent"), "ok");
         await APP.refreshActiveView(true);
       } else if (act === "delete") {
         confirmQueueDelete([id], [slot ? `${slot.filename} (${id})` : id], btn, [slot ? slot.work_dir || "" : ""]);
