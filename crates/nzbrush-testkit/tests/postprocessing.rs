@@ -603,3 +603,83 @@ async fn category_conflict_matrix_queue_control_and_sorting() {
 
     srv.shutdown();
 }
+/// Legacy RAR sets past `.r99` sort alphabetically as `.r00..r99, .rar, .s00`; posters and
+/// indexers often emit NZBs in that order. Download must still feed Direct Unpack in volume
+/// order (`.rar` first, `.s00` after `.r99`), otherwise it aborts and falls back.
+#[tokio::test]
+async fn direct_unpack_legacy_rollover_volumes_from_alphabetical_nzb() {
+    const VOLUME_COUNT: usize = 103; // .rar, .r00..r99, .s00, .s01
+    let dir = tempdir().unwrap();
+    let payload: Vec<u8> = (0..VOLUME_COUNT * 16)
+        .map(|i| ((i.wrapping_mul(131) + 17) ^ (i >> 5)) as u8)
+        .collect();
+    let mut names = vec!["rel.rar".to_string()];
+    names.extend((0..100).map(|n| format!("rel.r{n:02}")));
+    names.extend(["rel.s00".to_string(), "rel.s01".to_string()]);
+
+    let work_tmp = tempdir().unwrap();
+    let vols =
+        create_rar4_volumes(&[("video.mkv", &payload)], work_tmp.path(), &names, None).unwrap();
+    assert_eq!(vols.len(), VOLUME_COUNT);
+    let mut files: Vec<(String, Vec<u8>)> = names
+        .iter()
+        .zip(&vols)
+        .map(|(name, path)| (name.clone(), std::fs::read(path).unwrap()))
+        .collect();
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(files[99].0, "rel.r99");
+    assert_eq!(files[100].0, "rel.rar");
+    let file_refs: Vec<(&str, &[u8])> = files
+        .iter()
+        .map(|(n, d)| (n.as_str(), d.as_slice()))
+        .collect();
+
+    let (nzb_xml, articles) = build_nzb_for_files(
+        "du-legacy-rollover",
+        &file_refs,
+        4096,
+        NzbMeta::default(),
+        "alt.binaries.test",
+        1_700_000_000,
+    );
+    let st = Arc::new(MockNntpState::default());
+    st.insert_articles(articles);
+    let srv = MockNntpServer::start_plain(st).await;
+
+    let mut cfg = Config::with_base_dir(dir.path().join("du_legacy"));
+    cfg.direct_unpack = true;
+    cfg.default_pp = PostProcessLevel::Delete;
+    cfg.servers.push(srv_cfg(srv.addr));
+
+    let engine = NzbEngine::new(cfg).unwrap();
+    let add = engine
+        .add_nzb_bytes(
+            "du-legacy.nzb",
+            nzb_xml.as_bytes(),
+            AddJobOptions::default(),
+        )
+        .await
+        .unwrap();
+    let nzo_id = add.nzo_ids[0].clone();
+    engine.run_until_idle().await.unwrap();
+
+    let out_dir = dir.path().join("du_legacy/complete/du-legacy-rollover");
+    assert_eq!(std::fs::read(out_dir.join("video.mkv")).unwrap(), payload);
+    assert!(
+        !out_dir.join("rel.rar").exists(),
+        "Level 3 deleted source RARs"
+    );
+    assert!(
+        !out_dir.join("rel.s01").exists(),
+        "Level 3 deleted rolled-over RARs"
+    );
+
+    let hist = engine.get_history_item(&nzo_id).unwrap().unwrap();
+    assert_eq!(hist.status, "Completed");
+    let slog = serde_json::to_string(&hist.stage_log).unwrap();
+    assert!(
+        slog.contains("Direct Unpack completed"),
+        "Stage log: {slog}"
+    );
+    srv.shutdown();
+}
