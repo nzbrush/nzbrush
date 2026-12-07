@@ -898,6 +898,7 @@ impl NzbEngine {
             paused_direct_unpack_cache: Mutex::new(HashMap::new()),
             queue_notify: Arc::new(tokio::sync::Notify::new()),
             active_download_ids: Mutex::new(HashSet::new()),
+            local_unpack_ids: Mutex::new(HashSet::new()),
             active_postproc_ids: Mutex::new(HashSet::new()),
             global_paused: AtomicBool::new(false),
             pp_paused: AtomicBool::new(false),

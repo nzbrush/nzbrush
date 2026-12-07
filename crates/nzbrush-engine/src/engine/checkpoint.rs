@@ -1134,6 +1134,7 @@ pub(super) fn drain_direct_unpack_ordered(
     direct_unpacker: &mut Option<DirectUnpacker>,
     completed_for_du: &mut BTreeMap<usize, Option<PathBuf>>,
     next_du_order: &mut usize,
+    feed: impl Fn(&mut DirectUnpacker, &Path) -> Result<bool>,
 ) {
     while let Some(entry) = completed_for_du.remove(next_du_order) {
         *next_du_order += 1;
@@ -1147,8 +1148,8 @@ pub(super) fn drain_direct_unpack_ordered(
                     )
                 })
                 .unwrap_or(false);
-            if is_rar && (du.is_started() || is_first_rar_volume(&fpath)) {
-                let _ = du.feed_volume(&fpath);
+            if is_rar && !du.is_aborted() && (du.is_started() || is_first_rar_volume(&fpath)) {
+                let _ = feed(du, &fpath);
             }
         }
     }
@@ -1263,7 +1264,7 @@ pub(super) async fn reconcile_newly_registered_par2(
                     true,
                 )?;
                 completed_for_du.insert(df.order_idx, Some(df.fpath));
-                drain_direct_unpack_ordered(direct_unpacker, completed_for_du, next_du_order);
+                drain_direct_unpack_ordered(direct_unpacker, completed_for_du, next_du_order, DirectUnpacker::feed_volume);
             }
             Err(NzbError::DiskFull(msg)) => {
                 still_deferred.extend(drained);
@@ -1297,7 +1298,7 @@ pub(super) async fn reconcile_newly_registered_par2(
                     du.abort("Incomplete/corrupt volume requires PAR2 repair");
                 }
                 completed_for_du.insert(df.order_idx, None);
-                drain_direct_unpack_ordered(direct_unpacker, completed_for_du, next_du_order);
+                drain_direct_unpack_ordered(direct_unpacker, completed_for_du, next_du_order, DirectUnpacker::feed_volume);
                 if !has_par2_recovery && !(had_overlap && full_auth_verify) {
                     still_deferred.extend(drained);
                     *deferred_tentative = still_deferred;
@@ -1481,7 +1482,7 @@ pub(super) async fn finalize_or_defer_active_file(
                 }
             }
             completed_for_du.insert(af.order_idx, Some(af.fpath));
-            drain_direct_unpack_ordered(direct_unpacker, completed_for_du, next_du_order);
+            drain_direct_unpack_ordered(direct_unpacker, completed_for_du, next_du_order, DirectUnpacker::feed_volume);
             Ok(None)
         }
         Err(NzbError::DiskFull(msg)) => Ok(Some(DownloadPhaseOutcome::PausedByDiskFull(msg))),
@@ -1546,7 +1547,7 @@ pub(super) async fn finalize_or_defer_active_file(
                 du.abort("Incomplete/corrupt volume requires PAR2 repair");
             }
             completed_for_du.insert(af.order_idx, None);
-            drain_direct_unpack_ordered(direct_unpacker, completed_for_du, next_du_order);
+            drain_direct_unpack_ordered(direct_unpacker, completed_for_du, next_du_order, DirectUnpacker::feed_volume);
 
             // Per-file check: an unprotected file with conflicting yEnc sizes or conflicting
             // overlapping segments fails immediately unless THIS file itself is missing its
@@ -1612,7 +1613,7 @@ pub(super) fn finalize_unmatched_deferred_files(
             du.abort("Conflicting yEnc file assembly without matching PAR2");
         }
         completed_for_du.insert(df.order_idx, None);
-        drain_direct_unpack_ordered(direct_unpacker, completed_for_du, next_du_order);
+        drain_direct_unpack_ordered(direct_unpacker, completed_for_du, next_du_order, DirectUnpacker::feed_volume);
         let file_missing_hash16k_prefix =
             df.assembler.contiguous_verified_prefix() < 16384 && df.verified_segment_count > 0;
         let can_attempt_par2_rolling_rescue = file_missing_hash16k_prefix

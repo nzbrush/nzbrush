@@ -289,6 +289,25 @@ pub(super) async fn handle_queue(
         )
     });
     let has_active_postproc = all_jobs.iter().any(|j| j.status.is_postproc());
+    let local_unpack_jobs = engine.local_unpack_jobs();
+    let is_local_unpack = |j: &JobRecord| {
+        j.status == JobStatus::Downloading && local_unpack_jobs.contains(&j.nzo_id)
+    };
+    let download_activity = all_jobs.iter().any(|j| {
+        matches!(j.status, JobStatus::Downloading | JobStatus::Fetching) && !is_local_unpack(j)
+    });
+    // The header is global even when the page is filtered. PAR2 reserve volumes left
+    // in a post-processing job's manifest do not contribute to its transfer estimate.
+    let (transfer_total, transfer_left) = all_jobs
+        .iter()
+        .filter(|j| {
+            matches!(j.status, JobStatus::Queued | JobStatus::Paused | JobStatus::Downloading)
+                && !is_local_unpack(j)
+        })
+        .fold((0u64, 0u64), |(total, left), j| {
+            (total + j.bytes_total, left + j.bytes_total.saturating_sub(j.bytes_downloaded))
+        });
+    let has_local_unpack = all_jobs.iter().any(is_local_unpack);
     let mut jobs = all_jobs;
     if let Some(cat) = params.get("cat").filter(|s| !s.is_empty() && *s != "*") {
         let cats: Vec<String> = cat
@@ -337,7 +356,7 @@ pub(super) async fn handle_queue(
         .sum();
     let paged: Vec<Value> = paged_jobs
         .into_iter()
-        .map(|(idx, j)| job_to_queue_slot(idx, j, engine))
+        .map(|(idx, j)| job_to_queue_slot(idx, j, engine, is_local_unpack(j)))
         .collect();
 
     let cfg_snap = engine.config_snapshot();
@@ -391,6 +410,16 @@ pub(super) async fn handle_queue(
     let mut qobj = Map::new();
     qobj.insert("version".into(), json!(API_VERSION));
     qobj.insert("status".into(), json!(queue_status));
+    let activity = match queue_status {
+        "Downloading" if !download_activity && has_local_unpack => "UnpackingLocal",
+        "Downloading" if !download_activity && has_active_postproc => "PostProcessing",
+        "Downloading" if !download_activity => "Queued",
+        status => status,
+    };
+    qobj.insert("activity".into(), json!(activity));
+    let download_estimate = (transfer_total > 0)
+        .then(|| json!({ "bytes_total": transfer_total, "bytes_left": transfer_left }));
+    qobj.insert("download_estimate".into(), json!(download_estimate));
     qobj.insert("paused".into(), json!(diag.global_paused));
     qobj.insert("pause_int".into(), json!(pause_int));
     qobj.insert("pause_until".into(), json!(diag.pause_until_ts));
@@ -452,7 +481,7 @@ pub(super) fn api_status_label(status: JobStatus) -> &'static str {
     }
 }
 
-fn job_to_queue_slot(index: usize, j: &JobRecord, engine: &NzbEngine) -> Value {
+fn job_to_queue_slot(index: usize, j: &JobRecord, engine: &NzbEngine, local_unpack: bool) -> Value {
     let left = j.bytes_total.saturating_sub(j.bytes_downloaded);
     let pct = (j.bytes_downloaded * 100)
         .checked_div(j.bytes_total)
@@ -473,6 +502,7 @@ fn job_to_queue_slot(index: usize, j: &JobRecord, engine: &NzbEngine) -> Value {
         "unpackopts": j.pp_level.as_i32().to_string(),
         "filename": j.name,
         "status": status_label,
+        "activity": if local_unpack { "UnpackingLocal" } else { status_label },
         "fail_message": redact_urls_in_text(&j.fail_message),
         "cat": j.category,
         "priority": j.priority.label(),

@@ -249,6 +249,14 @@ impl NzbEngine {
                             &mut direct_unpacker,
                             &mut completed_for_du,
                             &mut next_du_order,
+                            |du, path| {
+                                self.local_unpack_ids.lock().insert(job.nzo_id.clone());
+                                let _activity = ActiveJobGuard {
+                                    set: &self.local_unpack_ids,
+                                    nzo_id: job.nzo_id.clone(),
+                                };
+                                du.feed_volume(path)
+                            },
                         );
                     }
                     continue;

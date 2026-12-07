@@ -100,7 +100,8 @@
       if (ppEl) ppEl.textContent = "—";
       if (pauseReasonEl) pauseReasonEl.hidden = true;
     } else {
-      const qStatus = q.status || "Idle";
+      const activity = q.activity || q.status || "Idle";
+      const qStatus = I18N.stageLabel(activity);
       if (stateEl) {
         stateEl.textContent = q.pause_int && q.pause_int !== "0" ? `${qStatus} (${q.pause_int})` : qStatus;
       }
@@ -109,19 +110,22 @@
         const limitTxt = q.speedlimit && q.speedlimit !== "0" && q.speedlimit !== "" ? ` / limit ${q.speedlimit}` : "";
         speedEl.textContent = `${I18N.formatSpeed(bps)}${limitTxt}`;
       }
-      const bytesLeft = Number(q.bytes_left || 0);
-      const bytesTotal = Number(q.bytes_total || 0);
+      const estimate = q.download_estimate === undefined ? q : q.download_estimate;
       if (etaEl) {
-        if (bytesLeft === 0) {
-          etaEl.textContent = "0:00:00";
-        } else if (!q.eta_known || bps < 1) {
+        if (!estimate || !estimate.bytes_total || activity !== "Downloading") {
+          etaEl.textContent = "—";
+        } else if (bps < 1) {
           etaEl.textContent = I18N.t("etaUnknown");
-        } else {
+        } else if (q.eta_known && estimate.bytes_left === q.bytes_left) {
           etaEl.textContent = `${q.timeleft} (${q.eta})`;
+        } else {
+          etaEl.textContent = I18N.formatDuration(Math.ceil(estimate.bytes_left / bps));
         }
       }
       if (remEl) {
-        remEl.textContent = `${I18N.formatBytes(bytesLeft)} / ${I18N.formatBytes(bytesTotal)}`;
+        remEl.textContent = estimate?.bytes_total > 0
+          ? `${I18N.formatBytes(estimate.bytes_left)} / ${I18N.formatBytes(estimate.bytes_total)}`
+          : "—";
       }
       if (diskEl) {
         diskEl.textContent = `Temp ${q.diskspace1_norm || q.diskspace1 + " GB"} | Complete ${q.diskspace2_norm || q.diskspace2 + " GB"}`;
@@ -417,10 +421,10 @@
     }
 
     if (summaryEl) {
-      summaryEl.textContent =
-        filteredCount === totalCount
-          ? `Showing ${slots.length} of ${totalCount} active job(s) · Remaining ${I18N.formatBytes(q.bytes_left)} / ${I18N.formatBytes(q.bytes_total)}`
-          : `Filtered: ${filteredCount} matching of ${totalCount} total job(s) · Filtered remaining ${I18N.formatBytes(q.bytes_left)} (Page remaining ${I18N.formatBytes(q.page_bytes_left)})`;
+      const count = filteredCount === totalCount
+        ? I18N.t("queueCount", { shown: slots.length, total: totalCount })
+        : I18N.t("filteredQueueCount", { matched: filteredCount, total: totalCount });
+      summaryEl.textContent = `${count} · ${I18N.t("nzbSize", { size: I18N.formatBytes(q.bytes_total) })}`;
     }
 
     if (selBar) {
@@ -446,7 +450,9 @@
         tbody.innerHTML = slots
           .map((s) => {
             const checked = st.selectedQueueIds.has(s.nzo_id);
-            const stage = I18N.stageLabel(s.status);
+            const activity = s.activity || s.status;
+            const stage = I18N.stageLabel(activity);
+            const showTransferProgress = ["Downloading", "Queued", "Paused", "Grabbing"].includes(activity);
             const pillClass =
               s.status === "Paused"
                 ? "warn"
@@ -462,14 +468,16 @@
             const pct = unknownTotal ? 0 : Math.min(100, Math.floor(done / total * 1000) / 10);
             const speed = q.sampledAtMs != null && Number.isFinite(s.payloadBps)
               ? I18N.formatSpeed(s.payloadBps) : "—";
-            const etaText =
-              unknownTotal
-                ? I18N.t("etaUnknown")
-                : left <= 0
-                ? "0:00:00"
-                : !q.eta_known || s.status === "Paused"
-                ? I18N.t("etaUnknown")
-                : s.timeleft || I18N.t("etaUnknown");
+            let progressText = I18N.t("downloadedSize", { size: I18N.formatBytes(done) });
+            let etaText = "—";
+            if (showTransferProgress) {
+              progressText = unknownTotal ? I18N.t("unknownSize") : I18N.t("downloadProgress", {
+                pct, done: I18N.formatBytes(done), total: I18N.formatBytes(total), left: I18N.formatBytes(left),
+              });
+              etaText = I18N.t("etaUnknown");
+              if (!unknownTotal && left <= 0) etaText = "0:00:00";
+              else if (!unknownTotal && q.eta_known && s.status !== "Paused" && s.timeleft) etaText = s.timeleft;
+            }
             const labelsHtml = (s.labels || []).map((l) => `<span class="pill warn">${esc(l)}</span>`).join(" ");
             const pwBadge = s.password ? `<span class="pill">PW</span>` : "";
             const isPaused = s.status === "Paused";
@@ -487,9 +495,9 @@
                 <td data-label="Category">${esc(s.cat || "*")}</td>
                 <td data-label="Priority">${esc(s.priority || "Normal")}</td>
                 <td data-label="Progress">
-                  <div>${unknownTotal ? "Unknown size" : `${pct}% · ${I18N.formatBytes(done)} / ${I18N.formatBytes(total)} · ${I18N.formatBytes(left)} left`}</div>
-                  <div class="progress-bar" aria-hidden="true"><div class="progress-fill ${unknownTotal ? "indeterminate" : ""}" style="width:${unknownTotal ? 40 : Math.min(100, pct)}%"></div></div>
-                  ${s.status === "Downloading" ? `<div class="muted" title="Downloaded payload since the previous sample">Speed ${esc(speed)}</div>` : ""}
+                  <div>${esc(progressText)}</div>
+                  ${showTransferProgress ? `<div class="progress-bar" aria-hidden="true"><div class="progress-fill ${unknownTotal ? "indeterminate" : ""}" style="width:${unknownTotal ? 40 : pct}%"></div></div>` : ""}
+                  ${activity === "Downloading" ? `<div class="muted" title="${esc(I18N.t("speedHint"))}">${esc(I18N.t("downloadSpeed", { speed }))}</div>` : ""}
                 </td>
                 <td data-label="ETA">${esc(etaText)}</td>
                 <td data-label="Age / Script" class="q-extra-col ${prefs.extraColumns ? "" : "hide-col"} col-hide-sm">

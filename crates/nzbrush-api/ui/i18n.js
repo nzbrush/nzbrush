@@ -23,6 +23,17 @@
       statusDownloading: "Downloading",
       statusPostProcessing: "Post-Processing",
       etaUnknown: "Unknown",
+      transferRemaining: "Est. download remaining",
+      downloadEta: "Download ETA",
+      networkSpeed: "Network speed",
+      downloadSpeed: "Speed {speed}",
+      speedHint: "Downloaded payload since the previous sample",
+      downloadedSize: "Downloaded {size}",
+      downloadProgress: "{pct}% · {done} / {total} · {left} left",
+      unknownSize: "Unknown size",
+      queueCount: "Showing {shown} of {total} jobs",
+      filteredQueueCount: "{matched} of {total} jobs match",
+      nzbSize: "NZB size {size}",
       notMeasured: "Not measured yet",
       refreshNow: "Refresh",
       lastUpdated: "Updated",
@@ -39,6 +50,9 @@
         Queued: "Queued",
         Paused: "Paused",
         Downloading: "Downloading",
+        UnpackingLocal: "Unpacking local volumes",
+        Idle: "Idle",
+        PostProcessing: "Post-processing",
         Verifying: "Verifying",
         Repairing: "Repairing",
         Extracting: "Extracting",
@@ -87,6 +101,17 @@
       statusDownloading: "下载中",
       statusPostProcessing: "后处理中",
       etaUnknown: "未知",
+      transferRemaining: "预计剩余下载量",
+      downloadEta: "预计下载用时",
+      networkSpeed: "网络下载速度",
+      downloadSpeed: "下载速度 {speed}",
+      speedHint: "按两次采样之间的有效下载量计算",
+      downloadedSize: "已下载 {size}",
+      downloadProgress: "{pct}% · {done} / {total} · 剩余 {left}",
+      unknownSize: "大小未知",
+      queueCount: "显示 {shown} 个任务，共 {total} 个",
+      filteredQueueCount: "共 {total} 个任务，{matched} 个符合筛选条件",
+      nzbSize: "NZB 总大小 {size}",
       notMeasured: "尚未测量",
       refreshNow: "立即刷新",
       lastUpdated: "上次更新",
@@ -103,6 +128,9 @@
         Queued: "排队中",
         Paused: "已暂停",
         Downloading: "下载中",
+        UnpackingLocal: "正在解压本地分卷",
+        Idle: "空闲",
+        PostProcessing: "后处理中",
         Verifying: "校验中",
         Repairing: "修复中",
         Extracting: "解压中",
@@ -135,9 +163,10 @@
       const p = window.NZB_PREFS ? window.NZB_PREFS.get() : { lang: "en" };
       return DICT[p.lang] ? p.lang : "en";
     },
-    t(key) {
+    t(key, values) {
       const lang = this.getLang();
-      return (DICT[lang] && DICT[lang][key]) || DICT.en[key] || key;
+      const label = DICT[lang][key] || DICT.en[key] || key;
+      return values ? label.replace(/\{(\w+)\}/g, (_, name) => values[name]) : label;
     },
     configLabel(section) {
       const lang = this.getLang();

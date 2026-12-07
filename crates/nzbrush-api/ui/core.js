@@ -692,7 +692,7 @@
     const priorSlots = new Map(previous.slots.map((s) => [s.nzo_id, s]));
     for (const slot of queue.slots) {
       const prior = priorSlots.get(slot.nzo_id);
-      if (slot.status !== "Downloading" || prior?.status !== "Downloading") continue;
+      if ((slot.activity ?? slot.status) !== "Downloading" || (prior?.activity ?? prior?.status) !== "Downloading") continue;
       const startMs = prior.rateStartMs ?? previous.sampledAtMs;
       const startBytes = prior.rateStartBytes ?? prior.bytes_downloaded;
       const delta = slot.bytes_downloaded - startBytes;

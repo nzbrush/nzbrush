@@ -200,6 +200,7 @@ async fn test_incomplete_label_and_queue_schema_fields() {
     let slot_inc = slots.iter().find(|s| s["nzo_id"] == inc_id).unwrap();
     let job = engine.get_job(&ok_id).unwrap().unwrap();
     assert!(job.bytes_total > 0);
+    assert_eq!(slot_ok["activity"], slot_ok["status"]);
     assert_eq!(slot_ok["bytes_total"], job.bytes_total);
     assert_eq!(slot_ok["bytes_downloaded"], job.bytes_downloaded);
     assert_eq!(slot_ok["bytes_left"], job.bytes_total - job.bytes_downloaded);
@@ -216,6 +217,22 @@ async fn test_incomplete_label_and_queue_schema_fields() {
     ] {
         assert!(slot_ok.get(key).is_some(), "queue slot missing field {key}");
     }
+
+    // The manifest may include reserve PAR2 volumes even after the download phase.
+    // Filtering the queue to this job must not hide another job from the global estimate.
+    let mut verifying = job;
+    verifying.status = nzbrush_core::state::JobStatus::Verifying;
+    verifying.bytes_downloaded = verifying.bytes_total - 1024;
+    engine.update_job_record(&verifying).unwrap();
+    let filtered: Value = client
+        .get(format!("{base}?mode=queue&apikey=test-api-key&nzo_ids={ok_id}"))
+        .send().await.unwrap().json().await.unwrap();
+    let queue = &filtered["queue"];
+    let other = engine.get_job(&inc_id).unwrap().unwrap();
+    assert_eq!(queue["download_estimate"]["bytes_left"], other.bytes_total - other.bytes_downloaded);
+    assert_eq!(queue["slots"][0]["activity"], "Verifying");
+    assert_eq!(queue["bytes_left"], 1024);
+    assert_eq!(queue["slots"][0]["bytes_left"], 1024);
 
     handle.abort();
 }

@@ -290,6 +290,8 @@ pub struct NzbEngine {
     queue_notify: Arc<tokio::sync::Notify>,
     /// Jobs currently being downloaded or post-processed (prevents double-picking across concurrent workers).
     active_download_ids: Mutex<HashSet<String>>,
+    /// Resumed jobs currently feeding a local RAR volume, before starting their NNTP stream.
+    local_unpack_ids: Mutex<HashSet<String>>,
     active_postproc_ids: Mutex<HashSet<String>>,
 
     global_paused: AtomicBool,
@@ -359,6 +361,10 @@ impl NzbEngine {
 
     pub fn list_active_jobs(&self) -> Result<Vec<JobRecord>> {
         self.store.list_active_jobs()
+    }
+
+    pub fn local_unpack_jobs(&self) -> HashSet<String> {
+        self.local_unpack_ids.lock().clone()
     }
 
     pub fn get_job(&self, nzo_id: &str) -> Result<Option<JobRecord>> {
