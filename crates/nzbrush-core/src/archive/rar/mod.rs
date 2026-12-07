@@ -21,11 +21,15 @@ pub use crypto::{
     rar5_derive_keys, rar5_mac_blake2, rar5_mac_crc32, AesCbcStreamDecryptor, AesCbcStreamReader,
     Rar5DerivedKeys,
 };
+pub(crate) use crypto::{
+    rar4_derive_aes128_key_iv_cached, rar5_derive_keys_cached, RarKeyCache,
+};
 pub use decode::{
     decode_rar_file_payload, decode_rar_file_payload_ex, decode_rar_file_to_file,
     decode_rar_file_to_file_cancellable, decode_rar_file_to_file_with_options,
     RarDecodeFailure, RarFileStreamSpec,
 };
+pub(crate) use headers::parse_rar_volume_headers_from_file_cached;
 pub use headers::{
     create_rar4_volumes_real, create_rar5_volumes, parse_any_rar_volume,
     parse_any_rar_volume_with_password, parse_rar4_unified, parse_rar4_unified_with_password,

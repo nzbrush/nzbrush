@@ -7,11 +7,11 @@ use crate::error::{NzbError, Result};
 use super::rar::{
     create_rar4_volumes_real, decode_rar_file_payload_ex, decode_rar_file_to_file,
     decode_rar_file_to_file_with_options, parse_any_rar_volume,
-    parse_rar_volume_headers_from_file, parse_rar_volume_headers_from_file_cancellable,
-    rar4_derive_aes128_key_iv_ex, rar5_derive_keys, rar5_mac_blake2, rar5_mac_crc32,
-    AesCbcStreamDecryptor, Blake2spHasher, Rar5EncryptionInfo, Rar5StreamDecoder,
-    RarArchiveDecoderState, RarChunkDiskSlice, RarDecodeFailure, RarFileStreamSpec,
-    RarVolumeHeaderInfo,
+    parse_rar_volume_headers_from_file, parse_rar_volume_headers_from_file_cached,
+    parse_rar_volume_headers_from_file_cancellable, rar4_derive_aes128_key_iv_cached,
+    rar5_derive_keys_cached, rar5_mac_blake2, rar5_mac_crc32, AesCbcStreamDecryptor,
+    Blake2spHasher, Rar5EncryptionInfo, Rar5StreamDecoder, RarArchiveDecoderState,
+    RarChunkDiskSlice, RarDecodeFailure, RarFileStreamSpec, RarKeyCache, RarVolumeHeaderInfo,
 };
 use std::fs::File;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
@@ -247,7 +247,13 @@ pub(super) fn extract_rar_volumes(
     }
 
     // Probe volume 0 headers only from disk (never loads payloads into RAM)
-    let probe = match parse_rar_volume_headers_from_file_cancellable(&volumes[0], None, cancel) {
+    let mut key_cache = RarKeyCache::default();
+    let probe = match parse_rar_volume_headers_from_file_cached(
+        &volumes[0],
+        None,
+        cancel,
+        Some(&mut key_cache),
+    ) {
         Ok(i) => i,
         Err(NzbError::Cancelled) => return Err(NzbError::Cancelled),
         Err(e) => return Ok(ExtractOutcome::Corrupt(e.to_string())),
@@ -274,10 +280,11 @@ pub(super) fn extract_rar_volumes(
         let mut corrupt_after_hp_unlock: Option<String> = None;
         for cand in passwords {
             check_cancelled(cancel)?;
-            let first_info = match parse_rar_volume_headers_from_file_cancellable(
+            let first_info = match parse_rar_volume_headers_from_file_cached(
                 &volumes[0],
                 Some(&cand.value),
                 cancel,
+                Some(&mut key_cache),
             ) {
                 Ok(info)
                     if info.header_decrypted_ok
@@ -296,7 +303,12 @@ pub(super) fn extract_rar_volumes(
             let mut cand_error: Option<String> = None;
             for v in &volumes[1..] {
                 check_cancelled(cancel)?;
-                match parse_rar_volume_headers_from_file_cancellable(v, Some(&cand.value), cancel) {
+                match parse_rar_volume_headers_from_file_cached(
+                    v,
+                    Some(&cand.value),
+                    cancel,
+                    Some(&mut key_cache),
+                ) {
                     Ok(info)
                         if info.header_decrypted_ok
                             || !info.chunks.is_empty()
@@ -481,11 +493,13 @@ pub(super) fn extract_rar_volumes(
         let mut corrupt_files: Vec<PathBuf> = Vec::new();
         let mut collision_renames = 0usize;
         let mut dec_state = RarArchiveDecoderState::new();
+        std::mem::swap(&mut dec_state.key_cache, &mut key_cache);
         let mut first_error: Option<String> = initial_error.clone();
         let mut solid_chain_broken = false;
 
         for fname in &file_order {
             if is_cancelled(cancel) {
+                std::mem::swap(&mut dec_state.key_cache, &mut key_cache);
                 for p in extracted.drain(..) {
                     let _ = std::fs::remove_file(p);
                 }
@@ -580,6 +594,7 @@ pub(super) fn extract_rar_volumes(
                 }
             }
         }
+        std::mem::swap(&mut dec_state.key_cache, &mut key_cache);
 
         if all_ok {
             if let Some(reason) = first_error {
@@ -665,6 +680,7 @@ pub struct DirectUnpacker {
     collision_renames: usize,
     expecting_more_volumes: bool,
     committed: bool,
+    key_cache: RarKeyCache,
 }
 
 impl DirectUnpacker {
@@ -695,6 +711,7 @@ impl DirectUnpacker {
             collision_renames: 0,
             expecting_more_volumes: false,
             committed: false,
+            key_cache: RarKeyCache::default(),
         }
     }
 
@@ -784,7 +801,12 @@ impl DirectUnpacker {
 
     fn scan_volume_headers(&mut self, volume_path: &Path) -> Option<RarVolumeHeaderInfo> {
         if let Some(ref cached) = self.used_password {
-            match parse_rar_volume_headers_from_file(volume_path, Some(&cached.value)) {
+            match parse_rar_volume_headers_from_file_cached(
+                volume_path,
+                Some(&cached.value),
+                None,
+                Some(&mut self.key_cache),
+            ) {
                 Ok(info) => {
                     if info.header_encrypted && !info.header_decrypted_ok && info.chunks.is_empty()
                     {
@@ -806,7 +828,12 @@ impl DirectUnpacker {
             }
         }
 
-        let probe = match parse_rar_volume_headers_from_file(volume_path, None) {
+        let probe = match parse_rar_volume_headers_from_file_cached(
+            volume_path,
+            None,
+            None,
+            Some(&mut self.key_cache),
+        ) {
             Ok(i) => i,
             Err(e) => {
                 self.abort(&format!("Corrupt volume header: {e}"));
@@ -826,7 +853,12 @@ impl DirectUnpacker {
 
         let cands = self.passwords.clone();
         for cand in cands {
-            if let Ok(info) = parse_rar_volume_headers_from_file(volume_path, Some(&cand.value)) {
+            if let Ok(info) = parse_rar_volume_headers_from_file_cached(
+                volume_path,
+                Some(&cand.value),
+                None,
+                Some(&mut self.key_cache),
+            ) {
                 if info.header_decrypted_ok || !info.chunks.is_empty() {
                     self.confirmed_rar350_mode = info.confirmed_rar350_mode;
                     self.used_password = Some(cand);
@@ -908,8 +940,13 @@ impl DirectUnpacker {
                             return Ok(false);
                         };
                         let resolved = if let Some(ref cached) = self.used_password {
-                            let (ak, hk, chk, csum) =
-                                rar5_derive_keys(&cached.value, &ci.salt, ci.lg2_count);
+                            let (ak, hk, chk, csum) = rar5_derive_keys_cached(
+                                &cached.value,
+                                &ci.salt,
+                                ci.lg2_count,
+                                None,
+                                Some(&mut self.key_cache),
+                            )?;
                             let ok = ci
                                 .pw_check
                                 .map(|(ec, es)| chk == ec && csum == es)
@@ -922,8 +959,13 @@ impl DirectUnpacker {
                         } else {
                             let mut found = None;
                             for cand in &self.passwords {
-                                let (ak, hk, chk, csum) =
-                                    rar5_derive_keys(&cand.value, &ci.salt, ci.lg2_count);
+                                let (ak, hk, chk, csum) = rar5_derive_keys_cached(
+                                    &cand.value,
+                                    &ci.salt,
+                                    ci.lg2_count,
+                                    None,
+                                    Some(&mut self.key_cache),
+                                )?;
                                 if let Some((ec, es)) = ci.pw_check {
                                     if chk == ec && csum == es {
                                         found = Some((cand.clone(), ak, hk));
@@ -956,8 +998,13 @@ impl DirectUnpacker {
                             return Ok(false);
                         };
                         let mode = self.confirmed_rar350_mode.unwrap_or(true);
-                        let (aes_key, iv) =
-                            rar4_derive_aes128_key_iv_ex(&pw_cand.value, ch.rar4_salt.as_ref(), mode);
+                        let (aes_key, iv) = rar4_derive_aes128_key_iv_cached(
+                            &pw_cand.value,
+                            ch.rar4_salt.as_ref(),
+                            mode,
+                            None,
+                            Some(&mut self.key_cache),
+                        )?;
                         aes_stream = Some(AesCbcStreamDecryptor::new(&aes_key, &iv));
                     }
                 }
@@ -1247,6 +1294,7 @@ impl DirectUnpacker {
                 } else {
                     drop(fin.out_file.take());
                     let mut dec_state = RarArchiveDecoderState::new();
+                    std::mem::swap(&mut dec_state.key_cache, &mut self.key_cache);
                     let spec = RarFileStreamSpec {
                         is_rar5: fin.is_rar5,
                         unpacked_size: fin.unpacked_size,
@@ -1264,13 +1312,15 @@ impl DirectUnpacker {
                         rar5_crypt: fin.rar5_crypt.as_ref(),
                         confirmed_rar350_mode: self.confirmed_rar350_mode,
                     };
-                    if let Err(e) = decode_rar_file_to_file(
+                    let decode_res = decode_rar_file_to_file(
                         &fin.rar4_disk_chunks,
                         &spec,
                         self.used_password.as_ref().map(|p| p.value.as_str()),
                         &fin.target,
                         &mut dec_state,
-                    ) {
+                    );
+                    std::mem::swap(&mut dec_state.key_cache, &mut self.key_cache);
+                    if let Err(e) = decode_res {
                         self.abort(&format!(
                             "Direct Unpack compressed decode failed on '{}': {e:?}",
                             ch.filename

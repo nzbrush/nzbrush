@@ -302,6 +302,12 @@ impl Rar5StreamDecoder {
         self.finished = false;
         if !solid {
             self.window.clear();
+            if let Some(sz) = unpacked_size {
+                let want = sz.min(self.dict_retain.saturating_mul(2)).min(8 * 1024 * 1024);
+                if self.window.capacity() < want {
+                    self.window.reserve(want - self.window.len());
+                }
+            }
             self.window_discarded = 0;
             self.file_start = 0;
             self.old_dist = [1usize; 4];
@@ -409,7 +415,8 @@ impl Rar5StreamDecoder {
                 let pre_tbl = HuffTable::from_lengths(&bit_lengths)?;
                 let dc = self.dc;
                 let total_syms = NC + dc + LDC + RC;
-                let mut table = vec![0u8; total_syms];
+                debug_assert!(total_syms <= 446);
+                let mut table = [0u8; 446];
                 let mut idx = 0;
                 while idx < total_syms {
                     let sym = pre_tbl.decode(&mut br)? as usize;
@@ -546,7 +553,11 @@ impl Rar5StreamDecoder {
 
         // Compact already-consumed input buffer
         if self.in_byte_pos > 0 {
-            self.in_buf.drain(..self.in_byte_pos);
+            if self.in_byte_pos >= self.in_buf.len() {
+                self.in_buf.clear();
+            } else {
+                self.in_buf.drain(..self.in_byte_pos);
+            }
             self.in_byte_pos = 0;
         }
 
@@ -948,6 +959,7 @@ pub struct RarArchiveDecoderState {
     pub rar5: Rar5StreamDecoder,
     pub rar29: Rar29Decoder,
     pub rar20: Rar20Decoder,
+    pub(crate) key_cache: super::crypto::RarKeyCache,
 }
 
 impl Default for RarArchiveDecoderState {
@@ -962,6 +974,7 @@ impl RarArchiveDecoderState {
             rar5: Rar5StreamDecoder::new(None, false, RAR5_DICT_UNKNOWN),
             rar29: Rar29Decoder::new(),
             rar20: Rar20Decoder::new(),
+            key_cache: super::crypto::RarKeyCache::default(),
         }
     }
 }

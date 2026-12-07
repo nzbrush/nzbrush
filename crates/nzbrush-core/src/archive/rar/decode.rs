@@ -4,9 +4,8 @@ use super::codec::{
     decompress_rar4_stream_to_writer, decompress_rar4_stream_with_state, RAR5_DICT_UNKNOWN,
 };
 use super::crypto::{
-    aes_cbc_decrypt, rar4_derive_aes128_key_iv_ex, rar5_derive_keys, CancellableReader,
-    is_cancelled, rar4_derive_aes128_key_iv_cancellable, rar5_derive_keys_cancellable,
-    rar5_mac_blake2, rar5_mac_crc32, AesCbcStreamReader,
+    aes_cbc_decrypt, is_cancelled, rar4_derive_aes128_key_iv_cached, rar5_derive_keys_cached,
+    rar5_mac_blake2, rar5_mac_crc32, AesCbcStreamReader, CancellableReader,
 };
 use super::headers::{
     MultiVolumeChunkReader, Rar5EncryptionInfo, RarChunkDiskSlice,
@@ -311,9 +310,14 @@ pub fn decode_rar_file_to_file_with_options(
             if is_cancelled(cancel) {
                 return Err(RarDecodeFailure::Cancelled);
             }
-            let (aes_key, iv) =
-                rar4_derive_aes128_key_iv_cancellable(pw, spec.rar4_salt.as_ref(), mode, cancel)
-                    .map_err(|_| RarDecodeFailure::Cancelled)?;
+            let (aes_key, iv) = rar4_derive_aes128_key_iv_cached(
+                pw,
+                spec.rar4_salt.as_ref(),
+                mode,
+                cancel,
+                Some(&mut state.key_cache),
+            )
+            .map_err(|_| RarDecodeFailure::Cancelled)?;
             let mut reader = AesCbcStreamReader::new(
                 CancellableReader::new(MultiVolumeChunkReader::new(slices.to_vec()), cancel),
                 &aes_key,
@@ -420,9 +424,14 @@ pub fn decode_rar_file_to_file_with_options(
         let ci = spec.rar5_crypt.ok_or_else(|| {
             RarDecodeFailure::Corrupt("Encrypted RAR5 entry missing crypto extra record".into())
         })?;
-        let (aes_key, hash_key, pw_check, pw_check_csum) =
-            rar5_derive_keys_cancellable(pw, &ci.salt, ci.lg2_count, cancel)
-                .map_err(|_| RarDecodeFailure::Cancelled)?;
+        let (aes_key, hash_key, pw_check, pw_check_csum) = rar5_derive_keys_cached(
+            pw,
+            &ci.salt,
+            ci.lg2_count,
+            cancel,
+            Some(&mut state.key_cache),
+        )
+        .map_err(|_| RarDecodeFailure::Cancelled)?;
         if let Some((exp_chk, exp_csum)) = ci.pw_check {
             if pw_check != exp_chk || pw_check_csum != exp_csum {
                 return Err(RarDecodeFailure::WrongPassword);
@@ -633,7 +642,14 @@ pub fn decode_rar_file_payload_ex(
         let modes: &[bool] = if pw_long { &[true, false] } else { &[true] };
         let mut last_err = RarDecodeFailure::WrongPassword;
         for &mode in modes {
-            let (aes_key, iv) = rar4_derive_aes128_key_iv_ex(pw, rar4_salt.as_ref(), mode);
+            let (aes_key, iv) = rar4_derive_aes128_key_iv_cached(
+                pw,
+                rar4_salt.as_ref(),
+                mode,
+                None,
+                Some(&mut state.key_cache),
+            )
+            .map_err(|_| RarDecodeFailure::Cancelled)?;
             let decrypted = aes_cbc_decrypt(&aes_key, &iv, raw_packed);
             let plain_res = if method == 0x30 {
                 if decrypted.len() < unpacked_size as usize {
@@ -682,8 +698,14 @@ pub fn decode_rar_file_payload_ex(
         let ci = rar5_crypt.ok_or_else(|| {
             RarDecodeFailure::Corrupt("Encrypted RAR5 entry missing crypto extra record".into())
         })?;
-        let (aes_key, hash_key, pw_check, pw_check_csum) =
-            rar5_derive_keys(pw, &ci.salt, ci.lg2_count);
+        let (aes_key, hash_key, pw_check, pw_check_csum) = rar5_derive_keys_cached(
+            pw,
+            &ci.salt,
+            ci.lg2_count,
+            None,
+            Some(&mut state.key_cache),
+        )
+        .map_err(|_| RarDecodeFailure::Cancelled)?;
         if let Some((exp_chk, exp_csum)) = ci.pw_check {
             if pw_check != exp_chk || pw_check_csum != exp_csum {
                 return Err(RarDecodeFailure::WrongPassword);

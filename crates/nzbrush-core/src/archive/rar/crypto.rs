@@ -206,6 +206,162 @@ fn hmac_sha256(key: &hmac::Key, bytes: &[u8]) -> [u8; 32] {
     hmac::sign(key, bytes).as_ref().try_into().unwrap()
 }
 
+const MAX_RAR_KEY_CACHE_SLOTS: usize = 8;
+
+#[inline]
+fn zeroize_slice(buf: &mut [u8]) {
+    for b in buf {
+        // SAFETY: `b` is a valid mutable `u8` reference.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+}
+
+#[inline]
+fn zeroize_string(s: &mut String) {
+    // SAFETY: overwriting every byte with 0x00 preserves valid UTF-8 before clearing length.
+    unsafe { zeroize_slice(s.as_bytes_mut()) };
+    s.clear();
+}
+
+struct Rar5KeyCacheEntry {
+    password: String,
+    salt: [u8; 16],
+    lg2_count: u8,
+    derived: Rar5DerivedKeys,
+}
+
+impl Rar5KeyCacheEntry {
+    fn zeroize(&mut self) {
+        zeroize_string(&mut self.password);
+        zeroize_slice(&mut self.salt);
+        self.lg2_count = 0;
+        zeroize_slice(&mut self.derived.0);
+        zeroize_slice(&mut self.derived.1);
+        zeroize_slice(&mut self.derived.2);
+        zeroize_slice(&mut self.derived.3);
+    }
+}
+
+impl Drop for Rar5KeyCacheEntry {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+struct Rar4KeyCacheEntry {
+    password: String,
+    salt: Option<[u8; 8]>,
+    rar350_mode: bool,
+    key: [u8; 16],
+    iv: [u8; 16],
+}
+
+impl Rar4KeyCacheEntry {
+    fn zeroize(&mut self) {
+        zeroize_string(&mut self.password);
+        if let Some(ref mut s) = self.salt {
+            zeroize_slice(s);
+        }
+        self.salt = None;
+        self.rar350_mode = false;
+        zeroize_slice(&mut self.key);
+        zeroize_slice(&mut self.iv);
+    }
+}
+
+impl Drop for Rar4KeyCacheEntry {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+/// Session-scoped bounded KDF cache for RAR4 (262,144-round SHA-1) and RAR5 (PBKDF2-HMAC-SHA256).
+/// Explicitly zeroizes all cached password and derived key material on eviction and `Drop`.
+#[derive(Default)]
+pub(crate) struct RarKeyCache {
+    rar5: Vec<Rar5KeyCacheEntry>,
+    rar5_next: usize,
+    rar4: Vec<Rar4KeyCacheEntry>,
+    rar4_next: usize,
+}
+
+impl RarKeyCache {
+    fn get_rar5(&self, password: &str, salt: &[u8; 16], lg2_count: u8) -> Option<Rar5DerivedKeys> {
+        self.rar5
+            .iter()
+            .find(|e| e.lg2_count == lg2_count && e.salt == *salt && e.password == password)
+            .map(|e| e.derived)
+    }
+
+    fn insert_rar5(
+        &mut self,
+        password: &str,
+        salt: &[u8; 16],
+        lg2_count: u8,
+        derived: Rar5DerivedKeys,
+    ) {
+        if self.get_rar5(password, salt, lg2_count).is_some() {
+            return;
+        }
+        let entry = Rar5KeyCacheEntry {
+            password: password.to_owned(),
+            salt: *salt,
+            lg2_count,
+            derived,
+        };
+        if self.rar5.len() < MAX_RAR_KEY_CACHE_SLOTS {
+            self.rar5.push(entry);
+        } else {
+            let idx = self.rar5_next % MAX_RAR_KEY_CACHE_SLOTS;
+            self.rar5[idx].zeroize();
+            self.rar5[idx] = entry;
+            self.rar5_next = self.rar5_next.wrapping_add(1);
+        }
+    }
+
+    fn get_rar4(
+        &self,
+        password: &str,
+        salt: Option<&[u8; 8]>,
+        rar350_mode: bool,
+    ) -> Option<([u8; 16], [u8; 16])> {
+        let salt_val = salt.copied();
+        self.rar4
+            .iter()
+            .find(|e| e.rar350_mode == rar350_mode && e.salt == salt_val && e.password == password)
+            .map(|e| (e.key, e.iv))
+    }
+
+    fn insert_rar4(
+        &mut self,
+        password: &str,
+        salt: Option<&[u8; 8]>,
+        rar350_mode: bool,
+        key: [u8; 16],
+        iv: [u8; 16],
+    ) {
+        if self.get_rar4(password, salt, rar350_mode).is_some() {
+            return;
+        }
+        let entry = Rar4KeyCacheEntry {
+            password: password.to_owned(),
+            salt: salt.copied(),
+            rar350_mode,
+            key,
+            iv,
+        };
+        if self.rar4.len() < MAX_RAR_KEY_CACHE_SLOTS {
+            self.rar4.push(entry);
+        } else {
+            let idx = self.rar4_next % MAX_RAR_KEY_CACHE_SLOTS;
+            self.rar4[idx].zeroize();
+            self.rar4[idx] = entry;
+            self.rar4_next = self.rar4_next.wrapping_add(1);
+        }
+    }
+}
+
 pub type Rar5DerivedKeys = ([u8; 32], [u8; 32], [u8; 8], [u8; 4]);
 
 /// RAR5 key derivation using PBKDF2-HMAC-SHA256:
@@ -213,6 +369,28 @@ pub type Rar5DerivedKeys = ([u8; 32], [u8; 32], [u8; 8], [u8; 4]);
 pub fn rar5_derive_keys(password: &str, salt: &[u8; 16], lg2_count: u8) -> Rar5DerivedKeys {
     rar5_derive_keys_cancellable(password, salt, lg2_count, None)
         .expect("uncancellable RAR5 key derivation cannot fail")
+}
+
+pub(crate) fn rar5_derive_keys_cached(
+    password: &str,
+    salt: &[u8; 16],
+    lg2_count: u8,
+    cancel: Option<&AtomicBool>,
+    cache: Option<&mut RarKeyCache>,
+) -> Result<Rar5DerivedKeys> {
+    if is_cancelled(cancel) {
+        return Err(NzbError::Cancelled);
+    }
+    if let Some(ref c) = cache {
+        if let Some(hit) = c.get_rar5(password, salt, lg2_count) {
+            return Ok(hit);
+        }
+    }
+    let derived = rar5_derive_keys_cancellable(password, salt, lg2_count, cancel)?;
+    if let Some(c) = cache {
+        c.insert_rar5(password, salt, lg2_count, derived);
+    }
+    Ok(derived)
 }
 
 pub(super) fn rar5_derive_keys_cancellable(
@@ -226,9 +404,9 @@ pub(super) fn rar5_derive_keys_cancellable(
     }
     let count = 1u32.checked_shl(lg2_count.min(24) as u32).unwrap_or(32768);
     let pw = hmac::Key::new(hmac::HMAC_SHA256, password.as_bytes());
-    let mut msg = Vec::with_capacity(20);
-    msg.extend_from_slice(salt);
-    msg.extend_from_slice(&1u32.to_be_bytes());
+    let mut msg = [0u8; 20];
+    msg[..16].copy_from_slice(salt);
+    msg[16..20].copy_from_slice(&1u32.to_be_bytes());
 
     let mut u = hmac_sha256(&pw, &msg);
     let mut acc = u;
@@ -321,6 +499,28 @@ pub fn rar4_derive_aes128_key_iv_ex(
         .expect("uncancellable RAR4 key derivation cannot fail")
 }
 
+pub(crate) fn rar4_derive_aes128_key_iv_cached(
+    password: &str,
+    salt: Option<&[u8; 8]>,
+    rar350_mode: bool,
+    cancel: Option<&AtomicBool>,
+    cache: Option<&mut RarKeyCache>,
+) -> Result<([u8; 16], [u8; 16])> {
+    if is_cancelled(cancel) {
+        return Err(NzbError::Cancelled);
+    }
+    if let Some(ref c) = cache {
+        if let Some(hit) = c.get_rar4(password, salt, rar350_mode) {
+            return Ok(hit);
+        }
+    }
+    let (key, iv) = rar4_derive_aes128_key_iv_cancellable(password, salt, rar350_mode, cancel)?;
+    if let Some(c) = cache {
+        c.insert_rar4(password, salt, rar350_mode, key, iv);
+    }
+    Ok((key, iv))
+}
+
 pub(super) fn rar4_derive_aes128_key_iv_cancellable(
     password: &str,
     salt: Option<&[u8; 8]>,
@@ -372,4 +572,62 @@ pub(super) fn rar4_derive_aes128_key_iv_cancellable(
 // ============================================================================
 // Pure-Rust Canonical Huffman & RAR5 Block LZ77 Decompressor / Compressor
 // ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_rar_key_cache_hits_isolates_inputs_and_evicts_ring() {
+        let mut cache = RarKeyCache::default();
+        let salt_a = [0x11u8; 16];
+        let salt_b = [0x22u8; 16];
+
+        // Use low iteration count (lg2_count = 4 -> 16+32 rounds) for fast unit test
+        let expected_a = rar5_derive_keys("pw-alpha", &salt_a, 4);
+        let miss_a =
+            rar5_derive_keys_cached("pw-alpha", &salt_a, 4, None, Some(&mut cache)).unwrap();
+        let hit_a =
+            rar5_derive_keys_cached("pw-alpha", &salt_a, 4, None, Some(&mut cache)).unwrap();
+        assert_eq!(miss_a, expected_a);
+        assert_eq!(hit_a, expected_a);
+
+        // Wrong password and distinct salt must never collide with cached entry
+        let wrong_pw =
+            rar5_derive_keys_cached("pw-beta", &salt_a, 4, None, Some(&mut cache)).unwrap();
+        assert_ne!(wrong_pw.0, expected_a.0);
+        let other_salt =
+            rar5_derive_keys_cached("pw-alpha", &salt_b, 4, None, Some(&mut cache)).unwrap();
+        assert_ne!(other_salt.0, expected_a.0);
+
+        // Overflow 8-slot ring buffer cleanly
+        for i in 0..12u8 {
+            let s = [i; 16];
+            let k1 = rar5_derive_keys_cached("ring-pw", &s, 4, None, Some(&mut cache)).unwrap();
+            let k2 = rar5_derive_keys("ring-pw", &s, 4);
+            assert_eq!(k1, k2);
+        }
+        assert_eq!(cache.rar5.len(), MAX_RAR_KEY_CACHE_SLOTS);
+
+        // RAR4 cache hit & mode isolation
+        let s4 = [0x5Au8; 8];
+        let long_pw = "abcdefghijklmnopqrstuvwxyz012345"; // >= 28 UTF-16 code units
+        let exp_350 = rar4_derive_aes128_key_iv_ex(long_pw, Some(&s4), true);
+        let exp_raw = rar4_derive_aes128_key_iv_ex(long_pw, Some(&s4), false);
+        assert_ne!(exp_350, exp_raw);
+
+        let c_350 =
+            rar4_derive_aes128_key_iv_cached(long_pw, Some(&s4), true, None, Some(&mut cache))
+                .unwrap();
+        let c_350_hit =
+            rar4_derive_aes128_key_iv_cached(long_pw, Some(&s4), true, None, Some(&mut cache))
+                .unwrap();
+        let c_raw =
+            rar4_derive_aes128_key_iv_cached(long_pw, Some(&s4), false, None, Some(&mut cache))
+                .unwrap();
+        assert_eq!(c_350, exp_350);
+        assert_eq!(c_350_hit, exp_350);
+        assert_eq!(c_raw, exp_raw);
+    }
+}
 

@@ -12,30 +12,70 @@ const RAR29_WINDOW_SIZE: usize = 1 << 22; // 4 MiB max RAR 2.9 / 3.x / 4.x dicti
 /// Common MSB-first bit source abstraction for slice and streaming readers.
 pub(crate) trait BitSource {
     fn read_bits(&mut self, n: usize) -> Result<u32>;
-    fn peek9(&self) -> Option<usize>;
+    /// Peek the next 15 bits left-aligned in bits `14..0` (zero-padded past EOF).
+    fn peek15(&mut self) -> Result<u32>;
+    /// Consume `n` (`1..=15`) previously peeked bits, returning EOF error if fewer than `n` valid bits remained.
+    fn consume_bits(&mut self, n: usize) -> Result<()>;
     fn align_byte(&mut self) -> Result<()>;
 }
 
-/// Bitstream reader over a borrowed slice (MSB-first, matching RAR 2.0 / RAR 2.9 / RAR 5.0 wire order).
-#[allow(dead_code)]
+/// 64-bit register bitstream reader over a borrowed slice (MSB-first, matching RAR 2.0 / 2.9 / 5.0 wire order).
 pub(crate) struct MsbBitReader<'a> {
     data: &'a [u8],
     pub bit_pos: usize,
+    total_bits: usize,
+    win_byte: usize,
+    raw64: u64,
 }
 
-#[allow(dead_code)]
 impl<'a> MsbBitReader<'a> {
+    #[inline]
     pub fn new(data: &'a [u8]) -> Self {
-        Self { data, bit_pos: 0 }
+        let mut reader = Self {
+            data,
+            bit_pos: 0,
+            total_bits: data.len() * 8,
+            win_byte: 0,
+            raw64: 0,
+        };
+        reader.reload_at(0);
+        reader
+    }
+
+    #[inline(always)]
+    fn reload_at(&mut self, bpos: usize) {
+        self.win_byte = bpos;
+        let rem = self.data.len().saturating_sub(bpos);
+        if rem >= 8 {
+            self.raw64 = u64::from_be_bytes(self.data[bpos..bpos + 8].try_into().unwrap());
+        } else {
+            let mut tmp = [0u8; 8];
+            if rem > 0 {
+                tmp[..rem].copy_from_slice(&self.data[bpos..bpos + rem]);
+            }
+            self.raw64 = u64::from_be_bytes(tmp);
+        }
     }
 }
 
 impl BitSource for MsbBitReader<'_> {
-    #[inline]
-    fn peek9(&self) -> Option<usize> {
-        let i = self.bit_pos / 8;
-        let bytes = self.data.get(i..i + 2)?.try_into().ok()?;
-        Some(((u16::from_be_bytes(bytes) >> (7 - self.bit_pos % 8)) & 511) as usize)
+    #[inline(always)]
+    fn peek15(&mut self) -> Result<u32> {
+        let mut rel = self.bit_pos.wrapping_sub(self.win_byte << 3);
+        if rel > 49 {
+            self.reload_at(self.bit_pos >> 3);
+            rel = self.bit_pos & 7;
+        }
+        Ok(((self.raw64 << rel) >> 49) as u32)
+    }
+
+    #[inline(always)]
+    fn consume_bits(&mut self, n: usize) -> Result<()> {
+        if self.bit_pos + n > self.total_bits {
+            return Err(NzbError::Archive("Unexpected EOF in RAR bitstream".into()));
+        }
+        self.bit_pos += n;
+        Ok(())
     }
 
     #[inline]
@@ -47,7 +87,7 @@ impl BitSource for MsbBitReader<'_> {
         Ok(())
     }
 
-    #[inline]
+    #[inline(always)]
     fn read_bits(&mut self, n: usize) -> Result<u32> {
         if n == 0 {
             return Ok(0);
@@ -55,21 +95,22 @@ impl BitSource for MsbBitReader<'_> {
         if n > 32 {
             return Err(NzbError::Archive("RAR bit read > 32".into()));
         }
-        if self.bit_pos + n > self.data.len() * 8 {
+        if self.bit_pos + n > self.total_bits {
             return Err(NzbError::Archive("Unexpected EOF in RAR bitstream".into()));
         }
-        let offset = self.bit_pos % 8;
-        let src = &self.data[self.bit_pos / 8..];
-        let mut bytes = [0u8; 8];
-        let len = 8.min(src.len());
-        bytes[..len].copy_from_slice(&src[..len]);
-        let val = (u64::from_be_bytes(bytes) << offset >> (64 - n)) as u32;
+        let mut rel = self.bit_pos.wrapping_sub(self.win_byte << 3);
+        if rel + n > 64 {
+            self.reload_at(self.bit_pos >> 3);
+            rel = self.bit_pos & 7;
+        }
+        let val = ((self.raw64 << rel) >> (64 - n)) as u32;
         self.bit_pos += n;
         Ok(val)
     }
 }
 
-/// Buffered streaming MSB-first bitstream reader over any `std::io::Read` with O(1) memory (64 KiB buffer).
+/// Buffered streaming MSB-first 64-bit register bitstream reader over any `std::io::Read` (64 KiB buffer).
+/// Maintains `bit_cnt` unread bits left-aligned at the MSB of `bit_buf` with all lower bits zeroed.
 pub(crate) struct StreamingBitReader<R: Read> {
     reader: R,
     buf: Vec<u8>,
@@ -97,6 +138,23 @@ impl<R: Read> StreamingBitReader<R> {
 
     #[inline]
     fn refill(&mut self) -> Result<()> {
+        if self.bit_cnt <= 32 && self.len - self.pos >= 4 {
+            let next32 =
+                u32::from_be_bytes(self.buf[self.pos..self.pos + 4].try_into().unwrap()) as u64;
+            self.bit_buf |= next32 << (32 - self.bit_cnt);
+            self.pos += 4;
+            self.bit_cnt += 32;
+            if self.bit_cnt <= 32 && self.len - self.pos >= 4 {
+                let next32_b =
+                    u32::from_be_bytes(self.buf[self.pos..self.pos + 4].try_into().unwrap())
+                        as u64;
+                self.bit_buf |= next32_b << (32 - self.bit_cnt);
+                self.pos += 4;
+                self.bit_cnt += 32;
+            }
+            return Ok(());
+        }
+
         while self.bit_cnt <= 56 {
             if self.pos >= self.len {
                 if self.eof {
@@ -109,10 +167,17 @@ impl<R: Read> StreamingBitReader<R> {
                 }
                 self.pos = 0;
                 self.len = n;
+                if self.bit_cnt <= 32 && self.len >= 4 {
+                    let next32 = u32::from_be_bytes(self.buf[0..4].try_into().unwrap()) as u64;
+                    self.bit_buf |= next32 << (32 - self.bit_cnt);
+                    self.pos = 4;
+                    self.bit_cnt += 32;
+                    continue;
+                }
             }
             let b = self.buf[self.pos] as u64;
             self.pos += 1;
-            self.bit_buf = (self.bit_buf << 8) | b;
+            self.bit_buf |= b << (56 - self.bit_cnt);
             self.bit_cnt += 8;
         }
         Ok(())
@@ -120,12 +185,23 @@ impl<R: Read> StreamingBitReader<R> {
 }
 
 impl<R: Read> BitSource for StreamingBitReader<R> {
-    #[inline]
-    fn peek9(&self) -> Option<usize> {
-        if self.bit_cnt >= 9 {
-            return Some(((self.bit_buf >> (self.bit_cnt - 9)) & 511) as usize);
+    #[inline(always)]
+    fn peek15(&mut self) -> Result<u32> {
+        if self.bit_cnt < 15 {
+            self.refill()?;
         }
-        None
+        Ok((self.bit_buf >> 49) as u32)
+    }
+
+    #[inline(always)]
+    fn consume_bits(&mut self, n: usize) -> Result<()> {
+        if (self.bit_cnt as usize) < n {
+            return Err(NzbError::Archive("Unexpected EOF in RAR bitstream".into()));
+        }
+        self.bit_buf <<= n;
+        self.bit_cnt -= n as u32;
+        self.total_bits += n as u64;
+        Ok(())
     }
 
     #[inline]
@@ -137,7 +213,7 @@ impl<R: Read> BitSource for StreamingBitReader<R> {
         Ok(())
     }
 
-    #[inline]
+    #[inline(always)]
     fn read_bits(&mut self, n: usize) -> Result<u32> {
         if n == 0 {
             return Ok(0);
@@ -147,36 +223,53 @@ impl<R: Read> BitSource for StreamingBitReader<R> {
         }
         if (self.bit_cnt as usize) < n {
             self.refill()?;
+            if (self.bit_cnt as usize) < n {
+                return Err(NzbError::Archive("Unexpected EOF in RAR bitstream".into()));
+            }
         }
-        if (self.bit_cnt as usize) < n {
-            return Err(NzbError::Archive("Unexpected EOF in RAR bitstream".into()));
-        }
-        let shift = self.bit_cnt - n as u32;
-        let mask = if n == 32 {
-            u64::MAX
-        } else {
-            (1u64 << n) - 1
-        };
-        let val = ((self.bit_buf >> shift) & mask) as u32;
+        let val = (self.bit_buf >> (64 - n)) as u32;
+        self.bit_buf <<= n;
         self.bit_cnt -= n as u32;
         self.total_bits += n as u64;
         Ok(val)
     }
 }
 
-/// Fast flat canonical Huffman table supporting up to 15-bit codes.
-#[derive(Default, Clone)]
+const FAST_HUFF_BITS: usize = 10;
+const FAST_HUFF_SIZE: usize = 1 << FAST_HUFF_BITS;
+const MAX_HUFF_SYMBOLS: usize = 320;
+
+/// Fast flat canonical Huffman table supporting up to 15-bit codes with a 10-bit (4 KiB L1-resident)
+/// single-lookup prefix table and zero-loop 15-bit peek resolution for 11..=15-bit codes.
+#[derive(Clone)]
 pub(crate) struct CanonHuff {
     max_len: usize,
     count: [u32; 16],
     first_code: [u32; 16],
     first_sym: [usize; 16],
-    symbols: Vec<u16>,
-    prefixes: Vec<(u16, u8)>,
+    symbols: [u16; MAX_HUFF_SYMBOLS],
+    /// Packed `(symbol as u32) | ((bit_len as u32) << 16)`; `0` means `bit_len > 10` or unmapped.
+    fast: [u32; FAST_HUFF_SIZE],
+}
+
+impl Default for CanonHuff {
+    fn default() -> Self {
+        Self {
+            max_len: 0,
+            count: [0; 16],
+            first_code: [0; 16],
+            first_sym: [0; 16],
+            symbols: [0; MAX_HUFF_SYMBOLS],
+            fast: [0; FAST_HUFF_SIZE],
+        }
+    }
 }
 
 impl CanonHuff {
     pub fn from_lengths(lengths: &[u8]) -> Result<Self> {
+        if lengths.len() > MAX_HUFF_SYMBOLS {
+            return Err(NzbError::Archive("RAR Huffman symbol count > 320".into()));
+        }
         let max_len = lengths.iter().copied().max().unwrap_or(0) as usize;
         if max_len > 15 {
             return Err(NzbError::Archive("RAR Huffman code length > 15".into()));
@@ -197,7 +290,7 @@ impl CanonHuff {
             first_sym[bits] = total;
             total += count[bits] as usize;
         }
-        let mut symbols = vec![0u16; total];
+        let mut symbols = [0u16; MAX_HUFF_SYMBOLS];
         let mut offsets = first_sym;
         for (sym, &l) in lengths.iter().enumerate() {
             if l > 0 {
@@ -206,12 +299,17 @@ impl CanonHuff {
                 symbols[idx] = sym as u16;
             }
         }
-        let mut prefixes = vec![(0, 0); 512];
-        for bits in 1..=max_len.min(9) {
+        let mut fast = [0u32; FAST_HUFF_SIZE];
+        for bits in 1..=max_len.min(FAST_HUFF_BITS) {
+            let shift = FAST_HUFF_BITS - bits;
+            let span = 1usize << shift;
+            let base_code = first_code[bits] as usize;
+            let base_sym = first_sym[bits];
             for j in 0..count[bits] as usize {
-                let start = ((first_code[bits] as usize + j) << (9 - bits)).min(512);
-                let end = (start + (1 << (9 - bits))).min(512);
-                prefixes[start..end].fill((symbols[first_sym[bits] + j], bits as u8));
+                let start = ((base_code + j) << shift).min(FAST_HUFF_SIZE);
+                let end = (start + span).min(FAST_HUFF_SIZE);
+                let packed = (symbols[base_sym + j] as u32) | ((bits as u32) << 16);
+                fast[start..end].fill(packed);
             }
         }
         Ok(Self {
@@ -220,26 +318,33 @@ impl CanonHuff {
             first_code,
             first_sym,
             symbols,
-            prefixes,
+            fast,
         })
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn decode<B: BitSource>(&self, br: &mut B) -> Result<u16> {
-        if let Some(&(symbol, bits)) = br.peek9().and_then(|idx| self.prefixes.get(idx)) {
-            if bits != 0 {
-                br.read_bits(bits as usize)?;
-                return Ok(symbol);
-            }
+        let v15 = br.peek15()?;
+        let entry = self.fast[(v15 >> (15 - FAST_HUFF_BITS)) as usize];
+        let bits = (entry >> 16) as usize;
+        if bits != 0 {
+            br.consume_bits(bits)?;
+            return Ok(entry as u16);
         }
-        let mut code = 0u32;
-        for len in 1..=self.max_len {
-            code = (code << 1) | br.read_bits(1)?;
+        self.decode_long(br, v15)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn decode_long<B: BitSource>(&self, br: &mut B, v15: u32) -> Result<u16> {
+        for len in (FAST_HUFF_BITS + 1)..=self.max_len {
             let cnt = self.count[len];
             if cnt > 0 {
+                let c = v15 >> (15 - len);
                 let fc = self.first_code[len];
-                if code >= fc && code - fc < cnt {
-                    return Ok(self.symbols[self.first_sym[len] + (code - fc) as usize]);
+                if c >= fc && c - fc < cnt {
+                    br.consume_bits(len)?;
+                    return Ok(self.symbols[self.first_sym[len] + (c - fc) as usize]);
                 }
             }
         }
@@ -305,7 +410,7 @@ impl SlidingWindow {
         Ok(())
     }
 
-    #[inline]
+    #[inline(always)]
     fn push_byte<W: Write>(&mut self, b: u8, out: &mut W) -> Result<()> {
         self.buf[self.write_pos] = b;
         self.write_pos = (self.write_pos + 1) & self.mask;
@@ -473,25 +578,28 @@ const LBITS: [usize; 28] = [
 const SDDECODE: [usize; 8] = [0, 4, 8, 16, 32, 64, 128, 192];
 const SDBITS: [usize; 8] = [2, 2, 3, 4, 5, 6, 6, 6];
 
-fn init_rar29_dist_tables() -> ([usize; 60], [usize; 60]) {
+const fn build_rar29_dist_tables() -> ([usize; 60], [usize; 60]) {
     let mut ddecode = [0usize; 60];
     let mut dbits = [0usize; 60];
     let mut dist = 0usize;
     let mut slot = 0usize;
-    let dist_counts = [4, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 14, 0, 12];
-    for (bit_len, &cnt) in dist_counts.iter().enumerate() {
-        for _ in 0..cnt {
-            if slot >= 60 {
-                break;
-            }
+    let dist_counts: [usize; 19] = [4, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 14, 0, 12];
+    let mut bit_len = 0usize;
+    while bit_len < dist_counts.len() {
+        let mut c = 0usize;
+        while c < dist_counts[bit_len] && slot < 60 {
             ddecode[slot] = dist;
             dbits[slot] = bit_len;
             dist += 1usize << bit_len;
             slot += 1;
+            c += 1;
         }
+        bit_len += 1;
     }
     (ddecode, dbits)
 }
+
+const RAR29_DIST_TABLES: ([usize; 60], [usize; 60]) = build_rar29_dist_tables();
 
 const DDECODE20: [usize; 48] = [
     0, 1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536,
@@ -579,7 +687,7 @@ impl Rar29Decoder {
             self.prev_low_dist = 0;
         }
 
-        let (ddecode, dbits) = init_rar29_dist_tables();
+        let (ref ddecode, ref dbits) = RAR29_DIST_TABLES;
         let mut br = StreamingBitReader::new(reader);
         let mut produced = 0u64;
 
@@ -1147,7 +1255,7 @@ pub fn compress_rar29_stream(data: &[u8]) -> Vec<u8> {
     }
     write_zeros(&mut write_bits, RC - 8);
 
-    let (ddecode, dbits) = init_rar29_dist_tables();
+    let (ref ddecode, ref dbits) = RAR29_DIST_TABLES;
 
     // Greedy LZ77 over recent window up to 256 bytes (dist 1..=256, len 3..=9)
     let mut pos = 0usize;
@@ -1508,6 +1616,82 @@ mod tests {
             .unwrap();
         assert_eq!(produced as usize, data.len());
         assert_eq!(out, data);
+    }
+
+    #[test]
+    fn test_canon_huff_10bit_fast_and_11_to_15bit_long_codes_across_64bit_boundaries() {
+        // Complete Kraft=1.0 tree exercising 1, 2, 10, 11, 13, 15-bit codes:
+        // len 1 (1): 1/2
+        // len 2 (1): 1/4
+        // len 3 (1): 3/4 + 1/8 = 7/8
+        // len 10 (100): 7/8 + 100/1024 = 996/1024
+        // len 11 (50): (1992 + 50)/2048 = 2042/2048
+        // len 13 (20): (8168 + 20)/8192 = 8188/8192
+        // len 15 (16): (32752 + 16)/32768 = 1.0
+        let mut lengths = Vec::new();
+        lengths.push(1u8);
+        lengths.push(2u8);
+        lengths.push(3u8);
+        lengths.resize(lengths.len() + 100, 10);
+        lengths.resize(lengths.len() + 50, 11);
+        lengths.resize(lengths.len() + 20, 13);
+        lengths.resize(lengths.len() + 16, 15);
+        let huff = CanonHuff::from_lengths(&lengths).unwrap();
+
+        // Build canonical encoder map from `huff`'s own lengths to pack a multi-word test stream
+        let mut sym_code = vec![(0u32, 0u8); lengths.len()];
+        let mut offsets = huff.first_sym;
+        let mut next_code = huff.first_code;
+        for (sym, &l) in lengths.iter().enumerate() {
+            let len = l as usize;
+            let c = next_code[len];
+            next_code[len] += 1;
+            offsets[len] += 1;
+            sym_code[sym] = (c, l);
+        }
+
+        let sequence: Vec<u16> = (0..lengths.len() as u16)
+            .chain((0..lengths.len() as u16).rev())
+            .collect();
+        let mut packed = Vec::new();
+        let mut cur_byte = 0u8;
+        let mut used = 0u8;
+        let mut total_bits = 0usize;
+        for &sym in &sequence {
+            let (code, len) = sym_code[sym as usize];
+            for b in (0..len).rev() {
+                cur_byte = (cur_byte << 1) | (((code >> b) & 1) as u8);
+                used += 1;
+                total_bits += 1;
+                if used == 8 {
+                    packed.push(cur_byte);
+                    cur_byte = 0;
+                    used = 0;
+                }
+            }
+        }
+        if used > 0 {
+            packed.push(cur_byte << (8 - used));
+        }
+
+        let mut msb = MsbBitReader::new(&packed);
+        for &exp in &sequence {
+            assert_eq!(huff.decode(&mut msb).unwrap(), exp);
+        }
+        assert_eq!(msb.bit_pos, total_bits);
+
+        let mut sbr = StreamingBitReader::new(&packed[..]);
+        for &exp in &sequence {
+            assert_eq!(huff.decode(&mut sbr).unwrap(), exp);
+        }
+
+        // Truncated 15-bit code (only 8 bits present) must return EOF error
+        let (c15, _) = sym_code[lengths.len() - 1];
+        let trunc = [(c15 >> 7) as u8];
+        let mut msb_trunc = MsbBitReader::new(&trunc);
+        assert!(huff.decode(&mut msb_trunc).is_err());
+        let mut sbr_trunc = StreamingBitReader::new(&trunc[..]);
+        assert!(huff.decode(&mut sbr_trunc).is_err());
     }
 }
 

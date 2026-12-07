@@ -1,8 +1,8 @@
 use super::codec::{compress_rar5_stream, rar5_dict_size, RAR4_DICT_SIZE};
 use super::crypto::{
-    rar4_derive_aes128_key_iv_ex, rar5_mac_crc32,
     aes_cbc_decrypt, aes_cbc_encrypt, is_cancelled, rar4_derive_aes128_key_iv,
-    rar4_derive_aes128_key_iv_cancellable, rar5_derive_keys, rar5_derive_keys_cancellable,
+    rar4_derive_aes128_key_iv_cached, rar5_derive_keys, rar5_derive_keys_cached, rar5_mac_crc32,
+    RarKeyCache,
 };
 use crate::error::{NzbError, Result};
 use super::lz::{compress_rar29_stream, decode_rar4_unicode_name};
@@ -656,6 +656,7 @@ pub fn parse_rar4_unified_with_password(
     let mut decrypt_headers = false;
     let mut main_encrypt_ver: u8 = 29;
     let mut confirmed_rar350_mode: Option<bool> = None;
+    let mut local_key_cache = RarKeyCache::default();
     let mut chunks = Vec::new();
 
     while pos + 7 <= data.len() {
@@ -684,7 +685,13 @@ pub fn parse_rar4_unified_with_password(
 
             let mut decrypted_hdr: Option<(Vec<u8>, usize, bool)> = None;
             for &mode in modes_to_try {
-                let (aes_key, iv) = rar4_derive_aes128_key_iv_ex(pw, Some(&salt), mode);
+                let (aes_key, iv) = rar4_derive_aes128_key_iv_cached(
+                    pw,
+                    Some(&salt),
+                    mode,
+                    None,
+                    Some(&mut local_key_cache),
+                )?;
                 let first16 = aes_cbc_decrypt(&aes_key, &iv, &data[pos + 8..pos + 24]);
                 let head_size = u16::from_le_bytes([first16[5], first16[6]]) as usize;
                 if head_size < 7 {
@@ -1172,6 +1179,15 @@ pub fn parse_rar_volume_headers_from_file_cancellable(
     password: Option<&str>,
     cancel: Option<&AtomicBool>,
 ) -> Result<RarVolumeHeaderInfo> {
+    parse_rar_volume_headers_from_file_cached(path, password, cancel, None)
+}
+
+pub(crate) fn parse_rar_volume_headers_from_file_cached(
+    path: &Path,
+    password: Option<&str>,
+    cancel: Option<&AtomicBool>,
+    key_cache: Option<&mut RarKeyCache>,
+) -> Result<RarVolumeHeaderInfo> {
     if is_cancelled(cancel) {
         return Err(NzbError::Cancelled);
     }
@@ -1180,10 +1196,10 @@ pub fn parse_rar_volume_headers_from_file_cancellable(
     let mut sig = [0u8; 8];
     let n = f.read(&mut sig)?;
     if n >= 8 && &sig[..8] == RAR5_SIGNATURE {
-        return parse_rar5_headers_from_file(&mut f, file_len, path, password, cancel);
+        return parse_rar5_headers_from_file(&mut f, file_len, path, password, cancel, key_cache);
     }
     if n >= 7 && &sig[..7] == RAR4_SIGNATURE {
-        return parse_rar4_headers_from_file(&mut f, file_len, path, password, cancel);
+        return parse_rar4_headers_from_file(&mut f, file_len, path, password, cancel, key_cache);
     }
     Err(NzbError::Archive("Unrecognized RAR signature".into()))
 }
@@ -1194,6 +1210,7 @@ fn parse_rar5_headers_from_file(
     path: &Path,
     password: Option<&str>,
     cancel: Option<&AtomicBool>,
+    mut key_cache: Option<&mut RarKeyCache>,
 ) -> Result<RarVolumeHeaderInfo> {
     const MAX_HEADER_BYTES: usize = 16 * 1024 * 1024;
     let mut pos = 8u64;
@@ -1351,8 +1368,13 @@ fn parse_rar5_headers_from_file(
                     None
                 };
                 if let Some(pw) = password {
-                    let (aes_key, _, derived_chk, derived_csum) =
-                        rar5_derive_keys_cancellable(pw, &salt, lg2_count, cancel)?;
+                    let (aes_key, _, derived_chk, derived_csum) = rar5_derive_keys_cached(
+                        pw,
+                        &salt,
+                        lg2_count,
+                        cancel,
+                        key_cache.as_deref_mut(),
+                    )?;
                     if let Some((exp_chk, exp_csum)) = pw_check {
                         if derived_chk != exp_chk || derived_csum != exp_csum {
                             return Ok(RarVolumeHeaderInfo {
@@ -1523,7 +1545,13 @@ fn parse_rar4_headers_from_file(
     path: &Path,
     password: Option<&str>,
     cancel: Option<&AtomicBool>,
+    key_cache: Option<&mut RarKeyCache>,
 ) -> Result<RarVolumeHeaderInfo> {
+    let mut local_cache = RarKeyCache::default();
+    let cache_ref: &mut RarKeyCache = match key_cache {
+        Some(c) => c,
+        None => &mut local_cache,
+    };
     let mut pos = 7u64;
     let mut is_multivolume = false;
     let mut is_first_volume = false;
@@ -1567,8 +1595,13 @@ fn parse_rar4_headers_from_file(
 
             let mut decrypted_hdr: Option<(Vec<u8>, u64, bool)> = None;
             for &mode in modes_to_try {
-                let (aes_key, iv) =
-                    rar4_derive_aes128_key_iv_cancellable(pw, Some(&salt), mode, cancel)?;
+                let (aes_key, iv) = rar4_derive_aes128_key_iv_cached(
+                    pw,
+                    Some(&salt),
+                    mode,
+                    cancel,
+                    Some(&mut *cache_ref),
+                )?;
                 let first16 = aes_cbc_decrypt(&aes_key, &iv, first_ct);
                 let head_size = u16::from_le_bytes([first16[5], first16[6]]) as usize;
                 if head_size < 7 {
