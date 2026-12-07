@@ -1467,6 +1467,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "nzbrush-ffi"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "futures",
+ "nzbrush-api",
+ "nzbrush-engine",
+ "nzbrush-host",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "nzbrush-host"
 version = "0.1.0"
 dependencies = [

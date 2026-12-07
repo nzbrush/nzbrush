@@ -6,6 +6,7 @@ members = [
     "crates/nzbrush-engine",
     "crates/nzbrush-api",
     "crates/nzbrush-host",
+    "crates/nzbrush-ffi",
     "crates/nzbrush-cli",
     "crates/nzbrush-testkit",
 ]

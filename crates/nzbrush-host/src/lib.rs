@@ -41,7 +41,8 @@ pub struct Running {
 
 /// Lifecycle steps reported by [`serve`].
 pub enum Lifecycle {
-    /// The engine is up, for the first time or again after a restart.
+    /// The engine is up and takes requests, for the first time or again after a
+    /// restart. Reported before the startup notifications are dispatched.
     Started(Running),
     /// A restart was requested: the engine stops, then starts again from the saved
     /// configuration.
@@ -79,6 +80,14 @@ pub async fn serve(
             (None, None)
         };
 
+        // Report the run before the startup notifications, so a host that subscribes
+        // to notices on `Started` sees them.
+        on_lifecycle(Lifecycle::Started(Running {
+            engine: engine.clone(),
+            api,
+            http_addr,
+        }));
+
         // Dispatch daemon startup notification across configured channels
         engine.notify_startup().await;
 
@@ -95,11 +104,6 @@ pub async fn serve(
         // 4. Periodic RSS poller (yields to enabled ReadRss schedules)
         // 5. Periodic Schedule ticker
         let bg_loops = engine.spawn_background_loops();
-        on_lifecycle(Lifecycle::Started(Running {
-            engine: engine.clone(),
-            api,
-            http_addr,
-        }));
 
         let should_restart = tokio::select! {
             _ = &mut stop => {
