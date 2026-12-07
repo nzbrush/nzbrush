@@ -68,6 +68,8 @@ pub(super) async fn handle_queue(
                         .list_active_jobs()
                         .unwrap_or_default()
                         .into_iter()
+                        // "all" means the visible Queue; PP-owned jobs live in History.
+                        .filter(|j| !j.status.is_postproc())
                         .map(|j| j.nzo_id)
                         .collect()
                 } else {
@@ -280,7 +282,19 @@ pub(super) async fn handle_queue(
         }
     }
 
-    let all_jobs = engine.list_active_jobs().unwrap_or_default();
+    let (pp_jobs, all_jobs): (Vec<JobRecord>, Vec<JobRecord>) = engine
+        .list_active_jobs()
+        .unwrap_or_default()
+        .into_iter()
+        .partition(|j| j.status.is_postproc());
+    // Jobs past their transfer belong to History (as `Queued` while they wait for a PP
+    // slot); the Queue lists only work the downloader owns.
+    let pp_running_ids = engine.active_postproc_jobs();
+    let pp_waiting = pp_jobs
+        .iter()
+        .filter(|j| j.status == JobStatus::Verifying && !pp_running_ids.contains(&j.nzo_id))
+        .count();
+    let pp_running = pp_jobs.len() - pp_waiting;
     let total_unfiltered = all_jobs.len();
     let has_active_download = all_jobs.iter().any(|j| {
         matches!(
@@ -288,7 +302,7 @@ pub(super) async fn handle_queue(
             JobStatus::Downloading | JobStatus::Fetching | JobStatus::Queued
         )
     });
-    let has_active_postproc = all_jobs.iter().any(|j| j.status.is_postproc());
+    let has_active_postproc = !pp_jobs.is_empty();
     let local_unpack_jobs = engine.local_unpack_jobs();
     let is_local_unpack = |j: &JobRecord| {
         j.status == JobStatus::Downloading && local_unpack_jobs.contains(&j.nzo_id)
@@ -399,8 +413,6 @@ pub(super) async fn handle_queue(
         "Paused"
     } else if has_active_download {
         "Downloading"
-    } else if has_active_postproc {
-        "PostProcessing"
     } else {
         "Idle"
     };
@@ -414,9 +426,12 @@ pub(super) async fn handle_queue(
         "Downloading" if !download_activity && has_local_unpack => "UnpackingLocal",
         "Downloading" if !download_activity && has_active_postproc => "PostProcessing",
         "Downloading" if !download_activity => "Queued",
+        "Idle" if has_active_postproc => "PostProcessing",
         status => status,
     };
     qobj.insert("activity".into(), json!(activity));
+    qobj.insert("pp_waiting".into(), json!(pp_waiting));
+    qobj.insert("pp_running".into(), json!(pp_running));
     let download_estimate = (transfer_total > 0)
         .then(|| json!({ "bytes_total": transfer_total, "bytes_left": transfer_left }));
     qobj.insert("download_estimate".into(), json!(download_estimate));

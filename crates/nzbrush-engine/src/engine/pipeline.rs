@@ -322,6 +322,17 @@ impl NzbEngine {
                 return Ok(false);
             }
         }
+        // Claiming and releasing a PP slot changes the History row ("Queued" waiting vs. a
+        // running stage) without necessarily writing the job, so bump the update marker on
+        // both edges. Declared before `_guard` so it drops after the claim is released.
+        struct HistoryUpdateOnDrop<'a>(&'a StateStore);
+        impl Drop for HistoryUpdateOnDrop<'_> {
+            fn drop(&mut self) {
+                let _ = self.0.bump_history_update();
+            }
+        }
+        let _ = self.store.bump_history_update();
+        let _history_update = HistoryUpdateOnDrop(&self.store);
         let _guard = ActiveJobGuard {
             set: &self.active_postproc_ids,
             nzo_id: job.nzo_id.clone(),

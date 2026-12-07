@@ -3,9 +3,9 @@ use crate::web_api;
 use axum::http::StatusCode;
 use nzbrush_core::config::{redact_url_secrets, redact_urls_in_text};
 use nzbrush_core::state::{HistoryRecord, HistoryTotals, StageLogEntry};
-use nzbrush_engine::engine::{DeleteItemReport, NzbEngine};
+use nzbrush_engine::engine::{ActiveHistoryRow, DeleteItemReport, NzbEngine};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub(super) fn handle_warnings(engine: &NzbEngine, params: &HashMap<String, String>) -> (StatusCode, Value) {
     if params
@@ -180,20 +180,65 @@ pub(super) fn handle_history(
         }
     }
 
-    let archived = params
-        .get("archive")
-        .map(|s| s == "1" || s.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
-    let failed_only = params
-        .get("failed_only")
-        .map(|s| s == "1" || s.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
-    let completed_only = params
-        .get("completed_only")
-        .map(|s| s == "1" || s.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
-    let cat = params.get("cat").map(|s| s.as_str()).filter(|s| !s.is_empty() && *s != "*");
-    let search = params.get("search").map(|s| s.as_str()).filter(|s| !s.trim().is_empty());
+    // Read the marker before the rows: a change that lands while this response is being
+    // built then shows up as a new marker on the next poll instead of being skipped.
+    let update_seq = engine.history_update_seq();
+    if params
+        .get("last_history_update")
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .is_some_and(|seen| seen == update_seq)
+    {
+        return (StatusCode::OK, json!({ "history": false }));
+    }
+
+    let flag = |key: &str| {
+        params
+            .get(key)
+            .map(|s| s == "1" || s.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    };
+    let archived = flag("archive");
+    let failed_only = flag("failed_only");
+    let completed_only = flag("completed_only");
+    let cat = params
+        .get("cat")
+        .map(|s| s.as_str())
+        .filter(|s| !s.is_empty() && *s != "*");
+    let search = params
+        .get("search")
+        .map(|s| s.as_str())
+        .filter(|s| !s.trim().is_empty());
+    let list_param = |key: &str| -> Option<Vec<String>> {
+        params
+            .get(key)
+            .map(|s| {
+                s.split(',')
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .filter(|v| !v.is_empty())
+    };
+    let nzo_ids = list_param("nzo_ids");
+    let statuses = list_param("status");
+    let cats: Option<Vec<String>> = cat.map(|c| {
+        c.split(',')
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect()
+    });
+    let matches = |h: &HistoryRecord| {
+        (!failed_only || h.status.eq_ignore_ascii_case("failed"))
+            && (failed_only || !completed_only || h.status.eq_ignore_ascii_case("completed"))
+            && cats
+                .as_ref()
+                .is_none_or(|cs| cs.iter().any(|c| h.category.eq_ignore_ascii_case(c)))
+            && search.is_none_or(|q| web_api::matches_history_search(h, q))
+            && nzo_ids.as_ref().is_none_or(|ids| ids.contains(&h.nzo_id))
+            && statuses
+                .as_ref()
+                .is_none_or(|ss| ss.iter().any(|st| h.status.eq_ignore_ascii_case(st)))
+    };
 
     let start: usize = params
         .get("start")
@@ -205,10 +250,37 @@ pub(super) fn handle_history(
         .filter(|&l| l > 0)
         .unwrap_or(usize::MAX);
 
+    // Jobs that finished their transfer but have not reached a final state are History
+    // rows ahead of the final ones. An explicit archive query lists archived rows only;
+    // the sabconnect++ archive view is the mixed "everything" list and keeps them.
+    let active_rows: Vec<ActiveHistoryRow> = if archived && !sabconnect_history {
+        Vec::new()
+    } else {
+        engine.active_postproc_history().unwrap_or_default()
+    };
+    let active_ids: HashSet<String> = active_rows
+        .iter()
+        .map(|r| r.record.nzo_id.clone())
+        .collect();
+    let active_total = active_rows.len();
+    let active: Vec<ActiveHistoryRow> = active_rows
+        .into_iter()
+        .filter(|r| matches(&r.record))
+        .collect();
+    let ppslots = active.len();
+    let active_page: Vec<&ActiveHistoryRow> = active.iter().skip(start).take(limit).collect();
+    let final_start = start.saturating_sub(active.len());
+    let final_limit = limit.saturating_sub(active_page.len());
+
     let now = jiff::Timestamp::now().as_second();
-    let unfiltered = !failed_only && !completed_only && cat.is_none() && search.is_none();
-    let (items, totals, total_unfiltered) = if sabconnect_history && unfiltered {
-        match engine.recent_history_page(archived, start, limit, now) {
+    let unfiltered = !failed_only
+        && !completed_only
+        && cat.is_none()
+        && search.is_none()
+        && nzo_ids.is_none()
+        && statuses.is_none();
+    let (items, totals, final_unfiltered) = if sabconnect_history && unfiltered {
+        match engine.recent_history_page(archived, final_start, final_limit, now) {
             Ok((page, totals)) => {
                 let count = totals.count;
                 (page, totals, count)
@@ -227,43 +299,32 @@ pub(super) fn handle_history(
             engine.list_history(archived, false, None, None)
         }
         .unwrap_or_default();
-        let total_unfiltered = all_in_view.len();
+        let final_unfiltered = all_in_view.len();
         let mut items = all_in_view;
-        if failed_only {
-            items.retain(|h| h.status.eq_ignore_ascii_case("failed"));
-        } else if completed_only {
-            items.retain(|h| h.status.eq_ignore_ascii_case("completed"));
-        }
-        if let Some(c) = cat {
-            let cats: Vec<String> = c
-                .split(',')
-                .map(|s| s.trim().to_ascii_lowercase())
-                .filter(|s| !s.is_empty())
-                .collect();
-            items.retain(|h| cats.iter().any(|cc| h.category.eq_ignore_ascii_case(cc)));
-        }
-        if let Some(q) = search {
-            items.retain(|h| web_api::matches_history_search(h, q));
-        }
+        // One attempt appears once per response: an active row wins over a stale final row.
+        items.retain(|h| !active_ids.contains(&h.nzo_id) && matches(h));
         let mut totals = HistoryTotals::default();
         for item in &items {
             totals.record(item.completed, item.bytes, now);
         }
-        let page = items.into_iter().skip(start).take(limit).collect();
-        (page, totals, total_unfiltered)
+        let page = items
+            .into_iter()
+            .skip(final_start)
+            .take(final_limit)
+            .collect();
+        (page, totals, final_unfiltered)
     };
 
-    let ppslots = engine
-        .list_active_jobs()
-        .unwrap_or_default()
-        .iter()
-        .filter(|j| j.status.is_postproc())
-        .count();
-
     // explicitly omit deprecated fields `completeness`, `meta`, `series`, `id`, `script_log`
-    let slots: Vec<Value> = items
+    let slots: Vec<Value> = active_page
         .iter()
-        .map(|h| history_to_slot(engine, h))
+        .map(|row| {
+            let mut slot = history_to_slot(engine, &row.record);
+            slot["loaded"] = json!(row.running);
+            slot["retry"] = json!(false);
+            slot
+        })
+        .chain(items.iter().map(|h| history_to_slot(engine, h)))
         .collect();
 
     (
@@ -271,15 +332,15 @@ pub(super) fn handle_history(
         json!({
             "history": {
                 "version": API_VERSION,
-                "noofslots": totals.count,
-                "noofslots_total": total_unfiltered,
+                "noofslots": totals.count + ppslots,
+                "noofslots_total": final_unfiltered + active_total,
                 "ppslots": ppslots,
                 "day_size": format_short_bytes(totals.day_bytes),
                 "week_size": format_short_bytes(totals.week_bytes),
                 "month_size": format_short_bytes(totals.month_bytes),
                 "total_size": format_short_bytes(totals.bytes),
                 "total_bytes": totals.bytes,
-                "last_history_update": totals.last_update,
+                "last_history_update": update_seq,
                 "slots": slots,
             }
         }),

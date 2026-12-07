@@ -6,6 +6,30 @@ use super::sql::{
 use super::*;
 
 impl StateStore {
+    /// Current `last_history_update` value (see the `state_meta` triggers).
+    pub fn history_update_seq(&self) -> Result<i64> {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT value FROM state_meta WHERE key = 'history_update'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(db_err)
+    }
+
+    /// Advance `last_history_update` for History changes that have no row write of their
+    /// own, such as a waiting job being claimed by, or released from, a PP worker.
+    pub fn bump_history_update(&self) -> Result<i64> {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "UPDATE state_meta SET value = value + 1 WHERE key = 'history_update'
+             RETURNING value",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(db_err)
+    }
+
     pub fn upsert_history(&self, rec: &HistoryRecord) -> Result<()> {
         let conn = self.conn.lock();
         let stage_log_json = serde_json::to_string(&rec.stage_log).unwrap_or_else(|_| "[]".into());

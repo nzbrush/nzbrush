@@ -230,9 +230,25 @@ async fn test_incomplete_label_and_queue_schema_fields() {
     let queue = &filtered["queue"];
     let other = engine.get_job(&inc_id).unwrap().unwrap();
     assert_eq!(queue["download_estimate"]["bytes_left"], other.bytes_total - other.bytes_downloaded);
-    assert_eq!(queue["slots"][0]["activity"], "Verifying");
-    assert_eq!(queue["bytes_left"], 1024);
-    assert_eq!(queue["slots"][0]["bytes_left"], 1024);
+    // Past its transfer the job belongs to History: it waits there as `Queued`.
+    assert_eq!(queue["slots"], serde_json::json!([]));
+    assert_eq!(queue["noofslots"], 0);
+    assert_eq!(queue["pp_waiting"], 1);
+    let history: Value = client
+        .get(format!(
+            "{base}?mode=history&apikey=test-api-key&nzo_ids={ok_id}"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(history["history"]["ppslots"], 1);
+    assert_eq!(history["history"]["noofslots"], 1);
+    assert_eq!(history["history"]["slots"][0]["nzo_id"], ok_id);
+    assert_eq!(history["history"]["slots"][0]["status"], "Queued");
+    assert_eq!(history["history"]["slots"][0]["loaded"], false);
 
     handle.abort();
 }

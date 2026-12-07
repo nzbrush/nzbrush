@@ -85,7 +85,10 @@ async fn sabconnect_history_and_notification_contract_under_url_base() {
     let empty = call(&extension, "mode=history&archive=1&start=20&limit=1").await;
     assert!(names(&empty).is_empty());
     assert_eq!(empty["history"]["noofslots_total"], 3);
-    assert_eq!(empty["history"]["last_history_update"], now);
+    assert_eq!(
+        empty["history"]["last_history_update"],
+        engine.history_update_seq()
+    );
     let filtered = call(
         &extension,
         "mode=history&archive=1&failed_only=1&cat=tv&search=missing",
@@ -264,5 +267,168 @@ async fn set_pause_through_trusted_proxy_obeys_exposure_key_and_lock() {
         200
     );
     assert!(engine.is_global_paused());
+    task.abort();
+}
+
+/// Jobs past their transfer leave the Queue and lead History on both endpoints under a URL
+/// base: waiting rows read `Queued`, filters and paging run over the merged list, `ppslots`
+/// counts matching active rows before slicing, and `last_history_update` moves with stages.
+#[tokio::test]
+async fn active_postproc_rows_merge_into_history_on_both_endpoints() {
+    use nzbrush_core::state::JobStatus;
+    use nzbrush_engine::engine::AddJobOptions;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = Config::with_base_dir(tmp.path());
+    cfg.url_base = "/nzb/".into();
+    cfg.api_key = "test-api-key".into();
+    let engine = NzbEngine::new(cfg).unwrap();
+    let (addr, task) = spawn_http_server(engine.clone(), "127.0.0.1:0")
+        .await
+        .unwrap();
+    let ordinary = format!("http://{addr}/nzb/api");
+    let extension = format!("http://{addr}/nzb/sabconnect/api");
+    let now = jiff::Timestamp::now().as_second();
+    for (i, status) in ["Completed", "Failed"].into_iter().enumerate() {
+        let rec = HistoryRecord {
+            nzo_id: format!("final-{i}"),
+            name: format!("final{i}"),
+            nzb_name: format!("final{i}.nzb"),
+            category: "tv".into(),
+            pp: "D".into(),
+            script: String::new(),
+            status: status.into(),
+            fail_message: String::new(),
+            bytes: 1024,
+            storage: String::new(),
+            path: String::new(),
+            completed: now - i as i64,
+            download_time: 1,
+            postproc_time: 1,
+            archived: false,
+            stage_log: vec![],
+            retry_count: 0,
+            password: None,
+            failure_url: None,
+            content_hash: String::new(),
+        };
+        engine.upsert_history_record(&rec).unwrap();
+    }
+    let mut ids = Vec::new();
+    for i in 0..4 {
+        let nzb = super::tests::sample_nzb()
+            .replace("@example.invalid", &format!("-{i}@example.invalid"));
+        let opts = AddJobOptions {
+            name: Some(format!("active{i}")),
+            category: Some("*".into()),
+            ..Default::default()
+        };
+        let out = engine
+            .add_nzb_bytes(&format!("active{i}.nzb"), nzb.as_bytes(), opts)
+            .await
+            .unwrap();
+        ids.push(out.nzo_ids[0].clone());
+    }
+    // ids[0..2] wait for PP, ids[2] is extracting, ids[3] is still downloader work.
+    for (id, status) in [
+        (&ids[0], JobStatus::Verifying),
+        (&ids[1], JobStatus::Verifying),
+        (&ids[2], JobStatus::Unpacking),
+    ] {
+        let mut job = engine.get_job(id).unwrap().unwrap();
+        job.status = status;
+        engine.update_job_record(&job).unwrap();
+    }
+    let slot_ids = |v: &Value, key: &str| -> Vec<String> {
+        v[key]["slots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["nzo_id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    for url in [&ordinary, &extension] {
+        let queue = call(url, "mode=queue").await;
+        assert_eq!(slot_ids(&queue, "queue"), [ids[3].clone()], "{url}");
+        assert_eq!(queue["queue"]["noofslots_total"], 1);
+        assert_eq!(queue["queue"]["pp_waiting"], 2);
+
+        let all = call(url, "mode=history").await;
+        let h = &all["history"];
+        assert_eq!(h["ppslots"], 3, "{url}");
+        assert_eq!(h["noofslots"], 5);
+        assert_eq!(h["total_bytes"], 2048, "active rows carry no final bytes");
+        let statuses: Vec<_> = h["slots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["status"].clone())
+            .collect();
+        assert_eq!(
+            statuses,
+            ["Queued", "Queued", "Extracting", "Completed", "Failed"]
+        );
+        assert_eq!(h["slots"][0]["loaded"], false);
+        assert_eq!(h["slots"][0]["retry"], false);
+
+        // A page straddling the active/final boundary keeps whole-query counts.
+        let page = call(url, "mode=history&start=2&limit=2").await;
+        assert_eq!(slot_ids(&page, "history"), [ids[2].as_str(), "final-0"]);
+        assert_eq!(page["history"]["ppslots"], 3);
+        assert_eq!(page["history"]["noofslots"], 5);
+        let tail = call(url, "mode=history&start=4&limit=5").await;
+        assert_eq!(slot_ids(&tail, "history"), ["final-1"]);
+
+        let failed = call(url, "mode=history&failed_only=1").await;
+        assert_eq!(slot_ids(&failed, "history"), ["final-1"]);
+        assert_eq!(failed["history"]["ppslots"], 0);
+        let by_id = call(url, &format!("mode=history&nzo_ids={},final-0", ids[1])).await;
+        assert_eq!(slot_ids(&by_id, "history"), [ids[1].as_str(), "final-0"]);
+        assert_eq!(by_id["history"]["ppslots"], 1);
+        let waiting = call(url, "mode=history&status=Queued").await;
+        assert_eq!(
+            slot_ids(&waiting, "history"),
+            [ids[0].clone(), ids[1].clone()]
+        );
+        let tv = call(url, "mode=history&cat=tv").await;
+        assert_eq!(tv["history"]["ppslots"], 0);
+        assert_eq!(tv["history"]["noofslots"], 2);
+        let search = call(url, "mode=history&search=active2").await;
+        assert_eq!(slot_ids(&search, "history"), [ids[2].clone()]);
+    }
+    // An explicit archive query lists archived rows only; sabconnect++'s archive view is
+    // the mixed list and keeps the active rows in front.
+    let archived = call(&ordinary, "mode=history&archive=1").await;
+    assert_eq!(archived["history"]["ppslots"], 0);
+    assert_eq!(archived["history"]["noofslots"], 0);
+    let mixed = call(&extension, "mode=history&archive=1&limit=4").await;
+    assert_eq!(mixed["history"]["ppslots"], 3);
+    assert_eq!(slot_ids(&mixed, "history")[3], "final-0");
+
+    // The update marker answers "unchanged" and moves on every PP stage change.
+    let seq = call(&ordinary, "mode=history").await["history"]["last_history_update"]
+        .as_i64()
+        .unwrap();
+    for url in [&ordinary, &extension] {
+        let same = call(url, &format!("mode=history&last_history_update={seq}")).await;
+        assert_eq!(same, json!({ "history": false }));
+    }
+    let mut job = engine.get_job(&ids[2]).unwrap().unwrap();
+    job.status = JobStatus::Moving;
+    engine.update_job_record(&job).unwrap();
+    let moved = call(
+        &extension,
+        &format!("mode=history&last_history_update={seq}"),
+    )
+    .await;
+    assert!(moved["history"]["last_history_update"].as_i64().unwrap() > seq);
+    assert_eq!(moved["history"]["slots"][2]["status"], "Moving");
+    // Same-status writes (progress) leave it alone.
+    let seq = moved["history"]["last_history_update"].as_i64().unwrap();
+    engine.update_job_record(&job).unwrap();
+    assert_eq!(engine.history_update_seq(), seq);
+    // Leaving PP moves it again.
+    job.status = JobStatus::Completed;
+    engine.update_job_record(&job).unwrap();
+    assert!(engine.history_update_seq() > seq);
     task.abort();
 }

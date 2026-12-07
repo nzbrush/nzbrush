@@ -141,7 +141,14 @@
         }
       }
       if (ppEl) {
-        ppEl.textContent = q.pp_paused ? "PP Paused" : "PP Active";
+        // Separate the control (enabled/paused) from the actual work (running/waiting).
+        const waiting = Number(q.pp_waiting || 0);
+        const running = Number(q.pp_running || 0);
+        ppEl.textContent = q.pp_paused
+          ? I18N.t("ppPaused", { waiting })
+          : running || waiting
+          ? I18N.t("ppBusy", { running, waiting })
+          : I18N.t("ppIdle");
         ppEl.className = q.pp_paused ? "pill warn" : "pill ok";
       }
       if (pauseReasonEl) {
@@ -441,9 +448,12 @@
 
     if (tbody) {
       if (!slots.length) {
+        const ppJobs = Number(q.pp_waiting || 0) + Number(q.pp_running || 0);
         const msg =
           totalCount > 0
             ? "No queue jobs match the current search/category filter."
+            : ppJobs > 0
+            ? `Queue is empty; ${ppJobs} job(s) moved on to post-processing (see History).`
             : "Queue is empty (confirmed by server).";
         tbody.innerHTML = `<tr><td colspan="9" class="muted">${esc(msg)}</td></tr>`;
       } else {
@@ -1095,7 +1105,13 @@
             const checked = st.selectedHistoryIds.has(item.nzo_id);
             const expanded = st.expandedHistoryIds.has(item.nzo_id);
             const isFailed = String(item.status || "").toLowerCase() === "failed";
-            const pillClass = isFailed ? "danger" : item.status === "Completed" ? "ok" : "info";
+            // Rows that are neither Completed nor Failed are jobs owned by post-processing:
+            // `Queued` waits for a PP slot, the rest name the stage that is actually running.
+            const isActive = !isFailed && item.status !== "Completed";
+            const isWaitingPP = isActive && item.status === "Queued";
+            const ppPaused = !!(st.queue && st.queue.pp_paused);
+            const pillClass = isFailed ? "danger" : item.status === "Completed" ? "ok" : isWaitingPP && ppPaused ? "warn" : "info";
+            const stageText = isWaitingPP ? I18N.stageLabel("WaitingPP") : I18N.stageLabel(item.status);
             let detailRow = "";
             if (expanded) {
               const stages = (item.stage_log || [])
@@ -1148,21 +1164,23 @@
                   ${isFailed && item.fail_message ? `<div class="field-error">${esc(item.fail_message)}</div>` : ""}
                   <div class="muted mono">${esc(item.nzo_id)}</div>
                 </td>
-                <td data-label="Status"><span class="pill ${pillClass}">${esc(I18N.stageLabel(item.status))}</span>${item.archive ? ' <span class="pill">Archived</span>' : ""}</td>
+                <td data-label="Status"><span class="pill ${pillClass}">${esc(stageText)}</span>${item.archive ? ' <span class="pill">Archived</span>' : ""}${isWaitingPP && ppPaused ? `<div class="muted">${esc(I18N.t("ppPausedReason"))}</div>` : ""}</td>
                 <td data-label="Category">${esc(item.category || "*")}</td>
                 <td data-label="Size">${esc(I18N.formatBytes(item.bytes))}</td>
-                <td data-label="Completed" class="col-hide-sm">${esc(I18N.formatTimestamp(item.completed))}</td>
+                <td data-label="Completed" class="col-hide-sm">${isActive ? "—" : esc(I18N.formatTimestamp(item.completed))}</td>
                 <td data-label="Actions">
                   <div class="action-group">
                     <button type="button" class="secondary sm" data-h-act="toggle" data-id="${esc(item.nzo_id)}" aria-expanded="${expanded ? "true" : "false"}">${expanded ? "Hide" : "Details"}</button>
                     ${isFailed ? `<button type="button" class="ok sm" data-h-act="retry" data-id="${esc(item.nzo_id)}">Retry</button>` : ""}
                     ${isFailed ? `<button type="button" class="secondary sm" data-h-act="retry-opts" data-id="${esc(item.nzo_id)}">Retry + PW/NZB</button>` : ""}
                     ${
-                      item.archive
+                      isActive
+                        ? ""
+                        : item.archive
                         ? `<button type="button" class="secondary sm" data-h-act="unarchive" data-id="${esc(item.nzo_id)}">Unarchive</button>`
                         : `<button type="button" class="secondary sm" data-h-act="archive" data-id="${esc(item.nzo_id)}">Archive</button>`
                     }
-                    <button type="button" class="danger sm" data-h-act="delete" data-id="${esc(item.nzo_id)}">Delete</button>
+                    ${isActive && item.loaded ? "" : `<button type="button" class="danger sm" data-h-act="delete" data-id="${esc(item.nzo_id)}">Delete</button>`}
                   </div>
                 </td>
               </tr>

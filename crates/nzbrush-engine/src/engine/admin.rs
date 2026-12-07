@@ -316,6 +316,29 @@ impl NzbEngine {
         nzo_id: &str,
         del_files: bool,
     ) -> Result<DeleteItemReport> {
+        // Active History rows are jobs the PP side owns. A waiting one can be dropped like
+        // a queue item; a running one must be cancelled first so a worker never loses its
+        // files mid-stage.
+        if let Some(job) = self
+            .store
+            .get_job(nzo_id)?
+            .filter(|j| j.status.is_postproc())
+        {
+            if self.active_postproc_ids.lock().contains(nzo_id) {
+                return Ok(DeleteItemReport {
+                    nzo_id: nzo_id.to_string(),
+                    name: job.name,
+                    record_removed: false,
+                    files_requested: del_files,
+                    files_deleted: false,
+                    target_path: None,
+                    file_error: Some(
+                        "Post-processing is running; cancel it before deleting".to_string(),
+                    ),
+                });
+            }
+            return self.delete_job_detailed(nzo_id, del_files);
+        }
         let Some(rec) = self.store.get_history_item(nzo_id)? else {
             return Ok(DeleteItemReport {
                 nzo_id: nzo_id.to_string(),

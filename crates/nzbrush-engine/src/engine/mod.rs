@@ -101,6 +101,14 @@ pub struct AddJobOutcome {
     pub rejected_reason: Option<String>,
 }
 
+/// A job that belongs to the post-processing side, rendered as a History row.
+#[derive(Debug, Clone)]
+pub struct ActiveHistoryRow {
+    pub record: HistoryRecord,
+    /// A PP worker owns the job; `false` means it is waiting for a PP slot.
+    pub running: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeleteItemReport {
     pub nzo_id: String,
@@ -365,6 +373,17 @@ impl NzbEngine {
 
     pub fn local_unpack_jobs(&self) -> HashSet<String> {
         self.local_unpack_ids.lock().clone()
+    }
+
+    /// IDs a post-processing worker currently owns. A job in `Verifying` that is not in
+    /// this set has finished its transfer and is waiting for a PP slot.
+    pub fn active_postproc_jobs(&self) -> HashSet<String> {
+        self.active_postproc_ids.lock().clone()
+    }
+
+    /// Monotonic `last_history_update` value shared by every History endpoint.
+    pub fn history_update_seq(&self) -> i64 {
+        self.store.history_update_seq().unwrap_or(0)
     }
 
     pub fn get_job(&self, nzo_id: &str) -> Result<Option<JobRecord>> {
@@ -713,6 +732,40 @@ impl NzbEngine {
         download_time: u64,
         postproc_time: u64,
     ) -> Result<()> {
+        let rec = self.history_record_for(job, download_time, postproc_time);
+        self.store.upsert_history(&rec)
+    }
+
+    /// Jobs owned by post-processing, projected as active History rows. A job that has
+    /// finished its transfer but holds no PP slot yet reads `Queued`; claimed jobs carry
+    /// their current stage under the public History names.
+    pub fn active_postproc_history(&self) -> Result<Vec<ActiveHistoryRow>> {
+        let running = self.active_postproc_ids.lock().clone();
+        let mut out = Vec::new();
+        for job in self.store.list_active_jobs()? {
+            if !job.status.is_postproc() {
+                continue;
+            }
+            let running = running.contains(&job.nzo_id);
+            let status = match job.status {
+                JobStatus::Verifying if !running => "Queued",
+                JobStatus::Unpacking => "Extracting",
+                JobStatus::RunningScript => "Running",
+                other => other.as_str(),
+            };
+            let mut record = self.history_record_for(&job, 0, 0);
+            record.status = status.to_string();
+            out.push(ActiveHistoryRow { record, running });
+        }
+        Ok(out)
+    }
+
+    fn history_record_for(
+        &self,
+        job: &JobRecord,
+        download_time: u64,
+        postproc_time: u64,
+    ) -> HistoryRecord {
         let dir_path = job.final_dir.as_ref().unwrap_or(&job.work_dir);
         let path_str = dir_path.to_string_lossy().into_owned();
         let storage_str = if job.status == JobStatus::Completed {
@@ -731,7 +784,7 @@ impl NzbEngine {
         } else {
             job.bytes_total
         };
-        let rec = HistoryRecord {
+        HistoryRecord {
             nzo_id: job.nzo_id.clone(),
             name: job.name.clone(),
             nzb_name: job
@@ -761,8 +814,7 @@ impl NzbEngine {
             password: job.password.clone(),
             failure_url: job.failure_url.clone(),
             content_hash: job.content_hash.clone(),
-        };
-        self.store.upsert_history(&rec)
+        }
     }
 
 }

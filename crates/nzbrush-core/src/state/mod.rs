@@ -554,6 +554,41 @@ impl StateStore {
                 raw_url TEXT NOT NULL,
                 opts_json TEXT NOT NULL
             );
+
+            -- Monotonic `last_history_update` source. Every write that changes what the
+            -- History view shows (final rows, and jobs entering, moving between, or leaving
+            -- post-processing stages) bumps it; it survives restarts so pollers never see a
+            -- reused value for different content.
+            CREATE TABLE IF NOT EXISTS state_meta (
+                key TEXT PRIMARY KEY,
+                value INTEGER NOT NULL
+            );
+            INSERT OR IGNORE INTO state_meta (key, value) VALUES ('history_update', 1);
+            CREATE TRIGGER IF NOT EXISTS trg_history_update_ins AFTER INSERT ON history
+            BEGIN
+                UPDATE state_meta SET value = value + 1 WHERE key = 'history_update';
+            END;
+            CREATE TRIGGER IF NOT EXISTS trg_history_update_upd AFTER UPDATE ON history
+            BEGIN
+                UPDATE state_meta SET value = value + 1 WHERE key = 'history_update';
+            END;
+            CREATE TRIGGER IF NOT EXISTS trg_history_update_del AFTER DELETE ON history
+            BEGIN
+                UPDATE state_meta SET value = value + 1 WHERE key = 'history_update';
+            END;
+            CREATE TRIGGER IF NOT EXISTS trg_history_update_job_stage
+            AFTER UPDATE OF status ON jobs
+            WHEN OLD.status IS NOT NEW.status
+                AND (OLD.status IN ('Verifying', 'Repairing', 'Unpacking', 'RunningScript', 'Moving')
+                  OR NEW.status IN ('Verifying', 'Repairing', 'Unpacking', 'RunningScript', 'Moving'))
+            BEGIN
+                UPDATE state_meta SET value = value + 1 WHERE key = 'history_update';
+            END;
+            CREATE TRIGGER IF NOT EXISTS trg_history_update_job_del AFTER DELETE ON jobs
+            WHEN OLD.status IN ('Verifying', 'Repairing', 'Unpacking', 'RunningScript', 'Moving')
+            BEGIN
+                UPDATE state_meta SET value = value + 1 WHERE key = 'history_update';
+            END;
             "#,
         )
         .map_err(|e| NzbError::Database(e.to_string()))?;
