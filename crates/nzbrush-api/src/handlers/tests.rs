@@ -1835,7 +1835,7 @@ async fn test_retry_and_retry_all_response_shapes() {
     let url = format!("http://{addr}/getnzb?id=7");
     let added = client
         .get(api("mode=addurl"))
-        .query(&[("name", url.as_str())])
+        .query(&[("name", url.as_str()), ("pp", "1")])
         .send()
         .await
         .unwrap()
@@ -1865,6 +1865,36 @@ async fn test_retry_and_retry_all_response_shapes() {
     assert_ne!(third, second);
     wait_failed(third.clone()).await;
     assert_eq!(hits.load(Ordering::SeqCst), 3);
+
+    // An NZB uploaded with the retry of a failed URL fetch replaces the source: the dead
+    // URL is not requested again and the new attempt keeps the request's options.
+    let form = multipart::Form::new().text("value", third.clone()).part(
+        "nzbfile",
+        multipart::Part::bytes(sample_nzb().into_bytes()).file_name("manual.nzb"),
+    );
+    let replaced: Value = client
+        .post(api(&format!("mode=retry&value={third}")))
+        .multipart(form)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(replaced["status"], true, "{replaced}");
+    let manual = replaced["nzo_id"].as_str().unwrap();
+    assert_ne!(manual, third.as_str());
+    let job = engine.get_job(manual).unwrap().unwrap();
+    assert_eq!(job.source.kind, "upload");
+    assert_eq!(job.pp_level, nzbrush_core::config::PostProcessLevel::Repair);
+    assert!(engine.get_history_item(&third).unwrap().is_none());
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        3,
+        "the failed URL is not replayed"
+    );
+    engine.delete_job(manual, true).unwrap();
 
     // A failed row with nothing left to retry from is not retryable, but an uploaded NZB
     // starts a new attempt in its place.

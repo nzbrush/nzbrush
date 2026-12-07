@@ -904,6 +904,31 @@ async fn cancel_pp_kills_a_running_script_and_keeps_published_files() {
     assert!(slog.contains("aborted by the user"), "Stage log: {slog}");
     assert!(!engine.cancel_postproc(&nzo_id), "a final job is not PP");
     assert!(!mark.with_extension("end").exists(), "script was killed");
+
+    // A plain retry says why it is refused and changes nothing; a replacement NZB starts a
+    // new attempt and takes the published failure's job row with it.
+    use nzbrush_engine::engine::RetryOutcome;
+    match engine.retry_job(&nzo_id, None, None).unwrap() {
+        RetryOutcome::Refused(why) => assert!(why.contains("already published"), "{why}"),
+        other => panic!("unexpected {other:?}"),
+    }
+    assert!(engine.get_job(&nzo_id).unwrap().is_some());
+    let outcome = engine
+        .retry_with_replacement_nzb(&nzo_id, "again.nzb", nzb_xml.as_bytes(), None)
+        .await
+        .unwrap();
+    let RetryOutcome::Started(new_id) = outcome else {
+        panic!("replacement refused: {outcome:?}");
+    };
+    assert_ne!(new_id, nzo_id);
+    assert!(
+        engine.get_job(&nzo_id).unwrap().is_none(),
+        "old job row removed"
+    );
+    assert!(engine.get_history_item(&nzo_id).unwrap().is_none());
+    let new_job = engine.get_job(&new_id).unwrap().unwrap();
+    assert_eq!(new_job.script, "slow.sh");
+    assert_eq!(new_job.pp_level, PostProcessLevel::Delete);
     srv.shutdown();
 }
 

@@ -452,9 +452,19 @@ pub(super) async fn handle_retry(
     };
     let password = params.get("password").cloned().filter(|s| !s.is_empty());
     let nzb_bytes = uploaded.as_ref().map(|(_, b)| b.as_slice());
-    let mut outcome = engine.retry_job(nzo_id, nzb_bytes, password.clone());
+    // With no job data left (e.g. a failed URL fetch) an uploaded NZB replaces the source
+    // rather than replaying the request that failed.
+    let has_job = matches!(engine.get_job(nzo_id), Ok(Some(_)));
+    let mut outcome = match &uploaded {
+        Some((name, bytes)) if !has_job => {
+            engine
+                .retry_with_replacement_nzb(nzo_id, name, bytes, password.clone())
+                .await
+        }
+        _ => engine.retry_job(nzo_id, nzb_bytes, password.clone()),
+    };
     if let (Ok(RetryOutcome::Refused(_)), Some((name, bytes))) = (&outcome, &uploaded) {
-        if !engine.history_retry_available(nzo_id) {
+        if has_job && !engine.history_retry_available(nzo_id) {
             outcome = engine
                 .retry_with_replacement_nzb(nzo_id, name, bytes, password)
                 .await;

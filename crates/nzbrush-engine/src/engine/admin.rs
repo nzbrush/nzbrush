@@ -1360,6 +1360,11 @@ impl NzbEngine {
                 "The failed attempt is still shutting down".into(),
             ));
         }
+        if job.published {
+            return Ok(RetryOutcome::Refused(
+                "Files were already published; retry with a replacement NZB".into(),
+            ));
+        }
         // Validate a supplemental NZB before anything changes.
         let parsed = match supplemental_nzb {
             Some(raw) => {
@@ -1442,32 +1447,76 @@ impl NzbEngine {
         raw: &[u8],
         password: Option<String>,
     ) -> Result<RetryOutcome> {
-        let hist = {
+        /// Releases the retry gate however the add ends, including a dropped request.
+        struct RetryGateGuard<'a> {
+            gate: &'a Mutex<HashSet<String>>,
+            nzo_id: &'a str,
+        }
+        impl Drop for RetryGateGuard<'_> {
+            fn drop(&mut self) {
+                self.gate.lock().remove(self.nzo_id);
+            }
+        }
+        let (hist, old_job, source, _gate) = {
             let mut gate = self.retry_gate.lock();
             let hist = match self.store.get_history_item(nzo_id)? {
                 Some(h) if h.status == "Failed" => h,
                 _ => return Ok(RetryOutcome::Refused("No such failed job".into())),
             };
+            if self.active_download_ids.lock().contains(nzo_id)
+                || self.active_postproc_ids.lock().contains(nzo_id)
+            {
+                return Ok(RetryOutcome::Refused(
+                    "The failed attempt is still shutting down".into(),
+                ));
+            }
+            let old_job = self.store.get_job(nzo_id)?;
+            let source: Option<AddJobOptions> = self
+                .store
+                .retry_source(nzo_id)?
+                .and_then(|s| serde_json::from_str(&s.opts_json).ok());
             if !gate.insert(nzo_id.to_string()) {
                 return Ok(RetryOutcome::Refused(
                     "A retry of this job is already starting".into(),
                 ));
             }
-            hist
+            // Created last: dropping it locks the gate, which is still held here.
+            let guard = RetryGateGuard {
+                gate: &self.retry_gate,
+                nzo_id,
+            };
+            (hist, old_job, source, guard)
+        };
+        // The new attempt keeps the old one's options; the History row only knows some.
+        let pp_from_history = match hist.pp.as_str() {
+            "R" => Some(PostProcessLevel::Repair),
+            "U" => Some(PostProcessLevel::Unpack),
+            _ => None,
         };
         let opts = AddJobOptions {
             name: Some(hist.name.clone()).filter(|n| !n.starts_with("Trying to fetch NZB from ")),
             category: Some(hist.category.clone()).filter(|c| !c.is_empty()),
+            priority: old_job
+                .as_ref()
+                .map(|j| j.priority)
+                .or(source.as_ref().and_then(|o| o.priority)),
+            pp: old_job
+                .as_ref()
+                .map(|j| j.pp_level)
+                .or(source.as_ref().and_then(|o| o.pp))
+                .or(pp_from_history),
             script: Some(hist.script.clone()).filter(|s| !s.is_empty()),
             password,
             failure_url: hist.failure_url.clone(),
             ..Default::default()
         };
-        let added = self.add_nzb_bytes(filename, raw, opts).await;
-        self.retry_gate.lock().remove(nzo_id);
-        let added = added?;
+        let added = self.add_nzb_bytes(filename, raw, opts).await?;
         match added.nzo_ids.first() {
             Some(id) if added.accepted => {
+                // A published failure keeps its job row until it is replaced.
+                if old_job.is_some_and(|j| j.status == JobStatus::Failed) {
+                    let _ = self.store.delete_job(nzo_id);
+                }
                 let _ = self.store.delete_history_item(nzo_id);
                 Ok(RetryOutcome::Started(id.clone()))
             }
