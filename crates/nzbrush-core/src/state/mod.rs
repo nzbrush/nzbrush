@@ -332,14 +332,19 @@ impl StateStore {
         nzo_id: Option<&str>,
     ) -> Result<usize> {
         let updates = collect_par2_flag_updates(conn, nzo_id)?;
+        if updates.is_empty() {
+            return Ok(0);
+        }
         let updated = updates.len();
-        for (row_nzo, fidx, exp_par2, exp_rec) in updates {
-            conn.execute(
+        let mut stmt = conn
+            .prepare_cached(
                 "UPDATE job_files SET is_par2 = ?1, is_par2_recovery = ?2
                  WHERE nzo_id = ?3 AND file_index = ?4",
-                params![exp_par2, exp_rec, row_nzo, fidx],
             )
             .map_err(db_err)?;
+        for (row_nzo, fidx, exp_par2, exp_rec) in updates {
+            stmt.execute(params![exp_par2, exp_rec, row_nzo, fidx])
+                .map_err(db_err)?;
         }
         Ok(updated)
     }

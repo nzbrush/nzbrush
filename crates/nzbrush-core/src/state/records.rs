@@ -558,7 +558,7 @@ impl StateStore {
 
         if !files.is_empty() {
             let mut stmt = tx
-                .prepare(
+                .prepare_cached(
                     "INSERT INTO clean_restart_files (
                         nzo_id, file_index, filename, completed, file_len,
                         mtime_sec, mtime_nsec, ctime_sec, ctime_nsec, dev, ino,

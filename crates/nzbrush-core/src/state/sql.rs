@@ -1,5 +1,5 @@
 use super::*;
-use crate::nzb::{NzbFile, NzbSegment};
+use crate::nzb::NzbFile;
 use rusqlite::{Params, Row, Transaction};
 
 pub(super) const JOB_SELECT_COLS: &str =
@@ -24,7 +24,7 @@ where
     P: Params,
     F: FnMut(&Row<'_>) -> rusqlite::Result<T>,
 {
-    let mut stmt = conn.prepare(sql).map_err(db_err)?;
+    let mut stmt = conn.prepare_cached(sql).map_err(db_err)?;
     let rows = stmt.query_map(params, map).map_err(db_err)?;
     let mut out = Vec::new();
     for r in rows {
@@ -301,6 +301,41 @@ pub(super) fn insert_job_row(conn: &Connection, job: &JobRecord, nzb_xml: &str) 
     Ok(())
 }
 
+pub(super) const INSERT_JOB_FILE_SQL: &str = r#"
+    INSERT INTO job_files (
+        nzo_id, file_index, file_order, filename, subject, poster, post_date,
+        declared_bytes, groups_json, is_par2, is_par2_recovery
+    ) VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+"#;
+
+pub(super) const INSERT_JOB_SEGMENT_SQL: &str = r#"
+    INSERT INTO job_segments (
+        nzo_id, file_index, seg_number, message_id, declared_bytes, state
+    ) VALUES (?1, ?2, ?3, ?4, ?5, 'pending')
+"#;
+
+const INSERT_JOB_SEGMENTS_16_SQL: &str = r#"
+    INSERT INTO job_segments (
+        nzo_id, file_index, seg_number, message_id, declared_bytes, state
+    ) VALUES
+        (?1, ?2, ?3, ?4, ?5, 'pending'),
+        (?1, ?2, ?6, ?7, ?8, 'pending'),
+        (?1, ?2, ?9, ?10, ?11, 'pending'),
+        (?1, ?2, ?12, ?13, ?14, 'pending'),
+        (?1, ?2, ?15, ?16, ?17, 'pending'),
+        (?1, ?2, ?18, ?19, ?20, 'pending'),
+        (?1, ?2, ?21, ?22, ?23, 'pending'),
+        (?1, ?2, ?24, ?25, ?26, 'pending'),
+        (?1, ?2, ?27, ?28, ?29, 'pending'),
+        (?1, ?2, ?30, ?31, ?32, 'pending'),
+        (?1, ?2, ?33, ?34, ?35, 'pending'),
+        (?1, ?2, ?36, ?37, ?38, 'pending'),
+        (?1, ?2, ?39, ?40, ?41, 'pending'),
+        (?1, ?2, ?42, ?43, ?44, 'pending'),
+        (?1, ?2, ?45, ?46, ?47, 'pending'),
+        (?1, ?2, ?48, ?49, ?50, 'pending')
+"#;
+
 pub(super) fn insert_job_file_row(
     tx: &Transaction<'_>,
     nzo_id: &str,
@@ -308,50 +343,19 @@ pub(super) fn insert_job_file_row(
     file: &NzbFile,
 ) -> Result<()> {
     let groups_json = serde_json::to_string(&file.groups).unwrap_or_else(|_| "[]".into());
-    tx.execute(
-        r#"
-        INSERT INTO job_files (
-            nzo_id, file_index, file_order, filename, subject, poster, post_date,
-            declared_bytes, groups_json, is_par2, is_par2_recovery
-        ) VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-        "#,
-        params![
-            nzo_id,
-            fidx as i64,
-            file.filename,
-            file.subject,
-            file.poster,
-            file.date,
-            file.declared_bytes() as i64,
-            groups_json,
-            file.is_par2() as i32,
-            file.is_par2_recovery_volume() as i32,
-        ],
-    )
-    .map_err(db_err)?;
-    Ok(())
-}
-
-pub(super) fn insert_job_segment_row(
-    tx: &Transaction<'_>,
-    nzo_id: &str,
-    fidx: usize,
-    seg: &NzbSegment,
-) -> Result<()> {
-    tx.execute(
-        r#"
-        INSERT INTO job_segments (
-            nzo_id, file_index, seg_number, message_id, declared_bytes, state
-        ) VALUES (?1, ?2, ?3, ?4, ?5, 'pending')
-        "#,
-        params![
-            nzo_id,
-            fidx as i64,
-            seg.number as i64,
-            seg.message_id,
-            seg.bytes as i64,
-        ],
-    )
+    let mut stmt = tx.prepare_cached(INSERT_JOB_FILE_SQL).map_err(db_err)?;
+    stmt.execute(params![
+        nzo_id,
+        fidx as i64,
+        file.filename,
+        file.subject,
+        file.poster,
+        file.date,
+        file.declared_bytes() as i64,
+        groups_json,
+        file.is_par2() as i32,
+        file.is_par2_recovery_volume() as i32,
+    ])
     .map_err(db_err)?;
     Ok(())
 }
@@ -361,10 +365,97 @@ pub(super) fn insert_nzb_files_and_segments(
     nzo_id: &str,
     nzb: &NzbDocument,
 ) -> Result<()> {
+    let mut file_stmt = tx.prepare_cached(INSERT_JOB_FILE_SQL).map_err(db_err)?;
+    let mut seg16_stmt = tx
+        .prepare_cached(INSERT_JOB_SEGMENTS_16_SQL)
+        .map_err(db_err)?;
+    let mut seg1_stmt = tx.prepare_cached(INSERT_JOB_SEGMENT_SQL).map_err(db_err)?;
+
     for (fidx, file) in nzb.files.iter().enumerate() {
-        insert_job_file_row(tx, nzo_id, fidx, file)?;
-        for seg in &file.segments {
-            insert_job_segment_row(tx, nzo_id, fidx, seg)?;
+        let fidx_i64 = fidx as i64;
+        let groups_json = serde_json::to_string(&file.groups).unwrap_or_else(|_| "[]".into());
+        file_stmt
+            .execute(params![
+                nzo_id,
+                fidx_i64,
+                file.filename,
+                file.subject,
+                file.poster,
+                file.date,
+                file.declared_bytes() as i64,
+                groups_json,
+                file.is_par2() as i32,
+                file.is_par2_recovery_volume() as i32,
+            ])
+            .map_err(db_err)?;
+
+        let (chunks, remainder) = file.segments.as_chunks::<16>();
+        for c in chunks {
+            seg16_stmt
+                .execute(params![
+                    nzo_id,
+                    fidx_i64,
+                    c[0].number as i64,
+                    c[0].message_id,
+                    c[0].bytes as i64,
+                    c[1].number as i64,
+                    c[1].message_id,
+                    c[1].bytes as i64,
+                    c[2].number as i64,
+                    c[2].message_id,
+                    c[2].bytes as i64,
+                    c[3].number as i64,
+                    c[3].message_id,
+                    c[3].bytes as i64,
+                    c[4].number as i64,
+                    c[4].message_id,
+                    c[4].bytes as i64,
+                    c[5].number as i64,
+                    c[5].message_id,
+                    c[5].bytes as i64,
+                    c[6].number as i64,
+                    c[6].message_id,
+                    c[6].bytes as i64,
+                    c[7].number as i64,
+                    c[7].message_id,
+                    c[7].bytes as i64,
+                    c[8].number as i64,
+                    c[8].message_id,
+                    c[8].bytes as i64,
+                    c[9].number as i64,
+                    c[9].message_id,
+                    c[9].bytes as i64,
+                    c[10].number as i64,
+                    c[10].message_id,
+                    c[10].bytes as i64,
+                    c[11].number as i64,
+                    c[11].message_id,
+                    c[11].bytes as i64,
+                    c[12].number as i64,
+                    c[12].message_id,
+                    c[12].bytes as i64,
+                    c[13].number as i64,
+                    c[13].message_id,
+                    c[13].bytes as i64,
+                    c[14].number as i64,
+                    c[14].message_id,
+                    c[14].bytes as i64,
+                    c[15].number as i64,
+                    c[15].message_id,
+                    c[15].bytes as i64,
+                ])
+                .map_err(db_err)?;
+        }
+        for seg in remainder {
+            seg1_stmt
+                .execute(params![
+                    nzo_id,
+                    fidx_i64,
+                    seg.number as i64,
+                    seg.message_id,
+                    seg.bytes as i64,
+                ])
+                .map_err(db_err)?;
         }
     }
     Ok(())
@@ -376,12 +467,16 @@ pub(super) fn persist_job_file_order(
     order: &[usize],
 ) -> Result<()> {
     let tx = conn.transaction().map_err(db_err)?;
-    for (ord, &fidx) in order.iter().enumerate() {
-        tx.execute(
-            "UPDATE job_files SET file_order = ?3 WHERE nzo_id = ?1 AND file_index = ?2",
-            params![nzo_id, fidx as i64, ord as i64],
-        )
-        .map_err(db_err)?;
+    {
+        let mut stmt = tx
+            .prepare_cached(
+                "UPDATE job_files SET file_order = ?3 WHERE nzo_id = ?1 AND file_index = ?2",
+            )
+            .map_err(db_err)?;
+        for (ord, &fidx) in order.iter().enumerate() {
+            stmt.execute(params![nzo_id, fidx as i64, ord as i64])
+                .map_err(db_err)?;
+        }
     }
     tx.commit().map_err(db_err)?;
     Ok(())

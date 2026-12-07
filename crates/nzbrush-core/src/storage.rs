@@ -106,44 +106,98 @@ impl RangeSet {
         Self::default()
     }
 
-    /// Insert `[start, end)`, merging any overlapping or adjacent intervals.
-    /// Returns the number of *newly* covered bytes (0 if completely duplicate).
+    /// Insert `[start, end)`, merging any overlapping or adjacent intervals in `O(log N + k)` time
+    /// without full-tree walks or heap allocations.
+    /// Returns the number of *newly* covered bytes (`0` if completely duplicate).
     pub fn insert(&mut self, start: u64, end: u64) -> u64 {
+        use std::ops::Bound::{Excluded, Included};
         if end <= start {
             return 0;
         }
-        let before = self.covered_bytes();
-        let mut new_start = start;
-        let mut new_end = end;
 
-        // Collect all intervals that overlap or touch [start, end]
-        let to_merge: Vec<(u64, u64)> = self
+        let prev = self
             .intervals
-            .iter()
-            .filter(|&(&s, &e)| e >= start && s <= end)
-            .map(|(&s, &e)| (s, e))
-            .collect();
+            .range(..=start)
+            .next_back()
+            .map(|(&s, &e)| (s, e));
+        if let Some((s_prev, e_prev)) = prev {
+            if e_prev >= end {
+                return 0;
+            }
+            if e_prev >= start {
+                let mut new_end = end;
+                let mut removed_bytes = e_prev - s_prev;
+                let mut stack_keys = [0u64; 16];
+                let mut stack_len = 0usize;
+                let mut overflow_keys: Vec<u64> = Vec::new();
 
-        for (s, e) in to_merge {
-            new_start = new_start.min(s);
-            new_end = new_end.max(e);
-            self.intervals.remove(&s);
+                for (&s, &e) in self.intervals.range((Excluded(start), Included(end))) {
+                    removed_bytes += e - s;
+                    if e > new_end {
+                        new_end = e;
+                    }
+                    if stack_len < stack_keys.len() {
+                        stack_keys[stack_len] = s;
+                        stack_len += 1;
+                    } else {
+                        overflow_keys.push(s);
+                    }
+                }
+                for &k in &stack_keys[..stack_len] {
+                    self.intervals.remove(&k);
+                }
+                for k in overflow_keys {
+                    self.intervals.remove(&k);
+                }
+                if let Some(slot) = self.intervals.get_mut(&s_prev) {
+                    *slot = new_end;
+                }
+                return (new_end - s_prev) - removed_bytes;
+            }
         }
 
-        self.intervals.insert(new_start, new_end);
-        self.covered_bytes().saturating_sub(before)
+        let mut new_end = end;
+        let mut removed_bytes = 0u64;
+        let mut stack_keys = [0u64; 16];
+        let mut stack_len = 0usize;
+        let mut overflow_keys: Vec<u64> = Vec::new();
+
+        for (&s, &e) in self.intervals.range(start..=end) {
+            removed_bytes += e - s;
+            if e > new_end {
+                new_end = e;
+            }
+            if stack_len < stack_keys.len() {
+                stack_keys[stack_len] = s;
+                stack_len += 1;
+            } else {
+                overflow_keys.push(s);
+            }
+        }
+        for &k in &stack_keys[..stack_len] {
+            self.intervals.remove(&k);
+        }
+        for k in overflow_keys {
+            self.intervals.remove(&k);
+        }
+        self.intervals.insert(start, new_end);
+        (new_end - start) - removed_bytes
     }
 
     pub fn remove_range(&mut self, start: u64, end: u64) {
+        use std::ops::Bound::Excluded;
         if end <= start {
             return;
         }
-        let overlapping: Vec<(u64, u64)> = self
-            .intervals
-            .iter()
-            .filter(|&(&s, &e)| e > start && s < end)
-            .map(|(&s, &e)| (s, e))
-            .collect();
+        let mut overlapping: Vec<(u64, u64)> = Vec::new();
+        if let Some((&s, &e)) = self.intervals.range(..=start).next_back() {
+            if e > start {
+                overlapping.push((s, e));
+            }
+        }
+        for (&s, &e) in self.intervals.range((Excluded(start), Excluded(end))) {
+            overlapping.push((s, e));
+        }
 
         for (s, e) in overlapping {
             self.intervals.remove(&s);
@@ -160,15 +214,10 @@ impl RangeSet {
         if end <= start {
             return true;
         }
-        for (&s, &e) in &self.intervals {
-            if s <= start && e >= end {
-                return true;
-            }
-            if s > start {
-                break;
-            }
-        }
-        false
+        self.intervals
+            .range(..=start)
+            .next_back()
+            .is_some_and(|(_, &e)| e >= end)
     }
 
     pub fn covered_bytes(&self) -> u64 {
@@ -1419,5 +1468,65 @@ mod tests {
         let fin = asm2.finalize().unwrap();
         assert_eq!(fin.computed_crc32, Some(crc32fast::hash(&data)));
         assert_eq!(metrics2.total_bytes_read.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn test_rangeset_matches_byte_oracle_across_overlaps_bridges_and_removals() {
+        const CAP: usize = 512;
+        let mut rs = RangeSet::new();
+        let mut oracle = [false; CAP];
+
+        // Seed 24 disjoint 4-byte islands so a single large insert exercises >16-interval overflow bridging
+        for i in 0..24 {
+            let s = i * 10 + 2;
+            let e = s + 4;
+            let added = rs.insert(s as u64, e as u64);
+            let mut exp_added = 0u64;
+            for slot in &mut oracle[s..e] {
+                if !*slot {
+                    *slot = true;
+                    exp_added += 1;
+                }
+            }
+            assert_eq!(added, exp_added);
+        }
+
+        let ops: &[(bool, usize, usize)] = &[
+            (true, 6, 12),    // bridge two adjacent/overlapping islands
+            (true, 0, 2),     // left-touching prepend
+            (true, 7, 11),    // completely duplicate subset -> 0
+            (true, 20, 225),  // bridge >16 disjoint islands at once
+            (false, 45, 90),  // split middle of merged interval
+            (false, 0, 15),   // trim left prefix across boundary
+            (true, 40, 100),  // re-bridge removed hole
+            (true, 0, CAP),   // cover full range
+        ];
+
+        for &(is_insert, s, e) in ops {
+            if is_insert {
+                let added = rs.insert(s as u64, e as u64);
+                let mut exp_added = 0u64;
+                for slot in &mut oracle[s..e] {
+                    if !*slot {
+                        *slot = true;
+                        exp_added += 1;
+                    }
+                }
+                assert_eq!(added, exp_added, "mismatch on insert({s}, {e})");
+            } else {
+                rs.remove_range(s as u64, e as u64);
+                for slot in &mut oracle[s..e] {
+                    *slot = false;
+                }
+            }
+            let exp_cov = oracle.iter().filter(|&&b| b).count() as u64;
+            assert_eq!(rs.covered_bytes(), exp_cov);
+            for probe_s in (0..CAP).step_by(17) {
+                let probe_e = (probe_s + 13).min(CAP);
+                let exp_contains = oracle[probe_s..probe_e].iter().all(|&b| b);
+                assert_eq!(rs.contains_range(probe_s as u64, probe_e as u64), exp_contains);
+            }
+        }
+        assert!(rs.is_complete(CAP as u64));
     }
 }

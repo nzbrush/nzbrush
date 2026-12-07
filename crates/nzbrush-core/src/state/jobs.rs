@@ -1,7 +1,7 @@
 use super::sql::{
-    db_err, insert_job_file_row, insert_job_row, insert_job_segment_row,
-    insert_nzb_files_and_segments, persist_job_file_order, query_rows, row_to_fetching_job,
-    row_to_job, row_to_job_file, row_to_segment, JOB_SELECT_COLS,
+    db_err, insert_job_file_row, insert_job_row, insert_nzb_files_and_segments,
+    persist_job_file_order, query_rows, row_to_fetching_job, row_to_job, row_to_job_file,
+    row_to_segment, JOB_SELECT_COLS,
 };
 use super::*;
 
@@ -437,12 +437,14 @@ impl StateStore {
         });
         let mut conn = self.conn.lock();
         let tx = conn.transaction().map_err(db_err)?;
-        for (idx, job) in jobs.iter().enumerate() {
-            tx.execute(
-                "UPDATE jobs SET queue_order = ?2 WHERE nzo_id = ?1",
-                params![job.nzo_id, (idx + 1) as i64],
-            )
-            .map_err(db_err)?;
+        {
+            let mut stmt = tx
+                .prepare_cached("UPDATE jobs SET queue_order = ?2 WHERE nzo_id = ?1")
+                .map_err(db_err)?;
+            for (idx, job) in jobs.iter().enumerate() {
+                stmt.execute(params![job.nzo_id, (idx + 1) as i64])
+                    .map_err(db_err)?;
+            }
         }
         tx.commit().map_err(db_err)?;
         Ok(true)
@@ -605,48 +607,44 @@ impl StateStore {
         let mut conn = self.conn.lock();
         let tx = conn.transaction().map_err(db_err)?;
 
-        for file in &new_nzb.files {
-            let fidx = if let Some(&idx) = by_name.get(&file.filename) {
-                idx
-            } else {
-                let idx = next_fidx;
-                next_fidx += 1;
-                by_name.insert(file.filename.clone(), idx);
-                insert_job_file_row(&tx, nzo_id, idx, file)?;
-                idx
-            };
+        {
+            let mut upsert_seg_stmt = tx
+                .prepare_cached(
+                    "INSERT INTO job_segments (
+                        nzo_id, file_index, seg_number, message_id, declared_bytes, state
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, 'pending')
+                     ON CONFLICT(nzo_id, file_index, seg_number) DO UPDATE SET
+                        message_id = excluded.message_id,
+                        declared_bytes = excluded.declared_bytes,
+                        state = 'pending',
+                        attempts = 0
+                     WHERE job_segments.state != 'verified'",
+                )
+                .map_err(db_err)?;
 
-            for seg in &file.segments {
-                let exists: Option<String> = tx
-                    .query_row(
-                        "SELECT state FROM job_segments WHERE nzo_id = ?1 AND file_index = ?2 AND seg_number = ?3",
-                        params![nzo_id, fidx as i64, seg.number as i64],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(db_err)?;
+            for file in &new_nzb.files {
+                let fidx = if let Some(&idx) = by_name.get(&file.filename) {
+                    idx
+                } else {
+                    let idx = next_fidx;
+                    next_fidx += 1;
+                    by_name.insert(file.filename.clone(), idx);
+                    insert_job_file_row(&tx, nzo_id, idx, file)?;
+                    idx
+                };
+                let fidx_i64 = fidx as i64;
 
-                match exists.as_deref() {
-                    Some("verified") => {}
-                    Some(_) => {
-                        tx.execute(
-                            "UPDATE job_segments SET message_id = ?4, declared_bytes = ?5, state = 'pending', attempts = 0
-                             WHERE nzo_id = ?1 AND file_index = ?2 AND seg_number = ?3",
-                            params![
-                                nzo_id,
-                                fidx as i64,
-                                seg.number as i64,
-                                seg.message_id,
-                                seg.bytes as i64,
-                            ],
-                        )
+                for seg in &file.segments {
+                    let changed = upsert_seg_stmt
+                        .execute(params![
+                            nzo_id,
+                            fidx_i64,
+                            seg.number as i64,
+                            seg.message_id,
+                            seg.bytes as i64,
+                        ])
                         .map_err(db_err)?;
-                        added_segments += 1;
-                    }
-                    None => {
-                        insert_job_segment_row(&tx, nzo_id, fidx, seg)?;
-                        added_segments += 1;
-                    }
+                    added_segments += changed;
                 }
             }
         }
