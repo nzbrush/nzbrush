@@ -324,6 +324,8 @@ pub(super) fn handle_history(
             slot["loaded"] = json!(row.running);
             slot["retry"] = json!(false);
             slot["action_line"] = json!(row.action_line);
+            slot["time_added"] = json!(row.time_added);
+            slot["time_added_estimated"] = json!(false);
             slot
         })
         .chain(items.iter().map(|h| history_to_slot(engine, h)))

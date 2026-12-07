@@ -894,6 +894,8 @@ async fn cancel_pp_kills_a_running_script_and_keeps_published_files() {
     assert!(row.running);
     assert_eq!(row.record.status, "Running");
     assert_eq!(row.action_line, "Running script: slow.sh");
+    assert_eq!(row.record.completed, 0, "unfinished: no completion time");
+    assert!(row.time_added > 0);
     // Nothing left to pause: the job is not flagged.
     assert!(!engine.pause_job(&nzo_id).unwrap());
     assert!(!engine.get_job(&nzo_id).unwrap().unwrap().paused);

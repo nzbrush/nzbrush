@@ -109,6 +109,8 @@ pub struct ActiveHistoryRow {
     pub running: bool,
     /// API `action_line`: what the worker is doing right now, empty when unknown.
     pub action_line: String,
+    /// When the job was added, in Unix seconds. `record.completed` is 0 until it finishes.
+    pub time_added: i64,
 }
 
 /// Recovery volumes a post-processing worker is transferring for a job, in declared
@@ -870,10 +872,13 @@ impl NzbEngine {
             };
             let mut record = self.history_record_for(&job, 0, 0);
             record.status = status.to_string();
+            // Not finished yet: no completion time.
+            record.completed = 0;
             out.push(ActiveHistoryRow {
                 record,
                 running,
                 action_line,
+                time_added: job.created_at,
             });
         }
         Ok(out)
