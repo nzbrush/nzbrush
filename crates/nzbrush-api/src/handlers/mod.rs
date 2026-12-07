@@ -7,6 +7,8 @@ mod upload;
 mod tests;
 #[cfg(test)]
 mod tests_upload;
+#[cfg(test)]
+mod tests_sabconnect;
 
 pub use upload::{
     MAX_CONCURRENT_NZB_UPLOAD_STREAMS, MAX_CONCURRENT_UPLOADS, MAX_CONCURRENT_UPLOAD_STREAMS,
@@ -703,7 +705,7 @@ async fn dispatch_api(
             (StatusCode::OK, json!({ "status": true }))
         }
         "warnings" => handle_warnings(&engine, &params),
-        "history" => handle_history(&engine, &params),
+        "history" => handle_history(&engine, &params, state.sabconnect_history),
         "retry" => handle_retry(&engine, &params, uploaded),
         "retry_all" => match engine.retry_all_failed() {
             Ok(ids) => (StatusCode::OK, json!({ "status": true, "nzo_ids": ids })),
@@ -728,6 +730,15 @@ async fn dispatch_api(
             (StatusCode::OK, json!({ "scripts": scripts }))
         }
         "get_config" => handle_get_config(&engine, &cfg, &params),
+        "config" if params.get("name").is_some_and(|s| s.eq_ignore_ascii_case("set_pause")) => {
+            let minutes = params.get("value").and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0);
+            if minutes > MAX_PAUSE_SECS / 60 {
+                (StatusCode::BAD_REQUEST, json!({ "status": false, "error": "Pause exceeds 365 days" }))
+            } else {
+                engine.pause_global_for(minutes * 60, None).await;
+                (StatusCode::OK, json!({ "status": true }))
+            }
+        }
         "set_config" | "config" => handle_set_config(&state, &params),
         "del_config" => handle_del_config(&engine, &params),
         "set_server" => handle_set_server(&engine, &params),
@@ -974,8 +985,9 @@ async fn dispatch_api(
     format_api_response(status, &output_fmt, payload)
 }
 
+const MAX_PAUSE_SECS: u64 = 365 * 24 * 3600;
+
 fn parse_pause_duration_secs(raw: Option<&String>) -> Result<Option<u64>, String> {
-    const MAX_PAUSE_SECS: u64 = 365 * 24 * 3600;
     let Some(val) = raw else {
         return Ok(None);
     };
@@ -1094,7 +1106,7 @@ fn format_speed(bps: f64) -> String {
     } else if bps >= 1024.0 {
         format!("{:.1} K", bps / 1024.0)
     } else {
-        format!("{:.0} B", bps)
+        format!("{:.0}", bps)
     }
 }
 

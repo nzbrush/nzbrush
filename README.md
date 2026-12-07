@@ -38,6 +38,14 @@ cargo test --workspace
 ./target/release/nzbrush diagnose --config ./nzbrush.toml
 ```
 
+## SABconnect++
+
+In the extension settings, set **SABnzbd URL** to `http://127.0.0.1:8080/sabconnect` and enter the full NZBrush API key. Substitute your host and port. With a reverse proxy prefix such as `/nzb`, use `https://your-host/nzb/sabconnect`.
+
+The popup’s **Recent downloads** shows recent and archived jobs together. The ordinary `/api` endpoint retains its archive-only filter for other clients.
+
+For notifications on the machine hosting NZBrush, the Web UI also offers **Config → Notifications → OS Desktop Notification**.
+
 ## Documentation
 
 - [Specification & Test Coverage Matrix](docs/SPEC_COVERAGE.md)

@@ -198,7 +198,7 @@ async fn main() -> Result<()> {
                 let engine = NzbEngine::with_config_path(cfg.clone(), config_path.clone())?;
                 let _ = engine.queue_repair();
 
-                let (local_addr, server_handle) =
+                let (local_addr, mut server_handle) =
                     spawn_http_server(engine.clone(), &bind_addr).await?;
                 tracing::info!("NZBrush listening on http://{}", local_addr);
 
@@ -224,14 +224,12 @@ async fn main() -> Result<()> {
                         tracing::info!("Shutting down NZBrush gracefully...");
                         false
                     }
-                    _ = engine.wait_for_restart() => {
-                        tracing::info!("API restart requested — persisting & reloading configuration and restarting services...");
-                        let _ = engine.persist_config();
-                        // Allow the HTTP `{"status": true}` response to flush before tearing down listener
-                        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
-                        true
-                    }
+                    _ = engine.wait_for_shutdown() => engine.restart_requested(),
                 };
+                if should_restart {
+                    tracing::info!("Restarting NZBrush with the saved configuration");
+                    let _ = engine.persist_config();
+                }
 
                 // Emit initial shutdown notification before draining/flushing active workers
                 engine.notify_shutting_down().await;
@@ -243,7 +241,13 @@ async fn main() -> Result<()> {
                 engine.notify_shutdown().await;
 
                 bg_loops.abort_all();
-                server_handle.abort();
+                if tokio::time::timeout(std::time::Duration::from_secs(5), &mut server_handle)
+                    .await
+                    .is_err()
+                {
+                    server_handle.abort();
+                    let _ = server_handle.await;
+                }
                 engine.disconnect_idle_connections().await;
 
                 if !should_restart {

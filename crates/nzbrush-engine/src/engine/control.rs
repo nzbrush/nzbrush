@@ -712,6 +712,16 @@ impl NzbEngine {
         self.shutdown_notify.notify_waiters();
     }
 
+    /// Wait for either shutdown or restart, including a request made before this call.
+    pub async fn wait_for_shutdown(&self) {
+        let notified = self.shutdown_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if !self.is_shutdown_requested() {
+            notified.await;
+        }
+    }
+
     fn has_active_workers(&self) -> bool {
         self.active_download_workers.load(Ordering::SeqCst) > 0
             || self.active_postproc_workers.load(Ordering::SeqCst) > 0

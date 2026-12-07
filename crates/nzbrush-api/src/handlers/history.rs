@@ -29,7 +29,11 @@ pub(super) fn handle_warnings(engine: &NzbEngine, params: &HashMap<String, Strin
     (StatusCode::OK, json!({ "warnings": warnings }))
 }
 
-pub(super) fn handle_history(engine: &NzbEngine, params: &HashMap<String, String>) -> (StatusCode, Value) {
+pub(super) fn handle_history(
+    engine: &NzbEngine,
+    params: &HashMap<String, String>,
+    sabconnect_history: bool,
+) -> (StatusCode, Value) {
     if let Some(action) = params.get("name").map(|s| s.to_ascii_lowercase()) {
         let value = params.get("value").map(|s| s.as_str()).unwrap_or("");
         match action.as_str() {
@@ -191,10 +195,12 @@ pub(super) fn handle_history(engine: &NzbEngine, params: &HashMap<String, String
     let cat = params.get("cat").map(|s| s.as_str()).filter(|s| !s.is_empty() && *s != "*");
     let search = params.get("search").map(|s| s.as_str()).filter(|s| !s.trim().is_empty());
 
-    let all_in_view = engine
-        
-        .list_history(archived, false, None, None)
-        .unwrap_or_default();
+    let all_in_view = if sabconnect_history && archived {
+        engine.list_all_history()
+    } else {
+        engine.list_history(archived, false, None, None)
+    }
+    .unwrap_or_default();
     let total_unfiltered = all_in_view.len();
     let mut items = all_in_view;
     if failed_only {

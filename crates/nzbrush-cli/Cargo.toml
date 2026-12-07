@@ -21,3 +21,7 @@ tracing-subscriber.workspace = true
 
 [target.'cfg(all(target_os = "linux", target_env = "musl"))'.dependencies]
 tikv-jemallocator.workspace = true
+
+[dev-dependencies]
+reqwest.workspace = true
+tempfile.workspace = true

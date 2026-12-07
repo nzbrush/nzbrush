@@ -409,6 +409,10 @@ impl NzbEngine {
             .mark_segments_verified_batch(nzo_id, file_index, updates, delta_job_bytes)
     }
 
+    pub fn list_all_history(&self) -> Result<Vec<HistoryRecord>> {
+        self.store.list_all_history()
+    }
+
     pub fn list_history(
         &self,
         archived: bool,

@@ -41,6 +41,8 @@ pub struct WebSession {
 #[derive(Clone)]
 pub struct ApiState {
     pub engine: Arc<NzbEngine>,
+    /// SABconnect++ requests archive=1 for its recent-downloads list.
+    sabconnect_history: bool,
     pub upload_semaphore: Arc<Semaphore>,
     pub upload_stream_semaphore: Arc<Semaphore>,
     pub nzb_upload_stream_semaphore: Arc<Semaphore>,
@@ -59,6 +61,7 @@ impl ApiState {
     pub fn new(engine: Arc<NzbEngine>) -> Self {
         Self {
             engine,
+            sabconnect_history: false,
             upload_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_UPLOADS)),
             upload_stream_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_UPLOAD_STREAMS)),
             nzb_upload_stream_semaphore: Arc::new(Semaphore::new(
@@ -112,6 +115,8 @@ pub fn build_router_with_state(state: ApiState) -> Router {
     }
 
     for sub in [
+        "/sabconnect",
+        "/sabconnect/",
         "/queue",
         "/queue/",
         "/history",
@@ -132,9 +137,16 @@ pub fn build_router_with_state(state: ApiState) -> Router {
         ui_routes = ui_routes.route(&p(sub), get(ui_index_handler));
     }
 
-    let api_routes = Router::new()
-        .route(&p("/api"), get(api_get_handler).post(api_post_handler))
-        .route(&p("/api/"), get(api_get_handler).post(api_post_handler))
+    let api_routes_at = |path: &str, state: ApiState| {
+        let handler = get(api_get_handler).post(api_post_handler);
+        Router::new()
+            .route(&p(path), handler.clone())
+            .route(&p(&format!("{path}/")), handler)
+            .with_state(state)
+    };
+    let extension_state = ApiState { sabconnect_history: true, ..state.clone() };
+    let api_routes = api_routes_at("/api", state.clone())
+        .merge(api_routes_at("/sabconnect/api", extension_state))
         .layer(CorsLayer::permissive());
 
     ui_routes
@@ -155,12 +167,13 @@ pub async fn spawn_http_server(
 ) -> std::io::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
     let listener = TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
-    let router = build_router(engine);
+    let router = build_router(engine.clone());
     let handle = tokio::spawn(async move {
         let _ = axum::serve(
             listener,
             router.into_make_service_with_connect_info::<SocketAddr>(),
         )
+        .with_graceful_shutdown(async move { engine.wait_for_shutdown().await })
         .await;
     });
     Ok((local_addr, handle))

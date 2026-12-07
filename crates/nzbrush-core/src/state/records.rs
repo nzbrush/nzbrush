@@ -48,6 +48,11 @@ impl StateStore {
         Ok(())
     }
 
+    pub fn list_all_history(&self) -> Result<Vec<HistoryRecord>> {
+        let sql = format!("SELECT {HISTORY_SELECT_COLS} FROM history ORDER BY completed DESC, nzo_id");
+        query_rows(&self.conn.lock(), &sql, [], row_to_history)
+    }
+
     pub fn list_history(
         &self,
         archived: bool,
