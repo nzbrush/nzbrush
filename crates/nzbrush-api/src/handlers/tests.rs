@@ -6,7 +6,7 @@ use reqwest::multipart;
 use serde_json::Value;
 use tempfile::TempDir;
 
-pub(super) fn sample_nzb() -> String {
+pub(crate) fn sample_nzb() -> String {
     r#"<?xml version="1.0" encoding="UTF-8"?>
 <nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
   <file poster="poster@example.invalid" date="1700000000" subject="Test [1/3] - &quot;part1.dat&quot; yEnc (1/1)">

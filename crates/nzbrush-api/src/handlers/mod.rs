@@ -4,7 +4,7 @@ mod queue;
 mod status;
 mod upload;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 #[cfg(test)]
 mod tests_retry;
 #[cfg(test)]
@@ -34,7 +34,7 @@ use upload::{
 use crate::auth::{
     auth_failure_status, authorize_api_action, authorize_api_call, authorize_file_upload, evaluate_key,
     extract_provided_key, extract_session_id, is_auth_enabled, is_config_pause, is_session_readonly_mode,
-    resolve_client_access, validate_early_request_auth, verify_session_csrf, KeyScope,
+    resolve_client_access, validate_early_request_auth, verify_session_csrf, ClientAccess, KeyScope,
 };
 use crate::format::format_api_response;
 use crate::web_api;
@@ -504,7 +504,7 @@ async fn dispatch_api(
     state: ApiState,
     peer: Option<SocketAddr>,
     headers: HeaderMap,
-    mut params: HashMap<String, String>,
+    params: HashMap<String, String>,
     uploaded: Option<(String, Vec<u8>)>,
     is_post: bool,
 ) -> Response {
@@ -593,7 +593,48 @@ async fn dispatch_api(
         return auth_error_response(&params, auth_failure_status(scope), err_msg);
     }
 
-    let (status, payload) = match mode.as_str() {
+    let caller = ApiCaller {
+        scope,
+        auth_via,
+        session_user,
+        session_csrf,
+        client,
+        headers,
+    };
+    let (status, payload) = route_api_mode(state, cfg, mode, params, uploaded, caller).await;
+    format_api_response(status, &output_fmt, payload)
+}
+
+/// An authenticated caller, as resolved by [`dispatch_api`] or the in-process host path.
+pub(crate) struct ApiCaller {
+    pub(crate) scope: KeyScope,
+    pub(crate) auth_via: &'static str,
+    pub(crate) session_user: Option<String>,
+    pub(crate) session_csrf: Option<String>,
+    pub(crate) client: ClientAccess,
+    pub(crate) headers: HeaderMap,
+}
+
+/// Run an already authorized API `mode` and return its status and JSON payload.
+pub(crate) async fn route_api_mode(
+    state: ApiState,
+    cfg: Config,
+    mode: String,
+    mut params: HashMap<String, String>,
+    uploaded: Option<(String, Vec<u8>)>,
+    caller: ApiCaller,
+) -> (StatusCode, Value) {
+    let engine = state.engine.clone();
+    let ApiCaller {
+        scope,
+        auth_via,
+        session_user,
+        session_csrf,
+        client,
+        headers,
+    } = caller;
+    let action_name = params.get("name").map(String::as_str);
+    match mode.as_str() {
         "version" => (StatusCode::OK, json!({ "version": API_VERSION })),
         "auth" => {
             let has_web_login = !cfg.web_username.trim().is_empty() && !cfg.web_password.is_empty();
@@ -637,10 +678,12 @@ async fn dispatch_api(
         "addurl" => {
             if let Some(tok) = params.get("download_token").cloned().filter(|s| !s.trim().is_empty()) {
                 if scope != KeyScope::ApiKey {
-                    return auth_error_response(
-                        &params,
+                    return (
                         StatusCode::FORBIDDEN,
-                        "download_token requires full API key or web session",
+                        json!({
+                            "status": false,
+                            "error": "download_token requires full API key or web session",
+                        }),
                     );
                 }
                 let now_ts = jiff::Timestamp::now().as_second();
@@ -656,9 +699,8 @@ async fn dispatch_api(
                         params.insert("name".into(), real_url);
                     }
                     None => {
-                        return format_api_response(
+                        return (
                             StatusCode::BAD_REQUEST,
-                            &output_fmt,
                             json!({ "status": false, "error": "Expired, used, or unknown search download_token; run search again" }),
                         );
                     }
@@ -746,9 +788,8 @@ async fn dispatch_api(
                     // RC3 clears the user pause on an empty, negative or non-integer value.
                     engine.clear_queue_pause().await;
                 }
-                _ => return format_api_response(
+                _ => return (
                     StatusCode::BAD_REQUEST,
-                    &output_fmt,
                     json!({ "status": false, "error": "Pause exceeds 365 days" }),
                 ),
             }
@@ -995,9 +1036,7 @@ async fn dispatch_api(
                 )
             }
         }
-    };
-
-    format_api_response(status, &output_fmt, payload)
+    }
 }
 
 const MAX_PAUSE_SECS: u64 = 365 * 24 * 3600;

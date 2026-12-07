@@ -1,6 +1,7 @@
 pub mod auth;
 pub mod format;
 pub mod handlers;
+pub mod host;
 pub mod ui;
 pub(crate) mod web_api;
 
@@ -168,9 +169,19 @@ pub async fn spawn_http_server(
     engine: Arc<NzbEngine>,
     bind_addr: &str,
 ) -> std::io::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
+    spawn_http_server_with_state(ApiState::new(engine), bind_addr).await
+}
+
+/// Like [`spawn_http_server`], but serving an existing `ApiState`, so an embedding host's
+/// in-process calls ([`host::call_api`]) share sessions and search tokens with HTTP clients.
+pub async fn spawn_http_server_with_state(
+    state: ApiState,
+    bind_addr: &str,
+) -> std::io::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
     let listener = TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
-    let router = build_router(engine.clone());
+    let engine = state.engine.clone();
+    let router = build_router_with_state(state);
     let handle = tokio::spawn(async move {
         let _ = axum::serve(
             listener,
