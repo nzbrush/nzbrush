@@ -1332,3 +1332,285 @@ fn test_rar_hp_password_candidates_keep_broken_no_error_pollution() {
         ),
     }
 }
+
+fn legacy_rar_volume_names(stem: &str, count: usize, uppercase_boundaries: bool) -> Vec<String> {
+    assert!((1..=901).contains(&count));
+    let mut names = Vec::with_capacity(count);
+    names.push(if uppercase_boundaries {
+        format!("{stem}.RAR")
+    } else {
+        format!("{stem}.rar")
+    });
+    for idx in 0..(count - 1) {
+        let letter = (b'r' + (idx / 100) as u8) as char;
+        let num = idx % 100;
+        let upper = uppercase_boundaries
+            && (num == 0 || num == 99 || idx + 1 == count - 1 || idx == count - 2);
+        let ch = if upper {
+            letter.to_ascii_uppercase()
+        } else {
+            letter
+        };
+        names.push(format!("{stem}.{ch}{num:02}"));
+    }
+    names
+}
+
+#[test]
+fn test_rar_legacy_volume_rollover_383_volumes_and_edge_cases() {
+    // 0. Exact order mapping across `.rar`, `.r00..r99`, `.s00..s99`, `.t00..t99`, `.u00..u81`, `.z99`,
+    //    uppercase variants, `.partNNN.rar`, UTF-8 stems, and invalid non-RAR suffixes.
+    assert_eq!(rar_volume_order("rune-control.resonant.rar"), 0);
+    assert_eq!(rar_volume_order("rune-control.resonant.RAR"), 0);
+    assert_eq!(rar_volume_order("rune-control.resonant.r00"), 1);
+    assert_eq!(rar_volume_order("rune-control.resonant.r99"), 100);
+    assert_eq!(rar_volume_order("rune-control.resonant.s00"), 101);
+    assert_eq!(rar_volume_order("rune-control.resonant.S00"), 101);
+    assert_eq!(rar_volume_order("rune-control.resonant.s99"), 200);
+    assert_eq!(rar_volume_order("rune-control.resonant.t00"), 201);
+    assert_eq!(rar_volume_order("rune-control.resonant.t99"), 300);
+    assert_eq!(rar_volume_order("rune-control.resonant.u00"), 301);
+    assert_eq!(rar_volume_order("rune-control.resonant.u81"), 382);
+    assert_eq!(rar_volume_order("rune-control.resonant.U81"), 382);
+    assert_eq!(rar_volume_order("rune-control.resonant.z99"), 900);
+    assert_eq!(rar_volume_order("sample.part001.rar"), 1);
+    assert_eq!(rar_volume_order("SAMPLE.PART383.RAR"), 383);
+    assert_eq!(rar_volume_order("movie.part.rar"), 0);
+    assert_eq!(rar_volume_order("电影.s00"), 101);
+    assert_eq!(rar_volume_order("sample.q99"), usize::MAX);
+    assert_eq!(rar_volume_order("sample.a00"), usize::MAX);
+    assert_eq!(rar_volume_order("sample.r0"), usize::MAX);
+    assert_eq!(rar_volume_order("sample.r000"), usize::MAX);
+    assert_eq!(rar_volume_order("sample.001"), usize::MAX);
+    assert_eq!(rar_volume_order(".rar"), usize::MAX);
+    assert_eq!(rar_volume_order(".r00"), usize::MAX);
+
+    // 1. Field volume naming reproduction: 6,128 deterministic bytes split across 383 volumes
+    //    (16 bytes payload per volume: `.rar`, `.r00..r99`, `.s00..s99`, `.t00..t99`, `.u00..u81`).
+    const VOLUME_COUNT: usize = 383;
+    const PAYLOAD_LEN: usize = VOLUME_COUNT * 16; // 6,128 bytes
+    let payload: Vec<u8> = (0..PAYLOAD_LEN)
+        .map(|i| ((i.wrapping_mul(131).wrapping_add(17) ^ (i >> 5)) & 0xFF) as u8)
+        .collect();
+
+    let dir = tempdir().unwrap();
+    let legacy_dir = dir.path().join("legacy_383");
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+    let legacy_names = legacy_rar_volume_names("rune-control.resonant", VOLUME_COUNT, false);
+    assert_eq!(legacy_names.len(), VOLUME_COUNT);
+    assert_eq!(legacy_names[0], "rune-control.resonant.rar");
+    assert_eq!(legacy_names[100], "rune-control.resonant.r99");
+    assert_eq!(legacy_names[101], "rune-control.resonant.s00");
+    assert_eq!(legacy_names[200], "rune-control.resonant.s99");
+    assert_eq!(legacy_names[201], "rune-control.resonant.t00");
+    assert_eq!(legacy_names[300], "rune-control.resonant.t99");
+    assert_eq!(legacy_names[301], "rune-control.resonant.u00");
+    assert_eq!(legacy_names[382], "rune-control.resonant.u81");
+
+    let legacy_vols = create_rar4_volumes(
+        &[("rune-control.resonant.iso", &payload)],
+        &legacy_dir,
+        &legacy_names,
+        None,
+    )
+    .unwrap();
+    assert_eq!(legacy_vols.len(), VOLUME_COUNT);
+    assert!(is_first_rar_volume(&legacy_vols[0]));
+    assert!(!is_first_rar_volume(&legacy_vols[1]));
+    assert!(!is_first_rar_volume(&legacy_vols[101]));
+    assert!(!is_first_rar_volume(&legacy_vols[382]));
+
+    let discovered_legacy = discover_rar_volumes(&legacy_vols[0], &legacy_vols).unwrap();
+    assert_eq!(discovered_legacy, legacy_vols);
+
+    let out_legacy = dir.path().join("out_legacy");
+    let legacy_extracted = match extract_archive_set(
+        &legacy_vols[0],
+        &legacy_vols,
+        &out_legacy,
+        false,
+        &[],
+    )
+    .unwrap()
+    {
+        ExtractOutcome::Success(rep) => {
+            assert_eq!(rep.format, ArchiveFormat::Rar4);
+            assert_eq!(rep.extracted_files, vec![out_legacy.join("rune-control.resonant.iso")]);
+            std::fs::read(&rep.extracted_files[0]).unwrap()
+        }
+        other => panic!("expected Success for 383 legacy RAR volumes, got {other:?}"),
+    };
+    assert_eq!(legacy_extracted, payload);
+
+    // 2. Control comparison: identical 383 volumes renamed to `sample.part001.rar..sample.part383.rar`.
+    let part_dir = dir.path().join("part_383");
+    std::fs::create_dir_all(&part_dir).unwrap();
+    let mut part_vols = Vec::with_capacity(VOLUME_COUNT);
+    for (idx, src) in legacy_vols.iter().enumerate() {
+        let dst = part_dir.join(format!("sample.part{:03}.rar", idx + 1));
+        std::fs::copy(src, &dst).unwrap();
+        part_vols.push(dst);
+    }
+    assert!(is_first_rar_volume(&part_vols[0]));
+    assert!(!is_first_rar_volume(&part_vols[1]));
+    assert!(!is_first_rar_volume(&part_vols[382]));
+
+    let discovered_parts = discover_rar_volumes(&part_vols[0], &part_vols).unwrap();
+    assert_eq!(discovered_parts, part_vols);
+
+    let out_part = dir.path().join("out_part");
+    let part_extracted = match extract_archive_set(
+        &part_vols[0],
+        &part_vols,
+        &out_part,
+        false,
+        &[],
+    )
+    .unwrap()
+    {
+        ExtractOutcome::Success(rep) => {
+            assert_eq!(rep.format, ArchiveFormat::Rar4);
+            std::fs::read(&rep.extracted_files[0]).unwrap()
+        }
+        other => panic!("expected Success for 383 .partNNN.rar volumes, got {other:?}"),
+    };
+    assert_eq!(part_extracted, legacy_extracted);
+
+    // 3. Shuffled input order + adjacent archive in the same directory + same-stem `.part001.rar`
+    //    scheme isolation + uppercase extensions across rollover boundaries.
+    let mixed_dir = dir.path().join("mixed_383");
+    std::fs::create_dir_all(&mixed_dir).unwrap();
+    let mixed_names = legacy_rar_volume_names("rune-control.resonant", VOLUME_COUNT, true);
+    let mut expected_mixed = Vec::with_capacity(VOLUME_COUNT);
+    for (src, name) in legacy_vols.iter().zip(mixed_names.iter()) {
+        let dst = mixed_dir.join(name);
+        std::fs::copy(src, &dst).unwrap();
+        expected_mixed.push(dst);
+    }
+    // Adjacent unrelated archive sharing rollover letters in the same directory
+    let neighbor_payload = vec![0xA5u8; 64];
+    let neighbor_vols = create_rar4_volumes(
+        &[("neighbor.bin", &neighbor_payload)],
+        &mixed_dir,
+        &[
+            "neighbor.rar".into(),
+            "neighbor.r00".into(),
+            "neighbor.s00".into(),
+            "neighbor.u81".into(),
+        ],
+        None,
+    )
+    .unwrap();
+    // Same-stem new-style `.part001.rar` archive must NOT contaminate legacy rollover discovery
+    let same_stem_part = create_rar4_volumes(
+        &[("other_scheme.bin", b"different-scheme-data")],
+        &mixed_dir,
+        &["rune-control.resonant.part001.rar".into()],
+        None,
+    )
+    .unwrap();
+
+    // Deterministically scramble directory order (stride-coprime permutation + interleaved neighbors)
+    let mut shuffled_all: Vec<PathBuf> = Vec::with_capacity(VOLUME_COUNT + 5);
+    shuffled_all.extend(neighbor_vols.iter().cloned());
+    shuffled_all.extend(same_stem_part.iter().cloned());
+    let stride = 97usize; // gcd(97, 383) == 1
+    for i in 0..VOLUME_COUNT {
+        let idx = (i * stride + 211) % VOLUME_COUNT;
+        shuffled_all.push(expected_mixed[idx].clone());
+    }
+
+    let discovered_mixed = discover_rar_volumes(&expected_mixed[0], &shuffled_all).unwrap();
+    assert_eq!(discovered_mixed.len(), VOLUME_COUNT);
+    assert_eq!(discovered_mixed, expected_mixed);
+    for (idx, suffix) in [
+        (0usize, ".RAR"),
+        (100, ".R99"),
+        (101, ".S00"),
+        (200, ".S99"),
+        (201, ".T00"),
+        (300, ".T99"),
+        (301, ".U00"),
+        (382, ".U81"),
+    ] {
+        let fname = discovered_mixed[idx]
+            .file_name()
+            .unwrap()
+            .to_string_lossy();
+        assert!(
+            fname.ends_with(suffix),
+            "volume index {idx} expected suffix {suffix}, got {fname}"
+        );
+    }
+
+    let out_mixed = dir.path().join("out_mixed");
+    match extract_archive_set(
+        &expected_mixed[0],
+        &shuffled_all,
+        &out_mixed,
+        false,
+        &[],
+    )
+    .unwrap()
+    {
+        ExtractOutcome::Success(rep) => {
+            assert_eq!(std::fs::read(&rep.extracted_files[0]).unwrap(), payload);
+        }
+        other => panic!("expected Success for shuffled uppercase 383 volumes, got {other:?}"),
+    }
+
+    // 4. Genuine missing middle volume (`.s00`) and missing trailing volume (`.u81`) MUST fail
+    //    and avoid publishing a partial ISO as completed.
+    let without_s00: Vec<PathBuf> = legacy_vols
+        .iter()
+        .filter(|p| !p.to_string_lossy().ends_with(".s00"))
+        .cloned()
+        .collect();
+    assert_eq!(without_s00.len(), VOLUME_COUNT - 1);
+    let out_missing_mid = dir.path().join("out_missing_s00");
+    match extract_archive_set(
+        &legacy_vols[0],
+        &without_s00,
+        &out_missing_mid,
+        false,
+        &[],
+    )
+    .unwrap()
+    {
+        ExtractOutcome::Corrupt(_) => {}
+        other => panic!("missing middle volume .s00 must report Corrupt, got {other:?}"),
+    }
+    assert!(
+        !out_missing_mid.join("rune-control.resonant.iso").exists(),
+        "missing middle volume must not leave a partial ISO published"
+    );
+
+    let without_u81: Vec<PathBuf> = legacy_vols
+        .iter()
+        .filter(|p| !p.to_string_lossy().ends_with(".u81"))
+        .cloned()
+        .collect();
+    assert_eq!(without_u81.len(), VOLUME_COUNT - 1);
+    let out_missing_tail = dir.path().join("out_missing_u81");
+    match extract_archive_set(
+        &legacy_vols[0],
+        &without_u81,
+        &out_missing_tail,
+        false,
+        &[],
+    )
+    .unwrap()
+    {
+        ExtractOutcome::Corrupt(msg) => {
+            assert!(
+                msg.contains("missing trailing volume"),
+                "expected missing trailing volume error, got: {msg}"
+            );
+        }
+        other => panic!("missing trailing volume .u81 must report Corrupt, got {other:?}"),
+    }
+    assert!(
+        !out_missing_tail.join("rune-control.resonant.iso").exists(),
+        "missing trailing volume must not leave a partial ISO published"
+    );
+}

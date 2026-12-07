@@ -91,7 +91,7 @@ pub(super) fn discover_rar_volumes_cancellable(
         .map(|s| s.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
 
-    let stem_prefix = extract_rar_set_prefix(&first_name);
+    let first_parsed = parse_rar_volume_name(&first_name);
 
     for p in all_files {
         check_cancelled(cancel)?;
@@ -108,16 +108,18 @@ pub(super) fn discover_rar_volumes_cancellable(
         if !is_rar_magic {
             continue;
         }
-        if let Some(ref pref) = stem_prefix {
-            if extract_rar_set_prefix(&fname).as_deref() == Some(pref.as_str()) {
-                let ord = rar_volume_order(&fname);
-                candidates.push((ord, fname, p.clone()));
-                continue;
+        if let Some(first) = first_parsed {
+            if let Some(cand) = parse_rar_volume_name(&fname) {
+                if cand.scheme == first.scheme && cand.stem.eq_ignore_ascii_case(first.stem) {
+                    candidates.push((cand.order, fname, p.clone()));
+                    continue;
+                }
             }
         }
         if p == first_volume {
-            candidates.push((0, fname, p.clone()));
-        } else if stem_prefix.is_none() {
+            let ord = first_parsed.map(|v| v.order).unwrap_or(0);
+            candidates.push((ord, fname, p.clone()));
+        } else if first_parsed.is_none() {
             let r1 = parse_rar_volume_headers_from_file_cancellable(first_volume, None, cancel);
             if matches!(r1, Err(NzbError::Cancelled)) {
                 return Err(NzbError::Cancelled);
@@ -148,47 +150,74 @@ pub(super) fn discover_rar_volumes_cancellable(
     Ok(candidates.into_iter().map(|(_, _, p)| p).collect())
 }
 
-fn extract_rar_set_prefix(lower_name: &str) -> Option<String> {
-    if let Some(idx) = lower_name.rfind(".part") {
-        if lower_name.ends_with(".rar") {
-            return Some(lower_name[..idx].to_string());
-        }
-    }
-    if let Some(stem) = lower_name.strip_suffix(".rar") {
-        return Some(stem.to_string());
-    }
-    if lower_name.len() > 4 {
-        let dot_pos = lower_name.len() - 4;
-        if lower_name.as_bytes()[dot_pos] == b'.'
-            && lower_name.as_bytes()[dot_pos + 1] == b'r'
-            && lower_name.as_bytes()[dot_pos + 2].is_ascii_digit()
-            && lower_name.as_bytes()[dot_pos + 3].is_ascii_digit()
-        {
-            return Some(lower_name[..dot_pos].to_string());
-        }
-    }
-    None
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RarVolumeScheme {
+    NewPart,
+    Legacy,
 }
 
-pub fn rar_volume_order(lower_name: &str) -> usize {
-    if let Some(idx) = lower_name.rfind(".part") {
-        let rest = &lower_name[idx + 5..];
-        if let Some(num_str) = rest.strip_suffix(".rar") {
-            if let Ok(n) = num_str.parse::<usize>() {
-                return n;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ParsedRarVolume<'a> {
+    stem: &'a str,
+    scheme: RarVolumeScheme,
+    order: usize,
+}
+
+fn parse_rar_volume_name(name: &str) -> Option<ParsedRarVolume<'_>> {
+    let bytes = name.as_bytes();
+    if bytes.len() > 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".rar") {
+        let before_rar = &name[..bytes.len() - 4];
+        if let Some(dot) = before_rar.rfind('.') {
+            let tag = &before_rar[dot + 1..];
+            if dot > 0
+                && tag.len() > 4
+                && tag.as_bytes()[..4].eq_ignore_ascii_case(b"part")
+                && tag.as_bytes()[4..].iter().all(|b| b.is_ascii_digit())
+            {
+                if let Ok(order) = tag[4..].parse::<usize>() {
+                    return Some(ParsedRarVolume {
+                        stem: &before_rar[..dot],
+                        scheme: RarVolumeScheme::NewPart,
+                        order,
+                    });
+                }
+            }
+        }
+        if !before_rar.is_empty() {
+            return Some(ParsedRarVolume {
+                stem: before_rar,
+                scheme: RarVolumeScheme::Legacy,
+                order: 0,
+            });
+        }
+        return None;
+    }
+
+    if bytes.len() > 4 {
+        let dot = bytes.len() - 4;
+        if bytes[dot] == b'.' && bytes[dot + 2].is_ascii_digit() && bytes[dot + 3].is_ascii_digit()
+        {
+            let letter = bytes[dot + 1].to_ascii_lowercase();
+            if (b'r'..=b'z').contains(&letter) {
+                let num =
+                    ((bytes[dot + 2] - b'0') as usize) * 10 + (bytes[dot + 3] - b'0') as usize;
+                let order = 1 + ((letter - b'r') as usize) * 100 + num;
+                return Some(ParsedRarVolume {
+                    stem: &name[..dot],
+                    scheme: RarVolumeScheme::Legacy,
+                    order,
+                });
             }
         }
     }
-    if lower_name.ends_with(".rar") {
-        return 0;
-    }
-    if lower_name.len() > 4 {
-        let ext = &lower_name[lower_name.len() - 2..];
-        if let Ok(n) = ext.parse::<usize>() {
-            return n + 1;
-        }
-    }
-    usize::MAX
+
+    None
+}
+
+pub fn rar_volume_order(name: &str) -> usize {
+    parse_rar_volume_name(name)
+        .map(|v| v.order)
+        .unwrap_or(usize::MAX)
 }
 
 /// Returns true if `path` is the first volume of a RAR4 or RAR5 archive set.
@@ -196,15 +225,15 @@ pub fn is_first_rar_volume(path: &Path) -> bool {
     if super::rar_recovery::is_rar_rev_file(path) {
         return false;
     }
-    let lower = path
+    let fname = path
         .file_name()
-        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
-    if lower.contains(".part") && lower.ends_with(".rar") {
-        return rar_volume_order(&lower) == 1;
-    }
-    if lower.ends_with(".rar") {
-        return true;
+    if let Some(parsed) = parse_rar_volume_name(&fname) {
+        return match parsed.scheme {
+            RarVolumeScheme::NewPart => parsed.order == 1,
+            RarVolumeScheme::Legacy => parsed.order == 0,
+        };
     }
     if let Ok(info) = parse_rar_volume_headers_from_file(path, None) {
         return info.is_first_volume

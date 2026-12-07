@@ -60,10 +60,12 @@ fn is_archive_or_aux_extension(ext: &str) -> bool {
     ) {
         return true;
     }
-    // Legacy split RAR extensions `.r00`..`.r99`
-    lower.len() == 3
-        && lower.starts_with('r')
-        && lower[1..].chars().all(|c| c.is_ascii_digit())
+    // Legacy split RAR extensions `.r00`..`.z99`
+    let b = lower.as_bytes();
+    b.len() == 3
+        && (b'r'..=b'z').contains(&b[0])
+        && b[1].is_ascii_digit()
+        && b[2].is_ascii_digit()
 }
 
 fn is_disc_structure_dir_name(name: &str) -> bool {

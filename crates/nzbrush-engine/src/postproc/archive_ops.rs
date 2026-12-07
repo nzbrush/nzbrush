@@ -438,7 +438,7 @@ fn is_rar_candidate_file(path: &Path) -> bool {
         let b = lower.as_bytes();
         let dot = lower.len() - 4;
         if b[dot] == b'.'
-            && b[dot + 1] == b'r'
+            && (b'r'..=b'z').contains(&b[dot + 1])
             && b[dot + 2].is_ascii_digit()
             && b[dot + 3].is_ascii_digit()
         {
