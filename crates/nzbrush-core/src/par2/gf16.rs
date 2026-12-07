@@ -1528,3 +1528,7 @@ pub(super) fn gf_mul_add_slice_table(dst: &mut [u8], src: &[u8], coeff: u16) {
         i += 2;
     }
 }
+
+#[cfg(all(test, target_arch = "x86_64"))]
+#[path = "tests_gf16_x86.rs"]
+mod tests_x86;

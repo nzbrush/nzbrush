@@ -6,22 +6,6 @@ use super::verify::*;
 use md5::{Digest, Md5};
 use tempfile::tempdir;
 
-#[cfg(target_arch = "x86_64")]
-#[test]
-fn gf16_affine_matrices_reproduce_field_multiplication() {
-    use crate::simd::gf2p8_affine_model as aff;
-    for coeff in [0u16, 1, 2, 3, 0x100, 0x8000, 0x1234, 0xABCD, 0xFFFF] {
-        let m = build_nibble_table(coeff).affine;
-        for x in [0u16, 1, 0x80, 0x100, 0x8000, 0x00FF, 0xFF00, 0x5A3C, 0xFFFF] {
-            let (lo, hi) = (x as u8, (x >> 8) as u8);
-            let want = gf_mul(coeff, x);
-            let got_lo = aff(lo, m[0]) ^ aff(hi, m[1]);
-            let got_hi = aff(lo, m[2]) ^ aff(hi, m[3]);
-            assert_eq!(u16::from_le_bytes([got_lo, got_hi]), want, "coeff={coeff:#x} x={x:#x}");
-        }
-    }
-}
-
 #[test]
 fn gf16_planar_and_slice_kernels_match_scalar_at_every_simd_level() {
     let coeffs = [1u16, 2, 0x100B, 0x8001, 0xBEEF];
@@ -148,33 +132,6 @@ fn test_pure_rust_par2_create_verify_and_inplace_repair() {
     {
         use std::os::unix::fs::MetadataExt;
         assert_eq!(std::fs::metadata(&f1).unwrap().ino(), orig_ino);
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[test]
-fn baseline_sse2_gf_matches_field_multiplication() {
-    const N: usize = 47;
-    let src: Vec<u8> = (0..N * 2).map(|k| (k * 53 + 71) as u8).collect();
-    let initial: Vec<u8> = (0..N * 2).map(|k| (k * 41 + 3) as u8).collect();
-    for coeff in [0, 1, 2, 0x1020, 0x8001, 0xffff] {
-        let [mut lo, mut hi] = [[0; N]; 2];
-        let [mut a, mut b, mut c, mut d] = [[0; N]; 4];
-        let mut out = [0; N * 2];
-        let tbl = build_nibble_table(coeff);
-        // SAFETY: x86-64 guarantees SSE2 and every plane contains N words.
-        let n = unsafe {
-            x86_simd::deinterleave_sse2(&initial, &mut lo, &mut hi, N);
-            x86_simd::split_interleaved_sse2(&src, [&mut a, &mut b, &mut c, &mut d], N);
-            x86_simd::gf_add_sse2(&mut lo, &mut hi, [&a, &b, &c, &d], &tbl, N);
-            x86_simd::interleave_sse2(&lo, &hi, &mut out, N)
-        };
-        assert_eq!(n, N / 16 * 16);
-        for i in 0..n {
-            let word = |src: &[u8]| u16::from_le_bytes([src[2 * i], src[2 * i + 1]]);
-            assert_eq!(word(&out), word(&initial) ^ gf_mul(word(&src), coeff));
-        }
-        assert!(out[2 * n..].iter().all(|v| *v == 0));
     }
 }
 
