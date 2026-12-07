@@ -309,19 +309,38 @@ impl StateStore {
         Ok(())
     }
 
-    /// Detect orphaned job directories in `download_dir` not tracked in active jobs.
-    fn find_orphan_dirs(&self, download_dir: &Path) -> Result<Vec<PathBuf>> {
+    /// Check whether `dir` (after canonical/lexical normalization) is still owned by an active
+    /// or retryable `Failed` job in `jobs`, optionally excluding `excluding_nzo_id`.
+    pub fn is_work_dir_owned(&self, dir: &Path, excluding_nzo_id: Option<&str>) -> Result<bool> {
+        let target = sql::normalize_work_dir_path(dir);
+        let owners = self.list_work_dir_owner_jobs()?;
+        for job in owners {
+            if excluding_nzo_id.is_some_and(|ex| ex == job.nzo_id) {
+                continue;
+            }
+            if sql::job_owned_work_dirs(&job)
+                .into_iter()
+                .any(|owned| owned == target)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Detect orphaned job directories in `download_dir` not owned by any active or retryable `Failed` job.
+    pub fn find_orphan_dirs(&self, download_dir: &Path) -> Result<Vec<PathBuf>> {
         if !download_dir.exists() {
             return Ok(Vec::new());
         }
-        let active: Vec<JobRecord> = self.list_active_jobs()?;
-        let mut active_dirs: std::collections::HashSet<PathBuf> =
-            std::collections::HashSet::with_capacity(active.len() * 2);
-        for j in active {
-            if let Ok(canon) = std::fs::canonicalize(&j.work_dir) {
-                active_dirs.insert(canon);
+        let owners: Vec<JobRecord> = self.list_work_dir_owner_jobs()?;
+        let mut owned_dirs: std::collections::HashSet<PathBuf> =
+            std::collections::HashSet::with_capacity(owners.len() * 2);
+        for j in &owners {
+            for d in sql::job_owned_work_dirs(j) {
+                owned_dirs.insert(d);
             }
-            active_dirs.insert(j.work_dir);
+            owned_dirs.insert(j.work_dir.clone());
         }
 
         let mut orphans = Vec::new();
@@ -335,16 +354,64 @@ impl StateStore {
             if fname.starts_with('.') || fname.starts_with("_UNPACK_") {
                 continue;
             }
-            let is_active = active_dirs.contains(&path)
-                || std::fs::canonicalize(&path)
-                    .map(|c| active_dirs.contains(&c))
-                    .unwrap_or(false);
-            if !is_active {
+            let is_owned =
+                owned_dirs.contains(&path) || owned_dirs.contains(&sql::normalize_work_dir_path(&path));
+            if !is_owned {
                 orphans.push(path);
             }
         }
         orphans.sort();
         Ok(orphans)
+    }
+
+    /// Remove redundant zero-progress `orphan_recovery` rows that point to the exact same
+    /// normalized working directory as an existing retryable `Failed` job.
+    /// Deletes ONLY the redundant DB row; never modifies disk files or the original job/history.
+    fn prune_redundant_orphan_recovery_jobs(&self) -> Result<Vec<String>> {
+        let owners = self.list_work_dir_owner_jobs()?;
+        let mut by_dir: HashMap<PathBuf, Vec<JobRecord>> = HashMap::new();
+        for job in owners {
+            by_dir
+                .entry(sql::normalize_work_dir_path(&job.work_dir))
+                .or_default()
+                .push(job);
+        }
+
+        let mut pruned = Vec::new();
+        for group in by_dir.into_values() {
+            if group.len() < 2 {
+                continue;
+            }
+            let has_original_failed_owner = group
+                .iter()
+                .any(|j| j.status == JobStatus::Failed && j.source.kind != "orphan_recovery");
+            if !has_original_failed_owner {
+                continue;
+            }
+            for dup in &group {
+                if dup.source.kind != "orphan_recovery"
+                    || dup.status != JobStatus::Paused
+                    || dup.bytes_downloaded != 0
+                    || dup.retry_count != 0
+                {
+                    continue;
+                }
+                let verified_segs: i64 = {
+                    let conn = self.conn.lock();
+                    conn.query_row(
+                        "SELECT COUNT(*) FROM job_segments WHERE nzo_id = ?1 AND state = 'verified'",
+                        params![dup.nzo_id],
+                        |r| r.get(0),
+                    )
+                    .map_err(db_err)?
+                };
+                if verified_segs == 0 && self.delete_job(&dup.nzo_id)? {
+                    pruned.push(dup.nzo_id.clone());
+                }
+            }
+        }
+        pruned.sort();
+        Ok(pruned)
     }
 
     /// Resolve a safe display name and original `.nzb` filename for an orphan directory.
@@ -482,7 +549,10 @@ impl StateStore {
     /// Perform Queue Repair: reset interrupted jobs to Queued/Paused, reconcile disk, recover orphans.
     pub fn queue_repair(&self, download_dir: &Path) -> Result<QueueRepairReport> {
         let _ = self.reconcile_par2_recovery_flags(None)?;
-        let mut report = QueueRepairReport::default();
+        let mut report = QueueRepairReport {
+            pruned_duplicate_orphans: self.prune_redundant_orphan_recovery_jobs()?,
+            ..Default::default()
+        };
         let active = self.list_active_jobs()?;
 
         for mut job in active {
@@ -526,10 +596,16 @@ impl StateStore {
         // Check orphan dirs containing a saved `__nzbrush_job.nzb` for recovery
         let orphans = self.find_orphan_dirs(download_dir)?;
         for orphan in orphans {
+            if self.is_work_dir_owned(&orphan, None)? {
+                continue;
+            }
             let nzb_path = orphan.join("__nzbrush_job.nzb");
             if nzb_path.exists() {
                 if let Ok(bytes) = std::fs::read(&nzb_path) {
                     if let Ok(parsed) = crate::nzb::parse_nzb(&bytes, true) {
+                        if self.is_work_dir_owned(&orphan, None)? {
+                            continue;
+                        }
                         let resolved =
                             self.resolve_orphan_metadata(&orphan, &nzb_path, &parsed.document)?;
                         let order = self.next_queue_order()?;

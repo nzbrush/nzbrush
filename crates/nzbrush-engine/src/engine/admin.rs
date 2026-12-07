@@ -268,6 +268,11 @@ impl NzbEngine {
                 file_error = Some("Refused to delete protected root or admin directory".into());
             } else if !work_dir.exists() {
                 files_deleted = true;
+            } else if self.is_dir_shared_with_other_records(&canon_work, nzo_id) {
+                file_error = Some(format!(
+                    "Refused to delete working directory '{}' because another job or history record still references it",
+                    work_dir.display()
+                ));
             } else if let Err(e) = assert_within_allowed_roots(&work_dir, &deletable_roots) {
                 file_error = Some(format!("Path safety check failed: {e}"));
             } else {
@@ -435,12 +440,12 @@ impl NzbEngine {
                 }
             }
         }
-        for j in self.store.list_active_jobs().unwrap_or_default() {
+        for j in self.store.list_work_dir_owner_jobs().unwrap_or_default() {
             if j.nzo_id == excluding_nzo_id {
                 continue;
             }
             let cp = canonical_or_normalized(&j.work_dir);
-            if cp == canon_dir || cp.starts_with(canon_dir) {
+            if cp == canon_dir || cp.starts_with(canon_dir) || canon_dir.starts_with(&cp) {
                 return true;
             }
         }
@@ -562,30 +567,16 @@ impl NzbEngine {
             .collect()
     }
 
-    /// List orphan folders inside `download_dir` that do not correspond to any active job.
+    /// List orphan folders inside `download_dir` not owned by any active or retryable `Failed` job.
     pub fn list_orphans(&self) -> Result<Vec<OrphanFolderInfo>> {
         let cfg = self.config_snapshot();
-        let active_jobs = self.store.list_active_jobs()?;
-        let active_dirs: HashSet<PathBuf> = active_jobs
-            .iter()
-            .map(|j| j.work_dir.clone())
-            .collect();
-        let mut out = Vec::new();
-        if !cfg.download_dir.exists() {
-            return Ok(out);
-        }
-        for entry in std::fs::read_dir(&cfg.download_dir)?.flatten() {
-            let path = entry.path();
-            if !path.is_dir() {
-                continue;
-            }
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with("_UNPACK_") || name.starts_with('.') {
-                continue;
-            }
-            if active_dirs.contains(&path) {
-                continue;
-            }
+        let orphan_paths = self.store.find_orphan_dirs(&cfg.download_dir)?;
+        let mut out = Vec::with_capacity(orphan_paths.len());
+        for path in orphan_paths {
+            let name = path
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
             let mut size_bytes = 0u64;
             let mut file_count = 0usize;
             let mut has_nzb = false;
@@ -644,14 +635,13 @@ impl NzbEngine {
                 message: "Orphan folder does not exist".into(),
             });
         }
-        let active_jobs = self.store.list_active_jobs()?;
-        if active_jobs.iter().any(|j| j.work_dir == target) {
+        if self.store.is_work_dir_owned(&target, None)? {
             return Ok(OrphanActionResult {
                 folder: cleaned.to_string(),
                 action: action.to_string(),
                 ok: false,
                 nzo_id: None,
-                message: "Folder belongs to an active queue job".into(),
+                message: "Folder belongs to an existing job".into(),
             });
         }
         assert_within_allowed_roots(&target, &cfg.effective_root_dirs())?;

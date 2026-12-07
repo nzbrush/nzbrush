@@ -15,6 +15,50 @@ pub(super) const HISTORY_SELECT_COLS: &str =
      bytes, storage, path, completed, download_time, postproc_time,
      archived, stage_log_json, retry_count, password, failure_url, content_hash";
 
+pub(super) fn normalize_work_dir_path(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(std::path::Component::Normal(_))) {
+                    out.pop();
+                } else if !out.is_absolute() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            _ => out.push(comp.as_os_str()),
+        }
+    }
+    out
+}
+
+pub(super) fn job_owned_work_dirs(job: &JobRecord) -> Vec<PathBuf> {
+    let mut dirs = vec![normalize_work_dir_path(&job.work_dir)];
+    if job.source.kind == "orphan" && !job.source.origin.trim().is_empty() {
+        let origin_path = Path::new(&job.source.origin);
+        let origin_dir = if origin_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("nzb"))
+        {
+            origin_path.parent()
+        } else {
+            Some(origin_path)
+        };
+        if let Some(dir) = origin_dir {
+            let norm = normalize_work_dir_path(dir);
+            if !dirs.contains(&norm) {
+                dirs.push(norm);
+            }
+        }
+    }
+    dirs
+}
+
 pub(super) fn db_err(e: rusqlite::Error) -> NzbError {
     NzbError::Database(e.to_string())
 }

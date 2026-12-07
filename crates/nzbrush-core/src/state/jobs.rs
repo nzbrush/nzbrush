@@ -210,6 +210,18 @@ impl StateStore {
         query_rows(&conn, &sql, [], row_to_job)
     }
 
+    /// List all jobs that still own their working directory (all active queue jobs plus
+    /// retryable `Failed` jobs). Excludes `Completed` and `Deleted` records.
+    pub fn list_work_dir_owner_jobs(&self) -> Result<Vec<JobRecord>> {
+        let conn = self.conn.lock();
+        let sql = format!(
+            "SELECT {JOB_SELECT_COLS} FROM jobs
+             WHERE status NOT IN ('Completed', 'Deleted')
+             ORDER BY priority DESC, queue_order ASC"
+        );
+        query_rows(&conn, &sql, [], row_to_job)
+    }
+
     pub fn update_job(&self, job: &JobRecord) -> Result<()> {
         let conn = self.conn.lock();
         let warnings_json = serde_json::to_string(&job.warnings).unwrap_or_else(|_| "[]".into());

@@ -135,12 +135,14 @@ async fn test_orphan_recovery_from_failed_job_restores_renamed_title_and_publish
     let api_base = format!("http://{api_addr}/api");
     let http = reqwest::Client::new();
 
-    // 1. Add original job, rename it as a user would, then let it fail with 430.
+    // 1. Add original job with custom category + rename it, then let it fail with 430 while
+    //    leaving `download_dir/<old_nzo_id>/__nzbrush_job.nzb` on disk.
     let add = engine
         .add_nzb_bytes(
             "Ocean.Documentary.2026.2160p.WEB-DL.nzb",
             nzb_xml.as_bytes(),
             AddJobOptions {
+                category: Some("games".into()),
                 pp: Some(PostProcessLevel::Delete),
                 ..Default::default()
             },
@@ -156,9 +158,39 @@ async fn test_orphan_recovery_from_failed_job_restores_renamed_title_and_publish
     engine.run_until_idle().await.unwrap();
     let failed_job = engine.get_job(&old_nzo_id).unwrap().unwrap();
     assert_eq!(failed_job.status, JobStatus::Failed);
+    assert_eq!(failed_job.category, "games");
     assert!(failed_job.work_dir.join("__nzbrush_job.nzb").exists());
 
-    // 2. Verify UI manual "add" orphan action ALSO restores the renamed title & original nzb_name.
+    // 2. While the retryable Failed job still exists in `jobs`, its working directory is NOT an
+    //    orphan: `list_orphans`, `handle_orphan`, and repeated `queue_repair()` MUST NOT create
+    //    a duplicate `orphan_recovery` queue item or delete the owned folder!
+    assert!(
+        engine.list_orphans().unwrap().is_empty(),
+        "retryable Failed job directory must not be reported as an orphan"
+    );
+    let rej_add = engine.handle_orphan(&old_nzo_id, "add").await.unwrap();
+    assert!(!rej_add.ok, "handle_orphan add must reject directory owned by Failed job");
+    let rej_del = engine.handle_orphan(&old_nzo_id, "delete").await.unwrap();
+    assert!(!rej_del.ok, "handle_orphan delete must reject directory owned by Failed job");
+    assert!(failed_job.work_dir.join("__nzbrush_job.nzb").exists());
+
+    let rep_owned_1 = engine.queue_repair().unwrap();
+    let rep_owned_2 = engine.queue_repair().unwrap();
+    assert!(
+        rep_owned_1.recovered_orphans.is_empty() && rep_owned_2.recovered_orphans.is_empty(),
+        "repeated queue_repair must not recover directory owned by retryable Failed job"
+    );
+    assert!(
+        engine.list_active_jobs().unwrap().is_empty(),
+        "queue must stay empty while original Failed job owns its work_dir"
+    );
+
+    // 3. Now simulate a TRUE orphan (remove only the `jobs` DB record while keeping the directory
+    //    and prior `history` entry intact): Tier-1 metadata lookup via `history` restores the
+    //    renamed title and original `.nzb` filename for both manual `handle_orphan` and `queue_repair`.
+    assert!(engine.delete_job(&old_nzo_id, false).unwrap());
+    assert!(failed_job.work_dir.join("__nzbrush_job.nzb").exists());
+
     {
         let orphans = engine.list_orphans().unwrap();
         assert_eq!(orphans.len(), 1);
@@ -173,11 +205,17 @@ async fn test_orphan_recovery_from_failed_job_restores_renamed_title_and_publish
             manual_job.source.original_filename.as_deref(),
             Some("Ocean.Documentary.2026.2160p.WEB-DL.nzb")
         );
+        // Interleaved queue_repair while manual orphan job exists must NOT create a second owner!
+        let rep_interleaved = engine.queue_repair().unwrap();
+        assert!(
+            rep_interleaved.recovered_orphans.is_empty(),
+            "queue_repair must not duplicate an orphan already adopted via handle_orphan"
+        );
         // Clean up the manual test job so we can exercise startup queue_repair on the same orphan dir.
         let _ = engine.delete_job(&manual_id, true).unwrap();
     }
 
-    // 3. Populate mock NNTP and run queue_repair() to recover the orphan directory.
+    // 4. Populate mock NNTP and run queue_repair() to recover the true orphan directory.
     nntp_state.insert_articles(articles);
     let report = engine.queue_repair().unwrap();
     assert_eq!(report.recovered_orphans.len(), 1);
@@ -383,7 +421,9 @@ async fn test_orphan_recovery_rejects_id_hash_mismatch_title_conflicts_and_path_
         .unwrap();
     let mismatched_id = add_old.nzo_ids[0].clone();
     let mut old_job = engine.get_job(&mismatched_id).unwrap().unwrap();
-    old_job.status = JobStatus::Failed;
+    // Mark the prior job Completed so the leftover work_dir is a genuine orphan while the
+    // prior `jobs` record still exists to verify Tier-1 `content_hash` mismatch rejection.
+    old_job.status = JobStatus::Completed;
     engine.update_job_record(&old_job).unwrap();
 
     // Overwrite __nzbrush_job.nzb inside old_job.work_dir with a DIFFERENT NZB (different hash)
@@ -617,10 +657,12 @@ async fn test_orphan_ui_add_succeeds_after_compressed_nzb_uploads() {
         assert!(add.accepted);
         let old_id = add.nzo_ids[0].clone();
 
-        // Fail initial attempt so work_dir becomes an orphan containing plain XML __nzbrush_job.nzb
+        // Fail initial attempt and drop only the DB job row so work_dir becomes a true orphan
+        // containing plain XML `__nzbrush_job.nzb`.
         engine.run_until_idle().await.unwrap();
         let failed = engine.get_job(&old_id).unwrap().unwrap();
         assert_eq!(failed.status, JobStatus::Failed);
+        assert!(engine.delete_job(&old_id, false).unwrap());
 
         // UI manual add MUST succeed on plain XML bytes even though original upload was compressed
         let manual = engine.handle_orphan(&old_id, "add").await.unwrap();
@@ -876,6 +918,235 @@ async fn test_long_multivolume_and_over255_filenames_preserve_uniqueness_without
     let mut expected_shas = vec![cd1_sha, cd2_sha];
     expected_shas.sort();
     assert_eq!(published_shas, expected_shas);
+
+    nntp.shutdown();
+}
+
+/// Regression suite for duplicate orphan recovery prevention, legacy duplicate cleanup,
+/// shared-work_dir deletion protection, and same-name distinct-directory independence:
+/// 1. Known Failed job with verified segments + saved NZB across two engine startups -> zero
+///    duplicate queue items, original ID/category/history/segments preserved and retryable.
+/// 2. Pre-existing DB with original Failed job + zero-progress `orphan_recovery` duplicate
+///    sharing the same `work_dir`:
+///    - `delete_job_detailed(&dup_id, true)` removes only the duplicate DB row and refuses to
+///      delete the shared directory files;
+///    - `queue_repair()` automatically prunes the zero-progress duplicate DB row while keeping
+///      the original Failed job, history, verified segments, and files intact for Retry;
+///    - a duplicate `orphan_recovery` row that ALREADY has independent progress (`bytes_downloaded > 0`)
+///      is preserved by `queue_repair()` (not auto-pruned) while still protected from shared dir deletion.
+/// 3. Two independent jobs with identical display name in distinct working directories coexist cleanly.
+#[tokio::test]
+async fn test_duplicate_orphan_recovery_pruning_shared_delete_guard_and_same_name_isolation() {
+    use nzbrush_core::state::{JobRecord, JobSource, SegmentState, StateStore};
+
+    let tmp = TempDir::new().unwrap();
+    let part_a = b"verified-segment-payload-A-1234567890".repeat(32);
+    let part_b = b"missing-segment-payload-B-0987654321".repeat(32);
+    let (nzb_xml, all_articles) = build_nzb_for_files(
+        "CONTROL.Resonant-RUNE",
+        &[("vol01.bin", &part_a), ("vol02.bin", &part_b)],
+        4096,
+        NzbMeta {
+            title: Some("CONTROL.Resonant-RUNE".into()),
+            ..Default::default()
+        },
+        "alt.binaries.games",
+        1_700_000_000,
+    );
+
+    // Initially serve only vol01.bin so segment 1 verifies on disk and the job fails into History
+    // with real verified checkpoint state + saved `__nzbrush_job.nzb`.
+    let nntp_state = Arc::new(MockNntpState::default());
+    let mut partial_articles = all_articles.clone();
+    let parsed_doc = nzbrush_core::nzb::parse_nzb(nzb_xml.as_bytes(), true).unwrap();
+    let vol02_mid = parsed_doc.document.files[1].segments[0].message_id.clone();
+    partial_articles.remove(&vol02_mid);
+    nntp_state.insert_articles(partial_articles);
+    let nntp = MockNntpServer::start_plain(nntp_state.clone()).await;
+
+    let mut cfg = Config::with_base_dir(tmp.path().join("dup_guard"));
+    cfg.servers = vec![local_srv("sim", nntp.addr.port())];
+
+    let orig_id = {
+        let engine = NzbEngine::new(cfg.clone()).unwrap();
+        let add = engine
+            .add_nzb_bytes(
+                "CONTROL.Resonant-RUNE.nzb",
+                nzb_xml.as_bytes(),
+                AddJobOptions {
+                    category: Some("games".into()),
+                    pp: Some(PostProcessLevel::Delete),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let id = add.nzo_ids[0].clone();
+        engine.run_until_idle().await.unwrap();
+        id
+    };
+
+    // Scenario 1: Two consecutive restarts + startup `queue_repair()` over a retryable Failed job
+    // must produce zero duplicate queue entries and keep the original ID, category, and segments.
+    let (orig_work_dir, orig_vol01_sha, orig_verified_count) = {
+        let eng1 = NzbEngine::new(cfg.clone()).unwrap();
+        let rep1 = eng1.queue_repair().unwrap();
+        assert!(rep1.recovered_orphans.is_empty());
+        assert!(eng1.list_active_jobs().unwrap().is_empty());
+        drop(eng1);
+
+        let eng2 = NzbEngine::new(cfg.clone()).unwrap();
+        let rep2 = eng2.queue_repair().unwrap();
+        assert!(rep2.recovered_orphans.is_empty());
+        assert!(eng2.list_active_jobs().unwrap().is_empty());
+
+        let orig = eng2.get_job(&orig_id).unwrap().unwrap();
+        assert_eq!(orig.status, JobStatus::Failed);
+        assert_eq!(orig.category, "games");
+        assert!(orig.bytes_downloaded > 0);
+        let segs0 = eng2.get_file_segments(&orig_id, 0).unwrap();
+        let verified_cnt = segs0
+            .iter()
+            .filter(|s| s.state == SegmentState::Verified)
+            .count();
+        assert_eq!(verified_cnt, 1);
+        let vol01_sha = sha256_hex(&std::fs::read(orig.work_dir.join("vol01.bin")).unwrap());
+        (orig.work_dir, vol01_sha, verified_cnt)
+    };
+
+    // Helper to inject a pre-existing duplicate `orphan_recovery` row sharing `orig_work_dir`
+    let insert_dup_orphan_row = |dup_id: &str, bytes_downloaded: u64, retry_count: u32| {
+        let store = StateStore::open(cfg.admin_dir.join("nzbrush_state.db")).unwrap();
+        let dup = JobRecord {
+            nzo_id: dup_id.to_string(),
+            name: "CONTROL.Resonant-RUNE".into(),
+            source: JobSource {
+                kind: "orphan_recovery".into(),
+                origin: orig_work_dir.to_string_lossy().into_owned(),
+                original_filename: Some("CONTROL.Resonant-RUNE.nzb".into()),
+            },
+            category: "*".into(),
+            priority: nzbrush_core::config::Priority::Normal,
+            pp_level: PostProcessLevel::Delete,
+            script: String::new(),
+            password: None,
+            status: JobStatus::Paused,
+            paused: true,
+            fail_message: String::new(),
+            recovered_incomplete: false,
+            recovered_files: 0,
+            recovered_segments: 0,
+            warnings: Vec::new(),
+            content_hash: parsed_doc.document.content_hash.clone(),
+            failure_url: None,
+            work_dir: orig_work_dir.clone(),
+            final_dir: None,
+            queue_order: 99,
+            created_at: 1_700_000_100,
+            completed_at: None,
+            bytes_total: parsed_doc.document.total_declared_bytes(),
+            bytes_downloaded,
+            post_date: parsed_doc.document.oldest_post_date(),
+            retry_count,
+            pre_check_done: false,
+            duplicate_of: None,
+            published: false,
+            stage_log: Vec::new(),
+        };
+        store.insert_job(&dup, &parsed_doc.document).unwrap();
+    };
+
+    // Scenario 2a: Requesting `delete_job_detailed(&dup_id, true)` on a duplicate sharing `orig_work_dir`
+    // MUST delete only the DB record and REFUSE to delete the shared directory files!
+    let dup_del_id = "NZBrush_nzo_dup_delete_guard_0001";
+    insert_dup_orphan_row(dup_del_id, 0, 0);
+    {
+        let eng = NzbEngine::new(cfg.clone()).unwrap();
+        let del_rep = eng.delete_job_detailed(dup_del_id, true).unwrap();
+        assert!(del_rep.record_removed, "duplicate DB row should be removed");
+        assert!(
+            !del_rep.files_deleted,
+            "shared working directory MUST NOT be deleted when original Failed job references it"
+        );
+        assert!(
+            del_rep.file_error.is_some(),
+            "refused shared deletion should report explicit file_error"
+        );
+        assert_eq!(
+            sha256_hex(&std::fs::read(orig_work_dir.join("vol01.bin")).unwrap()),
+            orig_vol01_sha,
+            "shared directory file bytes must remain untouched"
+        );
+        let segs0 = eng.get_file_segments(&orig_id, 0).unwrap();
+        assert_eq!(
+            segs0
+                .iter()
+                .filter(|s| s.state == SegmentState::Verified)
+                .count(),
+            orig_verified_count
+        );
+    }
+
+    // Scenario 2b: Duplicate with independent progress (`bytes_downloaded > 0`) MUST be preserved
+    // by `queue_repair()` for operator inspection, while zero-progress duplicate IS pruned cleanly.
+    let dup_zero_id = "NZBrush_nzo_dup_zero_progress_0002";
+    let dup_prog_id = "NZBrush_nzo_dup_with_progress_0003";
+    insert_dup_orphan_row(dup_zero_id, 0, 0);
+    insert_dup_orphan_row(dup_prog_id, 4096, 0);
+    {
+        let eng = NzbEngine::new(cfg.clone()).unwrap();
+        let rep = eng.queue_repair().unwrap();
+        assert_eq!(
+            rep.pruned_duplicate_orphans,
+            vec![dup_zero_id.to_string()],
+            "queue_repair must prune only the zero-progress duplicate orphan_recovery row"
+        );
+        assert!(rep.recovered_orphans.is_empty());
+        assert!(eng.get_job(dup_zero_id).unwrap().is_none());
+        assert!(
+            eng.get_job(dup_prog_id).unwrap().is_some(),
+            "orphan_recovery duplicate with independent progress must be preserved"
+        );
+        // Clean up the progressed test duplicate safely (record only, files remain protected)
+        let del_prog = eng.delete_job_detailed(dup_prog_id, true).unwrap();
+        assert!(del_prog.record_removed && !del_prog.files_deleted);
+        assert!(orig_work_dir.join("vol01.bin").exists());
+    }
+
+    // Scenario 2c + Scenario 3: Add a second independent job with the SAME display name in a
+    // distinct working directory, restore the missing article, and verify BOTH the retried
+    // original job (reusing its verified segment!) and the same-name sibling complete cleanly!
+    nntp_state.insert_articles(all_articles);
+    {
+        let eng = NzbEngine::new(cfg.clone()).unwrap();
+        let sibling = eng
+            .add_nzb_bytes(
+                "CONTROL.Resonant-RUNE.nzb",
+                nzb_xml.as_bytes(),
+                AddJobOptions {
+                    name: Some("CONTROL.Resonant-RUNE".into()),
+                    category: Some("games".into()),
+                    pp: Some(PostProcessLevel::Delete),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let sibling_id = sibling.nzo_ids[0].clone();
+        assert_ne!(sibling_id, orig_id);
+        let sib_rec = eng.get_job(&sibling_id).unwrap().unwrap();
+        assert_ne!(sib_rec.work_dir, orig_work_dir);
+
+        // Retry original failed job with the same ID and verify completion
+        assert!(eng.retry_job(&orig_id, None, None).unwrap());
+        eng.run_until_idle().await.unwrap();
+
+        let done_orig = eng.get_job(&orig_id).unwrap().unwrap();
+        assert_eq!(done_orig.status, JobStatus::Completed);
+        assert_eq!(done_orig.category, "games");
+        let done_sib = eng.get_job(&sibling_id).unwrap().unwrap();
+        assert_eq!(done_sib.status, JobStatus::Completed);
+    }
 
     nntp.shutdown();
 }

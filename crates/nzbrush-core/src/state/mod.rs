@@ -602,6 +602,8 @@ pub struct QueueRepairReport {
     pub finalized_published_ids: Vec<String>,
     pub recovered_orphans: Vec<String>,
     pub unrecoverable_orphans: Vec<PathBuf>,
+    #[serde(default)]
+    pub pruned_duplicate_orphans: Vec<String>,
 }
 
 #[cfg(test)]
