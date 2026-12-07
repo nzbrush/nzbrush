@@ -1254,14 +1254,17 @@ impl Par2VolumeFetcher for EnginePar2Fetcher {
         let cfg = self.cfg.clone();
         let files = self.store.get_job_files(&self.nzo_id)?;
         // Expose the transfer to the Queue for as long as recovery articles are in flight.
-        struct FetchActiveGuard<'a>(&'a Par2FetchProgress);
+        // The job leaves History meanwhile, so both edges move the History update marker.
+        struct FetchActiveGuard<'a>(&'a Par2FetchProgress, &'a StateStore);
         impl Drop for FetchActiveGuard<'_> {
             fn drop(&mut self) {
-                self.0.active.store(false, Ordering::Release);
+                if self.0.active.swap(false, Ordering::AcqRel) {
+                    let _ = self.1.bump_history_update();
+                }
             }
         }
         let progress = &*self.progress;
-        let _fetch_active = FetchActiveGuard(progress);
+        let _fetch_active = FetchActiveGuard(progress, &self.store);
         let mut missing_bytes = 0u64;
         for f in files.iter().filter(|f| !f.deleted && !f.is_par2_recovery) {
             for seg in self.store.get_file_segments(&self.nzo_id, f.file_index)? {
@@ -1270,9 +1273,11 @@ impl Par2VolumeFetcher for EnginePar2Fetcher {
                 }
             }
         }
-        progress
-            .missing_bytes
-            .store(missing_bytes, Ordering::Relaxed);
+        let failed_recovery = progress.failed_recovery_bytes.load(Ordering::Relaxed);
+        progress.missing_bytes.store(
+            missing_bytes.saturating_add(failed_recovery),
+            Ordering::Relaxed,
+        );
         progress.selected_bytes.store(0, Ordering::Relaxed);
         progress.done_bytes.store(0, Ordering::Relaxed);
         let all_remaining: Vec<JobFileRecord> = files
@@ -1431,7 +1436,9 @@ impl Par2VolumeFetcher for EnginePar2Fetcher {
                 progress
                     .selected_bytes
                     .fetch_add(batch_bytes, Ordering::Relaxed);
-                progress.active.store(true, Ordering::Release);
+                if !progress.active.swap(true, Ordering::AcqRel) {
+                    let _ = self.store.bump_history_update();
+                }
                 let total_items = work_items.len();
                 let chan_cap = total_items.clamp(32, 512);
                 let (work_tx, work_rx) = mpsc::channel::<DynamicWorkItem>(chan_cap);
@@ -1596,6 +1603,9 @@ impl Par2VolumeFetcher for EnginePar2Fetcher {
                     if decoded_frame.is_none() {
                         progress
                             .missing_bytes
+                            .fetch_add(meta.declared_bytes, Ordering::Relaxed);
+                        progress
+                            .failed_recovery_bytes
                             .fetch_add(meta.declared_bytes, Ordering::Relaxed);
                     }
 

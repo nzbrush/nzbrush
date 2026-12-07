@@ -955,6 +955,9 @@ struct Par2FetchProgress {
     selected_bytes: AtomicU64,
     done_bytes: AtomicU64,
     missing_bytes: AtomicU64,
+    /// Recovery articles that failed in earlier rounds of this post-processing run; they
+    /// are not recorded per segment, so a later round starts from this total.
+    failed_recovery_bytes: AtomicU64,
 }
 
 impl Par2FetchProgress {
