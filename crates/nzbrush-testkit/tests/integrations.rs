@@ -2,9 +2,12 @@ use axum::http::StatusCode;
 use nzbrush_core::schedule::local_timezone;
 use nzbrush_api::spawn_http_server;
 use nzbrush_core::config::{
-    CategoryConfig, Config, DupAction, IndexerConfig, InetExposure, NotificationChannel,
-    NotificationChannelKind, NotifyEvent, PostProcessLevel, Priority, ProxyConfig, RssFeedConfig,
+    Config, DupAction, IndexerConfig, InetExposure, PostProcessLevel, ProxyConfig, RssFeedConfig,
     RssFilterAction, RssFilterRule, ScheduleAction, ScheduleItem, ServerConfig, TlsVerifyLevel,
+};
+#[cfg(unix)]
+use nzbrush_core::config::{
+    CategoryConfig, NotificationChannel, NotificationChannelKind, NotifyEvent, Priority,
 };
 use nzbrush_core::migrate::import_legacy_ini;
 use nzbrush_engine::engine::{AddJobOptions, NzbEngine};
@@ -12,9 +15,11 @@ use nzbrush_testkit::fixtures::{build_three_part_fixture, sha256_hex, THREE_PART
 use nzbrush_testkit::mock_http::{MockHttpReply, MockHttpServer, MockHttpState};
 use nzbrush_testkit::mock_nntp::{generate_test_tls_certs, MockNntpServer, MockNntpState};
 use nzbrush_testkit::mock_proxy::{MockHttpProxy, MockProxyState, MockSocks5Proxy};
+#[cfg(unix)]
 use nzbrush_testkit::mock_smtp::{MockSmtpServer, MockSmtpState};
 use reqwest::multipart;
 use serde_json::Value;
+#[cfg(unix)]
 use std::collections::HashMap;
 use std::sync::Arc;
 use tempfile::tempdir;

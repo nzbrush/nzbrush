@@ -584,6 +584,7 @@ fn format_output(stdout: &str, stderr: &str, timed_out: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use nzbrush_core::state::{JobSource, JobStatus};
 
     #[cfg(unix)]

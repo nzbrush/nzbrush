@@ -11,6 +11,7 @@ use nzbrush_engine::engine::{AddJobOptions, NzbEngine};
 use nzbrush_testkit::fixtures::{
     build_nzb_for_files, sevenz_from_dir, sha256_hex, tar_entries, zip_entries,
 };
+#[cfg(unix)]
 use nzbrush_testkit::mock_http::{MockHttpReply, MockHttpServer, MockHttpState};
 use nzbrush_testkit::mock_nntp::{MockNntpServer, MockNntpState, ScriptedResponse};
 use std::sync::Arc;
@@ -798,6 +799,7 @@ async fn direct_unpack_progress_is_reported_while_downloading() {
     srv.shutdown();
 }
 
+#[cfg(unix)]
 fn write_exec_script(dir: &std::path::Path, name: &str, body: &str) {
     use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(dir).unwrap();
@@ -819,6 +821,7 @@ async fn wait_for(what: &str, mut cond: impl FnMut() -> bool) {
 /// `cancel_pp` on a running script kills it and ends the attempt as Failed with
 /// "Post-processing was aborted"; the published output stays and the row cannot be
 /// retried from the server (its working directory is gone).
+#[cfg(unix)]
 #[tokio::test]
 async fn cancel_pp_kills_a_running_script_and_keeps_published_files() {
     let dir = tempdir().unwrap();
@@ -1254,6 +1257,7 @@ async fn par2_fetch_is_projected_into_the_queue_as_fetching() {
 
 /// With `script_can_fail` off a failing script does not decide the result: the job
 /// completes and the script log keeps the exit code.
+#[cfg(unix)]
 #[tokio::test]
 async fn failing_script_without_script_can_fail_completes_and_keeps_exit_code() {
     let dir = tempdir().unwrap();
