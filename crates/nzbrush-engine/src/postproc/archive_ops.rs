@@ -1,10 +1,12 @@
 use super::fs_ops::{
-    collect_damaged_par2_paths, list_non_meta_files, sanitize_error_paths_for_config,
+    collect_damaged_par2_paths, is_par2_file_path, list_non_meta_files,
+    sanitize_error_paths_for_config,
 };
 use crate::scripts::PostProcScriptContext;
 use nzbrush_core::archive::{
-    detect_archive_format, extract_archive_set_with_options, is_first_rar_volume, ArchiveFormat,
-    ExtractOptions, ExtractOutcome, ExtractReport, PasswordCandidate,
+    detect_archive_format, extract_archive_set_with_options, is_first_rar_volume,
+    parse_rar_volume_name, ArchiveFormat, ExtractOptions, ExtractOutcome, ExtractReport,
+    PasswordCandidate, RarVolumeScheme,
 };
 use nzbrush_core::config::{Config, PostProcessLevel};
 use nzbrush_core::error::{NzbError, Result};
@@ -488,26 +490,44 @@ fn extract_rar_entrypoint_stem(path: &Path) -> Option<String> {
         .file_name()
         .map(|s| s.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
-    let without_rar = lower.strip_suffix(".rar")?;
-    if let Some(idx) = without_rar.rfind(".part") {
-        let num = &without_rar[idx + 5..];
-        if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) {
-            return Some(without_rar[..idx].to_string());
-        }
-    }
-    Some(without_rar.to_string())
+    parse_rar_volume_name(&lower).map(|v| v.stem.to_string())
 }
 
 pub(super) fn needs_pre_unpack_rar_recovery(files: &[PathBuf], entrypoints: &[PathBuf]) -> bool {
-    // 1. Any `.rar` file whose magic signature itself is corrupted (unrecognized by magic probe).
-    let has_corrupt_header_rar = files.iter().any(|p| {
+    // 1. Any `.rar` file whose magic signature itself is corrupted (unrecognized by magic probe),
+    //    or a legacy `.r00`..`.z99` volume with an unrecognized signature whose set still has a
+    //    recognizable RAR volume. The set check keeps PAR2 or unrelated data that obfuscated
+    //    posts name with the same suffixes from triggering recovery.
+    let mut legacy_rar_stems: HashSet<String> = HashSet::new();
+    let mut legacy_corrupt_stems: Vec<String> = Vec::new();
+    for p in files {
         let lower = p
             .file_name()
             .map(|s| s.to_string_lossy().to_ascii_lowercase())
             .unwrap_or_default();
-        lower.ends_with(".rar") && detect_archive_format(p).is_none()
-    });
-    if has_corrupt_header_rar {
+        let Some(vol) = parse_rar_volume_name(&lower) else {
+            if lower.ends_with(".rar") && detect_archive_format(p).is_none() {
+                return true;
+            }
+            continue;
+        };
+        let fmt = detect_archive_format(p);
+        if lower.ends_with(".rar") && fmt.is_none() {
+            return true;
+        }
+        if vol.scheme != RarVolumeScheme::Legacy {
+            continue;
+        }
+        if matches!(fmt, Some(ArchiveFormat::Rar4 | ArchiveFormat::Rar5)) {
+            legacy_rar_stems.insert(vol.stem.to_string());
+        } else if fmt.is_none() && vol.order > 0 && !is_par2_file_path(p) {
+            legacy_corrupt_stems.push(vol.stem.to_string());
+        }
+    }
+    if legacy_corrupt_stems
+        .iter()
+        .any(|stem| legacy_rar_stems.contains(stem))
+    {
         return true;
     }
 

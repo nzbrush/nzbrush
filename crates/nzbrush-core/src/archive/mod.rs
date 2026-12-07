@@ -12,8 +12,9 @@ pub use io_helpers::{
     ExtractOptions, ExtractOutcome, ExtractReport, PasswordCandidate,
 };
 pub use rar_extract::{
-    create_rar4_volumes, discover_rar_volumes, is_first_rar_volume, rar_volume_order,
-    read_rar_stored_entries, DirectUnpacker,
+    create_rar4_volumes, discover_rar_volumes, is_first_rar_volume, parse_rar_volume_name,
+    rar_volume_order, read_rar_stored_entries, sort_rar_volumes_within_sets, DirectUnpacker,
+    ParsedRarVolume, RarVolumeScheme,
 };
 
 use crate::error::{NzbError, Result};

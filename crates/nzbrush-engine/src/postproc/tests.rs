@@ -289,3 +289,48 @@ fn par2_detection_sniffs_split_volume_extensions_but_skips_named_media() {
     std::fs::write(&idx, b"x").unwrap();
     assert!(is_par2_file_path(&idx));
 }
+
+#[test]
+fn legacy_rar_rollover_candidates_entrypoints_and_pre_unpack_recovery() {
+    use super::archive_ops::{
+        collect_rar_candidates, find_archive_entrypoints, needs_pre_unpack_rar_recovery,
+    };
+    use nzbrush_core::archive::create_rar4_volumes;
+
+    let dir = tempfile::tempdir().unwrap();
+    let names: Vec<String> = ["rel.rar", "rel.r00", "rel.r99", "rel.s00", "rel.u81"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let vols =
+        create_rar4_volumes(&[("rel.bin", &[0x5Au8; 80][..])], dir.path(), &names, None).unwrap();
+
+    // Rolled-over names are RAR candidates by name, even with an unreadable signature.
+    let junk_t05 = dir.path().join("rel.t05");
+    std::fs::write(&junk_t05, [0u8; 64]).unwrap();
+    let candidates = collect_rar_candidates(&[vols[3].clone(), vols[4].clone(), junk_t05.clone()]);
+    assert_eq!(candidates.len(), 3);
+
+    // Only the `.rar` volume is an entrypoint.
+    assert_eq!(find_archive_entrypoints(&vols), vec![vols[0].clone()]);
+
+    // A healthy set needs no pre-unpack recovery.
+    let entrypoints = find_archive_entrypoints(&vols);
+    assert!(!needs_pre_unpack_rar_recovery(&vols, &entrypoints));
+
+    // A rolled-over volume whose signature is damaged triggers recovery.
+    let mut with_damaged = vols.clone();
+    with_damaged.push(junk_t05.clone());
+    assert!(needs_pre_unpack_rar_recovery(&with_damaged, &entrypoints));
+
+    // PAR2 data behind a rolled-over suffix, or junk without a recognizable set, does not.
+    let mut par2_like = b"PAR2\0PKT".to_vec();
+    par2_like.resize(128, 0);
+    std::fs::write(&junk_t05, &par2_like).unwrap();
+    assert!(!needs_pre_unpack_rar_recovery(&with_damaged, &entrypoints));
+    let orphan = dir.path().join("orphan.s01");
+    std::fs::write(&orphan, [0u8; 64]).unwrap();
+    let mut with_orphan = vols.clone();
+    with_orphan.push(orphan);
+    assert!(!needs_pre_unpack_rar_recovery(&with_orphan, &entrypoints));
+}

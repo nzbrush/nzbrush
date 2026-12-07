@@ -146,24 +146,46 @@ pub(super) fn discover_rar_volumes_cancellable(
         return Ok(vec![first_volume.to_path_buf()]);
     }
 
-    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    // The same volume can appear twice under one lowercased name: case variants on a
+    // case-sensitive filesystem (`x.r00` and `x.R00`) or a copy in a subdirectory. Feeding
+    // both would duplicate a volume, so keep one per (order, lowercased name), preferring
+    // the caller's first volume, then the first volume's directory, then the byte-wise
+    // smallest path for determinism.
+    let first_dir = first_volume.parent();
+    candidates.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| (a.2 != first_volume).cmp(&(b.2 != first_volume)))
+            .then_with(|| (a.2.parent() != first_dir).cmp(&(b.2.parent() != first_dir)))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    candidates.dedup_by(|later, kept| later.0 == kept.0 && later.1 == kept.1);
     Ok(candidates.into_iter().map(|(_, _, p)| p).collect())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RarVolumeScheme {
+/// RAR multi-volume naming scheme recognised from a file name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RarVolumeScheme {
+    /// `name.partNNN.rar`
     NewPart,
+    /// `name.rar`, `name.r00`..`name.r99`, `name.s00`, ... `name.z99`
     Legacy,
 }
 
+/// Set stem, naming scheme and volume order parsed from a RAR volume file name.
+///
+/// `order` is the `.partNNN` number for [`RarVolumeScheme::NewPart`]; for
+/// [`RarVolumeScheme::Legacy`] it is `0` for `.rar` and `1 + 100 * (letter - 'r') + NN`
+/// for `.rNN`..`.zNN`. `stem` keeps the original case.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ParsedRarVolume<'a> {
-    stem: &'a str,
-    scheme: RarVolumeScheme,
-    order: usize,
+pub struct ParsedRarVolume<'a> {
+    pub stem: &'a str,
+    pub scheme: RarVolumeScheme,
+    pub order: usize,
 }
 
-fn parse_rar_volume_name(name: &str) -> Option<ParsedRarVolume<'_>> {
+/// Parses a RAR volume file name into its set stem, naming scheme and volume order.
+pub fn parse_rar_volume_name(name: &str) -> Option<ParsedRarVolume<'_>> {
     let bytes = name.as_bytes();
     if bytes.len() > 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".rar") {
         let before_rar = &name[..bytes.len() - 4];
@@ -232,7 +254,15 @@ pub fn is_first_rar_volume(path: &Path) -> bool {
     if let Some(parsed) = parse_rar_volume_name(&fname) {
         return match parsed.scheme {
             RarVolumeScheme::NewPart => parsed.order == 1,
-            RarVolumeScheme::Legacy => parsed.order == 0,
+            RarVolumeScheme::Legacy if parsed.order == 0 => true,
+            // A set posted without `.rar` starts at `.r00`; only trust the archive's own
+            // first-volume marker so a regular `.r00` continuation is never an entrypoint.
+            RarVolumeScheme::Legacy if parsed.order == 1 => {
+                parse_rar_volume_headers_from_file(path, None).is_ok_and(|info| {
+                    info.is_first_volume || (!info.is_multivolume && !info.chunks.is_empty())
+                })
+            }
+            RarVolumeScheme::Legacy => false,
         };
     }
     if let Ok(info) = parse_rar_volume_headers_from_file(path, None) {
@@ -241,6 +271,47 @@ pub fn is_first_rar_volume(path: &Path) -> bool {
             || info.chunks.first().map(|c| !c.split_before).unwrap_or(false);
     }
     false
+}
+
+/// Reorders recognised RAR volumes so each set appears in volume order.
+///
+/// Members of a set (same naming scheme and case-insensitive stem) are permuted only among
+/// the positions the set already occupies; every other item, including items for which
+/// `name_of` returns `None`, keeps its position. Used to feed DirectUnpack in volume order
+/// when the NZB lists `.r00`..`.r99` before `.rar`, or `.s00` before `.r99`.
+pub fn sort_rar_volumes_within_sets<T>(items: &mut Vec<T>, name_of: impl Fn(&T) -> Option<&str>) {
+    let mut sets: std::collections::HashMap<(RarVolumeScheme, String), Vec<(usize, usize)>> =
+        std::collections::HashMap::new();
+    for (idx, item) in items.iter().enumerate() {
+        if let Some(v) = name_of(item).and_then(parse_rar_volume_name) {
+            sets.entry((v.scheme, v.stem.to_ascii_lowercase()))
+                .or_default()
+                .push((idx, v.order));
+        }
+    }
+    let mut perm: Vec<usize> = (0..items.len()).collect();
+    let mut changed = false;
+    for members in sets.into_values() {
+        if members.len() < 2 {
+            continue;
+        }
+        let mut by_order = members.clone();
+        by_order.sort_by_key(|&(idx, order)| (order, idx));
+        for (&(slot, _), &(src, _)) in members.iter().zip(by_order.iter()) {
+            if slot != src {
+                perm[slot] = src;
+                changed = true;
+            }
+        }
+    }
+    if !changed {
+        return;
+    }
+    let mut old: Vec<Option<T>> = std::mem::take(items).into_iter().map(Some).collect();
+    items.extend(
+        perm.into_iter()
+            .map(|src| old[src].take().expect("permutation")),
+    );
 }
 
 struct StreamableRarFile {

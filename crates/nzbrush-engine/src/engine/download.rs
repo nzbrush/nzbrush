@@ -83,6 +83,11 @@ impl NzbEngine {
             ));
         }
         ordered_files.sort_by_key(|f| (!f.is_par2, f.file_index));
+        // NZBs often list volumes alphabetically (`.r00`..`.r99`, `.rar`, `.s00`, ...). Download
+        // and DirectUnpack feed in this order, so keep each named RAR set in volume order.
+        nzbrush_core::archive::sort_rar_volumes_within_sets(&mut ordered_files, |f| {
+            (!f.is_par2).then_some(f.filename.as_str())
+        });
 
         let (mut streaming_par2, from_in_memory_cache) =
             match self.clean_par2_cache.lock().remove(&job.nzo_id) {

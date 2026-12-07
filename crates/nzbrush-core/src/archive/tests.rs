@@ -1435,7 +1435,10 @@ fn test_rar_legacy_volume_rollover_383_volumes_and_edge_cases() {
     {
         ExtractOutcome::Success(rep) => {
             assert_eq!(rep.format, ArchiveFormat::Rar4);
-            assert_eq!(rep.extracted_files, vec![out_legacy.join("rune-control.resonant.iso")]);
+            assert_eq!(
+                rep.extracted_files,
+                vec![out_legacy.join("rune-control.resonant.iso")]
+            );
             std::fs::read(&rep.extracted_files[0]).unwrap()
         }
         other => panic!("expected Success for 383 legacy RAR volumes, got {other:?}"),
@@ -1459,21 +1462,14 @@ fn test_rar_legacy_volume_rollover_383_volumes_and_edge_cases() {
     assert_eq!(discovered_parts, part_vols);
 
     let out_part = dir.path().join("out_part");
-    let part_extracted = match extract_archive_set(
-        &part_vols[0],
-        &part_vols,
-        &out_part,
-        false,
-        &[],
-    )
-    .unwrap()
-    {
-        ExtractOutcome::Success(rep) => {
-            assert_eq!(rep.format, ArchiveFormat::Rar4);
-            std::fs::read(&rep.extracted_files[0]).unwrap()
-        }
-        other => panic!("expected Success for 383 .partNNN.rar volumes, got {other:?}"),
-    };
+    let part_extracted =
+        match extract_archive_set(&part_vols[0], &part_vols, &out_part, false, &[]).unwrap() {
+            ExtractOutcome::Success(rep) => {
+                assert_eq!(rep.format, ArchiveFormat::Rar4);
+                std::fs::read(&rep.extracted_files[0]).unwrap()
+            }
+            other => panic!("expected Success for 383 .partNNN.rar volumes, got {other:?}"),
+        };
     assert_eq!(part_extracted, legacy_extracted);
 
     // 3. Shuffled input order + adjacent archive in the same directory + same-stem `.part001.rar`
@@ -1533,10 +1529,7 @@ fn test_rar_legacy_volume_rollover_383_volumes_and_edge_cases() {
         (301, ".U00"),
         (382, ".U81"),
     ] {
-        let fname = discovered_mixed[idx]
-            .file_name()
-            .unwrap()
-            .to_string_lossy();
+        let fname = discovered_mixed[idx].file_name().unwrap().to_string_lossy();
         assert!(
             fname.ends_with(suffix),
             "volume index {idx} expected suffix {suffix}, got {fname}"
@@ -1544,15 +1537,7 @@ fn test_rar_legacy_volume_rollover_383_volumes_and_edge_cases() {
     }
 
     let out_mixed = dir.path().join("out_mixed");
-    match extract_archive_set(
-        &expected_mixed[0],
-        &shuffled_all,
-        &out_mixed,
-        false,
-        &[],
-    )
-    .unwrap()
-    {
+    match extract_archive_set(&expected_mixed[0], &shuffled_all, &out_mixed, false, &[]).unwrap() {
         ExtractOutcome::Success(rep) => {
             assert_eq!(std::fs::read(&rep.extracted_files[0]).unwrap(), payload);
         }
@@ -1568,14 +1553,7 @@ fn test_rar_legacy_volume_rollover_383_volumes_and_edge_cases() {
         .collect();
     assert_eq!(without_s00.len(), VOLUME_COUNT - 1);
     let out_missing_mid = dir.path().join("out_missing_s00");
-    match extract_archive_set(
-        &legacy_vols[0],
-        &without_s00,
-        &out_missing_mid,
-        false,
-        &[],
-    )
-    .unwrap()
+    match extract_archive_set(&legacy_vols[0], &without_s00, &out_missing_mid, false, &[]).unwrap()
     {
         ExtractOutcome::Corrupt(_) => {}
         other => panic!("missing middle volume .s00 must report Corrupt, got {other:?}"),
@@ -1592,14 +1570,7 @@ fn test_rar_legacy_volume_rollover_383_volumes_and_edge_cases() {
         .collect();
     assert_eq!(without_u81.len(), VOLUME_COUNT - 1);
     let out_missing_tail = dir.path().join("out_missing_u81");
-    match extract_archive_set(
-        &legacy_vols[0],
-        &without_u81,
-        &out_missing_tail,
-        false,
-        &[],
-    )
-    .unwrap()
+    match extract_archive_set(&legacy_vols[0], &without_u81, &out_missing_tail, false, &[]).unwrap()
     {
         ExtractOutcome::Corrupt(msg) => {
             assert!(
@@ -1613,4 +1584,137 @@ fn test_rar_legacy_volume_rollover_383_volumes_and_edge_cases() {
         !out_missing_tail.join("rune-control.resonant.iso").exists(),
         "missing trailing volume must not leave a partial ISO published"
     );
+}
+
+#[test]
+fn test_rar_legacy_set_starting_at_r00_is_detected_by_first_volume_flag() {
+    let dir = tempdir().unwrap();
+    let payload: Vec<u8> = (0..48u32).map(|i| (i * 7 + 3) as u8).collect();
+
+    // A legacy set posted without `.rar` starts at `.r00`; its main header carries the
+    // first-volume flag, so it must still be an entrypoint and extract completely.
+    let set_dir = dir.path().join("r00_first");
+    std::fs::create_dir_all(&set_dir).unwrap();
+    let vols = create_rar4_volumes(
+        &[("data.bin", &payload)],
+        &set_dir,
+        &["noext.r00".into(), "noext.r01".into(), "noext.r02".into()],
+        None,
+    )
+    .unwrap();
+    assert!(is_first_rar_volume(&vols[0]));
+    assert!(!is_first_rar_volume(&vols[1]));
+    assert!(!is_first_rar_volume(&vols[2]));
+    let shuffled = vec![vols[2].clone(), vols[0].clone(), vols[1].clone()];
+    assert_eq!(discover_rar_volumes(&vols[0], &shuffled).unwrap(), vols);
+    let out = dir.path().join("out_r00_first");
+    match extract_archive_set(&vols[0], &shuffled, &out, false, &[]).unwrap() {
+        ExtractOutcome::Success(rep) => {
+            assert_eq!(std::fs::read(&rep.extracted_files[0]).unwrap(), payload);
+        }
+        other => panic!("expected Success for a .r00-first legacy set, got {other:?}"),
+    }
+
+    // A standalone (non-multivolume) archive named `.r00` is its own entrypoint.
+    let solo_dir = dir.path().join("solo");
+    std::fs::create_dir_all(&solo_dir).unwrap();
+    let solo = create_rar4_volumes(
+        &[("solo.bin", b"solo")],
+        &solo_dir,
+        &["solo.r00".into()],
+        None,
+    )
+    .unwrap();
+    assert!(is_first_rar_volume(&solo[0]));
+
+    // A regular `.r00` continuation of a `.rar` set lacks the flag even when it starts a new
+    // file, so it is never reported as a second entrypoint.
+    let cont_dir = dir.path().join("continuation");
+    std::fs::create_dir_all(&cont_dir).unwrap();
+    let cont = create_rar4_volumes(
+        &[("a.bin", &[0x11u8; 16][..]), ("b.bin", &[0x22u8; 16][..])],
+        &cont_dir,
+        &["multi.rar".into(), "multi.r00".into()],
+        None,
+    )
+    .unwrap();
+    assert!(is_first_rar_volume(&cont[0]));
+    assert!(!is_first_rar_volume(&cont[1]));
+}
+
+#[test]
+fn test_rar_discovery_drops_case_variant_and_subdirectory_duplicates() {
+    let dir = tempdir().unwrap();
+    let payload: Vec<u8> = (0..48u32).map(|i| (i * 13 + 5) as u8).collect();
+    let vols = create_rar4_volumes(
+        &[("dup.bin", &payload)],
+        dir.path(),
+        &["dup.rar".into(), "dup.r00".into(), "dup.r01".into()],
+        None,
+    )
+    .unwrap();
+    // A case-variant copy of `.r00` in a subdirectory shares the lowercased name and order.
+    let sub = dir.path().join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let dup_r00 = sub.join("dup.R00");
+    std::fs::copy(&vols[1], &dup_r00).unwrap();
+
+    let all = vec![
+        dup_r00.clone(),
+        vols[2].clone(),
+        vols[1].clone(),
+        vols[0].clone(),
+    ];
+    let discovered = discover_rar_volumes(&vols[0], &all).unwrap();
+    assert_eq!(
+        discovered, vols,
+        "the first volume's directory wins a duplicate slot"
+    );
+
+    let out = dir.path().join("out_dup");
+    match extract_archive_set(&vols[0], &all, &out, false, &[]).unwrap() {
+        ExtractOutcome::Success(rep) => {
+            assert_eq!(std::fs::read(&rep.extracted_files[0]).unwrap(), payload);
+        }
+        other => panic!("expected Success with a duplicated volume present, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_sort_rar_volumes_within_sets_reorders_only_set_slots() {
+    let mut items: Vec<(&str, bool)> = vec![
+        ("show.par2", true),
+        ("show.r00", false),
+        ("notes.nfo", false),
+        ("show.r99", false),
+        ("show.rar", false),
+        ("pack.part02.rar", false),
+        ("SHOW.S00", false),
+        ("pack.part01.rar", false),
+        ("show.part01.rar", false),
+        ("hidden.r01", true),
+        ("hidden.r00", false),
+    ];
+    sort_rar_volumes_within_sets(&mut items, |(name, skip)| (!*skip).then_some(*name));
+    let names: Vec<&str> = items.iter().map(|(n, _)| *n).collect();
+    assert_eq!(
+        names,
+        vec![
+            "show.par2",
+            "show.rar",
+            "notes.nfo",
+            "show.r00",
+            "show.r99",
+            "pack.part01.rar",
+            "SHOW.S00",
+            "pack.part02.rar",
+            "show.part01.rar",
+            "hidden.r01",
+            "hidden.r00",
+        ]
+    );
+
+    let mut already: Vec<&str> = vec!["a.rar", "a.r00", "a.r01", "b.bin"];
+    sort_rar_volumes_within_sets(&mut already, |n| Some(*n));
+    assert_eq!(already, vec!["a.rar", "a.r00", "a.r01", "b.bin"]);
 }
