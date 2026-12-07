@@ -1027,3 +1027,174 @@ fn test_large_slice_chunked_multilane_and_parallel_phase1_verify() {
     assert!(rrep.verified_after_repair);
     assert_eq!(std::fs::read(&file_path).unwrap(), data);
 }
+
+#[test]
+fn test_try_bind_by_prefix_unambiguous_and_ambiguous_guard() {
+    let dir = tempdir().unwrap();
+    let slice_size = 16_384u64;
+
+    // Two distinct files with distinct first-16 KiB prefixes
+    let f1 = dir.path().join("vol01.bin");
+    let f2 = dir.path().join("vol02.bin");
+    let d1: Vec<u8> = (0..40_000).map(|i| ((i * 17 + 3) & 0xFF) as u8).collect();
+    let d2: Vec<u8> = (0..52_000).map(|i| ((i * 29 + 7) & 0xFF) as u8).collect();
+    std::fs::write(&f1, &d1).unwrap();
+    std::fs::write(&f2, &d2).unwrap();
+
+    let par2_paths = create_par2_set(&[f1, f2], dir.path(), "bind_test", slice_size, &[]).unwrap();
+    let sets = load_par2_files(&par2_paths).unwrap();
+    let set = sets.values().next().unwrap();
+
+    let mut sv = StreamingPar2Verifier::default();
+    sv.register_set(set);
+
+    // Obfuscated filename binds unambiguously via first 16 KiB MD5
+    assert!(sv.file_spec("obf_alpha.dat").is_none());
+    let spec1 = sv
+        .try_bind_by_prefix("obf_alpha.dat", &d1[..16_384], None)
+        .expect("unique hash_16k must bind");
+    assert_eq!(spec1.length, 40_000);
+    assert_eq!(sv.file_spec("obf_alpha.dat").unwrap().length, 40_000);
+
+    // Snapshot roundtrip preserves alias even when `restore_snapshot` runs before `register_set`
+    let frags = compute_par2_range_crc_fragments(
+        &spec1,
+        0,
+        &d1,
+        spec1.length,
+        Some(crc32fast::hash(&d1)),
+    );
+    sv.record_slice_crc_fragments("obf_alpha.dat", &frags);
+    assert_eq!(sv.streaming_verified_slices, 3);
+
+    let snap = sv.export_snapshot(false);
+    let mut sv_restored = StreamingPar2Verifier::default();
+    sv_restored.restore_snapshot(&snap);
+    sv_restored.register_set(set);
+    assert_eq!(
+        sv_restored.file_spec("obf_alpha.dat").unwrap().length,
+        40_000
+    );
+    assert_eq!(sv_restored.streaming_verified_slices, 3);
+
+    // Ambiguity guard: two distinct volumes sharing identical first 16 KiB (different total sizes)
+    // must NOT bind by `hash_16k`, and two sets declaring the same canonical filename with distinct
+    // `file_id`s must NOT bind by filename alone!
+    let dir_amb = tempdir().unwrap();
+    let shared_16k: Vec<u8> = (0..16_384).map(|i| ((i * 53 + 9) & 0xFF) as u8).collect();
+    let mut a_bytes = shared_16k.clone();
+    a_bytes.extend((0..16_384).map(|i| (i & 0xFF) as u8)); // 32,768 B
+    let mut b_bytes = shared_16k.clone();
+    b_bytes.extend((0..32_768).map(|i| ((i ^ 0xAA) & 0xFF) as u8)); // 49,152 B
+
+    let fa = dir_amb.path().join("dup_prefix_a.bin");
+    let fb = dir_amb.path().join("dup_prefix_b.bin");
+    std::fs::write(&fa, &a_bytes).unwrap();
+    std::fs::write(&fb, &b_bytes).unwrap();
+
+    let par2_amb =
+        create_par2_set(&[fa, fb], dir_amb.path(), "amb_prefix", slice_size, &[]).unwrap();
+    let sets_amb = load_par2_files(&par2_amb).unwrap();
+    let mut sv_amb = StreamingPar2Verifier::default();
+    for s in sets_amb.values() {
+        sv_amb.register_set(s);
+    }
+    assert!(
+        sv_amb
+            .try_bind_by_prefix("mystery_vol.bin", &shared_16k, None)
+            .is_none(),
+        "ambiguous hash_16k shared by two volumes must stay undetermined"
+    );
+
+    // Duplicate canonical filename across two sets
+    let dir_s1 = tempdir().unwrap();
+    let dir_s2 = tempdir().unwrap();
+    let same1 = dir_s1.path().join("same.bin");
+    let same2 = dir_s2.path().join("same.bin");
+    std::fs::write(&same1, &d1).unwrap();
+    std::fs::write(&same2, &d2).unwrap();
+    let p_s1 = create_par2_set(&[same1], dir_s1.path(), "s1", slice_size, &[]).unwrap();
+    let p_s2 = create_par2_set(&[same2], dir_s2.path(), "s2", slice_size, &[]).unwrap();
+    let mut sv_dup_name = StreamingPar2Verifier::default();
+    for s in load_par2_files(&p_s1).unwrap().values() {
+        sv_dup_name.register_set(s);
+    }
+    for s in load_par2_files(&p_s2).unwrap().values() {
+        sv_dup_name.register_set(s);
+    }
+    assert!(
+        sv_dup_name.file_spec("same.bin").is_none(),
+        "colliding canonical filename across two distinct PAR2 sets must be treated as ambiguous"
+    );
+}
+
+#[test]
+fn test_par2_metadata_only_loader_generation_and_no_basename_collision() {
+    let dir = tempdir().unwrap();
+    let slice_size = 16_384u64;
+    let f1 = dir.path().join("vol1.bin");
+    let d1: Vec<u8> = (0..40_000).map(|i| ((i * 19 + 5) & 0xFF) as u8).collect();
+    std::fs::write(&f1, &d1).unwrap();
+
+    let par2_paths = create_par2_set(
+        std::slice::from_ref(&f1),
+        dir.path(),
+        "meta_only",
+        slice_size,
+        &[(0, 4)],
+    )
+    .unwrap();
+    let rec_vol = par2_paths
+        .iter()
+        .find(|p| p.to_string_lossy().contains("vol00+04"))
+        .unwrap()
+        .clone();
+
+    // Flip a byte inside the first `RecvSlic` recovery block body (`b"PAR 2.0\0RecvSlic"` + 24).
+    // `load_par2_metadata_files` skips `RecvSlic` bodies via `seek` without hashing recovery data,
+    // whereas full `load_par2_files` validates `RecvSlic` packet MD5s and drops corrupted slices.
+    let mut raw_vol = std::fs::read(&rec_vol).unwrap();
+    let recv_type_pos = raw_vol
+        .windows(16)
+        .position(|w| w == b"PAR 2.0\0RecvSlic")
+        .expect("RecvSlic packet header");
+    raw_vol[recv_type_pos + 24] ^= 0x55;
+    std::fs::write(&rec_vol, &raw_vol).unwrap();
+
+    let meta_sets = load_par2_metadata_files(std::slice::from_ref(&rec_vol)).unwrap();
+    let meta_set = meta_sets.values().next().unwrap();
+    assert_eq!(meta_set.files.len(), 1);
+    assert_eq!(meta_set.recovery_slice_count(), 0);
+
+    let full_sets = load_par2_files(std::slice::from_ref(&rec_vol)).unwrap();
+    let full_set = full_sets.values().next().unwrap();
+    assert!(
+        full_set.recovery_slice_count() < 4,
+        "corrupted RecvSlic packet must be rejected by full recovery loader"
+    );
+
+    // Generation counter increments only when new file descriptors are registered, and subdir
+    // basename collisions do not match without `hash_16k` confirmation.
+    let mut sv = StreamingPar2Verifier::default();
+    assert_eq!(sv.registration_generation(), 0);
+    sv.register_set(meta_set);
+    let gen1 = sv.registration_generation();
+    assert_eq!(gen1, 1);
+    sv.register_set(meta_set);
+    assert_eq!(
+        sv.registration_generation(),
+        gen1,
+        "re-registering identical PAR2 set must not bump generation"
+    );
+
+    assert!(
+        sv.file_spec("nested/vol1.bin").is_none(),
+        "non-exact path sharing only basename must not auto-match before hash_16k confirmation"
+    );
+    let digest = StreamingPar2Verifier::compute_prefix_16k_md5(&d1[..16_384]).unwrap();
+    let bound = sv
+        .try_bind_by_digest_16k("nested/vol1.bin", digest)
+        .expect("cryptographic hash_16k digest must bind alias");
+    assert_eq!(bound.length, 40_000);
+    assert_eq!(sv.file_spec("nested/vol1.bin").unwrap().length, 40_000);
+}

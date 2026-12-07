@@ -66,13 +66,24 @@ pub fn decode_yenc(raw: &[u8]) -> Result<YencFrame> {
                 "Invalid =ypart range begin={begin_1based} end={end_1based}"
             )));
         }
-        if end_1based > total_size {
+        let Some(plen) = (end_1based - begin_1based).checked_add(1) else {
             return Err(NzbError::Integrity(format!(
-                "=ypart end ({end_1based}) exceeds =ybegin size ({total_size})"
+                "=ypart range length overflow begin={begin_1based} end={end_1based}"
+            )));
+        };
+        let zero_based_off = begin_1based - 1;
+        if usize::try_from(plen).is_err() || zero_based_off.checked_add(plen).is_none() {
+            return Err(NzbError::Integrity(format!(
+                "=ypart range exceeds addressable bounds begin={begin_1based} end={end_1based}"
             )));
         }
-        offset = begin_1based - 1;
-        ypart_len = Some(end_1based - begin_1based + 1);
+        if end_1based > total_size {
+            warnings.push(format!(
+                "=ypart end ({end_1based}) exceeds =ybegin size hint ({total_size})"
+            ));
+        }
+        offset = zero_based_off;
+        ypart_len = Some(plen);
     }
 
     if pos > raw.len() {
@@ -1280,5 +1291,59 @@ mod tests {
             assert_eq!(swar_end.map(|s| s.to_vec()), ref_end);
             assert_eq!(swar_crc, expected_crc);
         }
+    }
+
+    #[test]
+    fn test_multipart_ypart_exceeds_ybegin_size_retains_hint_and_checks_bounds() {
+        // Multipart segment whose `=ypart end` exceeds bogus `=ybegin size` must decode by `=ypart`
+        // while preserving `total_size` as a whole-file size hint and recording a warning.
+        let payload: Vec<u8> = (0..1024).map(|i| ((i * 37 + 13) & 0xFF) as u8).collect();
+        let enc = encode_yenc(
+            &payload,
+            "obf_seg2.bin",
+            128,
+            Some((2, 99, 768_001, 769_024, 500_000, None)),
+        );
+        let frame = decode_yenc(&enc).unwrap();
+        assert_eq!(frame.part, Some(2));
+        assert_eq!(frame.offset, 768_000);
+        assert_eq!(frame.expected_len, 1024);
+        assert_eq!(frame.total_size, 500_000);
+        assert_eq!(frame.data, payload);
+        assert_eq!(frame.actual_crc32, crc32fast::hash(&payload));
+        assert!(
+            frame.warnings.iter().any(|w| w.contains("exceeds =ybegin size hint")),
+            "expected size-hint mismatch warning, got {:?}",
+            frame.warnings
+        );
+
+        // Overflowing `=ypart` range (`begin=1 end=u64::MAX`) must fail cleanly without panic.
+        let overflow_raw = format!(
+            "=ybegin part=1 total=2 line=128 size=100 name=ovf.bin\r\n=ypart begin=1 end={}\r\nabcd\r\n=yend size=4 part=1 pcrc32=00000000\r\n",
+            u64::MAX
+        );
+        assert!(decode_yenc(overflow_raw.as_bytes()).is_err());
+
+        // Decoded byte count disagreeing with `=ypart` length must fail even if `=yend size` matches decoded bytes.
+        let crc4 = crc32fast::hash(b"ABCD");
+        let mut mismatch_raw =
+            b"=ybegin part=1 total=2 line=128 size=100 name=badlen.bin\r\n=ypart begin=1 end=10\r\n"
+                .to_vec();
+        encode_yenc_body(b"ABCD", 128, &mut mismatch_raw);
+        mismatch_raw.extend_from_slice(
+            format!("=yend size=4 part=1 pcrc32={crc4:08x}\r\n").as_bytes(),
+        );
+        let err = decode_yenc(&mismatch_raw).unwrap_err();
+        assert!(err.to_string().contains("=ypart range length"), "got {err}");
+
+        // Single-part articles must continue rejecting `decoded_len != =ybegin size`.
+        let mut single_bad = b"=ybegin line=128 size=100 name=single.bin\r\n".to_vec();
+        encode_yenc_body(b"ABCD", 128, &mut single_bad);
+        single_bad.extend_from_slice(format!("=yend size=4 crc32={crc4:08x}\r\n").as_bytes());
+        let err_single = decode_yenc(&single_bad).unwrap_err();
+        assert!(
+            err_single.to_string().contains("Single-part yEnc decoded length"),
+            "got {err_single}"
+        );
     }
 }

@@ -497,6 +497,79 @@ pub(super) fn unique_file_path(base: &Path) -> PathBuf {
     base.to_path_buf()
 }
 
+fn has_known_non_par2_extension(lower_name: &str) -> bool {
+    let Some((_, ext)) = lower_name.rsplit_once('.') else {
+        return false;
+    };
+    if matches!(
+        ext,
+        "rar"
+            | "zip"
+            | "7z"
+            | "rev"
+            | "sfv"
+            | "nfo"
+            | "nzb"
+            | "mkv"
+            | "mp4"
+            | "avi"
+            | "ts"
+            | "m2ts"
+            | "iso"
+            | "img"
+            | "mp3"
+            | "flac"
+            | "wav"
+            | "jpg"
+            | "jpeg"
+            | "png"
+            | "gif"
+            | "webp"
+            | "srt"
+            | "ass"
+            | "sub"
+            | "idx"
+            | "txt"
+            | "xml"
+            | "json"
+            | "exe"
+            | "dll"
+            | "tar"
+            | "gz"
+            | "bz2"
+            | "xz"
+    ) {
+        return true;
+    }
+    let bytes = ext.as_bytes();
+    // `.r00`..`.r99`, `.s00`..`.s99`, `.t00`..`.t99`, or numeric `.001`..`.999` split volumes
+    bytes.len() == 3
+        && (matches!(bytes[0], b'r' | b's' | b't') || bytes[0].is_ascii_digit())
+        && bytes[1].is_ascii_digit()
+        && bytes[2].is_ascii_digit()
+}
+
+pub(crate) fn is_par2_file_path(path: &Path) -> bool {
+    let lower = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if lower.ends_with(".par2") {
+        return true;
+    }
+    if has_known_non_par2_extension(&lower) {
+        return false;
+    }
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    if f.metadata().map(|m| m.len() < 64).unwrap_or(true) {
+        return false;
+    }
+    let mut magic = [0u8; 8];
+    std::io::Read::read_exact(&mut f, &mut magic).is_ok() && &magic == b"PAR2\0PKT"
+}
+
 pub(super) fn find_par2_files(dir: &Path) -> Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     if !dir.exists() {
@@ -504,14 +577,8 @@ pub(super) fn find_par2_files(dir: &Path) -> Result<Vec<PathBuf>> {
     }
     for entry in std::fs::read_dir(dir)? {
         let p = entry?.path();
-        if p.is_file() {
-            let lower = p
-                .file_name()
-                .map(|s| s.to_string_lossy().to_ascii_lowercase())
-                .unwrap_or_default();
-            if lower.ends_with(".par2") {
-                out.push(p);
-            }
+        if p.is_file() && is_par2_file_path(&p) {
+            out.push(p);
         }
     }
     out.sort();

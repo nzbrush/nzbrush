@@ -511,6 +511,7 @@ fn is_known_metadata_packet_type(pkt_type: &[u8; 16]) -> bool {
 fn load_par2_file_streaming(
     path: &Path,
     sets: &mut HashMap<[u8; 16], Par2Set>,
+    verify_recovery_slices: bool,
 ) -> std::io::Result<()> {
     const SCAN_BUF_LEN: usize = 64 * 1024;
     const MAX_DIRECT_META_PKT: u64 = 16 * 1024 * 1024;
@@ -553,12 +554,14 @@ fn load_par2_file_streaming(
         let pkt_type: [u8; 16] = hdr[48..64].try_into().unwrap();
 
         if &pkt_type == TYPE_RECV_SLIC && pkt_len >= 68 {
-            let exponent = u32::from_le_bytes(hdr[64..68].try_into().unwrap());
-            let already_have = sets
-                .get(&set_id)
-                .is_some_and(|s| s.recovery_slices.contains_key(&exponent));
-            if !already_have {
-                recv_candidates.push((pos, pkt_len, set_id, exponent, expected_hash));
+            if verify_recovery_slices {
+                let exponent = u32::from_le_bytes(hdr[64..68].try_into().unwrap());
+                let already_have = sets
+                    .get(&set_id)
+                    .is_some_and(|s| s.recovery_slices.contains_key(&exponent));
+                if !already_have {
+                    recv_candidates.push((pos, pkt_len, set_id, exponent, expected_hash));
+                }
             }
             pos = pos.saturating_add(pkt_len);
             continue;
@@ -590,6 +593,10 @@ fn load_par2_file_streaming(
                 .or_insert_with(|| Par2Set::new_empty(set_id));
             pos = pos.saturating_add(pkt_len);
         }
+    }
+
+    if !verify_recovery_slices {
+        return Ok(());
     }
 
     let (verified, failed) = verify_recovery_candidates_in_file(path, &mut file, &recv_candidates);
@@ -676,7 +683,18 @@ fn load_par2_file_streaming(
 pub fn load_par2_files(paths: &[PathBuf]) -> Result<HashMap<[u8; 16], Par2Set>> {
     let mut sets = HashMap::new();
     for p in paths {
-        let _ = load_par2_file_streaming(p, &mut sets);
+        let _ = load_par2_file_streaming(p, &mut sets, true);
+    }
+    Ok(sets)
+}
+
+/// Scan `.par2` files for metadata packets (`Main`, `FileDesc`, `IFSC`, `Creator`) while skipping
+/// `RecvSlic` payload verification via `seek`. Ideal for download-phase `StreamingPar2Verifier`
+/// registration where recovery slice payloads are not needed.
+pub fn load_par2_metadata_files(paths: &[PathBuf]) -> Result<HashMap<[u8; 16], Par2Set>> {
+    let mut sets = HashMap::new();
+    for p in paths {
+        let _ = load_par2_file_streaming(p, &mut sets, false);
     }
     Ok(sets)
 }

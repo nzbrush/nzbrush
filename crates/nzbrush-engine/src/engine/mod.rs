@@ -46,7 +46,7 @@ use nzbrush_core::nzb::{
     parse_nzb, strip_braced_password,
 };
 use nzbrush_core::par2::{
-    compute_par2_range_crc_fragments, count_recovery_slices_for_set, load_par2_files,
+    compute_par2_range_crc_fragments, count_recovery_slices_for_set, load_par2_metadata_files,
     verify_par2_range_fast, Par2FileSpec, Par2SliceCrcFragment, StreamingPar2Snapshot,
     StreamingPar2Verifier,
 };

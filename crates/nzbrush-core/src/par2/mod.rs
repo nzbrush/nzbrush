@@ -12,9 +12,9 @@ mod tests_streaming;
 
 pub(crate) use gf16::gf_mul_add_slice;
 pub use packets::{
-    count_recovery_slices_for_set, load_par2_files, load_recovery_slices_from_files,
-    parse_par2_bytes, Par2FileDesc, Par2RecoverySlice, Par2RecoverySliceData, Par2Set,
-    Par2SliceChecksum,
+    count_recovery_slices_for_set, load_par2_files, load_par2_metadata_files,
+    load_recovery_slices_from_files, parse_par2_bytes, Par2FileDesc, Par2RecoverySlice,
+    Par2RecoverySliceData, Par2Set, Par2SliceChecksum,
 };
 pub use repair::{
     create_par2_set, repair_par2_set, repair_par2_set_cancellable, repair_par2_set_with_limits,

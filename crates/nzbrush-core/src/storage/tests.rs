@@ -1,0 +1,521 @@
+use super::*;
+use tempfile::tempdir;
+
+#[test]
+fn test_range_set_out_of_order_and_duplicates() {
+    let mut rs = RangeSet::new();
+    assert_eq!(rs.insert(700, 1500), 800);
+    assert_eq!(rs.insert(1500, 2048), 548);
+    assert!(!rs.is_complete(2048));
+    assert_eq!(
+        rs.missing_ranges(2048),
+        vec![ByteRange { start: 0, end: 700 }]
+    );
+    // Duplicate insert is idempotent
+    assert_eq!(rs.insert(700, 1500), 0);
+    assert_eq!(rs.insert(0, 700), 700);
+    assert!(rs.is_complete(2048));
+    assert!(rs.missing_ranges(2048).is_empty());
+}
+
+#[test]
+fn test_direct_write_and_crash_reconcile() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("payload.bin");
+    let metrics = Arc::new(StorageMetrics::default());
+
+    let mut payload = Vec::with_capacity(2048);
+    for _ in 0..8 {
+        payload.extend(0u8..=255u8);
+    }
+
+    // Write part 3 and part 2 first (out of order)
+    let mut asm = FileAssembler::new(path.clone(), true, 1024, metrics.clone());
+    let p2 = payload[700..1500].to_vec();
+    let p3 = payload[1500..2048].to_vec();
+    assert!(asm
+        .write_segment(
+            3,
+            1500,
+            p3.clone(),
+            crc32fast::hash(&p3),
+            2048,
+            Some(crc32fast::hash(&payload))
+        )
+        .unwrap());
+    assert!(asm
+        .write_segment(2, 700, p2.clone(), crc32fast::hash(&p2), 2048, None)
+        .unwrap());
+    asm.flush_available().unwrap();
+
+    // Simulate crash before part 1 arrives; even though file length is 2048 (sparse), it is NOT complete
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 2048);
+    assert!(asm.finalize().is_err());
+
+    let persisted: Vec<VerifiedSegmentRecord> =
+        asm.verified_segments().values().cloned().collect();
+    drop(asm);
+
+    // Restart and reconcile
+    let mut asm2 = FileAssembler::new(path.clone(), true, 1024, metrics.clone());
+    let rep = asm2
+        .reconcile_from_disk(Some(2048), Some(crc32fast::hash(&payload)), persisted)
+        .unwrap();
+    assert_eq!(rep.kept_segments, vec![2, 3]);
+    assert!(rep.invalidated_segments.is_empty());
+
+    // Write part 1 and finalize
+    let p1 = payload[0..700].to_vec();
+    assert!(asm2
+        .write_segment(1, 0, p1.clone(), crc32fast::hash(&p1), 2048, None)
+        .unwrap());
+    // Duplicate part 2 should be no-op
+    assert!(!asm2
+        .write_segment(2, 700, p2.clone(), crc32fast::hash(&p2), 2048, None)
+        .unwrap());
+
+    let fin = asm2.finalize().unwrap();
+    assert_eq!(fin.total_size, 2048);
+    assert_eq!(std::fs::read(&path).unwrap(), payload);
+}
+
+#[test]
+fn test_sequential_mode_out_of_order_spill_and_finalize() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("ooo_seq.bin");
+    let metrics = Arc::new(StorageMetrics::default());
+
+    // 120 segments of 1024 bytes = 120 KiB total, with a 16 KiB cache limit so multiple spills occur.
+    let seg_size = 1024usize;
+    let num_segs = 120usize;
+    let total = (seg_size * num_segs) as u64;
+    let payload: Vec<u8> = (0..(seg_size * num_segs))
+        .map(|i| ((i * 73 + 19) % 256) as u8)
+        .collect();
+    let whole_crc = crc32fast::hash(&payload);
+
+    let mut asm = FileAssembler::new(path.clone(), false, 16 * 1024, metrics.clone());
+
+    // Deliver segments 1..119 first while holding back segment 0, forcing multiple cache spills,
+    // then deliver segment 0, then deliver segments 100..120 out of order.
+    for idx in 1..100 {
+        let off = (idx * seg_size) as u64;
+        let chunk = payload[idx * seg_size..(idx + 1) * seg_size].to_vec();
+        let crc = crc32fast::hash(&chunk);
+        assert!(asm
+            .write_segment((idx + 1) as u32, off, chunk, crc, total, None)
+            .unwrap());
+    }
+
+    // Now deliver segment 0 (bridging the spilled range 1..100)
+    let seg0 = payload[0..seg_size].to_vec();
+    assert!(asm
+        .write_segment(1, 0, seg0.clone(), crc32fast::hash(&seg0), total, None)
+        .unwrap());
+
+    // Deliver remaining segments 100..120 in reverse order so tail sits in cache until finalize
+    for idx in (100..num_segs).rev() {
+        let off = (idx * seg_size) as u64;
+        let chunk = payload[idx * seg_size..(idx + 1) * seg_size].to_vec();
+        let crc = crc32fast::hash(&chunk);
+        let fcrc = if idx + 1 == num_segs {
+            Some(whole_crc)
+        } else {
+            None
+        };
+        assert!(asm
+            .write_segment((idx + 1) as u32, off, chunk, crc, total, fcrc)
+            .unwrap());
+    }
+
+    let fin = asm.finalize().unwrap();
+    assert_eq!(fin.total_size, total);
+    assert_eq!(fin.computed_crc32, Some(whole_crc));
+    assert_eq!(asm.cached_bytes(), 0);
+    assert_eq!(std::fs::read(&path).unwrap(), payload);
+}
+
+#[test]
+fn test_vectored_flush_over_64_contiguous_segments() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("vectored.bin");
+    let metrics = Arc::new(StorageMetrics::default());
+
+    // 80 contiguous 1 KiB segments (exceeds MAX_IOV = 64) buffered in a 128 KiB cache
+    let seg_size = 1024usize;
+    let num_segs = 80usize;
+    let total = (seg_size * num_segs) as u64;
+    let payload: Vec<u8> = (0..(seg_size * num_segs))
+        .map(|i| ((i * 29 + 7) % 256) as u8)
+        .collect();
+    let whole_crc = crc32fast::hash(&payload);
+
+    let mut asm = FileAssembler::new(path.clone(), true, 128 * 1024, metrics.clone());
+    for idx in 0..num_segs {
+        let off = (idx * seg_size) as u64;
+        let chunk = payload[idx * seg_size..(idx + 1) * seg_size].to_vec();
+        let crc = crc32fast::hash(&chunk);
+        let fcrc = if idx + 1 == num_segs {
+            Some(whole_crc)
+        } else {
+            None
+        };
+        assert!(asm
+            .write_segment((idx + 1) as u32, off, chunk, crc, total, fcrc)
+            .unwrap());
+    }
+    assert_eq!(asm.cached_bytes(), seg_size * num_segs);
+
+    let fin = asm.finalize().unwrap();
+    assert_eq!(fin.total_size, total);
+    assert_eq!(fin.computed_crc32, Some(whole_crc));
+    assert_eq!(asm.cached_bytes(), 0);
+    assert_eq!(std::fs::read(&path).unwrap(), payload);
+}
+
+#[test]
+fn test_preexisting_partial_file_preserved_and_resumed() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("partial.bin");
+    let metrics = Arc::new(StorageMetrics::default());
+
+    let payload: Vec<u8> = (0..4096).map(|i| ((i * 41 + 3) % 256) as u8).collect();
+    let whole_crc = crc32fast::hash(&payload);
+
+    // Pre-populate first 2048 bytes on disk as if from an earlier partial download
+    std::fs::write(&path, &payload[..2048]).unwrap();
+
+    let mut asm = FileAssembler::open_or_create(path.clone(), false, 4096, metrics.clone());
+    asm.set_expected_meta(Some(4096), Some(whole_crc));
+    asm.mark_preexisting_ranges(&[(0, 2048)]);
+
+    // Write the remaining second half
+    let tail = payload[2048..4096].to_vec();
+    assert!(asm
+        .write_segment(
+            2,
+            2048,
+            tail.clone(),
+            crc32fast::hash(&tail),
+            4096,
+            Some(whole_crc)
+        )
+        .unwrap());
+
+    let fin = asm.finalize().unwrap();
+    assert_eq!(fin.total_size, 4096);
+    assert_eq!(fin.computed_crc32, Some(whole_crc));
+    assert_eq!(std::fs::read(&path).unwrap(), payload);
+}
+
+#[test]
+fn test_article_buf_pool_reuse_and_bounds() {
+    // Clear any pre-existing pooled buffers from concurrent tests in this process,
+    // using a test-only mutex so parallel pool tests cannot interleave.
+    static POOL_TEST_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = POOL_TEST_LOCK.lock();
+    ARTICLE_BUF_POOL.lock().clear();
+
+    // Out-of-range buffers (< 64 KiB or > 2 MiB) are never pooled.
+    release_article_buf(Vec::with_capacity(16 * 1024));
+    release_article_buf(Vec::with_capacity(3 * 1024 * 1024));
+    assert_eq!(ARTICLE_BUF_POOL.lock().len(), 0);
+
+    // Exact reuse returns the same backing allocation, cleared.
+    let mut buf = Vec::with_capacity(256 * 1024);
+    buf.extend_from_slice(&[0xAB; 1024]);
+    let ptr_before = buf.as_ptr();
+    release_article_buf(buf);
+    assert_eq!(ARTICLE_BUF_POOL.lock().len(), 1);
+
+    let reused = acquire_article_buf(256 * 1024);
+    assert!(reused.is_empty());
+    assert!(reused.capacity() >= 256 * 1024);
+    assert_eq!(reused.as_ptr(), ptr_before);
+    assert_eq!(ARTICLE_BUF_POOL.lock().len(), 0);
+
+    // Within-2x reuse grows and pops the largest qualifying buffer.
+    release_article_buf(reused);
+    let grown = acquire_article_buf(384 * 1024);
+    assert!(grown.is_empty());
+    assert!(grown.capacity() >= 384 * 1024);
+    assert_eq!(ARTICLE_BUF_POOL.lock().len(), 0);
+    drop(grown);
+
+    // Pool capacity is strictly capped at ARTICLE_BUF_POOL_MAX_COUNT (24).
+    for _ in 0..40 {
+        release_article_buf(Vec::with_capacity(128 * 1024));
+    }
+    assert_eq!(ARTICLE_BUF_POOL.lock().len(), ARTICLE_BUF_POOL_MAX_COUNT);
+
+    // Requests outside [64 KiB, 2 MiB] bypass the pool without draining it.
+    let tiny = acquire_article_buf(1024);
+    assert!(tiny.capacity() >= 1024 && tiny.capacity() < ARTICLE_BUF_MIN_CAP);
+    assert_eq!(ARTICLE_BUF_POOL.lock().len(), ARTICLE_BUF_POOL_MAX_COUNT);
+
+    // Clean up after test
+    ARTICLE_BUF_POOL.lock().clear();
+}
+
+#[test]
+fn test_reconcile_with_par2_fragments_and_zero_reread_restore() {
+    use crate::par2::{create_par2_set, load_par2_files, verify_par2_set, StreamingPar2Verifier};
+    use tempfile::tempdir;
+
+    let dir = tempdir().unwrap();
+    let file_path = dir.path().join("payload.bin");
+    let total = 7500usize;
+    let data: Vec<u8> = (0..total).map(|i| ((i * 29 + 11) % 256) as u8).collect();
+    std::fs::write(&file_path, &data).unwrap();
+
+    let par2_paths = create_par2_set(
+        std::slice::from_ref(&file_path),
+        dir.path(),
+        "reconcile_par2",
+        3000,
+        &[(0, 1)],
+    )
+    .unwrap();
+    let sets = load_par2_files(&par2_paths).unwrap();
+    let set = sets.values().next().unwrap();
+
+    let mut sv = StreamingPar2Verifier::default();
+    sv.register_set(set);
+    let spec = sv.file_spec("payload.bin").unwrap();
+
+    let persisted = vec![
+        VerifiedSegmentRecord {
+            seg_number: 1,
+            offset: 0,
+            len: 2000,
+            crc32: crc32fast::hash(&data[0..2000]),
+        },
+        VerifiedSegmentRecord {
+            seg_number: 2,
+            offset: 2000,
+            len: 2500,
+            crc32: crc32fast::hash(&data[2000..4500]),
+        },
+    ];
+
+    // 1. Reconcile reads persisted segments once and emits PAR2 slice fragments.
+    let metrics = Arc::new(StorageMetrics::default());
+    let mut asm = FileAssembler::new(file_path.clone(), true, 1024 * 1024, metrics.clone());
+    let rep = asm
+        .reconcile_from_disk_with_par2(
+            Some(total as u64),
+            Some(crc32fast::hash(&data)),
+            persisted.clone(),
+            Some(&spec),
+        )
+        .unwrap();
+    assert_eq!(rep.kept_segments, vec![1, 2]);
+    assert!(rep.invalidated_segments.is_empty());
+    assert_eq!(metrics.total_bytes_read.load(Ordering::Relaxed), 4500);
+
+    sv.record_slice_crc_fragments("payload.bin", &rep.par2_fragments);
+    // Feed remaining tail segment as if downloaded post-restart
+    let tail_frags = crate::par2::compute_par2_range_crc_fragments(
+        &spec,
+        4500,
+        &data[4500..],
+        total as u64,
+        Some(crc32fast::hash(&data[4500..])),
+    );
+    sv.record_slice_crc_fragments("payload.bin", &tail_frags);
+
+    let vrep = verify_par2_set(set, dir.path(), Some(&sv)).unwrap();
+    assert!(!vrep.needs_repair);
+    assert_eq!(vrep.valid_slices, 3);
+    assert_eq!(vrep.disk_reread_bytes, 0);
+
+    // 2. Restoring persisted segments cleanly lets finalize() verify whole-file CRC with 0 reads.
+    let metrics2 = Arc::new(StorageMetrics::default());
+    let mut asm2 = FileAssembler::new(file_path.clone(), true, 1024 * 1024, metrics2.clone());
+    asm2.restore_verified_segments(persisted);
+    asm2.set_expected_meta(Some(total as u64), Some(crc32fast::hash(&data)));
+    asm2.write_segment(
+        3,
+        4500,
+        data[4500..].to_vec(),
+        crc32fast::hash(&data[4500..]),
+        total as u64,
+        Some(crc32fast::hash(&data)),
+    )
+    .unwrap();
+    let fin = asm2.finalize().unwrap();
+    assert_eq!(fin.computed_crc32, Some(crc32fast::hash(&data)));
+    assert_eq!(metrics2.total_bytes_read.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn test_rangeset_matches_byte_oracle_across_overlaps_bridges_and_removals() {
+    const CAP: usize = 512;
+    let mut rs = RangeSet::new();
+    let mut oracle = [false; CAP];
+
+    // Seed 24 disjoint 4-byte islands so a single large insert exercises >16-interval overflow bridging
+    for i in 0..24 {
+        let s = i * 10 + 2;
+        let e = s + 4;
+        let added = rs.insert(s as u64, e as u64);
+        let mut exp_added = 0u64;
+        for slot in &mut oracle[s..e] {
+            if !*slot {
+                *slot = true;
+                exp_added += 1;
+            }
+        }
+        assert_eq!(added, exp_added);
+    }
+
+    let ops: &[(bool, usize, usize)] = &[
+        (true, 6, 12),   // bridge two adjacent/overlapping islands
+        (true, 0, 2),    // left-touching prepend
+        (true, 7, 11),   // completely duplicate subset -> 0
+        (true, 20, 225), // bridge >16 disjoint islands at once
+        (false, 45, 90), // split middle of merged interval
+        (false, 0, 15),  // trim left prefix across boundary
+        (true, 40, 100), // re-bridge removed hole
+        (true, 0, CAP),  // cover full range
+    ];
+
+    for &(is_insert, s, e) in ops {
+        if is_insert {
+            let added = rs.insert(s as u64, e as u64);
+            let mut exp_added = 0u64;
+            for slot in &mut oracle[s..e] {
+                if !*slot {
+                    *slot = true;
+                    exp_added += 1;
+                }
+            }
+            assert_eq!(added, exp_added, "mismatch on insert({s}, {e})");
+        } else {
+            rs.remove_range(s as u64, e as u64);
+            for slot in &mut oracle[s..e] {
+                *slot = false;
+            }
+        }
+        let exp_cov = oracle.iter().filter(|&&b| b).count() as u64;
+        assert_eq!(rs.covered_bytes(), exp_cov);
+        for probe_s in (0..CAP).step_by(17) {
+            let probe_e = (probe_s + 13).min(CAP);
+            let exp_contains = oracle[probe_s..probe_e].iter().all(|&b| b);
+            assert_eq!(
+                rs.contains_range(probe_s as u64, probe_e as u64),
+                exp_contains
+            );
+        }
+    }
+    assert!(rs.is_complete(CAP as u64));
+}
+
+#[test]
+fn test_authoritative_size_late_revalidation_and_overlap_conflicts() {
+    let dir = tempdir().unwrap();
+    let metrics = Arc::new(StorageMetrics::default());
+
+    let true_len = 3000usize;
+    let payload: Vec<u8> = (0..true_len).map(|i| ((i * 43 + 17) & 0xFF) as u8).collect();
+
+    // 1. Conflicting tentative yEnc sizes WITHOUT authoritative PAR2 must fail `finalize()`.
+    {
+        let p_no_par2 = dir.path().join("no_par2_conflict.bin");
+        let mut asm = FileAssembler::new(p_no_par2, true, 64 * 1024, metrics.clone());
+        let s1 = payload[0..1000].to_vec();
+        let s2 = payload[1000..2000].to_vec();
+        let s3 = payload[2000..3000].to_vec();
+        assert!(asm
+            .write_segment(1, 0, s1.clone(), crc32fast::hash(&s1), 1500, None)
+            .unwrap());
+        assert!(asm
+            .write_segment(2, 1000, s2.clone(), crc32fast::hash(&s2), 900, None)
+            .unwrap());
+        assert!(asm
+            .write_segment(3, 2000, s3.clone(), crc32fast::hash(&s3), 750, None)
+            .unwrap());
+        assert!(asm.has_tentative_size_conflict());
+        let err = asm.finalize().unwrap_err();
+        assert!(
+            err.to_string().contains("Conflicting total file size"),
+            "got {err}"
+        );
+    }
+
+    // 2. Late `apply_authoritative_size` supersedes tentative conflicts, evicts out-of-bounds
+    //    segments (both flushed and cached), truncates disk tail, and finalizes once valid data arrives.
+    {
+        let p_late = dir.path().join("late_par2.bin");
+        let mut asm = FileAssembler::new(p_late.clone(), true, 4096, metrics.clone());
+        let s2 = payload[1000..2000].to_vec();
+        let bad_oob = vec![0xEEu8; 1200]; // [2000..3200) exceeds true_len=3000!
+        assert!(asm
+            .write_segment(2, 1000, s2.clone(), crc32fast::hash(&s2), 800, None)
+            .unwrap());
+        assert!(asm
+            .write_segment(99, 2000, bad_oob.clone(), crc32fast::hash(&bad_oob), 900, None)
+            .unwrap());
+        asm.flush_all().unwrap();
+        assert_eq!(std::fs::metadata(&p_late).unwrap().len(), 3200);
+
+        let rep = asm.apply_authoritative_size(true_len as u64).unwrap();
+        assert_eq!(rep.evicted_segments, vec![99]);
+        assert_eq!(rep.evicted_bytes, 1200);
+        assert_eq!(std::fs::metadata(&p_late).unwrap().len(), 3000);
+        assert!(!asm.has_tentative_size_conflict());
+
+        // Subsequent out-of-bounds segment is rejected immediately
+        let bad2 = vec![0xAAu8; 500];
+        assert!(asm
+            .write_segment(100, 2700, bad2.clone(), crc32fast::hash(&bad2), 5000, None)
+            .is_err());
+
+        // Remaining valid segments with conflicting `=ybegin size` hints and bogus whole-file CRC succeed
+        let s1 = payload[0..1000].to_vec();
+        let s3 = payload[2000..3000].to_vec();
+        assert!(asm
+            .write_segment(1, 0, s1.clone(), crc32fast::hash(&s1), 1234, None)
+            .unwrap());
+        assert!(asm
+            .write_segment(
+                3,
+                2000,
+                s3.clone(),
+                crc32fast::hash(&s3),
+                567,
+                Some(0xDEAD_BEEF),
+            )
+            .unwrap());
+        let fin = asm.finalize().unwrap();
+        assert_eq!(fin.total_size, 3000);
+        assert_eq!(std::fs::read(&p_late).unwrap(), payload);
+    }
+
+    // 3. Conflicting overlapping segments are rejected and prevent `finalize()` from claiming clean completion.
+    {
+        let p_ov = dir.path().join("overlap.bin");
+        let mut asm = FileAssembler::new(p_ov, true, 64 * 1024, metrics);
+        asm.apply_authoritative_size(2000).unwrap();
+        let a = vec![0x11u8; 1000];
+        let b_partial = vec![0x22u8; 1000]; // [500..1500) conflicts with [0..1000)
+        let c_tail = vec![0x33u8; 1000];
+        assert!(asm
+            .write_segment(1, 0, a.clone(), crc32fast::hash(&a), 2000, None)
+            .unwrap());
+        // Exact duplicate is idempotent (`Ok(false)`)
+        assert!(!asm
+            .write_segment(1, 0, a.clone(), crc32fast::hash(&a), 2000, None)
+            .unwrap());
+        // Partial conflicting overlap is rejected
+        let ov_err = asm
+            .write_segment(2, 500, b_partial.clone(), crc32fast::hash(&b_partial), 2000, None)
+            .unwrap_err();
+        assert!(ov_err.to_string().contains("overlapping"), "got {ov_err}");
+        // Even if `[1000..2000)` arrives so `[0..2000)` is covered on disk, `finalize()` still flags the conflict
+        assert!(asm
+            .write_segment(3, 1000, c_tail.clone(), crc32fast::hash(&c_tail), 2000, None)
+            .unwrap());
+        assert!(asm.finalize().is_err());
+    }
+}

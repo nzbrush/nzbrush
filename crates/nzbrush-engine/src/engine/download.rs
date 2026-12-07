@@ -1,4 +1,12 @@
-use super::checkpoint::{cached_resume_matches_disk, disk_signature_matches, ActiveFileState};
+use super::checkpoint::{
+    apply_par2_spec_to_active_file, backfill_par2_for_assembler_async, cached_resume_matches_disk,
+    compute_streaming_par2_slice_work, compute_streaming_par2_work, disk_signature_matches,
+    drain_direct_unpack_ordered, finalize_or_defer_active_file,
+    finalize_unmatched_deferred_files, flush_segment_db_batches,
+    register_existing_par2_in_dir_async, resolve_par2_spec_for_assembler,
+    resolve_par2_spec_for_disk_file, resolve_par2_spec_with_gen_cache, validate_frame_against_spec,
+    ActiveFileState, DeferredTentativeFile, DownloadPhaseOutcome, StreamingPar2Work,
+};
 use super::*;
 
 impl NzbEngine {
@@ -155,29 +163,51 @@ impl NzbEngine {
             None
         };
 
+        // Always register any `.par2` metadata packets already present in `work_dir` once off-thread
+        // (skipping `RecvSlic` bodies via `seek`) before inspecting or admitting data files.
+        register_existing_par2_in_dir_async(job.work_dir.clone(), &mut streaming_par2).await;
+
         // Pre-filter already completed on-disk files (fast-path for resumed/migrated jobs)
         let mut pending_files: VecDeque<(usize, JobFileRecord)> = VecDeque::new();
-        for (order_idx, file) in ordered_files.into_iter().enumerate() {
+        for (order_idx, mut file) in ordered_files.into_iter().enumerate() {
             let fpath = job.work_dir.join(&file.filename);
             if file.completed && fpath.is_file() {
+                let auth_spec = if !file.is_par2 {
+                    resolve_par2_spec_for_disk_file(
+                        &mut streaming_par2,
+                        &file.filename,
+                        &fpath,
+                        true,
+                    )
+                } else {
+                    None
+                };
+                let expected_sz = auth_spec
+                    .as_ref()
+                    .map(|s| s.length)
+                    .or(file.actual_total_size);
                 let on_disk_ok = std::fs::metadata(&fpath)
-                    .map(|m| {
-                        file.actual_total_size
-                            .map(|sz| m.len() == sz)
-                            .unwrap_or(m.len() > 0)
-                    })
+                    .map(|m| expected_sz.map(|sz| m.len() == sz).unwrap_or(m.len() > 0))
                     .unwrap_or(false);
                 if on_disk_ok {
-                    if file.is_par2 && cfg.par2_streaming_verify {
-                        if let Ok(sets) = load_par2_files(std::slice::from_ref(&fpath)) {
-                            for set in sets.values() {
-                                streaming_par2.register_set(set);
-                            }
+                    if let Some(ref spec) = auth_spec {
+                        if file.actual_total_size != Some(spec.length) {
+                            file.actual_total_size = Some(spec.length);
+                            let _ = self.store.update_job_file_meta(
+                                &job.nzo_id,
+                                file.file_index,
+                                Some(spec.length),
+                                file.declared_crc32,
+                                true,
+                            );
                         }
-                    } else if !file.is_par2 && !from_in_memory_cache {
+                    }
+                    if !file.is_par2 && !from_in_memory_cache {
                         let clean_match = persisted_clean_files
                             .remove(&file.file_index)
-                            .is_some_and(|rec| rec.completed && disk_signature_matches(&fpath, &rec));
+                            .is_some_and(|rec| {
+                                rec.completed && disk_signature_matches(&fpath, &rec)
+                            });
                         if !clean_match {
                             streaming_par2.clear_file_state(&file.filename);
                         }
@@ -191,6 +221,19 @@ impl NzbEngine {
                         );
                     }
                     continue;
+                } else {
+                    // Authoritative PAR2 length (or on-disk length) invalidated a stale `completed` flag.
+                    if let Some(ref spec) = auth_spec {
+                        file.actual_total_size = Some(spec.length);
+                    }
+                    file.completed = false;
+                    self.store.update_job_file_meta(
+                        &job.nzo_id,
+                        file.file_index,
+                        file.actual_total_size,
+                        file.declared_crc32,
+                        false,
+                    )?;
                 }
             }
             pending_files.push_back((order_idx, file));
@@ -231,10 +274,12 @@ impl NzbEngine {
         if self.is_shutdown_requested() {
             control.request_stop_sending();
             let mut empty_active = HashMap::new();
+            let mut empty_deferred = Vec::new();
             self.persist_clean_restart_checkpoint(
                 job,
                 &cfg,
                 &mut empty_active,
+                &mut empty_deferred,
                 persisted_clean_files,
                 &mut streaming_par2,
             );
@@ -294,11 +339,7 @@ impl NzbEngine {
             .article_cache_limit_bytes
             .clamp(64 * 1024, DIRECT_WRITE_SPILL_THRESHOLD);
 
-        let mut par2_pending_files: usize = if cfg.par2_streaming_verify {
-            pending_files.iter().filter(|(_, f)| f.is_par2).count()
-        } else {
-            0
-        };
+        let mut par2_pending_files: usize = pending_files.iter().filter(|(_, f)| f.is_par2).count();
 
         let (work_tx_inner, work_rx) = mpsc::channel::<DynamicWorkItem>(work_cap);
         let mut work_tx: Option<mpsc::Sender<DynamicWorkItem>> = Some(work_tx_inner);
@@ -321,54 +362,12 @@ impl NzbEngine {
         });
 
         let mut active_files: HashMap<usize, ActiveFileState> = HashMap::new();
+        let mut deferred_tentative: Vec<DeferredTentativeFile> = Vec::new();
         let mut dispatch_meta: Vec<SegmentDispatchMeta> = Vec::new();
         let mut ready_to_send: VecDeque<(DynamicWorkItem, usize)> = VecDeque::new();
         let mut in_flight_budget_bytes: usize = 0;
         let mut in_flight_segments: usize = 0;
 
-        enum StreamingPar2Work {
-            None,
-            Verified(Vec<(usize, bool)>),
-            Fragments(Vec<Par2SliceCrcFragment>),
-        }
-        fn compute_streaming_par2_work(
-            decoded: &Result<YencFrame>,
-            spec: Option<&Par2FileSpec>,
-            full_md5: bool,
-        ) -> StreamingPar2Work {
-            match (decoded, spec) {
-                (Ok(frame), Some(spec)) if full_md5 => {
-                    let hits = verify_par2_range_fast(
-                        spec,
-                        frame.offset,
-                        &frame.data,
-                        frame.total_size,
-                        Some(frame.actual_crc32),
-                        true,
-                    );
-                    if hits.is_empty() {
-                        StreamingPar2Work::None
-                    } else {
-                        StreamingPar2Work::Verified(hits)
-                    }
-                }
-                (Ok(frame), Some(spec)) => {
-                    let frags = compute_par2_range_crc_fragments(
-                        spec,
-                        frame.offset,
-                        &frame.data,
-                        frame.total_size,
-                        Some(frame.actual_crc32),
-                    );
-                    if frags.is_empty() {
-                        StreamingPar2Work::None
-                    } else {
-                        StreamingPar2Work::Fragments(frags)
-                    }
-                }
-                _ => StreamingPar2Work::None,
-            }
-        }
         type DecodeTaskOutput = (usize, String, Result<YencFrame>, StreamingPar2Work);
         let mut decode_tasks: FuturesUnordered<tokio::task::JoinHandle<DecodeTaskOutput>> =
             FuturesUnordered::new();
@@ -409,7 +408,7 @@ impl NzbEngine {
                     {
                         break;
                     }
-                    let (order_idx, file) = pending_files.pop_front().unwrap();
+                    let (order_idx, mut file) = pending_files.pop_front().unwrap();
                     let handle_permit = self
                         .open_handles_sem
                         .clone()
@@ -428,13 +427,19 @@ impl NzbEngine {
 
                     // Guard against edge-case migrated/resumed rows marked Verified without offset/len
                     let raw_segments = self.store.get_file_segments(&job.nzo_id, file.file_index)?;
+                    let mut untracked_bytes = 0u64;
                     let untracked_verified: Vec<(u32, SegmentState, u32)> = raw_segments
                         .iter()
                         .filter(|s| {
                             s.state == SegmentState::Verified
                                 && (s.offset.is_none() || s.decoded_len.is_none())
                         })
-                        .map(|s| (s.seg_number, SegmentState::Pending, s.attempts))
+                        .map(|s| {
+                            if let Some(dl) = s.decoded_len {
+                                untracked_bytes = untracked_bytes.saturating_add(dl);
+                            }
+                            (s.seg_number, SegmentState::Pending, s.attempts)
+                        })
                         .collect();
                     if !untracked_verified.is_empty() {
                         self.store.mark_segments_state_batch(
@@ -442,7 +447,18 @@ impl NzbEngine {
                             file.file_index,
                             &untracked_verified,
                         )?;
+                        if untracked_bytes > 0 {
+                            job.bytes_downloaded =
+                                job.bytes_downloaded.saturating_sub(untracked_bytes);
+                            self.store.update_job(job)?;
+                        }
                     }
+
+                    let mut matched_par2_spec = if !file.is_par2 {
+                        streaming_par2.file_spec(&file.filename)
+                    } else {
+                        None
+                    };
 
                     // Restore cleanly paused files with zero disk re-reads, or reconcile off-thread
                     // on crash recovery / restart / external file modification.
@@ -457,6 +473,9 @@ impl NzbEngine {
                     let persisted_clean = persisted_clean_files.remove(&file.file_index);
                     if !persisted_verified.is_empty() {
                         let mut restored_clean = false;
+                        let mut invalidated_segs: Vec<u32> = Vec::new();
+                        let mut invalidated_bytes: u64 = 0;
+
                         if untracked_verified.is_empty() {
                             if let Some(mut cached) = cached_resume {
                                 let meta_matches = persisted_verified.len()
@@ -472,13 +491,26 @@ impl NzbEngine {
                                         }
                                     }
                                     if !restored_clean {
-                                        assembler.restore_verified_segments(persisted_verified.clone());
-                                        assembler.mark_preexisting_ranges(&cached.ranges);
-                                        assembler.set_expected_meta(
-                                            cached.total_size.or(file.actual_total_size),
-                                            cached.declared_crc32.or(file.declared_crc32),
-                                        );
-                                        restored_clean = true;
+                                        let skipped = assembler
+                                            .restore_verified_segments(persisted_verified.clone());
+                                        if skipped.is_empty()
+                                            && assembler.overlap_conflict().is_none()
+                                        {
+                                            assembler.mark_preexisting_ranges(&cached.ranges);
+                                            assembler.set_expected_meta(
+                                                cached.total_size.or(file.actual_total_size),
+                                                cached.declared_crc32.or(file.declared_crc32),
+                                            );
+                                            restored_clean = true;
+                                        } else {
+                                            assembler = FileAssembler::new(
+                                                fpath.clone(),
+                                                cfg.direct_write,
+                                                cfg.article_cache_limit_bytes,
+                                                self.limiter.metrics.clone(),
+                                            )
+                                            .with_fault_probe(self.faults.storage_fault_probe());
+                                        }
                                     }
                                 }
                             } else if let Some(rec) = persisted_clean {
@@ -486,43 +518,57 @@ impl NzbEngine {
                                     && persisted_verified.len() == rec.verified_segment_count
                                     && disk_signature_matches(&fpath, &rec)
                                 {
-                                    assembler.restore_verified_segments(persisted_verified.clone());
-                                    assembler.mark_preexisting_ranges(&rec.ranges);
-                                    assembler.set_expected_meta(
-                                        rec.total_size.or(file.actual_total_size),
-                                        rec.declared_crc32.or(file.declared_crc32),
-                                    );
-                                    restored_clean = true;
+                                    let skipped = assembler
+                                        .restore_verified_segments(persisted_verified.clone());
+                                    if skipped.is_empty() && assembler.overlap_conflict().is_none()
+                                    {
+                                        assembler.mark_preexisting_ranges(&rec.ranges);
+                                        assembler.set_expected_meta(
+                                            rec.total_size.or(file.actual_total_size),
+                                            rec.declared_crc32.or(file.declared_crc32),
+                                        );
+                                        restored_clean = true;
+                                    } else {
+                                        assembler = FileAssembler::new(
+                                            fpath.clone(),
+                                            cfg.direct_write,
+                                            cfg.article_cache_limit_bytes,
+                                            self.limiter.metrics.clone(),
+                                        )
+                                        .with_fault_probe(self.faults.storage_fault_probe());
+                                    }
                                 }
                             }
                         }
+
                         if !restored_clean {
                             if cfg.par2_streaming_verify {
                                 streaming_par2.clear_file_state(&file.filename);
                             }
-                            let reconcile_par2_spec =
-                                if cfg.par2_streaming_verify && !cfg.par2_full_md5_verify {
-                                    streaming_par2.file_spec(&file.filename)
-                                } else {
-                                    None
-                                };
+                            let reconcile_par2_spec = matched_par2_spec.clone();
                             let file_total_size = file.actual_total_size;
                             let file_declared_crc32 = file.declared_crc32;
-                            let (reconciled_assembler, rep) = tokio::task::spawn_blocking(move || {
-                                let rep = assembler.reconcile_from_disk_with_par2(
-                                    file_total_size,
-                                    file_declared_crc32,
-                                    persisted_verified,
-                                    reconcile_par2_spec.as_deref(),
-                                );
-                                rep.map(|r| (assembler, r))
-                            })
-                            .await
-                            .map_err(|je| {
-                                NzbError::Storage(format!("Disk reconcile worker panicked: {je}"))
-                            })??;
+                            let (reconciled_assembler, rep) =
+                                tokio::task::spawn_blocking(move || {
+                                    let rep = assembler.reconcile_from_disk_with_par2(
+                                        file_total_size,
+                                        file_declared_crc32,
+                                        persisted_verified,
+                                        reconcile_par2_spec.as_deref(),
+                                    );
+                                    rep.map(|r| (assembler, r))
+                                })
+                                .await
+                                .map_err(|je| {
+                                    NzbError::Storage(format!(
+                                        "Disk reconcile worker panicked: {je}"
+                                    ))
+                                })??;
                             assembler = reconciled_assembler;
                             verified_segment_count = rep.kept_segments.len();
+                            invalidated_segs.extend(rep.invalidated_segments);
+                            invalidated_bytes =
+                                invalidated_bytes.saturating_add(rep.invalidated_bytes);
                             if cfg.par2_streaming_verify
                                 && !cfg.par2_full_md5_verify
                                 && !rep.par2_fragments.is_empty()
@@ -530,18 +576,87 @@ impl NzbEngine {
                                 streaming_par2
                                     .record_slice_crc_fragments(&file.filename, &rep.par2_fragments);
                             }
-                            if !rep.invalidated_segments.is_empty() {
-                                let reset_batch: Vec<(u32, SegmentState, u32)> = rep
-                                    .invalidated_segments
-                                    .into_iter()
-                                    .map(|bad_seg| (bad_seg, SegmentState::Pending, 0))
-                                    .collect();
-                                self.store.mark_segments_state_batch(
-                                    &job.nzo_id,
-                                    file.file_index,
-                                    &reset_batch,
-                                )?;
+                        }
+
+                        // If filename was obfuscated, try binding PAR2 identity from CRC-verified prefix `[0..16384)`.
+                        if matched_par2_spec.is_none() && !file.is_par2 {
+                            matched_par2_spec = resolve_par2_spec_for_assembler(
+                                &mut streaming_par2,
+                                &file.filename,
+                                &mut assembler,
+                                None,
+                            );
+                        }
+
+                        if let Some(ref spec) = matched_par2_spec {
+                            let was_auth = assembler.authoritative_size() == Some(spec.length);
+                            let resize_rep = assembler.apply_authoritative_size(spec.length)?;
+                            if !resize_rep.evicted_segments.is_empty() {
+                                invalidated_segs.extend(resize_rep.evicted_segments.iter().copied());
+                                invalidated_bytes =
+                                    invalidated_bytes.saturating_add(resize_rep.evicted_bytes);
+                                if cfg.par2_streaming_verify {
+                                    streaming_par2.clear_file_state(&file.filename);
+                                }
                             }
+                            verified_segment_count = assembler.verified_segments().len();
+                            let need_backfill = if restored_clean
+                                && resize_rep.evicted_segments.is_empty()
+                                && streaming_par2.has_file_progress(&file.filename)
+                            {
+                                false
+                            } else {
+                                !was_auth
+                                    || !resize_rep.evicted_segments.is_empty()
+                                    || (!restored_clean && cfg.par2_full_md5_verify)
+                            };
+                            if cfg.par2_streaming_verify && need_backfill {
+                                backfill_par2_for_assembler_async(
+                                    &assembler,
+                                    &fpath,
+                                    spec,
+                                    &file.filename,
+                                    &mut streaming_par2,
+                                    cfg.par2_full_md5_verify,
+                                    &self.limiter.metrics,
+                                )
+                                .await?;
+                            }
+                        }
+
+                        if !invalidated_segs.is_empty() {
+                            invalidated_segs.sort_unstable();
+                            invalidated_segs.dedup();
+                            let reset_batch: Vec<(u32, SegmentState, u32)> = invalidated_segs
+                                .into_iter()
+                                .map(|bad_seg| (bad_seg, SegmentState::Pending, 0))
+                                .collect();
+                            self.store.mark_segments_state_batch(
+                                &job.nzo_id,
+                                file.file_index,
+                                &reset_batch,
+                            )?;
+                        }
+                        if invalidated_bytes > 0 {
+                            job.bytes_downloaded =
+                                job.bytes_downloaded.saturating_sub(invalidated_bytes);
+                            self.store.update_job(job)?;
+                        }
+                    }
+
+                    if let Some(ref spec) = matched_par2_spec {
+                        if assembler.authoritative_size() != Some(spec.length) {
+                            let _ = assembler.apply_authoritative_size(spec.length)?;
+                        }
+                        if file.actual_total_size != Some(spec.length) {
+                            file.actual_total_size = Some(spec.length);
+                            self.store.update_job_file_meta(
+                                &job.nzo_id,
+                                file.file_index,
+                                Some(spec.length),
+                                assembler.declared_file_crc32().or(file.declared_crc32),
+                                false,
+                            )?;
                         }
                     }
 
@@ -552,10 +667,12 @@ impl NzbEngine {
                         .collect();
 
                     if pending.is_empty() {
-                        let mut af = ActiveFileState {
+                        let af = ActiveFileState {
                             order_idx,
-                            last_total_size: file.actual_total_size,
-                            last_declared_crc32: file.declared_crc32,
+                            last_total_size: assembler.total_size().or(file.actual_total_size),
+                            last_declared_crc32: assembler
+                                .declared_file_crc32()
+                                .or(file.declared_crc32),
                             file,
                             fpath,
                             assembler,
@@ -567,24 +684,36 @@ impl NzbEngine {
                             pending_db_states: Vec::new(),
                             pending_delta_bytes: 0,
                             file_meta_dirty: false,
+                            cached_prefix_16k_md5: None,
+                            last_bind_attempt_gen: None,
+                            detected_par2_payload: false,
+                            overlap_reject_count: 0,
                         };
-                        if let Some(fail_out) = finalize_active_file(
+                        let has_more_files = !pending_files.is_empty() || !active_files.is_empty();
+                        if af.file.is_par2 {
+                            par2_pending_files = par2_pending_files.saturating_sub(1);
+                        }
+                        if let Some(fail_out) = finalize_or_defer_active_file(
                             &self.store,
+                            job,
                             &cfg,
-                            &job.nzo_id,
-                            &mut af,
+                            af,
+                            &mut active_files,
+                            &mut deferred_tentative,
                             &mut streaming_par2,
                             &mut direct_unpacker,
                             &mut completed_for_du,
                             &mut next_du_order,
+                            &mut missing_data_segments,
+                            &self.limiter.metrics,
                             has_par2_recovery,
-                        )? {
+                            has_more_files,
+                        )
+                        .await?
+                        {
                             control.request_abort();
                             early_outcome = Some(fail_out);
                             break;
-                        }
-                        if af.file.is_par2 && cfg.par2_streaming_verify {
-                            par2_pending_files = par2_pending_files.saturating_sub(1);
                         }
                         continue;
                     }
@@ -622,8 +751,10 @@ impl NzbEngine {
                     }
 
                     let file_index = file.file_index;
-                    let last_total_size = file.actual_total_size;
-                    let last_declared_crc32 = file.declared_crc32;
+                    let last_total_size = assembler.total_size().or(file.actual_total_size);
+                    let last_declared_crc32 = assembler
+                        .declared_file_crc32()
+                        .or(file.declared_crc32);
                     active_files.insert(
                         file_index,
                         ActiveFileState {
@@ -641,6 +772,10 @@ impl NzbEngine {
                             last_total_size,
                             last_declared_crc32,
                             file_meta_dirty: false,
+                            cached_prefix_16k_md5: None,
+                            last_bind_attempt_gen: None,
+                            detected_par2_payload: false,
+                            overlap_reject_count: 0,
                         },
                     );
                 }
@@ -861,7 +996,7 @@ impl NzbEngine {
                                                 cfg.direct_write,
                                                 cfg.article_cache_limit_bytes,
                                             );
-                                            if is_par2 && cfg.par2_streaming_verify {
+                                            if is_par2 {
                                                 par2_pending_files =
                                                     par2_pending_files.saturating_sub(1);
                                             }
@@ -961,29 +1096,38 @@ impl NzbEngine {
                                             cfg.direct_write,
                                             cfg.article_cache_limit_bytes,
                                         );
-                                        if is_par2 && cfg.par2_streaming_verify {
+                                        if is_par2 {
                                             par2_pending_files =
                                                 par2_pending_files.saturating_sub(1);
                                         }
                                     } else {
-                                        if let Some(fail_out) = finalize_active_file(
+                                        if af.file.is_par2 {
+                                            par2_pending_files =
+                                                par2_pending_files.saturating_sub(1);
+                                        }
+                                        let has_more_files =
+                                            !pending_files.is_empty() || !active_files.is_empty();
+                                        if let Some(fail_out) = finalize_or_defer_active_file(
                                             &self.store,
+                                            job,
                                             &cfg,
-                                            &job.nzo_id,
-                                            &mut af,
+                                            af,
+                                            &mut active_files,
+                                            &mut deferred_tentative,
                                             &mut streaming_par2,
                                             &mut direct_unpacker,
                                             &mut completed_for_du,
                                             &mut next_du_order,
+                                            &mut missing_data_segments,
+                                            &self.limiter.metrics,
                                             has_par2_recovery,
-                                        )? {
+                                            has_more_files,
+                                        )
+                                        .await?
+                                        {
                                             control.request_abort();
                                             early_outcome = Some(fail_out);
                                             break;
-                                        }
-                                        if af.file.is_par2 && cfg.par2_streaming_verify {
-                                            par2_pending_files =
-                                                par2_pending_files.saturating_sub(1);
                                         }
                                     }
                                 }
@@ -1008,18 +1152,19 @@ impl NzbEngine {
                         in_flight_budget_bytes.saturating_sub(meta.budget_bytes);
                     in_flight_segments = in_flight_segments.saturating_sub(1);
 
-                    // On corrupt yEnc / CRC mismatch, fail over ONLY this segment to remaining providers
-                    let final_decoded = match decoded_res {
+                    let current_spec = active_files
+                        .get(&meta.file_index)
+                        .filter(|af| !af.file.is_par2)
+                        .and_then(|af| streaming_par2.file_spec(&af.file.filename));
+                    let checked_decoded =
+                        validate_frame_against_spec(decoded_res, current_spec.as_deref());
+
+                    // On corrupt yEnc / CRC mismatch / PAR2 boundary violation, fail over ONLY this segment to remaining providers
+                    let final_decoded = match checked_decoded {
                         Ok(frame) => Ok(frame),
                         Err(first_err) => {
-                            let failover_spec = if cfg.par2_streaming_verify {
-                                active_files
-                                    .get(&meta.file_index)
-                                    .filter(|af| !af.file.is_par2)
-                                    .and_then(|af| streaming_par2.file_spec(&af.file.filename))
-                            } else {
-                                None
-                            };
+                            let failover_spec = current_spec.clone();
+                            let compute_par2_in_failover = cfg.par2_streaming_verify;
                             let mut excluded_srvs = HashSet::new();
                             if !first_srv.is_empty() {
                                 excluded_srvs.insert(first_srv);
@@ -1064,13 +1209,20 @@ impl NzbEngine {
                                         let spec_clone = failover_spec.clone();
                                         let full_md5 = cfg.par2_full_md5_verify;
                                         let (dec, work) = tokio::task::spawn_blocking(move || {
-                                            let r = decode_yenc(&backup_raw);
-                                            nzbrush_core::storage::release_article_buf(backup_raw);
-                                            let work = compute_streaming_par2_work(
-                                                &r,
+                                            let r = validate_frame_against_spec(
+                                                decode_yenc(&backup_raw),
                                                 spec_clone.as_deref(),
-                                                full_md5,
                                             );
+                                            nzbrush_core::storage::release_article_buf(backup_raw);
+                                            let work = if compute_par2_in_failover {
+                                                compute_streaming_par2_work(
+                                                    &r,
+                                                    spec_clone.as_deref(),
+                                                    full_md5,
+                                                )
+                                            } else {
+                                                StreamingPar2Work::None
+                                            };
                                             (r, work)
                                         })
                                         .await
@@ -1136,7 +1288,7 @@ impl NzbEngine {
                                                 cfg.direct_write,
                                                 cfg.article_cache_limit_bytes,
                                             );
-                                            if is_par2 && cfg.par2_streaming_verify {
+                                            if is_par2 {
                                                 par2_pending_files =
                                                     par2_pending_files.saturating_sub(1);
                                             }
@@ -1171,36 +1323,129 @@ impl NzbEngine {
                         match final_decoded {
                             Ok(frame) => {
                                 let decoded_len = frame.data.len() as u64;
-                                if cfg.par2_streaming_verify && !af.file.is_par2 {
-                                    match par2_work {
-                                        StreamingPar2Work::None => {}
-                                        StreamingPar2Work::Verified(hits) => {
-                                            streaming_par2
-                                                .record_verified_slices(&af.file.filename, &hits);
-                                        }
-                                        StreamingPar2Work::Fragments(frags) => {
-                                            streaming_par2.record_slice_crc_fragments(
-                                                &af.file.filename,
-                                                &frags,
-                                            );
-                                        }
+                                let frame_offset = frame.offset;
+                                let frame_crc32 = frame.actual_crc32;
+                                let single_part_exact_len =
+                                    frame.part.is_none().then_some(decoded_len);
+                                // If PAR2 metadata arrived while this segment was decoding in parallel,
+                                // compute slice verification against the current authoritative boundary.
+                                if cfg.par2_streaming_verify
+                                    && !af.file.is_par2
+                                    && matches!(par2_work, StreamingPar2Work::None)
+                                {
+                                    if let Some(ref spec) = current_spec {
+                                        par2_work = compute_streaming_par2_slice_work(
+                                            spec,
+                                            frame_offset,
+                                            &frame.data,
+                                            frame_crc32,
+                                            cfg.par2_full_md5_verify,
+                                        );
                                     }
                                 }
+
                                 match af.assembler.write_segment(
                                     meta.seg_number,
-                                    frame.offset,
+                                    frame_offset,
                                     frame.data,
-                                    frame.actual_crc32,
+                                    frame_crc32,
                                     frame.total_size,
                                     frame.declared_file_crc32,
                                 ) {
                                     Ok(accepted_new) => {
+                                        // Only accepted, non-conflicting ranges count toward verified PAR2 slices.
+                                        if accepted_new
+                                            && cfg.par2_streaming_verify
+                                            && !af.file.is_par2
+                                        {
+                                            match par2_work {
+                                                StreamingPar2Work::None => {}
+                                                StreamingPar2Work::Verified(hits) => {
+                                                    streaming_par2.record_verified_slices(
+                                                        &af.file.filename,
+                                                        &hits,
+                                                    );
+                                                }
+                                                StreamingPar2Work::Fragments(frags) => {
+                                                    streaming_par2.record_slice_crc_fragments(
+                                                        &af.file.filename,
+                                                        &frags,
+                                                    );
+                                                }
+                                            }
+                                        }
+
+                                        let effective_total = af.assembler.total_size();
+                                        let effective_crc = af.assembler.declared_file_crc32();
+                                        if af.last_total_size != effective_total
+                                            || af.last_declared_crc32 != effective_crc
+                                        {
+                                            af.last_total_size = effective_total;
+                                            af.last_declared_crc32 = effective_crc;
+                                            af.file_meta_dirty = true;
+                                        }
+                                        af.pending_db_verified.push((
+                                            meta.seg_number,
+                                            frame_offset,
+                                            decoded_len,
+                                            frame_crc32,
+                                        ));
+                                        stats_dirty_segs += 1;
+
+                                        let mut quota_exceeded = false;
+                                        if accepted_new {
+                                            af.verified_segment_count += 1;
+                                            job.bytes_downloaded += decoded_len;
+                                            af.pending_delta_bytes += decoded_len;
+                                            let used = self
+                                                .quota_bytes_used
+                                                .fetch_add(decoded_len, Ordering::SeqCst)
+                                                + decoded_len;
+                                            if cfg.quota_size_bytes > 0
+                                                && used >= cfg.quota_size_bytes
+                                            {
+                                                quota_exceeded = true;
+                                            }
+                                        }
+
+                                        // Generation-gated `hash_16k` binding: hashes first 16 KiB at most once
+                                        // and only re-queries when a new PAR2 set is registered.
+                                        if !af.file.is_par2
+                                            && !af.detected_par2_payload
+                                            && af.assembler.authoritative_size().is_none()
+                                        {
+                                            if let Some(bound_spec) =
+                                                resolve_par2_spec_with_gen_cache(
+                                                    &mut streaming_par2,
+                                                    &af.file.filename,
+                                                    &mut af.assembler,
+                                                    single_part_exact_len,
+                                                    &mut af.cached_prefix_16k_md5,
+                                                    &mut af.last_bind_attempt_gen,
+                                                    &mut af.detected_par2_payload,
+                                                )
+                                            {
+                                                apply_par2_spec_to_active_file(
+                                                    &self.store,
+                                                    job,
+                                                    &cfg,
+                                                    af,
+                                                    &bound_spec,
+                                                    &mut streaming_par2,
+                                                    &mut missing_data_segments,
+                                                    &self.limiter.metrics,
+                                                )
+                                                .await?;
+                                            }
+                                        }
+
                                         // In direct_write mode, flush contiguous prefix runs at 4 MiB
                                         // so normal multi-connection downloads write sequentially without
                                         // APFS sparse-extent fragmentation, while still spilling out-of-order
                                         // gaps directly to final offsets once cached_bytes reaches 24 MiB.
                                         if cfg.direct_write
-                                            && af.assembler.cached_bytes() >= direct_write_flush_bytes
+                                            && af.assembler.cached_bytes()
+                                                >= direct_write_flush_bytes
                                         {
                                             if let Err(e) = af
                                                 .assembler
@@ -1224,45 +1469,40 @@ impl NzbEngine {
                                             }
                                         }
 
-                                        if af.last_total_size != Some(frame.total_size)
-                                            || (frame.declared_file_crc32.is_some()
-                                                && af.last_declared_crc32
-                                                    != frame.declared_file_crc32)
-                                        {
-                                            af.last_total_size = Some(frame.total_size);
-                                            if frame.declared_file_crc32.is_some() {
-                                                af.last_declared_crc32 = frame.declared_file_crc32;
-                                            }
-                                            af.file_meta_dirty = true;
+                                        if quota_exceeded {
+                                            control.request_abort();
+                                            early_outcome = Some(
+                                                DownloadPhaseOutcome::PausedByQuota(format!(
+                                                    "Global download quota ({} bytes) reached",
+                                                    cfg.quota_size_bytes
+                                                )),
+                                            );
+                                            break;
                                         }
-                                        af.pending_db_verified.push((
+                                    }
+                                    Err(NzbError::Integrity(e)) => {
+                                        if cfg.par2_streaming_verify && !af.file.is_par2 {
+                                            streaming_par2.invalidate_byte_range(
+                                                &af.file.filename,
+                                                frame_offset,
+                                                decoded_len,
+                                            );
+                                        }
+                                        af.pending_db_states.push((
                                             meta.seg_number,
-                                            frame.offset,
-                                            decoded_len,
-                                            frame.actual_crc32,
+                                            SegmentState::Failed,
+                                            meta.attempts + 1,
                                         ));
-                                        stats_dirty_segs += 1;
-
-                                        if accepted_new {
-                                            af.verified_segment_count += 1;
-                                            job.bytes_downloaded += decoded_len;
-                                            af.pending_delta_bytes += decoded_len;
-                                            let used = self
-                                                .quota_bytes_used
-                                                .fetch_add(decoded_len, Ordering::SeqCst)
-                                                + decoded_len;
-                                            if cfg.quota_size_bytes > 0
-                                                && used >= cfg.quota_size_bytes
-                                            {
-                                                control.request_abort();
-                                                early_outcome = Some(
-                                                    DownloadPhaseOutcome::PausedByQuota(format!(
-                                                        "Global download quota ({} bytes) reached",
-                                                        cfg.quota_size_bytes
-                                                    )),
-                                                );
-                                                break;
-                                            }
+                                        let is_overlap_err = e.contains("overlapping")
+                                            || e.contains("Conflicting duplicate segment");
+                                        job.warnings.push(format!(
+                                            "Segment {} of '{}' failed integrity check: {e}",
+                                            meta.seg_number, af.file.filename
+                                        ));
+                                        if is_overlap_err {
+                                            af.overlap_reject_count += 1;
+                                        } else {
+                                            missing_data_segments += 1;
                                         }
                                     }
                                     Err(NzbError::DiskFull(msg)) => {
@@ -1326,27 +1566,36 @@ impl NzbEngine {
                                     cfg.direct_write,
                                     cfg.article_cache_limit_bytes,
                                 );
-                                if is_par2 && cfg.par2_streaming_verify {
+                                if is_par2 {
                                     par2_pending_files = par2_pending_files.saturating_sub(1);
                                 }
                             } else {
-                                if let Some(fail_out) = finalize_active_file(
+                                if af.file.is_par2 {
+                                    par2_pending_files = par2_pending_files.saturating_sub(1);
+                                }
+                                let has_more_files =
+                                    !pending_files.is_empty() || !active_files.is_empty();
+                                if let Some(fail_out) = finalize_or_defer_active_file(
                                     &self.store,
+                                    job,
                                     &cfg,
-                                    &job.nzo_id,
-                                    &mut af,
+                                    af,
+                                    &mut active_files,
+                                    &mut deferred_tentative,
                                     &mut streaming_par2,
                                     &mut direct_unpacker,
                                     &mut completed_for_du,
                                     &mut next_du_order,
+                                    &mut missing_data_segments,
+                                    &self.limiter.metrics,
                                     has_par2_recovery,
-                                )? {
+                                    has_more_files,
+                                )
+                                .await?
+                                {
                                     control.request_abort();
                                     early_outcome = Some(fail_out);
                                     break;
-                                }
-                                if af.file.is_par2 && cfg.par2_streaming_verify {
-                                    par2_pending_files = par2_pending_files.saturating_sub(1);
                                 }
                             }
                         }
@@ -1433,6 +1682,7 @@ impl NzbEngine {
                     self.save_clean_resume_state(
                         &job.nzo_id,
                         &mut active_files,
+                        &mut deferred_tentative,
                         streaming_par2,
                         cfg.direct_write,
                         cfg.article_cache_limit_bytes,
@@ -1449,6 +1699,9 @@ impl NzbEngine {
                     for af in active_files.values_mut() {
                         let _ = af.assembler.flush_available();
                     }
+                    for df in &mut deferred_tentative {
+                        let _ = df.assembler.flush_available();
+                    }
                     self.clear_clean_resume_cache_for_job(&job.nzo_id);
                 }
             }
@@ -1460,6 +1713,7 @@ impl NzbEngine {
             self.save_clean_resume_state(
                 &job.nzo_id,
                 &mut active_files,
+                &mut deferred_tentative,
                 streaming_par2,
                 cfg.direct_write,
                 cfg.article_cache_limit_bytes,
@@ -1500,6 +1754,7 @@ impl NzbEngine {
             self.save_clean_resume_state(
                 &job.nzo_id,
                 &mut active_files,
+                &mut deferred_tentative,
                 streaming_par2,
                 cfg.direct_write,
                 cfg.article_cache_limit_bytes,
@@ -1521,6 +1776,7 @@ impl NzbEngine {
             self.save_clean_resume_state(
                 &job.nzo_id,
                 &mut active_files,
+                &mut deferred_tentative,
                 streaming_par2,
                 cfg.direct_write,
                 cfg.article_cache_limit_bytes,
@@ -1540,6 +1796,9 @@ impl NzbEngine {
             for af in active_files.values_mut() {
                 let _ = af.assembler.flush_available();
             }
+            for df in &mut deferred_tentative {
+                let _ = df.assembler.flush_available();
+            }
             self.clear_clean_resume_cache_for_job(&job.nzo_id);
             return Ok(DownloadPhaseOutcome::Cancelled);
         }
@@ -1549,6 +1808,7 @@ impl NzbEngine {
                 job,
                 &cfg,
                 &mut active_files,
+                &mut deferred_tentative,
                 persisted_clean_files,
                 &mut streaming_par2,
             );
@@ -1564,6 +1824,7 @@ impl NzbEngine {
             self.save_clean_resume_state(
                 &job.nzo_id,
                 &mut active_files,
+                &mut deferred_tentative,
                 streaming_par2,
                 cfg.direct_write,
                 cfg.article_cache_limit_bytes,
@@ -1593,6 +1854,7 @@ impl NzbEngine {
             self.save_clean_resume_state(
                 &job.nzo_id,
                 &mut active_files,
+                &mut deferred_tentative,
                 streaming_par2,
                 cfg.direct_write,
                 cfg.article_cache_limit_bytes,
@@ -1622,24 +1884,49 @@ impl NzbEngine {
 
         // Finalize any leftover active files (defensive fallback if all segments finished)
         let remaining_keys: Vec<usize> = active_files.keys().copied().collect();
-        for file_idx in remaining_keys {
-            if let Some(mut af) = active_files.remove(&file_idx) {
-                if let Some(fail_out) = finalize_active_file(
+        for (idx, file_idx) in remaining_keys.iter().copied().enumerate() {
+            if let Some(af) = active_files.remove(&file_idx) {
+                let has_more_files = idx + 1 < remaining_keys.len();
+                if let Some(fail_out) = finalize_or_defer_active_file(
                     &self.store,
+                    job,
                     &cfg,
-                    &job.nzo_id,
-                    &mut af,
+                    af,
+                    &mut active_files,
+                    &mut deferred_tentative,
                     &mut streaming_par2,
                     &mut direct_unpacker,
                     &mut completed_for_du,
                     &mut next_du_order,
+                    &mut missing_data_segments,
+                    &self.limiter.metrics,
                     has_par2_recovery,
-                )? {
+                    has_more_files,
+                )
+                .await?
+                {
                     self.clear_clean_resume_cache_for_job(&job.nzo_id);
                     self.store.update_job(job)?;
                     return Ok(fail_out);
                 }
             }
+        }
+
+        // Any file still in `deferred_tentative` after every `.par2` file in the job has been
+        // downloaded has contradictory yEnc size/overlap assembly and NO matching PAR2 descriptor.
+        if let Some(fail_out) = finalize_unmatched_deferred_files(
+            job,
+            &mut deferred_tentative,
+            &streaming_par2,
+            &mut direct_unpacker,
+            &mut completed_for_du,
+            &mut next_du_order,
+            &mut missing_data_segments,
+            has_par2_recovery,
+        ) {
+            self.clear_clean_resume_cache_for_job(&job.nzo_id);
+            self.store.update_job(job)?;
+            return Ok(fail_out);
         }
 
         self.clear_clean_resume_cache_for_job(&job.nzo_id);
@@ -1660,58 +1947,6 @@ impl NzbEngine {
     }
 }
 
-pub(super) enum DownloadPhaseOutcome {
-    Cancelled,
-    PausedByUser,
-    PausedByShutdown,
-    PausedByRequiredServer(RequiredServerFailure),
-    PausedByTemporaryProviderLimit(TemporaryProviderUnavailable),
-    PausedByProviderAuth(ProviderAuthFailure),
-    PausedByQuota(String),
-    PausedByDiskFull(String),
-    InterruptedForRecovery(String),
-    Failed(String),
-    ReadyForPostProc {
-        streaming_par2: Box<StreamingPar2Verifier>,
-        direct_unpack_report: Option<Box<nzbrush_core::archive::ExtractReport>>,
-        bytes_tried: u64,
-    },
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn flush_segment_db_batches(
-    store: &StateStore,
-    nzo_id: &str,
-    file_index: usize,
-    pending_verified: &mut Vec<(u32, u64, u64, u32)>,
-    pending_delta_bytes: &mut u64,
-    pending_states: &mut Vec<(u32, SegmentState, u32)>,
-    file_meta_dirty: &mut bool,
-    last_total_size: Option<u64>,
-    last_declared_crc32: Option<u32>,
-) -> Result<()> {
-    if *file_meta_dirty {
-        store.update_job_file_meta(nzo_id, file_index, last_total_size, last_declared_crc32, false)?;
-        *file_meta_dirty = false;
-    }
-    if !pending_verified.is_empty() || *pending_delta_bytes > 0 {
-        store.mark_segments_verified_batch(
-            nzo_id,
-            file_index,
-            pending_verified,
-            *pending_delta_bytes,
-        )?;
-        pending_verified.clear();
-        *pending_delta_bytes = 0;
-    }
-    if !pending_states.is_empty() {
-        store.mark_segments_state_batch(nzo_id, file_index, pending_states)?;
-        pending_states.clear();
-    }
-    Ok(())
-}
-
-
 #[derive(Clone)]
 struct SegmentDispatchMeta {
     file_index: usize,
@@ -1723,99 +1958,4 @@ struct SegmentDispatchMeta {
     budget_bytes: usize,
 }
 
-fn drain_direct_unpack_ordered(
-    direct_unpacker: &mut Option<DirectUnpacker>,
-    completed_for_du: &mut BTreeMap<usize, Option<PathBuf>>,
-    next_du_order: &mut usize,
-) {
-    while let Some(entry) = completed_for_du.remove(next_du_order) {
-        *next_du_order += 1;
-        if let (Some(fpath), Some(du)) = (entry, direct_unpacker.as_mut()) {
-            let is_rar = nzbrush_core::archive::detect_archive_format(&fpath)
-                .map(|f| {
-                    matches!(
-                        f,
-                        nzbrush_core::archive::ArchiveFormat::Rar4
-                            | nzbrush_core::archive::ArchiveFormat::Rar5
-                    )
-                })
-                .unwrap_or(false);
-            if is_rar && (du.is_started() || is_first_rar_volume(&fpath)) {
-                let _ = du.feed_volume(&fpath);
-            }
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn finalize_active_file(
-    store: &StateStore,
-    cfg: &Config,
-    nzo_id: &str,
-    af: &mut ActiveFileState,
-    streaming_par2: &mut StreamingPar2Verifier,
-    direct_unpacker: &mut Option<DirectUnpacker>,
-    completed_for_du: &mut BTreeMap<usize, Option<PathBuf>>,
-    next_du_order: &mut usize,
-    has_par2_recovery: bool,
-) -> Result<Option<DownloadPhaseOutcome>> {
-    flush_segment_db_batches(
-        store,
-        nzo_id,
-        af.file.file_index,
-        &mut af.pending_db_verified,
-        &mut af.pending_delta_bytes,
-        &mut af.pending_db_states,
-        &mut af.file_meta_dirty,
-        af.last_total_size,
-        af.last_declared_crc32,
-    )?;
-
-    match af.assembler.finalize() {
-        Ok(_fin) => {
-            store.update_job_file_meta(
-                nzo_id,
-                af.file.file_index,
-                af.assembler.total_size(),
-                af.assembler.declared_file_crc32(),
-                true,
-            )?;
-            // Register base PAR2 index immediately for streaming verification of subsequent files
-            if af.file.is_par2 && cfg.par2_streaming_verify {
-                if let Ok(sets) = load_par2_files(std::slice::from_ref(&af.fpath)) {
-                    for set in sets.values() {
-                        streaming_par2.register_set(set);
-                    }
-                }
-            }
-            completed_for_du.insert(af.order_idx, Some(af.fpath.clone()));
-            drain_direct_unpack_ordered(direct_unpacker, completed_for_du, next_du_order);
-            Ok(None)
-        }
-        Err(NzbError::DiskFull(msg)) => Ok(Some(DownloadPhaseOutcome::PausedByDiskFull(msg))),
-        Err(_e) => {
-            // Flush whatever partial ranges were received so PAR2 repair can repair missing slices!
-            let _ = af.assembler.flush_available();
-            if let Some(total) = af.assembler.total_size() {
-                if af.fpath.exists() {
-                    if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&af.fpath) {
-                        let _ = f.set_len(total);
-                    }
-                }
-            }
-            if let Some(ref mut du) = direct_unpacker {
-                du.abort("Incomplete/corrupt volume requires PAR2 repair");
-            }
-            completed_for_du.insert(af.order_idx, None);
-            drain_direct_unpack_ordered(direct_unpacker, completed_for_du, next_du_order);
-            if af.file.is_par2_recovery || has_par2_recovery {
-                Ok(None)
-            } else {
-                Ok(Some(DownloadPhaseOutcome::Failed(
-                    "Download failed - Not on your server(s)".to_string(),
-                )))
-            }
-        }
-    }
-}
 

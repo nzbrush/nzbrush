@@ -3,7 +3,7 @@ use super::packets::{Par2Set, Par2SliceChecksum};
 use crate::error::{NzbError, Result};
 use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 pub(super) const ZERO_PAD: [u8; 4096] = [0u8; 4096];
@@ -615,11 +615,17 @@ pub struct StreamingPar2Snapshot {
     pub partial_runs: HashMap<String, Vec<SlicePartialCrcRuns>>,
     /// Per-file slices marked uncombinable (must fall back to disk verification).
     pub uncombinable: HashMap<String, Vec<usize>>,
+    /// Bound obfuscated job filenames mapped to hex PAR2 `file_id`.
+    #[serde(default)]
+    pub aliases: HashMap<String, String>,
 }
 
 impl StreamingPar2Snapshot {
     pub fn is_empty(&self) -> bool {
-        self.verified.is_empty() && self.partial_runs.is_empty() && self.uncombinable.is_empty()
+        self.verified.is_empty()
+            && self.partial_runs.is_empty()
+            && self.uncombinable.is_empty()
+            && self.aliases.is_empty()
     }
 }
 
@@ -631,11 +637,28 @@ enum PartialSliceCrc {
     Uncombinable,
 }
 
+#[derive(Debug, Clone)]
+struct RegisteredPar2File {
+    canonical_name: String,
+    hash_16k: [u8; 16],
+    spec: Arc<Par2FileSpec>,
+}
+
 /// Streaming PAR2 verifier used during download to avoid post-download whole-file re-reads.
 #[derive(Debug, Default)]
 pub struct StreamingPar2Verifier {
-    /// Map filename -> immutable per-file slice spec
+    /// All registered PAR2 recovery-target descriptors keyed by unique 16-byte PAR2 `file_id`.
+    specs_by_id: HashMap<[u8; 16], RegisteredPar2File>,
+    /// Monotonic counter incremented whenever a new `file_id` descriptor is registered.
+    registration_gen: u64,
+    /// Unambiguous exact canonical `desc.filename -> spec` map.
     file_specs: HashMap<String, Arc<Par2FileSpec>>,
+    /// Canonical filenames declared by >= 2 distinct `file_id`s across sets (must not match by name alone).
+    ambiguous_names: HashSet<String>,
+    /// Unambiguously bound obfuscated/renamed job filenames (`job_filename -> (file_id, spec)`).
+    alias_specs: HashMap<String, ([u8; 16], Arc<Par2FileSpec>)>,
+    /// Aliases restored from snapshot awaiting `register_set` (`job_filename -> file_id`).
+    pending_aliases: HashMap<String, [u8; 16]>,
     /// Verified slices per filename: slice_index -> valid (bool)
     verified: HashMap<String, BTreeMap<usize, bool>>,
     /// Per-file partial slice CRC32 accumulators for multi-article / unaligned slices.
@@ -655,28 +678,208 @@ impl StreamingPar2Verifier {
             return;
         }
         for fid in &set.recovery_file_ids {
-            if let (Some(desc), Some(csums)) = (set.files.get(fid), set.checksums.get(fid)) {
-                self.file_specs.insert(
-                    desc.filename.clone(),
-                    Arc::new(Par2FileSpec {
-                        set_id: set.set_id,
-                        file_id: *fid,
-                        length: desc.length,
-                        slice_size: set.slice_size,
-                        checksums: csums.clone(),
-                    }),
+            let Some(desc) = set.files.get(fid) else {
+                continue;
+            };
+            let csums = match set.checksums.get(fid) {
+                Some(c) => c.clone(),
+                None if desc.length == 0 => Vec::new(),
+                None => continue,
+            };
+            let spec = if let Some(existing) = self.specs_by_id.get(fid) {
+                Arc::clone(&existing.spec)
+            } else {
+                let s = Arc::new(Par2FileSpec {
+                    set_id: set.set_id,
+                    file_id: *fid,
+                    length: desc.length,
+                    slice_size: set.slice_size,
+                    checksums: csums,
+                });
+                self.specs_by_id.insert(
+                    *fid,
+                    RegisteredPar2File {
+                        canonical_name: desc.filename.clone(),
+                        hash_16k: desc.hash_16k,
+                        spec: Arc::clone(&s),
+                    },
                 );
+                self.registration_gen = self.registration_gen.wrapping_add(1);
+                s
+            };
+
+            if !self.ambiguous_names.contains(&desc.filename) {
+                match self.file_specs.get(&desc.filename) {
+                    Some(prev) if prev.file_id != *fid => {
+                        self.file_specs.remove(&desc.filename);
+                        self.ambiguous_names.insert(desc.filename.clone());
+                    }
+                    Some(_) => {}
+                    None => {
+                        self.file_specs
+                            .insert(desc.filename.clone(), Arc::clone(&spec));
+                    }
+                }
+            }
+
+            let matched_pending: Vec<String> = self
+                .pending_aliases
+                .iter()
+                .filter(|&(_, want_fid)| want_fid == fid)
+                .map(|(alias, _)| alias.clone())
+                .collect();
+            for alias in matched_pending {
+                self.pending_aliases.remove(&alias);
+                self.alias_specs.insert(alias, (*fid, Arc::clone(&spec)));
             }
         }
     }
 
     pub fn has_file(&self, filename: &str) -> bool {
-        self.file_specs.contains_key(filename)
+        self.file_spec(filename).is_some()
     }
 
-    /// Return a cheap `Arc` handle to the immutable slice spec for lock-free worker-thread verification.
+    pub fn has_registered_specs(&self) -> bool {
+        !self.specs_by_id.is_empty()
+    }
+
+    pub fn registration_generation(&self) -> u64 {
+        self.registration_gen
+    }
+
+    pub fn has_file_progress(&self, filename: &str) -> bool {
+        self.verified.contains_key(filename) || self.partial_crcs.contains_key(filename)
+    }
+
+    /// Return a cheap `Arc` handle to the immutable slice spec for lock-free worker-thread verification,
+    /// returning `None` if `filename` is unknown or ambiguous across registered PAR2 sets.
+    ///
+    /// Note: Non-exact / subdirectory basenames are intentionally NOT matched by name alone here;
+    /// non-exact filenames must confirm identity via `hash_16k` ([`Self::try_bind_by_prefix`] /
+    /// [`Self::try_bind_by_digest_16k`]) before applying authoritative truncation or eviction.
     pub fn file_spec(&self, filename: &str) -> Option<Arc<Par2FileSpec>> {
-        self.file_specs.get(filename).cloned()
+        if let Some((_, spec)) = self.alias_specs.get(filename) {
+            return Some(Arc::clone(spec));
+        }
+        if !self.ambiguous_names.contains(filename) {
+            if let Some(spec) = self.file_specs.get(filename) {
+                return Some(Arc::clone(spec));
+            }
+        }
+        None
+    }
+
+    /// Compute the 16-byte MD5 of the first 16,384 bytes when `prefix.len() >= 16384`.
+    pub fn compute_prefix_16k_md5(prefix: &[u8]) -> Option<[u8; 16]> {
+        (prefix.len() >= 16384).then(|| Md5::digest(&prefix[..16384]).into())
+    }
+
+    /// Attempt to bind `filename` using a precomputed 16 KiB prefix MD5 (`0` I/O, `0` hashing).
+    /// Binds only when strictly 1 registered descriptor with `length >= 16384` matches `digest_16k`.
+    pub fn try_bind_by_digest_16k(
+        &mut self,
+        filename: &str,
+        digest_16k: [u8; 16],
+    ) -> Option<Arc<Par2FileSpec>> {
+        if let Some(existing) = self.file_spec(filename) {
+            return Some(existing);
+        }
+        if self.specs_by_id.is_empty() {
+            return None;
+        }
+        let mut found: Option<([u8; 16], Arc<Par2FileSpec>)> = None;
+        for (fid, reg) in &self.specs_by_id {
+            if reg.spec.length >= 16384 && reg.hash_16k == digest_16k {
+                if found.is_some() {
+                    // Ambiguous: >= 2 distinct `file_id`s share this `hash_16k`.
+                    return None;
+                }
+                let _ = &reg.canonical_name;
+                found = Some((*fid, Arc::clone(&reg.spec)));
+            }
+        }
+        let (fid, spec) = found?;
+        self.alias_specs
+            .insert(filename.to_string(), (fid, Arc::clone(&spec)));
+        Some(spec)
+    }
+
+    /// Attempt to confirm and bind an obfuscated or ambiguous `filename` using the verified
+    /// leading bytes starting at offset `0`.
+    ///
+    /// - For files of length `>= 16384`, requires `prefix.len() >= 16384` and matches `MD5(prefix[..16384])`
+    ///   against `Par2FileDesc.hash_16k`.
+    /// - For short files (`< 16384`), matches only when `exact_len_if_short` is provided and equals
+    ///   both `prefix.len()` and `desc.length`.
+    /// - If 0 or `>= 2` distinct `file_id`s match, leaves identity undetermined (`None`) so another
+    ///   volume's boundary is never applied by mistake.
+    pub fn try_bind_by_prefix(
+        &mut self,
+        filename: &str,
+        prefix: &[u8],
+        exact_len_if_short: Option<u64>,
+    ) -> Option<Arc<Par2FileSpec>> {
+        if let Some(existing) = self.file_spec(filename) {
+            return Some(existing);
+        }
+        if self.specs_by_id.is_empty() {
+            return None;
+        }
+
+        if prefix.len() >= 16384 {
+            let digest: [u8; 16] = Md5::digest(&prefix[..16384]).into();
+            return self.try_bind_by_digest_16k(filename, digest);
+        }
+        let exact_len = exact_len_if_short?;
+        if exact_len >= 16384 || prefix.len() as u64 != exact_len {
+            return None;
+        }
+        let digest: [u8; 16] = Md5::digest(prefix).into();
+        let matched: Vec<([u8; 16], Arc<Par2FileSpec>)> = self
+            .specs_by_id
+            .iter()
+            .filter(|&(_, reg)| reg.spec.length == exact_len && reg.hash_16k == digest)
+            .map(|(fid, reg)| (*fid, Arc::clone(&reg.spec)))
+            .collect();
+
+        if matched.len() == 1 {
+            let (fid, spec) = matched.into_iter().next().unwrap();
+            let _ = &self.specs_by_id[&fid].canonical_name;
+            self.alias_specs
+                .insert(filename.to_string(), (fid, Arc::clone(&spec)));
+            Some(spec)
+        } else {
+            None
+        }
+    }
+
+    /// Invalidate any cached verified or partial slice state overlapping `[offset, offset + len)`.
+    pub fn invalidate_byte_range(&mut self, filename: &str, offset: u64, len: u64) {
+        if len == 0 {
+            return;
+        }
+        let Some(spec) = self.file_spec(filename) else {
+            return;
+        };
+        if spec.slice_size == 0 {
+            return;
+        }
+        let first_slice = (offset / spec.slice_size) as usize;
+        let last_end = offset.saturating_add(len).saturating_sub(1);
+        let last_slice = (last_end / spec.slice_size) as usize;
+        for sidx in first_slice..=last_slice {
+            if self
+                .verified
+                .get_mut(filename)
+                .and_then(|m| m.remove(&sidx))
+                .is_some()
+            {
+                self.streaming_verified_slices = self.streaming_verified_slices.saturating_sub(1);
+            }
+            if let Some(partials) = self.partial_crcs.get_mut(filename) {
+                partials.insert(sidx, PartialSliceCrc::Uncombinable);
+            }
+        }
     }
 
     /// Drop cached verified and partial slice state for a single file without discarding
@@ -723,11 +926,21 @@ impl StreamingPar2Verifier {
                 uncombinable.insert(fname.clone(), uncomb_vec);
             }
         }
+        let mut aliases = HashMap::new();
+        for (alias, (fid, _)) in &self.alias_specs {
+            aliases.insert(alias.clone(), hex::encode(fid));
+        }
+        for (alias, fid) in &self.pending_aliases {
+            aliases
+                .entry(alias.clone())
+                .or_insert_with(|| hex::encode(fid));
+        }
         StreamingPar2Snapshot {
             full_md5_verified,
             verified,
             partial_runs,
             uncombinable,
+            aliases,
         }
     }
 
@@ -764,6 +977,18 @@ impl StreamingPar2Verifier {
                 file_partials.insert(sidx, PartialSliceCrc::Uncombinable);
             }
         }
+        for (alias, fid_hex) in &snap.aliases {
+            if let Ok(bytes) = hex::decode(fid_hex) {
+                if let Ok(fid) = <[u8; 16]>::try_from(bytes.as_slice()) {
+                    if let Some(reg) = self.specs_by_id.get(&fid) {
+                        self.alias_specs
+                            .insert(alias.clone(), (fid, Arc::clone(&reg.spec)));
+                    } else {
+                        self.pending_aliases.insert(alias.clone(), fid);
+                    }
+                }
+            }
+        }
     }
 
     /// Record pre-computed slice verification results produced off-thread by [`verify_par2_range`].
@@ -792,7 +1017,7 @@ impl StreamingPar2Verifier {
         if fragments.is_empty() {
             return;
         }
-        let Some(spec) = self.file_specs.get(filename) else {
+        let Some(spec) = self.file_spec(filename) else {
             return;
         };
         let slice_size = spec.slice_size;
@@ -953,7 +1178,7 @@ impl StreamingPar2Verifier {
         segment_crc32: Option<u32>,
         full_md5_verify: bool,
     ) {
-        let Some(spec) = self.file_specs.get(filename) else {
+        let Some(spec) = self.file_spec(filename) else {
             return;
         };
         let slice_size = spec.slice_size;

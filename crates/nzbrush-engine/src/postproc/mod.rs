@@ -3,7 +3,7 @@ mod fs_ops;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use fs_ops::sanitize_error_paths_for_config;
+pub(crate) use fs_ops::{is_par2_file_path, sanitize_error_paths_for_config};
 
 use archive_ops::{
     collect_rar_candidates, find_archive_entrypoints, needs_pre_unpack_rar_recovery,
@@ -1222,11 +1222,7 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
 
     let work_files = list_non_meta_files(&job.work_dir)?;
     for f in work_files {
-        let fname = f
-            .file_name()
-            .map(|s| s.to_string_lossy().to_ascii_lowercase())
-            .unwrap_or_default();
-        let is_par2 = fname.ends_with(".par2");
+        let is_par2 = fs_ops::is_par2_file_path(&f);
         let is_rev = is_rar_rev_file(&f);
         let is_archive = archive_source_files.contains(&f);
 

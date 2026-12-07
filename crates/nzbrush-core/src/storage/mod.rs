@@ -220,6 +220,25 @@ impl RangeSet {
             .is_some_and(|(_, &e)| e >= end)
     }
 
+    pub fn overlaps(&self, start: u64, end: u64) -> bool {
+        if end <= start {
+            return false;
+        }
+        if self
+            .intervals
+            .range(..=start)
+            .next_back()
+            .is_some_and(|(_, &e)| e > start)
+        {
+            return true;
+        }
+        self.intervals.range(start..end).next().is_some()
+    }
+
+    pub fn max_end(&self) -> u64 {
+        self.intervals.values().next_back().copied().unwrap_or(0)
+    }
+
     pub fn covered_bytes(&self) -> u64 {
         self.intervals.iter().map(|(&s, &e)| e - s).sum()
     }
@@ -360,6 +379,17 @@ pub struct FileAssembler {
     direct_write: bool,
     cache_limit_bytes: usize,
     total_size: Option<u64>,
+    /// Authoritative file length confirmed from a matching PAR2 File Description.
+    authoritative_size: Option<u64>,
+    /// First whole-file size hint seen in `=ybegin size=...` when no authoritative PAR2 size is known.
+    tentative_yenc_size: Option<u64>,
+    /// Diagnostic reason if yEnc segments reported conflicting `=ybegin size` values or
+    /// `=ypart end > =ybegin size` while no authoritative PAR2 size is known.
+    tentative_size_conflict: Option<String>,
+    /// Diagnostic reason if two segments covered overlapping byte ranges with conflicting content.
+    overlap_conflict: Option<String>,
+    /// Whether yEnc segment headers exhibited size conflicts (`=ybegin size` mismatch or `end > size`).
+    yenc_headers_conflicted: bool,
     declared_file_crc32: Option<u32>,
     /// Persistent open file handle (opened lazily without truncating existing data).
     open_file: Option<File>,
@@ -379,6 +409,9 @@ pub struct FileAssembler {
     metrics: Arc<StorageMetrics>,
 }
 
+/// Maximum provisional segment end offset accepted before an authoritative PAR2 boundary is known.
+const MAX_TENTATIVE_FILE_OFFSET: u64 = 1024 * 1024 * 1024 * 1024; // 1 TiB
+
 impl FileAssembler {
     pub fn new(
         path: PathBuf,
@@ -391,6 +424,11 @@ impl FileAssembler {
             direct_write,
             cache_limit_bytes: cache_limit_bytes.max(4096),
             total_size: None,
+            authoritative_size: None,
+            tentative_yenc_size: None,
+            tentative_size_conflict: None,
+            overlap_conflict: None,
+            yenc_headers_conflicted: false,
             declared_file_crc32: None,
             open_file: None,
             pending_cache: BTreeMap::new(),
@@ -434,17 +472,36 @@ impl FileAssembler {
 
     /// Restore persisted verified segment records after a clean restart without re-reading disk,
     /// enabling zero-reread whole-file CRC32 combination on [`Self::finalize`].
-    pub fn restore_verified_segments(&mut self, persisted_segments: Vec<VerifiedSegmentRecord>) {
+    /// Returns any conflicting overlapping segment numbers that were skipped so callers can
+    /// invalidate/reconcile persisted state rather than leaving SQLite out of sync.
+    pub fn restore_verified_segments(
+        &mut self,
+        persisted_segments: Vec<VerifiedSegmentRecord>,
+    ) -> Vec<u32> {
+        let mut skipped_conflicts = Vec::new();
         for seg in persisted_segments {
             if seg.len == 0 {
                 continue;
             }
             let end = seg.offset.saturating_add(seg.len);
+            if self.verified_ranges.overlaps(seg.offset, end)
+                && !self.verified_segments.values().any(|s| {
+                    s.offset == seg.offset && s.len == seg.len && s.crc32 == seg.crc32
+                })
+            {
+                self.overlap_conflict = Some(format!(
+                    "Conflicting overlapping persisted segment #{} at [{}, {end})",
+                    seg.seg_number, seg.offset
+                ));
+                skipped_conflicts.push(seg.seg_number);
+                continue;
+            }
             self.written_ranges.insert(seg.offset, end);
             self.verified_ranges.insert(seg.offset, end);
             self.verified_segments.insert(seg.seg_number, seg);
         }
         self.seq_cursor = self.written_ranges.contiguous_prefix();
+        skipped_conflicts
     }
 
     /// Release the persistent open file handle after flushing so on-disk metadata (`len`, `mtime`)
@@ -460,11 +517,330 @@ impl FileAssembler {
         declared_file_crc32: Option<u32>,
     ) {
         if let Some(sz) = total_size {
-            self.total_size = Some(sz);
+            if self.authoritative_size.is_none() {
+                self.total_size = Some(sz);
+                self.tentative_yenc_size = Some(sz);
+                let max_end = self.verified_ranges.max_end();
+                if max_end > sz && self.tentative_size_conflict.is_none() {
+                    self.yenc_headers_conflicted = true;
+                    self.tentative_size_conflict = Some(format!(
+                        "Persisted verified range end ({max_end}) exceeds declared yEnc file size {sz}"
+                    ));
+                }
+            }
         }
         if let Some(crc) = declared_file_crc32 {
             self.declared_file_crc32 = Some(crc);
         }
+    }
+
+    pub fn authoritative_size(&self) -> Option<u64> {
+        self.authoritative_size
+    }
+
+    pub fn has_tentative_size_conflict(&self) -> bool {
+        self.authoritative_size.is_none() && self.tentative_size_conflict.is_some()
+    }
+
+    pub fn tentative_size_conflict(&self) -> Option<&str> {
+        if self.authoritative_size.is_some() {
+            None
+        } else {
+            self.tentative_size_conflict.as_deref()
+        }
+    }
+
+    pub fn overlap_conflict(&self) -> Option<&str> {
+        self.overlap_conflict.as_deref()
+    }
+
+    /// Confirm or update the authoritative PAR2 file length, replacing any tentative yEnc size
+    /// hint and re-validating all cached and flushed ranges against `authoritative_len`.
+    pub fn apply_authoritative_size(
+        &mut self,
+        authoritative_len: u64,
+    ) -> Result<AuthoritativeSizeReport> {
+        if self
+            .tentative_yenc_size
+            .is_some_and(|hint| hint != authoritative_len)
+        {
+            self.yenc_headers_conflicted = true;
+        }
+        self.authoritative_size = Some(authoritative_len);
+        self.total_size = Some(authoritative_len);
+        self.tentative_size_conflict = None;
+
+        // 1. Evict any cached chunks extending past `authoritative_len`.
+        let bad_cache_offsets: Vec<u64> = self
+            .pending_cache
+            .iter()
+            .filter(|&(&off, buf)| {
+                off.checked_add(buf.len() as u64)
+                    .is_none_or(|end| end > authoritative_len)
+            })
+            .map(|(&off, _)| off)
+            .collect();
+        for off in bad_cache_offsets {
+            if let Some(buf) = self.pending_cache.remove(&off) {
+                let blen = buf.len();
+                self.cached_bytes = self.cached_bytes.saturating_sub(blen);
+                self.metrics.record_cache_sub(blen);
+                release_article_buf(buf);
+            }
+        }
+
+        // 2. Evict any verified segment records extending past `authoritative_len`.
+        let bad_seg_nums: Vec<u32> = self
+            .verified_segments
+            .iter()
+            .filter(|&(_, rec)| {
+                rec.offset
+                    .checked_add(rec.len)
+                    .is_none_or(|end| end > authoritative_len)
+            })
+            .map(|(&seg_num, _)| seg_num)
+            .collect();
+
+        let mut evicted_segments = Vec::with_capacity(bad_seg_nums.len());
+        let mut evicted_bytes = 0u64;
+        for seg_num in bad_seg_nums {
+            if let Some(bad) = self.verified_segments.remove(&seg_num) {
+                let bad_end = bad.offset.saturating_add(bad.len);
+                self.written_ranges.remove_range(bad.offset, bad_end);
+                self.verified_ranges.remove_range(bad.offset, bad_end);
+                evicted_segments.push(seg_num);
+                evicted_bytes = evicted_bytes.saturating_add(bad.len);
+            }
+        }
+        if authoritative_len < u64::MAX {
+            self.written_ranges
+                .remove_range(authoritative_len, u64::MAX);
+            self.verified_ranges
+                .remove_range(authoritative_len, u64::MAX);
+        }
+
+        // Ensure surviving segments remain accurately represented in `verified_ranges` / `written_ranges`.
+        let surviving_segments: Vec<VerifiedSegmentRecord> =
+            self.verified_segments.values().cloned().collect();
+        for seg in &surviving_segments {
+            if seg.len == 0 {
+                continue;
+            }
+            let end = seg.offset + seg.len;
+            self.verified_ranges.insert(seg.offset, end);
+            if !self.pending_cache.contains_key(&seg.offset) {
+                self.written_ranges.insert(seg.offset, end);
+            }
+        }
+        self.seq_cursor = self.written_ranges.contiguous_prefix();
+
+        // 3. Truncate on-disk file if any previously flushed bytes extended past `authoritative_len`.
+        if self.open_file.is_some() || self.path.is_file() {
+            let file = self.ensure_open_file()?;
+            if file.metadata()?.len() > authoritative_len {
+                file.set_len(authoritative_len).map_err(map_disk_err)?;
+                file.flush().map_err(map_disk_err)?;
+            }
+        }
+
+        if !self.direct_write && !self.pending_cache.is_empty() {
+            self.flush_available()?;
+        }
+
+        Ok(AuthoritativeSizeReport {
+            evicted_segments,
+            evicted_bytes,
+            surviving_segments,
+        })
+    }
+
+    /// Read up to `max_bytes` from the verified contiguous prefix `[0 .. min(contiguous_prefix, max_bytes))`,
+    /// sourcing bytes from in-memory `pending_cache` first and falling back to on-disk ranges.
+    pub fn read_verified_prefix(&mut self, max_bytes: usize) -> Result<Option<Vec<u8>>> {
+        let avail = self.verified_ranges.contiguous_prefix();
+        if avail == 0 || max_bytes == 0 {
+            return Ok(None);
+        }
+        let want = (avail.min(max_bytes as u64)) as usize;
+        self.read_verified_range(0, want).map(Some)
+    }
+
+    fn read_verified_range(&self, start: u64, len: usize) -> Result<Vec<u8>> {
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let end = start.saturating_add(len as u64);
+        // Fast path: entire range sits inside a single in-memory `pending_cache` chunk.
+        if let Some((&c_off, buf)) = self.pending_cache.range(..=start).next_back() {
+            let c_end = c_off.saturating_add(buf.len() as u64);
+            if c_end >= end {
+                let rel = (start - c_off) as usize;
+                return Ok(buf[rel..rel + len].to_vec());
+            }
+        }
+
+        let mut out = vec![0u8; len];
+        if self.written_ranges.overlaps(start, end) && self.path.is_file() {
+            let mut f = File::open(&self.path)?;
+            let disk_len = f.metadata()?.len();
+            if start < disk_len {
+                let to_read = ((disk_len - start) as usize).min(len);
+                f.seek(SeekFrom::Start(start))?;
+                let mut got = 0usize;
+                while got < to_read {
+                    let n = f.read(&mut out[got..to_read])?;
+                    if n == 0 {
+                        break;
+                    }
+                    got += n;
+                }
+                self.metrics.record_read(got as u64);
+            }
+        }
+
+        // Overlay any un-flushed in-memory `pending_cache` chunks intersecting `[start, end)`.
+        let first_key = self
+            .pending_cache
+            .range(..=start)
+            .next_back()
+            .map(|(&k, _)| k)
+            .unwrap_or(start);
+        for (&c_off, buf) in self.pending_cache.range(first_key..end) {
+            let c_end = c_off.saturating_add(buf.len() as u64);
+            let ov_s = start.max(c_off);
+            let ov_e = end.min(c_end);
+            if ov_e > ov_s {
+                let dst0 = (ov_s - start) as usize;
+                let src0 = (ov_s - c_off) as usize;
+                let n = (ov_e - ov_s) as usize;
+                out[dst0..dst0 + n].copy_from_slice(&buf[src0..src0 + n]);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Prepare in-memory PAR2 slice verification updates for all surviving segments that require
+    /// zero disk I/O, and return any `(offset, len, seg_crc32)` ranges that must be read from disk
+    /// off-thread (e.g. flushed segments straddling a slice boundary, or on-disk full-MD5 slices).
+    pub fn prepare_backfill_par2(
+        &self,
+        spec: &crate::par2::Par2FileSpec,
+        filename: &str,
+        verifier: &mut crate::par2::StreamingPar2Verifier,
+        full_md5_verify: bool,
+    ) -> Vec<(u64, usize, Option<u32>)> {
+        let mut disk_reads = Vec::new();
+        if spec.slice_size == 0 || spec.length == 0 || self.verified_segments.is_empty() {
+            return disk_reads;
+        }
+        if full_md5_verify {
+            for sidx in 0..spec.checksums.len() {
+                if verifier
+                    .get_cached_slice_status(filename)
+                    .is_some_and(|m| m.contains_key(&sidx))
+                {
+                    continue;
+                }
+                let s_start = (sidx as u64) * spec.slice_size;
+                if s_start >= spec.length {
+                    break;
+                }
+                let s_end = (s_start + spec.slice_size).min(spec.length);
+                if !self.verified_ranges.contains_range(s_start, s_end) {
+                    continue;
+                }
+                let len = (s_end - s_start) as usize;
+                if let Some((&c_off, buf)) = self.pending_cache.range(..=s_start).next_back() {
+                    if c_off.saturating_add(buf.len() as u64) >= s_end {
+                        let rel = (s_start - c_off) as usize;
+                        let hits = crate::par2::verify_par2_range_fast(
+                            spec,
+                            s_start,
+                            &buf[rel..rel + len],
+                            spec.length,
+                            None,
+                            true,
+                        );
+                        verifier.record_verified_slices(filename, &hits);
+                        continue;
+                    }
+                }
+                disk_reads.push((s_start, len, None));
+            }
+            return disk_reads;
+        }
+
+        let mut segs: Vec<(u64, u64, u32)> = self
+            .verified_segments
+            .values()
+            .map(|s| (s.offset, s.len, s.crc32))
+            .collect();
+        segs.sort_by_key(|s| s.0);
+
+        for (off, len, crc32) in segs {
+            if len == 0 || off.checked_add(len).is_none_or(|e| e > spec.length) {
+                continue;
+            }
+            if let Some(buf) = self.pending_cache.get(&off) {
+                if buf.len() as u64 == len {
+                    let frags = crate::par2::compute_par2_range_crc_fragments(
+                        spec,
+                        off,
+                        buf,
+                        spec.length,
+                        Some(crc32),
+                    );
+                    verifier.record_slice_crc_fragments(filename, &frags);
+                    continue;
+                }
+            }
+            let first_slice = (off / spec.slice_size) as usize;
+            let last_slice = ((off + len - 1) / spec.slice_size) as usize;
+            if first_slice == last_slice {
+                if first_slice < spec.checksums.len() {
+                    let s_start = (first_slice as u64) * spec.slice_size;
+                    let frag = crate::par2::Par2SliceCrcFragment {
+                        slice_idx: first_slice,
+                        rel_start: (off - s_start) as usize,
+                        rel_len: len as usize,
+                        crc32,
+                    };
+                    verifier.record_slice_crc_fragments(filename, std::slice::from_ref(&frag));
+                }
+                continue;
+            }
+            disk_reads.push((off, len as usize, Some(crc32)));
+        }
+        disk_reads
+    }
+
+    /// Backfill `StreamingPar2Verifier` slice verification state from all surviving verified
+    /// segments currently held in cache or on disk (used when PAR2 arrives or binds late).
+    pub fn backfill_streaming_par2(
+        &mut self,
+        spec: &crate::par2::Par2FileSpec,
+        filename: &str,
+        verifier: &mut crate::par2::StreamingPar2Verifier,
+        full_md5_verify: bool,
+    ) -> Result<()> {
+        let disk_reads = self.prepare_backfill_par2(spec, filename, verifier, full_md5_verify);
+        if disk_reads.is_empty() {
+            return Ok(());
+        }
+        for (start, len, pre_crc) in disk_reads {
+            let bytes = self.read_verified_range(start, len)?;
+            if full_md5_verify {
+                let hits =
+                    crate::par2::verify_par2_range_fast(spec, start, &bytes, spec.length, pre_crc, true);
+                verifier.record_verified_slices(filename, &hits);
+            } else {
+                let frags = crate::par2::compute_par2_range_crc_fragments(
+                    spec, start, &bytes, spec.length, pre_crc,
+                );
+                verifier.record_slice_crc_fragments(filename, &frags);
+            }
+        }
+        Ok(())
     }
 
     fn ensure_open_file(&mut self) -> Result<&mut File> {
@@ -506,8 +882,26 @@ impl FileAssembler {
         self.declared_file_crc32
     }
 
-    pub fn verified_ranges(&self) -> &RangeSet {
-        &self.verified_ranges
+    pub fn contiguous_verified_prefix(&self) -> u64 {
+        self.verified_ranges.contiguous_prefix()
+    }
+
+    /// If verified bytes cover `[0, len)` with zero gaps (`len > 0`), return `Some(len)`.
+    pub fn contiguous_complete_len(&self) -> Option<u64> {
+        let contig = self.verified_ranges.contiguous_prefix();
+        (contig > 0 && contig == self.verified_ranges.max_end()).then_some(contig)
+    }
+
+    /// Returns `true` if flushed on-disk bytes cover `[0, expected_len)` completely with no tail excess.
+    pub fn has_complete_written_coverage(&self, expected_len: u64) -> bool {
+        self.written_ranges.is_complete(expected_len)
+            && self.written_ranges.max_end() <= expected_len
+    }
+
+    /// Returns `true` if verified ranges (in cache or on disk) cover `[0, expected_len)` completely.
+    pub fn has_complete_verified_coverage(&self, expected_len: u64) -> bool {
+        self.verified_ranges.is_complete(expected_len)
+            && self.verified_ranges.max_end() <= expected_len
     }
 
     /// Snapshot the flushed on-disk ranges and metadata for a clean resume checkpoint.
@@ -537,8 +931,9 @@ impl FileAssembler {
         self.cached_bytes
     }
 
-    /// Accept a verified decoded segment. Idempotent if the same segment/range was already verified.
-    /// Returns `true` if new bytes were accepted, `false` if duplicate.
+    /// Accept a verified decoded segment. Idempotent if the same segment/range was already verified
+    /// with identical bounds and CRC32.
+    /// Returns `true` if new bytes were accepted, `false` if exact idempotent duplicate.
     pub fn write_segment(
         &mut self,
         seg_number: u32,
@@ -548,39 +943,112 @@ impl FileAssembler {
         total_size: u64,
         declared_file_crc32: Option<u32>,
     ) -> Result<bool> {
-        if let Some(prev_total) = self.total_size {
-            if prev_total != total_size {
-                release_article_buf(data);
-                return Err(NzbError::Integrity(format!(
-                    "Conflicting total file size across segments: {prev_total} vs {total_size}"
-                )));
-            }
-        } else {
-            self.total_size = Some(total_size);
-        }
-
-        if let Some(fcrc) = declared_file_crc32 {
-            self.declared_file_crc32 = Some(fcrc);
-        }
-
         let len = data.len() as u64;
         let Some(end) = offset.checked_add(len) else {
             release_article_buf(data);
             return Err(NzbError::Integrity("Segment offset overflow".into()));
         };
+
         if end > total_size {
-            release_article_buf(data);
-            return Err(NzbError::Integrity(format!(
-                "Segment range [{offset}, {end}) exceeds total file size {total_size}"
-            )));
+            self.yenc_headers_conflicted = true;
+        }
+        if let Some(prev_hint) = self.tentative_yenc_size {
+            if prev_hint != total_size {
+                self.yenc_headers_conflicted = true;
+            }
+        } else {
+            self.tentative_yenc_size = Some(total_size);
         }
 
-        // Idempotent duplicate check
-        if self.verified_segments.contains_key(&seg_number)
-            || self.verified_ranges.contains_range(offset, end)
-        {
+        if let Some(auth_len) = self.authoritative_size {
+            self.total_size = Some(auth_len);
+            if end > auth_len {
+                release_article_buf(data);
+                return Err(NzbError::Integrity(format!(
+                    "Segment #{seg_number} range [{offset}, {end}) exceeds authoritative PAR2 file size {auth_len}"
+                )));
+            }
+        } else {
+            if end > MAX_TENTATIVE_FILE_OFFSET {
+                release_article_buf(data);
+                return Err(NzbError::Integrity(format!(
+                    "Segment #{seg_number} range [{offset}, {end}) exceeds maximum tentative file offset"
+                )));
+            }
+            let first_hint = self.tentative_yenc_size.unwrap_or(total_size);
+            self.total_size = Some(first_hint);
+            if first_hint != total_size && self.tentative_size_conflict.is_none() {
+                self.tentative_size_conflict = Some(format!(
+                    "Conflicting total file size across segments: {first_hint} vs {total_size}"
+                ));
+            }
+            if (end > total_size || end > first_hint) && self.tentative_size_conflict.is_none() {
+                let ref_sz = if end > total_size {
+                    total_size
+                } else {
+                    first_hint
+                };
+                self.tentative_size_conflict = Some(format!(
+                    "Segment #{seg_number} range [{offset}, {end}) exceeds declared yEnc file size {ref_sz}"
+                ));
+            }
+        }
+
+        if let Some(fcrc) = declared_file_crc32 {
+            if let Some(prev_fcrc) = self.declared_file_crc32 {
+                if prev_fcrc != fcrc {
+                    self.yenc_headers_conflicted = true;
+                }
+            }
+            self.declared_file_crc32 = Some(fcrc);
+        }
+
+        // Idempotent duplicate vs conflicting overlap check
+        if let Some(existing) = self.verified_segments.get(&seg_number) {
+            if existing.offset == offset && existing.len == len && existing.crc32 == seg_crc32 {
+                release_article_buf(data);
+                return Ok(false);
+            }
+            let msg = format!(
+                "Conflicting duplicate segment #{seg_number}: existing [{}, {}) crc={:08x} vs [{offset}, {end}) crc={seg_crc32:08x}",
+                existing.offset,
+                existing.offset.saturating_add(existing.len),
+                existing.crc32
+            );
+            self.overlap_conflict = Some(msg.clone());
             release_article_buf(data);
-            return Ok(false);
+            return Err(NzbError::Integrity(msg));
+        }
+
+        if len > 0 && self.verified_ranges.overlaps(offset, end) {
+            let exact_seg_match = self
+                .verified_segments
+                .values()
+                .any(|s| s.offset == offset && s.len == len && s.crc32 == seg_crc32);
+            if exact_seg_match {
+                release_article_buf(data);
+                return Ok(false);
+            }
+            let overlaps_known_seg = self.verified_segments.values().any(|s| {
+                let s_end = s.offset.saturating_add(s.len);
+                s.offset < end && offset < s_end
+            });
+            if !overlaps_known_seg && self.verified_ranges.contains_range(offset, end) {
+                if let Ok(existing_bytes) = self.read_verified_range(offset, len as usize) {
+                    if existing_bytes.len() as u64 == len
+                        && crc32fast::hash(&existing_bytes) == seg_crc32
+                    {
+                        release_article_buf(data);
+                        return Ok(false);
+                    }
+                }
+            }
+            let msg = format!(
+                "Conflicting overlapping segment #{seg_number} at [{offset}, {end}) overlaps already-verified bytes"
+            );
+            self.overlap_conflict = Some(msg.clone());
+            release_article_buf(data);
+            return Err(NzbError::Integrity(msg));
         }
 
         let rec = VerifiedSegmentRecord {
@@ -837,9 +1305,27 @@ impl FileAssembler {
     pub fn finalize(&mut self) -> Result<FileFinalizeReport> {
         self.flush_all()?;
 
+        if let Some(ref conflict) = self.overlap_conflict {
+            return Err(NzbError::Integrity(conflict.clone()));
+        }
+
+        if self.authoritative_size.is_none() {
+            if let Some(ref conflict) = self.tentative_size_conflict {
+                return Err(NzbError::Integrity(conflict.clone()));
+            }
+        }
+
         let total_size = self
             .total_size
             .ok_or_else(|| NzbError::Integrity("Cannot finalize file with unknown total size".into()))?;
+
+        let max_written = self.written_ranges.max_end();
+        if max_written > total_size {
+            return Err(NzbError::Integrity(format!(
+                "Written byte range end ({max_written}) exceeds expected file size ({total_size}) on '{}'",
+                self.path.display()
+            )));
+        }
 
         if !self.written_ranges.is_complete(total_size) {
             let missing = self.written_ranges.missing_ranges(total_size);
@@ -863,7 +1349,11 @@ impl FileAssembler {
 
         // Verify whole-file CRC32 if declared in yEnc — combine per-segment CRC32s mathematically
         // with ZERO disk re-read whenever verified segments partition [0, total_size) cleanly!
-        let computed_crc32 = if self.declared_file_crc32.is_some() {
+        // When authoritative PAR2 size governs a stream with conflicted/obfuscated yEnc headers,
+        // whole-file yEnc `crc32=` trailers are untrusted and superseded by PAR2 verification.
+        let verify_whole_crc = self.declared_file_crc32.is_some()
+            && !(self.authoritative_size.is_some() && self.yenc_headers_conflicted);
+        let computed_crc32 = if verify_whole_crc {
             let crc = match self.try_combine_segment_crc32(total_size) {
                 Some(combined) => combined,
                 None => compute_file_crc32(&self.path, &self.metrics)?,
@@ -911,7 +1401,19 @@ impl FileAssembler {
         par2_spec: Option<&crate::par2::Par2FileSpec>,
     ) -> Result<ReconcileReport> {
         self.open_file = None;
-        self.total_size = total_size;
+        self.tentative_yenc_size = total_size;
+        self.tentative_size_conflict = None;
+        self.overlap_conflict = None;
+        if let Some(spec) = par2_spec {
+            self.authoritative_size = Some(spec.length);
+            self.total_size = Some(spec.length);
+            if total_size.is_some_and(|ts| ts != spec.length) {
+                self.yenc_headers_conflicted = true;
+            }
+        } else {
+            self.authoritative_size = None;
+            self.total_size = total_size;
+        }
         self.declared_file_crc32 = declared_crc32;
         self.written_ranges = RangeSet::new();
         self.verified_ranges = RangeSet::new();
@@ -919,15 +1421,18 @@ impl FileAssembler {
 
         let mut kept = Vec::new();
         let mut invalidated = Vec::new();
+        let mut invalidated_bytes = 0u64;
         let mut par2_fragments = Vec::new();
 
         if !self.path.exists() {
             for seg in persisted_segments {
+                invalidated_bytes = invalidated_bytes.saturating_add(seg.len);
                 invalidated.push(seg.seg_number);
             }
             return Ok(ReconcileReport {
                 kept_segments: kept,
                 invalidated_segments: invalidated,
+                invalidated_bytes,
                 par2_fragments,
             });
         }
@@ -937,10 +1442,25 @@ impl FileAssembler {
         let mut buf = Vec::new();
 
         for seg in persisted_segments {
-            let end = seg.offset.saturating_add(seg.len);
-            if end > file_len {
+            let Some(end) = seg.offset.checked_add(seg.len) else {
+                invalidated_bytes = invalidated_bytes.saturating_add(seg.len);
                 invalidated.push(seg.seg_number);
                 continue;
+            };
+            if end > file_len || self.authoritative_size.is_some_and(|auth| end > auth) {
+                invalidated_bytes = invalidated_bytes.saturating_add(seg.len);
+                invalidated.push(seg.seg_number);
+                continue;
+            }
+            if seg.len > 0 && self.verified_ranges.overlaps(seg.offset, end) {
+                let exact_dup = self.verified_segments.values().any(|s| {
+                    s.offset == seg.offset && s.len == seg.len && s.crc32 == seg.crc32
+                });
+                if !exact_dup {
+                    invalidated_bytes = invalidated_bytes.saturating_add(seg.len);
+                    invalidated.push(seg.seg_number);
+                    continue;
+                }
             }
             let seg_len = seg.len as usize;
             if buf.len() < seg_len {
@@ -949,21 +1469,23 @@ impl FileAssembler {
             if file.seek(SeekFrom::Start(seg.offset)).is_err()
                 || file.read_exact(&mut buf[..seg_len]).is_err()
             {
+                invalidated_bytes = invalidated_bytes.saturating_add(seg.len);
                 invalidated.push(seg.seg_number);
                 continue;
             }
             self.metrics.record_read(seg.len);
             let actual_crc = crc32fast::hash(&buf[..seg_len]);
             if actual_crc != seg.crc32 {
+                invalidated_bytes = invalidated_bytes.saturating_add(seg.len);
                 invalidated.push(seg.seg_number);
                 continue;
             }
-            if let (Some(spec), Some(ts)) = (par2_spec, total_size) {
+            if let Some(spec) = par2_spec {
                 let frags = crate::par2::compute_par2_range_crc_fragments(
                     spec,
                     seg.offset,
                     &buf[..seg_len],
-                    ts,
+                    spec.length,
                     Some(actual_crc),
                 );
                 par2_fragments.extend(frags);
@@ -973,12 +1495,31 @@ impl FileAssembler {
             kept.push(seg.seg_number);
             self.verified_segments.insert(seg.seg_number, seg);
         }
+        drop(file);
+
+        if let Some(auth_len) = self.authoritative_size {
+            if file_len > auth_len {
+                let f = self.ensure_open_file()?;
+                f.set_len(auth_len).map_err(map_disk_err)?;
+                f.flush().map_err(map_disk_err)?;
+                self.open_file = None;
+            }
+        } else if let Some(ts) = total_size {
+            let max_end = self.verified_ranges.max_end();
+            if max_end > ts {
+                self.yenc_headers_conflicted = true;
+                self.tentative_size_conflict = Some(format!(
+                    "Persisted verified range end ({max_end}) exceeds declared yEnc file size {ts}"
+                ));
+            }
+        }
 
         self.seq_cursor = self.written_ranges.contiguous_prefix();
 
         Ok(ReconcileReport {
             kept_segments: kept,
             invalidated_segments: invalidated,
+            invalidated_bytes,
             par2_fragments,
         })
     }
@@ -1037,10 +1578,18 @@ pub struct FileFinalizeReport {
     pub declared_crc32: Option<u32>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct AuthoritativeSizeReport {
+    pub evicted_segments: Vec<u32>,
+    pub evicted_bytes: u64,
+    pub surviving_segments: Vec<VerifiedSegmentRecord>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ReconcileReport {
     pub kept_segments: Vec<u32>,
     pub invalidated_segments: Vec<u32>,
+    pub invalidated_bytes: u64,
     pub par2_fragments: Vec<crate::par2::Par2SliceCrcFragment>,
 }
 
@@ -1147,386 +1696,4 @@ impl ResourceLimiter {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use tempfile::tempdir;
-
-    #[test]
-    fn test_range_set_out_of_order_and_duplicates() {
-        let mut rs = RangeSet::new();
-        assert_eq!(rs.insert(700, 1500), 800);
-        assert_eq!(rs.insert(1500, 2048), 548);
-        assert!(!rs.is_complete(2048));
-        assert_eq!(rs.missing_ranges(2048), vec![ByteRange { start: 0, end: 700 }]);
-        // Duplicate insert is idempotent
-        assert_eq!(rs.insert(700, 1500), 0);
-        assert_eq!(rs.insert(0, 700), 700);
-        assert!(rs.is_complete(2048));
-        assert!(rs.missing_ranges(2048).is_empty());
-    }
-
-    #[test]
-    fn test_direct_write_and_crash_reconcile() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("payload.bin");
-        let metrics = Arc::new(StorageMetrics::default());
-
-        let mut payload = Vec::with_capacity(2048);
-        for _ in 0..8 {
-            payload.extend(0u8..=255u8);
-        }
-
-        // Write part 3 and part 2 first (out of order)
-        let mut asm = FileAssembler::new(path.clone(), true, 1024, metrics.clone());
-        let p2 = payload[700..1500].to_vec();
-        let p3 = payload[1500..2048].to_vec();
-        assert!(asm.write_segment(3, 1500, p3.clone(), crc32fast::hash(&p3), 2048, Some(crc32fast::hash(&payload))).unwrap());
-        assert!(asm.write_segment(2, 700, p2.clone(), crc32fast::hash(&p2), 2048, None).unwrap());
-        asm.flush_available().unwrap();
-
-        // Simulate crash before part 1 arrives; even though file length is 2048 (sparse), it is NOT complete
-        assert_eq!(std::fs::metadata(&path).unwrap().len(), 2048);
-        assert!(asm.finalize().is_err());
-
-        let persisted: Vec<VerifiedSegmentRecord> = asm.verified_segments().values().cloned().collect();
-        drop(asm);
-
-        // Restart and reconcile
-        let mut asm2 = FileAssembler::new(path.clone(), true, 1024, metrics.clone());
-        let rep = asm2.reconcile_from_disk(Some(2048), Some(crc32fast::hash(&payload)), persisted).unwrap();
-        assert_eq!(rep.kept_segments, vec![2, 3]);
-        assert!(rep.invalidated_segments.is_empty());
-
-        // Write part 1 and finalize
-        let p1 = payload[0..700].to_vec();
-        assert!(asm2.write_segment(1, 0, p1.clone(), crc32fast::hash(&p1), 2048, None).unwrap());
-        // Duplicate part 2 should be no-op
-        assert!(!asm2.write_segment(2, 700, p2.clone(), crc32fast::hash(&p2), 2048, None).unwrap());
-
-        let fin = asm2.finalize().unwrap();
-        assert_eq!(fin.total_size, 2048);
-        assert_eq!(std::fs::read(&path).unwrap(), payload);
-    }
-
-    #[test]
-    fn test_sequential_mode_out_of_order_spill_and_finalize() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("ooo_seq.bin");
-        let metrics = Arc::new(StorageMetrics::default());
-
-        // 120 segments of 1024 bytes = 120 KiB total, with a 16 KiB cache limit so multiple spills occur.
-        let seg_size = 1024usize;
-        let num_segs = 120usize;
-        let total = (seg_size * num_segs) as u64;
-        let payload: Vec<u8> = (0..(seg_size * num_segs))
-            .map(|i| ((i * 73 + 19) % 256) as u8)
-            .collect();
-        let whole_crc = crc32fast::hash(&payload);
-
-        let mut asm = FileAssembler::new(path.clone(), false, 16 * 1024, metrics.clone());
-
-        // Deliver segments 1..119 first while holding back segment 0, forcing multiple cache spills,
-        // then deliver segment 0, then deliver segments 100..120 out of order.
-        for idx in 1..100 {
-            let off = (idx * seg_size) as u64;
-            let chunk = payload[idx * seg_size..(idx + 1) * seg_size].to_vec();
-            let crc = crc32fast::hash(&chunk);
-            assert!(asm
-                .write_segment((idx + 1) as u32, off, chunk, crc, total, None)
-                .unwrap());
-        }
-
-        // Now deliver segment 0 (bridging the spilled range 1..100)
-        let seg0 = payload[0..seg_size].to_vec();
-        assert!(asm
-            .write_segment(1, 0, seg0.clone(), crc32fast::hash(&seg0), total, None)
-            .unwrap());
-
-        // Deliver remaining segments 100..120 in reverse order so tail sits in cache until finalize
-        for idx in (100..num_segs).rev() {
-            let off = (idx * seg_size) as u64;
-            let chunk = payload[idx * seg_size..(idx + 1) * seg_size].to_vec();
-            let crc = crc32fast::hash(&chunk);
-            let fcrc = if idx + 1 == num_segs {
-                Some(whole_crc)
-            } else {
-                None
-            };
-            assert!(asm
-                .write_segment((idx + 1) as u32, off, chunk, crc, total, fcrc)
-                .unwrap());
-        }
-
-        let fin = asm.finalize().unwrap();
-        assert_eq!(fin.total_size, total);
-        assert_eq!(fin.computed_crc32, Some(whole_crc));
-        assert_eq!(asm.cached_bytes(), 0);
-        assert_eq!(std::fs::read(&path).unwrap(), payload);
-    }
-
-    #[test]
-    fn test_vectored_flush_over_64_contiguous_segments() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("vectored.bin");
-        let metrics = Arc::new(StorageMetrics::default());
-
-        // 80 contiguous 1 KiB segments (exceeds MAX_IOV = 64) buffered in a 128 KiB cache
-        let seg_size = 1024usize;
-        let num_segs = 80usize;
-        let total = (seg_size * num_segs) as u64;
-        let payload: Vec<u8> = (0..(seg_size * num_segs))
-            .map(|i| ((i * 29 + 7) % 256) as u8)
-            .collect();
-        let whole_crc = crc32fast::hash(&payload);
-
-        let mut asm = FileAssembler::new(path.clone(), true, 128 * 1024, metrics.clone());
-        for idx in 0..num_segs {
-            let off = (idx * seg_size) as u64;
-            let chunk = payload[idx * seg_size..(idx + 1) * seg_size].to_vec();
-            let crc = crc32fast::hash(&chunk);
-            let fcrc = if idx + 1 == num_segs {
-                Some(whole_crc)
-            } else {
-                None
-            };
-            assert!(asm
-                .write_segment((idx + 1) as u32, off, chunk, crc, total, fcrc)
-                .unwrap());
-        }
-        assert_eq!(asm.cached_bytes(), seg_size * num_segs);
-
-        let fin = asm.finalize().unwrap();
-        assert_eq!(fin.total_size, total);
-        assert_eq!(fin.computed_crc32, Some(whole_crc));
-        assert_eq!(asm.cached_bytes(), 0);
-        assert_eq!(std::fs::read(&path).unwrap(), payload);
-    }
-
-    #[test]
-    fn test_preexisting_partial_file_preserved_and_resumed() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("partial.bin");
-        let metrics = Arc::new(StorageMetrics::default());
-
-        let payload: Vec<u8> = (0..4096).map(|i| ((i * 41 + 3) % 256) as u8).collect();
-        let whole_crc = crc32fast::hash(&payload);
-
-        // Pre-populate first 2048 bytes on disk as if from an earlier partial download
-        std::fs::write(&path, &payload[..2048]).unwrap();
-
-        let mut asm = FileAssembler::open_or_create(path.clone(), false, 4096, metrics.clone());
-        asm.set_expected_meta(Some(4096), Some(whole_crc));
-        asm.mark_preexisting_ranges(&[(0, 2048)]);
-
-        // Write the remaining second half
-        let tail = payload[2048..4096].to_vec();
-        assert!(asm
-            .write_segment(2, 2048, tail.clone(), crc32fast::hash(&tail), 4096, Some(whole_crc))
-            .unwrap());
-
-        let fin = asm.finalize().unwrap();
-        assert_eq!(fin.total_size, 4096);
-        assert_eq!(fin.computed_crc32, Some(whole_crc));
-        assert_eq!(std::fs::read(&path).unwrap(), payload);
-    }
-
-    #[test]
-    fn test_article_buf_pool_reuse_and_bounds() {
-        // Clear any pre-existing pooled buffers from concurrent tests in this process,
-        // using a test-only mutex so parallel pool tests cannot interleave.
-        static POOL_TEST_LOCK: Mutex<()> = Mutex::new(());
-        let _guard = POOL_TEST_LOCK.lock();
-        ARTICLE_BUF_POOL.lock().clear();
-
-        // Out-of-range buffers (< 64 KiB or > 2 MiB) are never pooled.
-        release_article_buf(Vec::with_capacity(16 * 1024));
-        release_article_buf(Vec::with_capacity(3 * 1024 * 1024));
-        assert_eq!(ARTICLE_BUF_POOL.lock().len(), 0);
-
-        // Exact reuse returns the same backing allocation, cleared.
-        let mut buf = Vec::with_capacity(256 * 1024);
-        buf.extend_from_slice(&[0xAB; 1024]);
-        let ptr_before = buf.as_ptr();
-        release_article_buf(buf);
-        assert_eq!(ARTICLE_BUF_POOL.lock().len(), 1);
-
-        let reused = acquire_article_buf(256 * 1024);
-        assert!(reused.is_empty());
-        assert!(reused.capacity() >= 256 * 1024);
-        assert_eq!(reused.as_ptr(), ptr_before);
-        assert_eq!(ARTICLE_BUF_POOL.lock().len(), 0);
-
-        // Within-2x reuse grows and pops the largest qualifying buffer.
-        release_article_buf(reused);
-        let grown = acquire_article_buf(384 * 1024);
-        assert!(grown.is_empty());
-        assert!(grown.capacity() >= 384 * 1024);
-        assert_eq!(ARTICLE_BUF_POOL.lock().len(), 0);
-        drop(grown);
-
-        // Pool capacity is strictly capped at ARTICLE_BUF_POOL_MAX_COUNT (24).
-        for _ in 0..40 {
-            release_article_buf(Vec::with_capacity(128 * 1024));
-        }
-        assert_eq!(ARTICLE_BUF_POOL.lock().len(), ARTICLE_BUF_POOL_MAX_COUNT);
-
-        // Requests outside [64 KiB, 2 MiB] bypass the pool without draining it.
-        let tiny = acquire_article_buf(1024);
-        assert!(tiny.capacity() >= 1024 && tiny.capacity() < ARTICLE_BUF_MIN_CAP);
-        assert_eq!(ARTICLE_BUF_POOL.lock().len(), ARTICLE_BUF_POOL_MAX_COUNT);
-
-        // Clean up after test
-        ARTICLE_BUF_POOL.lock().clear();
-    }
-
-    #[test]
-    fn test_reconcile_with_par2_fragments_and_zero_reread_restore() {
-        use crate::par2::{create_par2_set, load_par2_files, verify_par2_set, StreamingPar2Verifier};
-        use tempfile::tempdir;
-
-        let dir = tempdir().unwrap();
-        let file_path = dir.path().join("payload.bin");
-        let total = 7500usize;
-        let data: Vec<u8> = (0..total).map(|i| ((i * 29 + 11) % 256) as u8).collect();
-        std::fs::write(&file_path, &data).unwrap();
-
-        let par2_paths = create_par2_set(
-            std::slice::from_ref(&file_path),
-            dir.path(),
-            "reconcile_par2",
-            3000,
-            &[(0, 1)],
-        )
-        .unwrap();
-        let sets = load_par2_files(&par2_paths).unwrap();
-        let set = sets.values().next().unwrap();
-
-        let mut sv = StreamingPar2Verifier::default();
-        sv.register_set(set);
-        let spec = sv.file_spec("payload.bin").unwrap();
-
-        let persisted = vec![
-            VerifiedSegmentRecord {
-                seg_number: 1,
-                offset: 0,
-                len: 2000,
-                crc32: crc32fast::hash(&data[0..2000]),
-            },
-            VerifiedSegmentRecord {
-                seg_number: 2,
-                offset: 2000,
-                len: 2500,
-                crc32: crc32fast::hash(&data[2000..4500]),
-            },
-        ];
-
-        // 1. Reconcile reads persisted segments once and emits PAR2 slice fragments.
-        let metrics = Arc::new(StorageMetrics::default());
-        let mut asm = FileAssembler::new(file_path.clone(), true, 1024 * 1024, metrics.clone());
-        let rep = asm
-            .reconcile_from_disk_with_par2(
-                Some(total as u64),
-                Some(crc32fast::hash(&data)),
-                persisted.clone(),
-                Some(&spec),
-            )
-            .unwrap();
-        assert_eq!(rep.kept_segments, vec![1, 2]);
-        assert!(rep.invalidated_segments.is_empty());
-        assert_eq!(metrics.total_bytes_read.load(Ordering::Relaxed), 4500);
-
-        sv.record_slice_crc_fragments("payload.bin", &rep.par2_fragments);
-        // Feed remaining tail segment as if downloaded post-restart
-        let tail_frags = crate::par2::compute_par2_range_crc_fragments(
-            &spec,
-            4500,
-            &data[4500..],
-            total as u64,
-            Some(crc32fast::hash(&data[4500..])),
-        );
-        sv.record_slice_crc_fragments("payload.bin", &tail_frags);
-
-        let vrep = verify_par2_set(set, dir.path(), Some(&sv)).unwrap();
-        assert!(!vrep.needs_repair);
-        assert_eq!(vrep.valid_slices, 3);
-        assert_eq!(vrep.disk_reread_bytes, 0);
-
-        // 2. Restoring persisted segments cleanly lets finalize() verify whole-file CRC with 0 reads.
-        let metrics2 = Arc::new(StorageMetrics::default());
-        let mut asm2 = FileAssembler::new(file_path.clone(), true, 1024 * 1024, metrics2.clone());
-        asm2.restore_verified_segments(persisted);
-        asm2.set_expected_meta(Some(total as u64), Some(crc32fast::hash(&data)));
-        asm2.write_segment(
-            3,
-            4500,
-            data[4500..].to_vec(),
-            crc32fast::hash(&data[4500..]),
-            total as u64,
-            Some(crc32fast::hash(&data)),
-        )
-        .unwrap();
-        let fin = asm2.finalize().unwrap();
-        assert_eq!(fin.computed_crc32, Some(crc32fast::hash(&data)));
-        assert_eq!(metrics2.total_bytes_read.load(Ordering::Relaxed), 0);
-    }
-
-    #[test]
-    fn test_rangeset_matches_byte_oracle_across_overlaps_bridges_and_removals() {
-        const CAP: usize = 512;
-        let mut rs = RangeSet::new();
-        let mut oracle = [false; CAP];
-
-        // Seed 24 disjoint 4-byte islands so a single large insert exercises >16-interval overflow bridging
-        for i in 0..24 {
-            let s = i * 10 + 2;
-            let e = s + 4;
-            let added = rs.insert(s as u64, e as u64);
-            let mut exp_added = 0u64;
-            for slot in &mut oracle[s..e] {
-                if !*slot {
-                    *slot = true;
-                    exp_added += 1;
-                }
-            }
-            assert_eq!(added, exp_added);
-        }
-
-        let ops: &[(bool, usize, usize)] = &[
-            (true, 6, 12),    // bridge two adjacent/overlapping islands
-            (true, 0, 2),     // left-touching prepend
-            (true, 7, 11),    // completely duplicate subset -> 0
-            (true, 20, 225),  // bridge >16 disjoint islands at once
-            (false, 45, 90),  // split middle of merged interval
-            (false, 0, 15),   // trim left prefix across boundary
-            (true, 40, 100),  // re-bridge removed hole
-            (true, 0, CAP),   // cover full range
-        ];
-
-        for &(is_insert, s, e) in ops {
-            if is_insert {
-                let added = rs.insert(s as u64, e as u64);
-                let mut exp_added = 0u64;
-                for slot in &mut oracle[s..e] {
-                    if !*slot {
-                        *slot = true;
-                        exp_added += 1;
-                    }
-                }
-                assert_eq!(added, exp_added, "mismatch on insert({s}, {e})");
-            } else {
-                rs.remove_range(s as u64, e as u64);
-                for slot in &mut oracle[s..e] {
-                    *slot = false;
-                }
-            }
-            let exp_cov = oracle.iter().filter(|&&b| b).count() as u64;
-            assert_eq!(rs.covered_bytes(), exp_cov);
-            for probe_s in (0..CAP).step_by(17) {
-                let probe_e = (probe_s + 13).min(CAP);
-                let exp_contains = oracle[probe_s..probe_e].iter().all(|&b| b);
-                assert_eq!(rs.contains_range(probe_s as u64, probe_e as u64), exp_contains);
-            }
-        }
-        assert!(rs.is_complete(CAP as u64));
-    }
-}
+mod tests;

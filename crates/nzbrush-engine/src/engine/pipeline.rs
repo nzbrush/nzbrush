@@ -1,4 +1,4 @@
-use super::download::DownloadPhaseOutcome;
+use super::checkpoint::DownloadPhaseOutcome;
 use super::*;
 
 impl NzbEngine {
@@ -1515,6 +1515,13 @@ impl Par2VolumeFetcher for EnginePar2Fetcher {
                     );
                     finalized_paths.push(vol_paths[vol_idx].clone());
                     downloaded_files += 1;
+                } else {
+                    let _ = asm.flush_all();
+                    asm.close_open_file();
+                    if vol_paths[vol_idx].is_file() {
+                        finalized_paths.push(vol_paths[vol_idx].clone());
+                        downloaded_files += 1;
+                    }
                 }
             }
 
