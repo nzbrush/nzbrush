@@ -107,7 +107,7 @@ pub struct ActiveHistoryRow {
     pub record: HistoryRecord,
     /// A PP worker owns the job; `false` means it is waiting for a PP slot.
     pub running: bool,
-    /// SAB `action_line`: what the worker is doing right now, empty when unknown.
+    /// API `action_line`: what the worker is doing right now, empty when unknown.
     pub action_line: String,
 }
 
@@ -422,7 +422,7 @@ impl NzbEngine {
         self.local_unpack_ids.lock().clone()
     }
 
-    /// SAB `direct_unpack` progress of a running download: `"03/12"` when the set size is
+    /// API `direct_unpack` progress of a running download: `"03/12"` when the set size is
     /// known, the current volume alone when it is not, `None` when Direct Unpack is idle.
     pub fn direct_unpack_progress(&self, nzo_id: &str) -> Option<String> {
         let guard = self.direct_unpack_progress.lock();
@@ -431,11 +431,11 @@ impl NzbEngine {
         format_direct_unpack_progress(done, *total)
     }
 
-    /// SAB `cancel_pp`: abort the running post-processing of `nzo_id`. The worker stops at
+    /// API `cancel_pp`: abort the running post-processing of `nzo_id`. The worker stops at
     /// its next checkpoint (a running script is killed) and records the job as Failed with
     /// "Post-processing was aborted"; files already published stay in place. Returns whether
     /// `nzo_id` is a post-processing job. A job still waiting for a PP slot is reported but
-    /// left alone, as in SABnzbd.
+    /// left alone.
     pub fn cancel_postproc(&self, nzo_id: &str) -> bool {
         let is_pp = matches!(
             self.store.get_job(nzo_id),

@@ -116,6 +116,54 @@ impl NzbEngine {
         Ok(None)
     }
 
+    pub(super) async fn run_pre_check(&self, job: &mut JobRecord) -> Result<bool> {
+        let _ = self
+            .store
+            .reconcile_par2_recovery_flags(Some(&job.nzo_id))?;
+        let files = self.store.get_job_files(&job.nzo_id)?;
+        let mut checked = 0usize;
+        let mut missing = 0usize;
+        for f in files.iter().filter(|f| !f.deleted && !f.is_par2_recovery) {
+            let segs = self.store.get_file_segments(&job.nzo_id, f.file_index)?;
+            let group = f.groups.first().map(|s| s.as_str());
+            if let Some(first) = segs.first() {
+                checked += 1;
+                let bid = format!(
+                    "<{}>",
+                    first.message_id.trim_matches(|c| c == '<' || c == '>')
+                );
+                match self.pool.stat_article(&bid, group, job.post_date).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        missing += 1;
+                    }
+                    Err(
+                        NntpError::ConnectionLimit(_)
+                        | NntpError::TemporaryAuthUnavailable(_)
+                        | NntpError::ProviderDeferred(_)
+                        | NntpError::AuthFailed(_),
+                    ) => {
+                        // Temporary connection/IP limit, temporary auth outage, or credential
+                        // rejection is not a missing article; defer to main download handling.
+                        return Ok(true);
+                    }
+                    Err(_) => {
+                        missing += 1;
+                    }
+                }
+            }
+        }
+        job.pre_check_done = true;
+        self.store.update_job(job)?;
+        let has_par2 = files.iter().any(|f| f.is_par2);
+        // Fail early if all sampled non-recovery files are missing and no recovery can save them
+        if checked > 0 && missing == checked && !has_par2 {
+            Ok(false)
+        } else {
+            Ok(true)
+        }
+    }
+
     /// Execute the download phase for the next downloadable job and hand it off to
     /// the concurrent post-processing queue (`JobStatus::Verifying`).
     /// Returns `Ok(true)` if a job was downloaded/handled, `Ok(false)` if none was runnable.

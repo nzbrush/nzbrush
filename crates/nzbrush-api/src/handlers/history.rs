@@ -408,7 +408,7 @@ fn history_to_slot(engine: &NzbEngine, h: &HistoryRecord) -> Value {
 /// `retry`: answers `{"status": true, "nzo_id": NEW}` with the attempt to follow, or
 /// `{"status": false, "error": ...}` when there is nothing to retry. A failed row with no
 /// job data or replayable request left can still be retried by uploading its NZB.
-/// SAB `cancel_pp`: abort the running post-processing of the comma-separated `value` IDs.
+/// API `cancel_pp`: abort the running post-processing of the comma-separated `value` IDs.
 /// Lists the IDs that are post-processing jobs, or reports "item does not exist" when none is.
 pub(super) fn handle_cancel_pp(
     engine: &Arc<NzbEngine>,

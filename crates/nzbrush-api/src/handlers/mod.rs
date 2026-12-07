@@ -6,6 +6,8 @@ mod upload;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_retry;
+#[cfg(test)]
 mod tests_upload;
 #[cfg(test)]
 mod tests_sabconnect;
