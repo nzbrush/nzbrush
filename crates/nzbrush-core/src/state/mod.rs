@@ -651,6 +651,13 @@ pub struct QueueRepairReport {
     pub unrecoverable_orphans: Vec<PathBuf>,
     #[serde(default)]
     pub pruned_duplicate_orphans: Vec<String>,
+    /// Unpublished jobs interrupted after their transfer, handed back to waiting
+    /// post-processing so a worker re-checks the files on disk.
+    #[serde(default)]
+    pub resumed_postproc_ids: Vec<String>,
+    /// Published jobs whose script had started without an exit record.
+    #[serde(default)]
+    pub script_result_unknown_ids: Vec<String>,
 }
 
 #[cfg(test)]
@@ -745,6 +752,112 @@ mod tests {
         let (files2, snap2) = store.take_clean_restart_state(&job.nzo_id).unwrap();
         assert!(files2.is_empty());
         assert!(snap2.is_none());
+    }
+
+    /// Restart repair: an unpublished job past its transfer waits for post-processing again, a
+    /// paused one returns to the Queue, a job a live worker holds is untouched, and a published
+    /// job whose script never reported an exit status is Failed when the script must succeed.
+    /// A second pass changes nothing.
+    #[test]
+    fn queue_repair_resumes_postproc_and_flags_unknown_script_results() {
+        let dir = tempdir().unwrap();
+        let store = StateStore::open(dir.path().join("state.db")).unwrap();
+        let empty_nzb = crate::nzb::NzbDocument {
+            files: Vec::new(),
+            meta: Default::default(),
+            content_hash: String::new(),
+        };
+        let make = |id: &str, status: JobStatus, paused: bool, published: bool| JobRecord {
+            nzo_id: id.into(),
+            name: id.into(),
+            source: JobSource {
+                kind: "file".into(),
+                origin: format!("{id}.nzb"),
+                original_filename: Some(format!("{id}.nzb")),
+            },
+            category: "*".into(),
+            priority: Priority::Normal,
+            pp_level: PostProcessLevel::Delete,
+            script: "post.sh".into(),
+            password: None,
+            status,
+            paused,
+            fail_message: String::new(),
+            recovered_incomplete: false,
+            recovered_files: 0,
+            recovered_segments: 0,
+            warnings: Vec::new(),
+            content_hash: String::new(),
+            failure_url: None,
+            work_dir: dir.path().join("downloads").join(id),
+            final_dir: published.then(|| dir.path().join("complete").join(id)),
+            queue_order: 1,
+            created_at: 1_700_000_000,
+            completed_at: None,
+            bytes_total: 1024,
+            bytes_downloaded: 1024,
+            post_date: None,
+            retry_count: 0,
+            pre_check_done: false,
+            duplicate_of: None,
+            published,
+            stage_log: Vec::new(),
+        };
+        let jobs = [
+            make("repairing", JobStatus::Repairing, false, false),
+            make("waiting", JobStatus::Verifying, false, false),
+            make("paused_pp", JobStatus::Unpacking, true, false),
+            make("busy", JobStatus::Unpacking, false, false),
+            make("script", JobStatus::RunningScript, false, true),
+            make("moving", JobStatus::Moving, false, true),
+            make("dl", JobStatus::Downloading, false, false),
+        ];
+        for job in &jobs {
+            store.insert_job(job, &empty_nzb).unwrap();
+        }
+        let busy: std::collections::HashSet<String> = ["busy".to_string()].into();
+        let downloads = dir.path().join("downloads");
+        let report = store.queue_repair_with(&downloads, &busy, true).unwrap();
+        let status = |id: &str| store.get_job(id).unwrap().unwrap().status;
+
+        assert_eq!(report.resumed_postproc_ids, vec!["repairing", "waiting"]);
+        assert_eq!(status("repairing"), JobStatus::Verifying);
+        assert_eq!(status("waiting"), JobStatus::Verifying);
+        assert_eq!(status("paused_pp"), JobStatus::Paused);
+        assert_eq!(status("busy"), JobStatus::Unpacking);
+        assert_eq!(status("dl"), JobStatus::Queued);
+        assert_eq!(report.script_result_unknown_ids, vec!["script"]);
+        let script = store.get_job("script").unwrap().unwrap();
+        assert_eq!(script.status, JobStatus::Failed);
+        assert_eq!(
+            script.fail_message,
+            "Files published; script result unknown"
+        );
+        assert!(script.published);
+        assert!(script.stage_log[0].actions[0].starts_with("Script result unknown"));
+        assert_eq!(status("moving"), JobStatus::Completed);
+        let mut finalized = report.finalized_published_ids.clone();
+        finalized.sort();
+        assert_eq!(finalized, vec!["moving", "script"]);
+        assert!(!store.history_retry_available("script").unwrap());
+
+        let again = store.queue_repair_with(&downloads, &busy, true).unwrap();
+        assert!(again.finalized_published_ids.is_empty());
+        assert!(again.script_result_unknown_ids.is_empty());
+        assert_eq!(again.resumed_postproc_ids, vec!["repairing", "waiting"]);
+        assert_eq!(again.reset_jobs, 0);
+        assert_eq!(status("repairing"), JobStatus::Verifying);
+        assert_eq!(status("busy"), JobStatus::Unpacking);
+        assert_eq!(status("paused_pp"), JobStatus::Paused);
+
+        // Without `script_can_fail` the unknown result does not fail the job.
+        let other = make("script2", JobStatus::RunningScript, false, true);
+        store.insert_job(&other, &empty_nzb).unwrap();
+        let report = store.queue_repair_with(&downloads, &busy, false).unwrap();
+        assert_eq!(report.script_result_unknown_ids, vec!["script2"]);
+        let script2 = store.get_job("script2").unwrap().unwrap();
+        assert_eq!(script2.status, JobStatus::Completed);
+        assert!(script2.fail_message.is_empty());
     }
 
     /// Retry hands a failed job to a new attempt ID in one transaction: files, segment states,

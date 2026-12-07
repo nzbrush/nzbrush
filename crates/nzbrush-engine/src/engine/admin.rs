@@ -1489,8 +1489,16 @@ impl NzbEngine {
     }
 
     pub fn queue_repair(&self) -> Result<QueueRepairReport> {
-        let dl_dir = self.config.lock().download_dir.clone();
-        let report = self.store.queue_repair(&dl_dir)?;
+        let (dl_dir, script_can_fail) = {
+            let cfg = self.config.lock();
+            (cfg.download_dir.clone(), cfg.script_can_fail)
+        };
+        // Jobs a worker holds right now are not interrupted; leave them to it.
+        let mut busy = self.active_download_ids.lock().clone();
+        busy.extend(self.active_postproc_ids.lock().iter().cloned());
+        let report = self
+            .store
+            .queue_repair_with(&dl_dir, &busy, script_can_fail)?;
         for nzo_id in &report.finalized_published_ids {
             self.clear_clean_resume_cache_for_job(nzo_id);
             if let Ok(Some(job)) = self.store.get_job(nzo_id) {

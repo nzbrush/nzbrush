@@ -1,4 +1,4 @@
-use super::checkpoint::DownloadPhaseOutcome;
+use super::checkpoint::{disk_signature_matches, DownloadPhaseOutcome};
 use super::*;
 
 impl NzbEngine {
@@ -310,6 +310,36 @@ impl NzbEngine {
     /// Execute the post-processing phase (verify -> repair -> unpack -> script -> publish)
     /// for the next job waiting in `JobStatus::Verifying`.
     /// Runs independently and concurrently with `download_next_job()`.
+    /// Streaming PAR2 state that a clean shutdown saved for a job waiting for
+    /// post-processing. Files whose disk signature changed since then lose their state
+    /// and are read again by verification.
+    fn restore_postproc_par2(&self, job: &JobRecord) -> Option<Arc<StreamingPar2Verifier>> {
+        let (clean_files, snap_json) = self.store.take_clean_restart_state(&job.nzo_id).ok()?;
+        let cfg = self.config_snapshot();
+        if !cfg.par2_streaming_verify {
+            return None;
+        }
+        let snap: StreamingPar2Snapshot = serde_json::from_str(snap_json.as_deref()?).ok()?;
+        if cfg.par2_full_md5_verify && !snap.full_md5_verified {
+            return None;
+        }
+        let mut sv = StreamingPar2Verifier::default();
+        sv.restore_snapshot(&snap);
+        for file in self.store.get_job_files(&job.nzo_id).ok()? {
+            if file.deleted || file.is_par2 {
+                continue;
+            }
+            let fpath = job.work_dir.join(&file.filename);
+            let clean = clean_files
+                .get(&file.file_index)
+                .is_some_and(|rec| rec.completed && disk_signature_matches(&fpath, rec));
+            if !clean {
+                sv.clear_file_state(&file.filename);
+            }
+        }
+        Some(Arc::new(sv))
+    }
+
     pub async fn postproc_next_job(&self) -> Result<bool> {
         let Some(mut job) = self.select_next_postproc_job()? else {
             self.check_idle_and_end_of_queue().await?;
@@ -343,17 +373,33 @@ impl NzbEngine {
         );
 
         let handoff = self.pending_postproc.lock().remove(&job.nzo_id);
-        let (streaming_par2, direct_unpack_report, download_time, download_duration_ms, bytes_tried) =
-            match handoff {
-                Some(d) => (
-                    Some(d.streaming_par2),
-                    d.direct_unpack_report,
-                    d.download_time,
-                    d.download_duration_ms,
-                    d.bytes_tried,
-                ),
-                None => (None, None, 0, 0, job.bytes_downloaded.max(job.bytes_total)),
-            };
+        // After a restart the handoff is gone; a clean shutdown saved its PAR2 state.
+        let restored = handoff
+            .is_none()
+            .then(|| self.restore_postproc_par2(&job))
+            .flatten();
+        let (
+            streaming_par2,
+            direct_unpack_report,
+            download_time,
+            download_duration_ms,
+            bytes_tried,
+        ) = match handoff {
+            Some(d) => (
+                Some(d.streaming_par2),
+                d.direct_unpack_report,
+                d.download_time,
+                d.download_duration_ms,
+                d.bytes_tried,
+            ),
+            None => (
+                restored,
+                None,
+                0,
+                0,
+                job.bytes_downloaded.max(job.bytes_total),
+            ),
+        };
         let retry_streaming_par2 = streaming_par2.clone();
         let retry_direct_unpack_report = direct_unpack_report.clone();
         struct ActivePostProcPar2Guard<'a> {

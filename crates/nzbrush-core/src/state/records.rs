@@ -572,6 +572,19 @@ impl StateStore {
 
     /// Perform Queue Repair: reset interrupted jobs to Queued/Paused, reconcile disk, recover orphans.
     pub fn queue_repair(&self, download_dir: &Path) -> Result<QueueRepairReport> {
+        self.queue_repair_with(download_dir, &std::collections::HashSet::new(), false)
+    }
+
+    /// [`Self::queue_repair`] for a running engine: jobs in `busy` are owned by a live worker
+    /// and left alone. An interrupted unpublished job past its transfer goes back to waiting
+    /// post-processing. A published job whose script started without an exit record keeps
+    /// its files; with `script_can_fail` its result is Failed, otherwise Completed.
+    pub fn queue_repair_with(
+        &self,
+        download_dir: &Path,
+        busy: &std::collections::HashSet<String>,
+        script_can_fail: bool,
+    ) -> Result<QueueRepairReport> {
         let _ = self.reconcile_par2_recovery_flags(None)?;
         let mut report = QueueRepairReport {
             pruned_duplicate_orphans: self.prune_redundant_orphan_recovery_jobs()?,
@@ -580,22 +593,44 @@ impl StateStore {
         let active = self.list_active_jobs()?;
 
         for mut job in active {
+            if busy.contains(&job.nzo_id) {
+                continue;
+            }
             if job.published {
                 // Already published before crash/shutdown: finalize as Completed without re-publishing!
-                if job.status == JobStatus::RunningScript {
+                job.status = if job.status == JobStatus::RunningScript {
+                    // The script may or may not have run to its end; nothing records it.
                     job.stage_log.push(StageLogEntry {
                         name: "Script".into(),
                         actions: vec![
-                            "Post-processing script interrupted before shutdown; published output preserved"
+                            "Script result unknown: interrupted before it exited; published files kept"
                                 .into(),
                         ],
                     });
-                }
-                job.status = JobStatus::Completed;
+                    report.script_result_unknown_ids.push(job.nzo_id.clone());
+                    if script_can_fail {
+                        job.fail_message = "Files published; script result unknown".into();
+                        JobStatus::Failed
+                    } else {
+                        JobStatus::Completed
+                    }
+                } else {
+                    JobStatus::Completed
+                };
                 job.completed_at = Some(Timestamp::now().as_second());
                 self.update_job(&job)?;
                 report.finalized_published_jobs += 1;
                 report.finalized_published_ids.push(job.nzo_id.clone());
+                continue;
+            }
+            if job.status.is_postproc() && !job.paused {
+                // Its transfer had finished and publishing is atomic, so the files are
+                // still in `work_dir`: the next PP worker verifies them again.
+                if job.status != JobStatus::Verifying {
+                    job.status = JobStatus::Verifying;
+                    self.update_job(&job)?;
+                }
+                report.resumed_postproc_ids.push(job.nzo_id.clone());
                 continue;
             }
             if matches!(

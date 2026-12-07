@@ -500,9 +500,15 @@ async fn pending_postproc_graceful_shutdown_zero_reread_and_tamper_detection() {
             std::fs::write(&target, &bytes).unwrap();
         }
 
-        // Phase 2: restart fresh engine, reset Verifying -> Queued like daemon startup, and finish.
+        // Phase 2: restart fresh engine; startup repair leaves the job waiting for
+        // post-processing, whose worker restores the saved PAR2 state, and finish.
         let eng2 = NzbEngine::new(make_cfg()).unwrap();
-        eng2.queue_repair().unwrap();
+        let rep = eng2.queue_repair().unwrap();
+        assert_eq!(rep.resumed_postproc_ids, vec![nzo_id.clone()]);
+        assert_eq!(
+            eng2.store.get_job(&nzo_id).unwrap().unwrap().status,
+            JobStatus::Verifying
+        );
         assert!(eng2.run_until_idle().await.unwrap() > 0);
 
         let hist = eng2.store.list_history(false, false, None, None).unwrap();
