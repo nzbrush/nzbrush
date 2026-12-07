@@ -323,6 +323,7 @@ pub(super) fn handle_history(
             let mut slot = history_to_slot(engine, &row.record);
             slot["loaded"] = json!(row.running);
             slot["retry"] = json!(false);
+            slot["action_line"] = json!(row.action_line);
             slot
         })
         .chain(items.iter().map(|h| history_to_slot(engine, h)))

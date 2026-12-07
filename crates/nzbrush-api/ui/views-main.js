@@ -1165,7 +1165,7 @@
                   ${isFailed && item.fail_message ? `<div class="field-error">${esc(item.fail_message)}</div>` : ""}
                   <div class="muted mono">${esc(item.nzo_id)}</div>
                 </td>
-                <td data-label="Status"><span class="pill ${pillClass}">${esc(stageText)}</span>${item.archive ? ' <span class="pill">Archived</span>' : ""}${isWaitingPP && ppPaused ? `<div class="muted">${esc(I18N.t("ppPausedReason"))}</div>` : ""}</td>
+                <td data-label="Status"><span class="pill ${pillClass}">${esc(stageText)}</span>${item.archive ? ' <span class="pill">Archived</span>' : ""}${isWaitingPP && ppPaused ? `<div class="muted">${esc(I18N.t("ppPausedReason"))}</div>` : ""}${isActive && item.action_line ? `<div class="muted">${esc(item.action_line)}</div>` : ""}</td>
                 <td data-label="Category">${esc(item.category || "*")}</td>
                 <td data-label="Size">${esc(I18N.formatBytes(item.bytes))}</td>
                 <td data-label="Completed" class="col-hide-sm">${isActive ? "—" : esc(I18N.formatTimestamp(item.completed))}</td>

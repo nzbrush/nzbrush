@@ -107,6 +107,8 @@ pub struct ActiveHistoryRow {
     pub record: HistoryRecord,
     /// A PP worker owns the job; `false` means it is waiting for a PP slot.
     pub running: bool,
+    /// SAB `action_line`: what the worker is doing right now, empty when unknown.
+    pub action_line: String,
 }
 
 /// Result of a Retry request.
@@ -807,9 +809,17 @@ impl NzbEngine {
                 JobStatus::RunningScript => "Running",
                 other => other.as_str(),
             };
+            let action_line = match job.status {
+                JobStatus::RunningScript if running => format!("Running script: {}", job.script),
+                _ => String::new(),
+            };
             let mut record = self.history_record_for(&job, 0, 0);
             record.status = status.to_string();
-            out.push(ActiveHistoryRow { record, running });
+            out.push(ActiveHistoryRow {
+                record,
+                running,
+                action_line,
+            });
         }
         Ok(out)
     }

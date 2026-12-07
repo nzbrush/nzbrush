@@ -878,6 +878,11 @@ async fn cancel_pp_kills_a_running_script_and_keeps_published_files() {
         engine.get_job(&nzo_id).unwrap().unwrap().status,
         JobStatus::RunningScript
     );
+    let active = engine.active_postproc_history().unwrap();
+    let row = active.iter().find(|r| r.record.nzo_id == nzo_id).unwrap();
+    assert!(row.running);
+    assert_eq!(row.record.status, "Running");
+    assert_eq!(row.action_line, "Running script: slow.sh");
     let t0 = std::time::Instant::now();
     assert!(engine.cancel_postproc(&nzo_id));
     tokio::time::timeout(Duration::from_secs(10), runner)
