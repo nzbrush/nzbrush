@@ -41,8 +41,8 @@ pub struct WebSession {
 #[derive(Clone)]
 pub struct ApiState {
     pub engine: Arc<NzbEngine>,
-    /// SABconnect++ requests archive=1 for its recent-downloads list.
-    sabconnect_history: bool,
+    /// Apply the extension’s history and speed display conventions on its dedicated route.
+    sabconnect_compat: bool,
     pub upload_semaphore: Arc<Semaphore>,
     pub upload_stream_semaphore: Arc<Semaphore>,
     pub nzb_upload_stream_semaphore: Arc<Semaphore>,
@@ -61,7 +61,7 @@ impl ApiState {
     pub fn new(engine: Arc<NzbEngine>) -> Self {
         Self {
             engine,
-            sabconnect_history: false,
+            sabconnect_compat: false,
             upload_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_UPLOADS)),
             upload_stream_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_UPLOAD_STREAMS)),
             nzb_upload_stream_semaphore: Arc::new(Semaphore::new(
@@ -144,7 +144,10 @@ pub fn build_router_with_state(state: ApiState) -> Router {
             .route(&p(&format!("{path}/")), handler)
             .with_state(state)
     };
-    let extension_state = ApiState { sabconnect_history: true, ..state.clone() };
+    let extension_state = ApiState {
+        sabconnect_compat: true,
+        ..state.clone()
+    };
     let api_routes = api_routes_at("/api", state.clone())
         .merge(api_routes_at("/sabconnect/api", extension_state))
         .layer(CorsLayer::permissive());

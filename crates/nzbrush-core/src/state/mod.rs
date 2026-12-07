@@ -213,6 +213,34 @@ pub struct HistoryRecord {
     pub content_hash: String,
 }
 
+/// Byte totals for the history API's rolling time windows.
+#[derive(Default)]
+pub struct HistoryTotals {
+    pub count: usize,
+    pub bytes: u64,
+    pub day_bytes: u64,
+    pub week_bytes: u64,
+    pub month_bytes: u64,
+    pub last_update: i64,
+}
+
+impl HistoryTotals {
+    pub fn record(&mut self, completed: i64, bytes: u64, now: i64) {
+        self.count += 1;
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.last_update = self.last_update.max(completed);
+        if completed >= now.saturating_sub(86_400) {
+            self.day_bytes = self.day_bytes.saturating_add(bytes);
+        }
+        if completed >= now.saturating_sub(7 * 86_400) {
+            self.week_bytes = self.week_bytes.saturating_add(bytes);
+        }
+        if completed >= now.saturating_sub(30 * 86_400) {
+            self.month_bytes = self.month_bytes.saturating_add(bytes);
+        }
+    }
+}
+
 /// Script execution log entry retrieved via `scriptlog` API.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScriptLogRecord {
@@ -448,6 +476,9 @@ impl StateStore {
                 failure_url TEXT,
                 content_hash TEXT NOT NULL DEFAULT ''
             );
+
+            CREATE INDEX IF NOT EXISTS idx_history_recent
+                ON history(completed DESC, nzo_id, bytes, archived);
 
             CREATE TABLE IF NOT EXISTS script_logs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,

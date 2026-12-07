@@ -2,7 +2,7 @@ use super::{format_mb, format_short_bytes, API_VERSION};
 use crate::web_api;
 use axum::http::StatusCode;
 use nzbrush_core::config::{redact_url_secrets, redact_urls_in_text};
-use nzbrush_core::state::{HistoryRecord, StageLogEntry};
+use nzbrush_core::state::{HistoryRecord, HistoryTotals, StageLogEntry};
 use nzbrush_engine::engine::{DeleteItemReport, NzbEngine};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -195,64 +195,6 @@ pub(super) fn handle_history(
     let cat = params.get("cat").map(|s| s.as_str()).filter(|s| !s.is_empty() && *s != "*");
     let search = params.get("search").map(|s| s.as_str()).filter(|s| !s.trim().is_empty());
 
-    let all_in_view = if sabconnect_history && archived {
-        engine.list_all_history()
-    } else {
-        engine.list_history(archived, false, None, None)
-    }
-    .unwrap_or_default();
-    let total_unfiltered = all_in_view.len();
-    let mut items = all_in_view;
-    if failed_only {
-        items.retain(|h| h.status.eq_ignore_ascii_case("failed"));
-    } else if completed_only {
-        items.retain(|h| h.status.eq_ignore_ascii_case("completed"));
-    }
-    if let Some(c) = cat {
-        let cats: Vec<String> = c
-            .split(',')
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty())
-            .collect();
-        items.retain(|h| cats.iter().any(|cc| h.category.eq_ignore_ascii_case(cc)));
-    }
-    if let Some(q) = search {
-        items.retain(|h| web_api::matches_history_search(h, q));
-    }
-    let total = items.len();
-    let now_ts = jiff::Timestamp::now().as_second();
-    let day_cutoff = now_ts.saturating_sub(86_400);
-    let week_cutoff = now_ts.saturating_sub(7 * 86_400);
-    let month_cutoff = now_ts.saturating_sub(30 * 86_400);
-    let mut day_bytes = 0u64;
-    let mut week_bytes = 0u64;
-    let mut month_bytes = 0u64;
-    let mut total_bytes = 0u64;
-    let mut last_history_update = 0i64;
-    for item in &items {
-        total_bytes = total_bytes.saturating_add(item.bytes);
-        if item.completed >= day_cutoff {
-            day_bytes = day_bytes.saturating_add(item.bytes);
-        }
-        if item.completed >= week_cutoff {
-            week_bytes = week_bytes.saturating_add(item.bytes);
-        }
-        if item.completed >= month_cutoff {
-            month_bytes = month_bytes.saturating_add(item.bytes);
-        }
-        if item.completed > last_history_update {
-            last_history_update = item.completed;
-        }
-    }
-
-    let ppslots = engine
-        
-        .list_active_jobs()
-        .unwrap_or_default()
-        .iter()
-        .filter(|j| j.status.is_postproc())
-        .count();
-
     let start: usize = params
         .get("start")
         .and_then(|s| s.parse().ok())
@@ -263,11 +205,64 @@ pub(super) fn handle_history(
         .filter(|&l| l > 0)
         .unwrap_or(usize::MAX);
 
+    let now = jiff::Timestamp::now().as_second();
+    let unfiltered = !failed_only && !completed_only && cat.is_none() && search.is_none();
+    let (items, totals, total_unfiltered) = if sabconnect_history && unfiltered {
+        match engine.recent_history_page(archived, start, limit, now) {
+            Ok((page, totals)) => {
+                let count = totals.count;
+                (page, totals, count)
+            }
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "status": false, "error": e.to_string() }),
+                );
+            }
+        }
+    } else {
+        let all_in_view = if sabconnect_history && archived {
+            engine.list_all_history()
+        } else {
+            engine.list_history(archived, false, None, None)
+        }
+        .unwrap_or_default();
+        let total_unfiltered = all_in_view.len();
+        let mut items = all_in_view;
+        if failed_only {
+            items.retain(|h| h.status.eq_ignore_ascii_case("failed"));
+        } else if completed_only {
+            items.retain(|h| h.status.eq_ignore_ascii_case("completed"));
+        }
+        if let Some(c) = cat {
+            let cats: Vec<String> = c
+                .split(',')
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect();
+            items.retain(|h| cats.iter().any(|cc| h.category.eq_ignore_ascii_case(cc)));
+        }
+        if let Some(q) = search {
+            items.retain(|h| web_api::matches_history_search(h, q));
+        }
+        let mut totals = HistoryTotals::default();
+        for item in &items {
+            totals.record(item.completed, item.bytes, now);
+        }
+        let page = items.into_iter().skip(start).take(limit).collect();
+        (page, totals, total_unfiltered)
+    };
+
+    let ppslots = engine
+        .list_active_jobs()
+        .unwrap_or_default()
+        .iter()
+        .filter(|j| j.status.is_postproc())
+        .count();
+
     // explicitly omit deprecated fields `completeness`, `meta`, `series`, `id`, `script_log`
     let slots: Vec<Value> = items
         .iter()
-        .skip(start)
-        .take(limit)
         .map(|h| history_to_slot(engine, h))
         .collect();
 
@@ -276,15 +271,15 @@ pub(super) fn handle_history(
         json!({
             "history": {
                 "version": API_VERSION,
-                "noofslots": total,
+                "noofslots": totals.count,
                 "noofslots_total": total_unfiltered,
                 "ppslots": ppslots,
-                "day_size": format_short_bytes(day_bytes),
-                "week_size": format_short_bytes(week_bytes),
-                "month_size": format_short_bytes(month_bytes),
-                "total_size": format_short_bytes(total_bytes),
-                "total_bytes": total_bytes,
-                "last_history_update": last_history_update,
+                "day_size": format_short_bytes(totals.day_bytes),
+                "week_size": format_short_bytes(totals.week_bytes),
+                "month_size": format_short_bytes(totals.month_bytes),
+                "total_size": format_short_bytes(totals.bytes),
+                "total_bytes": totals.bytes,
+                "last_history_update": totals.last_update,
                 "slots": slots,
             }
         }),

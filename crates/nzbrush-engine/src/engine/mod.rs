@@ -409,6 +409,16 @@ impl NzbEngine {
             .mark_segments_verified_batch(nzo_id, file_index, updates, delta_job_bytes)
     }
 
+    pub fn recent_history_page(
+        &self,
+        include_archived: bool,
+        start: usize,
+        limit: usize,
+        now: i64,
+    ) -> Result<(Vec<HistoryRecord>, nzbrush_core::state::HistoryTotals)> {
+        self.store.recent_history_page(include_archived, start, limit, now)
+    }
+
     pub fn list_all_history(&self) -> Result<Vec<HistoryRecord>> {
         self.store.list_all_history()
     }

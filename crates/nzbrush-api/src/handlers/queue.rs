@@ -11,9 +11,19 @@ use nzbrush_engine::engine::{DeleteItemReport, NzbEngine};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 
+pub(super) fn queue_speed(bps: f64, sabconnect: bool) -> String {
+    if sabconnect && bps < 1024.0 {
+        // The popup appends "B/s" to this label.
+        format!("{bps:.0}")
+    } else {
+        format_speed(bps)
+    }
+}
+
 pub(super) async fn handle_queue(
     engine: &NzbEngine,
     params: &HashMap<String, String>,
+    sabconnect: bool,
 ) -> (StatusCode, Value) {
     if let Some(action) = params.get("name").map(|s| s.to_ascii_lowercase()) {
         let value = params.get("value").map(|s| s.as_str()).unwrap_or("");
@@ -411,7 +421,7 @@ pub(super) async fn handle_queue(
     qobj.insert("cache_size".into(), json!(format_short_bytes(diag.current_cache_bytes as u64)));
     qobj.insert("kbpersec".into(), json!(format!("{kbps:.2}")));
     qobj.insert("bytespersec".into(), json!(bps));
-    qobj.insert("speed".into(), json!(format_speed(bps)));
+    qobj.insert("speed".into(), json!(queue_speed(bps, sabconnect)));
     qobj.insert("timeleft".into(), json!(queue_timeleft));
     qobj.insert("eta".into(), json!(eta));
     qobj.insert("eta_known".into(), json!(eta_known));

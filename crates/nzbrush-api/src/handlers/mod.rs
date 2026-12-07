@@ -664,7 +664,7 @@ async fn dispatch_api(
             handle_addurl(&engine, &params)
         }
         "addlocalfile" => handle_addlocalfile(&engine, &params).await,
-        "queue" => handle_queue(&engine, &params).await,
+        "queue" => handle_queue(&engine, &params, state.sabconnect_compat).await,
         "get_files" => handle_get_files(&engine, &params),
         "move_nzf_bulk" => handle_move_nzf_bulk(&engine, &params),
         "switch" => handle_switch(&engine, &params),
@@ -705,7 +705,7 @@ async fn dispatch_api(
             (StatusCode::OK, json!({ "status": true }))
         }
         "warnings" => handle_warnings(&engine, &params),
-        "history" => handle_history(&engine, &params, state.sabconnect_history),
+        "history" => handle_history(&engine, &params, state.sabconnect_compat),
         "retry" => handle_retry(&engine, &params, uploaded),
         "retry_all" => match engine.retry_all_failed() {
             Ok(ids) => (StatusCode::OK, json!({ "status": true, "nzo_ids": ids })),
@@ -731,13 +731,22 @@ async fn dispatch_api(
         }
         "get_config" => handle_get_config(&engine, &cfg, &params),
         "config" if params.get("name").is_some_and(|s| s.eq_ignore_ascii_case("set_pause")) => {
-            let minutes = params.get("value").and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0);
-            if minutes > MAX_PAUSE_SECS / 60 {
-                (StatusCode::BAD_REQUEST, json!({ "status": false, "error": "Pause exceeds 365 days" }))
-            } else {
-                engine.pause_global_for(minutes * 60, None).await;
-                (StatusCode::OK, json!({ "status": true }))
+            let value = params.get("value").map(String::as_str).unwrap_or("").trim();
+            match value.parse::<u64>() {
+                Ok(minutes) if minutes <= MAX_PAUSE_SECS / 60 => {
+                    engine.pause_global_for(minutes * 60, None).await;
+                }
+                Err(e) if *e.kind() != std::num::IntErrorKind::PosOverflow => {
+                    // RC3 clears the timer on an empty, negative or non-numeric value.
+                    engine.resume_global().await;
+                }
+                _ => return format_api_response(
+                    StatusCode::BAD_REQUEST,
+                    &output_fmt,
+                    json!({ "status": false, "error": "Pause exceeds 365 days" }),
+                ),
             }
+            (StatusCode::OK, json!({ "status": true }))
         }
         "set_config" | "config" => handle_set_config(&state, &params),
         "del_config" => handle_del_config(&engine, &params),
@@ -1106,7 +1115,7 @@ fn format_speed(bps: f64) -> String {
     } else if bps >= 1024.0 {
         format!("{:.1} K", bps / 1024.0)
     } else {
-        format!("{:.0}", bps)
+        format!("{:.0} B", bps)
     }
 }
 

@@ -21,6 +21,7 @@ async fn sabconnect_history_and_notification_contract_under_url_base() {
     let tmp = tempfile::tempdir().unwrap();
     let mut cfg = Config::with_base_dir(tmp.path());
     cfg.url_base = "/nzb/".into();
+    cfg.config_lock = true;
     cfg.api_key = "test-api-key".into();
     let engine = NzbEngine::new(cfg).unwrap();
     let (addr, task) = spawn_http_server(engine.clone(), "127.0.0.1:0")
@@ -73,11 +74,36 @@ async fn sabconnect_history_and_notification_contract_under_url_base() {
             .map(|s| s["name"].as_str().unwrap().to_owned())
             .collect::<Vec<_>>()
     };
+    assert_eq!(call(&ordinary, "mode=queue").await["queue"]["speed"], "0 B");
+    assert_eq!(call(&extension, "mode=queue").await["queue"]["speed"], "0");
     let mixed = call(&extension, "mode=history&archive=1&start=0&limit=10").await;
     assert_eq!(names(&mixed), ["recent", "archived", "missing"]);
     let page = call(&extension, "mode=history&archive=1&start=1&limit=1").await;
     assert_eq!(names(&page), ["archived"]);
     assert_eq!(page["history"]["noofslots"], 3);
+    assert_eq!(page["history"]["total_bytes"], 3072);
+    let empty = call(&extension, "mode=history&archive=1&start=20&limit=1").await;
+    assert!(names(&empty).is_empty());
+    assert_eq!(empty["history"]["noofslots_total"], 3);
+    assert_eq!(empty["history"]["last_history_update"], now);
+    let filtered = call(
+        &extension,
+        "mode=history&archive=1&failed_only=1&cat=tv&search=missing",
+    )
+    .await;
+    assert_eq!(names(&filtered), ["missing"]);
+    assert_eq!(filtered["history"]["noofslots_total"], 3);
+    assert_eq!(filtered["history"]["total_bytes"], 1024);
+    let locked = reqwest::get(format!(
+        "{extension}?mode=config&name=set_pause&value=15&apikey=test-api-key"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(locked.status(), 403);
+    assert_eq!(
+        call(&extension, "mode=queue").await["queue"]["paused"],
+        false
+    );
     assert_eq!(
         names(&call(&ordinary, "mode=history&archive=1").await),
         ["archived"]
@@ -117,6 +143,12 @@ async fn sabconnect_timed_pause_and_cancel() {
         let queue = call(&base, "mode=queue").await;
         assert_eq!(queue["queue"]["paused"], false);
     }
+    call(&base, "mode=config&name=set_pause&value=1").await;
+    for value in ["525601", "18446744073709551616"] {
+        let url = format!("{base}?mode=config&name=set_pause&value={value}&apikey=test-api-key");
+        assert_eq!(reqwest::get(url).await.unwrap().status(), 400);
+        assert_eq!(call(&base, "mode=queue").await["queue"]["paused"], true);
+    }
     task.abort();
 }
 
@@ -144,6 +176,9 @@ fn sabconnect_speed_with_client_suffix() {
         (1536.0, "1.5 KB/s"),
         (1_048_576.0, "1.00 MB/s"),
     ] {
-        assert_eq!(format!("{}B/s", super::format_speed(rate)), label);
+        assert_eq!(
+            format!("{}B/s", super::queue::queue_speed(rate, true)),
+            label
+        );
     }
 }
