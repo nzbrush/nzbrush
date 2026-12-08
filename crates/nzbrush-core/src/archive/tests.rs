@@ -2269,3 +2269,188 @@ fn test_encrypted_multivolume_7z_success_wrong_password_and_structural_errors() 
         other => panic!("zeroed start header recovery path regressed: {other:?}"),
     }
 }
+
+#[test]
+fn test_parse_7z_volume_name_and_detect_format_unicode_safety() {
+    // Non-7z filenames with multi-byte UTF-8 stems + numeric suffix must return None
+    // without panicking on UTF-8 char boundaries.
+    for name in ["Фильм.001", "Фильм.002", "été.001", "🎬.001"] {
+        assert_eq!(
+            parse_7z_volume_name(name),
+            None,
+            "non-7z Unicode filename '{name}' must return None"
+        );
+    }
+
+    // Valid Unicode split 7z volume parses cleanly.
+    let parsed = parse_7z_volume_name("Фильм.7z.001").expect("valid Unicode 7z volume");
+    assert_eq!(parsed.stem, "Фильм");
+    assert_eq!(parsed.volume_number, 1);
+    assert_eq!(parsed.suffix_width, 3);
+
+    // Real temp files with multi-byte UTF-8 + numeric suffix must not panic in detect_archive_format.
+    let dir = tempdir().unwrap();
+    for name in ["Фильм.001", "Фильм.002", "été.001", "🎬.001"] {
+        let p = dir.path().join(name);
+        std::fs::write(&p, b"plain non-archive content").unwrap();
+        assert_eq!(
+            detect_archive_format(&p),
+            None,
+            "detect_archive_format must return None for non-archive '{name}'"
+        );
+    }
+
+    let valid_v1 = dir.path().join("Фильм.7z.001");
+    let valid_v2 = dir.path().join("Фильм.7z.002");
+    std::fs::write(&valid_v1, b"\x37\x7A\xBC\xAF\x27\x1C\x00\x04body").unwrap();
+    std::fs::write(&valid_v2, b"continuation slice").unwrap();
+    assert_eq!(
+        detect_archive_format(&valid_v1),
+        Some(ArchiveFormat::SevenZ)
+    );
+    assert_eq!(
+        detect_archive_format(&valid_v2),
+        Some(ArchiveFormat::SevenZ)
+    );
+}
+
+#[test]
+fn test_7z_discover_and_extract_huge_gap_and_many_gaps_bounded() {
+    let dir = tempdir().unwrap();
+
+    // 1. Huge volume-number gap: sparse.7z.001 + sparse.7z.999999999 must run in O(K) time,
+    //    report Corrupt (not WrongPassword), include range 2..=999999998, and stay < 512 bytes.
+    let sparse_dir = dir.path().join("sparse");
+    std::fs::create_dir_all(&sparse_dir).unwrap();
+    let v1 = sparse_dir.join("sparse.7z.001");
+    let v_huge = sparse_dir.join("sparse.7z.999999999");
+    std::fs::write(&v1, b"\x37\x7A\xBC\xAF\x27\x1C\x00\x04sparse").unwrap();
+    std::fs::write(&v_huge, b"tail").unwrap();
+    let sparse_vols = vec![v1.clone(), v_huge];
+
+    let start = std::time::Instant::now();
+    let err = discover_7z_volumes(&v1, &sparse_vols)
+        .expect_err("huge gap must return MissingVolumes error");
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(2),
+        "discover_7z_volumes took too long: {:?}",
+        start.elapsed()
+    );
+    match &err {
+        SevenZVolumeSetError::MissingVolumes {
+            archive_name,
+            missing_ranges,
+            max_volume,
+        } => {
+            assert_eq!(archive_name, "sparse.7z");
+            assert_eq!(missing_ranges, &vec![(2, 999_999_998)]);
+            assert_eq!(*max_volume, 999_999_999);
+        }
+        other => panic!("expected MissingVolumes, got {other:?}"),
+    }
+    let err_msg = err.to_string();
+    assert!(
+        err_msg.contains("missing volume"),
+        "unexpected msg: {err_msg}"
+    );
+    assert!(
+        err_msg.contains("2..=999999998"),
+        "unexpected msg: {err_msg}"
+    );
+    assert!(
+        err_msg.contains("999999997"),
+        "expected total missing count: {err_msg}"
+    );
+    assert!(
+        err_msg.len() < 512,
+        "error message exceeded 512 bytes ({}): {err_msg}",
+        err_msg.len()
+    );
+
+    let pws = vec![PasswordCandidate {
+        source: "manual".into(),
+        value: "candidate".into(),
+    }];
+    let extract_start = std::time::Instant::now();
+    match extract_archive_set(
+        &v1,
+        &sparse_vols,
+        &dir.path().join("out_sparse"),
+        false,
+        &pws,
+    )
+    .unwrap()
+    {
+        ExtractOutcome::Corrupt(msg) => {
+            assert!(
+                extract_start.elapsed() < std::time::Duration::from_secs(2),
+                "extract_archive_set took too long: {:?}",
+                extract_start.elapsed()
+            );
+            assert!(msg.contains("missing volume"), "unexpected msg: {msg}");
+            assert!(msg.contains("2..=999999998"), "unexpected msg: {msg}");
+            assert!(
+                msg.len() < 512,
+                "extract error message exceeded 512 bytes ({}): {msg}",
+                msg.len()
+            );
+        }
+        other => panic!("huge gap must return Corrupt (not WrongPassword), got {other:?}"),
+    }
+
+    // 2. More than 8 small gaps: Display must cap shown ranges and emit "... (+N more gap(s))".
+    let gaps_dir = dir.path().join("many_gaps");
+    std::fs::create_dir_all(&gaps_dir).unwrap();
+    // Present: 1, 3, 6, 8, 10, 12, 14, 16, 18, 20, 22 -> 10 gaps (11 total missing volumes):
+    // 2, 4..=5, 7, 9, 11, 13, 15, 17, 19, 21.
+    let present = [1u32, 3, 6, 8, 10, 12, 14, 16, 18, 20, 22];
+    let mut gap_vols = Vec::with_capacity(present.len());
+    for vol in present {
+        let p = gaps_dir.join(format!("gaps.7z.{vol:03}"));
+        std::fs::write(&p, b"slice").unwrap();
+        gap_vols.push(p);
+    }
+    let many_err = discover_7z_volumes(&gap_vols[0], &gap_vols)
+        .expect_err("many gaps must return MissingVolumes");
+    match &many_err {
+        SevenZVolumeSetError::MissingVolumes {
+            missing_ranges,
+            max_volume,
+            ..
+        } => {
+            assert_eq!(missing_ranges.len(), 10);
+            assert_eq!(*max_volume, 22);
+        }
+        other => panic!("expected MissingVolumes, got {other:?}"),
+    }
+    let many_msg = many_err.to_string();
+    assert!(
+        many_msg.contains("missing volume"),
+        "unexpected msg: {many_msg}"
+    );
+    assert!(
+        many_msg.contains("2, 4..=5, 7, 9, 11, 13, 15, 17"),
+        "expected first 8 gaps in msg: {many_msg}"
+    );
+    assert!(
+        many_msg.contains("more gap"),
+        "expected bounded overflow indicator in msg: {many_msg}"
+    );
+    assert!(
+        many_msg.contains("+2 more gap"),
+        "expected '+2 more gap' in msg: {many_msg}"
+    );
+    assert!(
+        many_msg.contains("11 total missing"),
+        "expected total missing count in msg: {many_msg}"
+    );
+    assert!(
+        !many_msg.contains("19") && !many_msg.contains("21"),
+        "gaps past the 8-range cap must be omitted: {many_msg}"
+    );
+    assert!(
+        many_msg.len() < 512,
+        "many-gap error message exceeded 512 bytes ({}): {many_msg}",
+        many_msg.len()
+    );
+}

@@ -17,9 +17,11 @@ pub use rar_extract::{
     rar_volume_order, read_rar_stored_entries, sort_rar_volumes_within_sets, DirectUnpacker,
     ParsedRarVolume, RarVolumeScheme,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use sevenz::create_7z_volumes;
 pub use sevenz::{
-    create_7z_volumes, discover_7z_volumes, is_7z_continuation_volume, parse_7z_volume_name,
-    parse_7z_volume_path, select_7z_entrypoints, ParsedSevenZVolume, SevenZVolumeSetError,
+    discover_7z_volumes, is_7z_continuation_volume, parse_7z_volume_name, parse_7z_volume_path,
+    select_7z_entrypoints, ParsedSevenZVolume, SevenZVolumeSetError,
 };
 
 use crate::error::{NzbError, Result};

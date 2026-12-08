@@ -34,11 +34,12 @@ pub fn parse_7z_volume_name(filename: &str) -> Option<ParsedSevenZVolume<'_>> {
     }
     let volume_number = digits.parse::<u32>().ok().filter(|&n| n >= 1)?;
     let before_digits = &filename[..dot_idx];
-    if before_digits.len() <= 3 {
+    let bytes = before_digits.as_bytes();
+    if bytes.len() <= 3 {
         return None;
     }
-    let ext_start = before_digits.len() - 3;
-    if !before_digits[ext_start..].eq_ignore_ascii_case(".7z") {
+    let ext_start = bytes.len() - 3;
+    if !bytes[ext_start..].eq_ignore_ascii_case(b".7z") {
         return None;
     }
     let stem = &before_digits[..ext_start];
@@ -119,6 +120,8 @@ pub fn select_7z_entrypoints(sevenz_files: &[PathBuf]) -> Vec<PathBuf> {
     out
 }
 
+const MAX_DISPLAYED_MISSING_RANGES: usize = 8;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SevenZVolumeSetError {
     MissingFirstVolume {
@@ -128,7 +131,7 @@ pub enum SevenZVolumeSetError {
     },
     MissingVolumes {
         archive_name: String,
-        missing: Vec<u32>,
+        missing_ranges: Vec<(u32, u32)>,
         max_volume: u32,
     },
     DuplicateVolume {
@@ -151,14 +154,38 @@ impl std::fmt::Display for SevenZVolumeSetError {
             ),
             Self::MissingVolumes {
                 archive_name,
-                missing,
+                missing_ranges,
                 max_volume,
             } => {
-                let list: Vec<String> = missing.iter().map(|n| n.to_string()).collect();
+                let total_missing: u64 =
+                    missing_ranges.iter().fold(0u64, |acc, &(start, end)| {
+                        if end >= start {
+                            acc.saturating_add(u64::from(end) - u64::from(start) + 1)
+                        } else {
+                            acc
+                        }
+                    });
+                let mut shown: Vec<String> = missing_ranges
+                    .iter()
+                    .take(MAX_DISPLAYED_MISSING_RANGES)
+                    .map(|&(start, end)| {
+                        if start == end {
+                            start.to_string()
+                        } else {
+                            format!("{start}..={end}")
+                        }
+                    })
+                    .collect();
+                let omitted = missing_ranges
+                    .len()
+                    .saturating_sub(MAX_DISPLAYED_MISSING_RANGES);
+                if omitted > 0 {
+                    shown.push(format!("... (+{omitted} more gap(s))"));
+                }
                 write!(
                     f,
-                    "7z archive '{archive_name}' is missing volume(s) {} (present through volume {max_volume})",
-                    list.join(", ")
+                    "7z archive '{archive_name}' is missing volume(s) {} ({total_missing} total missing; present through volume {max_volume})",
+                    shown.join(", ")
                 )
             }
             Self::DuplicateVolume {
@@ -256,16 +283,18 @@ pub fn discover_7z_volumes(
         });
     }
 
-    let mut missing = Vec::new();
-    for expected in 1..=max_vol {
-        if !by_number.contains_key(&expected) {
-            missing.push(expected);
+    let mut missing_ranges = Vec::new();
+    let mut prev = 0u32;
+    for &vol in by_number.keys() {
+        if vol > prev + 1 {
+            missing_ranges.push((prev + 1, vol - 1));
         }
+        prev = vol;
     }
-    if !missing.is_empty() {
+    if !missing_ranges.is_empty() {
         return Err(SevenZVolumeSetError::MissingVolumes {
             archive_name,
-            missing,
+            missing_ranges,
             max_volume: max_vol,
         });
     }
@@ -951,6 +980,7 @@ pub(super) fn extract_7z_volumes(
 
 /// Create a synthetic single-volume (`volume_size == 0`) or split multi-volume
 /// (`<stem>.7z.001`, `.002`, ...) 7z archive with optional AES-256 encryption.
+#[cfg(any(test, feature = "test-support"))]
 pub fn create_7z_volumes(
     files: &[(&str, &[u8])],
     output_dir: &Path,

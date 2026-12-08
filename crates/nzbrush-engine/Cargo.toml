@@ -30,4 +30,5 @@ uuid.workspace = true
 webpki-roots.workspace = true
 
 [dev-dependencies]
+nzbrush-core = { path = "../nzbrush-core", features = ["test-support"] }
 tempfile.workspace = true
