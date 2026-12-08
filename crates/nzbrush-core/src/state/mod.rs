@@ -319,6 +319,26 @@ pub struct CleanRestartFileRecord {
     pub ranges: Vec<(u64, u64)>,
 }
 
+/// Persisted on-disk file entry for a resumable post-processing checkpoint.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PostProcCheckpointFile {
+    /// Path relative to `job.work_dir` (e.g. `"release.7z.001"`).
+    pub relative_path: String,
+    pub file_len: u64,
+    /// MD5 of the leading 16 KiB (or the full file when shorter than 16 KiB).
+    pub prefix_16k_md5: [u8; 16],
+}
+
+/// Durable checkpoint written before post-processing unpacks so a paused job (e.g.
+/// waiting for a password after PAR2 renamed obfuscated files) can resume directly
+/// in post-processing across restarts without re-downloading articles.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PostProcCheckpoint {
+    pub stage: String,
+    pub verified_ok: bool,
+    pub files: Vec<PostProcCheckpointFile>,
+}
+
 pub struct StateStore {
     db_path: PathBuf,
     conn: Mutex<Connection>,
@@ -517,6 +537,13 @@ impl StateStore {
             CREATE TABLE IF NOT EXISTS clean_restart_par2 (
                 nzo_id TEXT PRIMARY KEY,
                 snapshot_json TEXT NOT NULL,
+                FOREIGN KEY (nzo_id) REFERENCES jobs(nzo_id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS postproc_checkpoints (
+                nzo_id TEXT PRIMARY KEY,
+                checkpoint_json TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
                 FOREIGN KEY (nzo_id) REFERENCES jobs(nzo_id) ON DELETE CASCADE
             );
 

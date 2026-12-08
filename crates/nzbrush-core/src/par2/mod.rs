@@ -20,16 +20,40 @@ pub use repair::{
     create_par2_set, repair_par2_set, repair_par2_set_cancellable, repair_par2_set_with_limits,
 };
 pub use streaming::{
-    compute_par2_range_crc_fragments, compute_slice_crc32, verify_par2_range,
-    verify_par2_range_fast, Par2FileSpec, Par2SliceCrcFragment, StreamingPar2Snapshot,
-    StreamingPar2Verifier,
+    compute_par2_range_crc_fragments, compute_slice_crc32, safe_par2_target_path,
+    verify_par2_range, verify_par2_range_fast, Par2FileSpec, Par2SliceCrcFragment,
+    StreamingPar2Snapshot, StreamingPar2Verifier,
 };
 pub use verify::{
     par2_report_owned_paths, refresh_recovery_slices, update_report_recovery_slices,
-    verify_par2_set, verify_par2_set_cancellable, verify_par2_set_phase1_cancellable,
-    verify_par2_set_phase1_with_threads_cancellable, verify_par2_set_phase2_cancellable,
-    verify_par2_set_with_exclusions_and_threads_cancellable,
+    verify_file_md5_streaming, verify_par2_set, verify_par2_set_cancellable,
+    verify_par2_set_phase1_cancellable, verify_par2_set_phase1_with_threads_cancellable,
+    verify_par2_set_phase2_cancellable, verify_par2_set_with_exclusions_and_threads_cancellable,
     verify_par2_set_with_exclusions_cancellable, verify_par2_set_with_mode,
     verify_par2_set_with_threads_cancellable, Par2FileVerifyStatus, Par2RepairReport,
     Par2SliceLocation, Par2VerifyReport,
 };
+
+/// Compute `(file_len, md5_of_first_16k)` for `path` (using all bytes when `file_len < 16384`),
+/// matching the PAR2 `hash_16k` definition.
+pub fn compute_file_prefix_16k_md5(path: &std::path::Path) -> std::io::Result<(u64, [u8; 16])> {
+    use md5::{Digest, Md5};
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    let len = meta.len();
+    let want = len.min(16_384) as usize;
+    let mut buf = vec![0u8; want];
+    if want > 0 {
+        file.read_exact(&mut buf)?;
+    }
+    let digest: [u8; 16] = Md5::digest(&buf).into();
+    Ok((len, digest))
+}

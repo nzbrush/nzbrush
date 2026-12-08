@@ -63,7 +63,7 @@ pub struct Par2RepairReport {
 }
 
 /// Verify a file's length and full MD5 using a bounded streaming 256 KiB buffer (never loads whole file).
-pub(super) fn verify_file_md5_streaming(
+pub fn verify_file_md5_streaming(
     path: &Path,
     expected_len: u64,
     expected_md5: &[u8; 16],

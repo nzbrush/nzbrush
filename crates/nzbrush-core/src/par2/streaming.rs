@@ -135,7 +135,7 @@ pub(super) fn crc_bitmap_contains(bitmap: &Crc32Bitmap, crc: u32) -> bool {
 ///   Windows drive colons (`C:` -> `C%3A`) so the resolved path can NEVER escape `work_dir`.
 /// - Rejects only unrepresentable inputs (empty strings, NUL bytes, or paths with no
 ///   normal components remaining such as `"."` or `"/"`).
-pub(super) fn safe_par2_target_path(work_dir: &Path, filename: &str) -> Result<PathBuf> {
+pub fn safe_par2_target_path(work_dir: &Path, filename: &str) -> Result<PathBuf> {
     if filename.is_empty() || filename.contains('\0') {
         return Err(NzbError::Par2(format!(
             "Unsafe PAR2 filename rejected: {filename:?}"

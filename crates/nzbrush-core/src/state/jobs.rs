@@ -283,6 +283,7 @@ impl StateStore {
             "job_segments",
             "clean_restart_files",
             "clean_restart_par2",
+            "postproc_checkpoints",
             "pending_fetches",
             "script_logs",
             "rss_items",
@@ -436,6 +437,39 @@ impl StateStore {
         )
         .map_err(db_err)?;
         Ok(())
+    }
+
+    /// Update an active `job_files.filename` entry after PAR2 renames an obfuscated file to its
+    /// canonical filename on disk, avoiding collisions if another active row already uses `new_filename`.
+    pub fn rename_job_file(
+        &self,
+        nzo_id: &str,
+        old_filename: &str,
+        new_filename: &str,
+    ) -> Result<bool> {
+        if old_filename == new_filename || old_filename.is_empty() || new_filename.is_empty() {
+            return Ok(false);
+        }
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction().map_err(db_err)?;
+        let target_exists: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM job_files WHERE nzo_id = ?1 AND filename = ?2 AND deleted = 0)",
+                params![nzo_id, new_filename],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        if target_exists {
+            return Ok(false);
+        }
+        let changed = tx
+            .execute(
+                "UPDATE job_files SET filename = ?3 WHERE nzo_id = ?1 AND filename = ?2 AND deleted = 0",
+                params![nzo_id, old_filename, new_filename],
+            )
+            .map_err(db_err)?;
+        tx.commit().map_err(db_err)?;
+        Ok(changed > 0)
     }
 
     /// Reorder files inside a job (`move_nzf_bulk` API support).

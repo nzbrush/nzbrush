@@ -847,6 +847,56 @@ impl StateStore {
         Ok(())
     }
 
+    /// Persist a durable post-processing resume checkpoint for `nzo_id`.
+    pub fn save_postproc_checkpoint(
+        &self,
+        nzo_id: &str,
+        checkpoint: &PostProcCheckpoint,
+    ) -> Result<()> {
+        let json =
+            serde_json::to_string(checkpoint).map_err(|e| NzbError::Database(e.to_string()))?;
+        let now = Timestamp::now().as_second();
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT OR REPLACE INTO postproc_checkpoints (nzo_id, checkpoint_json, updated_at)
+             VALUES (?1, ?2, ?3)",
+            params![nzo_id, json, now],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Load a persisted post-processing resume checkpoint for `nzo_id`, if any.
+    pub fn get_postproc_checkpoint(&self, nzo_id: &str) -> Result<Option<PostProcCheckpoint>> {
+        let conn = self.conn.lock();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT checkpoint_json FROM postproc_checkpoints WHERE nzo_id = ?1",
+                params![nzo_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_err)?;
+        match raw {
+            Some(s) => match serde_json::from_str(&s) {
+                Ok(cp) => Ok(Some(cp)),
+                Err(_) => Ok(None),
+            },
+            None => Ok(None),
+        }
+    }
+
+    /// Delete any persisted post-processing resume checkpoint for `nzo_id`.
+    pub fn clear_postproc_checkpoint(&self, nzo_id: &str) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "DELETE FROM postproc_checkpoints WHERE nzo_id = ?1",
+            params![nzo_id],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
     /// Check for duplicate jobs by title or content_hash in active queue or history.
     pub fn find_duplicate_by_title_or_hash(
         &self,
