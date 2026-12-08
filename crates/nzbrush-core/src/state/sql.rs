@@ -24,7 +24,10 @@ pub(super) fn normalize_work_dir_path(path: &Path) -> PathBuf {
         match comp {
             std::path::Component::CurDir => {}
             std::path::Component::ParentDir => {
-                if matches!(out.components().next_back(), Some(std::path::Component::Normal(_))) {
+                if matches!(
+                    out.components().next_back(),
+                    Some(std::path::Component::Normal(_))
+                ) {
                     out.pop();
                 } else if !out.is_absolute() {
                     out.push(comp.as_os_str());
@@ -125,7 +128,9 @@ pub(super) fn row_to_job(r: &Row<'_>) -> rusqlite::Result<JobRecord> {
     })
 }
 
-pub(super) fn row_to_fetching_job(r: &Row<'_>) -> rusqlite::Result<(JobRecord, Option<PendingFetch>)> {
+pub(super) fn row_to_fetching_job(
+    r: &Row<'_>,
+) -> rusqlite::Result<(JobRecord, Option<PendingFetch>)> {
     let job = row_to_job(r)?;
     let raw_url: Option<String> = r.get(30)?;
     let opts_json: Option<String> = r.get(31)?;

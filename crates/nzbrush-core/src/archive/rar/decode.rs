@@ -1,15 +1,13 @@
 use super::blake2sp::Blake2spHasher;
 use super::codec::{
-    RarArchiveDecoderState,
-    decompress_rar4_stream_to_writer, decompress_rar4_stream_with_state, RAR5_DICT_UNKNOWN,
+    decompress_rar4_stream_to_writer, decompress_rar4_stream_with_state, RarArchiveDecoderState,
+    RAR5_DICT_UNKNOWN,
 };
 use super::crypto::{
     aes_cbc_decrypt, is_cancelled, rar4_derive_aes128_key_iv_cached, rar5_derive_keys_cached,
     rar5_mac_blake2, rar5_mac_crc32, AesCbcStreamReader, CancellableReader,
 };
-use super::headers::{
-    MultiVolumeChunkReader, Rar5EncryptionInfo, RarChunkDiskSlice,
-};
+use super::headers::{MultiVolumeChunkReader, Rar5EncryptionInfo, RarChunkDiskSlice};
 use crate::error::NzbError;
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Write};
@@ -164,14 +162,12 @@ fn stream_decode_rar5<R: Read, W: Write>(
     } else {
         Some(spec.unpacked_size as usize)
     };
-    state
-        .rar5
-        .start_next_file(
-            expected_opt,
-            spec.is_solid,
-            spec.use_large_dc,
-            spec.dict_size,
-        );
+    state.rar5.start_next_file(
+        expected_opt,
+        spec.is_solid,
+        spec.use_large_dc,
+        spec.dict_size,
+    );
     let mut buf = [0u8; 64 * 1024];
     loop {
         if is_cancelled(cancel) {
@@ -292,15 +288,16 @@ pub fn decode_rar_file_to_file_with_options(
     }
 
     let enable_blake2sp = spec.expected_blake2sp.is_some();
-    let make_writer = || -> std::result::Result<CrcCountingWriter<'_, BufWriter<File>>, RarDecodeFailure> {
-        let f = File::create(target)
-            .map_err(|e| RarDecodeFailure::Corrupt(format!("Create output file error: {e}")))?;
-        Ok(CrcCountingWriter::new(
-            BufWriter::with_capacity(64 * 1024, f),
-            enable_blake2sp,
-            cancel,
-        ))
-    };
+    let make_writer =
+        || -> std::result::Result<CrcCountingWriter<'_, BufWriter<File>>, RarDecodeFailure> {
+            let f = File::create(target)
+                .map_err(|e| RarDecodeFailure::Corrupt(format!("Create output file error: {e}")))?;
+            Ok(CrcCountingWriter::new(
+                BufWriter::with_capacity(64 * 1024, f),
+                enable_blake2sp,
+                cancel,
+            ))
+        };
 
     if !spec.is_rar5 && spec.encrypted {
         let pw = password.ok_or(RarDecodeFailure::WrongPassword)?;
@@ -486,7 +483,8 @@ pub fn decode_rar_file_to_file_with_options(
             )
         }
     } else {
-        let mut reader = CancellableReader::new(MultiVolumeChunkReader::new(slices.to_vec()), cancel);
+        let mut reader =
+            CancellableReader::new(MultiVolumeChunkReader::new(slices.to_vec()), cancel);
         if spec.is_rar5 {
             if spec.method == 0 {
                 stream_copy_stored(
@@ -562,7 +560,9 @@ pub fn decode_rar_file_to_file_with_options(
             if is_cancelled(cancel) {
                 return Err(RarDecodeFailure::Cancelled);
             }
-            return Err(RarDecodeFailure::Corrupt(format!("Output flush error: {e}")));
+            return Err(RarDecodeFailure::Corrupt(format!(
+                "Output flush error: {e}"
+            )));
         }
     };
 
@@ -710,14 +710,9 @@ pub fn decode_rar_file_payload_ex(
         let ci = rar5_crypt.ok_or_else(|| {
             RarDecodeFailure::Corrupt("Encrypted RAR5 entry missing crypto extra record".into())
         })?;
-        let (aes_key, hash_key, pw_check, pw_check_csum) = rar5_derive_keys_cached(
-            pw,
-            &ci.salt,
-            ci.lg2_count,
-            None,
-            Some(&mut state.key_cache),
-        )
-        .map_err(|_| RarDecodeFailure::Cancelled)?;
+        let (aes_key, hash_key, pw_check, pw_check_csum) =
+            rar5_derive_keys_cached(pw, &ci.salt, ci.lg2_count, None, Some(&mut state.key_cache))
+                .map_err(|_| RarDecodeFailure::Cancelled)?;
         if let Some((exp_chk, exp_csum)) = ci.pw_check {
             if pw_check != exp_chk || pw_check_csum != exp_csum {
                 return Err(RarDecodeFailure::WrongPassword);
@@ -875,4 +870,3 @@ pub enum RarDecodeFailure {
     PartialCorrupt(String),
     Cancelled,
 }
-

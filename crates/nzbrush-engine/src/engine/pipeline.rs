@@ -184,10 +184,8 @@ impl NzbEngine {
             set: &self.active_download_ids,
             nzo_id: job.nzo_id.clone(),
         };
-        let _worker_guard = ActiveWorkerGuard::enter(
-            &self.active_download_workers,
-            &self.flush_done_notify,
-        );
+        let _worker_guard =
+            ActiveWorkerGuard::enter(&self.active_download_workers, &self.flush_done_notify);
 
         self.cancelled_jobs.lock().remove(&job.nzo_id);
         let dl_start = Instant::now();
@@ -215,8 +213,8 @@ impl NzbEngine {
         let dl_outcome = self.download_job_files(&mut job).await?;
         let dl_elapsed = dl_start.elapsed();
         let download_time = dl_elapsed.as_secs();
-        let download_duration_ms = (dl_elapsed.as_millis() as u64)
-            .max(if dl_elapsed.is_zero() { 0 } else { 1 });
+        let download_duration_ms =
+            (dl_elapsed.as_millis() as u64).max(if dl_elapsed.is_zero() { 0 } else { 1 });
 
         // Sync live provider stats into SQLite
         for st in self.pool.all_stats() {
@@ -434,10 +432,8 @@ impl NzbEngine {
             set: &self.active_postproc_ids,
             nzo_id: job.nzo_id.clone(),
         };
-        let _pp_worker_guard = ActiveWorkerGuard::enter(
-            &self.active_postproc_workers,
-            &self.flush_done_notify,
-        );
+        let _pp_worker_guard =
+            ActiveWorkerGuard::enter(&self.active_postproc_workers, &self.flush_done_notify);
 
         let handoff = self.pending_postproc.lock().remove(&job.nzo_id);
         // After a restart the handoff is gone; a clean shutdown saved its PAR2 state.
@@ -846,7 +842,8 @@ impl NzbEngine {
                 if processed_cnt > 0 {
                     if let Some(ref eoqs) = cfg.end_queue_script {
                         if !eoqs.trim().is_empty() && !eoqs.eq_ignore_ascii_case("none") {
-                            if let Ok(res) = run_end_of_queue_script(&cfg, eoqs, completed_cnt).await
+                            if let Ok(res) =
+                                run_end_of_queue_script(&cfg, eoqs, completed_cnt).await
                             {
                                 let _ = self.store.insert_script_log(&res.log_record);
                             }
@@ -869,7 +866,6 @@ impl NzbEngine {
         }
         Ok(())
     }
-
 
     /// Spawn all 5 background daemon loops:
     /// 1. Concurrent download worker
@@ -1099,7 +1095,6 @@ impl NzbEngine {
 
         BackgroundLoops { handles }
     }
-
 }
 
 /// (`<base>.vol<start>+<count>.par2` or `<base>.vol<start>-<end>.par2`, case-insensitive).
@@ -1293,8 +1288,8 @@ impl Par2VolumeFetcher for EnginePar2Fetcher {
         let mut matching_vols: Vec<JobFileRecord> = Vec::new();
         let mut fallback_vols: Vec<JobFileRecord> = Vec::new();
         for vol in all_remaining {
-            let matches_stem = par2_base_stem(&vol.filename)
-                .is_some_and(|s| target_stems.contains(&s));
+            let matches_stem =
+                par2_base_stem(&vol.filename).is_some_and(|s| target_stems.contains(&s));
             if matches_stem {
                 matching_vols.push(vol);
             } else {
@@ -1350,9 +1345,7 @@ impl Par2VolumeFetcher for EnginePar2Fetcher {
             let mut default_group: Option<String> = None;
 
             for (vol_idx, vol) in batch_vols.iter().enumerate() {
-                let segs = self
-                    .store
-                    .get_file_segments(&self.nzo_id, vol.file_index)?;
+                let segs = self.store.get_file_segments(&self.nzo_id, vol.file_index)?;
                 let grp = vol.groups.first().cloned();
                 if default_group.is_none() {
                     default_group = grp.clone();
@@ -1518,8 +1511,7 @@ impl Par2VolumeFetcher for EnginePar2Fetcher {
                             }
                             continue;
                         }
-                        let success_epoch_at_failure =
-                            self.pool.provider_success_epoch(&srv);
+                        let success_epoch_at_failure = self.pool.provider_success_epoch(&srv);
                         let (retry_after_secs, manual_resume_required, wave_id) =
                             self.pool.next_escalated_pause_for_server_name(&srv);
                         stream_pause = Some(Par2FetchPause::TemporaryLimit(
@@ -1650,11 +1642,8 @@ impl Par2VolumeFetcher for EnginePar2Fetcher {
                                 deferred_par2_fallback.map(
                                     |(srv, reason, success_epoch_at_failure)| {
                                         let (retry_after_secs, manual_resume_required, wave_id) =
-                                            self
-                                                .pool
-                                                .next_escalated_pause_for_server_name(&srv);
-                                        let scope =
-                                            self.pool.wait_scope_for_server_name(&srv);
+                                            self.pool.next_escalated_pause_for_server_name(&srv);
+                                        let scope = self.pool.wait_scope_for_server_name(&srv);
                                         TemporaryProviderUnavailable {
                                             server_name: srv,
                                             reason,
@@ -1777,4 +1766,3 @@ impl Par2VolumeFetcher for EnginePar2Fetcher {
         Ok((downloaded_files, total_fetched_bytes))
     }
 }
-

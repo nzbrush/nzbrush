@@ -1,7 +1,6 @@
 use super::*;
 
 impl NzbEngine {
-
     // =========================================================================
     // Queue & Control Operations
     // =========================================================================
@@ -143,7 +142,11 @@ impl NzbEngine {
         }
     }
 
-    pub(super) fn record_provider_warnings_for_job(&self, job: &mut JobRecord, warnings: &[String]) {
+    pub(super) fn record_provider_warnings_for_job(
+        &self,
+        job: &mut JobRecord,
+        warnings: &[String],
+    ) {
         if warnings.is_empty() {
             return;
         }
@@ -172,7 +175,9 @@ impl NzbEngine {
 
     pub(super) fn clear_transient_provider_job_warnings(job: &mut JobRecord) {
         if job.fail_message.starts_with("Temporarily paused")
-            || job.fail_message.starts_with("Paused after repeated provider limits")
+            || job
+                .fail_message
+                .starts_with("Paused after repeated provider limits")
             || job.fail_message.starts_with("Waiting for provider '")
             || job.fail_message.starts_with("Provider '")
         {
@@ -687,7 +692,8 @@ impl NzbEngine {
         self.paused_jobs.lock().remove(nzo_id);
         self.deferred_job_rounds.lock().remove(nzo_id);
         if let Some(wait) = self.deferred_jobs.lock().remove(nzo_id) {
-            self.pool.clear_provider_backoff_for_server(&wait.server_name);
+            self.pool
+                .clear_provider_backoff_for_server(&wait.server_name);
         }
         let Some(mut job) = self.store.get_job(nzo_id)? else {
             return Ok(false);
@@ -744,7 +750,6 @@ impl NzbEngine {
     pub async fn wait_restart_requested(&self) {
         self.wait_for_restart().await;
     }
-
 
     /// Signal all active download and post-processing workers to stop starting new work,
     /// flush their in-memory article cache to disk, commit pending SQLite updates, and exit cleanly.
@@ -1036,5 +1041,4 @@ impl NzbEngine {
             _ => {}
         }
     }
-
 }

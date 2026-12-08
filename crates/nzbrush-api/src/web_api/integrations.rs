@@ -3,9 +3,10 @@ use super::helpers::{
 };
 use axum::http::StatusCode;
 use nzbrush_core::config::{
-    mask_secret, redact_url_secrets, redact_urls_in_text, IndexerConfig, NotificationChannel, NotificationChannelKind, NotifyEvent,
-    PostProcessLevel, Priority, RssFeedConfig, RssFilterAction, RssFilterRule, ScheduleAction,
-    ScheduleItem, SmtpTlsMode, SortType, SortingRule, SECRET_MASK,
+    mask_secret, redact_url_secrets, redact_urls_in_text, IndexerConfig, NotificationChannel,
+    NotificationChannelKind, NotifyEvent, PostProcessLevel, Priority, RssFeedConfig,
+    RssFilterAction, RssFilterRule, ScheduleAction, ScheduleItem, SmtpTlsMode, SortType,
+    SortingRule, SECRET_MASK,
 };
 use nzbrush_core::sorting::{parse_media_name, plan_file_sort, ParsedMedia};
 use nzbrush_engine::engine::NzbEngine;
@@ -13,7 +14,6 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use uuid::Uuid;
-
 
 pub(super) fn handle_set_sorting(
     engine: &NzbEngine,
@@ -392,7 +392,13 @@ fn parse_notification_channel_from_params(
                     tls_mode,
                     custom_ca_pem,
                     ..
-                } => Some((host.clone(), *port, password.clone(), *tls_mode, custom_ca_pem.clone())),
+                } => Some((
+                    host.clone(),
+                    *port,
+                    password.clone(),
+                    *tls_mode,
+                    custom_ca_pem.clone(),
+                )),
                 _ => None,
             });
             let host = params
@@ -430,11 +436,15 @@ fn parse_notification_channel_from_params(
                 }
             } else {
                 match params.get("password") {
-                    Some(pw) if pw == SECRET_MASK || (pw.is_empty() && prev.is_some()) => {
-                        prev.as_ref().map(|(_, _, p, _, _)| p.clone()).unwrap_or_default()
-                    }
+                    Some(pw) if pw == SECRET_MASK || (pw.is_empty() && prev.is_some()) => prev
+                        .as_ref()
+                        .map(|(_, _, p, _, _)| p.clone())
+                        .unwrap_or_default(),
                     Some(pw) => pw.clone(),
-                    None => prev.as_ref().map(|(_, _, p, _, _)| p.clone()).unwrap_or_default(),
+                    None => prev
+                        .as_ref()
+                        .map(|(_, _, p, _, _)| p.clone())
+                        .unwrap_or_default(),
                 }
             };
             let from = params
@@ -946,7 +956,11 @@ fn parse_rss_feed_from_params(
         script: params
             .get("script")
             .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none") && !s.eq_ignore_ascii_case("default"))
+            .filter(|s| {
+                !s.is_empty()
+                    && !s.eq_ignore_ascii_case("none")
+                    && !s.eq_ignore_ascii_case("default")
+            })
             .or_else(|| {
                 if params.contains_key("script") {
                     None
@@ -1171,4 +1185,3 @@ fn parse_indexer_from_params(
         categories,
     })
 }
-

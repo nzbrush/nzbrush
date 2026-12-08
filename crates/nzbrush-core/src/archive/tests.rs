@@ -15,7 +15,11 @@ fn test_rar4_multivolume_direct_unpack_and_encrypted_password() {
     let vols = create_rar4_volumes(
         &[("movie.mkv", &payload)],
         dir.path(),
-        &["rel.part1.rar".into(), "rel.part2.rar".into(), "rel.part3.rar".into()],
+        &[
+            "rel.part1.rar".into(),
+            "rel.part2.rar".into(),
+            "rel.part3.rar".into(),
+        ],
         None,
     )
     .unwrap();
@@ -166,7 +170,16 @@ fn create_rar4_hp_test_volumes(
         let fcrc = (crc32fast::hash(&fhdr[2..]) & 0xFFFF) as u16;
         fhdr[0..2].copy_from_slice(&fcrc.to_le_bytes());
 
-        let hdr_salt = [0xA0u8.wrapping_add(vidx as u8), 0xB1, 0xC2, 0xD3, 0xE4, 0xF5, 0x06, 0x17];
+        let hdr_salt = [
+            0xA0u8.wrapping_add(vidx as u8),
+            0xB1,
+            0xC2,
+            0xD3,
+            0xE4,
+            0xF5,
+            0x06,
+            0x17,
+        ];
         let (hkey, hiv) = rar4_derive_aes128_key_iv(password, Some(&hdr_salt));
         let enc_fhdr = aes_cbc_encrypt(&hkey, &hiv, &fhdr);
         buf.extend_from_slice(&hdr_salt);
@@ -177,7 +190,16 @@ fn create_rar4_hp_test_volumes(
         let mut ehdr = vec![0u8, 0, 0x7B, 0, 0, 7, 0];
         let ecrc = (crc32fast::hash(&ehdr[2..]) & 0xFFFF) as u16;
         ehdr[0..2].copy_from_slice(&ecrc.to_le_bytes());
-        let end_salt = [0x50u8.wrapping_add(vidx as u8), 0x61, 0x72, 0x83, 0x94, 0xA5, 0xB6, 0xC7];
+        let end_salt = [
+            0x50u8.wrapping_add(vidx as u8),
+            0x61,
+            0x72,
+            0x83,
+            0x94,
+            0xA5,
+            0xB6,
+            0xC7,
+        ];
         let (ekey, eiv) = rar4_derive_aes128_key_iv(password, Some(&end_salt));
         buf.extend_from_slice(&end_salt);
         buf.extend_from_slice(&aes_cbc_encrypt(&ekey, &eiv, &ehdr));
@@ -193,7 +215,9 @@ fn create_rar4_hp_test_volumes(
 fn test_rar4_hp_multivolume_streaming_direct_unpack_and_extract() {
     let dir = tempdir().unwrap();
     // 150 KiB payload (larger than 64 KiB streaming chunk size, non-16-byte total length)
-    let payload: Vec<u8> = (0..153_613usize).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect();
+    let payload: Vec<u8> = (0..153_613usize)
+        .map(|i| ((i * 31 + 7) & 0xFF) as u8)
+        .collect();
     let vols = create_rar4_hp_test_volumes(
         "stream_hp.bin",
         &payload,
@@ -215,11 +239,8 @@ fn test_rar4_hp_multivolume_streaming_direct_unpack_and_extract() {
 
     // 2. DirectUnpacker with wrong password aborts cleanly
     let bad_dir = dir.path().join("_UNPACK_bad");
-    let mut du_bad = DirectUnpacker::with_password_strings(
-        bad_dir.clone(),
-        false,
-        vec!["wrong-pw".into()],
-    );
+    let mut du_bad =
+        DirectUnpacker::with_password_strings(bad_dir.clone(), false, vec!["wrong-pw".into()]);
     assert!(!du_bad.feed_volume(&vols[0]).unwrap());
     assert!(du_bad.is_aborted());
     assert!(du_bad.finish().is_none());
@@ -272,7 +293,9 @@ fn test_rar4_hp_multivolume_streaming_direct_unpack_and_extract() {
 fn test_rar5_encrypted_compressed_multivolume_direct_unpack() {
     let dir = tempdir().unwrap();
     let payload: Vec<u8> = (0..1800u32)
-        .flat_map(|i| format!("Row {i:04}: Encrypted compressed RAR5 streaming Direct Unpack!\n").into_bytes())
+        .flat_map(|i| {
+            format!("Row {i:04}: Encrypted compressed RAR5 streaming Direct Unpack!\n").into_bytes()
+        })
         .collect();
     let vols = create_rar5_volumes(
         &[("enc_comp.txt", &payload)],
@@ -662,8 +685,12 @@ fn test_keep_broken_zip_retains_intact_and_partial_files() {
             assert!(!reason.is_empty());
             assert_eq!(report.extracted_files.len(), 3);
             assert_eq!(report.corrupt_files, vec![out_true.join("corrupt_mid.txt")]);
-            assert!(!report.corrupt_files.contains(&out_true.join("intact_before.txt")));
-            assert!(!report.corrupt_files.contains(&out_true.join("intact_after.txt")));
+            assert!(!report
+                .corrupt_files
+                .contains(&out_true.join("intact_before.txt")));
+            assert!(!report
+                .corrupt_files
+                .contains(&out_true.join("intact_after.txt")));
             assert_eq!(
                 std::fs::read(out_true.join("intact_before.txt")).unwrap(),
                 intact_before
@@ -766,7 +793,9 @@ fn test_keep_broken_tar_truncated_retains_readable_prefix() {
                 &second_payload[..keep_prefix_len]
             );
         }
-        other => panic!("expected PartialCorrupt on truncated TAR when keep_broken=true, got {other:?}"),
+        other => {
+            panic!("expected PartialCorrupt on truncated TAR when keep_broken=true, got {other:?}")
+        }
     }
 }
 
@@ -782,7 +811,10 @@ fn test_keep_broken_rar_corrupt_crc_retains_partial_output_and_still_honors_canc
     let intact_payload = b"RAR_SECOND_INTACT_FILE_CONTENT!!".repeat(96);
 
     let vols = create_rar4_volumes(
-        &[("broken.bin", &broken_payload), ("intact.bin", &intact_payload)],
+        &[
+            ("broken.bin", &broken_payload),
+            ("intact.bin", &intact_payload),
+        ],
         &dir.path().join("rar_crc"),
         &["crc_test.rar".into()],
         None,
@@ -1018,7 +1050,9 @@ fn test_keep_broken_7z_tracks_only_corrupt_files() {
             assert_eq!(report.format, ArchiveFormat::SevenZ);
             assert!(!reason.is_empty());
             assert_eq!(report.extracted_files.len(), 2);
-            assert!(report.extracted_files.contains(&out_true.join("intact.txt")));
+            assert!(report
+                .extracted_files
+                .contains(&out_true.join("intact.txt")));
             assert!(!report.corrupt_files.contains(&out_true.join("intact.txt")));
             assert_eq!(report.corrupt_files, vec![out_true.join("corrupt.txt")]);
             assert_eq!(
@@ -1292,9 +1326,9 @@ fn test_rar_hp_password_candidates_keep_broken_no_error_pollution() {
             assert!(!partial.is_empty() && partial.len() < payload.len());
             assert_eq!(partial, &payload[..partial.len()]);
         }
-        other => panic!(
-            "expected PartialCorrupt for truncated trailing -hp RAR4 volume, got {other:?}"
-        ),
+        other => {
+            panic!("expected PartialCorrupt for truncated trailing -hp RAR4 volume, got {other:?}")
+        }
     }
 
     // 3. Intact encrypted RAR5 multi-volume with [wrong, right] and keep_broken=true -> Success

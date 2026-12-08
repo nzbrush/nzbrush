@@ -64,7 +64,6 @@ pub(super) async fn handle_queue(
                     .unwrap_or(false);
                 let target_ids: Vec<String> = if value == "all" {
                     engine
-                        
                         .list_active_jobs()
                         .unwrap_or_default()
                         .into_iter()
@@ -96,7 +95,14 @@ pub(super) async fn handle_queue(
                             if !item_ok {
                                 failed_ids.push(id.clone());
                                 if let Some(ref fe) = rep.file_error {
-                                    errors.push(format!("{}: {fe}", if rep.name.is_empty() { id.as_str() } else { rep.name.as_str() }));
+                                    errors.push(format!(
+                                        "{}: {fe}",
+                                        if rep.name.is_empty() {
+                                            id.as_str()
+                                        } else {
+                                            rep.name.as_str()
+                                        }
+                                    ));
                                 } else {
                                     errors.push(format!("{id}: failed to remove queue record"));
                                 }
@@ -151,7 +157,11 @@ pub(super) async fn handle_queue(
                 return (StatusCode::OK, json!({ "status": ok }));
             }
             "change_opts" => {
-                let Some(pp) = value2.parse::<i32>().ok().and_then(PostProcessLevel::from_i32) else {
+                let Some(pp) = value2
+                    .parse::<i32>()
+                    .ok()
+                    .and_then(PostProcessLevel::from_i32)
+                else {
                     return (
                         StatusCode::BAD_REQUEST,
                         json!({ "status": false, "error": "Invalid pp value2" }),
@@ -212,14 +222,19 @@ pub(super) async fn handle_queue(
                     }
                 };
                 engine.pause_global_for(secs, None).await;
-                return (StatusCode::OK, json!({ "status": true, "pause_secs": secs }));
+                return (
+                    StatusCode::OK,
+                    json!({ "status": true, "pause_secs": secs }),
+                );
             }
             "cancel_timed_pause" => {
                 engine.cancel_timed_pause();
                 return (StatusCode::OK, json!({ "status": true }));
             }
             "pause_all" => {
-                engine.pause_global(Some("Queue API pause_all".into())).await;
+                engine
+                    .pause_global(Some("Queue API pause_all".into()))
+                    .await;
                 engine.pause_pp();
                 return (StatusCode::OK, json!({ "status": true }));
             }
@@ -314,9 +329,8 @@ pub(super) async fn handle_queue(
     });
     let has_active_postproc = !pp_jobs.is_empty();
     let local_unpack_jobs = engine.local_unpack_jobs();
-    let is_local_unpack = |j: &JobRecord| {
-        j.status == JobStatus::Downloading && local_unpack_jobs.contains(&j.nzo_id)
-    };
+    let is_local_unpack =
+        |j: &JobRecord| j.status == JobStatus::Downloading && local_unpack_jobs.contains(&j.nzo_id);
     let download_activity = all_jobs.iter().any(|j| {
         matches!(j.status, JobStatus::Downloading | JobStatus::Fetching) && !is_local_unpack(j)
     });
@@ -325,11 +339,16 @@ pub(super) async fn handle_queue(
     let (transfer_total, transfer_left) = all_jobs
         .iter()
         .filter(|j| {
-            matches!(j.status, JobStatus::Queued | JobStatus::Paused | JobStatus::Downloading)
-                && !is_local_unpack(j)
+            matches!(
+                j.status,
+                JobStatus::Queued | JobStatus::Paused | JobStatus::Downloading
+            ) && !is_local_unpack(j)
         })
         .fold((0u64, 0u64), |(total, left), j| {
-            (total + j.bytes_total, left + j.bytes_total.saturating_sub(j.bytes_downloaded))
+            (
+                total + j.bytes_total,
+                left + j.bytes_total.saturating_sub(j.bytes_downloaded),
+            )
         });
     let has_local_unpack = all_jobs.iter().any(is_local_unpack);
     let mut jobs = all_jobs;
@@ -458,7 +477,10 @@ pub(super) async fn handle_queue(
     qobj.insert("pause_until".into(), json!(diag.pause_until_ts));
     qobj.insert("pause_reason".into(), json!(diag.last_pause_reason));
     qobj.insert("quota_paused".into(), json!(diag.quota_paused));
-    qobj.insert("paused_all".into(), json!(diag.global_paused && diag.pp_paused));
+    qobj.insert(
+        "paused_all".into(),
+        json!(diag.global_paused && diag.pp_paused),
+    );
     qobj.insert("pp_paused".into(), json!(diag.pp_paused));
     qobj.insert("diskspace1".into(), json!(format!("{free1_gb:.2}")));
     qobj.insert("diskspace1_norm".into(), json!(format_disk_norm(free1_gb)));
@@ -466,21 +488,42 @@ pub(super) async fn handle_queue(
     qobj.insert("diskspace2_norm".into(), json!(format_disk_norm(free2_gb)));
     qobj.insert("diskspacetotal1".into(), json!(format!("{total1_gb:.2}")));
     qobj.insert("diskspacetotal2".into(), json!(format!("{total2_gb:.2}")));
-    qobj.insert("download_dir".into(), json!(cfg_snap.download_dir.to_string_lossy()));
-    qobj.insert("complete_dir".into(), json!(cfg_snap.complete_dir.to_string_lossy()));
+    qobj.insert(
+        "download_dir".into(),
+        json!(cfg_snap.download_dir.to_string_lossy()),
+    );
+    qobj.insert(
+        "complete_dir".into(),
+        json!(cfg_snap.complete_dir.to_string_lossy()),
+    );
     qobj.insert("speedlimit".into(), json!(speedlimit_display));
-    qobj.insert("speedlimit_abs".into(), json!(effective_limit_bps.to_string()));
+    qobj.insert(
+        "speedlimit_abs".into(),
+        json!(effective_limit_bps.to_string()),
+    );
     qobj.insert("bandwidth_max".into(), json!(cfg_snap.bandwidth_max_bps));
     qobj.insert("have_warnings".into(), json!(warnings_count.to_string()));
     qobj.insert("finishaction".into(), Value::Null);
-    qobj.insert("quota".into(), json!(format_short_bytes(cfg_snap.quota_size_bytes)));
+    qobj.insert(
+        "quota".into(),
+        json!(format_short_bytes(cfg_snap.quota_size_bytes)),
+    );
     qobj.insert("quota_period".into(), json!(cfg_snap.quota_period));
     qobj.insert("have_quota".into(), json!(have_quota));
-    qobj.insert("left_quota".into(), json!(format_short_bytes(left_quota_bytes)));
+    qobj.insert(
+        "left_quota".into(),
+        json!(format_short_bytes(left_quota_bytes)),
+    );
     qobj.insert("left_quota_bytes".into(), json!(left_quota_bytes));
     qobj.insert("quota_bytes".into(), json!(cfg_snap.quota_size_bytes));
-    qobj.insert("cache_art".into(), json!(estimate_cache_art(diag.current_cache_bytes)));
-    qobj.insert("cache_size".into(), json!(format_short_bytes(diag.current_cache_bytes as u64)));
+    qobj.insert(
+        "cache_art".into(),
+        json!(estimate_cache_art(diag.current_cache_bytes)),
+    );
+    qobj.insert(
+        "cache_size".into(),
+        json!(format_short_bytes(diag.current_cache_bytes as u64)),
+    );
     qobj.insert("kbpersec".into(), json!(format!("{kbps:.2}")));
     qobj.insert("bytespersec".into(), json!(bps));
     qobj.insert("speed".into(), json!(queue_speed(bps, sabconnect)));
@@ -493,12 +536,21 @@ pub(super) async fn handle_queue(
     qobj.insert("bytes_left".into(), json!(left_bytes));
     qobj.insert("page_bytes_total".into(), json!(page_bytes_total));
     qobj.insert("page_bytes_left".into(), json!(page_bytes_left));
-    qobj.insert("mb".into(), json!(format!("{:.2}", total_bytes as f64 / 1_048_576.0)));
-    qobj.insert("mbleft".into(), json!(format!("{:.2}", left_bytes as f64 / 1_048_576.0)));
+    qobj.insert(
+        "mb".into(),
+        json!(format!("{:.2}", total_bytes as f64 / 1_048_576.0)),
+    );
+    qobj.insert(
+        "mbleft".into(),
+        json!(format!("{:.2}", left_bytes as f64 / 1_048_576.0)),
+    );
     qobj.insert("noofslots".into(), json!(total_slots));
     qobj.insert("noofslots_total".into(), json!(total_unfiltered));
     qobj.insert("start".into(), json!(effective_start));
-    qobj.insert("limit".into(), json!(if limit == 0 { total_slots } else { limit }));
+    qobj.insert(
+        "limit".into(),
+        json!(if limit == 0 { total_slots } else { limit }),
+    );
     qobj.insert("finish".into(), json!(finish));
     qobj.insert("slots".into(), Value::Array(paged));
 
@@ -563,7 +615,10 @@ fn job_to_queue_slot(index: usize, j: &JobRecord, engine: &NzbEngine, local_unpa
     })
 }
 
-pub(super) fn handle_move_nzf_bulk(engine: &NzbEngine, params: &HashMap<String, String>) -> (StatusCode, Value) {
+pub(super) fn handle_move_nzf_bulk(
+    engine: &NzbEngine,
+    params: &HashMap<String, String>,
+) -> (StatusCode, Value) {
     let Some(nzo_id) = params.get("value").filter(|s| !s.is_empty()) else {
         return (
             StatusCode::BAD_REQUEST,
@@ -589,7 +644,13 @@ pub(super) fn handle_move_nzf_bulk(engine: &NzbEngine, params: &HashMap<String, 
     let nzf_ids = params
         .get("nzf_ids")
         .or_else(|| params.get("value2"))
-        .or_else(|| if !name_is_dir { name_param.map(|_| params.get("name").unwrap()) } else { None })
+        .or_else(|| {
+            if !name_is_dir {
+                name_param.map(|_| params.get("name").unwrap())
+            } else {
+                None
+            }
+        })
         .map(|s| s.as_str())
         .unwrap_or("");
     if nzf_ids.trim().is_empty() {
@@ -620,35 +681,33 @@ pub(super) fn handle_move_nzf_bulk(engine: &NzbEngine, params: &HashMap<String, 
             .unwrap_or("0")
     };
 
-    let size: usize = if direction.eq_ignore_ascii_case("up")
-        || direction.eq_ignore_ascii_case("down")
-    {
-        match params
-            .get("size")
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .filter(|&n| n > 0)
-        {
-            Some(n) => n,
-            None => {
-                return (
-                    StatusCode::OK,
-                    json!({ "status": false, "error": "expects one parameter" }),
-                );
+    let size: usize =
+        if direction.eq_ignore_ascii_case("up") || direction.eq_ignore_ascii_case("down") {
+            match params
+                .get("size")
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .filter(|&n| n > 0)
+            {
+                Some(n) => n,
+                None => {
+                    return (
+                        StatusCode::OK,
+                        json!({ "status": false, "error": "expects one parameter" }),
+                    );
+                }
             }
-        }
-    } else {
-        params
-            .get("size")
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .unwrap_or(1)
-            .max(1)
-    };
+        } else {
+            params
+                .get("size")
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or(1)
+                .max(1)
+        };
 
     let ok = engine
         .move_job_files_direction(nzo_id, nzf_ids, direction, size)
         .unwrap_or(false);
     let current_nzf_ids: Vec<String> = engine
-        
         .get_job_files(nzo_id)
         .unwrap_or_default()
         .into_iter()
@@ -674,7 +733,10 @@ fn format_age_short(age_secs: i64) -> String {
     }
 }
 
-pub(super) fn handle_get_files(engine: &NzbEngine, params: &HashMap<String, String>) -> (StatusCode, Value) {
+pub(super) fn handle_get_files(
+    engine: &NzbEngine,
+    params: &HashMap<String, String>,
+) -> (StatusCode, Value) {
     let Some(nzo_id) = params.get("value").filter(|s| !s.is_empty()) else {
         return (
             StatusCode::BAD_REQUEST,
@@ -697,7 +759,6 @@ pub(super) fn handle_get_files(engine: &NzbEngine, params: &HashMap<String, Stri
                 0u64
             } else {
                 let verified_bytes: u64 = engine
-                    
                     .get_file_segments(&f.nzo_id, f.file_index)
                     .unwrap_or_default()
                     .into_iter()
@@ -723,7 +784,10 @@ pub(super) fn handle_get_files(engine: &NzbEngine, params: &HashMap<String, Stri
     (StatusCode::OK, json!({ "files": list }))
 }
 
-pub(super) fn handle_switch(engine: &NzbEngine, params: &HashMap<String, String>) -> (StatusCode, Value) {
+pub(super) fn handle_switch(
+    engine: &NzbEngine,
+    params: &HashMap<String, String>,
+) -> (StatusCode, Value) {
     let Some(nzo_id) = params.get("value").filter(|s| !s.trim().is_empty()) else {
         return (
             StatusCode::BAD_REQUEST,

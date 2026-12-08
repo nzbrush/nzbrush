@@ -1,4 +1,3 @@
-use nzbrush_core::schedule::local_timezone;
 use jiff::Timestamp;
 use nzbrush_api::spawn_http_server;
 use nzbrush_core::config::{
@@ -9,9 +8,12 @@ use nzbrush_core::migrate::import_legacy_queue_json;
 use nzbrush_core::nzb::NzbMeta;
 use nzbrush_core::rar::{create_rar4_volumes_real, create_rar5_volumes};
 use nzbrush_core::rar4_lz::decode_rar4_unicode_name;
+use nzbrush_core::schedule::local_timezone;
 use nzbrush_core::state::{JobStatus, StateStore};
 use nzbrush_engine::engine::{AddJobOptions, NzbEngine};
-use nzbrush_testkit::fixtures::{build_nzb_for_files, build_three_part_fixture, sha256_hex, THREE_PART_SHA256};
+use nzbrush_testkit::fixtures::{
+    build_nzb_for_files, build_three_part_fixture, sha256_hex, THREE_PART_SHA256,
+};
 use nzbrush_testkit::mock_http::{MockHttpReply, MockHttpServer, MockHttpState};
 use nzbrush_testkit::mock_nntp::{MockNntpServer, MockNntpState};
 use std::sync::atomic::Ordering;
@@ -72,7 +74,10 @@ async fn test_inflight_limit_1_with_2_connections_no_deadlock() {
     let job = engine.get_job(&nzo_id).unwrap().unwrap();
     assert_eq!(job.status, JobStatus::Completed);
     let final_file = job.final_dir.unwrap().join("payload.bin");
-    assert_eq!(sha256_hex(&std::fs::read(final_file).unwrap()), THREE_PART_SHA256);
+    assert_eq!(
+        sha256_hex(&std::fs::read(final_file).unwrap()),
+        THREE_PART_SHA256
+    );
 
     nntp.shutdown();
 }
@@ -101,9 +106,17 @@ async fn test_real_rar_unicode_multivol_crc_rar29_and_streaming_du() {
     .unwrap();
     let r5_inputs: Vec<(String, Vec<u8>)> = r5_vols
         .iter()
-        .map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), std::fs::read(p).unwrap()))
+        .map(|p| {
+            (
+                p.file_name().unwrap().to_string_lossy().into_owned(),
+                std::fs::read(p).unwrap(),
+            )
+        })
         .collect();
-    let r5_refs: Vec<(&str, &[u8])> = r5_inputs.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
+    let r5_refs: Vec<(&str, &[u8])> = r5_inputs
+        .iter()
+        .map(|(n, b)| (n.as_str(), b.as_slice()))
+        .collect();
     let (r5_xml, r5_art) = build_nzb_for_files(
         "r5_uni_job",
         &r5_refs,
@@ -124,9 +137,17 @@ async fn test_real_rar_unicode_multivol_crc_rar29_and_streaming_du() {
     .unwrap();
     let r4_inputs: Vec<(String, Vec<u8>)> = r4_vols
         .iter()
-        .map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), std::fs::read(p).unwrap()))
+        .map(|p| {
+            (
+                p.file_name().unwrap().to_string_lossy().into_owned(),
+                std::fs::read(p).unwrap(),
+            )
+        })
         .collect();
-    let r4_refs: Vec<(&str, &[u8])> = r4_inputs.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
+    let r4_refs: Vec<(&str, &[u8])> = r4_inputs
+        .iter()
+        .map(|(n, b)| (n.as_str(), b.as_slice()))
+        .collect();
     let (r4_xml, r4_art) = build_nzb_for_files(
         "r4_v29_job",
         &r4_refs,
@@ -241,7 +262,9 @@ async fn test_api_move_nzf_bulk_directions_speedlimit_percent_and_restart() {
         .nzo_ids[0]
         .clone();
 
-    let (addr, srv_handle) = spawn_http_server(engine.clone(), "127.0.0.1:0").await.unwrap();
+    let (addr, srv_handle) = spawn_http_server(engine.clone(), "127.0.0.1:0")
+        .await
+        .unwrap();
     let base = format!("http://{addr}/api");
     let client = reqwest::Client::new();
 
@@ -267,7 +290,10 @@ async fn test_api_move_nzf_bulk_directions_speedlimit_percent_and_restart() {
         }
     };
 
-    assert_eq!(get_names().await, vec!["f0.bin", "f1.bin", "f2.bin", "f3.bin"]);
+    assert_eq!(
+        get_names().await,
+        vec!["f0.bin", "f1.bin", "f2.bin", "f3.bin"]
+    );
 
     // `name=up&size=2` on f3 (`<nzo>_3`) -> [f0, f3, f1, f2]
     let f3_id = format!("{nzo_id}_3");
@@ -282,7 +308,10 @@ async fn test_api_move_nzf_bulk_directions_speedlimit_percent_and_restart() {
         .await
         .unwrap();
     assert_eq!(r_up["status"], true);
-    assert_eq!(get_names().await, vec!["f0.bin", "f3.bin", "f1.bin", "f2.bin"]);
+    assert_eq!(
+        get_names().await,
+        vec!["f0.bin", "f3.bin", "f1.bin", "f2.bin"]
+    );
 
     // `name=down&size=1` on f0 (`<nzo>_0`) -> [f3, f0, f1, f2]
     let f0_id = format!("{nzo_id}_0");
@@ -297,7 +326,10 @@ async fn test_api_move_nzf_bulk_directions_speedlimit_percent_and_restart() {
         .await
         .unwrap();
     assert_eq!(r_dn["status"], true);
-    assert_eq!(get_names().await, vec!["f3.bin", "f0.bin", "f1.bin", "f2.bin"]);
+    assert_eq!(
+        get_names().await,
+        vec!["f3.bin", "f0.bin", "f1.bin", "f2.bin"]
+    );
 
     // `name=bottom` on f3 -> [f0, f1, f2, f3]
     let r_bot: serde_json::Value = client
@@ -311,7 +343,10 @@ async fn test_api_move_nzf_bulk_directions_speedlimit_percent_and_restart() {
         .await
         .unwrap();
     assert_eq!(r_bot["status"], true);
-    assert_eq!(get_names().await, vec!["f0.bin", "f1.bin", "f2.bin", "f3.bin"]);
+    assert_eq!(
+        get_names().await,
+        vec!["f0.bin", "f1.bin", "f2.bin", "f3.bin"]
+    );
 
     // `name=top` on f2 -> [f2, f0, f1, f3]
     let f2_id = format!("{nzo_id}_2");
@@ -326,7 +361,10 @@ async fn test_api_move_nzf_bulk_directions_speedlimit_percent_and_restart() {
         .await
         .unwrap();
     assert_eq!(r_top["status"], true);
-    assert_eq!(get_names().await, vec!["f2.bin", "f0.bin", "f1.bin", "f3.bin"]);
+    assert_eq!(
+        get_names().await,
+        vec!["f2.bin", "f0.bin", "f1.bin", "f3.bin"]
+    );
 
     // Percentage speedlimit: bandwidth_max = 10M, then config&name=speedlimit&value=30 => 30% of 10 MiB/s!
     let r_max: serde_json::Value = client
@@ -446,7 +484,10 @@ async fn test_configurable_script_env_prefixes() {
     assert!(dumped.contains("CUSTOM_STATUS=Running"), "got: {dumped}");
     assert!(dumped.contains("CUSTOM_REPAIR=1"), "got: {dumped}");
     assert!(dumped.contains("CUSTOM_UNPACK=1"), "got: {dumped}");
-    assert!(dumped.contains("CUSTOM_GROUP=alt.binaries.test"), "got: {dumped}");
+    assert!(
+        dumped.contains("CUSTOM_GROUP=alt.binaries.test"),
+        "got: {dumped}"
+    );
     let files_line = dumped
         .lines()
         .find_map(|l| l.strip_prefix("CUSTOM_FILES="))
@@ -539,12 +580,22 @@ async fn test_rss_schedule_gating_apprise_and_queue_partial_migration() {
         }
     }
     loops.abort_all();
-    assert!(polled, "Periodic RSS loop should resume once ReadRss schedule is disabled");
+    assert!(
+        polled,
+        "Periodic RSS loop should resume once ReadRss schedule is disabled"
+    );
 
     // Verify new Apprise `post://` scheme dispatches cleanly
     engine
         .notifier
-        .dispatch(&cfg, NotifyEvent::Complete, "PostSchemeTest", "Hello", None, None)
+        .dispatch(
+            &cfg,
+            NotifyEvent::Complete,
+            "PostSchemeTest",
+            "Hello",
+            None,
+            None,
+        )
         .await;
     assert_eq!(http_state.webhooks_received.lock().len(), 1);
     http_srv.shutdown();
@@ -572,8 +623,7 @@ async fn test_rss_schedule_gating_apprise_and_queue_partial_migration() {
         ]
       }
     }"#;
-    let imported =
-        import_legacy_queue_json(&store, &new_dl, queue_json, Some(&leg_dl)).unwrap();
+    let imported = import_legacy_queue_json(&store, &new_dl, queue_json, Some(&leg_dl)).unwrap();
     assert_eq!(imported, 1);
     let migrated_job = store.get_job("leg_nzo_42").unwrap().unwrap();
     assert_eq!(migrated_job.name, "MigratedPartialJob");

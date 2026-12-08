@@ -1,7 +1,9 @@
-use std::collections::BTreeMap;
+use super::super::rar::{
+    parse_rar_volume_headers_from_file_cancellable, RAR4_SIGNATURE, RAR5_SIGNATURE,
+};
 use super::galois::*;
 use crate::error::{NzbError, Result};
-use super::super::rar::{parse_rar_volume_headers_from_file_cancellable, RAR4_SIGNATURE, RAR5_SIGNATURE};
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -132,7 +134,10 @@ pub(super) fn inspect_rar4_archive(
 }
 
 /// Validates RAR5 archive headers via the core RAR5 header parser, propagating cancellation.
-pub(super) fn verify_rar5_archive_structure(path: &Path, cancel: Option<&AtomicBool>) -> Result<bool> {
+pub(super) fn verify_rar5_archive_structure(
+    path: &Path,
+    cancel: Option<&AtomicBool>,
+) -> Result<bool> {
     match parse_rar_volume_headers_from_file_cancellable(path, None, cancel) {
         Ok(info) => Ok(info.is_rar5),
         Err(NzbError::Cancelled) => Err(NzbError::Cancelled),
@@ -437,8 +442,7 @@ pub fn append_rar4_recovery_record(path: &Path, rec_sectors: u16) -> Result<()> 
         if main_sz >= 7 && main_off + (main_sz as u64) <= insert_pos {
             let mut main_hdr = vec![0u8; main_sz as usize];
             read_exact_at(&mut tmp_file, main_off, &mut main_hdr)?;
-            let new_flags =
-                u16::from_le_bytes([main_hdr[3], main_hdr[4]]) | RAR4_MHD_PROTECT;
+            let new_flags = u16::from_le_bytes([main_hdr[3], main_hdr[4]]) | RAR4_MHD_PROTECT;
             main_hdr[3..5].copy_from_slice(&new_flags.to_le_bytes());
             let new_crc = (crc32fast::hash(&main_hdr[2..]) & 0xFFFF) as u16;
             main_hdr[0..2].copy_from_slice(&new_crc.to_le_bytes());
@@ -1254,10 +1258,8 @@ pub fn append_rar5_recovery_record(path: &Path, rec_sectors_per_group: u8) -> Re
         group_start += group_data;
     }
 
-    let payload_len = RAR5_RR_HEADER_LEN
-        + data_crcs.len() * 4
-        + rec_crcs.len() * 4
-        + rec_sectors_data.len();
+    let payload_len =
+        RAR5_RR_HEADER_LEN + data_crcs.len() * 4 + rec_crcs.len() * 4 + rec_sectors_data.len();
     let mut payload = Vec::with_capacity(payload_len);
     payload.extend_from_slice(RAR5_RR_MAGIC);
     payload.push(RAR5_RR_VERSION);
@@ -1404,10 +1406,8 @@ pub fn repair_rar5_recovery_record(path: &Path, cancel: Option<&AtomicBool>) -> 
         let mut valid_rec_indices = Vec::new();
         for r in 0..rec_per_group {
             check_cancel(cancel)?;
-            let expected_rcrc =
-                u32::from_le_bytes(crc_bytes[4 * r..4 * r + 4].try_into().unwrap());
-            let roff =
-                rr.rec_data_offset + ((rec_group_start + r) as u64) * (sector_size as u64);
+            let expected_rcrc = u32::from_le_bytes(crc_bytes[4 * r..4 * r + 4].try_into().unwrap());
+            let roff = rr.rec_data_offset + ((rec_group_start + r) as u64) * (sector_size as u64);
             read_exact_at(&mut src_file, roff, &mut sector_buf)?;
             if crc32fast::hash(&sector_buf) == expected_rcrc {
                 valid_rec_indices.push(r);
@@ -1449,8 +1449,7 @@ pub fn repair_rar5_recovery_record(path: &Path, cancel: Option<&AtomicBool>) -> 
         // Initialize RHS buffers with the intact recovery sectors.
         let mut rhs = vec![vec![0u8; sector_size]; m];
         for (i, &r) in used_recs.iter().enumerate() {
-            let roff =
-                rr.rec_data_offset + ((rec_group_start + r) as u64) * (sector_size as u64);
+            let roff = rr.rec_data_offset + ((rec_group_start + r) as u64) * (sector_size as u64);
             read_exact_at(&mut src_file, roff, &mut rhs[i])?;
         }
 

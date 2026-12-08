@@ -93,10 +93,7 @@ async fn main() -> Result<()> {
         port: None,
     }) {
         Commands::Version => {
-            println!(
-                "nzbrush {} (self-contained)",
-                env!("CARGO_PKG_VERSION"),
-            );
+            println!("nzbrush {} (self-contained)", env!("CARGO_PKG_VERSION"),);
             Ok(())
         }
         Commands::Init { output } => {

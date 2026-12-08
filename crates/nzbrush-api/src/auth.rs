@@ -231,7 +231,12 @@ pub fn verify_session_csrf(
                 .get("x-forwarded-host")
                 .and_then(|v| v.to_str().ok())
             {
-                if let Some(first) = xfh.split(',').next().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                if let Some(first) = xfh
+                    .split(',')
+                    .next()
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                {
                     allowed_hosts.push(strip_default_port(first, parsed.scheme()));
                 }
             }
@@ -266,8 +271,7 @@ pub fn verify_session_csrf(
         .and_then(|v| v.to_str().ok())
         .map(|s| s.trim())
         .unwrap_or("");
-    if provided.is_empty()
-        || !constant_time_eq(provided.as_bytes(), expected_csrf_token.as_bytes())
+    if provided.is_empty() || !constant_time_eq(provided.as_bytes(), expected_csrf_token.as_bytes())
     {
         return Err("Missing or invalid X-CSRF-Token header");
     }
@@ -588,7 +592,10 @@ mod tests {
             Ok(KeyScope::NzbKey)
         );
 
-        let external = ClientAccess { is_local: false, ..local };
+        let external = ClientAccess {
+            is_local: false,
+            ..local
+        };
         cfg.inet_exposure = InetExposure::FullWebNoConfig;
         let mut timer_form = HashMap::from([
             ("mode".to_owned(), "config".to_owned()),

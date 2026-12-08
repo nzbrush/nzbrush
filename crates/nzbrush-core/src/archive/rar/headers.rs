@@ -4,8 +4,8 @@ use super::crypto::{
     rar4_derive_aes128_key_iv_cached, rar5_derive_keys, rar5_derive_keys_cached, rar5_mac_crc32,
     RarKeyCache,
 };
-use crate::error::{NzbError, Result};
 use super::lz::{compress_rar29_stream, decode_rar4_unicode_name};
+use crate::error::{NzbError, Result};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -295,8 +295,8 @@ pub fn parse_rar5_volume_with_password(
                 if cur + name_len > head_end {
                     return Err(NzbError::Archive("RAR5 filename exceeds header".into()));
                 }
-                let filename = String::from_utf8_lossy(&hdr_slice[cur..cur + name_len])
-                    .replace('\\', "/");
+                let filename =
+                    String::from_utf8_lossy(&hdr_slice[cur..cur + name_len]).replace('\\', "/");
                 cur += name_len;
 
                 // Parse Extra Area for Encryption Record (0x01) and Hash Record (0x02)
@@ -340,8 +340,7 @@ pub fn parse_rar5_volume_with_password(
                         } else if rec_type == RAR5_FHEXTRA_HASH {
                             let hash_type = read_vint(&hdr_slice, &mut ex)?;
                             if hash_type == RAR5_HTYPE_BLAKE2 && ex + 32 <= rec_end {
-                                let digest: [u8; 32] =
-                                    hdr_slice[ex..ex + 32].try_into().unwrap();
+                                let digest: [u8; 32] = hdr_slice[ex..ex + 32].try_into().unwrap();
                                 blake2sp = Some(digest);
                             } else {
                                 return Err(NzbError::Archive(format!(
@@ -560,8 +559,8 @@ pub fn create_rar5_volumes(
                 write_vint(extra_buf.len() as u64, &mut fbody);
             }
             write_vint(slice.len() as u64, &mut fbody); // data_size
-            // Spec-authentic RAR5 multi-volume behavior: non-final split chunks omit FHFL_CRC32;
-            // final volume sets FHFL_CRC32 with the authoritative whole-file CRC32!
+                                                        // Spec-authentic RAR5 multi-volume behavior: non-final split chunks omit FHFL_CRC32;
+                                                        // final volume sets FHFL_CRC32 with the authoritative whole-file CRC32!
             let file_flags = if split_after { 0 } else { RAR5_FHFL_CRC32 };
             write_vint(file_flags, &mut fbody);
             write_vint(ef.unpacked_size, &mut fbody);
@@ -767,24 +766,22 @@ pub fn parse_rar4_unified_with_password(
             )));
         }
 
-        let mut add_size: u64 =
-            if (head_flags & RAR4_LHD_LONG_BLOCK) != 0 || head_type == RAR4_HEAD_FILE {
-                if head_size < 11 {
-                    return Err(NzbError::Archive("Truncated RAR4 ADD_SIZE".into()));
-                }
-                let lo = u32::from_le_bytes(hdr_buf[7..11].try_into().unwrap()) as u64;
-                if head_type == RAR4_HEAD_SUB
-                    && (head_flags & RAR4_LHD_LARGE) != 0
-                    && head_size >= 36
-                {
-                    let hi = u32::from_le_bytes(hdr_buf[32..36].try_into().unwrap()) as u64;
-                    (hi << 32) | lo
-                } else {
-                    lo
-                }
+        let mut add_size: u64 = if (head_flags & RAR4_LHD_LONG_BLOCK) != 0
+            || head_type == RAR4_HEAD_FILE
+        {
+            if head_size < 11 {
+                return Err(NzbError::Archive("Truncated RAR4 ADD_SIZE".into()));
+            }
+            let lo = u32::from_le_bytes(hdr_buf[7..11].try_into().unwrap()) as u64;
+            if head_type == RAR4_HEAD_SUB && (head_flags & RAR4_LHD_LARGE) != 0 && head_size >= 36 {
+                let hi = u32::from_le_bytes(hdr_buf[32..36].try_into().unwrap()) as u64;
+                (hi << 32) | lo
             } else {
-                0
-            };
+                lo
+            }
+        } else {
+            0
+        };
 
         if head_type == RAR4_HEAD_MAIN {
             is_multivolume = (head_flags & RAR4_MHD_VOLUME) != 0;
@@ -942,7 +939,7 @@ pub fn create_rar4_volumes_real(
                 unp_ver: 29,
                 is_solid: false,
                 use_large_dc: false,
-                    dict_size: RAR4_DICT_SIZE,
+                dict_size: RAR4_DICT_SIZE,
                 split_before: v > 0,
                 split_after,
                 encrypted: password.is_some(),
@@ -1438,8 +1435,8 @@ fn parse_rar5_headers_from_file(
                 if cur + name_len > head_end {
                     return Err(NzbError::Archive("RAR5 filename exceeds header".into()));
                 }
-                let filename = String::from_utf8_lossy(&hdr_slice[cur..cur + name_len])
-                    .replace('\\', "/");
+                let filename =
+                    String::from_utf8_lossy(&hdr_slice[cur..cur + name_len]).replace('\\', "/");
                 cur += name_len;
 
                 let mut crypt_info = None;
@@ -1482,8 +1479,7 @@ fn parse_rar5_headers_from_file(
                         } else if rec_type == RAR5_FHEXTRA_HASH {
                             let hash_type = read_vint(&hdr_slice, &mut ex)?;
                             if hash_type == RAR5_HTYPE_BLAKE2 && ex + 32 <= rec_end {
-                                let digest: [u8; 32] =
-                                    hdr_slice[ex..ex + 32].try_into().unwrap();
+                                let digest: [u8; 32] = hdr_slice[ex..ex + 32].try_into().unwrap();
                                 blake2sp = Some(digest);
                             } else {
                                 return Err(NzbError::Archive(format!(
@@ -1693,24 +1689,22 @@ fn parse_rar4_headers_from_file(
             )));
         }
 
-        let mut add_size: u64 =
-            if (head_flags & RAR4_LHD_LONG_BLOCK) != 0 || head_type == RAR4_HEAD_FILE {
-                if head_size < 11 {
-                    return Err(NzbError::Archive("Truncated RAR4 ADD_SIZE".into()));
-                }
-                let lo = u32::from_le_bytes(hdr_buf[7..11].try_into().unwrap()) as u64;
-                if head_type == RAR4_HEAD_SUB
-                    && (head_flags & RAR4_LHD_LARGE) != 0
-                    && head_size >= 36
-                {
-                    let hi = u32::from_le_bytes(hdr_buf[32..36].try_into().unwrap()) as u64;
-                    (hi << 32) | lo
-                } else {
-                    lo
-                }
+        let mut add_size: u64 = if (head_flags & RAR4_LHD_LONG_BLOCK) != 0
+            || head_type == RAR4_HEAD_FILE
+        {
+            if head_size < 11 {
+                return Err(NzbError::Archive("Truncated RAR4 ADD_SIZE".into()));
+            }
+            let lo = u32::from_le_bytes(hdr_buf[7..11].try_into().unwrap()) as u64;
+            if head_type == RAR4_HEAD_SUB && (head_flags & RAR4_LHD_LARGE) != 0 && head_size >= 36 {
+                let hi = u32::from_le_bytes(hdr_buf[32..36].try_into().unwrap()) as u64;
+                (hi << 32) | lo
             } else {
-                0
-            };
+                lo
+            }
+        } else {
+            0
+        };
 
         if head_type == RAR4_HEAD_MAIN {
             is_multivolume = (head_flags & RAR4_MHD_VOLUME) != 0;

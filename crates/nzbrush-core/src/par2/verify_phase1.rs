@@ -179,10 +179,7 @@ fn verify_phase1_slice_range(
                                 buf[i * slice_size..(i + 1) * slice_size].to_vec()
                             } else {
                                 let mut tmp = vec![0u8; slice_size];
-                                reader.read_exact_at(
-                                    offset + (i * slice_size) as u64,
-                                    &mut tmp,
-                                )?;
+                                reader.read_exact_at(offset + (i * slice_size) as u64, &mut tmp)?;
                                 tmp
                             };
                             out.damaged_cache.push(((plan.f_idx, sidx + i), dmg_bytes));
@@ -216,7 +213,8 @@ fn verify_phase1_slice_range(
                     plan.damaged_flag.store(true, Ordering::Relaxed);
                     out.damaged.push(sidx);
                     if try_reserve_phase1_cache(cache_used, want_len) {
-                        out.damaged_cache.push(((plan.f_idx, sidx), buf[..want_len].to_vec()));
+                        out.damaged_cache
+                            .push(((plan.f_idx, sidx), buf[..want_len].to_vec()));
                     }
                 }
             } else {
@@ -241,7 +239,9 @@ pub(super) fn verify_par2_set_phase1_inner(
     cancel: Option<&AtomicBool>,
 ) -> Result<(Par2VerifyReport, Phase1DamagedCache)> {
     if set.slice_size == 0 {
-        return Err(NzbError::Par2("PAR2 set missing Main packet / slice_size".into()));
+        return Err(NzbError::Par2(
+            "PAR2 set missing Main packet / slice_size".into(),
+        ));
     }
 
     let slice_size = set.slice_size as usize;
@@ -351,8 +351,8 @@ pub(super) fn verify_par2_set_phase1_inner(
             .unwrap_or(0);
         let readable_bytes = file_len.min(desc.length);
         let approx_cached_bytes = (cached_ok_slices as u64).saturating_mul(set.slice_size);
-        uncached_disk_bytes = uncached_disk_bytes
-            .saturating_add(readable_bytes.saturating_sub(approx_cached_bytes));
+        uncached_disk_bytes =
+            uncached_disk_bytes.saturating_add(readable_bytes.saturating_sub(approx_cached_bytes));
         let initial_damaged =
             file_len < desc.length || cached_map.is_some_and(|m| m.values().any(|&ok| !ok));
 
@@ -376,10 +376,7 @@ pub(super) fn verify_par2_set_phase1_inner(
 
     if !disk_files.is_empty() {
         let gw = max_md5_group_width();
-        let slices_per_task = ((4 * 1024 * 1024) / slice_size.max(1))
-            .div_ceil(gw)
-            .max(1)
-            * gw;
+        let slices_per_task = ((4 * 1024 * 1024) / slice_size.max(1)).div_ceil(gw).max(1) * gw;
         let mut tasks: Vec<(usize, usize, usize)> = Vec::new();
         for (df_idx, df) in disk_files.iter().enumerate() {
             if df.num_slices == 0 {

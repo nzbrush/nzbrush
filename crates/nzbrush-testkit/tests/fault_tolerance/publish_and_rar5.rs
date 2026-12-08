@@ -293,7 +293,11 @@ async fn test_archive_extraction_collision_preserves_all_files_end_to_end() {
                 final_files,
                 ..
             } => {
-                assert_eq!(final_files.len(), 4, "must retain all 4 files without overwriting");
+                assert_eq!(
+                    final_files.len(),
+                    4,
+                    "must retain all 4 files without overwriting"
+                );
                 assert_eq!(std::fs::read(final_dir.join("info.bin")).unwrap(), info_a);
                 assert_eq!(std::fs::read(final_dir.join("info_1.bin")).unwrap(), info_b);
                 assert_eq!(std::fs::read(final_dir.join("a_only.bin")).unwrap(), a_only);
@@ -353,9 +357,16 @@ async fn test_archive_extraction_collision_preserves_all_files_end_to_end() {
                 final_files,
                 ..
             } => {
-                assert_eq!(final_files.len(), 4, "must retain all 4 RAR files without overwriting");
+                assert_eq!(
+                    final_files.len(),
+                    4,
+                    "must retain all 4 RAR files without overwriting"
+                );
                 assert_eq!(std::fs::read(final_dir.join("info.bin")).unwrap(), info_a);
-                assert_eq!(std::fs::read(final_dir.join("info(1).bin")).unwrap(), info_b);
+                assert_eq!(
+                    std::fs::read(final_dir.join("info(1).bin")).unwrap(),
+                    info_b
+                );
                 assert_eq!(std::fs::read(final_dir.join("a_only.bin")).unwrap(), a_only);
                 assert_eq!(std::fs::read(final_dir.join("b_only.bin")).unwrap(), b_only);
                 assert!(
@@ -375,7 +386,11 @@ async fn test_archive_extraction_collision_preserves_all_files_end_to_end() {
 
     // (c) `flat_unpack = true` on a single ZIP and single RAR4 with colliding subdir filenames
     for use_rar in [false, true] {
-        let tag = if use_rar { "flat_dup_rar" } else { "flat_dup_zip" };
+        let tag = if use_rar {
+            "flat_dup_rar"
+        } else {
+            "flat_dup_zip"
+        };
         let (mut cfg, store, mut job) = make_test_env(&tmp.path().join(tag), tag, false);
         cfg.flat_unpack = true;
         if use_rar {
@@ -422,7 +437,11 @@ async fn test_archive_extraction_collision_preserves_all_files_end_to_end() {
                 final_files,
                 ..
             } => {
-                assert_eq!(final_files.len(), 2, "{tag}: must preserve both colliding ep.bin files");
+                assert_eq!(
+                    final_files.len(),
+                    2,
+                    "{tag}: must preserve both colliding ep.bin files"
+                );
                 assert_eq!(std::fs::read(final_dir.join("ep.bin")).unwrap(), info_a);
                 let second_name = if use_rar { "ep(1).bin" } else { "ep_1.bin" };
                 assert_eq!(std::fs::read(final_dir.join(second_name)).unwrap(), info_b);
@@ -569,10 +588,7 @@ async fn test_single_top_level_wrapper_dir_unwrapping_end_to_end() {
                     std::fs::read(final_dir.join("inner.bin")).unwrap(),
                     inner_data
                 );
-                assert_eq!(
-                    std::fs::read(final_dir.join("readme.bin")).unwrap(),
-                    readme
-                );
+                assert_eq!(std::fs::read(final_dir.join("readme.bin")).unwrap(), readme);
                 assert!(!final_dir.join("Disc1").exists());
             }
             other => panic!("expected Completed for nestzip, got {other:?}"),
@@ -933,7 +949,9 @@ async fn test_stale_unpack_staging_cleaned_on_restart_and_du_drop() {
         let mut du = nzbrush_core::archive::DirectUnpacker::new(unpack_dir.clone(), false);
         assert!(du.feed_volume(&vols[0]).unwrap());
         assert!(du.feed_volume(&vols[1]).unwrap());
-        let du_rep = du.finish().expect("fresh DirectUnpacker must finish cleanly");
+        let du_rep = du
+            .finish()
+            .expect("fresh DirectUnpacker must finish cleanly");
         assert_eq!(du_rep.extracted_files.len(), 1);
         assert_eq!(du_rep.extracted_files[0], unpack_dir.join("movie.bin"));
 
@@ -1110,7 +1128,9 @@ fn test_real_rar5_fixtures_end_to_end() {
         .unwrap()
         {
             ExtractOutcome::Corrupt(_) => {}
-            other => panic!("enc_p missing volume with valid password must return Corrupt, got {other:?}"),
+            other => panic!(
+                "enc_p missing volume with valid password must return Corrupt, got {other:?}"
+            ),
         }
     }
 
@@ -1145,7 +1165,9 @@ fn test_real_rar5_fixtures_end_to_end() {
             .unwrap()
         {
             ExtractOutcome::Corrupt(_) => {}
-            other => panic!("enc_hp corrupt vol2 with valid password must return Corrupt, got {other:?}"),
+            other => {
+                panic!("enc_hp corrupt vol2 with valid password must return Corrupt, got {other:?}")
+            }
         }
     }
 

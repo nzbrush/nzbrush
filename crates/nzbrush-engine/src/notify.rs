@@ -143,8 +143,8 @@ impl Notifier {
             if let NotificationChannelKind::Apprise { urls } = &ch.kind {
                 // Dispatch each Apprise target URL independently with isolated error tracking
                 for (idx, raw_url) in urls.iter().enumerate() {
-                    let res = send_apprise_url(cfg, raw_url, event, title, message, cat, nzo_id)
-                        .await;
+                    let res =
+                        send_apprise_url(cfg, raw_url, event, title, message, cat, nzo_id).await;
                     let rec = NotificationDeliveryRecord {
                         event,
                         channel: format!("{}[{}]", ch.name, idx),
@@ -307,7 +307,11 @@ async fn send_apprise_url(
         }
         "tgram" => {
             // tgram://bot_token/chat_id
-            let rest = raw_url.trim().split_once("://").map(|(_, r)| r).unwrap_or("");
+            let rest = raw_url
+                .trim()
+                .split_once("://")
+                .map(|(_, r)| r)
+                .unwrap_or("");
             let (token, chat_id) = rest
                 .split_once('/')
                 .ok_or("tgram URL must be tgram://<bot_token>/<chat_id>")?;
@@ -928,8 +932,8 @@ fn encode_rfc2047_subject(subject: &str) -> String {
         chunk_bytes += ch_len;
     }
     if chunk_start < clean.len() {
-        let b64 = base64::engine::general_purpose::STANDARD
-            .encode(&clean.as_bytes()[chunk_start..]);
+        let b64 =
+            base64::engine::general_purpose::STANDARD.encode(&clean.as_bytes()[chunk_start..]);
         words.push(format!("=?UTF-8?B?{b64}?="));
     }
 
@@ -1093,11 +1097,18 @@ mod tests {
                     continue;
                 }
                 let upper = line.trim().to_ascii_uppercase();
-                if upper.starts_with("EHLO") || upper.starts_with("MAIL FROM") || upper.starts_with("RCPT TO") {
+                if upper.starts_with("EHLO")
+                    || upper.starts_with("MAIL FROM")
+                    || upper.starts_with("RCPT TO")
+                {
                     reader.get_mut().write_all(b"250 OK\r\n").await.unwrap();
                 } else if upper == "DATA" {
                     in_data = true;
-                    reader.get_mut().write_all(b"354 Go ahead\r\n").await.unwrap();
+                    reader
+                        .get_mut()
+                        .write_all(b"354 Go ahead\r\n")
+                        .await
+                        .unwrap();
                 } else if upper == "QUIT" {
                     reader.get_mut().write_all(b"221 Bye\r\n").await.unwrap();
                     break;
@@ -1124,7 +1135,10 @@ mod tests {
         let raw = server.await.unwrap();
         assert!(raw.contains("Date: "), "Missing Date header: {raw}");
         assert!(raw.contains(" +0000\r\n"), "Missing UTC offset: {raw}");
-        assert!(raw.contains("MIME-Version: 1.0\r\n"), "Missing MIME-Version: {raw}");
+        assert!(
+            raw.contains("MIME-Version: 1.0\r\n"),
+            "Missing MIME-Version: {raw}"
+        );
         assert!(
             raw.contains("Content-Type: text/plain; charset=UTF-8\r\n"),
             "Missing Content-Type: {raw}"
@@ -1145,7 +1159,10 @@ mod tests {
         let decoded = base64::engine::general_purpose::STANDARD
             .decode(inner)
             .unwrap();
-        assert_eq!(String::from_utf8(decoded).unwrap(), "Completed: Café 日本語");
+        assert_eq!(
+            String::from_utf8(decoded).unwrap(),
+            "Completed: Café 日本語"
+        );
 
         let qp = encode_quoted_printable("Hello Café=100% \n日本語");
         assert!(qp.is_ascii(), "quoted-printable must be 7-bit ASCII: {qp}");
@@ -1236,7 +1253,11 @@ mod tests {
                     reader.get_mut().write_all(b"250 OK\r\n").await.unwrap();
                 } else if upper == "DATA" {
                     in_data = true;
-                    reader.get_mut().write_all(b"354 Go ahead\r\n").await.unwrap();
+                    reader
+                        .get_mut()
+                        .write_all(b"354 Go ahead\r\n")
+                        .await
+                        .unwrap();
                 } else if upper == "QUIT" {
                     reader.get_mut().write_all(b"221 Bye\r\n").await.unwrap();
                     break;
@@ -1261,7 +1282,10 @@ mod tests {
         .unwrap();
 
         let raw = server.await.unwrap();
-        assert!(raw.is_ascii(), "Wire SMTP DATA must be 7-bit ASCII without 8BITMIME: {raw}");
+        assert!(
+            raw.is_ascii(),
+            "Wire SMTP DATA must be 7-bit ASCII without 8BITMIME: {raw}"
+        );
         assert!(
             raw.contains("Subject: =?UTF-8?B?"),
             "Non-ASCII subject must use RFC 2047 UTF-8 Base64: {raw}"
@@ -1270,7 +1294,10 @@ mod tests {
             raw.contains("Content-Transfer-Encoding: quoted-printable\r\n"),
             "Non-ASCII body without 8BITMIME must use quoted-printable: {raw}"
         );
-        assert!(raw.contains("Caf=C3=A9"), "Body must be quoted-printable encoded: {raw}");
+        assert!(
+            raw.contains("Caf=C3=A9"),
+            "Body must be quoted-printable encoded: {raw}"
+        );
     }
 
     #[tokio::test]
@@ -1314,7 +1341,11 @@ mod tests {
                     reader.get_mut().write_all(b"250 OK\r\n").await.unwrap();
                 } else if upper == "DATA" {
                     in_data = true;
-                    reader.get_mut().write_all(b"354 Go ahead\r\n").await.unwrap();
+                    reader
+                        .get_mut()
+                        .write_all(b"354 Go ahead\r\n")
+                        .await
+                        .unwrap();
                 } else if upper == "QUIT" {
                     reader.get_mut().write_all(b"221 Bye\r\n").await.unwrap();
                     break;
@@ -1347,6 +1378,9 @@ mod tests {
             raw.contains("Content-Transfer-Encoding: 8bit\r\n"),
             "Server advertising 8BITMIME should use 8bit: {raw}"
         );
-        assert!(raw.contains("Downloaded Café"), "Body should remain UTF-8: {raw}");
+        assert!(
+            raw.contains("Downloaded Café"),
+            "Body should remain UTF-8: {raw}"
+        );
     }
 }

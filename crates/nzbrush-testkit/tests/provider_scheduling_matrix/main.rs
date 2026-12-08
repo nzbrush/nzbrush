@@ -63,7 +63,11 @@ pub(crate) struct DualJobFixtures {
     job_b_sha: String,
 }
 
-pub(crate) fn build_dual_job_fixtures(tag: &str, job_a_date: i64, job_b_date: i64) -> DualJobFixtures {
+pub(crate) fn build_dual_job_fixtures(
+    tag: &str,
+    job_a_date: i64,
+    job_b_date: i64,
+) -> DualJobFixtures {
     let alpha = make_deterministic_bytes(64 * 1024, 0xA11A_0001);
     let beta = make_deterministic_bytes(32 * 1024, 0xB22B_0002);
     let job_a_sha = sha256_hex(&alpha);
@@ -118,7 +122,13 @@ pub(crate) fn read_single_bin(dir: &Path, preferred: &str) -> Vec<u8> {
         .map(|e| e.path())
         .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("bin"))
         .collect();
-    assert_eq!(bins.len(), 1, "expected 1 .bin in {}, got {:?}", dir.display(), bins);
+    assert_eq!(
+        bins.len(),
+        1,
+        "expected 1 .bin in {}, got {:?}",
+        dir.display(),
+        bins
+    );
     std::fs::read(&bins[0]).unwrap()
 }
 
@@ -161,9 +171,7 @@ async fn test_default_backup_481_and_502_defer_job_a_complete_job_b_and_recover_
         cfg.servers = vec![srv_p, srv_b];
 
         let engine = NzbEngine::new(cfg).unwrap();
-        engine
-            
-            .set_connection_limit_backoff_base(Duration::from_millis(15));
+        engine.set_connection_limit_backoff_base(Duration::from_millis(15));
 
         let id_a = engine
             .add_nzb_bytes(
@@ -202,7 +210,11 @@ async fn test_default_backup_481_and_502_defer_job_a_complete_job_b_and_recover_
             "{label}: backup temporary outage must not pause global queue"
         );
         let jb = engine.get_job(&id_b).unwrap().unwrap();
-        assert_eq!(jb.status, JobStatus::Completed, "{label}: Job B must complete immediately");
+        assert_eq!(
+            jb.status,
+            JobStatus::Completed,
+            "{label}: Job B must complete immediately"
+        );
         assert_eq!(
             sha256_hex(&read_single_bin(&jb.final_dir.unwrap(), "beta.bin")),
             fx.job_b_sha
@@ -210,7 +222,11 @@ async fn test_default_backup_481_and_502_defer_job_a_complete_job_b_and_recover_
 
         // Job A MUST be deferred per-job with 3 verified segments and m2 still Pending.
         let ja = engine.get_job(&id_a).unwrap().unwrap();
-        assert_eq!(ja.status, JobStatus::Queued, "{label}: Job A must stay Queued");
+        assert_eq!(
+            ja.status,
+            JobStatus::Queued,
+            "{label}: Job A must stay Queued"
+        );
         assert!(engine.is_job_provider_deferred(&id_a));
         assert!(
             ja.fail_message.contains("Waiting for provider 'backup'"),
@@ -237,7 +253,11 @@ async fn test_default_backup_481_and_502_defer_job_a_complete_job_b_and_recover_
         engine.run_until_idle().await.unwrap();
 
         let ja_done = engine.get_job(&id_a).unwrap().unwrap();
-        assert_eq!(ja_done.status, JobStatus::Completed, "{label}: Job A must recover & complete");
+        assert_eq!(
+            ja_done.status,
+            JobStatus::Completed,
+            "{label}: Job A must recover & complete"
+        );
         assert!(ja_done.fail_message.is_empty());
         assert_eq!(
             sha256_hex(&read_single_bin(&ja_done.final_dir.unwrap(), "alpha.bin")),
@@ -294,9 +314,7 @@ async fn test_optional_backup_481_and_502_skip_without_pausing_while_job_b_compl
         cfg.servers = vec![srv_p, srv_b];
 
         let engine = NzbEngine::new(cfg).unwrap();
-        engine
-            
-            .set_connection_limit_backoff_base(Duration::from_millis(15));
+        engine.set_connection_limit_backoff_base(Duration::from_millis(15));
 
         let id_a = engine
             .add_nzb_bytes(
@@ -383,9 +401,7 @@ async fn test_required_backup_481_and_502_pause_globally_and_recover_job_a() {
         cfg.servers = vec![srv_p, srv_b];
 
         let engine = NzbEngine::new(cfg).unwrap();
-        engine
-            
-            .set_connection_limit_backoff_base(Duration::from_millis(15));
+        engine.set_connection_limit_backoff_base(Duration::from_millis(15));
 
         let id_a = engine
             .add_nzb_bytes(
@@ -417,8 +433,14 @@ async fn test_required_backup_481_and_502_pause_globally_and_recover_job_a() {
             .remove(0);
 
         engine.download_next_job().await.unwrap();
-        assert!(engine.is_global_paused(), "{label}: required backup must pause globally");
-        assert_eq!(engine.get_job(&id_a).unwrap().unwrap().status, JobStatus::Queued);
+        assert!(
+            engine.is_global_paused(),
+            "{label}: required backup must pause globally"
+        );
+        assert_eq!(
+            engine.get_job(&id_a).unwrap().unwrap().status,
+            JobStatus::Queued
+        );
         let segs = engine.get_file_segments(&id_a, 0).unwrap();
         assert_eq!(segs[1].state, SegmentState::Pending);
 
@@ -482,9 +504,7 @@ async fn test_retention_excluded_primary_makes_backup_sole_eligible_without_bloc
         cfg.servers = vec![srv_p, srv_b];
 
         let engine = NzbEngine::new(cfg).unwrap();
-        engine
-            
-            .set_connection_limit_backoff_base(Duration::from_millis(15));
+        engine.set_connection_limit_backoff_base(Duration::from_millis(15));
 
         let id_a = engine
             .add_nzb_bytes(
@@ -733,9 +753,7 @@ async fn test_job_only_provider_wait_exhaustion_fails_honestly_without_global_pa
     cfg.servers = vec![srv_p, srv_b];
 
     let engine = NzbEngine::new(cfg).unwrap();
-    engine
-        
-        .set_connection_limit_backoff_base(Duration::from_millis(10));
+    engine.set_connection_limit_backoff_base(Duration::from_millis(10));
 
     let id_a = engine
         .add_nzb_bytes(
@@ -766,7 +784,8 @@ async fn test_job_only_provider_wait_exhaustion_fails_honestly_without_global_pa
         if final_status == JobStatus::Failed {
             assert!(
                 j.fail_message.contains("backup_down")
-                    && j.fail_message.contains("temporarily unavailable after repeated retries"),
+                    && j.fail_message
+                        .contains("temporarily unavailable after repeated retries"),
                 "expected honest provider-unavailable failure reason, got {:?}",
                 j.fail_message
             );
@@ -806,7 +825,8 @@ async fn test_par2_on_demand_recovery_volume_uses_job_only_wait_without_blocking
     let alpha_path = src_dir.join("alpha.bin");
     std::fs::write(&alpha_path, &alpha).unwrap();
 
-    let par2_paths = create_par2_set(&[alpha_path], &src_dir, "alpha", 16 * 1024, &[(0, 2)]).unwrap();
+    let par2_paths =
+        create_par2_set(&[alpha_path], &src_dir, "alpha", 16 * 1024, &[(0, 2)]).unwrap();
     let idx_bytes = std::fs::read(&par2_paths[0]).unwrap();
     let vol_bytes = std::fs::read(&par2_paths[1]).unwrap();
 
@@ -886,9 +906,7 @@ async fn test_par2_on_demand_recovery_volume_uses_job_only_wait_without_blocking
     cfg.servers = vec![srv_p, srv_b];
 
     let engine = NzbEngine::new(cfg).unwrap();
-    engine
-        
-        .set_connection_limit_backoff_base(Duration::from_millis(15));
+    engine.set_connection_limit_backoff_base(Duration::from_millis(15));
 
     // Phase 1: Download Job A's data (primary+backup both return 430 on data_missing_mid -> moves to Verifying)
     let id_a = engine
@@ -981,9 +999,15 @@ async fn test_multiple_jobs_sharing_degraded_backup_preserve_budget_and_wake_tog
         let missing_mid = fx.job_a_mids[1].clone();
         for (mid, body) in &fx.job_a_articles {
             if mid != &missing_mid {
-                primary_state.articles.lock().insert(mid.clone(), body.clone());
+                primary_state
+                    .articles
+                    .lock()
+                    .insert(mid.clone(), body.clone());
             }
-            backup_state.articles.lock().insert(mid.clone(), body.clone());
+            backup_state
+                .articles
+                .lock()
+                .insert(mid.clone(), body.clone());
         }
         job_specs.push(fx);
     }
@@ -992,9 +1016,15 @@ async fn test_multiple_jobs_sharing_degraded_backup_preserve_budget_and_wake_tog
     let late_missing = late_fx.job_a_mids[1].clone();
     for (mid, body) in &late_fx.job_a_articles {
         if mid != &late_missing {
-            primary_state.articles.lock().insert(mid.clone(), body.clone());
+            primary_state
+                .articles
+                .lock()
+                .insert(mid.clone(), body.clone());
         }
-        backup_state.articles.lock().insert(mid.clone(), body.clone());
+        backup_state
+            .articles
+            .lock()
+            .insert(mid.clone(), body.clone());
     }
     primary_state.insert_articles(late_fx.job_b_articles.clone());
 
@@ -1010,9 +1040,7 @@ async fn test_multiple_jobs_sharing_degraded_backup_preserve_budget_and_wake_tog
     cfg.servers = vec![srv_p, srv_b];
 
     let engine = NzbEngine::new(cfg).unwrap();
-    engine
-        
-        .set_connection_limit_backoff_base(Duration::from_millis(20));
+    engine.set_connection_limit_backoff_base(Duration::from_millis(20));
 
     let mut ids = Vec::new();
     for (i, fx) in job_specs.iter().enumerate() {
@@ -1053,7 +1081,10 @@ async fn test_multiple_jobs_sharing_degraded_backup_preserve_budget_and_wake_tog
     // - Backup receives bounded probes (~1-2 connections per wave, never 6x per wave).
     for wave in 1..=6usize {
         engine.run_until_idle().await.unwrap();
-        assert!(!engine.is_global_paused(), "wave {wave}: must not pause globally");
+        assert!(
+            !engine.is_global_paused(),
+            "wave {wave}: must not pause globally"
+        );
         if wave == 1 {
             let jb = engine.get_job(&id_b).unwrap().unwrap();
             assert_eq!(jb.status, JobStatus::Completed);
@@ -1147,9 +1178,15 @@ async fn test_healthy_job_b_completes_promptly_behind_degraded_backup_jobs_with_
         let missing_mid = fx.job_a_mids[1].clone();
         for (mid, body) in &fx.job_a_articles {
             if mid != &missing_mid {
-                primary_state.articles.lock().insert(mid.clone(), body.clone());
+                primary_state
+                    .articles
+                    .lock()
+                    .insert(mid.clone(), body.clone());
             }
-            backup_state.articles.lock().insert(mid.clone(), body.clone());
+            backup_state
+                .articles
+                .lock()
+                .insert(mid.clone(), body.clone());
         }
         degraded_fx.push(fx);
     }

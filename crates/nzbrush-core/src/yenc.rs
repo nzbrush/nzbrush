@@ -109,9 +109,7 @@ pub fn decode_yenc(raw: &[u8]) -> Result<YencFrame> {
 
     let expected_len = ypart_len.unwrap_or(total_size);
     // Decoded payload cannot exceed raw input length; reserve +32 bytes of slack for 2x NEON stores.
-    let initial_cap = expected_len
-        .min(raw.len() as u64)
-        .min(32 * 1024 * 1024) as usize;
+    let initial_cap = expected_len.min(raw.len() as u64).min(32 * 1024 * 1024) as usize;
     let mut data = crate::storage::acquire_article_buf(initial_cap.saturating_add(32));
 
     let body = &raw[pos..];
@@ -154,7 +152,11 @@ pub fn decode_yenc(raw: &[u8]) -> Result<YencFrame> {
         )));
     }
 
-    let declared_part_crc32 = if part.is_some() { pcrc32 } else { crc32.or(pcrc32) };
+    let declared_part_crc32 = if part.is_some() {
+        pcrc32
+    } else {
+        crc32.or(pcrc32)
+    };
     if let Some(expected_crc) = declared_part_crc32 {
         if actual_crc32 != expected_crc {
             return Err(NzbError::Integrity(format!(
@@ -479,14 +481,18 @@ unsafe fn decode_yenc_body_avx2(
             let boundary_lf_eq = lf >> 31 != 0 && i + 32 < body_len && *src_ptr.add(i + 32) == b'=';
             if !chunk_needs_exact(eq, cr, lf, 1u32 << 31) && !boundary_lf_eq {
                 // Shift the '=' mask up one byte across the 128-bit lanes: bytes after '=' get -64.
-                let eq_prev = _mm256_alignr_epi8::<15>(eq_v, _mm256_permute2x128_si256::<0x08>(eq_v, eq_v));
+                let eq_prev =
+                    _mm256_alignr_epi8::<15>(eq_v, _mm256_permute2x128_si256::<0x08>(eq_v, eq_v));
                 let escaped = _mm256_and_si256(eq_prev, _mm256_set1_epi8(64));
                 let decoded = _mm256_sub_epi8(_mm256_sub_epi8(v, _mm256_set1_epi8(42)), escaped);
                 let skip = eq | cr | lf;
                 let mut dst = out.as_mut_ptr().add(out_len);
-                for (half, h) in [_mm256_castsi256_si128(decoded), _mm256_extracti128_si256::<1>(decoded)]
-                    .into_iter()
-                    .enumerate()
+                for (half, h) in [
+                    _mm256_castsi256_si128(decoded),
+                    _mm256_extracti128_si256::<1>(decoded),
+                ]
+                .into_iter()
+                .enumerate()
                 {
                     let m0 = ((skip >> (16 * half)) & 0xFF) as usize;
                     let m1 = ((skip >> (16 * half + 8)) & 0xFF) as usize;
@@ -786,9 +792,7 @@ fn decode_yenc_body_swar_prefix(
                     ));
                 }
                 let next = body[i + 1];
-                if next == b'\n'
-                    || (next == b'\r' && (i + 2 >= body_len || body[i + 2] == b'\n'))
-                {
+                if next == b'\n' || (next == b'\r' && (i + 2 >= body_len || body[i + 2] == b'\n')) {
                     return Err(NzbError::Integrity(
                         "Dangling yEnc escape character '=' at end of line".into(),
                     ));
@@ -845,7 +849,10 @@ fn decode_yenc_body_swar<'a>(body: &'a [u8], out: &mut Vec<u8>) -> Result<(Optio
                 if out.len() > hashed_up_to {
                     hasher.update(&out[hashed_up_to..]);
                 }
-                return Ok((Some(extract_line_at(body, pos + yend_rel)), hasher.finalize()));
+                return Ok((
+                    Some(extract_line_at(body, pos + yend_rel)),
+                    hasher.finalize(),
+                ));
             }
             BodyPrefixStop::Consumed(n) => {
                 pos += n;
@@ -1479,9 +1486,7 @@ fn decode_yenc_body_scalar_tail<'a>(
                     ));
                 }
                 let next = body[i + 1];
-                if next == b'\n'
-                    || (next == b'\r' && (i + 2 >= body_len || body[i + 2] == b'\n'))
-                {
+                if next == b'\n' || (next == b'\r' && (i + 2 >= body_len || body[i + 2] == b'\n')) {
                     return Err(NzbError::Integrity(
                         "Dangling yEnc escape character '=' at end of line".into(),
                     ));
@@ -1679,8 +1684,7 @@ fn parse_yend(line: &[u8]) -> Result<YEndFields> {
             crc32 = parse_ascii_hex_u32(v);
         }
     }
-    let size =
-        size.ok_or_else(|| NzbError::Integrity("=yend missing valid size= field".into()))?;
+    let size = size.ok_or_else(|| NzbError::Integrity("=yend missing valid size= field".into()))?;
     Ok((size, part, pcrc32, crc32))
 }
 

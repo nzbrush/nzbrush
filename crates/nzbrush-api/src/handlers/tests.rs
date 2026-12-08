@@ -33,7 +33,12 @@ pub(crate) fn sample_nzb() -> String {
 
 pub(super) async fn setup_test_api(
     allow_incomplete: bool,
-) -> (TempDir, std::sync::Arc<NzbEngine>, String, tokio::task::JoinHandle<()>) {
+) -> (
+    TempDir,
+    std::sync::Arc<NzbEngine>,
+    String,
+    tokio::task::JoinHandle<()>,
+) {
     let tmp = TempDir::new().unwrap();
     let cfg_path = tmp.path().join("nzbrush.toml");
     let mut cfg = Config::with_base_dir(tmp.path().join("data"));
@@ -67,14 +72,17 @@ async fn test_addfile_malformed_returns_200_and_records_warnings() {
     for (fname, payload) in [
         ("empty.nzb", Vec::new()),
         ("not_xml.nzb", b"hello not xml".to_vec()),
-        ("bad_utf8.nzb", b"<nzb><file subject=\"\xff\xfe\"></file></nzb>".to_vec()),
+        (
+            "bad_utf8.nzb",
+            b"<nzb><file subject=\"\xff\xfe\"></file></nzb>".to_vec(),
+        ),
         (
             "truncated.nzb",
             sample_nzb().as_bytes()[..sample_nzb().len() / 2].to_vec(),
         ),
     ] {
-        let form = multipart::Form::new()
-            .part("name", multipart::Part::bytes(payload).file_name(fname));
+        let form =
+            multipart::Form::new().part("name", multipart::Part::bytes(payload).file_name(fname));
         let resp = client
             .post(format!("{base}?mode=addfile&apikey=test-api-key"))
             .multipart(form)
@@ -83,7 +91,10 @@ async fn test_addfile_malformed_returns_200_and_records_warnings() {
             .unwrap();
         assert_eq!(resp.status(), 200, "malformed {fname} must return HTTP 200");
         let body: Value = resp.json().await.unwrap();
-        assert_eq!(body["status"], false, "malformed {fname} must have status=false");
+        assert_eq!(
+            body["status"], false,
+            "malformed {fname} must have status=false"
+        );
         assert_eq!(body["nzo_ids"], serde_json::json!([]));
         assert!(body["error"].as_str().is_some());
     }
@@ -103,7 +114,9 @@ async fn test_addfile_malformed_returns_200_and_records_warnings() {
     assert!(warnings[0]["time"].as_i64().is_some());
 
     let clear_resp: Value = client
-        .get(format!("{base}?mode=warnings&name=clear&apikey=test-api-key"))
+        .get(format!(
+            "{base}?mode=warnings&name=clear&apikey=test-api-key"
+        ))
         .send()
         .await
         .unwrap()
@@ -149,7 +162,10 @@ async fn test_incomplete_label_and_queue_schema_fields() {
     let ok_id = r_ok["nzo_ids"][0].as_str().unwrap().to_string();
 
     // 2. Truncated NZB under allow_incomplete_nzb=true -> labels: ["INCOMPLETE"]
-    let trunc = format!("{}<file subject=\"broken\" date=\"1700000000\"><segments>", &sample_nzb()[..sample_nzb().rfind("<file").unwrap()]);
+    let trunc = format!(
+        "{}<file subject=\"broken\" date=\"1700000000\"><segments>",
+        &sample_nzb()[..sample_nzb().rfind("<file").unwrap()]
+    );
     let form_inc = multipart::Form::new().part(
         "name",
         multipart::Part::bytes(trunc.into_bytes()).file_name("trunc.nzb"),
@@ -203,7 +219,10 @@ async fn test_incomplete_label_and_queue_schema_fields() {
     assert_eq!(slot_ok["activity"], slot_ok["status"]);
     assert_eq!(slot_ok["bytes_total"], job.bytes_total);
     assert_eq!(slot_ok["bytes_downloaded"], job.bytes_downloaded);
-    assert_eq!(slot_ok["bytes_left"], job.bytes_total - job.bytes_downloaded);
+    assert_eq!(
+        slot_ok["bytes_left"],
+        job.bytes_total - job.bytes_downloaded
+    );
     assert_eq!(slot_ok["labels"], serde_json::json!([]));
     assert_eq!(slot_inc["labels"], serde_json::json!(["INCOMPLETE"]));
     for key in [
@@ -225,11 +244,21 @@ async fn test_incomplete_label_and_queue_schema_fields() {
     verifying.bytes_downloaded = verifying.bytes_total - 1024;
     engine.update_job_record(&verifying).unwrap();
     let filtered: Value = client
-        .get(format!("{base}?mode=queue&apikey=test-api-key&nzo_ids={ok_id}"))
-        .send().await.unwrap().json().await.unwrap();
+        .get(format!(
+            "{base}?mode=queue&apikey=test-api-key&nzo_ids={ok_id}"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     let queue = &filtered["queue"];
     let other = engine.get_job(&inc_id).unwrap().unwrap();
-    assert_eq!(queue["download_estimate"]["bytes_left"], other.bytes_total - other.bytes_downloaded);
+    assert_eq!(
+        queue["download_estimate"]["bytes_left"],
+        other.bytes_total - other.bytes_downloaded
+    );
     // Past its transfer the job belongs to History: it waits there as `Queued`.
     assert_eq!(queue["slots"], serde_json::json!([]));
     assert_eq!(queue["noofslots"], 0);
@@ -403,7 +432,11 @@ async fn test_move_nzf_bulk_strict_validation() {
     let (_tmp, engine, base, handle) = setup_test_api(false).await;
     engine.pause_global(None).await;
     let add = engine
-        .add_nzb_bytes("sample.nzb", sample_nzb().as_bytes(), AddJobOptions::default())
+        .add_nzb_bytes(
+            "sample.nzb",
+            sample_nzb().as_bytes(),
+            AddJobOptions::default(),
+        )
         .await
         .unwrap();
     let nzo_id = add.nzo_ids[0].clone();
@@ -499,7 +532,6 @@ async fn test_history_status_and_server_stats_schema() {
     };
     engine.upsert_history_record(&rec).unwrap();
     engine
-        
         .insert_script_log(&ScriptLogRecord {
             id: 0,
             nzo_id: "hist-1".into(),
@@ -619,7 +651,10 @@ async fn test_get_config_masks_all_secrets_and_preserves_password_on_masked_writ
                     to: vec!["b@example.invalid".into()],
                     template: None,
                     tls_mode: SmtpTlsMode::StartTls,
-                    custom_ca_pem: Some("-----BEGIN CERTIFICATE-----\nCaSecretCert\n-----END CERTIFICATE-----".into()),
+                    custom_ca_pem: Some(
+                        "-----BEGIN CERTIFICATE-----\nCaSecretCert\n-----END CERTIFICATE-----"
+                            .into(),
+                    ),
                 },
                 events: vec![],
                 categories: vec![],
@@ -704,7 +739,9 @@ async fn test_get_config_masks_all_secrets_and_preserves_password_on_masked_writ
     assert_eq!(sim1["password"], SECRET_MASK);
     assert_eq!(nopass["password"], "");
 
-    let channels = full_cfg["config"]["ncenter"]["channels"].as_array().unwrap();
+    let channels = full_cfg["config"]["ncenter"]["channels"]
+        .as_array()
+        .unwrap();
     let wh = channels.iter().find(|c| c["name"] == "wh1").unwrap();
     assert_eq!(wh["kind"]["headers"]["Authorization"], SECRET_MASK);
     assert_eq!(wh["kind"]["headers"]["X-Custom-Tag"], "safe-tag");
@@ -724,7 +761,10 @@ async fn test_get_config_masks_all_secrets_and_preserves_password_on_masked_writ
         .unwrap();
     assert_eq!(upd_cfg["status"], true);
     assert_eq!(upd_cfg["config"]["servers"][0]["password"], SECRET_MASK);
-    assert_eq!(engine.config_snapshot().servers[0].password, "AuditSecret123");
+    assert_eq!(
+        engine.config_snapshot().servers[0].password,
+        "AuditSecret123"
+    );
     assert_eq!(engine.config_snapshot().servers[0].connections, 9);
 
     // Sending SECRET_MASK back via set_server also preserves stored password
@@ -739,7 +779,10 @@ async fn test_get_config_masks_all_secrets_and_preserves_password_on_masked_writ
         .await
         .unwrap();
     assert_eq!(upd_srv["status"], true);
-    assert_eq!(engine.config_snapshot().servers[0].password, "AuditSecret123");
+    assert_eq!(
+        engine.config_snapshot().servers[0].password,
+        "AuditSecret123"
+    );
     assert_eq!(engine.config_snapshot().servers[0].connections, 5);
 
     // Brand-new server created with password=SECRET_MASK stores empty password
@@ -815,15 +858,17 @@ async fn test_addlocalfile_and_addurl_malformed_nzb_handling() {
     let serve_dir = nzb_dir.clone();
     let file_router = Router::new().route(
         "/:fname",
-        get(move |axum::extract::Path(fname): axum::extract::Path<String>| {
-            let dir = serve_dir.clone();
-            async move {
-                match std::fs::read(dir.join(&fname)) {
-                    Ok(bytes) => (axum::http::StatusCode::OK, bytes),
-                    Err(_) => (axum::http::StatusCode::NOT_FOUND, Vec::new()),
+        get(
+            move |axum::extract::Path(fname): axum::extract::Path<String>| {
+                let dir = serve_dir.clone();
+                async move {
+                    match std::fs::read(dir.join(&fname)) {
+                        Ok(bytes) => (axum::http::StatusCode::OK, bytes),
+                        Err(_) => (axum::http::StatusCode::NOT_FOUND, Vec::new()),
+                    }
                 }
-            }
-        }),
+            },
+        ),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let file_addr = listener.local_addr().unwrap();
@@ -840,14 +885,21 @@ async fn test_addlocalfile_and_addurl_malformed_nzb_handling() {
             .send()
             .await
             .unwrap();
-        assert_eq!(resp.status(), 200, "addlocalfile {fname} must return HTTP 200");
+        assert_eq!(
+            resp.status(),
+            200,
+            "addlocalfile {fname} must return HTTP 200"
+        );
         let body: Value = resp.json().await.unwrap();
         assert_eq!(body["status"], false);
         assert_eq!(body["nzo_ids"], serde_json::json!([]));
         assert!(body["error"].as_str().is_some());
     }
     assert!(engine.list_active_jobs().unwrap().is_empty());
-    assert!(engine.list_history(false, false, None, None).unwrap().is_empty());
+    assert!(engine
+        .list_history(false, false, None, None)
+        .unwrap()
+        .is_empty());
     assert_eq!(engine.list_warnings().unwrap().len(), 4);
 
     // 2. addurl on each malformed variant -> HTTP 200, status=true, nzo_ids=[id], Failed history entry
@@ -910,7 +962,9 @@ async fn test_nscript_parameters_config_roundtrip() {
 
     // Set via section=nscript
     let set_resp: Value = client
-        .get(format!("{base}?mode=set_config&section=nscript&keyword=nscript_parameters&apikey=test-api-key"))
+        .get(format!(
+            "{base}?mode=set_config&section=nscript&keyword=nscript_parameters&apikey=test-api-key"
+        ))
         .query(&[("value", "--tag alpha --verbose")])
         .send()
         .await
@@ -919,28 +973,41 @@ async fn test_nscript_parameters_config_roundtrip() {
         .await
         .unwrap();
     assert_eq!(set_resp["status"], true);
-    assert_eq!(set_resp["config"]["nscript"]["nscript_parameters"], "--tag alpha --verbose");
+    assert_eq!(
+        set_resp["config"]["nscript"]["nscript_parameters"],
+        "--tag alpha --verbose"
+    );
 
     // Verify via get_config (nscript, ncenter, and full)
     let ns_get: Value = client
-        .get(format!("{base}?mode=get_config&section=nscript&apikey=test-api-key"))
+        .get(format!(
+            "{base}?mode=get_config&section=nscript&apikey=test-api-key"
+        ))
         .send()
         .await
         .unwrap()
         .json()
         .await
         .unwrap();
-    assert_eq!(ns_get["config"]["nscript"]["nscript_parameters"], "--tag alpha --verbose");
+    assert_eq!(
+        ns_get["config"]["nscript"]["nscript_parameters"],
+        "--tag alpha --verbose"
+    );
 
     let nc_get: Value = client
-        .get(format!("{base}?mode=get_config&section=ncenter&apikey=test-api-key"))
+        .get(format!(
+            "{base}?mode=get_config&section=ncenter&apikey=test-api-key"
+        ))
         .send()
         .await
         .unwrap()
         .json()
         .await
         .unwrap();
-    assert_eq!(nc_get["config"]["ncenter"]["nscript_parameters"], "--tag alpha --verbose");
+    assert_eq!(
+        nc_get["config"]["ncenter"]["nscript_parameters"],
+        "--tag alpha --verbose"
+    );
 
     // Verify persisted to TOML on disk
     let reloaded = Config::load_toml(&tmp.path().join("nzbrush.toml")).unwrap();
@@ -948,7 +1015,9 @@ async fn test_nscript_parameters_config_roundtrip() {
 
     // Also update via section=misc
     let set_misc: Value = client
-        .get(format!("{base}?mode=set_config&section=misc&keyword=nscript_parameters&apikey=test-api-key"))
+        .get(format!(
+            "{base}?mode=set_config&section=misc&keyword=nscript_parameters&apikey=test-api-key"
+        ))
         .query(&[("value", "--mode beta")])
         .send()
         .await
@@ -996,8 +1065,10 @@ async fn test_addurl_failure_redacts_secrets_in_response_history_and_warnings() 
     let client = reqwest::Client::new();
 
     // Local 404 endpoint to exercise HTTP error URL redaction alongside connection-refused.
-    let not_found_router =
-        Router::new().route("/getnzb", get(|| async { axum::http::StatusCode::NOT_FOUND }));
+    let not_found_router = Router::new().route(
+        "/getnzb",
+        get(|| async { axum::http::StatusCode::NOT_FOUND }),
+    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let nf_addr = listener.local_addr().unwrap();
     let nf_handle = tokio::spawn(async move {
@@ -1028,13 +1099,7 @@ async fn test_addurl_failure_redacts_secrets_in_response_history_and_warnings() 
 
     // Wait briefly for both background addurl fetches to fail into history.
     for _ in 0..150 {
-        if engine
-            
-            .list_history(false, false, None, None)
-            .unwrap()
-            .len()
-            >= 2
-        {
+        if engine.list_history(false, false, None, None).unwrap().len() >= 2 {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -1530,11 +1595,20 @@ fn test_server_stats_date_key_uses_given_timezone() {
     let ts = Offset::UTC
         .to_timestamp(jiff::civil::date(2026, 12, 3).at(20, 30, 0, 0))
         .unwrap();
-    assert_eq!(super::status::format_date_key_in_tz(ts, &TimeZone::UTC), "2026-12-03");
+    assert_eq!(
+        super::status::format_date_key_in_tz(ts, &TimeZone::UTC),
+        "2026-12-03"
+    );
     let tz_plus8 = TimeZone::fixed(Offset::constant(8));
-    assert_eq!(super::status::format_date_key_in_tz(ts, &tz_plus8), "2026-12-04");
+    assert_eq!(
+        super::status::format_date_key_in_tz(ts, &tz_plus8),
+        "2026-12-04"
+    );
     let tz_minus5 = TimeZone::fixed(Offset::constant(-5));
-    assert_eq!(super::status::format_date_key_in_tz(ts, &tz_minus5), "2026-12-03");
+    assert_eq!(
+        super::status::format_date_key_in_tz(ts, &tz_minus5),
+        "2026-12-03"
+    );
 }
 
 #[tokio::test]

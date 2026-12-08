@@ -142,7 +142,10 @@ impl NzbEngine {
                 rss_rule_cat: opts.rss_rule_cat.as_deref(),
                 rss_feed_cat: opts.rss_feed_cat.as_deref(),
                 watch_subdir_cat: opts.watch_subdir_cat.as_deref(),
-                filename: opts.original_filename.as_deref().or(url_filename.as_deref()),
+                filename: opts
+                    .original_filename
+                    .as_deref()
+                    .or(url_filename.as_deref()),
                 nzb: None,
             },
             opts.pp,
@@ -376,14 +379,20 @@ impl NzbEngine {
                             }
                         } else {
                             let _ = eng
-                                .ingest_single_nzb_inner(&entry.name, &entry.bytes, single_opts, None)
+                                .ingest_single_nzb_inner(
+                                    &entry.name,
+                                    &entry.bytes,
+                                    single_opts,
+                                    None,
+                                )
                                 .await;
                         }
                     }
 
                     if !replaced_placeholder {
                         if let Some(rej) = last_rejection.filter(|_| last_parse_err.is_none()) {
-                            if let Ok(Some(_)) = eng.store.take_fetching_placeholder_job(&bg_nzo_id) {
+                            if let Ok(Some(_)) = eng.store.take_fetching_placeholder_job(&bg_nzo_id)
+                            {
                                 let safe_rej = redact_urls_in_text(&rej.replace(&url, &safe_url));
                                 let _ = eng.store.record_warning("WARNING", &safe_rej);
                             }
@@ -425,10 +434,8 @@ impl NzbEngine {
         };
         let cfg = self.config_snapshot();
         let clean_suffix = redact_urls_in_text(&reason_suffix.replace(raw_url, safe_url));
-        let fail_msg = sanitize_error_paths_for_config(
-            &format!("URL Fetching failed; {clean_suffix}"),
-            &cfg,
-        );
+        let fail_msg =
+            sanitize_error_paths_for_config(&format!("URL Fetching failed; {clean_suffix}"), &cfg);
         let mut actions = vec![fail_msg.clone()];
         if let Some(detail) = extra_detail {
             let clean_detail = sanitize_error_paths_for_config(
@@ -500,7 +507,13 @@ impl NzbEngine {
 
         let (pref_stripped_name, filename_pw) = {
             let without_cat = extract_filename_category_prefix(&raw_base_name)
-                .map(|(_, rest)| if rest.is_empty() { raw_base_name.clone() } else { rest })
+                .map(|(_, rest)| {
+                    if rest.is_empty() {
+                        raw_base_name.clone()
+                    } else {
+                        rest
+                    }
+                })
                 .unwrap_or_else(|| raw_base_name.clone());
             let pw = extract_braced_password(&raw_base_name)
                 .or_else(|| extract_braced_password(entry_name))
@@ -571,9 +584,8 @@ impl NzbEngine {
                         });
                     }
                     2 => {
-                        fail_immediately = Some(format!(
-                            "Marked failed by pre-queue script '{pre_script}'"
-                        ));
+                        fail_immediately =
+                            Some(format!("Marked failed by pre-queue script '{pre_script}'"));
                     }
                     _ => {}
                 }
@@ -620,12 +632,8 @@ impl NzbEngine {
             let mut dup_decision =
                 check_duplicate(&self.store, &cfg, &job_name, &nzb.content_hash)?;
             // If smart-dedup matched the placeholder being replaced, re-check ignoring it.
-            if let (
-                Some(ph),
-                DupDecision::Duplicate {
-                    matched_nzo_id, ..
-                },
-            ) = (placeholder, &dup_decision)
+            if let (Some(ph), DupDecision::Duplicate { matched_nzo_id, .. }) =
+                (placeholder, &dup_decision)
             {
                 if matched_nzo_id == &ph.nzo_id {
                     let smart_action = if cfg.no_smart_dupes != DupAction::Off {
@@ -747,7 +755,9 @@ impl NzbEngine {
                     opts.source_kind
                 },
                 origin: opts.source_origin,
-                original_filename: opts.original_filename.or_else(|| Some(entry_name.to_string())),
+                original_filename: opts
+                    .original_filename
+                    .or_else(|| Some(entry_name.to_string())),
             },
             category: category.clone(),
             priority,
@@ -789,7 +799,9 @@ impl NzbEngine {
                     accepted: false,
                     nzo_ids: Vec::new(),
                     warnings: report.warnings,
-                    rejected_reason: Some("Placeholder job was removed before fetch finished".into()),
+                    rejected_reason: Some(
+                        "Placeholder job was removed before fetch finished".into(),
+                    ),
                 });
             }
         }
@@ -851,7 +863,10 @@ impl NzbEngine {
     // =========================================================================
 
     /// Scan configured `watch_dir` once (manual or periodic trigger).
-    pub async fn scan_watch_dir(&self, require_two_pass_stability: bool) -> Result<WatchScanReport> {
+    pub async fn scan_watch_dir(
+        &self,
+        require_two_pass_stability: bool,
+    ) -> Result<WatchScanReport> {
         let mut report = WatchScanReport::default();
         let Some(watch_dir) = self.config.lock().watch_dir.clone() else {
             return Ok(report);
@@ -941,10 +956,8 @@ impl NzbEngine {
 
             let existing = self.store.list_rss_items(&feed.name)?;
             let is_first_poll = existing.is_empty();
-            let existing_guids: HashSet<String> =
-                existing.iter().map(|i| i.guid.clone()).collect();
-            let existing_urls: HashSet<String> =
-                existing.iter().map(|i| i.url.clone()).collect();
+            let existing_guids: HashSet<String> = existing.iter().map(|i| i.guid.clone()).collect();
+            let existing_urls: HashSet<String> = existing.iter().map(|i| i.url.clone()).collect();
 
             for entry in entries {
                 report.items_seen += 1;
@@ -1046,10 +1059,9 @@ impl NzbEngine {
                         report.items_rejected += 1;
                     }
                     Err(e) => {
-                        report.warnings.push(format!(
-                            "RSS item '{}' fetch failed: {e}",
-                            entry.title
-                        ));
+                        report
+                            .warnings
+                            .push(format!("RSS item '{}' fetch failed: {e}", entry.title));
                     }
                 }
             }
@@ -1114,7 +1126,8 @@ impl NzbEngine {
         for item in due {
             match &item.action {
                 ScheduleAction::PauseDownload => {
-                    self.pause_global(Some(format!("Schedule {}", item.id))).await;
+                    self.pause_global(Some(format!("Schedule {}", item.id)))
+                        .await;
                 }
                 ScheduleAction::ResumeDownload => self.resume_global().await,
                 ScheduleAction::ScanWatchDir => {
@@ -1146,10 +1159,8 @@ impl NzbEngine {
     // =========================================================================
     // Concurrent Download & Post-Processing Scheduler Loops
     // =========================================================================
-
 }
 
 fn entries_count_is_one(ids: &[String], warnings: &[String]) -> bool {
     ids.is_empty() && warnings.is_empty()
 }
-

@@ -198,7 +198,10 @@ impl MockHttpProxy {
     }
 }
 
-async fn handle_http_proxy(mut client: TcpStream, state: Arc<MockProxyState>) -> std::io::Result<()> {
+async fn handle_http_proxy(
+    mut client: TcpStream,
+    state: Arc<MockProxyState>,
+) -> std::io::Result<()> {
     let mut buf = Vec::with_capacity(2048);
     let mut b = [0u8; 1];
     while buf.len() < 16384 {
@@ -236,7 +239,9 @@ async fn handle_http_proxy(mut client: TcpStream, state: Arc<MockProxyState>) ->
         });
         if provided.as_deref() != Some(expected.as_str()) {
             client
-                .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n")
+                .write_all(
+                    b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n",
+                )
                 .await?;
             state.events.lock().push(ProxyEvent {
                 protocol: "http_connect".into(),

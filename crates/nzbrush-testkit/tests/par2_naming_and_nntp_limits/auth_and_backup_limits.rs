@@ -14,7 +14,10 @@ async fn test_transient_backup_auth_failure_recovers_on_next_job_and_repeated_fa
     for backup_optional in [false, true] {
         let primary_state = Arc::new(MockNntpState::default());
         primary_state.insert_articles(fix1.articles.clone());
-        primary_state.articles.lock().remove("part2@nzbrush.invalid");
+        primary_state
+            .articles
+            .lock()
+            .remove("part2@nzbrush.invalid");
         let primary = MockNntpServer::start_plain(primary_state.clone()).await;
 
         let backup_state = Arc::new(MockNntpState::default());
@@ -54,7 +57,10 @@ async fn test_transient_backup_auth_failure_recovers_on_next_job_and_repeated_fa
         let nzo1 = add1.nzo_ids[0].clone();
         engine.run_until_idle().await.unwrap();
         assert!(!engine.is_global_paused());
-        assert_eq!(engine.get_job(&nzo1).unwrap().unwrap().status, JobStatus::Failed);
+        assert_eq!(
+            engine.get_job(&nzo1).unwrap().unwrap().status,
+            JobStatus::Failed
+        );
         let sessions_after_job1 = backup_state.sessions_opened.load(Ordering::SeqCst);
         assert_eq!(sessions_after_job1, 1);
 
@@ -97,7 +103,10 @@ async fn test_transient_backup_auth_failure_recovers_on_next_job_and_repeated_fa
     {
         let primary_state = Arc::new(MockNntpState::default());
         primary_state.insert_articles(fix1.articles.clone());
-        primary_state.articles.lock().remove("part2@nzbrush.invalid");
+        primary_state
+            .articles
+            .lock()
+            .remove("part2@nzbrush.invalid");
         let primary = MockNntpServer::start_plain(primary_state.clone()).await;
 
         let backup_state = Arc::new(MockNntpState::default());
@@ -236,9 +245,7 @@ async fn test_auth_errors_with_try_again_pause_without_retry_storm_and_temp_outa
         cfg.servers = vec![srv];
         cfg.max_art_tries = 2;
         let engine = NzbEngine::new(cfg).unwrap();
-        engine
-            
-            .set_connection_limit_backoff_base(Duration::from_millis(15));
+        engine.set_connection_limit_backoff_base(Duration::from_millis(15));
 
         let add = engine
             .add_nzb_bytes(
@@ -428,9 +435,7 @@ async fn test_retention_promoted_backup_transient_auth_recovers_automatically() 
     cfg.servers = vec![srv_primary, srv_backup];
 
     let engine = NzbEngine::new(cfg).unwrap();
-    engine
-        
-        .set_connection_limit_backoff_base(Duration::from_millis(15));
+    engine.set_connection_limit_backoff_base(Duration::from_millis(15));
 
     let add = engine
         .add_nzb_bytes(
@@ -503,9 +508,7 @@ async fn test_retention_promoted_backup_persistent_auth_transitions_to_manual_pa
     cfg.servers = vec![srv_primary, srv_backup];
 
     let engine = NzbEngine::new(cfg).unwrap();
-    engine
-        
-        .set_connection_limit_backoff_base(Duration::from_millis(15));
+    engine.set_connection_limit_backoff_base(Duration::from_millis(15));
 
     let add = engine
         .add_nzb_bytes(
@@ -592,9 +595,7 @@ async fn test_retention_promoted_backup_temp_481_defers_and_recovers_automatical
     cfg.servers = vec![srv_primary, srv_backup];
 
     let engine = NzbEngine::new(cfg).unwrap();
-    engine
-        
-        .set_connection_limit_backoff_base(Duration::from_millis(250));
+    engine.set_connection_limit_backoff_base(Duration::from_millis(250));
 
     let add = engine
         .add_nzb_bytes(
@@ -644,7 +645,8 @@ async fn test_retention_promoted_backup_temp_481_defers_and_recovers_automatical
 /// or an optional server hitting a connection limit (`502 max number of simultaneous IP addresses reached: 2`)
 /// MUST NOT pause the global queue or block subsequent jobs served by the healthy primary.
 #[tokio::test]
-async fn test_backup_temp_auth_outage_and_optional_limit_do_not_pause_queue_or_block_primary_jobs() {
+async fn test_backup_temp_auth_outage_and_optional_limit_do_not_pause_queue_or_block_primary_jobs()
+{
     let tmp = TempDir::new().unwrap();
     let fix = build_three_part_fixture();
 
@@ -670,7 +672,10 @@ async fn test_backup_temp_auth_outage_and_optional_limit_do_not_pause_queue_or_b
         // Primary has all segments for Job 2, but misses part2 of Job 1 (430 -> triggers failover to backup)
         let primary_state = Arc::new(MockNntpState::default());
         primary_state.insert_articles(fix.articles.clone());
-        primary_state.articles.lock().remove("part2@nzbrush.invalid");
+        primary_state
+            .articles
+            .lock()
+            .remove("part2@nzbrush.invalid");
 
         // Build a distinct Job 2 whose segments are all present on healthy primary
         let job2_payload = b"healthy-primary-job2-payload-bytes".to_vec();
@@ -700,9 +705,7 @@ async fn test_backup_temp_auth_outage_and_optional_limit_do_not_pause_queue_or_b
         cfg.servers = vec![srv_primary, srv_backup];
 
         let engine = NzbEngine::new(cfg).unwrap();
-        engine
-            
-            .set_connection_limit_backoff_base(Duration::from_millis(15));
+        engine.set_connection_limit_backoff_base(Duration::from_millis(15));
 
         let add1 = engine
             .add_nzb_bytes(
@@ -805,7 +808,10 @@ async fn test_required_backup_temp_auth_outage_pauses_and_recovers() {
     // Primary misses part2 (healthy 430 -> fails over to required backup)
     let primary_state = Arc::new(MockNntpState::default());
     primary_state.insert_articles(fix.articles.clone());
-    primary_state.articles.lock().remove("part2@nzbrush.invalid");
+    primary_state
+        .articles
+        .lock()
+        .remove("part2@nzbrush.invalid");
     let primary = MockNntpServer::start_plain(primary_state.clone()).await;
 
     // Required backup initially returns temporary auth unavailable, then recovers
@@ -824,9 +830,7 @@ async fn test_required_backup_temp_auth_outage_pauses_and_recovers() {
     cfg.servers = vec![srv_primary, srv_backup];
 
     let engine = NzbEngine::new(cfg).unwrap();
-    engine
-        
-        .set_connection_limit_backoff_base(Duration::from_millis(15));
+    engine.set_connection_limit_backoff_base(Duration::from_millis(15));
 
     let add = engine
         .add_nzb_bytes(
@@ -910,9 +914,7 @@ async fn test_sole_optional_server_transient_limit_and_temp_auth_recover_without
         cfg.servers = vec![s];
 
         let engine = NzbEngine::new(cfg).unwrap();
-        engine
-            
-            .set_connection_limit_backoff_base(Duration::from_millis(15));
+        engine.set_connection_limit_backoff_base(Duration::from_millis(15));
 
         let add = engine
             .add_nzb_bytes(

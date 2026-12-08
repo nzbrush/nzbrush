@@ -179,7 +179,9 @@ mod neon {
         fn rotl<const L: i32, const R: i32>(self) -> Self {
             unsafe {
                 if L == 16 {
-                    V(vreinterpretq_u32_u16(vrev32q_u16(vreinterpretq_u16_u32(self.0))))
+                    V(vreinterpretq_u32_u16(vrev32q_u16(vreinterpretq_u16_u32(
+                        self.0,
+                    ))))
                 } else {
                     V(vsriq_n_u32::<R>(vshlq_n_u32::<L>(self.0), self.0))
                 }
@@ -239,15 +241,30 @@ mod x86 {
         }
         #[inline(always)]
         fn rotl<const L: i32, const R: i32>(self) -> Self {
-            unsafe { Sse2(_mm_or_si128(_mm_slli_epi32::<L>(self.0), _mm_srli_epi32::<R>(self.0))) }
+            unsafe {
+                Sse2(_mm_or_si128(
+                    _mm_slli_epi32::<L>(self.0),
+                    _mm_srli_epi32::<R>(self.0),
+                ))
+            }
         }
         #[inline(always)]
         fn f(b: Self, c: Self, d: Self) -> Self {
-            unsafe { Sse2(_mm_xor_si128(d.0, _mm_and_si128(b.0, _mm_xor_si128(c.0, d.0)))) }
+            unsafe {
+                Sse2(_mm_xor_si128(
+                    d.0,
+                    _mm_and_si128(b.0, _mm_xor_si128(c.0, d.0)),
+                ))
+            }
         }
         #[inline(always)]
         fn g(b: Self, c: Self, d: Self) -> Self {
-            unsafe { Sse2(_mm_xor_si128(c.0, _mm_and_si128(d.0, _mm_xor_si128(b.0, c.0)))) }
+            unsafe {
+                Sse2(_mm_xor_si128(
+                    c.0,
+                    _mm_and_si128(d.0, _mm_xor_si128(b.0, c.0)),
+                ))
+            }
         }
         #[inline(always)]
         fn h(b: Self, c: Self, d: Self) -> Self {
@@ -305,13 +322,19 @@ mod x86 {
         #[inline(always)]
         fn f(b: Self, c: Self, d: Self) -> Self {
             unsafe {
-                Avx2(_mm256_xor_si256(d.0, _mm256_and_si256(b.0, _mm256_xor_si256(c.0, d.0))))
+                Avx2(_mm256_xor_si256(
+                    d.0,
+                    _mm256_and_si256(b.0, _mm256_xor_si256(c.0, d.0)),
+                ))
             }
         }
         #[inline(always)]
         fn g(b: Self, c: Self, d: Self) -> Self {
             unsafe {
-                Avx2(_mm256_xor_si256(c.0, _mm256_and_si256(d.0, _mm256_xor_si256(b.0, c.0))))
+                Avx2(_mm256_xor_si256(
+                    c.0,
+                    _mm256_and_si256(d.0, _mm256_xor_si256(b.0, c.0)),
+                ))
             }
         }
         #[inline(always)]
@@ -345,7 +368,10 @@ mod x86 {
             let lo = load_block8(ptrs, off);
             let hi = load_block8(ptrs.add(8), off);
             std::array::from_fn(|w| {
-                Avx512(_mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo[w]), hi[w]))
+                Avx512(_mm512_inserti64x4::<1>(
+                    _mm512_castsi256_si512(lo[w]),
+                    hi[w],
+                ))
             })
         }
         #[inline(always)]
@@ -546,7 +572,11 @@ impl Kernel {
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 #[target_feature(enable = "neon")]
-unsafe fn compress_neon(state: &mut [[u32; MAX_LANES]; 4], ptrs: &[*const u8; MAX_LANES], n: usize) {
+unsafe fn compress_neon(
+    state: &mut [[u32; MAX_LANES]; 4],
+    ptrs: &[*const u8; MAX_LANES],
+    n: usize,
+) {
     compress_blocks::<Pair<Pair<neon::V>>>(state, 0, ptrs, n);
 }
 
@@ -565,7 +595,11 @@ unsafe fn compress_sse2(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn compress_avx2(state: &mut [[u32; MAX_LANES]; 4], ptrs: &[*const u8; MAX_LANES], n: usize) {
+unsafe fn compress_avx2(
+    state: &mut [[u32; MAX_LANES]; 4],
+    ptrs: &[*const u8; MAX_LANES],
+    n: usize,
+) {
     compress_blocks::<Pair<x86::Avx2>>(state, 0, ptrs, n);
 }
 
@@ -641,7 +675,10 @@ impl MultiMd5 {
         if nblocks > 0 {
             let ptrs = self.lane_ptrs(|j| inputs[j][start..].as_ptr());
             // SAFETY: every input has `len - start >= nblocks * 64` bytes past `start`.
-            unsafe { self.kernel.compress(&mut self.state, &ptrs, self.lanes, nblocks) };
+            unsafe {
+                self.kernel
+                    .compress(&mut self.state, &ptrs, self.lanes, nblocks)
+            };
         }
         let done = start + nblocks * 64;
         for (dst, src) in self.pending.iter_mut().zip(inputs) {
@@ -690,7 +727,11 @@ mod tests {
 
     fn check(caps: SimdCaps, lanes: usize, len: usize) {
         let data: Vec<Vec<u8>> = (0..lanes)
-            .map(|i| (0..len).map(|j| (i * 71 + j * 3 + (j >> 7)) as u8).collect())
+            .map(|i| {
+                (0..len)
+                    .map(|j| (i * 71 + j * 3 + (j >> 7)) as u8)
+                    .collect()
+            })
             .collect();
         let inputs: Vec<&[u8]> = data.iter().map(Vec::as_slice).collect();
         let expected: Vec<[u8; 16]> = inputs.iter().map(|s| Md5::digest(s).into()).collect();
@@ -700,10 +741,17 @@ mod tests {
         for step in [1, 9, 63, 64, 137, 4096] {
             let mut h = MultiMd5::with_caps(lanes, caps);
             for pos in (0..len).step_by(step) {
-                let chunk: Vec<&[u8]> = inputs.iter().map(|s| &s[pos..(pos + step).min(len)]).collect();
+                let chunk: Vec<&[u8]> = inputs
+                    .iter()
+                    .map(|s| &s[pos..(pos + step).min(len)])
+                    .collect();
                 h.update(&chunk);
             }
-            assert_eq!(h.finish(), expected, "{caps:?} lanes={lanes} len={len} step={step}");
+            assert_eq!(
+                h.finish(),
+                expected,
+                "{caps:?} lanes={lanes} len={len} step={step}"
+            );
         }
     }
 

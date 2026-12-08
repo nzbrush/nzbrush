@@ -83,11 +83,17 @@ impl StateStore {
     ) -> Result<(Vec<HistoryRecord>, HistoryTotals)> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction().map_err(db_err)?;
-        let filter = if include_archived { "" } else { "WHERE archived = 0" };
+        let filter = if include_archived {
+            ""
+        } else {
+            "WHERE archived = 0"
+        };
         let ordered = format!("FROM history {filter} ORDER BY completed DESC, nzo_id");
         let mut totals = HistoryTotals::default();
         {
-            let mut stmt = tx.prepare(&format!("SELECT completed, bytes {ordered}")).map_err(db_err)?;
+            let mut stmt = tx
+                .prepare(&format!("SELECT completed, bytes {ordered}"))
+                .map_err(db_err)?;
             let mut rows = stmt.query([]).map_err(db_err)?;
             while let Some(row) = rows.next().map_err(db_err)? {
                 let bytes: i64 = row.get(1).map_err(db_err)?;
@@ -103,7 +109,8 @@ impl StateStore {
     }
 
     pub fn list_all_history(&self) -> Result<Vec<HistoryRecord>> {
-        let sql = format!("SELECT {HISTORY_SELECT_COLS} FROM history ORDER BY completed DESC, nzo_id");
+        let sql =
+            format!("SELECT {HISTORY_SELECT_COLS} FROM history ORDER BY completed DESC, nzo_id");
         query_rows(&self.conn.lock(), &sql, [], row_to_history)
     }
 
@@ -119,7 +126,9 @@ impl StateStore {
             "SELECT {HISTORY_SELECT_COLS} FROM history WHERE archived = ?1 ORDER BY completed DESC, nzo_id"
         );
         let rows = query_rows(&conn, &sql, params![archived as i32], row_to_history)?;
-        let search_lower = search.filter(|q| !q.is_empty()).map(str::to_ascii_lowercase);
+        let search_lower = search
+            .filter(|q| !q.is_empty())
+            .map(str::to_ascii_lowercase);
         let mut out = Vec::with_capacity(rows.len());
         for rec in rows {
             if failed_only && rec.status != "Failed" {
@@ -328,8 +337,11 @@ impl StateStore {
 
     pub fn clear_rss_items(&self, feed_name: &str) -> Result<()> {
         let conn = self.conn.lock();
-        conn.execute("DELETE FROM rss_items WHERE feed_name = ?1", params![feed_name])
-            .map_err(db_err)?;
+        conn.execute(
+            "DELETE FROM rss_items WHERE feed_name = ?1",
+            params![feed_name],
+        )
+        .map_err(db_err)?;
         Ok(())
     }
 
@@ -378,8 +390,8 @@ impl StateStore {
             if fname.starts_with('.') || fname.starts_with("_UNPACK_") {
                 continue;
             }
-            let is_owned =
-                owned_dirs.contains(&path) || owned_dirs.contains(&sql::normalize_work_dir_path(&path));
+            let is_owned = owned_dirs.contains(&path)
+                || owned_dirs.contains(&sql::normalize_work_dir_path(&path));
             if !is_owned {
                 orphans.push(path);
             }
@@ -469,9 +481,8 @@ impl StateStore {
         if !folder_name.is_empty() && !parsed.content_hash.is_empty() {
             if let Some(old_job) = self.get_job(&folder_name)? {
                 if !old_job.content_hash.is_empty() && old_job.content_hash == parsed.content_hash {
-                    if let Some(restored_name) =
-                        crate::nzb::sanitize_safe_job_name(&old_job.name)
-                            .filter(|n| !crate::nzb::is_internal_job_id(n))
+                    if let Some(restored_name) = crate::nzb::sanitize_safe_job_name(&old_job.name)
+                        .filter(|n| !crate::nzb::is_internal_job_id(n))
                     {
                         let mut orig_nzb = old_job
                             .source
@@ -482,8 +493,11 @@ impl StateStore {
                         if orig_nzb.is_none() {
                             if let Some(old_hist) = self.get_history_item(&folder_name)? {
                                 if old_hist.content_hash == parsed.content_hash {
-                                    orig_nzb = crate::nzb::sanitize_safe_job_name(&old_hist.nzb_name)
-                                        .filter(|f| !crate::nzb::is_internal_saved_nzb_filename(f));
+                                    orig_nzb =
+                                        crate::nzb::sanitize_safe_job_name(&old_hist.nzb_name)
+                                            .filter(|f| {
+                                                !crate::nzb::is_internal_saved_nzb_filename(f)
+                                            });
                                 }
                             }
                         }
@@ -499,9 +513,8 @@ impl StateStore {
             } else if let Some(old_hist) = self.get_history_item(&folder_name)? {
                 if !old_hist.content_hash.is_empty() && old_hist.content_hash == parsed.content_hash
                 {
-                    if let Some(restored_name) =
-                        crate::nzb::sanitize_safe_job_name(&old_hist.name)
-                            .filter(|n| !crate::nzb::is_internal_job_id(n))
+                    if let Some(restored_name) = crate::nzb::sanitize_safe_job_name(&old_hist.name)
+                        .filter(|n| !crate::nzb::is_internal_job_id(n))
                     {
                         let orig_nzb = crate::nzb::sanitize_safe_job_name(&old_hist.nzb_name)
                             .filter(|f| !crate::nzb::is_internal_saved_nzb_filename(f));

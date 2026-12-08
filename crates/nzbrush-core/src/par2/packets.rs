@@ -1,11 +1,11 @@
 use super::md5_lanes;
-use std::sync::atomic::Ordering;
 use crate::error::Result;
 use md5::{Digest, Md5};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 
 pub(super) const PAR2_MAGIC: &[u8; 8] = b"PAR2\0PKT";
 pub(super) const TYPE_MAIN: &[u8; 16] = b"PAR 2.0\0Main\0\0\0\0";
@@ -13,7 +13,6 @@ pub(super) const TYPE_FILEDESC: &[u8; 16] = b"PAR 2.0\0FileDesc";
 pub(super) const TYPE_IFSC: &[u8; 16] = b"PAR 2.0\0IFSC\0\0\0\0";
 pub(super) const TYPE_RECV_SLIC: &[u8; 16] = b"PAR 2.0\0RecvSlic";
 pub(super) const TYPE_CREATOR: &[u8; 16] = b"PAR 2.0\0Creator\0";
-
 
 #[derive(Debug, Clone)]
 pub struct Par2FileDesc {
@@ -246,7 +245,9 @@ fn find_next_par2_magic_in_file(
     if start >= limit || start + 64 > file_len || scan_buf.len() < PAR2_MAGIC.len() * 2 {
         return Ok(None);
     }
-    let search_end = limit.saturating_add((PAR2_MAGIC.len() - 1) as u64).min(file_len);
+    let search_end = limit
+        .saturating_add((PAR2_MAGIC.len() - 1) as u64)
+        .min(file_len);
     file.seek(SeekFrom::Start(start))?;
     let mut buf_start = start;
     let mut carry = 0usize;
@@ -406,7 +407,9 @@ fn verify_recovery_candidates_in_file(
                                             Some(lf) => lf
                                                 .seek(SeekFrom::Start(cand.0 + 32 + off))
                                                 .and_then(|_| lf.read_exact(&mut bufs[j][..n])),
-                                            None => Err(std::io::Error::other("failed to open PAR2 file")),
+                                            None => Err(std::io::Error::other(
+                                                "failed to open PAR2 file",
+                                            )),
                                         }
                                     }
                                 };
@@ -418,8 +421,13 @@ fn verify_recovery_candidates_in_file(
                             if !io_ok {
                                 break;
                             }
-                            let lanes: [&[u8]; md5_lanes::MAX_LANES] =
-                                std::array::from_fn(|j| if j < group.len() { &bufs[j][..n] } else { &[][..] });
+                            let lanes: [&[u8]; md5_lanes::MAX_LANES] = std::array::from_fn(|j| {
+                                if j < group.len() {
+                                    &bufs[j][..n]
+                                } else {
+                                    &[][..]
+                                }
+                            });
                             multi.update(&lanes[..group.len()]);
                             off += n as u64;
                         }
@@ -465,7 +473,9 @@ fn verify_recovery_candidates_in_file(
                                             hash_len,
                                             &mut bufs[0][..chunk_cap],
                                         ),
-                                        None => Err(std::io::Error::other("failed to open PAR2 file")),
+                                        None => {
+                                            Err(std::io::Error::other("failed to open PAR2 file"))
+                                        }
                                     }
                                 }
                             };
@@ -546,7 +556,13 @@ fn load_par2_file_streaming(
         file.read_exact(&mut hdr[..want])?;
 
         if &hdr[0..8] != PAR2_MAGIC {
-            match find_next_par2_magic_in_file(&mut file, pos + 1, file_len, file_len, &mut scan_buf)? {
+            match find_next_par2_magic_in_file(
+                &mut file,
+                pos + 1,
+                file_len,
+                file_len,
+                &mut scan_buf,
+            )? {
                 Some(found) => {
                     pos = found;
                     continue;
@@ -608,7 +624,8 @@ fn load_par2_file_streaming(
             accepted_metadata = true;
             pos = pos.saturating_add(pkt_len);
         } else {
-            let actual_hash = stream_md5_file_range(&mut file, pos + 32, pkt_len - 32, &mut scan_buf)?;
+            let actual_hash =
+                stream_md5_file_range(&mut file, pos + 32, pkt_len - 32, &mut scan_buf)?;
             if actual_hash != expected_hash {
                 pos = pos.saturating_add(8);
                 continue;
@@ -689,14 +706,13 @@ fn load_par2_file_streaming(
                     .or_insert_with(|| Par2Set::new_empty(set_id));
                 if &pkt_type == TYPE_RECV_SLIC && pkt_len >= 68 {
                     let exponent = u32::from_le_bytes(hdr[64..68].try_into().unwrap());
-                    entry
-                        .recovery_slices
-                        .entry(exponent)
-                        .or_insert_with(|| Par2RecoverySliceData::File {
+                    entry.recovery_slices.entry(exponent).or_insert_with(|| {
+                        Par2RecoverySliceData::File {
                             path: path.to_path_buf(),
                             offset: found + 68,
                             len: (pkt_len - 68) as usize,
-                        });
+                        }
+                    });
                 }
                 cur = found.saturating_add(pkt_len);
             }
@@ -925,4 +941,3 @@ pub fn load_recovery_slices_from_files(set: &mut Par2Set, paths: &[PathBuf]) -> 
 pub(super) fn find_magic(haystack: &[u8]) -> Option<usize> {
     memchr::memmem::find(haystack, PAR2_MAGIC)
 }
-

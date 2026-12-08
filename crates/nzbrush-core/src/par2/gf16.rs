@@ -354,20 +354,30 @@ pub(super) fn gf_mul_add_planar_1out(
             // lengths bounded by `words`.
             unsafe {
                 if caps.gfni() {
-                    x86_simd::gf_mul_add_planar_1out_gfni512(dst_lo, dst_hi, n0, n1, n2, n3, tbl, words)
+                    x86_simd::gf_mul_add_planar_1out_gfni512(
+                        dst_lo, dst_hi, n0, n1, n2, n3, tbl, words,
+                    )
                 } else {
-                    x86_simd::gf_mul_add_planar_1out_avx512(dst_lo, dst_hi, n0, n1, n2, n3, tbl, words)
+                    x86_simd::gf_mul_add_planar_1out_avx512(
+                        dst_lo, dst_hi, n0, n1, n2, n3, tbl, words,
+                    )
                 }
             }
         } else if words >= 32 && caps.gfni() {
             // SAFETY: AVX2 + GFNI verified via the shared SIMD dispatch; lengths bounded by `words`.
-            unsafe { x86_simd::gf_mul_add_planar_1out_gfni256(dst_lo, dst_hi, n0, n1, n2, n3, tbl, words) }
+            unsafe {
+                x86_simd::gf_mul_add_planar_1out_gfni256(dst_lo, dst_hi, n0, n1, n2, n3, tbl, words)
+            }
         } else if words >= 32 && caps.avx2() {
             // SAFETY: AVX2 support verified via runtime feature detection; slice lengths bounded by `words`.
-            unsafe { x86_simd::gf_mul_add_planar_1out_avx2(dst_lo, dst_hi, n0, n1, n2, n3, tbl, words) }
+            unsafe {
+                x86_simd::gf_mul_add_planar_1out_avx2(dst_lo, dst_hi, n0, n1, n2, n3, tbl, words)
+            }
         } else if words >= 16 && caps.ssse3() {
             // SAFETY: SSSE3 support verified via runtime feature detection; slice lengths bounded by `words`.
-            unsafe { x86_simd::gf_mul_add_planar_1out_ssse3(dst_lo, dst_hi, n0, n1, n2, n3, tbl, words) }
+            unsafe {
+                x86_simd::gf_mul_add_planar_1out_ssse3(dst_lo, dst_hi, n0, n1, n2, n3, tbl, words)
+            }
         } else {
             x86_simd::gf_add_sse2(dst_lo, dst_hi, [n0, n1, n2, n3], tbl, words)
         }
@@ -437,11 +447,17 @@ pub(super) fn gf_mul_add_planar_2out(
             unsafe {
                 if caps.gfni() {
                     x86_simd::gf_mul_add_planar_2out_gfni512(
-                        [dst0_lo, dst0_hi, dst1_lo, dst1_hi], [n0, n1, n2, n3], [tbl0, tbl1], words,
+                        [dst0_lo, dst0_hi, dst1_lo, dst1_hi],
+                        [n0, n1, n2, n3],
+                        [tbl0, tbl1],
+                        words,
                     )
                 } else {
                     x86_simd::gf_mul_add_planar_2out_avx512(
-                        [dst0_lo, dst0_hi, dst1_lo, dst1_hi], [n0, n1, n2, n3], [tbl0, tbl1], words,
+                        [dst0_lo, dst0_hi, dst1_lo, dst1_hi],
+                        [n0, n1, n2, n3],
+                        [tbl0, tbl1],
+                        words,
                     )
                 }
             }
@@ -450,7 +466,10 @@ pub(super) fn gf_mul_add_planar_2out(
             // registers, so both outputs share one pass.
             unsafe {
                 x86_simd::gf_mul_add_planar_2out_gfni256(
-                    [dst0_lo, dst0_hi, dst1_lo, dst1_hi], [n0, n1, n2, n3], [tbl0, tbl1], words,
+                    [dst0_lo, dst0_hi, dst1_lo, dst1_hi],
+                    [n0, n1, n2, n3],
+                    [tbl0, tbl1],
+                    words,
                 )
             }
         } else if words >= 32 && caps.avx2() {
@@ -520,7 +539,9 @@ pub(super) fn gf_mul_add_bytes_1out(
         let mut done = 0usize;
         if words >= 64 && caps.avx512() && caps.gfni() {
             // SAFETY: AVX-512 + GFNI verified via the shared SIMD dispatch; all slices have >= `words` bytes.
-            done = unsafe { x86_simd::gf_mul_add_bytes_1out_gfni512(dst_lo, dst_hi, src_lo, src_hi, tbl, words) };
+            done = unsafe {
+                x86_simd::gf_mul_add_bytes_1out_gfni512(dst_lo, dst_hi, src_lo, src_hi, tbl, words)
+            };
         }
         if words - done >= 32 && caps.gfni() {
             // SAFETY: AVX2 + GFNI verified via the shared SIMD dispatch; remaining slices have >= `words - done` bytes.
@@ -590,7 +611,12 @@ pub(super) fn gf_mul_add_bytes_2out(
             // SAFETY: AVX2 + GFNI verified via the shared SIMD dispatch; remaining slices have >= `words - done` bytes.
             done += unsafe {
                 x86_simd::gf_mul_add_bytes_2out_gfni256(
-                    [&mut d0_lo[done..], &mut d0_hi[done..], &mut d1_lo[done..], &mut d1_hi[done..]],
+                    [
+                        &mut d0_lo[done..],
+                        &mut d0_hi[done..],
+                        &mut d1_lo[done..],
+                        &mut d1_hi[done..],
+                    ],
                     &src_lo[done..],
                     &src_hi[done..],
                     tbls,
@@ -661,14 +687,24 @@ pub(super) fn gf_mul_add_bytes_4out(
             // SAFETY: AVX2 + GFNI verified via the shared SIMD dispatch; remaining slices have >= `words - done` bytes.
             done += unsafe {
                 let n = x86_simd::gf_mul_add_bytes_2out_gfni256(
-                    [&mut d0_lo[done..], &mut d0_hi[done..], &mut d1_lo[done..], &mut d1_hi[done..]],
+                    [
+                        &mut d0_lo[done..],
+                        &mut d0_hi[done..],
+                        &mut d1_lo[done..],
+                        &mut d1_hi[done..],
+                    ],
                     &src_lo[done..],
                     &src_hi[done..],
                     [tbls[0], tbls[1]],
                     words - done,
                 );
                 x86_simd::gf_mul_add_bytes_2out_gfni256(
-                    [&mut d2_lo[done..], &mut d2_hi[done..], &mut d3_lo[done..], &mut d3_hi[done..]],
+                    [
+                        &mut d2_lo[done..],
+                        &mut d2_hi[done..],
+                        &mut d3_lo[done..],
+                        &mut d3_hi[done..],
+                    ],
                     &src_lo[done..],
                     &src_hi[done..],
                     [tbls[2], tbls[3]],
@@ -708,7 +744,12 @@ mod neon_simd {
     use std::arch::aarch64::*;
 
     #[target_feature(enable = "neon")]
-    pub(super) unsafe fn deinterleave(src: &[u8], lo: &mut [u8], hi: &mut [u8], words: usize) -> usize {
+    pub(super) unsafe fn deinterleave(
+        src: &[u8],
+        lo: &mut [u8],
+        hi: &mut [u8],
+        words: usize,
+    ) -> usize {
         let simd_words = words & !15usize;
         let mut sp = src.as_ptr();
         let mut lp = lo.as_mut_ptr();
@@ -1396,14 +1437,22 @@ mod x86_simd {
         words: usize,
     ) -> usize {
         let simd_words = words & !31usize;
-        let t0_lo = _mm256_broadcastsi128_si256(_mm_loadu_si128(tbl.lo[0].as_ptr() as *const __m128i));
-        let t1_lo = _mm256_broadcastsi128_si256(_mm_loadu_si128(tbl.lo[1].as_ptr() as *const __m128i));
-        let t2_lo = _mm256_broadcastsi128_si256(_mm_loadu_si128(tbl.lo[2].as_ptr() as *const __m128i));
-        let t3_lo = _mm256_broadcastsi128_si256(_mm_loadu_si128(tbl.lo[3].as_ptr() as *const __m128i));
-        let t0_hi = _mm256_broadcastsi128_si256(_mm_loadu_si128(tbl.hi[0].as_ptr() as *const __m128i));
-        let t1_hi = _mm256_broadcastsi128_si256(_mm_loadu_si128(tbl.hi[1].as_ptr() as *const __m128i));
-        let t2_hi = _mm256_broadcastsi128_si256(_mm_loadu_si128(tbl.hi[2].as_ptr() as *const __m128i));
-        let t3_hi = _mm256_broadcastsi128_si256(_mm_loadu_si128(tbl.hi[3].as_ptr() as *const __m128i));
+        let t0_lo =
+            _mm256_broadcastsi128_si256(_mm_loadu_si128(tbl.lo[0].as_ptr() as *const __m128i));
+        let t1_lo =
+            _mm256_broadcastsi128_si256(_mm_loadu_si128(tbl.lo[1].as_ptr() as *const __m128i));
+        let t2_lo =
+            _mm256_broadcastsi128_si256(_mm_loadu_si128(tbl.lo[2].as_ptr() as *const __m128i));
+        let t3_lo =
+            _mm256_broadcastsi128_si256(_mm_loadu_si128(tbl.lo[3].as_ptr() as *const __m128i));
+        let t0_hi =
+            _mm256_broadcastsi128_si256(_mm_loadu_si128(tbl.hi[0].as_ptr() as *const __m128i));
+        let t1_hi =
+            _mm256_broadcastsi128_si256(_mm_loadu_si128(tbl.hi[1].as_ptr() as *const __m128i));
+        let t2_hi =
+            _mm256_broadcastsi128_si256(_mm_loadu_si128(tbl.hi[2].as_ptr() as *const __m128i));
+        let t3_hi =
+            _mm256_broadcastsi128_si256(_mm_loadu_si128(tbl.hi[3].as_ptr() as *const __m128i));
 
         let mut p0 = n0.as_ptr();
         let mut p1 = n1.as_ptr();
@@ -1576,8 +1625,14 @@ mod x86_simd {
                 let (dl, dh) = (dst_lo.as_mut_ptr(), dst_hi.as_mut_ptr());
                 let mut i = 0;
                 while i < simd_words {
-                    let lo = $or($load(p[0].add(i).cast()), $slli::<4>($load(p[1].add(i).cast())));
-                    let hi = $or($load(p[2].add(i).cast()), $slli::<4>($load(p[3].add(i).cast())));
+                    let lo = $or(
+                        $load(p[0].add(i).cast()),
+                        $slli::<4>($load(p[1].add(i).cast())),
+                    );
+                    let hi = $or(
+                        $load(p[2].add(i).cast()),
+                        $slli::<4>($load(p[3].add(i).cast())),
+                    );
                     let pl = $xor($affine::<0>(lo, m[0]), $affine::<0>(hi, m[1]));
                     let ph = $xor($affine::<0>(lo, m[2]), $affine::<0>(hi, m[3]));
                     $store(dl.add(i).cast(), $xor($load(dl.add(i).cast()), pl));
@@ -1601,12 +1656,21 @@ mod x86_simd {
                 let p: [*const u8; 4] = planes.map(|x| x.as_ptr());
                 let mut i = 0;
                 while i < simd_words {
-                    let lo = $or($load(p[0].add(i).cast()), $slli::<4>($load(p[1].add(i).cast())));
-                    let hi = $or($load(p[2].add(i).cast()), $slli::<4>($load(p[3].add(i).cast())));
+                    let lo = $or(
+                        $load(p[0].add(i).cast()),
+                        $slli::<4>($load(p[1].add(i).cast())),
+                    );
+                    let hi = $or(
+                        $load(p[2].add(i).cast()),
+                        $slli::<4>($load(p[3].add(i).cast())),
+                    );
                     for o in 0..2 {
                         for h in 0..2 {
                             let dp = d[2 * o + h].add(i);
-                            let prod = $xor($affine::<0>(lo, m[o][2 * h]), $affine::<0>(hi, m[o][2 * h + 1]));
+                            let prod = $xor(
+                                $affine::<0>(lo, m[o][2 * h]),
+                                $affine::<0>(hi, m[o][2 * h + 1]),
+                            );
                             $store(dp.cast(), $xor($load(dp.cast()), prod));
                         }
                     }
@@ -1618,15 +1682,32 @@ mod x86_simd {
     }
 
     gfni_kernels!(
-        gf_mul_add_planar_1out_gfni256, gf_mul_add_planar_2out_gfni256, "gfni,avx2", 32, __m256i,
-        _mm256_loadu_si256, _mm256_storeu_si256, _mm256_set1_epi64x, _mm256_slli_epi16,
-        _mm256_or_si256, _mm256_xor_si256, _mm256_gf2p8affine_epi64_epi8
+        gf_mul_add_planar_1out_gfni256,
+        gf_mul_add_planar_2out_gfni256,
+        "gfni,avx2",
+        32,
+        __m256i,
+        _mm256_loadu_si256,
+        _mm256_storeu_si256,
+        _mm256_set1_epi64x,
+        _mm256_slli_epi16,
+        _mm256_or_si256,
+        _mm256_xor_si256,
+        _mm256_gf2p8affine_epi64_epi8
     );
     gfni_kernels!(
-        gf_mul_add_planar_1out_gfni512, gf_mul_add_planar_2out_gfni512,
-        "gfni,avx512f,avx512bw,avx512vl,avx2", 64, __m512i,
-        _mm512_loadu_si512, _mm512_storeu_si512, _mm512_set1_epi64, _mm512_slli_epi16,
-        _mm512_or_si512, _mm512_xor_si512, _mm512_gf2p8affine_epi64_epi8
+        gf_mul_add_planar_1out_gfni512,
+        gf_mul_add_planar_2out_gfni512,
+        "gfni,avx512f,avx512bw,avx512vl,avx2",
+        64,
+        __m512i,
+        _mm512_loadu_si512,
+        _mm512_storeu_si512,
+        _mm512_set1_epi64,
+        _mm512_slli_epi16,
+        _mm512_or_si512,
+        _mm512_xor_si512,
+        _mm512_gf2p8affine_epi64_epi8
     );
 
     // Direct byte-plane GFNI kernels: skip nibble splitting and shift/OR reassembly completely.
@@ -1656,8 +1737,14 @@ mod x86_simd {
                 _mm256_gf2p8affine_epi64_epi8::<0>(lo, m[2]),
                 _mm256_gf2p8affine_epi64_epi8::<0>(hi, m[3]),
             );
-            _mm256_storeu_si256(dl.add(i).cast(), _mm256_xor_si256(_mm256_loadu_si256(dl.add(i).cast()), pl));
-            _mm256_storeu_si256(dh.add(i).cast(), _mm256_xor_si256(_mm256_loadu_si256(dh.add(i).cast()), ph));
+            _mm256_storeu_si256(
+                dl.add(i).cast(),
+                _mm256_xor_si256(_mm256_loadu_si256(dl.add(i).cast()), pl),
+            );
+            _mm256_storeu_si256(
+                dh.add(i).cast(),
+                _mm256_xor_si256(_mm256_loadu_si256(dh.add(i).cast()), ph),
+            );
             i += 32;
         }
         simd_words
@@ -1686,7 +1773,10 @@ mod x86_simd {
                         _mm256_gf2p8affine_epi64_epi8::<0>(lo, m[o][2 * h]),
                         _mm256_gf2p8affine_epi64_epi8::<0>(hi, m[o][2 * h + 1]),
                     );
-                    _mm256_storeu_si256(dp.cast(), _mm256_xor_si256(_mm256_loadu_si256(dp.cast()), prod));
+                    _mm256_storeu_si256(
+                        dp.cast(),
+                        _mm256_xor_si256(_mm256_loadu_si256(dp.cast()), prod),
+                    );
                 }
             }
             i += 32;

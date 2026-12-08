@@ -14,7 +14,10 @@ fn test_engine_startup_cleans_stale_upload_tmp() {
     assert!(stale_file.exists());
 
     let _eng = NzbEngine::new(cfg).unwrap();
-    assert!(!stale_dir.exists(), "stale admin_dir/upload_tmp should be removed on startup");
+    assert!(
+        !stale_dir.exists(),
+        "stale admin_dir/upload_tmp should be removed on startup"
+    );
 }
 
 #[tokio::test]
@@ -173,7 +176,8 @@ async fn par2_restart_graceful_zero_reread_and_crash_single_pass_reconcile() {
                             } else if upper.starts_with("GROUP ") {
                                 let _ = w.write_all(b"211 1 1 1 alt.binaries.test\r\n").await;
                             } else if upper.starts_with("BODY ") || upper.starts_with("ARTICLE ") {
-                                let mid = trimmed.split_whitespace().nth(1).unwrap_or("").to_string();
+                                let mid =
+                                    trimmed.split_whitespace().nth(1).unwrap_or("").to_string();
                                 let should_hold = hold_mid.lock().as_deref() == Some(mid.as_str());
                                 if should_hold {
                                     arrived.notify_one();
@@ -253,7 +257,10 @@ async fn par2_restart_graceful_zero_reread_and_crash_single_pass_reconcile() {
         // Phase 2: fresh engine restarts on the same state directory and finishes the job.
         let eng2 = NzbEngine::new(make_cfg()).unwrap();
         let processed = eng2.run_until_idle().await.unwrap();
-        assert!(processed > 0, "restarted engine must complete the queued job");
+        assert!(
+            processed > 0,
+            "restarted engine must complete the queued job"
+        );
 
         let hist = eng2.store.list_history(false, false, None, None).unwrap();
         let rec = hist
@@ -263,7 +270,10 @@ async fn par2_restart_graceful_zero_reread_and_crash_single_pass_reconcile() {
         assert_eq!(rec.status, "Completed");
 
         let delivered = std::fs::read(&rec.storage).unwrap();
-        assert_eq!(delivered, full_data, "delivered file must match original bytes");
+        assert_eq!(
+            delivered, full_data,
+            "delivered file must match original bytes"
+        );
 
         let par2_actions: Vec<&str> = rec
             .stage_log
@@ -737,7 +747,10 @@ async fn shutdown_during_postproc_script_does_not_redownload_or_duplicate_publis
         assert!(marker.exists(), "post-processing script must start");
 
         let mid_job = eng1.store.get_job(&nzo_id).unwrap().unwrap();
-        assert!(mid_job.published, "published flag must be persisted before script runs");
+        assert!(
+            mid_job.published,
+            "published flag must be persisted before script runs"
+        );
         assert_eq!(mid_job.status, JobStatus::RunningScript);
 
         eng1.request_shutdown();
@@ -785,9 +798,15 @@ async fn shutdown_during_postproc_script_does_not_redownload_or_duplicate_publis
 #[test]
 fn test_parse_and_select_recovery_volume_batch() {
     assert_eq!(parse_par2_volume_slice_count("set.vol00+01.par2"), Some(1));
-    assert_eq!(parse_par2_volume_slice_count("set.VOL031+064.PAR2"), Some(64));
+    assert_eq!(
+        parse_par2_volume_slice_count("set.VOL031+064.PAR2"),
+        Some(64)
+    );
     assert_eq!(parse_par2_volume_slice_count("set.vol31-63.par2"), Some(32));
-    assert_eq!(parse_par2_volume_slice_count("set.VOL0000-0001.PAR2"), Some(1));
+    assert_eq!(
+        parse_par2_volume_slice_count("set.VOL0000-0001.PAR2"),
+        Some(1)
+    );
     assert_eq!(parse_par2_volume_slice_count("set.vol31-31.par2"), None);
     assert_eq!(parse_par2_volume_slice_count("set.vol63-31.par2"), None);
     assert_eq!(parse_par2_volume_slice_count("set.par2"), None);
@@ -840,8 +859,7 @@ fn test_parse_and_select_recovery_volume_batch() {
         make_vol(7, "a.vol127-255.par2", 128_000),
     ];
     let picked_range = select_recovery_volume_batch(&mut range_vols, 100);
-    let picked_range_names: Vec<&str> =
-        picked_range.iter().map(|v| v.filename.as_str()).collect();
+    let picked_range_names: Vec<&str> = picked_range.iter().map(|v| v.filename.as_str()).collect();
     assert_eq!(
         picked_range_names,
         vec!["a.vol03-07.par2", "a.vol31-63.par2", "a.vol63-127.par2"]
@@ -872,9 +890,7 @@ async fn test_recovery_job_completes_before_large_concurrent_download() {
     std::fs::create_dir_all(&src_dir).unwrap();
 
     // Job A: 64 KiB file split across 8 x 8 KiB segments (segment 3 returns 430 -> needs PAR2 recovery).
-    let data_a: Vec<u8> = (0..65_536)
-        .map(|i| ((i * 31 + 17) & 0xFF) as u8)
-        .collect();
+    let data_a: Vec<u8> = (0..65_536).map(|i| ((i * 31 + 17) & 0xFF) as u8).collect();
     let path_a = src_dir.join("payload_a.bin");
     std::fs::write(&path_a, &data_a).unwrap();
     let par2_paths = create_par2_set(
@@ -1063,7 +1079,11 @@ async fn test_recovery_job_completes_before_large_concurrent_download() {
 
     let eng = NzbEngine::new(cfg).unwrap();
     let add_a = eng
-        .add_nzb_bytes("repair_a.nzb", nzb_a_xml.as_bytes(), AddJobOptions::default())
+        .add_nzb_bytes(
+            "repair_a.nzb",
+            nzb_a_xml.as_bytes(),
+            AddJobOptions::default(),
+        )
         .await
         .unwrap();
     let nzo_a = add_a.nzo_ids[0].clone();
@@ -1116,8 +1136,7 @@ async fn test_recovery_job_completes_before_large_concurrent_download() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_tokio_runtime_stays_responsive_during_par2_repair() {
     use nzbrush_core::par2::{
-        create_par2_set, load_par2_files, repair_par2_set_cancellable,
-        verify_par2_set_cancellable,
+        create_par2_set, load_par2_files, repair_par2_set_cancellable, verify_par2_set_cancellable,
     };
 
     let tmp = tempfile::tempdir().unwrap();
@@ -1130,9 +1149,14 @@ async fn test_tokio_runtime_stays_responsive_during_par2_repair() {
         .collect();
     let fpath = work.join("resp.bin");
     std::fs::write(&fpath, &data).unwrap();
-    let par2_paths =
-        create_par2_set(std::slice::from_ref(&fpath), &work, "resp", slice_size as u64, &[(0, 8)])
-            .unwrap();
+    let par2_paths = create_par2_set(
+        std::slice::from_ref(&fpath),
+        &work,
+        "resp",
+        slice_size as u64,
+        &[(0, 8)],
+    )
+    .unwrap();
 
     // Corrupt 4 slices so repair must run full GF(2^16) reconstruction.
     let mut damaged = data.clone();
@@ -1181,8 +1205,7 @@ async fn test_tokio_runtime_stays_responsive_during_par2_repair() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_direct_unpack_preserves_progress_across_pause_resume_and_cleans_on_shutdown()
-{
+async fn test_direct_unpack_preserves_progress_across_pause_resume_and_cleans_on_shutdown() {
     use nzbrush_core::archive::create_rar4_volumes_real;
     use nzbrush_core::yenc::encode_yenc;
     use nzbrush_nntp::protocol::dot_stuff_body;
@@ -1337,7 +1360,10 @@ async fn test_direct_unpack_preserves_progress_across_pause_resume_and_cleans_on
     let wait_du = Instant::now() + Duration::from_secs(10);
     while Instant::now() < wait_du {
         if staged_movie.is_file()
-            && std::fs::metadata(&staged_movie).map(|m| m.len()).unwrap_or(0) > 0
+            && std::fs::metadata(&staged_movie)
+                .map(|m| m.len())
+                .unwrap_or(0)
+                > 0
         {
             break;
         }
@@ -1355,9 +1381,7 @@ async fn test_direct_unpack_preserves_progress_across_pause_resume_and_cleans_on
     let wait_pause = Instant::now() + Duration::from_secs(10);
     while Instant::now() < wait_pause {
         if let Ok(Some(j)) = eng.store.get_job(&nzo_id) {
-            if j.status == JobStatus::Paused
-                && !eng.active_download_ids.lock().contains(&nzo_id)
-            {
+            if j.status == JobStatus::Paused && !eng.active_download_ids.lock().contains(&nzo_id) {
                 break;
             }
         }
@@ -1408,8 +1432,7 @@ async fn test_direct_unpack_preserves_progress_across_pause_resume_and_cleans_on
     );
     assert_eq!(std::fs::read(&delivered_file).unwrap(), movie_data);
     assert!(
-        !delivered_dir.join("movie(1).bin").exists()
-            && !delivered_dir.join("movie_1.bin").exists(),
+        !delivered_dir.join("movie(1).bin").exists() && !delivered_dir.join("movie_1.bin").exists(),
         "resumed DU must not leave duplicate/colliding outputs"
     );
     // Hardlink publishing preserves the original staged inode when the file wasn't rewritten!
@@ -1426,7 +1449,11 @@ async fn test_direct_unpack_preserves_progress_across_pause_resume_and_cleans_on
     // Second check: pausing and then gracefully shutting down MUST clean up `_UNPACK_`!
     gate_open.store(false, Ordering::Release);
     let add2 = eng
-        .add_nzb_bytes("du_pause_shut.nzb", nzb.as_bytes(), AddJobOptions::default())
+        .add_nzb_bytes(
+            "du_pause_shut.nzb",
+            nzb.as_bytes(),
+            AddJobOptions::default(),
+        )
         .await
         .unwrap();
     let nzo2 = add2.nzo_ids[0].clone();

@@ -105,7 +105,10 @@ fn build_misc_config_map(cfg: &Config) -> Map<String, Value> {
     m.insert("host".into(), json!(cfg.host));
     m.insert("port".into(), json!(cfg.port));
     m.insert("url_base".into(), json!(cfg.url_base));
-    m.insert("allow_incomplete_nzb".into(), json!(cfg.allow_incomplete_nzb));
+    m.insert(
+        "allow_incomplete_nzb".into(),
+        json!(cfg.allow_incomplete_nzb),
+    );
     m.insert("direct_write".into(), json!(cfg.direct_write));
     m.insert("direct_unpack".into(), json!(cfg.direct_unpack));
     m.insert(
@@ -130,11 +133,17 @@ fn build_misc_config_map(cfg: &Config) -> Map<String, Value> {
     m.insert("sfv_check".into(), json!(cfg.sfv_check));
     m.insert("flat_unpack".into(), json!(cfg.flat_unpack));
     m.insert("enable_recursive".into(), json!(cfg.recursive_unpack));
-    m.insert("keep_broken_archives".into(), json!(cfg.keep_broken_archives));
+    m.insert(
+        "keep_broken_archives".into(),
+        json!(cfg.keep_broken_archives),
+    );
     m.insert("fail_hopeless_jobs".into(), json!(cfg.fail_hopeless_jobs));
     m.insert("max_art_tries".into(), json!(cfg.max_art_tries));
     m.insert("pre_check".into(), json!(cfg.pre_check));
-    m.insert("propagation_delay".into(), json!(cfg.propagation_delay_mins));
+    m.insert(
+        "propagation_delay".into(),
+        json!(cfg.propagation_delay_mins),
+    );
     m.insert("rss_rate".into(), json!(cfg.rss_rate_mins));
     m.insert("script_can_fail".into(), json!(cfg.script_can_fail));
     m.insert("replace_spaces".into(), json!(cfg.replace_spaces));
@@ -190,7 +199,10 @@ fn build_misc_config_map(cfg: &Config) -> Map<String, Value> {
     m.insert("nzb_key".into(), json!(mask_secret(&cfg.nzb_key)));
     m.insert("web_username".into(), json!(cfg.web_username));
     m.insert("web_password".into(), json!(mask_secret(&cfg.web_password)));
-    m.insert("has_web_login".into(), json!(!cfg.web_username.trim().is_empty() && !cfg.web_password.is_empty()));
+    m.insert(
+        "has_web_login".into(),
+        json!(!cfg.web_username.trim().is_empty() && !cfg.web_password.is_empty()),
+    );
     m.insert("search_enabled".into(), json!(cfg.search_enabled));
     m.insert("language".into(), json!(cfg.language));
     m.insert("ui_color_scheme".into(), json!(cfg.ui_color_scheme));
@@ -198,25 +210,43 @@ fn build_misc_config_map(cfg: &Config) -> Map<String, Value> {
     m.insert("history_retention".into(), json!(cfg.history_retention));
     m.insert("default_pp".into(), json!(cfg.default_pp.as_i32()));
     m.insert("new_nzb_on_failure".into(), json!(cfg.new_nzb_on_failure));
-    m.insert("par2_streaming_verify".into(), json!(cfg.par2_streaming_verify));
-    m.insert("par2_full_md5_verify".into(), json!(cfg.par2_full_md5_verify));
+    m.insert(
+        "par2_streaming_verify".into(),
+        json!(cfg.par2_streaming_verify),
+    );
+    m.insert(
+        "par2_full_md5_verify".into(),
+        json!(cfg.par2_full_md5_verify),
+    );
     m.insert("par2_inplace".into(), json!(cfg.par2_inplace));
     m.insert("par2_threads".into(), json!(cfg.par2_threads));
     m.insert("par2_memory_mb".into(), json!(cfg.par2_memory_mb));
-    m.insert("only_process_verified".into(), json!(cfg.only_process_verified));
+    m.insert(
+        "only_process_verified".into(),
+        json!(cfg.only_process_verified),
+    );
     m.insert("pause_on_pwrar".into(), json!(cfg.pause_on_pwrar as u8));
     m.insert("replace_illegal".into(), json!(cfg.replace_illegal));
     m.insert("cleanup_list".into(), json!(cfg.cleanup_list));
     m.insert("unwanted_extensions".into(), json!(cfg.unwanted_extensions));
-    m.insert("unwanted_extensions_mode".into(), json!(cfg.unwanted_extensions_mode as u8));
+    m.insert(
+        "unwanted_extensions_mode".into(),
+        json!(cfg.unwanted_extensions_mode as u8),
+    );
     m.insert("ignore_samples".into(), json!(cfg.ignore_samples));
     m.insert("no_dupes".into(), json!(cfg.no_dupes as u8));
     m.insert("no_series_dupes".into(), json!(cfg.no_series_dupes as u8));
     m.insert("no_smart_dupes".into(), json!(cfg.no_smart_dupes as u8));
     m.insert("quota_period".into(), json!(cfg.quota_period));
-    m.insert("disconnect_on_empty_queue".into(), json!(cfg.disconnect_on_empty_queue));
+    m.insert(
+        "disconnect_on_empty_queue".into(),
+        json!(cfg.disconnect_on_empty_queue),
+    );
     m.insert("watch_dir_scan_secs".into(), json!(cfg.watch_dir_scan_secs));
-    m.insert("min_free_space_bytes".into(), json!(cfg.min_free_space_bytes));
+    m.insert(
+        "min_free_space_bytes".into(),
+        json!(cfg.min_free_space_bytes),
+    );
     m.insert(
         "password_file".into(),
         json!(cfg
@@ -434,7 +464,11 @@ pub(super) fn handle_get_config(
             let servers: Vec<Value> = cfg
                 .servers
                 .iter()
-                .filter(|s| keyword.map(|kw| s.name.eq_ignore_ascii_case(kw)).unwrap_or(true))
+                .filter(|s| {
+                    keyword
+                        .map(|kw| s.name.eq_ignore_ascii_case(kw))
+                        .unwrap_or(true)
+                })
                 .map(|s| server_to_config_json(s, cfg))
                 .collect();
             root.insert("servers".into(), Value::Array(servers));
@@ -443,7 +477,11 @@ pub(super) fn handle_get_config(
             let cats: Vec<Value> = cfg
                 .categories
                 .iter()
-                .filter(|c| keyword.map(|kw| c.name.eq_ignore_ascii_case(kw)).unwrap_or(true))
+                .filter(|c| {
+                    keyword
+                        .map(|kw| c.name.eq_ignore_ascii_case(kw))
+                        .unwrap_or(true)
+                })
                 .map(category_to_config_json)
                 .collect();
             root.insert("categories".into(), Value::Array(cats));
@@ -529,7 +567,11 @@ pub(super) fn handle_get_config(
             let idxs: Vec<Value> = cfg
                 .indexers
                 .iter()
-                .filter(|i| keyword.map(|kw| i.name.eq_ignore_ascii_case(kw)).unwrap_or(true))
+                .filter(|i| {
+                    keyword
+                        .map(|kw| i.name.eq_ignore_ascii_case(kw))
+                        .unwrap_or(true)
+                })
                 .map(indexer_to_config_json)
                 .collect();
             root.insert("indexers".into(), Value::Array(idxs));
@@ -581,7 +623,10 @@ pub(super) fn handle_get_config(
     (StatusCode::OK, json!({ "config": root }))
 }
 
-pub(super) fn handle_set_config(state: &ApiState, params: &HashMap<String, String>) -> (StatusCode, Value) {
+pub(super) fn handle_set_config(
+    state: &ApiState,
+    params: &HashMap<String, String>,
+) -> (StatusCode, Value) {
     let engine = &state.engine;
     let section = params
         .get("section")
@@ -1103,7 +1148,13 @@ pub(super) fn handle_set_config(state: &ApiState, params: &HashMap<String, Strin
         }
         "language" => {
             let lang = value.trim().to_string();
-            engine.update_config(|c| c.language = if lang.is_empty() { "en".into() } else { lang.clone() });
+            engine.update_config(|c| {
+                c.language = if lang.is_empty() {
+                    "en".into()
+                } else {
+                    lang.clone()
+                }
+            });
             return (
                 StatusCode::OK,
                 json!({ "status": true, "config": { "misc": { "language": engine.config_snapshot().language } } }),
@@ -1132,14 +1183,25 @@ pub(super) fn handle_set_config(state: &ApiState, params: &HashMap<String, Strin
         }
         "history_retention" => {
             let v = value.trim().to_string();
-            engine.update_config(|c| c.history_retention = if v.is_empty() { "all".into() } else { v.clone() });
+            engine.update_config(|c| {
+                c.history_retention = if v.is_empty() {
+                    "all".into()
+                } else {
+                    v.clone()
+                }
+            });
             return (
                 StatusCode::OK,
                 json!({ "status": true, "config": { "misc": { "history_retention": engine.config_snapshot().history_retention } } }),
             );
         }
         "default_pp" => {
-            if let Some(pp) = value.trim().parse::<i32>().ok().and_then(PostProcessLevel::from_i32) {
+            if let Some(pp) = value
+                .trim()
+                .parse::<i32>()
+                .ok()
+                .and_then(PostProcessLevel::from_i32)
+            {
                 engine.update_config(|c| c.default_pp = pp);
                 return (
                     StatusCode::OK,
@@ -1150,39 +1212,60 @@ pub(super) fn handle_set_config(state: &ApiState, params: &HashMap<String, Strin
         "new_nzb_on_failure" => {
             let b = parse_bool_param(Some(&value.to_string()), false);
             engine.update_config(|c| c.new_nzb_on_failure = b);
-            return (StatusCode::OK, json!({ "status": true, "config": { "misc": { "new_nzb_on_failure": b } } }));
+            return (
+                StatusCode::OK,
+                json!({ "status": true, "config": { "misc": { "new_nzb_on_failure": b } } }),
+            );
         }
         "par2_streaming_verify" => {
             let b = parse_bool_param(Some(&value.to_string()), true);
             engine.update_config(|c| c.par2_streaming_verify = b);
-            return (StatusCode::OK, json!({ "status": true, "config": { "misc": { "par2_streaming_verify": b } } }));
+            return (
+                StatusCode::OK,
+                json!({ "status": true, "config": { "misc": { "par2_streaming_verify": b } } }),
+            );
         }
         "par2_full_md5_verify" => {
             let b = parse_bool_param(Some(&value.to_string()), false);
             engine.update_config(|c| c.par2_full_md5_verify = b);
-            return (StatusCode::OK, json!({ "status": true, "config": { "misc": { "par2_full_md5_verify": b } } }));
+            return (
+                StatusCode::OK,
+                json!({ "status": true, "config": { "misc": { "par2_full_md5_verify": b } } }),
+            );
         }
         "par2_inplace" => {
             let b = parse_bool_param(Some(&value.to_string()), true);
             engine.update_config(|c| c.par2_inplace = b);
-            return (StatusCode::OK, json!({ "status": true, "config": { "misc": { "par2_inplace": b } } }));
+            return (
+                StatusCode::OK,
+                json!({ "status": true, "config": { "misc": { "par2_inplace": b } } }),
+            );
         }
         "par2_threads" => {
             if let Ok(v) = value.trim().parse::<usize>() {
                 engine.update_config(|c| c.par2_threads = v);
-                return (StatusCode::OK, json!({ "status": true, "config": { "misc": { "par2_threads": v } } }));
+                return (
+                    StatusCode::OK,
+                    json!({ "status": true, "config": { "misc": { "par2_threads": v } } }),
+                );
             }
         }
         "par2_memory_mb" => {
             if let Ok(v) = value.trim().parse::<usize>() {
                 engine.update_config(|c| c.par2_memory_mb = v.max(16));
-                return (StatusCode::OK, json!({ "status": true, "config": { "misc": { "par2_memory_mb": v.max(16) } } }));
+                return (
+                    StatusCode::OK,
+                    json!({ "status": true, "config": { "misc": { "par2_memory_mb": v.max(16) } } }),
+                );
             }
         }
         "only_process_verified" => {
             let b = parse_bool_param(Some(&value.to_string()), false);
             engine.update_config(|c| c.only_process_verified = b);
-            return (StatusCode::OK, json!({ "status": true, "config": { "misc": { "only_process_verified": b } } }));
+            return (
+                StatusCode::OK,
+                json!({ "status": true, "config": { "misc": { "only_process_verified": b } } }),
+            );
         }
         "pause_on_pwrar" => {
             if let Ok(v) = value.trim().parse::<u8>() {
@@ -1192,23 +1275,43 @@ pub(super) fn handle_set_config(state: &ApiState, params: &HashMap<String, Strin
                     _ => EncryptedArchivePolicy::Ignore,
                 };
                 engine.update_config(|c| c.pause_on_pwrar = pol);
-                return (StatusCode::OK, json!({ "status": true, "config": { "misc": { "pause_on_pwrar": pol as u8 } } }));
+                return (
+                    StatusCode::OK,
+                    json!({ "status": true, "config": { "misc": { "pause_on_pwrar": pol as u8 } } }),
+                );
             }
         }
         "replace_illegal" => {
             let b = parse_bool_param(Some(&value.to_string()), true);
             engine.update_config(|c| c.replace_illegal = b);
-            return (StatusCode::OK, json!({ "status": true, "config": { "misc": { "replace_illegal": b } } }));
+            return (
+                StatusCode::OK,
+                json!({ "status": true, "config": { "misc": { "replace_illegal": b } } }),
+            );
         }
         "cleanup_list" => {
-            let list: Vec<String> = value.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+            let list: Vec<String> = value
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
             engine.update_config(|c| c.cleanup_list = list.clone());
-            return (StatusCode::OK, json!({ "status": true, "config": { "misc": { "cleanup_list": list } } }));
+            return (
+                StatusCode::OK,
+                json!({ "status": true, "config": { "misc": { "cleanup_list": list } } }),
+            );
         }
         "unwanted_extensions" => {
-            let list: Vec<String> = value.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+            let list: Vec<String> = value
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
             engine.update_config(|c| c.unwanted_extensions = list.clone());
-            return (StatusCode::OK, json!({ "status": true, "config": { "misc": { "unwanted_extensions": list } } }));
+            return (
+                StatusCode::OK,
+                json!({ "status": true, "config": { "misc": { "unwanted_extensions": list } } }),
+            );
         }
         "unwanted_extensions_mode" => {
             if let Ok(v) = value.trim().parse::<u8>() {
@@ -1218,13 +1321,19 @@ pub(super) fn handle_set_config(state: &ApiState, params: &HashMap<String, Strin
                     _ => UnwantedExtAction::Off,
                 };
                 engine.update_config(|c| c.unwanted_extensions_mode = m);
-                return (StatusCode::OK, json!({ "status": true, "config": { "misc": { "unwanted_extensions_mode": m as u8 } } }));
+                return (
+                    StatusCode::OK,
+                    json!({ "status": true, "config": { "misc": { "unwanted_extensions_mode": m as u8 } } }),
+                );
             }
         }
         "ignore_samples" => {
             if let Ok(v) = value.trim().parse::<u8>() {
                 engine.update_config(|c| c.ignore_samples = v.min(2));
-                return (StatusCode::OK, json!({ "status": true, "config": { "misc": { "ignore_samples": v.min(2) } } }));
+                return (
+                    StatusCode::OK,
+                    json!({ "status": true, "config": { "misc": { "ignore_samples": v.min(2) } } }),
+                );
             }
         }
         "no_dupes" | "no_series_dupes" | "no_smart_dupes" => {
@@ -1241,7 +1350,10 @@ pub(super) fn handle_set_config(state: &ApiState, params: &HashMap<String, Strin
                     "no_series_dupes" => c.no_series_dupes = a,
                     _ => c.no_smart_dupes = a,
                 });
-                return (StatusCode::OK, json!({ "status": true, "config": { "misc": { keyword: a as u8 } } }));
+                return (
+                    StatusCode::OK,
+                    json!({ "status": true, "config": { "misc": { keyword: a as u8 } } }),
+                );
             }
         }
         "quota_period" => {
@@ -1252,17 +1364,26 @@ pub(super) fn handle_set_config(state: &ApiState, params: &HashMap<String, Strin
                 _ => QuotaPeriod::None,
             };
             engine.update_config(|c| c.quota_period = p);
-            return (StatusCode::OK, json!({ "status": true, "config": { "misc": { "quota_period": p } } }));
+            return (
+                StatusCode::OK,
+                json!({ "status": true, "config": { "misc": { "quota_period": p } } }),
+            );
         }
         "disconnect_on_empty_queue" => {
             let b = parse_bool_param(Some(&value.to_string()), true);
             engine.update_config(|c| c.disconnect_on_empty_queue = b);
-            return (StatusCode::OK, json!({ "status": true, "config": { "misc": { "disconnect_on_empty_queue": b } } }));
+            return (
+                StatusCode::OK,
+                json!({ "status": true, "config": { "misc": { "disconnect_on_empty_queue": b } } }),
+            );
         }
         "watch_dir_scan_secs" => {
             if let Ok(v) = value.trim().parse::<u64>() {
                 engine.update_config(|c| c.watch_dir_scan_secs = v.max(1));
-                return (StatusCode::OK, json!({ "status": true, "config": { "misc": { "watch_dir_scan_secs": v.max(1) } } }));
+                return (
+                    StatusCode::OK,
+                    json!({ "status": true, "config": { "misc": { "watch_dir_scan_secs": v.max(1) } } }),
+                );
             }
         }
         "min_free_space_bytes" => {
@@ -1273,84 +1394,153 @@ pub(super) fn handle_set_config(state: &ApiState, params: &HashMap<String, Strin
             } else if let Some((b, _)) = parse_speed_limit_spec(value, 0, false) {
                 b
             } else {
-                return (StatusCode::BAD_REQUEST, json!({ "status": false, "error": "Invalid min_free_space_bytes" }));
+                return (
+                    StatusCode::BAD_REQUEST,
+                    json!({ "status": false, "error": "Invalid min_free_space_bytes" }),
+                );
             };
             engine.update_config(|c| c.min_free_space_bytes = bytes);
-            return (StatusCode::OK, json!({ "status": true, "config": { "misc": { "min_free_space_bytes": bytes } } }));
+            return (
+                StatusCode::OK,
+                json!({ "status": true, "config": { "misc": { "min_free_space_bytes": bytes } } }),
+            );
         }
         "password_file" => {
             let p = value.trim();
-            engine.update_config(|c| c.password_file = if p.is_empty() { None } else { Some(PathBuf::from(p)) });
-            return (StatusCode::OK, json!({ "status": true, "config": { "misc": { "password_file": p } } }));
+            engine.update_config(|c| {
+                c.password_file = if p.is_empty() {
+                    None
+                } else {
+                    Some(PathBuf::from(p))
+                }
+            });
+            return (
+                StatusCode::OK,
+                json!({ "status": true, "config": { "misc": { "password_file": p } } }),
+            );
         }
         "allowed_root_dirs" => {
-            let dirs: Vec<PathBuf> = value.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).map(PathBuf::from).collect();
+            let dirs: Vec<PathBuf> = value
+                .split(',')
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .collect();
             engine.update_config(|c| c.allowed_root_dirs = dirs.clone());
-            return (StatusCode::OK, json!({ "status": true, "config": { "misc": { "allowed_root_dirs": dirs } } }));
+            return (
+                StatusCode::OK,
+                json!({ "status": true, "config": { "misc": { "allowed_root_dirs": dirs } } }),
+            );
         }
         "pre_script" => {
             let v = value.trim();
-            let opt = if v.is_empty() || v.eq_ignore_ascii_case("none") { None } else { Some(v.to_string()) };
+            let opt = if v.is_empty() || v.eq_ignore_ascii_case("none") {
+                None
+            } else {
+                Some(v.to_string())
+            };
             engine.update_config(|c| c.pre_script = opt.clone());
-            return (StatusCode::OK, json!({ "status": true, "config": { "misc": { "pre_script": opt.as_deref().unwrap_or("None") } } }));
+            return (
+                StatusCode::OK,
+                json!({ "status": true, "config": { "misc": { "pre_script": opt.as_deref().unwrap_or("None") } } }),
+            );
         }
         "end_queue_script" => {
             let v = value.trim();
-            let opt = if v.is_empty() || v.eq_ignore_ascii_case("none") { None } else { Some(v.to_string()) };
+            let opt = if v.is_empty() || v.eq_ignore_ascii_case("none") {
+                None
+            } else {
+                Some(v.to_string())
+            };
             engine.update_config(|c| c.end_queue_script = opt.clone());
-            return (StatusCode::OK, json!({ "status": true, "config": { "misc": { "end_queue_script": opt.as_deref().unwrap_or("None") } } }));
+            return (
+                StatusCode::OK,
+                json!({ "status": true, "config": { "misc": { "end_queue_script": opt.as_deref().unwrap_or("None") } } }),
+            );
         }
         "script_timeout_secs" => {
             if let Ok(v) = value.trim().parse::<u64>() {
                 engine.update_config(|c| c.script_timeout_secs = v.max(1));
-                return (StatusCode::OK, json!({ "status": true, "config": { "misc": { "script_timeout_secs": v.max(1) } } }));
+                return (
+                    StatusCode::OK,
+                    json!({ "status": true, "config": { "misc": { "script_timeout_secs": v.max(1) } } }),
+                );
             }
         }
         "articles_per_request" => {
             if let Ok(v) = value.trim().parse::<usize>() {
                 engine.update_config(|c| c.articles_per_request = v.clamp(1, 64));
-                return (StatusCode::OK, json!({ "status": true, "config": { "misc": { "articles_per_request": v.clamp(1, 64) } } }));
+                return (
+                    StatusCode::OK,
+                    json!({ "status": true, "config": { "misc": { "articles_per_request": v.clamp(1, 64) } } }),
+                );
             }
         }
         "article_cache_limit_bytes" => {
             if let Ok(v) = value.trim().parse::<usize>() {
                 engine.update_config(|c| c.article_cache_limit_bytes = v.max(1024 * 1024));
-                return (StatusCode::OK, json!({ "status": true, "config": { "misc": { "article_cache_limit_bytes": v.max(1024 * 1024) } } }));
+                return (
+                    StatusCode::OK,
+                    json!({ "status": true, "config": { "misc": { "article_cache_limit_bytes": v.max(1024 * 1024) } } }),
+                );
             }
         }
         "max_inflight_articles" => {
             if let Ok(v) = value.trim().parse::<usize>() {
                 engine.update_config(|c| c.max_inflight_articles = v.clamp(1, 4096));
-                return (StatusCode::OK, json!({ "status": true, "restart_required": true, "config": { "misc": { "max_inflight_articles": v.clamp(1, 4096) } } }));
+                return (
+                    StatusCode::OK,
+                    json!({ "status": true, "restart_required": true, "config": { "misc": { "max_inflight_articles": v.clamp(1, 4096) } } }),
+                );
             }
         }
         "max_open_file_handles" => {
             if let Ok(v) = value.trim().parse::<usize>() {
                 engine.update_config(|c| c.max_open_file_handles = v.clamp(4, 1024));
-                return (StatusCode::OK, json!({ "status": true, "restart_required": true, "config": { "misc": { "max_open_file_handles": v.clamp(4, 1024) } } }));
+                return (
+                    StatusCode::OK,
+                    json!({ "status": true, "restart_required": true, "config": { "misc": { "max_open_file_handles": v.clamp(4, 1024) } } }),
+                );
             }
         }
         "rss_rate_secs" => {
             let v = value.trim();
-            let parsed = if v.is_empty() || v == "0" { None } else { v.parse::<u64>().ok() };
+            let parsed = if v.is_empty() || v == "0" {
+                None
+            } else {
+                v.parse::<u64>().ok()
+            };
             engine.update_config(|c| c.rss_rate_secs = parsed);
-            return (StatusCode::OK, json!({ "status": true, "config": { "misc": { "rss_rate_secs": parsed } } }));
+            return (
+                StatusCode::OK,
+                json!({ "status": true, "config": { "misc": { "rss_rate_secs": parsed } } }),
+            );
         }
         "schedule_poll_ms" => {
             if let Ok(v) = value.trim().parse::<u64>() {
                 engine.update_config(|c| c.schedule_poll_ms = v.max(50));
-                return (StatusCode::OK, json!({ "status": true, "config": { "misc": { "schedule_poll_ms": v.max(50) } } }));
+                return (
+                    StatusCode::OK,
+                    json!({ "status": true, "config": { "misc": { "schedule_poll_ms": v.max(50) } } }),
+                );
             }
         }
         "unrar_bin" | "sevenz_bin" | "par2_bin" => {
             let v = value.trim();
-            let opt = if v.is_empty() { None } else { Some(PathBuf::from(v)) };
+            let opt = if v.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(v))
+            };
             engine.update_config(|c| match keyword.as_str() {
                 "unrar_bin" => c.unrar_bin = opt.clone(),
                 "sevenz_bin" => c.sevenz_bin = opt.clone(),
                 _ => c.par2_bin = opt.clone(),
             });
-            return (StatusCode::OK, json!({ "status": true, "config": { "misc": { keyword: v } } }));
+            return (
+                StatusCode::OK,
+                json!({ "status": true, "config": { "misc": { keyword: v } } }),
+            );
         }
         _ => {
             return (
@@ -1386,13 +1576,11 @@ fn handle_set_config_server(
     let cfg_snap = engine.config_snapshot();
     let existing = cfg_snap.servers.iter().find(|s| s.name == server_name);
     let existed = existing.is_some();
-    let mut srv = existing
-        .cloned()
-        .unwrap_or_else(|| ServerConfig {
-            name: server_name.to_string(),
-            display_name: server_name.to_string(),
-            ..Default::default()
-        });
+    let mut srv = existing.cloned().unwrap_or_else(|| ServerConfig {
+        name: server_name.to_string(),
+        display_name: server_name.to_string(),
+        ..Default::default()
+    });
 
     if let Some(dn) = params
         .get("displayname")
@@ -1403,7 +1591,10 @@ fn handle_set_config_server(
     if let Some(h) = params.get("host").filter(|s| !s.trim().is_empty()) {
         srv.host = h.trim().to_string();
     }
-    if let Some(p) = params.get("port").and_then(|s| s.trim().parse::<u16>().ok()) {
+    if let Some(p) = params
+        .get("port")
+        .and_then(|s| s.trim().parse::<u16>().ok())
+    {
         srv.port = p;
     }
     if parse_bool_param(params.get("clear_username"), false) {
@@ -1548,7 +1739,10 @@ fn handle_set_config_category(
             ..Default::default()
         });
 
-    if let Some(order) = params.get("order").and_then(|s| s.trim().parse::<i32>().ok()) {
+    if let Some(order) = params
+        .get("order")
+        .and_then(|s| s.trim().parse::<i32>().ok())
+    {
         cat.order = order;
     }
     if let Some(pp) = params
@@ -1596,7 +1790,10 @@ fn handle_set_config_category(
     )
 }
 
-pub(super) fn handle_del_config(engine: &NzbEngine, params: &HashMap<String, String>) -> (StatusCode, Value) {
+pub(super) fn handle_del_config(
+    engine: &NzbEngine,
+    params: &HashMap<String, String>,
+) -> (StatusCode, Value) {
     let section = params
         .get("section")
         .map(|s| s.trim().to_ascii_lowercase())
@@ -1608,7 +1805,10 @@ pub(super) fn handle_del_config(engine: &NzbEngine, params: &HashMap<String, Str
         .map(|s| s.trim())
         .unwrap_or("");
     match section.as_str() {
-        "servers" => (StatusCode::OK, json!({ "status": engine.remove_server(keyword) })),
+        "servers" => (
+            StatusCode::OK,
+            json!({ "status": engine.remove_server(keyword) }),
+        ),
         "categories" => (
             StatusCode::OK,
             json!({ "status": engine.remove_category(keyword) }),
@@ -1635,7 +1835,10 @@ pub(super) fn list_scripts(cfg: &nzbrush_core::config::Config) -> Vec<String> {
     out
 }
 
-pub(super) fn handle_set_server(engine: &NzbEngine, params: &HashMap<String, String>) -> (StatusCode, Value) {
+pub(super) fn handle_set_server(
+    engine: &NzbEngine,
+    params: &HashMap<String, String>,
+) -> (StatusCode, Value) {
     let Some(raw_name) = params.get("name").filter(|s| !s.trim().is_empty()) else {
         return (
             StatusCode::BAD_REQUEST,
@@ -1662,7 +1865,10 @@ pub(super) fn handle_set_server(engine: &NzbEngine, params: &HashMap<String, Str
     if let Some(h) = params.get("host").filter(|s| !s.trim().is_empty()) {
         srv.host = h.trim().to_string();
     }
-    if let Some(p) = params.get("port").and_then(|s| s.trim().parse::<u16>().ok()) {
+    if let Some(p) = params
+        .get("port")
+        .and_then(|s| s.trim().parse::<u16>().ok())
+    {
         srv.port = p;
     }
     if let Some(c) = params
@@ -1782,7 +1988,10 @@ pub(super) fn handle_set_server(engine: &NzbEngine, params: &HashMap<String, Str
     )
 }
 
-pub(super) fn handle_del_server(engine: &NzbEngine, params: &HashMap<String, String>) -> (StatusCode, Value) {
+pub(super) fn handle_del_server(
+    engine: &NzbEngine,
+    params: &HashMap<String, String>,
+) -> (StatusCode, Value) {
     let name = params
         .get("name")
         .or_else(|| params.get("value"))
@@ -1814,7 +2023,10 @@ pub(super) fn handle_set_category(
             order: 10,
             ..Default::default()
         });
-    if let Some(ord) = params.get("order").and_then(|s| s.trim().parse::<i32>().ok()) {
+    if let Some(ord) = params
+        .get("order")
+        .and_then(|s| s.trim().parse::<i32>().ok())
+    {
         cat.order = ord;
     }
     if let Some(pp_raw) = params.get("pp") {

@@ -1,9 +1,9 @@
 use super::crypto::is_cancelled;
-use crate::error::{NzbError, Result};
 use super::lz::{
     decompress_rar20_stream, BitSource, CanonHuff as HuffTable, MsbBitReader as BitReader,
     Rar20Decoder, Rar29Decoder,
 };
+use crate::error::{NzbError, Result};
 use std::io::{Read, Write};
 use std::sync::atomic::AtomicBool;
 
@@ -210,7 +210,12 @@ fn apply_rar5_filter_with_scratch(
                 let filtered = (words & !mask)
                     .cmp_eq(tag)
                     .blend(((words - pos) & mask) | tag, words);
-                for (dst, value) in chunk.as_chunks_mut::<4>().0.iter_mut().zip(filtered.to_array()) {
+                for (dst, value) in chunk
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(filtered.to_array())
+                {
                     *dst = value.to_le_bytes();
                 }
                 address = address.wrapping_add(4) & 0x3fffffff;
@@ -330,14 +335,20 @@ impl Rar5StreamDecoder {
         self.dc = if use_large_dc { 80 } else { 64 };
         let retain = Self::retain_for(dict_size);
         // A solid continuation may still reference history kept for an earlier file.
-        self.dict_retain = if solid { self.dict_retain.max(retain) } else { retain };
+        self.dict_retain = if solid {
+            self.dict_retain.max(retain)
+        } else {
+            retain
+        };
         self.filters.clear();
         self.finished = false;
         if !solid {
             self.output_failed = false;
             self.window.clear();
             if let Some(sz) = unpacked_size {
-                let want = sz.min(self.dict_retain.saturating_mul(2)).min(8 * 1024 * 1024);
+                let want = sz
+                    .min(self.dict_retain.saturating_mul(2))
+                    .min(8 * 1024 * 1024);
                 if self.window.capacity() < want {
                     self.window.reserve(want - self.window.len());
                 }
@@ -563,7 +574,10 @@ impl Rar5StreamDecoder {
                     return Err(NzbError::Cancelled);
                 }
                 let mut batch_rem = 65536u32;
-                while batch_rem > 0 && br.bit_pos < block_end_bit && self.window.len() < target_win_len {
+                while batch_rem > 0
+                    && br.bit_pos < block_end_bit
+                    && self.window.len() < target_win_len
+                {
                     batch_rem -= 1;
                     let mut sym = self.main_tbl.decode(&mut br)? as usize;
                     if sym < 256 {
@@ -616,8 +630,8 @@ impl Rar5StreamDecoder {
                         } else {
                             1
                         };
-                        let cur_file_pos =
-                            self.window_discarded + self.window.len().saturating_sub(self.file_start);
+                        let cur_file_pos = self.window_discarded
+                            + self.window.len().saturating_sub(self.file_start);
                         self.filters.push(Rar5Filter {
                             block_start: cur_file_pos + rel_start,
                             block_length,
@@ -743,11 +757,8 @@ impl Rar5StreamDecoder {
             for f in self.filters.drain(..) {
                 if f.block_start >= emit_base && f.block_start < safe_limit {
                     let o_start = f.block_start - emit_base;
-                    let o_end = f
-                        .block_start
-                        .saturating_add(f.block_length)
-                        .min(safe_limit)
-                        - emit_base;
+                    let o_end =
+                        f.block_start.saturating_add(f.block_length).min(safe_limit) - emit_base;
                     apply_rar5_filter_with_scratch(
                         &mut self.filter_scratch[o_start..o_end],
                         &f,
@@ -1172,7 +1183,6 @@ pub fn decompress_rar4_stream(compressed: &[u8], unpacked_size: usize) -> Result
 // ============================================================================
 // RAR5 Parser & Writer (Rar!\x1a\x07\x01\x00)
 // ============================================================================
-
 
 /// Persistent decoder state shared across files in solid RAR4 / RAR5 archives.
 pub struct RarArchiveDecoderState {

@@ -6,11 +6,11 @@ pub mod rar_recovery;
 #[cfg(test)]
 mod tests;
 
-pub use rar::{create_rar4_volumes_real, create_rar5_volumes};
 pub use io_helpers::{
     detect_archive_format, resolve_password_candidates, safe_join_extract_path, ArchiveFormat,
     ExtractOptions, ExtractOutcome, ExtractReport, PasswordCandidate,
 };
+pub use rar::{create_rar4_volumes_real, create_rar5_volumes};
 pub use rar_extract::{
     create_rar4_volumes, discover_rar_volumes, is_first_rar_volume, parse_rar_volume_name,
     rar_volume_order, read_rar_stored_entries, sort_rar_volumes_within_sets, DirectUnpacker,
@@ -82,8 +82,9 @@ pub fn extract_archive_set_with_options(
 ) -> Result<ExtractOutcome> {
     check_cancelled(cancel)?;
     std::fs::create_dir_all(dest_dir)?;
-    let fmt = detect_archive_format(first_volume)
-        .ok_or_else(|| NzbError::Archive(format!("Unrecognized archive: {}", first_volume.display())))?;
+    let fmt = detect_archive_format(first_volume).ok_or_else(|| {
+        NzbError::Archive(format!("Unrecognized archive: {}", first_volume.display()))
+    })?;
 
     match fmt {
         ArchiveFormat::Tar => extract_tar(

@@ -41,11 +41,21 @@ fn test_three_part_fixture_exact_hashes() {
 #[test]
 fn test_corrupt_pcrc32_rejected() {
     let data = b"hello world yEnc test";
-    let mut enc = encode_yenc(data, "a.bin", 128, Some((1, 1, 1, data.len() as u64, data.len() as u64, None)));
+    let mut enc = encode_yenc(
+        data,
+        "a.bin",
+        128,
+        Some((1, 1, 1, data.len() as u64, data.len() as u64, None)),
+    );
     let s = String::from_utf8_lossy(&enc).replace("pcrc32=", "pcrc32=deadbeef ");
     enc = s.into_bytes();
     // Actually corrupt the hex value cleanly:
-    let enc2 = encode_yenc(data, "a.bin", 128, Some((1, 1, 1, data.len() as u64, data.len() as u64, None)));
+    let enc2 = encode_yenc(
+        data,
+        "a.bin",
+        128,
+        Some((1, 1, 1, data.len() as u64, data.len() as u64, None)),
+    );
     let pos = find_subslice(&enc2, b"pcrc32=").unwrap() + 7;
     let mut bad = enc2.clone();
     bad[pos] = if bad[pos] == b'0' { b'1' } else { b'0' };
@@ -160,7 +170,10 @@ fn test_fast_neon_and_swar_match_scalar_edge_cases() {
         match ref_res {
             Ok((exp_data, exp_end)) => {
                 let exp_crc = crc32fast::hash(&exp_data);
-                assert_eq!(swar_res.unwrap(), (exp_data.clone(), exp_end.clone(), exp_crc));
+                assert_eq!(
+                    swar_res.unwrap(),
+                    (exp_data.clone(), exp_end.clone(), exp_crc)
+                );
                 assert_eq!(fast_res.unwrap(), (exp_data, exp_end, exp_crc));
             }
             Err(_) => {
@@ -189,7 +202,11 @@ fn every_simd_level_matches_reference_decoder() {
             .map(|_| {
                 let r = rnd();
                 // Bias towards bytes that encode to '=', CR, LF, NUL, TAB, '.'.
-                if r & 3 == 0 { [214u8, 227, 224, 0xD6, 0xDF, 4][(r >> 8) as usize % 6] } else { (r >> 16) as u8 }
+                if r & 3 == 0 {
+                    [214u8, 227, 224, 0xD6, 0xDF, 4][(r >> 8) as usize % 6]
+                } else {
+                    (r >> 16) as u8
+                }
             })
             .collect();
         let enc = encode_yenc(&payload, "x.bin", line_len, None);
@@ -199,7 +216,16 @@ fn every_simd_level_matches_reference_decoder() {
     }
     // Hand-made bodies: a token (escape pair, bare CR, LF, CRLF, '==') placed at every
     // offset 0..130 inside clean filler, with and without a trailer.
-    let tokens: &[&[u8]] = &[b"=J", b"==J", b"\r", b"\n", b"\r\n", b"=\r\n", b"\n=yend size=1\n", b"=\r=J"];
+    let tokens: &[&[u8]] = &[
+        b"=J",
+        b"==J",
+        b"\r",
+        b"\n",
+        b"\r\n",
+        b"=\r\n",
+        b"\n=yend size=1\n",
+        b"=\r=J",
+    ];
     for tok in tokens {
         for off in 0..130usize {
             let mut b: Vec<u8> = (0..off).map(|k| b'a' + (k % 26) as u8).collect();
@@ -213,13 +239,18 @@ fn every_simd_level_matches_reference_decoder() {
     }
     for caps in crate::simd::all_supported() {
         for body in &bodies {
-            let want = reference_decode_body_scalar(body)
-                .map(|(d, e)| (crc32fast::hash(&d), d, e));
+            let want = reference_decode_body_scalar(body).map(|(d, e)| (crc32fast::hash(&d), d, e));
             let mut out = Vec::new();
             let got = crate::simd::with_caps(caps, || decode_yenc_body_fast(body, &mut out))
                 .map(|(e, crc)| (crc, out.clone(), e.map(<[u8]>::to_vec)));
             match (&want, &got) {
-                (Ok(w), Ok(g)) => assert_eq!(g, w, "{} body={:?}", caps.describe(), String::from_utf8_lossy(body)),
+                (Ok(w), Ok(g)) => assert_eq!(
+                    g,
+                    w,
+                    "{} body={:?}",
+                    caps.describe(),
+                    String::from_utf8_lossy(body)
+                ),
                 (Err(_), Err(_)) => {}
                 _ => panic!(
                     "{}: ok/err mismatch want={:?} got={:?} body={:?}",
@@ -296,7 +327,10 @@ fn test_multipart_ypart_exceeds_ybegin_size_retains_hint_and_checks_bounds() {
     assert_eq!(frame.data, payload);
     assert_eq!(frame.actual_crc32, crc32fast::hash(&payload));
     assert!(
-        frame.warnings.iter().any(|w| w.contains("exceeds =ybegin size hint")),
+        frame
+            .warnings
+            .iter()
+            .any(|w| w.contains("exceeds =ybegin size hint")),
         "expected size-hint mismatch warning, got {:?}",
         frame.warnings
     );
@@ -314,9 +348,7 @@ fn test_multipart_ypart_exceeds_ybegin_size_retains_hint_and_checks_bounds() {
         b"=ybegin part=1 total=2 line=128 size=100 name=badlen.bin\r\n=ypart begin=1 end=10\r\n"
             .to_vec();
     encode_yenc_body(b"ABCD", 128, &mut mismatch_raw);
-    mismatch_raw.extend_from_slice(
-        format!("=yend size=4 part=1 pcrc32={crc4:08x}\r\n").as_bytes(),
-    );
+    mismatch_raw.extend_from_slice(format!("=yend size=4 part=1 pcrc32={crc4:08x}\r\n").as_bytes());
     let err = decode_yenc(&mismatch_raw).unwrap_err();
     assert!(err.to_string().contains("=ypart range length"), "got {err}");
 
@@ -326,7 +358,9 @@ fn test_multipart_ypart_exceeds_ybegin_size_retains_hint_and_checks_bounds() {
     single_bad.extend_from_slice(format!("=yend size=4 crc32={crc4:08x}\r\n").as_bytes());
     let err_single = decode_yenc(&single_bad).unwrap_err();
     assert!(
-        err_single.to_string().contains("Single-part yEnc decoded length"),
+        err_single
+            .to_string()
+            .contains("Single-part yEnc decoded length"),
         "got {err_single}"
     );
 }
@@ -337,16 +371,27 @@ fn test_stream_decoder_matches_oneshot_across_chunk_sizes_and_edge_cases() {
     for i in 0..4096usize {
         payload.push(((i * 31 + (i >> 3)) & 0xFF) as u8);
     }
-    let multipart = encode_yenc(&payload, "stream test.bin", 128, Some((2, 5, 4097, 8192, 20480, None)));
+    let multipart = encode_yenc(
+        &payload,
+        "stream test.bin",
+        128,
+        Some((2, 5, 4097, 8192, 20480, None)),
+    );
     let single = encode_yenc(&payload, "single.bin", 64, None);
     let empty = encode_yenc(&[], "empty.bin", 128, None);
     // Synthetic tricky body with `=y` at line start, `==` at line start, escaped CR (`=\rX`), bare CR, and bare LF.
-    let mut tricky = b"preamble line\r\n=ybegin line=128 size=12 name=tricky.bin\r\n=yX\n==Z\r\n=\rQ\rW\n".to_vec();
+    let mut tricky =
+        b"preamble line\r\n=ybegin line=128 size=12 name=tricky.bin\r\n=yX\n==Z\r\n=\rQ\rW\n"
+            .to_vec();
     let tricky_decoded = vec![
-        b'y'.wrapping_sub(106), b'X'.wrapping_sub(42),
-        b'='.wrapping_sub(106), b'Z'.wrapping_sub(42),
-        b'\r'.wrapping_sub(106), b'Q'.wrapping_sub(42),
-        b'\r'.wrapping_sub(42), b'W'.wrapping_sub(42),
+        b'y'.wrapping_sub(106),
+        b'X'.wrapping_sub(42),
+        b'='.wrapping_sub(106),
+        b'Z'.wrapping_sub(42),
+        b'\r'.wrapping_sub(106),
+        b'Q'.wrapping_sub(42),
+        b'\r'.wrapping_sub(42),
+        b'W'.wrapping_sub(42),
     ];
     // Pad to 12 bytes
     tricky.extend_from_slice(b"ABCD\n");
@@ -357,7 +402,23 @@ fn test_stream_decoder_matches_oneshot_across_chunk_sizes_and_edge_cases() {
 
     for sample in [&multipart, &single, &empty, &tricky] {
         let want = decode_yenc(sample).unwrap();
-        for step in [1, 2, 3, 5, 7, 13, 16, 17, 31, 32, 63, 64, 127, 4096, sample.len().max(1)] {
+        for step in [
+            1,
+            2,
+            3,
+            5,
+            7,
+            13,
+            16,
+            17,
+            31,
+            32,
+            63,
+            64,
+            127,
+            4096,
+            sample.len().max(1),
+        ] {
             let mut dec = YencStreamDecoder::new(want.expected_len as usize);
             for chunk in sample.chunks(step) {
                 dec.feed(chunk);
@@ -369,8 +430,14 @@ fn test_stream_decoder_matches_oneshot_across_chunk_sizes_and_edge_cases() {
             assert_eq!(got.offset, want.offset, "step={step}");
             assert_eq!(got.expected_len, want.expected_len, "step={step}");
             assert_eq!(got.part, want.part, "step={step}");
-            assert_eq!(got.declared_part_crc32, want.declared_part_crc32, "step={step}");
-            assert_eq!(got.declared_file_crc32, want.declared_file_crc32, "step={step}");
+            assert_eq!(
+                got.declared_part_crc32, want.declared_part_crc32,
+                "step={step}"
+            );
+            assert_eq!(
+                got.declared_file_crc32, want.declared_file_crc32,
+                "step={step}"
+            );
         }
     }
 
@@ -391,7 +458,10 @@ fn test_stream_decoder_matches_oneshot_across_chunk_sizes_and_edge_cases() {
             for chunk in bad.chunks(step) {
                 dec.feed(chunk);
             }
-            assert!(dec.finish().is_err(), "expected err for {bad:?} step={step}");
+            assert!(
+                dec.finish().is_err(),
+                "expected err for {bad:?} step={step}"
+            );
         }
     }
 }
@@ -401,13 +471,17 @@ fn test_overlong_yenc_control_lines_rejected_without_dropping_crc() {
     let payload = b"hello world payload";
     let pad = " ".repeat(MAX_YENC_CONTROL_LINE);
     // Overlong `=yend ` with a bogus CRC pushed past 64 KiB must NEVER be silently accepted.
-    let mut bad_yend = format!("=ybegin line=128 size={} name=test.bin\r\n", payload.len()).into_bytes();
+    let mut bad_yend =
+        format!("=ybegin line=128 size={} name=test.bin\r\n", payload.len()).into_bytes();
     encode_yenc_body(payload, 128, &mut bad_yend);
     bad_yend.extend_from_slice(
         format!("=yend size={}{pad} crc32=ffffffff\r\n", payload.len()).as_bytes(),
     );
     let err = decode_yenc(&bad_yend).unwrap_err();
-    assert!(err.to_string().contains("exceeds maximum line length"), "got {err}");
+    assert!(
+        err.to_string().contains("exceeds maximum line length"),
+        "got {err}"
+    );
     for step in [1, 1024, 16384, bad_yend.len()] {
         let mut dec = YencStreamDecoder::new(payload.len());
         for chunk in bad_yend.chunks(step) {
@@ -427,7 +501,10 @@ fn test_overlong_yenc_control_lines_rejected_without_dropping_crc() {
         "=ybegin line=128 size=4 name={pad}x.bin\r\nabcd\r\n=yend size=4 crc32={crc4:08x}\r\n"
     );
     let err = decode_yenc(bad_ybegin.as_bytes()).unwrap_err();
-    assert!(err.to_string().contains("exceeds maximum line length"), "got {err}");
+    assert!(
+        err.to_string().contains("exceeds maximum line length"),
+        "got {err}"
+    );
     for step in [3, 4096, bad_ybegin.len()] {
         let mut dec = YencStreamDecoder::new(4);
         for chunk in bad_ybegin.as_bytes().chunks(step) {
@@ -444,7 +521,10 @@ fn test_overlong_yenc_control_lines_rejected_without_dropping_crc() {
         "=ybegin part=1 total=2 line=128 size=8 name=p.bin\r\n=ypart begin=1{pad} end=4\r\nabcd\r\n=yend size=4 part=1 pcrc32={crc4:08x}\r\n"
     );
     let err = decode_yenc(bad_ypart.as_bytes()).unwrap_err();
-    assert!(err.to_string().contains("exceeds maximum line length"), "got {err}");
+    assert!(
+        err.to_string().contains("exceeds maximum line length"),
+        "got {err}"
+    );
     for step in [5, 4096, bad_ypart.len()] {
         let mut dec = YencStreamDecoder::new(4);
         for chunk in bad_ypart.as_bytes().chunks(step) {
@@ -477,7 +557,8 @@ fn test_overlong_yenc_control_lines_rejected_without_dropping_crc() {
     let prefix = format!("=yend size={} ", payload.len());
     let suffix = format!("crc32={exact_crc:08x}");
     let exact_pad = " ".repeat(MAX_YENC_CONTROL_LINE - prefix.len() - suffix.len());
-    let mut exact_yend = format!("=ybegin line=128 size={} name=exact.bin\r\n", payload.len()).into_bytes();
+    let mut exact_yend =
+        format!("=ybegin line=128 size={} name=exact.bin\r\n", payload.len()).into_bytes();
     encode_yenc_body(payload, 128, &mut exact_yend);
     exact_yend.extend_from_slice(format!("{prefix}{exact_pad}{suffix}\r\n").as_bytes());
     let want_exact = decode_yenc(&exact_yend).unwrap();
@@ -521,9 +602,14 @@ fn test_midline_yend_at_32k_swar_chunk_boundary_succeeds_all_simd_levels() {
     }
     let crc = crc32fast::hash(&decoded);
 
-    let mut article = format!("=ybegin line=128 size={} name=midline.bin\r\n", decoded.len()).into_bytes();
+    let mut article = format!(
+        "=ybegin line=128 size={} name=midline.bin\r\n",
+        decoded.len()
+    )
+    .into_bytes();
     article.extend_from_slice(&body);
-    article.extend_from_slice(format!("=yend size={} crc32={crc:08x}\r\n", decoded.len()).as_bytes());
+    article
+        .extend_from_slice(format!("=yend size={} crc32={crc:08x}\r\n", decoded.len()).as_bytes());
 
     for caps in crate::simd::all_supported() {
         crate::simd::with_caps(caps, || {

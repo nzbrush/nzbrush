@@ -665,7 +665,8 @@ impl ProviderPool {
                             None
                         };
                         if !send_group || req_group.is_some() {
-                            if let Some(mut next_q) = try_pop_dynamic_work(&shared, p_idx, req_group)
+                            if let Some(mut next_q) =
+                                try_pop_dynamic_work(&shared, p_idx, req_group)
                             {
                                 if is_dynamic_stop_sending(&control, &internal_stop) {
                                     let mut st = shared.lock();
@@ -1008,8 +1009,7 @@ impl ProviderPool {
                     st.queue.push_front(item);
                 }
                 if let Some(mut h) = head {
-                    h.attempts_by_provider[p_idx] =
-                        h.attempts_by_provider[p_idx].saturating_sub(1);
+                    h.attempts_by_provider[p_idx] = h.attempts_by_provider[p_idx].saturating_sub(1);
                     st.queue.push_front(h);
                 }
                 work_notify.notify_waiters();
@@ -1036,17 +1036,18 @@ impl ProviderPool {
                         st.provider_warnings.push(warn_msg);
                     }
                     st.alive_providers[p_idx] = false;
-                    let mut route_skip = |st: &mut DynamicGroupState, mut item: DynamicQueuedItem| {
-                        item.done_providers[p_idx] = true;
-                        route_dynamic_after_provider_done(
-                            st,
-                            item,
-                            downstream_groups,
-                            control,
-                            internal_stop,
-                            terminal_errors,
-                        );
-                    };
+                    let mut route_skip =
+                        |st: &mut DynamicGroupState, mut item: DynamicQueuedItem| {
+                            item.done_providers[p_idx] = true;
+                            route_dynamic_after_provider_done(
+                                st,
+                                item,
+                                downstream_groups,
+                                control,
+                                internal_stop,
+                                terminal_errors,
+                            );
+                        };
                     if let Some(h) = head {
                         route_skip(&mut st, h);
                     }
@@ -1307,7 +1308,13 @@ impl ProviderPool {
                 if h.attempts_by_provider[p_idx] >= max_tries {
                     h.done_providers[p_idx] = true;
                     h.last_error = Some((srv_name.to_string(), err.clone()));
-                    self.record_provider_error(provider, &err, is_optional, g_idx, &mut st.quota_alerts);
+                    self.record_provider_error(
+                        provider,
+                        &err,
+                        is_optional,
+                        g_idx,
+                        &mut st.quota_alerts,
+                    );
                     if is_required {
                         st.required_failure = Some(RequiredServerFailure {
                             server_name: srv_name.to_string(),

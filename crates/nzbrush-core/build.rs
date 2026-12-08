@@ -9,7 +9,10 @@ fn main() {
     // falling back to software AES for ZIP/7z.
     let aarch64 = var("CARGO_CFG_TARGET_ARCH") == "aarch64";
     let os = var("CARGO_CFG_TARGET_OS");
-    if aarch64 && (os == "macos" || os == "linux") && std::env::var_os("CARGO_CFG_AES_ARMV8").is_none() {
+    if aarch64
+        && (os == "macos" || os == "linux")
+        && std::env::var_os("CARGO_CFG_AES_ARMV8").is_none()
+    {
         println!(
             "cargo:warning=aes_armv8 cfg missing: ZIP/7z AES falls back to the software backend on aarch64. \
              Add `--cfg aes_armv8` to RUSTFLAGS (it overrides .cargo/config.toml)."

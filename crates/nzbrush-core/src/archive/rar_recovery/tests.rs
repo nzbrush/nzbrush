@@ -1,22 +1,30 @@
+use super::super::rar::{create_rar4_volumes_real, create_rar5_volumes, parse_any_rar_volume};
+use super::super::rar::{RAR4_SIGNATURE, RAR5_SIGNATURE};
 use super::galois::*;
 use super::records::*;
 use super::rev::*;
 use crate::error::NzbError;
-use super::super::rar::{RAR4_SIGNATURE, RAR5_SIGNATURE};
 use std::fs::{self, File};
 use std::sync::atomic::AtomicBool;
-use super::super::rar::{create_rar4_volumes_real, create_rar5_volumes, parse_any_rar_volume};
 use tempfile::TempDir;
 
 #[test]
 fn rows_mul_acc_threaded_column_split_matches_naive() {
     let len = 262_142usize; // even, not a multiple of the column block
     let srcs_owned: Vec<Vec<u8>> = (0..5u32)
-        .map(|k| (0..len as u32).map(|i| (i.wrapping_mul(2_654_435_761) >> (k + 5)) as u8).collect())
+        .map(|k| {
+            (0..len as u32)
+                .map(|i| (i.wrapping_mul(2_654_435_761) >> (k + 5)) as u8)
+                .collect()
+        })
         .collect();
     let srcs: Vec<&[u8]> = srcs_owned.iter().map(|v| v.as_slice()).collect();
     let init: Vec<Vec<u8>> = (0..4u32)
-        .map(|r| (0..len as u32 + 10).map(|i| (i ^ r.wrapping_mul(77)) as u8).collect())
+        .map(|r| {
+            (0..len as u32 + 10)
+                .map(|i| (i ^ r.wrapping_mul(77)) as u8)
+                .collect()
+        })
         .collect();
     let c8 = |i: usize, k: usize| (3 + 17 * i + 29 * k) as u8;
     let c16 = |i: usize, k: usize| (0x1001 + 4099 * i + 257 * k) as u16;
@@ -46,13 +54,22 @@ fn rows_mul_acc_threaded_column_split_matches_naive() {
 #[test]
 fn gf65536_mul_acc_matches_log_exp_product_at_every_simd_level() {
     let gf = gf65536();
-    let src: Vec<u8> = (0..4102u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
-    let base: Vec<u8> = (0..4102u32).map(|i| (i.wrapping_mul(40_503) >> 3) as u8).collect();
+    let src: Vec<u8> = (0..4102u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect();
+    let base: Vec<u8> = (0..4102u32)
+        .map(|i| (i.wrapping_mul(40_503) >> 3) as u8)
+        .collect();
     for caps in crate::simd::all_supported() {
         for &coeff in &[0u16, 1, 2, 0x100B, 0x8000, 0xFFFF, 0x1234] {
             for &len in &[0usize, 2, 30, 32, 34, 510, 4102] {
                 let mut want = base[..len].to_vec();
-                for (w, s) in want.as_chunks_mut::<2>().0.iter_mut().zip(src.as_chunks::<2>().0) {
+                for (w, s) in want
+                    .as_chunks_mut::<2>()
+                    .0
+                    .iter_mut()
+                    .zip(src.as_chunks::<2>().0)
+                {
                     let d = u16::from_le_bytes(*w) ^ gf.mul(coeff, u16::from_le_bytes(*s));
                     *w = d.to_le_bytes();
                 }
@@ -373,7 +390,11 @@ fn test_rar5_recovery_record_gf256_repairs_multiple_damaged_sectors() {
         let _hflags = read_vint(&intact_with_rr, &mut pos).unwrap();
         let arch_flags = read_vint(&intact_with_rr, &mut pos).unwrap();
         assert_eq!(htype, RAR5_HEAD_MAIN);
-        assert_ne!(arch_flags & RAR5_MHFL_PROTECT, 0, "MHFL_PROTECT must be set");
+        assert_ne!(
+            arch_flags & RAR5_MHFL_PROTECT,
+            0,
+            "MHFL_PROTECT must be set"
+        );
     }
     assert_eq!(repair_rar5_recovery_record(&archive_path, None).unwrap(), 0);
 
@@ -417,7 +438,10 @@ fn test_rar5_recovery_record_gf256_repairs_multiple_damaged_sectors() {
     let repaired_mixed = repair_rar5_recovery_record(&archive_path, None).unwrap();
     assert_eq!(repaired_mixed, 3);
     let after = fs::read(&archive_path).unwrap();
-    assert_eq!(&after[..protected_bytes], &intact_with_rr[..protected_bytes]);
+    assert_eq!(
+        &after[..protected_bytes],
+        &intact_with_rr[..protected_bytes]
+    );
 
     // Unrepairable (5 damaged data sectors > 4 capacity): must leave file untouched.
     let mut too_many = intact_with_rr.clone();
@@ -452,9 +476,7 @@ fn test_rar4_rev_volumes_gf256_wire_format_and_reconstruction() {
     let payload: Vec<u8> = (0..1_323_457usize)
         .map(|i| ((i.wrapping_mul(37) ^ (i >> 5)) & 0xFF) as u8)
         .collect();
-    let vol_names: Vec<String> = (1..=5)
-        .map(|i| format!("release.part{i:02}.rar"))
-        .collect();
+    let vol_names: Vec<String> = (1..=5).map(|i| format!("release.part{i:02}.rar")).collect();
     let vols = create_rar4_volumes_real(
         &[("movie.bin", payload.as_slice())],
         tmp.path(),
@@ -483,7 +505,11 @@ fn test_rar4_rev_volumes_gf256_wire_format_and_reconstruction() {
     let rev0_bytes = fs::read(&revs[0]).unwrap();
     let rev1_bytes = fs::read(&revs[1]).unwrap();
     for (idx, rb) in [&rev0_bytes, &rev1_bytes].into_iter().enumerate() {
-        assert_eq!(rb.len(), max_vol_size, "RAR4 .rev length must equal max vol size");
+        assert_eq!(
+            rb.len(),
+            max_vol_size,
+            "RAR4 .rev length must equal max vol size"
+        );
         let flen = rb.len();
         assert_eq!(rb[flen - 7], 4, "data_count - 1");
         assert_eq!(rb[flen - 6], 1, "rec_count - 1");
@@ -494,7 +520,14 @@ fn test_rar4_rev_volumes_gf256_wire_format_and_reconstruction() {
 
     // Verify GF(2^8) BCH syndromes == 0 at sample offsets across the RS-coded range `0..max_vol_size - 7`
     let gf = gf256();
-    for &off in &[0usize, 7, 100, 12345, orig_bytes[4].len() - 18, max_vol_size - 8] {
+    for &off in &[
+        0usize,
+        7,
+        100,
+        12345,
+        orig_bytes[4].len() - 18,
+        max_vol_size - 8,
+    ] {
         let mut cw = Vec::with_capacity(7);
         for vb in &orig_bytes {
             cw.push(vb.get(off).copied().unwrap_or(0));
@@ -742,9 +775,12 @@ fn test_rar_recovery_respects_cancellation_and_gf65536_inversion_cancel() {
     let err3 = repair_rar_rev_volumes(tmp.path(), &[], Some(&cancel)).unwrap_err();
     assert!(matches!(err3, NzbError::Cancelled));
 
-    let err4 =
-        attempt_rar_recovery(tmp.path(), std::slice::from_ref(&archive_path), Some(&cancel))
-            .unwrap_err();
+    let err4 = attempt_rar_recovery(
+        tmp.path(),
+        std::slice::from_ref(&archive_path),
+        Some(&cancel),
+    )
+    .unwrap_err();
     assert!(matches!(err4, NzbError::Cancelled));
 
     // Direct cancellation test during GF(2^16) Cauchy matrix inversion
@@ -764,7 +800,9 @@ fn test_rar_recovery_respects_cancellation_and_gf65536_inversion_cancel() {
 #[test]
 fn test_rar4_legacy_30_rev_filename_reconstructs_missing_volume() {
     let tmp = TempDir::new().unwrap();
-    let payload: Vec<u8> = (0..18_000usize).map(|i| (i.wrapping_mul(23)) as u8).collect();
+    let payload: Vec<u8> = (0..18_000usize)
+        .map(|i| (i.wrapping_mul(23)) as u8)
+        .collect();
     let vol_names = vec![
         "oldset.rar".to_string(),
         "oldset.r00".to_string(),

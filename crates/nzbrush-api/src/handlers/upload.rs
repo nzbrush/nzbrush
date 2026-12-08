@@ -39,7 +39,6 @@ pub const UPLOAD_PERMIT_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 #[cfg(target_os = "macos")]
 const MALLOC_RELIEF_THRESHOLD_BYTES: usize = 16 * 1024 * 1024;
 
-
 #[cfg(target_os = "macos")]
 fn release_os_memory_if_large(peak_bytes: usize) {
     if peak_bytes >= MALLOC_RELIEF_THRESHOLD_BYTES {
@@ -100,7 +99,12 @@ impl StreamedUpload {
         Self::Mem(Vec::new())
     }
 
-    pub(super) fn append(&mut self, chunk: &[u8], max_bytes: usize, tmp_dir: &Path) -> Result<(), String> {
+    pub(super) fn append(
+        &mut self,
+        chunk: &[u8],
+        max_bytes: usize,
+        tmp_dir: &Path,
+    ) -> Result<(), String> {
         use std::io::Write;
         match self {
             Self::Mem(buf) => {
@@ -294,7 +298,8 @@ impl UploadRateTracker {
                 }
             }
             if self.window_bytes < self.min_bytes {
-                let rate_remaining = (self.window_start + self.window).checked_duration_since(now)?;
+                let rate_remaining =
+                    (self.window_start + self.window).checked_duration_since(now)?;
                 if rate_remaining.is_zero() {
                     return None;
                 }
@@ -304,7 +309,6 @@ impl UploadRateTracker {
         Some(wait)
     }
 }
-
 
 pub(super) fn multipart_error_response(
     engine: &NzbEngine,
@@ -317,10 +321,7 @@ pub(super) fn multipart_error_response(
     if authenticated {
         let _ = engine.record_warning("WARNING", &msg);
     }
-    let output_fmt = params
-        .get("output")
-        .map(|s| s.as_str())
-        .unwrap_or("json");
+    let output_fmt = params.get("output").map(|s| s.as_str()).unwrap_or("json");
     format_api_response(
         StatusCode::OK,
         output_fmt,
@@ -333,10 +334,7 @@ pub(super) fn multipart_error_response(
 }
 
 pub(super) fn upload_timeout_response(params: &HashMap<String, String>) -> Response {
-    let output_fmt = params
-        .get("output")
-        .map(|s| s.as_str())
-        .unwrap_or("json");
+    let output_fmt = params.get("output").map(|s| s.as_str()).unwrap_or("json");
     format_api_response(
         StatusCode::REQUEST_TIMEOUT,
         output_fmt,
@@ -348,10 +346,7 @@ pub(super) fn upload_timeout_response(params: &HashMap<String, String>) -> Respo
 }
 
 pub(super) fn too_many_uploads_response(params: &HashMap<String, String>) -> Response {
-    let output_fmt = params
-        .get("output")
-        .map(|s| s.as_str())
-        .unwrap_or("json");
+    let output_fmt = params.get("output").map(|s| s.as_str()).unwrap_or("json");
     format_api_response(
         StatusCode::SERVICE_UNAVAILABLE,
         output_fmt,
@@ -361,7 +356,6 @@ pub(super) fn too_many_uploads_response(params: &HashMap<String, String>) -> Res
         }),
     )
 }
-
 
 fn parse_add_opts(params: &HashMap<String, String>, kind: &str, origin: &str) -> AddJobOptions {
     AddJobOptions {

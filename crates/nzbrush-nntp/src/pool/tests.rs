@@ -7,10 +7,20 @@ use tokio::sync::mpsc;
 #[derive(Clone)]
 enum MockAction {
     Ok,
-    StatusOnce { code: u16, msg: String, remaining: Arc<AtomicUsize> },
-    StatusAlways { code: u16, msg: String },
+    StatusOnce {
+        code: u16,
+        msg: String,
+        remaining: Arc<AtomicUsize>,
+    },
+    StatusAlways {
+        code: u16,
+        msg: String,
+    },
     HoldForever,
-    HoldUntil { arrived: Arc<Notify>, release: Arc<Notify> },
+    HoldUntil {
+        arrived: Arc<Notify>,
+        release: Arc<Notify>,
+    },
 }
 
 struct MockServerState {
@@ -52,7 +62,11 @@ async fn spawn_mock_nntp(state: Arc<MockServerState>) -> (u16, tokio::task::Join
             let st = Arc::clone(&state);
             tokio::spawn(async move {
                 let (read_half, mut write_half) = socket.into_split();
-                if write_half.write_all(b"200 Mock NNTP Ready\r\n").await.is_err() {
+                if write_half
+                    .write_all(b"200 Mock NNTP Ready\r\n")
+                    .await
+                    .is_err()
+                {
                     return;
                 }
                 let _ = write_half.flush().await;
@@ -75,8 +89,7 @@ async fn spawn_mock_nntp(state: Arc<MockServerState>) -> (u16, tokio::task::Join
                             Ok(_) => {
                                 let trimmed = line.trim_end_matches(['\r', '\n']).to_string();
                                 if trimmed.starts_with("BODY ") {
-                                    let prior =
-                                        reader_in_flight.fetch_add(1, Ordering::SeqCst);
+                                    let prior = reader_in_flight.fetch_add(1, Ordering::SeqCst);
                                     reader_state.in_flight_on_arrival.lock().push(prior);
                                 }
                                 if cmd_tx.send(trimmed).is_err() {
@@ -96,26 +109,19 @@ async fn spawn_mock_nntp(state: Arc<MockServerState>) -> (u16, tokio::task::Join
                         let _ = write_half.write_all(b"381 Password required\r\n").await;
                         let _ = write_half.flush().await;
                     } else if cmd.starts_with("AUTHINFO PASS ") {
-                        let custom_err = st.auth_502_custom.as_ref().and_then(|(msg, rem)| {
-                            loop {
-                                let cur = rem.load(Ordering::SeqCst);
-                                if cur == 0 {
-                                    return None;
-                                }
-                                if cur == usize::MAX {
-                                    return Some(msg.clone());
-                                }
-                                if rem
-                                    .compare_exchange(
-                                        cur,
-                                        cur - 1,
-                                        Ordering::SeqCst,
-                                        Ordering::SeqCst,
-                                    )
-                                    .is_ok()
-                                {
-                                    return Some(msg.clone());
-                                }
+                        let custom_err = st.auth_502_custom.as_ref().and_then(|(msg, rem)| loop {
+                            let cur = rem.load(Ordering::SeqCst);
+                            if cur == 0 {
+                                return None;
+                            }
+                            if cur == usize::MAX {
+                                return Some(msg.clone());
+                            }
+                            if rem
+                                .compare_exchange(cur, cur - 1, Ordering::SeqCst, Ordering::SeqCst)
+                                .is_ok()
+                            {
+                                return Some(msg.clone());
                             }
                         });
                         if let Some(msg) = custom_err {
@@ -124,9 +130,7 @@ async fn spawn_mock_nntp(state: Arc<MockServerState>) -> (u16, tokio::task::Join
                             let _ = write_half.flush().await;
                             break;
                         } else if st.auth_fail_502 {
-                            let _ = write_half
-                                .write_all(b"502 Authentication failed\r\n")
-                                .await;
+                            let _ = write_half.write_all(b"502 Authentication failed\r\n").await;
                             let _ = write_half.flush().await;
                             break;
                         } else {
@@ -141,11 +145,7 @@ async fn spawn_mock_nntp(state: Arc<MockServerState>) -> (u16, tokio::task::Join
                             tokio::time::sleep(st.proc_delay).await;
                         }
 
-                        let action = st
-                            .actions
-                            .get(&mid)
-                            .cloned()
-                            .unwrap_or(MockAction::Ok);
+                        let action = st.actions.get(&mid).cloned().unwrap_or(MockAction::Ok);
                         match action {
                             MockAction::HoldForever => {
                                 // Hold without responding until peer closes socket
@@ -163,9 +163,7 @@ async fn spawn_mock_nntp(state: Arc<MockServerState>) -> (u16, tokio::task::Join
                                     }
                                     let _ = write_half.flush().await;
                                 } else {
-                                    let _ = write_half
-                                        .write_all(b"430 No such article\r\n")
-                                        .await;
+                                    let _ = write_half.write_all(b"430 No such article\r\n").await;
                                     let _ = write_half.flush().await;
                                 }
                             }
@@ -206,9 +204,7 @@ async fn spawn_mock_nntp(state: Arc<MockServerState>) -> (u16, tokio::task::Join
                                     }
                                     let _ = write_half.flush().await;
                                 } else {
-                                    let _ = write_half
-                                        .write_all(b"430 No such article\r\n")
-                                        .await;
+                                    let _ = write_half.write_all(b"430 No such article\r\n").await;
                                     let _ = write_half.flush().await;
                                 }
                             }
@@ -249,7 +245,13 @@ async fn spawn_mock_nntp(state: Arc<MockServerState>) -> (u16, tokio::task::Join
     (port, handle)
 }
 
-fn make_server_cfg(name: &str, port: u16, priority: u8, connections: usize, depth: usize) -> ServerConfig {
+fn make_server_cfg(
+    name: &str,
+    port: u16,
+    priority: u8,
+    connections: usize,
+    depth: usize,
+) -> ServerConfig {
     ServerConfig {
         name: name.to_string(),
         host: "127.0.0.1".to_string(),
@@ -270,15 +272,17 @@ async fn test_503_mid_pipeline_reconnects_and_retries_batch_and_stream() {
     let mut ids = Vec::new();
     for i in 0..12 {
         let mid = format!("<art{i}@test>");
-        let body = format!("=ybegin line=128 size=16 name=f.bin\r\n.body_{i}\r\n=yend\r\n")
-            .into_bytes();
+        let body =
+            format!("=ybegin line=128 size=16 name=f.bin\r\n.body_{i}\r\n=yend\r\n").into_bytes();
         bodies.insert(mid.clone(), body);
         ids.push(mid);
     }
 
     // 1) Verify `fetch_batch` recovers cleanly from mid-pipeline 503
     {
-        let mut st = Arc::try_unwrap(MockServerState::new(bodies.clone())).ok().unwrap();
+        let mut st = Arc::try_unwrap(MockServerState::new(bodies.clone()))
+            .ok()
+            .unwrap();
         st.actions.insert(
             ids[5].clone(),
             MockAction::StatusOnce {
@@ -319,7 +323,9 @@ async fn test_503_mid_pipeline_reconnects_and_retries_batch_and_stream() {
 
     // 2) Verify `fetch_stream` recovers cleanly from mid-pipeline 503
     {
-        let mut st = Arc::try_unwrap(MockServerState::new(bodies.clone())).ok().unwrap();
+        let mut st = Arc::try_unwrap(MockServerState::new(bodies.clone()))
+            .ok()
+            .unwrap();
         st.actions.insert(
             ids[5].clone(),
             MockAction::StatusOnce {
@@ -384,7 +390,9 @@ async fn test_transient_502_retries_while_auth_quota_451_do_not() {
 
     // A. Transient 502 ("Service temporarily unavailable" & "Server busy") retries and succeeds
     for msg in ["Service temporarily unavailable", "Server busy"] {
-        let mut st = Arc::try_unwrap(MockServerState::new(bodies.clone())).ok().unwrap();
+        let mut st = Arc::try_unwrap(MockServerState::new(bodies.clone()))
+            .ok()
+            .unwrap();
         st.actions.insert(
             ids[2].clone(),
             MockAction::StatusOnce {
@@ -434,14 +442,23 @@ async fn test_transient_502_retries_while_auth_quota_451_do_not() {
 
     // B. Auth 502 during AUTHINFO fails with AuthFailed (not retried)
     {
-        let mut st = Arc::try_unwrap(MockServerState::new(bodies.clone())).ok().unwrap();
+        let mut st = Arc::try_unwrap(MockServerState::new(bodies.clone()))
+            .ok()
+            .unwrap();
         st.auth_fail_502 = true;
         let st = Arc::new(st);
         let (port, srv) = spawn_mock_nntp(Arc::clone(&st)).await;
         let mut cfg = make_server_cfg("auth_srv", port, 0, 1, 2);
         cfg.username = "alice".into();
         cfg.password = "wrong".into();
-        let pool = Arc::new(ProviderPool::new(vec![cfg], ProxyConfig::default(), 2, 3, 0, &[]));
+        let pool = Arc::new(ProviderPool::new(
+            vec![cfg],
+            ProxyConfig::default(),
+            2,
+            3,
+            0,
+            &[],
+        ));
         let items = vec![FetchWorkItem {
             id: 0,
             message_id: ids[0].clone(),
@@ -464,7 +481,9 @@ async fn test_transient_502_retries_while_auth_quota_451_do_not() {
 
     // C. Quota 502 fails with QuotaExceeded and records quota alert
     {
-        let mut st = Arc::try_unwrap(MockServerState::new(bodies.clone())).ok().unwrap();
+        let mut st = Arc::try_unwrap(MockServerState::new(bodies.clone()))
+            .ok()
+            .unwrap();
         st.actions.insert(
             ids[1].clone(),
             MockAction::StatusAlways {
@@ -514,7 +533,9 @@ async fn test_transient_502_retries_while_auth_quota_451_do_not() {
 
     // D. 451 returns non-retryable Protocol error without breaking the connection
     {
-        let mut st = Arc::try_unwrap(MockServerState::new(bodies.clone())).ok().unwrap();
+        let mut st = Arc::try_unwrap(MockServerState::new(bodies.clone()))
+            .ok()
+            .unwrap();
         st.actions.insert(
             ids[2].clone(),
             MockAction::StatusAlways {
@@ -576,7 +597,9 @@ async fn test_503_exhausted_retries_falls_over_to_backup_provider() {
         bodies.insert(mid.clone(), format!("backup-data-{i}\r\n").into_bytes());
     }
 
-    let mut primary_st = Arc::try_unwrap(MockServerState::new(bodies.clone())).ok().unwrap();
+    let mut primary_st = Arc::try_unwrap(MockServerState::new(bodies.clone()))
+        .ok()
+        .unwrap();
     primary_st.actions.insert(
         ids[3].clone(),
         MockAction::StatusAlways {
@@ -650,7 +673,9 @@ async fn test_sliding_window_keeps_depth_in_flight_continuously() {
         );
     }
 
-    let mut st = Arc::try_unwrap(MockServerState::new(bodies.clone())).ok().unwrap();
+    let mut st = Arc::try_unwrap(MockServerState::new(bodies.clone()))
+        .ok()
+        .unwrap();
     st.proc_delay = Duration::from_millis(12);
     let st = Arc::new(st);
     let (port, srv) = spawn_mock_nntp(Arc::clone(&st)).await;
@@ -719,7 +744,9 @@ async fn test_fetch_stream_cancellation_stops_new_commands_immediately() {
         bodies.insert(mid.clone(), format!("cancel-body-{i}\r\n").into_bytes());
     }
 
-    let mut st = Arc::try_unwrap(MockServerState::new(bodies.clone())).ok().unwrap();
+    let mut st = Arc::try_unwrap(MockServerState::new(bodies.clone()))
+        .ok()
+        .unwrap();
     st.actions.insert(ids[2].clone(), MockAction::HoldForever);
     let st = Arc::new(st);
     let (port, srv) = spawn_mock_nntp(Arc::clone(&st)).await;
@@ -810,7 +837,9 @@ async fn test_fetch_stream_dynamic_stop_sending_drains_inflight_with_zero_new_co
     let arrived = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
 
-    let mut st = Arc::try_unwrap(MockServerState::new(bodies.clone())).ok().unwrap();
+    let mut st = Arc::try_unwrap(MockServerState::new(bodies.clone()))
+        .ok()
+        .unwrap();
     st.actions.insert(
         ids[0].clone(),
         MockAction::HoldUntil {
@@ -854,13 +883,8 @@ async fn test_fetch_stream_dynamic_stop_sending_drains_inflight_with_zero_new_co
         let pool = Arc::clone(&pool);
         let control = control.clone();
         async move {
-            pool.fetch_stream_dynamic(
-                work_rx,
-                FetchStreamOptions::default(),
-                res_tx,
-                control,
-            )
-            .await
+            pool.fetch_stream_dynamic(work_rx, FetchStreamOptions::default(), res_tx, control)
+                .await
         }
     });
 
@@ -910,7 +934,9 @@ async fn test_fetch_stream_dynamic_multifile_saturates_multiple_connections() {
         bodies.insert(mid.clone(), format!("mf-body-{i}\r\n").into_bytes());
     }
 
-    let mut st = Arc::try_unwrap(MockServerState::new(bodies.clone())).ok().unwrap();
+    let mut st = Arc::try_unwrap(MockServerState::new(bodies.clone()))
+        .ok()
+        .unwrap();
     st.proc_delay = Duration::from_millis(25);
     let st = Arc::new(st);
     let (port, srv) = spawn_mock_nntp(Arc::clone(&st)).await;
@@ -931,13 +957,8 @@ async fn test_fetch_stream_dynamic_multifile_saturates_multiple_connections() {
     let stream_task = tokio::spawn({
         let pool = Arc::clone(&pool);
         async move {
-            pool.fetch_stream_dynamic(
-                work_rx,
-                FetchStreamOptions::default(),
-                res_tx,
-                control,
-            )
-            .await
+            pool.fetch_stream_dynamic(work_rx, FetchStreamOptions::default(), res_tx, control)
+                .await
         }
     });
 
@@ -1026,13 +1047,8 @@ async fn test_fetch_stream_dynamic_high_priority_preempts_normal_within_connecti
     let bg_stream = tokio::spawn({
         let pool = Arc::clone(&pool);
         async move {
-            pool.fetch_stream_dynamic(
-                bg_rx,
-                FetchStreamOptions::default(),
-                bg_res_tx,
-                bg_control,
-            )
-            .await
+            pool.fetch_stream_dynamic(bg_rx, FetchStreamOptions::default(), bg_res_tx, bg_control)
+                .await
         }
     });
     let bg_consumer = tokio::spawn(async move {
@@ -1128,7 +1144,9 @@ async fn test_connection_limit_502_recovers_same_message_id_after_backoff() {
     let mid = "<same-id-502-recover@test>".to_string();
     bodies.insert(mid.clone(), b"recovered-after-502-limit\r\n".to_vec());
 
-    let mut st = Arc::try_unwrap(MockServerState::new(bodies.clone())).ok().unwrap();
+    let mut st = Arc::try_unwrap(MockServerState::new(bodies.clone()))
+        .ok()
+        .unwrap();
     st.auth_502_custom = Some((
         "max number of simultaneous IP addresses reached: 2".to_string(),
         Arc::new(AtomicUsize::new(2)),
@@ -1199,7 +1217,9 @@ async fn test_connection_limit_502_fails_over_to_available_provider() {
         bodies.insert(mid.clone(), format!("backup-body-{i}\r\n").into_bytes());
     }
 
-    let mut st_primary = Arc::try_unwrap(MockServerState::new(bodies.clone())).ok().unwrap();
+    let mut st_primary = Arc::try_unwrap(MockServerState::new(bodies.clone()))
+        .ok()
+        .unwrap();
     st_primary.auth_502_custom = Some((
         "max number of simultaneous IP addresses reached: 2".to_string(),
         Arc::new(AtomicUsize::new(usize::MAX)),
@@ -1379,7 +1399,9 @@ async fn spawn_concurrent_cap_mock_nntp(
                 let (r, mut w) = socket.into_split();
                 if prev >= max_concurrent_sessions {
                     rejected.fetch_add(1, Ordering::Relaxed);
-                    let _ = w.write_all(format!("{limit_greeting}\r\n").as_bytes()).await;
+                    let _ = w
+                        .write_all(format!("{limit_greeting}\r\n").as_bytes())
+                        .await;
                     let _ = w.flush().await;
                     return;
                 }
@@ -1433,12 +1455,8 @@ async fn test_overprovisioned_connections_shrinks_excess_workers_without_pausing
     }
 
     // Server allows 2 concurrent sessions; client is configured with 6 connections.
-    let (port, rejected, srv) = spawn_concurrent_cap_mock_nntp(
-        bodies,
-        2,
-        "502 Too many connections".to_string(),
-    )
-    .await;
+    let (port, rejected, srv) =
+        spawn_concurrent_cap_mock_nntp(bodies, 2, "502 Too many connections".to_string()).await;
 
     let cfg = make_server_cfg("capped_srv", port, 0, 6, 4);
     let pool = Arc::new(ProviderPool::new(
@@ -1557,7 +1575,12 @@ async fn test_backoff_window_next_stream_backup_430_stays_retryable() {
     drop(wtx1);
     let (rtx1, mut rrx1) = mpsc::channel(4);
     let sum1 = pool
-        .fetch_stream_dynamic(wrx1, FetchStreamOptions::default(), rtx1, StreamControl::new())
+        .fetch_stream_dynamic(
+            wrx1,
+            FetchStreamOptions::default(),
+            rtx1,
+            StreamControl::new(),
+        )
         .await;
     assert!(sum1.temporary_unavailable.is_none());
     let r1 = rrx1.recv().await.unwrap();
@@ -1580,7 +1603,12 @@ async fn test_backoff_window_next_stream_backup_430_stays_retryable() {
     drop(wtx2);
     let (rtx2, mut rrx2) = mpsc::channel(4);
     let sum2 = pool
-        .fetch_stream_dynamic(wrx2, FetchStreamOptions::default(), rtx2, StreamControl::new())
+        .fetch_stream_dynamic(
+            wrx2,
+            FetchStreamOptions::default(),
+            rtx2,
+            StreamControl::new(),
+        )
         .await;
 
     let tu = sum2

@@ -256,7 +256,14 @@ fn test_rar20_solid_multifile_history_and_midstream_table_reload() {
     assert_eq!(out1, b"AEIOOOOAE");
 
     let out2 = dec.decode_file(&f2_packed, 3 + 6 + 6 + 4, true).unwrap();
-    assert_eq!(out2, b"AEIOOOOAEAEIOOOPT X\\".iter().copied().filter(|&b| b != b' ').collect::<Vec<u8>>());
+    assert_eq!(
+        out2,
+        b"AEIOOOOAEAEIOOOPT X\\"
+            .iter()
+            .copied()
+            .filter(|&b| b != b' ')
+            .collect::<Vec<u8>>()
+    );
 
     // Verify a 0-byte non-solid file resets decoder state cleanly, and a subsequent
     // first solid file still loads initial tables safely via `!self.tables_ready`.
@@ -271,7 +278,9 @@ fn test_rar20_solid_multifile_history_and_midstream_table_reload() {
 fn test_rar29_streaming_roundtrip_large_crossing_window_flush() {
     // Larger than 2x 64 KiB flush threshold to exercise circular window streaming flush
     let data: Vec<u8> = (0..5000u32)
-        .flat_map(|i| format!("Row {i:05}: Streaming RAR29 circular sliding window test!\n").into_bytes())
+        .flat_map(|i| {
+            format!("Row {i:05}: Streaming RAR29 circular sliding window test!\n").into_bytes()
+        })
         .collect();
     let compressed = compress_rar29_stream(&data);
     let mut dec = Rar29Decoder::new();

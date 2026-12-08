@@ -3,12 +3,12 @@ mod md5_lanes;
 mod packets;
 mod repair;
 mod streaming;
-mod verify;
-mod verify_phase1;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_streaming;
+mod verify;
+mod verify_phase1;
 
 pub(crate) use gf16::gf_mul_add_slice;
 pub use packets::{

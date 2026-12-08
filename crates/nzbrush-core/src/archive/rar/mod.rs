@@ -13,21 +13,19 @@ mod tests;
 pub use blake2sp::Blake2spHasher;
 pub use codec::{
     compress_rar5_stream, decompress_rar4_stream, decompress_rar4_stream_to_writer,
-    decompress_rar4_stream_with_state, decompress_rar5_stream, rar5_dict_size, Rar5StreamDecoder, RarArchiveDecoderState,
-    RAR4_DICT_SIZE, RAR5_DICT_UNKNOWN,
+    decompress_rar4_stream_with_state, decompress_rar5_stream, rar5_dict_size, Rar5StreamDecoder,
+    RarArchiveDecoderState, RAR4_DICT_SIZE, RAR5_DICT_UNKNOWN,
 };
 pub use crypto::{
     aes_cbc_decrypt, aes_cbc_encrypt, rar4_derive_aes128_key_iv, rar4_derive_aes128_key_iv_ex,
     rar5_derive_keys, rar5_mac_blake2, rar5_mac_crc32, AesCbcStreamDecryptor, AesCbcStreamReader,
     Rar5DerivedKeys,
 };
-pub(crate) use crypto::{
-    rar4_derive_aes128_key_iv_cached, rar5_derive_keys_cached, RarKeyCache,
-};
+pub(crate) use crypto::{rar4_derive_aes128_key_iv_cached, rar5_derive_keys_cached, RarKeyCache};
 pub use decode::{
     decode_rar_file_payload, decode_rar_file_payload_ex, decode_rar_file_to_file,
-    decode_rar_file_to_file_cancellable, decode_rar_file_to_file_with_options,
-    RarDecodeFailure, RarFileStreamSpec,
+    decode_rar_file_to_file_cancellable, decode_rar_file_to_file_with_options, RarDecodeFailure,
+    RarFileStreamSpec,
 };
 pub(crate) use headers::parse_rar_volume_headers_from_file_cached;
 pub use headers::{

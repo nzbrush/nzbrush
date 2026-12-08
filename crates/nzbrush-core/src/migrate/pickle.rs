@@ -571,4 +571,3 @@ pub(super) fn decode_pickle(data: &[u8]) -> Option<(PickleArena, NodeId)> {
 // ---------------------------------------------------------------------------
 // Legacy job progress extraction & partial-download reconciliation
 // ---------------------------------------------------------------------------
-

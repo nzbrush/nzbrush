@@ -9,7 +9,6 @@ mod tests;
 #[cfg(test)]
 mod tests_resume;
 
-use checkpoint::CleanFileResumeState;
 use crate::fault::FaultInjector;
 use crate::http_client::{explain_http_proxy_route, fetch_nzb_url};
 use crate::indexer::{search_indexers, test_indexer, IndexerSearchResponse};
@@ -22,23 +21,19 @@ use crate::rss::{
 };
 use crate::scripts::{run_end_of_queue_script, run_pre_queue_script};
 use crate::watch::{WatchScanReport, WatchScanner};
+use checkpoint::CleanFileResumeState;
+use futures::stream::{FuturesUnordered, StreamExt};
 use jiff::tz::Offset;
 use jiff::Timestamp;
-use futures::stream::{FuturesUnordered, StreamExt};
 use nzbrush_core::archive::{
     is_first_rar_volume, resolve_password_candidates, DirectUnpacker, ExtractReport,
 };
-use nzbrush_core::category::{
-    extract_filename_category_prefix, resolve_category, CategoryInputs,
-};
+use nzbrush_core::category::{extract_filename_category_prefix, resolve_category, CategoryInputs};
 use nzbrush_core::config::{
     redact_url_secrets, CategoryConfig, Config, DupAction, IndexerConfig, NotificationChannel,
     NotifyEvent, PostProcessLevel, Priority, RssFeedConfig, ScheduleAction, ScheduleItem,
     ServerConfig, SortingRule,
 };
-use nzbrush_core::sorting::assert_within_allowed_roots;
-use nzbrush_nntp::client::NntpConnection;
-use nzbrush_nntp::proxy::is_no_proxy;
 use nzbrush_core::dedup::{check_duplicate, smart_dedup_key, DupDecision};
 use nzbrush_core::error::{NzbError, Result};
 use nzbrush_core::nzb::{
@@ -51,6 +46,7 @@ use nzbrush_core::par2::{
     StreamingPar2Verifier,
 };
 use nzbrush_core::schedule::{due_schedules_at, startup_effective_actions};
+use nzbrush_core::sorting::assert_within_allowed_roots;
 use nzbrush_core::state::{
     CleanRestartFileRecord, HistoryRecord, JobFileRecord, JobRecord, JobSegmentRecord, JobSource,
     JobStatus, QueueRepairReport, RssItemRecord, ScriptLogRecord, SegmentState, ServerStatsRecord,
@@ -58,12 +54,14 @@ use nzbrush_core::state::{
 };
 use nzbrush_core::storage::{FileAssembler, ResourceLimiter};
 use nzbrush_core::yenc::{decode_yenc, YencFrame};
+use nzbrush_nntp::client::NntpConnection;
 use nzbrush_nntp::pool::{
     DynamicWorkItem, FetchStreamOptions, FetchWorkItem, FetchWorkResult, ProviderAuthFailure,
     ProviderPool, ProviderWaitScope, RequiredServerFailure, StreamControl,
     TemporaryProviderUnavailable,
 };
 use nzbrush_nntp::protocol::NntpError;
+use nzbrush_nntp::proxy::is_no_proxy;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -262,7 +260,6 @@ pub(super) struct PendingPostProcData {
     download_duration_ms: u64,
     bytes_tried: u64,
 }
-
 
 /// Active streaming download control entry registered on `NzbEngine` so pause/cancel/shutdown
 /// flip `StreamControl` synchronously before returning.
@@ -528,7 +525,8 @@ impl NzbEngine {
         limit: usize,
         now: i64,
     ) -> Result<(Vec<HistoryRecord>, nzbrush_core::state::HistoryTotals)> {
-        self.store.recent_history_page(include_archived, start, limit, now)
+        self.store
+            .recent_history_page(include_archived, start, limit, now)
     }
 
     pub fn list_all_history(&self) -> Result<Vec<HistoryRecord>> {
@@ -684,7 +682,6 @@ impl NzbEngine {
     fn notify_queue(&self) {
         self.queue_notify.notify_waiters();
     }
-
 
     pub fn current_bytes_per_sec(&self) -> f64 {
         self.pool.current_bytes_per_sec()
@@ -930,11 +927,16 @@ impl NzbEngine {
             },
             script: job.script.clone(),
             status: job.status.as_str().to_string(),
-            fail_message: sanitize_error_paths_for_config(&job.fail_message, &self.config_snapshot()),
+            fail_message: sanitize_error_paths_for_config(
+                &job.fail_message,
+                &self.config_snapshot(),
+            ),
             bytes: total_bytes,
             storage: storage_str,
             path: path_str,
-            completed: job.completed_at.unwrap_or_else(|| Timestamp::now().as_second()),
+            completed: job
+                .completed_at
+                .unwrap_or_else(|| Timestamp::now().as_second()),
             download_time,
             postproc_time,
             archived: false,
@@ -945,7 +947,6 @@ impl NzbEngine {
             content_hash: job.content_hash.clone(),
         }
     }
-
 }
 
 fn redact_urls_in_text(text: &str) -> String {
@@ -962,7 +963,9 @@ fn redact_urls_in_text(text: &str) -> String {
         out.push_str(&rest[..pos]);
         let after = &rest[pos..];
         let end = after
-            .find(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | ')' | ']' | '>' | ',' | ';'))
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '\'' | '"' | ')' | ']' | '>' | ',' | ';')
+            })
             .unwrap_or(after.len());
         let candidate = &after[..end];
         out.push_str(&redact_url_secrets(candidate));
@@ -1063,7 +1066,6 @@ impl<'a> Drop for ActiveJobGuard<'a> {
         self.set.lock().remove(&self.nzo_id);
     }
 }
-
 
 struct ActiveWorkerGuard<'a> {
     counter: &'a AtomicUsize,
@@ -1234,4 +1236,3 @@ pub(super) fn single_file_storage_path(dir: &Path) -> Option<PathBuf> {
     }
     single_file
 }
-

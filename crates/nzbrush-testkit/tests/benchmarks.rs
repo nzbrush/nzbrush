@@ -53,7 +53,10 @@ async fn run_bench_scenario(
                 std::fs::read(p).unwrap(),
             ));
         }
-        let refs: Vec<(&str, &[u8])> = files.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
+        let refs: Vec<(&str, &[u8])> = files
+            .iter()
+            .map(|(n, b)| (n.as_str(), b.as_slice()))
+            .collect();
         build_nzb_for_files(
             "bench-job",
             &refs,
@@ -81,7 +84,11 @@ async fn run_bench_scenario(
         let parsed = nzbrush_core::nzb::parse_nzb(nzb_xml.as_bytes(), false)
             .unwrap()
             .document;
-        let bin_file = parsed.files.iter().find(|f| f.filename == "bench.bin").unwrap();
+        let bin_file = parsed
+            .files
+            .iter()
+            .find(|f| f.filename == "bench.bin")
+            .unwrap();
         st.articles.lock().remove(&bin_file.segments[0].message_id);
     }
 

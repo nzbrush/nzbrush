@@ -8,7 +8,10 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-pub(super) fn handle_warnings(engine: &NzbEngine, params: &HashMap<String, String>) -> (StatusCode, Value) {
+pub(super) fn handle_warnings(
+    engine: &NzbEngine,
+    params: &HashMap<String, String>,
+) -> (StatusCode, Value) {
     if params
         .get("name")
         .map(|s| s.eq_ignore_ascii_case("clear"))
@@ -18,7 +21,6 @@ pub(super) fn handle_warnings(engine: &NzbEngine, params: &HashMap<String, Strin
         return (StatusCode::OK, json!({ "status": true }));
     }
     let warnings: Vec<_> = engine
-        
         .list_warnings()
         .unwrap_or_default()
         .into_iter()
@@ -50,13 +52,11 @@ pub(super) fn handle_history(
                 let target_ids: Vec<String> = match value {
                     "all" => {
                         let mut list = engine
-                            
                             .list_history(false, false, None, None)
                             .unwrap_or_default();
                         if include_archived {
                             list.extend(
                                 engine
-                                    
                                     .list_history(true, false, None, None)
                                     .unwrap_or_default(),
                             );
@@ -65,13 +65,11 @@ pub(super) fn handle_history(
                     }
                     "failed" => {
                         let mut list = engine
-                            
                             .list_history(false, true, None, None)
                             .unwrap_or_default();
                         if include_archived {
                             list.extend(
                                 engine
-                                    
                                     .list_history(true, true, None, None)
                                     .unwrap_or_default(),
                             );
@@ -80,13 +78,11 @@ pub(super) fn handle_history(
                     }
                     "completed" => {
                         let mut list = engine
-                            
                             .list_history(false, false, None, None)
                             .unwrap_or_default();
                         if include_archived {
                             list.extend(
                                 engine
-                                    
                                     .list_history(true, false, None, None)
                                     .unwrap_or_default(),
                             );
@@ -354,10 +350,7 @@ pub(super) fn handle_history(
 /// Serialize a `HistoryRecord` to the public API schema:
 /// omits deprecated fields `completeness`, `meta`, `series`, `id`, `script_log`.
 fn history_to_slot(engine: &NzbEngine, h: &HistoryRecord) -> Value {
-    let script_line = engine
-        
-        .get_last_script_line(&h.nzo_id)
-        .unwrap_or_default();
+    let script_line = engine.get_last_script_line(&h.nzo_id).unwrap_or_default();
     let time_added = h
         .completed
         .saturating_sub((h.download_time.saturating_add(h.postproc_time)) as i64);
@@ -485,7 +478,10 @@ pub(super) async fn handle_retry(
 }
 
 /// `scriptlog` endpoint returning persisted script execution logs.
-pub(super) fn handle_scriptlog(engine: &NzbEngine, params: &HashMap<String, String>) -> (StatusCode, Value) {
+pub(super) fn handle_scriptlog(
+    engine: &NzbEngine,
+    params: &HashMap<String, String>,
+) -> (StatusCode, Value) {
     let nzo_id = params
         .get("name")
         .or_else(|| params.get("value"))
@@ -494,7 +490,12 @@ pub(super) fn handle_scriptlog(engine: &NzbEngine, params: &HashMap<String, Stri
     let logs = engine.get_script_logs(nzo_id).unwrap_or_default();
     let combined: String = logs
         .iter()
-        .map(|l| format!("[{}:{}] (exit={})\n{}", l.stage, l.script_name, l.exit_code, l.output))
+        .map(|l| {
+            format!(
+                "[{}:{}] (exit={})\n{}",
+                l.stage, l.script_name, l.exit_code, l.output
+            )
+        })
         .collect::<Vec<_>>()
         .join("\n---\n");
     (

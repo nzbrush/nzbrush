@@ -217,7 +217,10 @@ impl NzbDocument {
         {
             out.push_str("  <head>\n");
             if let Some(ref t) = self.meta.title {
-                out.push_str(&format!("    <meta type=\"title\">{}</meta>\n", xml_escape(t)));
+                out.push_str(&format!(
+                    "    <meta type=\"title\">{}</meta>\n",
+                    xml_escape(t)
+                ));
             }
             if let Some(ref p) = self.meta.password {
                 out.push_str(&format!(
@@ -232,7 +235,10 @@ impl NzbDocument {
                 ));
             }
             for tag in &self.meta.tags {
-                out.push_str(&format!("    <meta type=\"tag\">{}</meta>\n", xml_escape(tag)));
+                out.push_str(&format!(
+                    "    <meta type=\"tag\">{}</meta>\n",
+                    xml_escape(tag)
+                ));
             }
             for (k, v) in &self.meta.extra {
                 out.push_str(&format!(
@@ -489,7 +495,10 @@ pub fn parse_nzb(raw: &[u8], allow_incomplete: bool) -> Result<NzbParseReport> {
                                     "Missing required 'subject' attribute on <file>".into(),
                                 ));
                             }
-                            warnings.push("Missing 'subject' attribute on <file>; synthesized fallback".into());
+                            warnings.push(
+                                "Missing 'subject' attribute on <file>; synthesized fallback"
+                                    .into(),
+                            );
                             subject = format!("recovered_file_{}.bin", files.len() + 1);
                         }
                         cur_file = Some(CurrentFile {
@@ -511,8 +520,7 @@ pub fn parse_nzb(raw: &[u8], allow_incomplete: bool) -> Result<NzbParseReport> {
                         let mut bytes_val: Option<u64> = None;
                         let mut number_val: Option<u32> = None;
                         for attr in e.attributes().flatten() {
-                            let k =
-                                String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
+                            let k = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
                             let v = attr
                                 .unescape_value()
                                 .map(|s| s.into_owned())
@@ -532,7 +540,8 @@ pub fn parse_nzb(raw: &[u8], allow_incomplete: bool) -> Result<NzbParseReport> {
                                         "Missing or invalid 'bytes' attribute on <segment>".into(),
                                     ));
                                 }
-                                warnings.push("Missing 'bytes' on <segment>; defaulting to 0".into());
+                                warnings
+                                    .push("Missing 'bytes' on <segment>; defaulting to 0".into());
                                 0
                             }
                         };
@@ -693,13 +702,17 @@ pub fn parse_nzb(raw: &[u8], allow_incomplete: bool) -> Result<NzbParseReport> {
     }
 
     if !saw_nzb_open {
-        return Err(NzbError::Parse("Input does not contain an <nzb> root element".into()));
+        return Err(NzbError::Parse(
+            "Input does not contain an <nzb> root element".into(),
+        ));
     }
 
     if !saw_nzb_close {
         had_syntax_error = true;
         if !allow_incomplete {
-            return Err(NzbError::Parse("Truncated NZB: missing closing </nzb>".into()));
+            return Err(NzbError::Parse(
+                "Truncated NZB: missing closing </nzb>".into(),
+            ));
         }
         warnings.push("Truncated NZB: missing closing </nzb>".into());
     }
@@ -709,7 +722,9 @@ pub fn parse_nzb(raw: &[u8], allow_incomplete: bool) -> Result<NzbParseReport> {
     }
 
     if files.is_empty() {
-        return Err(NzbError::Parse("NZB contains no valid files or segments".into()));
+        return Err(NzbError::Parse(
+            "NZB contains no valid files or segments".into(),
+        ));
     }
 
     let recovered_files = files.len();
@@ -724,10 +739,7 @@ pub fn parse_nzb(raw: &[u8], allow_incomplete: bool) -> Result<NzbParseReport> {
     let incomplete =
         recovered_incomplete || dropped_invalid_segment || dropped_empty_file || has_segment_gap;
     let content_hash = NzbDocument::compute_content_hash(&files);
-    let filename_password = meta
-        .title
-        .as_deref()
-        .and_then(extract_braced_password);
+    let filename_password = meta.title.as_deref().and_then(extract_braced_password);
 
     Ok(NzbParseReport {
         document: NzbDocument {
@@ -773,11 +785,7 @@ pub fn extract_filename_from_subject(subject: &str) -> Option<String> {
         }
     }
     // Fallback: token containing a dot before yEnc / (x/y)
-    let cleaned = subject
-        .split("yEnc")
-        .next()
-        .unwrap_or(subject)
-        .trim();
+    let cleaned = subject.split("yEnc").next().unwrap_or(subject).trim();
     for tok in cleaned.split_whitespace().rev() {
         let t = tok.trim_matches(|c: char| matches!(c, '"' | '\'' | '[' | ']' | '(' | ')'));
         if t.contains('.') && !t.starts_with('.') && !t.ends_with('.') && t.len() >= 3 {
@@ -804,10 +812,7 @@ fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
 
 fn sanitize_single_component_raw(name: &str) -> String {
     // Strip path components to prevent traversal
-    let base = name
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(name);
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
     let sanitized: String = base
         .chars()
         .map(|c| match c {
@@ -1176,12 +1181,13 @@ pub fn extract_nzbs_from_container(filename: &str, data: &[u8]) -> Result<Vec<Ex
     // Detect by magic bytes first, then by extension
     if data.starts_with(&[0x1F, 0x8B]) || lower.ends_with(".gz") || lower.ends_with(".gzip") {
         let decoder = GzDecoder::new(data);
-        let out = read_bounded_nzb_stream(decoder, MAX_NZB_DECOMPRESSED_BYTES).map_err(|e| match e {
-            NzbError::Archive(msg) => {
-                NzbError::Archive(format!("Corrupt gzip container '{filename}': {msg}"))
-            }
-            other => other,
-        })?;
+        let out =
+            read_bounded_nzb_stream(decoder, MAX_NZB_DECOMPRESSED_BYTES).map_err(|e| match e {
+                NzbError::Archive(msg) => {
+                    NzbError::Archive(format!("Corrupt gzip container '{filename}': {msg}"))
+                }
+                other => other,
+            })?;
         let inner_name = filename
             .strip_suffix(".gz")
             .or_else(|| filename.strip_suffix(".GZ"))
@@ -1195,12 +1201,13 @@ pub fn extract_nzbs_from_container(filename: &str, data: &[u8]) -> Result<Vec<Ex
 
     if data.starts_with(b"BZh") || lower.ends_with(".bz2") {
         let decoder = BzDecoder::new(data);
-        let out = read_bounded_nzb_stream(decoder, MAX_NZB_DECOMPRESSED_BYTES).map_err(|e| match e {
-            NzbError::Archive(msg) => {
-                NzbError::Archive(format!("Corrupt bzip2 container '{filename}': {msg}"))
-            }
-            other => other,
-        })?;
+        let out =
+            read_bounded_nzb_stream(decoder, MAX_NZB_DECOMPRESSED_BYTES).map_err(|e| match e {
+                NzbError::Archive(msg) => {
+                    NzbError::Archive(format!("Corrupt bzip2 container '{filename}': {msg}"))
+                }
+                other => other,
+            })?;
         let inner_name = filename
             .strip_suffix(".bz2")
             .or_else(|| filename.strip_suffix(".BZ2"))
@@ -1236,14 +1243,19 @@ pub fn extract_nzbs_from_container(filename: &str, data: &[u8]) -> Result<Vec<Ex
                         "Decompressed NZB exceeds maximum allowed size ({MAX_NZB_DECOMPRESSED_BYTES} bytes)"
                     )));
                 }
-                let buf = read_bounded_nzb_stream(entry, remaining_budget).map_err(|e| match e {
-                    NzbError::Archive(msg) => {
-                        NzbError::Archive(format!("ZIP read error on '{ename}': {msg}"))
-                    }
-                    other => other,
-                })?;
+                let buf =
+                    read_bounded_nzb_stream(entry, remaining_budget).map_err(|e| match e {
+                        NzbError::Archive(msg) => {
+                            NzbError::Archive(format!("ZIP read error on '{ename}': {msg}"))
+                        }
+                        other => other,
+                    })?;
                 remaining_budget = remaining_budget.saturating_sub(buf.len());
-                let base = ename.rsplit(['/', '\\']).next().unwrap_or(&ename).to_string();
+                let base = ename
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or(&ename)
+                    .to_string();
                 results.push(ExtractedNzbEntry {
                     name: base,
                     bytes: buf,
@@ -1285,8 +1297,11 @@ pub fn extract_nzbs_from_container(filename: &str, data: &[u8]) -> Result<Vec<Ex
                     match read_bounded_nzb_stream(reader, remaining_budget) {
                         Ok(buf) => {
                             remaining_budget = remaining_budget.saturating_sub(buf.len());
-                            let base =
-                                ename.rsplit(['/', '\\']).next().unwrap_or(&ename).to_string();
+                            let base = ename
+                                .rsplit(['/', '\\'])
+                                .next()
+                                .unwrap_or(&ename)
+                                .to_string();
                             results.push(ExtractedNzbEntry {
                                 name: base,
                                 bytes: buf,
@@ -1323,7 +1338,11 @@ pub fn extract_nzbs_from_container(filename: &str, data: &[u8]) -> Result<Vec<Ex
                 continue;
             }
             if elower.ends_with(".nzb") {
-                let base = ename.rsplit(['/', '\\']).next().unwrap_or(&ename).to_string();
+                let base = ename
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or(&ename)
+                    .to_string();
                 results.push(ExtractedNzbEntry {
                     name: base,
                     bytes: ebytes,
@@ -1443,7 +1462,10 @@ mod tests {
 
         for allow in [false, true] {
             let rep = parse_nzb(xml, allow).unwrap();
-            assert!(rep.incomplete, "missing/zero segment number must set incomplete=true");
+            assert!(
+                rep.incomplete,
+                "missing/zero segment number must set incomplete=true"
+            );
             assert!(
                 !rep.recovered_incomplete,
                 "well-formed XML with skipped segment should not set recovered_incomplete"
@@ -1584,7 +1606,9 @@ mod tests {
 
         // 3) Oversized valid-looking XML exceeding MAX_NZB_DECOMPRESSED_BYTES in gzip container
         let mut big_gz_enc = GzEncoder::new(Vec::new(), Compression::fast());
-        big_gz_enc.write_all(b"<?xml version=\"1.0\"?><nzb>").unwrap();
+        big_gz_enc
+            .write_all(b"<?xml version=\"1.0\"?><nzb>")
+            .unwrap();
         let xml_pad = "<segment bytes=\"1\" number=\"1\">a@b</segment>\n".repeat(2048); // ~90 KiB
         let needed = (MAX_NZB_DECOMPRESSED_BYTES / xml_pad.len()) + 2;
         for _ in 0..needed {
@@ -1622,7 +1646,9 @@ mod tests {
 
         let mut xml = String::with_capacity(11 * 1024 * 1024);
         xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n");
-        xml.push_str("<file poster=\"p\" date=\"1700000000\" subject='\"big.bin\" yEnc (1/140000)'>\n");
+        xml.push_str(
+            "<file poster=\"p\" date=\"1700000000\" subject='\"big.bin\" yEnc (1/140000)'>\n",
+        );
         xml.push_str("<groups><group>alt.binaries.test</group></groups>\n<segments>\n");
         let mut seg_num = 1u32;
         while xml.len() < 10 * 1024 * 1024 {

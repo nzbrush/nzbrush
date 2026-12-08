@@ -20,7 +20,6 @@
 //! All mutating operations write to sibling temporary files, verify integrity, fsync, and commit
 //! via atomic rename so interrupted or unverified repairs never leave corrupt volumes behind.
 
-
 mod galois;
 mod gf256_simd;
 mod records;

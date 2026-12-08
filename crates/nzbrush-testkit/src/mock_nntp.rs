@@ -22,7 +22,10 @@ pub enum ScriptedResponse {
     /// 430 No such article.
     NotFound430,
     /// Send `222` + first `cut_after_bytes` of dot-stuffed body, then immediately close TCP connection.
-    DisconnectMidBody { body: Vec<u8>, cut_after_bytes: usize },
+    DisconnectMidBody {
+        body: Vec<u8>,
+        cut_after_bytes: usize,
+    },
     /// 502 Quota exceeded / limit response.
     Quota502(String),
     /// Delay before executing inner response (RTT simulation).
@@ -57,9 +60,10 @@ pub fn generate_test_tls_certs(san_names: &[&str]) -> TlsTestCerts {
 
     let srv_key = KeyPair::generate().unwrap();
     let mut srv_params = CertificateParams::default();
-    srv_params
-        .distinguished_name
-        .push(DnType::CommonName, san_names.first().copied().unwrap_or("localhost"));
+    srv_params.distinguished_name.push(
+        DnType::CommonName,
+        san_names.first().copied().unwrap_or("localhost"),
+    );
     for &name in san_names {
         if let Ok(ip) = name.parse::<std::net::IpAddr>() {
             srv_params.subject_alt_names.push(SanType::IpAddress(ip));
@@ -267,16 +271,21 @@ where
                     }
                     let expected = state.auth.lock().clone();
                     match expected {
-                        Some((eu, ep)) if pending_user.as_deref() == Some(eu.as_str()) && val == ep => {
+                        Some((eu, ep))
+                            if pending_user.as_deref() == Some(eu.as_str()) && val == ep =>
+                        {
                             authed = true;
-                            write_chunked(&mut w, b"281 Authentication accepted\r\n", &state).await?;
+                            write_chunked(&mut w, b"281 Authentication accepted\r\n", &state)
+                                .await?;
                         }
                         None => {
                             authed = true;
-                            write_chunked(&mut w, b"281 Authentication accepted\r\n", &state).await?;
+                            write_chunked(&mut w, b"281 Authentication accepted\r\n", &state)
+                                .await?;
                         }
                         _ => {
-                            write_chunked(&mut w, b"481 Authentication rejected\r\n", &state).await?;
+                            write_chunked(&mut w, b"481 Authentication rejected\r\n", &state)
+                                .await?;
                         }
                     }
                 }
@@ -285,7 +294,12 @@ where
                 if !authed {
                     write_chunked(&mut w, b"480 Authentication required\r\n", &state).await?;
                 } else {
-                    write_chunked(&mut w, format!("211 100 1 100 {arg}\r\n").as_bytes(), &state).await?;
+                    write_chunked(
+                        &mut w,
+                        format!("211 100 1 100 {arg}\r\n").as_bytes(),
+                        &state,
+                    )
+                    .await?;
                 }
             }
             "STAT" => {

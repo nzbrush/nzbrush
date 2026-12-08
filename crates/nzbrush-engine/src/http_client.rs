@@ -63,7 +63,8 @@ pub fn explain_http_proxy_route(proxy: &ProxyConfig, target_url: &str) -> ProxyR
     };
 
     let explicit_bypass = !target_host.is_empty() && is_no_proxy(&target_host, &proxy.no_proxy);
-    let env_bypass = !target_host.is_empty() && is_env_no_proxy(&target_host, target_port, &env_no_proxy);
+    let env_bypass =
+        !target_host.is_empty() && is_env_no_proxy(&target_host, target_port, &env_no_proxy);
 
     if explicit_bypass {
         return ProxyRouteExplanation {
@@ -115,7 +116,12 @@ pub fn explain_http_proxy_route(proxy: &ProxyConfig, target_url: &str) -> ProxyR
             return ProxyRouteExplanation {
                 target_url: redact_url_secrets(target_url),
                 target_host,
-                mode: if is_https { "https_proxy" } else { "http_proxy" }.into(),
+                mode: if is_https {
+                    "https_proxy"
+                } else {
+                    "http_proxy"
+                }
+                .into(),
                 proxy_url: Some(redact_url_secrets(&normalized)),
                 bypassed: false,
                 reason: "Explicit configured HTTP/HTTPS proxy".into(),
@@ -147,7 +153,11 @@ pub fn explain_http_proxy_route(proxy: &ProxyConfig, target_url: &str) -> ProxyR
 /// with NO silent direct fallback when an explicit proxy is configured.
 /// When no explicit proxy is set in `ProxyConfig`, falls back to standard environment variables
 /// (`HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` and `NO_PROXY`, case-insensitive).
-pub fn build_http_client(proxy: &ProxyConfig, target_url: &str, timeout_secs: u64) -> Result<reqwest::Client> {
+pub fn build_http_client(
+    proxy: &ProxyConfig,
+    target_url: &str,
+    timeout_secs: u64,
+) -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(timeout_secs.max(1)))
         .gzip(true)
@@ -345,7 +355,14 @@ pub async fn fetch_nzb_url(
     max_attempts: usize,
     base_backoff_ms: u64,
 ) -> Result<FetchedNzb> {
-    fetch_nzb_url_with_limit(url, proxy, max_attempts, base_backoff_ms, MAX_FETCH_NZB_BYTES).await
+    fetch_nzb_url_with_limit(
+        url,
+        proxy,
+        max_attempts,
+        base_backoff_ms,
+        MAX_FETCH_NZB_BYTES,
+    )
+    .await
 }
 
 async fn fetch_nzb_url_with_limit(
@@ -620,9 +637,18 @@ mod tests {
             "oversized Content-Length must fail with NzbError::Parse, got: {err:?}"
         );
         let msg = err.to_string();
-        assert!(msg.contains("exceeds maximum allowed size"), "unexpected error: {msg}");
-        assert!(!msg.contains("OversizeSecret1"), "secret leaked in error: {msg}");
-        assert!(msg.contains("apikey=**********"), "secret should be redacted: {msg}");
+        assert!(
+            msg.contains("exceeds maximum allowed size"),
+            "unexpected error: {msg}"
+        );
+        assert!(
+            !msg.contains("OversizeSecret1"),
+            "secret leaked in error: {msg}"
+        );
+        assert!(
+            msg.contains("apikey=**********"),
+            "secret should be redacted: {msg}"
+        );
         assert_eq!(
             hits.load(Ordering::SeqCst),
             1,
@@ -693,9 +719,18 @@ mod tests {
             "oversized streamed body must fail with NzbError::Parse, got: {err:?}"
         );
         let msg = err.to_string();
-        assert!(msg.contains("exceeds maximum allowed size"), "unexpected error: {msg}");
-        assert!(!msg.contains("StreamSecret99"), "secret leaked in error: {msg}");
-        assert!(msg.contains("apikey=**********"), "secret should be redacted: {msg}");
+        assert!(
+            msg.contains("exceeds maximum allowed size"),
+            "unexpected error: {msg}"
+        );
+        assert!(
+            !msg.contains("StreamSecret99"),
+            "secret leaked in error: {msg}"
+        );
+        assert!(
+            msg.contains("apikey=**********"),
+            "secret should be redacted: {msg}"
+        );
         assert_eq!(
             hits.load(Ordering::SeqCst),
             1,

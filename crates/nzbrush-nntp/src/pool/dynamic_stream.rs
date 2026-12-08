@@ -60,9 +60,11 @@ impl ProviderPool {
                 }
                 return summary;
             }
-            if let Some(af) =
-                self.auth_failure_from_disabled_providers(options.post_date, &options.excluded_servers, None)
-            {
+            if let Some(af) = self.auth_failure_from_disabled_providers(
+                options.post_date,
+                &options.excluded_servers,
+                None,
+            ) {
                 summary.auth_failure = Some(af);
                 while let Ok(w) = work_rx.try_recv() {
                     summary.cancelled_items.push(w.item);
@@ -628,7 +630,6 @@ pub(super) enum DynamicPermitAcquire {
     Preempted,
     Stopped,
 }
-
 
 pub(super) fn requeue_dynamic_unsent(
     shared: &Mutex<DynamicGroupState>,

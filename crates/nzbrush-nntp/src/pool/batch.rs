@@ -186,7 +186,11 @@ impl ProviderPool {
             }
             return BatchFetchOutcome {
                 results: (0..n)
-                    .map(|_| Err(NntpError::ConnectFailed("No enabled/available NNTP servers".into())))
+                    .map(|_| {
+                        Err(NntpError::ConnectFailed(
+                            "No enabled/available NNTP servers".into(),
+                        ))
+                    })
                     .collect(),
                 required_failure: None,
                 temporary_unavailable: None,
@@ -210,8 +214,7 @@ impl ProviderPool {
         );
         let mut limit_hit_by_slot: Vec<Option<TemporaryProviderUnavailable>> =
             vec![skipped_limit_tu; n];
-        let mut auth_hit_by_slot: Vec<Option<ProviderAuthFailure>> =
-            vec![skipped_primary_auth; n];
+        let mut auth_hit_by_slot: Vec<Option<ProviderAuthFailure>> = vec![skipped_primary_auth; n];
 
         let total_providers: usize = prio_groups.iter().map(|g| g.len()).sum();
         let mut seen_providers = 0usize;
@@ -279,9 +282,10 @@ impl ProviderPool {
                                             switch_to_next_provider = true;
                                             break;
                                         }
-                                        TemporaryProviderDecision::FailoverCarryingLimit { scope } => {
-                                            let success_epoch_at_failure =
-                                                provider.success_epoch();
+                                        TemporaryProviderDecision::FailoverCarryingLimit {
+                                            scope,
+                                        } => {
+                                            let success_epoch_at_failure = provider.success_epoch();
                                             let cooldown =
                                                 self.apply_connection_limit_backoff(&provider, &e);
                                             let fail_tu = TemporaryProviderUnavailable {
@@ -305,8 +309,7 @@ impl ProviderPool {
                                             break;
                                         }
                                         TemporaryProviderDecision::WaitProvider { scope } => {
-                                            let success_epoch_at_failure =
-                                                provider.success_epoch();
+                                            let success_epoch_at_failure = provider.success_epoch();
                                             let cooldown =
                                                 self.apply_connection_limit_backoff(&provider, &e);
                                             if scope == ProviderWaitScope::GlobalQueue
@@ -425,7 +428,8 @@ impl ProviderPool {
                                 Ok(body) => {
                                     let blen = body.len() as u64;
                                     provider.on_article_success(blen, Timestamp::now());
-                                    self.total_bytes_downloaded.fetch_add(blen, Ordering::Relaxed);
+                                    self.total_bytes_downloaded
+                                        .fetch_add(blen, Ordering::Relaxed);
                                     self.speed_meter.lock().record(blen);
                                     self.limiter.consume(blen).await;
                                     results[slot_idx] = Ok((srv_name.clone(), body)).into();
@@ -485,8 +489,7 @@ impl ProviderPool {
                                         break;
                                     }
                                     TemporaryProviderDecision::FailoverCarryingLimit { scope } => {
-                                        let success_epoch_at_failure =
-                                            provider.success_epoch();
+                                        let success_epoch_at_failure = provider.success_epoch();
                                         let cooldown =
                                             self.apply_connection_limit_backoff(&provider, ferr);
                                         let fail_tu = TemporaryProviderUnavailable {
@@ -512,8 +515,7 @@ impl ProviderPool {
                                         break;
                                     }
                                     TemporaryProviderDecision::WaitProvider { scope } => {
-                                        let success_epoch_at_failure =
-                                            provider.success_epoch();
+                                        let success_epoch_at_failure = provider.success_epoch();
                                         let cooldown =
                                             self.apply_connection_limit_backoff(&provider, ferr);
                                         if scope == ProviderWaitScope::JobOnly
@@ -674,5 +676,4 @@ impl ProviderPool {
             })
             .sum()
     }
-
 }

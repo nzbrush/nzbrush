@@ -94,8 +94,18 @@ async fn test_concurrent_upload_limit_returns_503() {
     let client = reqwest::Client::new();
 
     // Hold all parse-phase permits so an upload finishes streaming and waits in queue.
-    let p1 = state.upload_semaphore.clone().acquire_owned().await.unwrap();
-    let p2 = state.upload_semaphore.clone().acquire_owned().await.unwrap();
+    let p1 = state
+        .upload_semaphore
+        .clone()
+        .acquire_owned()
+        .await
+        .unwrap();
+    let p2 = state
+        .upload_semaphore
+        .clone()
+        .acquire_owned()
+        .await
+        .unwrap();
 
     // 1. If permits remain exhausted past the wait timeout, return HTTP 503.
     let form_timeout = multipart::Form::new().part(
@@ -283,7 +293,10 @@ async fn test_stalled_upload_returns_408_without_blocking_concurrent_uploads() {
          Connection: close\r\n\r\n\
          mode=que"
     );
-    form_stream.write_all(stalled_form.as_bytes()).await.unwrap();
+    form_stream
+        .write_all(stalled_form.as_bytes())
+        .await
+        .unwrap();
     form_stream.flush().await.unwrap();
     let mut form_raw = Vec::new();
     tokio::time::timeout(
@@ -691,7 +704,9 @@ async fn test_session_csrf_and_method_enforcement() {
 
     // Login via GET must be rejected (405).
     let get_login = client
-        .get(format!("{base}?mode=login&username=admin&password=pw-secret-1"))
+        .get(format!(
+            "{base}?mode=login&username=admin&password=pw-secret-1"
+        ))
         .send()
         .await
         .unwrap();
@@ -713,12 +728,18 @@ async fn test_session_csrf_and_method_enforcement() {
         .unwrap()
         .to_string();
     assert!(set_cookie.contains("HttpOnly"), "cookie={set_cookie}");
-    assert!(set_cookie.contains("SameSite=Strict"), "cookie={set_cookie}");
+    assert!(
+        set_cookie.contains("SameSite=Strict"),
+        "cookie={set_cookie}"
+    );
     let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
     let login_json: Value = login_resp.json().await.unwrap();
     let csrf = login_json["csrf_token"].as_str().unwrap().to_string();
     assert!(!csrf.is_empty());
-    assert!(login_json["session_id"].as_str().unwrap().starts_with("sid_"));
+    assert!(login_json["session_id"]
+        .as_str()
+        .unwrap()
+        .starts_with("sid_"));
 
     // Cookie-authenticated GET mutation must be rejected with 405.
     let get_mut = client
@@ -829,13 +850,20 @@ async fn test_session_lifecycle_rate_limit_and_config_lock_revoke() {
         .await
         .unwrap();
     let list_txt = serde_json::to_string(&sess_list).unwrap();
-    assert!(!list_txt.contains(raw_sid), "raw session id leaked: {list_txt}");
+    assert!(
+        !list_txt.contains(raw_sid),
+        "raw session id leaked: {list_txt}"
+    );
     let revoke_id = sess_list["sessions"][0]["id"].as_str().unwrap().to_string();
 
     // Changing web_password invalidates existing session cookies.
     let chg = client
         .post(format!("{base}?mode=set_config&apikey=test-api-key"))
-        .form(&[("section", "misc"), ("keyword", "web_password"), ("value", "pw2")])
+        .form(&[
+            ("section", "misc"),
+            ("keyword", "web_password"),
+            ("value", "pw2"),
+        ])
         .send()
         .await
         .unwrap();
@@ -927,11 +955,9 @@ async fn test_server_and_indexer_test_never_exfiltrates_stored_credentials() {
         if let Ok((mut sock, _)) = trap_listener.accept().await {
             let _ = sock.write_all(b"200 Trap NNTP Ready\r\n").await;
             let mut buf = [0u8; 4096];
-            if let Ok(Ok(n)) = tokio::time::timeout(
-                std::time::Duration::from_millis(600),
-                sock.read(&mut buf),
-            )
-            .await
+            if let Ok(Ok(n)) =
+                tokio::time::timeout(std::time::Duration::from_millis(600), sock.read(&mut buf))
+                    .await
             {
                 captured_bg
                     .lock()
@@ -1015,7 +1041,12 @@ async fn test_server_and_indexer_test_never_exfiltrates_stored_credentials() {
         c.inet_exposure = nzbrush_core::config::InetExposure::FullWebNoConfig;
         c.xff_trusted_hosts = vec!["127.0.0.1".into()];
     });
-    for mode in ["test_server", "backup_config", "browse_dir", "revoke_session"] {
+    for mode in [
+        "test_server",
+        "backup_config",
+        "browse_dir",
+        "revoke_session",
+    ] {
         let ext = client
             .get(format!("{base}?mode={mode}&apikey=test-api-key"))
             .header("x-forwarded-for", "203.0.113.42")
@@ -1063,7 +1094,11 @@ async fn test_backup_restore_and_browse_dir_path_boundaries() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&inside_toml).unwrap().permissions().mode() & 0o777;
+        let mode = std::fs::metadata(&inside_toml)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
         assert_eq!(mode, 0o600, "config backup must have 0600 permissions");
     }
 
@@ -1122,7 +1157,6 @@ async fn test_history_del_files_protects_shared_omit_subdir_dir() {
     let now = jiff::Timestamp::now().as_second();
     for (id, name) in [("h_tv_1", "Show.S01E01"), ("h_tv_2", "Show.S01E02")] {
         engine
-            
             .upsert_history_record(&HistoryRecord {
                 nzo_id: id.into(),
                 name: name.into(),
@@ -1162,9 +1196,18 @@ async fn test_history_del_files_protects_shared_omit_subdir_dir() {
         .json()
         .await
         .unwrap();
-    assert_eq!(resp["status"], false, "shared directory delete must be refused: {resp}");
-    assert!(shared_tv.exists(), "shared category dir must NOT be deleted");
-    assert!(shared_tv.join("ep2.mkv").exists(), "sibling job file must survive");
+    assert_eq!(
+        resp["status"], false,
+        "shared directory delete must be refused: {resp}"
+    );
+    assert!(
+        shared_tv.exists(),
+        "shared category dir must NOT be deleted"
+    );
+    assert!(
+        shared_tv.join("ep2.mkv").exists(),
+        "sibling job file must survive"
+    );
 
     handle.abort();
 }
@@ -1182,7 +1225,10 @@ async fn test_timed_pause_strict_validation_and_cancel_reason() {
             .await
             .unwrap();
         assert_eq!(r.status(), reqwest::StatusCode::BAD_REQUEST, "bad={bad}");
-        assert!(!engine.diagnostics().global_paused, "bad={bad} must not pause");
+        assert!(
+            !engine.diagnostics().global_paused,
+            "bad={bad} must not pause"
+        );
     }
 
     // 3s timed pause formats accurately as "Timed pause (3s)".
@@ -1253,7 +1299,9 @@ async fn test_url_base_trailing_slashes_and_ui_security_headers() {
         assert!(csp.contains("script-src 'nonce-"), "csp={csp}");
         assert!(csp.contains("frame-ancestors 'self'"), "csp={csp}");
         assert_eq!(
-            r.headers().get("x-frame-options").and_then(|v| v.to_str().ok()),
+            r.headers()
+                .get("x-frame-options")
+                .and_then(|v| v.to_str().ok()),
             Some("SAMEORIGIN")
         );
         assert_eq!(
@@ -1301,40 +1349,51 @@ async fn test_error_redaction_masked_url_rehydration_and_validation() {
             is_cart: false,
             allow_duplicates: false,
         });
-        c.notifications.push(nzbrush_core::config::NotificationChannel {
-            name: "hook1".into(),
-            enabled: true,
-            kind: nzbrush_core::config::NotificationChannelKind::Webhook {
-                url: format!("http://127.0.0.1:{dead_port}/hook?token=HOOKSECRET123"),
-                headers: std::collections::HashMap::new(),
-            },
-            events: vec![],
-            categories: vec![],
-        });
+        c.notifications
+            .push(nzbrush_core::config::NotificationChannel {
+                name: "hook1".into(),
+                enabled: true,
+                kind: nzbrush_core::config::NotificationChannelKind::Webhook {
+                    url: format!("http://127.0.0.1:{dead_port}/hook?token=HOOKSECRET123"),
+                    headers: std::collections::HashMap::new(),
+                },
+                events: vec![],
+                categories: vec![],
+            });
     });
 
     let client = reqwest::Client::new();
 
     // None of test_indexer, rss_preview, rss_now, test_notification, notification_records may leak secrets.
     let idx_err = client
-        .post(format!("{base}?mode=test_indexer&name=fast&apikey=test-api-key"))
+        .post(format!(
+            "{base}?mode=test_indexer&name=fast&apikey=test-api-key"
+        ))
         .send()
         .await
         .unwrap()
         .text()
         .await
         .unwrap();
-    assert!(!idx_err.contains("IDXSECRET999"), "test_indexer leaked: {idx_err}");
+    assert!(
+        !idx_err.contains("IDXSECRET999"),
+        "test_indexer leaked: {idx_err}"
+    );
 
     let rss_prev = client
-        .post(format!("{base}?mode=rss_preview&name=feed1&apikey=test-api-key"))
+        .post(format!(
+            "{base}?mode=rss_preview&name=feed1&apikey=test-api-key"
+        ))
         .send()
         .await
         .unwrap()
         .text()
         .await
         .unwrap();
-    assert!(!rss_prev.contains("RSSSECRET999"), "rss_preview leaked: {rss_prev}");
+    assert!(
+        !rss_prev.contains("RSSSECRET999"),
+        "rss_preview leaked: {rss_prev}"
+    );
 
     let rss_now = client
         .post(format!("{base}?mode=rss_now&apikey=test-api-key"))
@@ -1344,7 +1403,10 @@ async fn test_error_redaction_masked_url_rehydration_and_validation() {
         .text()
         .await
         .unwrap();
-    assert!(!rss_now.contains("RSSSECRET999"), "rss_now leaked: {rss_now}");
+    assert!(
+        !rss_now.contains("RSSSECRET999"),
+        "rss_now leaked: {rss_now}"
+    );
 
     let notif_test = client
         .post(format!(
@@ -1356,10 +1418,15 @@ async fn test_error_redaction_masked_url_rehydration_and_validation() {
         .text()
         .await
         .unwrap();
-    assert!(!notif_test.contains("HOOKSECRET123"), "test_notification leaked: {notif_test}");
+    assert!(
+        !notif_test.contains("HOOKSECRET123"),
+        "test_notification leaked: {notif_test}"
+    );
 
     let notif_recs = client
-        .get(format!("{base}?mode=notification_records&apikey=test-api-key"))
+        .get(format!(
+            "{base}?mode=notification_records&apikey=test-api-key"
+        ))
         .send()
         .await
         .unwrap()
@@ -1375,10 +1442,7 @@ async fn test_error_redaction_masked_url_rehydration_and_validation() {
     let mask = nzbrush_core::config::SECRET_MASK;
     let px_upd = client
         .post(format!("{base}?mode=set_proxy&apikey=test-api-key"))
-        .form(&[(
-            "socks5_url",
-            format!("socks5://pu:{mask}@127.0.0.1:18800"),
-        )])
+        .form(&[("socks5_url", format!("socks5://pu:{mask}@127.0.0.1:18800"))])
         .send()
         .await
         .unwrap();
@@ -1434,7 +1498,10 @@ async fn test_error_redaction_masked_url_rehydration_and_validation() {
         .post(format!("{base}?mode=set_rss&apikey=test-api-key"))
         .form(&[
             ("name", "feed1"),
-            ("filters_json", r#"[{"action":"require","pattern":"1080p"}]"#),
+            (
+                "filters_json",
+                r#"[{"action":"require","pattern":"1080p"}]"#,
+            ),
         ])
         .send()
         .await
@@ -1653,7 +1720,10 @@ async fn test_session_csrf_trusted_reverse_proxy_forwarded_host_and_trailing_api
         .header("x-csrf-token", &csrf)
         .header("sec-fetch-site", "same-origin")
         .header(reqwest::header::ORIGIN, "https://nas.example.test:8443")
-        .header("forwarded", "for=10.0.0.5;proto=https;host=\"nas.example.test:8443\"")
+        .header(
+            "forwarded",
+            "for=10.0.0.5;proto=https;host=\"nas.example.test:8443\"",
+        )
         .send()
         .await
         .unwrap();

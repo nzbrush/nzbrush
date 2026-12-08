@@ -29,7 +29,8 @@ pub fn is_obfuscated_filename(stem: &str) -> bool {
         return false;
     }
     let is_hex = stem.len() >= 16 && stem.chars().all(|c| c.is_ascii_hexdigit());
-    let has_no_sep = !stem.contains(' ') && !stem.contains('.') && !stem.contains('-') && !stem.contains('_');
+    let has_no_sep =
+        !stem.contains(' ') && !stem.contains('.') && !stem.contains('-') && !stem.contains('_');
     let digits = stem.chars().filter(|c| c.is_ascii_digit()).count();
     let letters = stem.chars().filter(|c| c.is_ascii_alphabetic()).count();
     let mixed_random = has_no_sep && stem.len() >= 16 && digits >= 3 && letters >= 3;
@@ -512,14 +513,19 @@ pub fn parse_media_name(input: &str) -> Option<ParsedMedia> {
     static MOVIE_RE: OnceLock<Regex> = OnceLock::new();
 
     let tv_ep = TV_EP_RE.get_or_init(|| {
-        Regex::new(r"(?i)^(.+?)[\.\s_-]+S(\d{1,2})E(\d{1,3})(?:[\.\s_-]+(.*?))?(?:\.(mkv|mp4|avi|bin))?$")
-            .unwrap()
+        Regex::new(
+            r"(?i)^(.+?)[\.\s_-]+S(\d{1,2})E(\d{1,3})(?:[\.\s_-]+(.*?))?(?:\.(mkv|mp4|avi|bin))?$",
+        )
+        .unwrap()
     });
     if let Some(c) = tv_ep.captures(input) {
         let show = clean_title(&c[1]);
         let season = c[2].parse().unwrap_or(1);
         let episode = c[3].parse().ok();
-        let ep_title = c.get(4).map(|m| clean_title(m.as_str())).unwrap_or_default();
+        let ep_title = c
+            .get(4)
+            .map(|m| clean_title(m.as_str()))
+            .unwrap_or_default();
         return Some(ParsedMedia::Tv {
             show,
             season,
@@ -529,7 +535,8 @@ pub fn parse_media_name(input: &str) -> Option<ParsedMedia> {
     }
 
     let tv_pack = TV_PACK_RE.get_or_init(|| {
-        Regex::new(r"(?i)^(.+?)[\.\s_-]+(?:S(\d{1,2})|Season[\.\s_-]+(\d{1,2}))(?:[\.\s_-]|$)").unwrap()
+        Regex::new(r"(?i)^(.+?)[\.\s_-]+(?:S(\d{1,2})|Season[\.\s_-]+(\d{1,2}))(?:[\.\s_-]|$)")
+            .unwrap()
     });
     if let Some(c) = tv_pack.captures(input) {
         let show = clean_title(&c[1]);
@@ -587,7 +594,9 @@ pub fn plan_file_sort(
     file_size: u64,
     cfg: &Config,
 ) -> SortPlan {
-    plan_file_sort_in_root(job_name, category, None, file_path, file_size, false, None, cfg)
+    plan_file_sort_in_root(
+        job_name, category, None, file_path, file_size, false, None, cfg,
+    )
 }
 
 /// Compute sorted/deobfuscated relative output path for a file inside a job rooted at `root_dir`.
@@ -708,7 +717,12 @@ pub fn plan_file_sort_in_root(
     let parsed_from_file = parse_media_name(&effective_filename);
     let parsed_from_job = parse_media_name(job_name);
     let parsed = match (parsed_from_file, parsed_from_job) {
-        (p @ Some(ParsedMedia::Tv { episode: Some(_), .. }), _) => p,
+        (
+            p @ Some(ParsedMedia::Tv {
+                episode: Some(_), ..
+            }),
+            _,
+        ) => p,
         (Some(p), None) => Some(p),
         (None, Some(p)) => Some(p),
         (Some(p), Some(_)) => Some(p),
@@ -996,10 +1010,18 @@ fn is_sample_file(path: &Path) -> bool {
             .to_string_lossy()
             .eq_ignore_ascii_case("sample")
     });
-    in_sample_dir || lower.contains("sample.") || lower.ends_with("-sample.mkv") || lower.ends_with(".sample")
+    in_sample_dir
+        || lower.contains("sample.")
+        || lower.ends_with("-sample.mkv")
+        || lower.ends_with(".sample")
 }
 
-fn matches_cleanup_patterns(rel_path: &str, filename: &str, ext: &str, patterns: &[String]) -> bool {
+fn matches_cleanup_patterns(
+    rel_path: &str,
+    filename: &str,
+    ext: &str,
+    patterns: &[String],
+) -> bool {
     let rel_l = rel_path.to_ascii_lowercase();
     let fname_l = filename.to_ascii_lowercase();
     let ext_l = ext.to_ascii_lowercase();
@@ -1032,7 +1054,8 @@ fn matches_cleanup_patterns(rel_path: &str, filename: &str, ext: &str, patterns:
         }
         // Exact filename match or extension match (with or without leading dot)
         let p_no_dot = p.trim_start_matches('.');
-        if fname_l == p || (!ext_l.is_empty() && ext_l == p_no_dot && !p.contains('.'))
+        if fname_l == p
+            || (!ext_l.is_empty() && ext_l == p_no_dot && !p.contains('.'))
             || (!ext_l.is_empty() && p.starts_with('.') && ext_l == p_no_dot)
         {
             return true;
@@ -1165,7 +1188,10 @@ mod tests {
 
         let plan_sample = plan_file_sort("Release.2026", "*", &sample_mkv, 5 * 1024 * 1024, &cfg);
         assert!(!plan_sample.deobfuscated);
-        assert_eq!(plan_sample.relative_output_path, PathBuf::from("sample.mkv"));
+        assert_eq!(
+            plan_sample.relative_output_path,
+            PathBuf::from("sample.mkv")
+        );
 
         let plan_main = plan_file_sort("Release.2026", "*", &main_mkv, 500 * 1024 * 1024, &cfg);
         assert!(plan_main.deobfuscated);
@@ -1180,7 +1206,14 @@ mod tests {
 
         // 2) Auxiliary subdirectories (`Extras`, `Proof`, `Subtitles`, `Featurettes`) never rename
         //    even if the file inside has a generic or hex-obfuscated stem.
-        for aux in ["Extras", "Proof", "Subtitles", "Featurettes", "samples", "subs"] {
+        for aux in [
+            "Extras",
+            "Proof",
+            "Subtitles",
+            "Featurettes",
+            "samples",
+            "subs",
+        ] {
             let aux_dir = rel_dir.join(aux);
             std::fs::create_dir_all(&aux_dir).unwrap();
             let aux_clip = aux_dir.join("clip.mkv");
@@ -1192,13 +1225,21 @@ mod tests {
             let aux_hex = aux_dir.join("deadbeef01234567deadbeef01234567.mkv");
             std::fs::write(&aux_hex, b"aux").unwrap();
             let p_hex = plan_file_sort("Release.2026", "*", &aux_hex, 2 * 1024 * 1024, &cfg);
-            assert!(!p_hex.deobfuscated, "hex file in aux dir {aux} must not collide");
+            assert!(
+                !p_hex.deobfuscated,
+                "hex file in aux dir {aux} must not collide"
+            );
         }
 
         // 3) Top-level files whose stem contains sample/proof (token or prefix/suffix) are never renamed.
         let aux_stem_dir = dir.path().join("AuxStemJob");
         std::fs::create_dir_all(&aux_stem_dir).unwrap();
-        for fname in ["sample01.mkv", "proof.mkv", "releaseproof.mkv", "mysample.mkv"] {
+        for fname in [
+            "sample01.mkv",
+            "proof.mkv",
+            "releaseproof.mkv",
+            "mysample.mkv",
+        ] {
             let fpath = aux_stem_dir.join(fname);
             std::fs::write(&fpath, b"data").unwrap();
             let p = plan_file_sort("Movie.2026", "*", &fpath, 2 * 1024 * 1024, &cfg);
@@ -1224,7 +1265,13 @@ mod tests {
         std::fs::create_dir_all(&obf_dir).unwrap();
         let hex_bin = obf_dir.join("0123456789abcdef0123456789abcdef.bin");
         std::fs::write(&hex_bin, b"payload").unwrap();
-        let p_obf = plan_file_sort("Audit.Show.S01E02.1080p", "*", &hex_bin, 2 * 1024 * 1024, &cfg);
+        let p_obf = plan_file_sort(
+            "Audit.Show.S01E02.1080p",
+            "*",
+            &hex_bin,
+            2 * 1024 * 1024,
+            &cfg,
+        );
         assert!(p_obf.deobfuscated);
         assert_eq!(
             p_obf.relative_output_path,
@@ -1233,8 +1280,13 @@ mod tests {
 
         // Now create the destination file so collision guard prevents renaming.
         std::fs::write(obf_dir.join("Audit.Show.S01E02.1080p.bin"), b"existing").unwrap();
-        let p_collide =
-            plan_file_sort("Audit.Show.S01E02.1080p", "*", &hex_bin, 2 * 1024 * 1024, &cfg);
+        let p_collide = plan_file_sort(
+            "Audit.Show.S01E02.1080p",
+            "*",
+            &hex_bin,
+            2 * 1024 * 1024,
+            &cfg,
+        );
         assert!(!p_collide.deobfuscated);
         assert_eq!(
             p_collide.relative_output_path,
@@ -1256,7 +1308,9 @@ mod tests {
             assert!(is_archive_or_aux_file(&p, ext), "{ext} must count by name");
         }
         // Rolled-over volumes count only with a RAR signature.
-        for ext in ["s00", "S00", "t99", "u81", "w64", "z80", "s19", "x86", "z99"] {
+        for ext in [
+            "s00", "S00", "t99", "u81", "w64", "z80", "s19", "x86", "z99",
+        ] {
             let p = dir.path().join(format!("vol.{ext}"));
             std::fs::write(&p, &rar).unwrap();
             assert!(is_archive_or_aux_file(&p, ext), "{ext} with RAR signature");

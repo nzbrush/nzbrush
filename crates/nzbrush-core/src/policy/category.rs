@@ -44,7 +44,10 @@ pub fn extract_filename_category_prefix(filename: &str) -> Option<(String, Strin
 }
 
 /// Match a category by exact name or ordered `groups` prefix/wildcard rules.
-fn find_category_config<'a>(categories: &'a [CategoryConfig], candidate: &str) -> Option<&'a CategoryConfig> {
+fn find_category_config<'a>(
+    categories: &'a [CategoryConfig],
+    candidate: &str,
+) -> Option<&'a CategoryConfig> {
     let trimmed = candidate.trim();
     if trimmed.is_empty() || trimmed == "*" {
         return None;
@@ -198,16 +201,19 @@ pub fn resolve_category(
 
     let (target_base_dir, omit_job_subdir) = resolve_category_dir(&cfg.complete_dir, &cat_cfg.dir);
 
-    let pp_level = explicit_pp
-        .or(cat_cfg.pp)
-        .unwrap_or(cfg.default_pp);
+    let pp_level = explicit_pp.or(cat_cfg.pp).unwrap_or(cfg.default_pp);
     let priority = explicit_priority
         .or(cat_cfg.priority)
         .unwrap_or(Priority::Normal);
     let script = explicit_script
         .filter(|s| !s.is_empty() && *s != "Default")
         .map(String::from)
-        .or_else(|| cat_cfg.script.clone().filter(|s| !s.is_empty() && s != "Default"))
+        .or_else(|| {
+            cat_cfg
+                .script
+                .clone()
+                .filter(|s| !s.is_empty() && s != "Default")
+        })
         .unwrap_or_default();
 
     ResolvedCategory {

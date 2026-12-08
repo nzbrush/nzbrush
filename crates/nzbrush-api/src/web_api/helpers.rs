@@ -156,10 +156,12 @@ pub(crate) fn rehydrate_masked_url(
         return Ok(ex.to_string());
     }
 
-    let mut sub_url = url::Url::parse(sub)
-        .map_err(|_| "Invalid URL containing masked secret placeholder; enter the full URL".to_string())?;
-    let ex_url = url::Url::parse(ex)
-        .map_err(|_| "Stored URL cannot be parsed to restore masked secret; enter the full URL".to_string())?;
+    let mut sub_url = url::Url::parse(sub).map_err(|_| {
+        "Invalid URL containing masked secret placeholder; enter the full URL".to_string()
+    })?;
+    let ex_url = url::Url::parse(ex).map_err(|_| {
+        "Stored URL cannot be parsed to restore masked secret; enter the full URL".to_string()
+    })?;
 
     if for_test && url_target_identity(sub) != url_target_identity(ex) {
         return Err(
@@ -179,7 +181,11 @@ pub(crate) fn rehydrate_masked_url(
         }
     }
 
-    if sub_url.query().map(|q| q.contains(SECRET_MASK)).unwrap_or(false) {
+    if sub_url
+        .query()
+        .map(|q| q.contains(SECRET_MASK))
+        .unwrap_or(false)
+    {
         let mut stored_q: HashMap<String, Vec<String>> = HashMap::new();
         for (k, v) in ex_url.query_pairs() {
             stored_q
@@ -321,12 +327,8 @@ pub(super) fn resolve_path_within_roots(
         let parent = raw_path
             .parent()
             .ok_or_else(|| "Target path must include a parent directory".to_string())?;
-        let canon_parent = std::fs::canonicalize(parent).map_err(|_| {
-            format!(
-                "Parent directory '{}' does not exist",
-                parent.display()
-            )
-        })?;
+        let canon_parent = std::fs::canonicalize(parent)
+            .map_err(|_| format!("Parent directory '{}' does not exist", parent.display()))?;
         if !canon_roots.iter().any(|r| canon_parent.starts_with(r)) {
             return Err(format!(
                 "Path '{}' is outside allowed root directories",

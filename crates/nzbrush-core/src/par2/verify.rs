@@ -50,7 +50,6 @@ pub fn refresh_recovery_slices(
     Ok(added)
 }
 
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Par2RepairReport {
     pub set_id: String,
@@ -86,7 +85,10 @@ pub(super) fn verify_file_md5_streaming(
         read_bytes += n as u64;
     }
     let actual_md5: [u8; 16] = hasher.finalize().into();
-    Ok((actual_md5 == *expected_md5 && read_bytes == expected_len, read_bytes))
+    Ok((
+        actual_md5 == *expected_md5 && read_bytes == expected_len,
+        read_bytes,
+    ))
 }
 
 /// Verify all recovery files in a PAR2 set, reusing per-slice streaming verification results
@@ -626,7 +628,9 @@ fn verify_par2_set_phase2_inner(
     cancel: Option<&AtomicBool>,
 ) -> Result<()> {
     if set.slice_size == 0 {
-        return Err(NzbError::Par2("PAR2 set missing Main packet / slice_size".into()));
+        return Err(NzbError::Par2(
+            "PAR2 set missing Main packet / slice_size".into(),
+        ));
     }
     let slice_size = set.slice_size as usize;
 
@@ -962,11 +966,10 @@ fn verify_par2_set_phase2_inner(
                 if expected_len == slice_size {
                     let crc = csums[sidx].crc32;
                     crc_bitmap_set(&mut crc_bitmap, crc);
-                    full_crc_map.entry(crc).or_default().push((
-                        f_idx,
-                        sidx,
-                        csums[sidx].md5,
-                    ));
+                    full_crc_map
+                        .entry(crc)
+                        .or_default()
+                        .push((f_idx, sidx, csums[sidx].md5));
                     still_damaged.insert((f_idx, sidx));
                 } else if expected_len > 0 {
                     tail_targets.push(TailSliceTarget {
@@ -1097,8 +1100,8 @@ fn verify_par2_set_phase2_inner(
                                 continue;
                             }
                             // Reuse Phase 1 cached bytes when the whole interval is already in memory.
-                            let all_cached = (rs..re)
-                                .all(|s| phase1_damaged_cache.contains_key(&(f_idx, s)));
+                            let all_cached =
+                                (rs..re).all(|s| phase1_damaged_cache.contains_key(&(f_idx, s)));
                             if all_cached {
                                 let cached_total: usize = (rs..re)
                                     .map(|s| phase1_damaged_cache[&(f_idx, s)].len())
@@ -1106,7 +1109,8 @@ fn verify_par2_set_phase2_inner(
                                 if cached_total as u64 == range_len {
                                     let mut mem_buf = Vec::with_capacity(cached_total);
                                     for s in rs..re {
-                                        mem_buf.extend_from_slice(&phase1_damaged_cache[&(f_idx, s)]);
+                                        mem_buf
+                                            .extend_from_slice(&phase1_damaged_cache[&(f_idx, s)]);
                                     }
                                     scan_buffer_sliding_window(
                                         &mem_buf,
@@ -1254,8 +1258,7 @@ fn verify_par2_set_phase2_inner(
         || has_unsafe
         || vrep.files.iter().any(|f| f.needs_reconstruction);
     vrep.repairable = !has_unsafe
-        && (!vrep.needs_repair
-            || vrep.available_recovery_slices >= vrep.missing_or_damaged_slices);
+        && (!vrep.needs_repair || vrep.available_recovery_slices >= vrep.missing_or_damaged_slices);
 
     Ok(())
 }
@@ -1298,7 +1301,14 @@ pub fn verify_par2_set_phase2_cancellable(
     cancel: Option<&AtomicBool>,
 ) -> Result<()> {
     let empty_cache = Phase1DamagedCache::new();
-    verify_par2_set_phase2_inner(set, work_dir, vrep, exclude_extra_files, &empty_cache, cancel)
+    verify_par2_set_phase2_inner(
+        set,
+        work_dir,
+        vrep,
+        exclude_extra_files,
+        &empty_cache,
+        cancel,
+    )
 }
 
 /// Verify all recovery files in a PAR2 set (Phase 1 followed by Phase 2 if repair is needed),
@@ -1378,12 +1388,5 @@ pub fn verify_par2_set_cancellable(
     full_md5_verify: bool,
     cancel: Option<&AtomicBool>,
 ) -> Result<Par2VerifyReport> {
-    verify_par2_set_with_threads_cancellable(
-        set,
-        work_dir,
-        streaming,
-        full_md5_verify,
-        0,
-        cancel,
-    )
+    verify_par2_set_with_threads_cancellable(set, work_dir, streaming, full_md5_verify, 0, cancel)
 }

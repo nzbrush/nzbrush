@@ -214,7 +214,8 @@ pub(super) async fn backfill_par2_for_assembler_async(
     full_md5_verify: bool,
     metrics: &Arc<nzbrush_core::storage::StorageMetrics>,
 ) -> Result<()> {
-    let disk_reads = assembler.prepare_backfill_par2(spec, filename, streaming_par2, full_md5_verify);
+    let disk_reads =
+        assembler.prepare_backfill_par2(spec, filename, streaming_par2, full_md5_verify);
     if disk_reads.is_empty() {
         return Ok(());
     }
@@ -234,8 +235,7 @@ pub(super) async fn backfill_par2_for_assembler_async(
             if scratch.len() < len {
                 scratch.resize(len, 0);
             }
-            if f.seek(SeekFrom::Start(start)).is_err()
-                || f.read_exact(&mut scratch[..len]).is_err()
+            if f.seek(SeekFrom::Start(start)).is_err() || f.read_exact(&mut scratch[..len]).is_err()
             {
                 continue;
             }
@@ -472,7 +472,6 @@ pub(super) fn cached_resume_matches_disk(path: &Path, cached: &CleanFileResumeSt
         .unwrap_or(false)
 }
 
-
 impl NzbEngine {
     pub(super) fn clear_clean_resume_cache_for_job(&self, nzo_id: &str) {
         self.clean_resume_cache
@@ -559,8 +558,7 @@ impl NzbEngine {
         for file_idx in keys {
             if let Some(mut af) = active_files.remove(&file_idx) {
                 leftover_clean_files.remove(&file_idx);
-                let flush_ok =
-                    af.assembler.flush_all().is_ok() && af.assembler.cached_bytes() == 0;
+                let flush_ok = af.assembler.flush_all().is_ok() && af.assembler.cached_bytes() == 0;
                 af.assembler.close_open_file();
                 if !flush_ok {
                     streaming_par2.clear_file_state(&af.file.filename);
@@ -832,12 +830,7 @@ impl NzbEngine {
             }
         }
         for df in deferred_tentative.drain(..) {
-            self.save_clean_resume_state_for_deferred(
-                nzo_id,
-                df,
-                direct_write,
-                cache_limit_bytes,
-            );
+            self.save_clean_resume_state_for_deferred(nzo_id, df, direct_write, cache_limit_bytes);
         }
         self.clean_par2_cache
             .lock()
@@ -985,9 +978,9 @@ impl NzbEngine {
                 None
             };
             if !records.is_empty() || snap_json.is_some() {
-                let _ = self
-                    .store
-                    .save_clean_restart_state(&nzo_id, &records, snap_json.as_deref());
+                let _ =
+                    self.store
+                        .save_clean_restart_state(&nzo_id, &records, snap_json.as_deref());
             }
         }
     }
@@ -1013,7 +1006,8 @@ pub(super) fn compute_streaming_par2_slice_work(
         return StreamingPar2Work::None;
     }
     if full_md5 {
-        let hits = verify_par2_range_fast(spec, offset, data, spec.length, Some(actual_crc32), true);
+        let hits =
+            verify_par2_range_fast(spec, offset, data, spec.length, Some(actual_crc32), true);
         if hits.is_empty() {
             StreamingPar2Work::None
         } else {
@@ -1264,7 +1258,12 @@ pub(super) async fn reconcile_newly_registered_par2(
                     true,
                 )?;
                 completed_for_du.insert(df.order_idx, Some(df.fpath));
-                drain_direct_unpack_ordered(direct_unpacker, completed_for_du, next_du_order, DirectUnpacker::feed_volume);
+                drain_direct_unpack_ordered(
+                    direct_unpacker,
+                    completed_for_du,
+                    next_du_order,
+                    DirectUnpacker::feed_volume,
+                );
             }
             Err(NzbError::DiskFull(msg)) => {
                 still_deferred.extend(drained);
@@ -1277,8 +1276,8 @@ pub(super) async fn reconcile_newly_registered_par2(
                 let par2_verify_enabled =
                     job.pp_level.as_i32() >= PostProcessLevel::Repair.as_i32();
                 let had_overlap = df.assembler.overlap_conflict().is_some();
-                let full_auth_verify = par2_verify_enabled
-                    && df.assembler.has_complete_written_coverage(spec.length);
+                let full_auth_verify =
+                    par2_verify_enabled && df.assembler.has_complete_written_coverage(spec.length);
                 if df.overlap_reject_count > 0 && !full_auth_verify {
                     *missing_data_segments += df.overlap_reject_count;
                 }
@@ -1298,7 +1297,12 @@ pub(super) async fn reconcile_newly_registered_par2(
                     du.abort("Incomplete/corrupt volume requires PAR2 repair");
                 }
                 completed_for_du.insert(df.order_idx, None);
-                drain_direct_unpack_ordered(direct_unpacker, completed_for_du, next_du_order, DirectUnpacker::feed_volume);
+                drain_direct_unpack_ordered(
+                    direct_unpacker,
+                    completed_for_du,
+                    next_du_order,
+                    DirectUnpacker::feed_volume,
+                );
                 if !has_par2_recovery && !(had_overlap && full_auth_verify) {
                     still_deferred.extend(drained);
                     *deferred_tentative = still_deferred;
@@ -1366,7 +1370,10 @@ pub(super) async fn finalize_or_defer_active_file(
         && af.assembler.overlap_conflict().is_none()
     {
         if let Some(contig) = af.assembler.contiguous_complete_len() {
-            if loaded_par2_sets.as_ref().is_some_and(|sets| !sets.is_empty()) {
+            if loaded_par2_sets
+                .as_ref()
+                .is_some_and(|sets| !sets.is_empty())
+            {
                 let _ = af.assembler.apply_authoritative_size(contig)?;
             }
         }
@@ -1398,8 +1405,7 @@ pub(super) async fn finalize_or_defer_active_file(
 
     if !is_par2_on_disk
         && af.assembler.authoritative_size().is_none()
-        && (af.assembler.has_tentative_size_conflict()
-            || af.assembler.overlap_conflict().is_some())
+        && (af.assembler.has_tentative_size_conflict() || af.assembler.overlap_conflict().is_some())
         && has_more_files
     {
         af.assembler.close_open_file();
@@ -1421,13 +1427,13 @@ pub(super) async fn finalize_or_defer_active_file(
     // Even if a `.par2` volume had a missing middle segment (gap) or tentative size conflict,
     // register any valid MD5-authenticated metadata packets present on disk!
     let register_loaded_par2 = async |streaming_par2: &mut StreamingPar2Verifier,
-                                          job: &mut JobRecord,
-                                          active_files: &mut HashMap<usize, ActiveFileState>,
-                                          deferred_tentative: &mut Vec<DeferredTentativeFile>,
-                                          direct_unpacker: &mut Option<DirectUnpacker>,
-                                          completed_for_du: &mut BTreeMap<usize, Option<PathBuf>>,
-                                          next_du_order: &mut usize,
-                                          missing_data_segments: &mut usize|
+                                      job: &mut JobRecord,
+                                      active_files: &mut HashMap<usize, ActiveFileState>,
+                                      deferred_tentative: &mut Vec<DeferredTentativeFile>,
+                                      direct_unpacker: &mut Option<DirectUnpacker>,
+                                      completed_for_du: &mut BTreeMap<usize, Option<PathBuf>>,
+                                      next_du_order: &mut usize,
+                                      missing_data_segments: &mut usize|
            -> Result<Option<DownloadPhaseOutcome>> {
         if let Some(ref sets) = loaded_par2_sets {
             let mut registered_any = false;
@@ -1482,7 +1488,12 @@ pub(super) async fn finalize_or_defer_active_file(
                 }
             }
             completed_for_du.insert(af.order_idx, Some(af.fpath));
-            drain_direct_unpack_ordered(direct_unpacker, completed_for_du, next_du_order, DirectUnpacker::feed_volume);
+            drain_direct_unpack_ordered(
+                direct_unpacker,
+                completed_for_du,
+                next_du_order,
+                DirectUnpacker::feed_volume,
+            );
             Ok(None)
         }
         Err(NzbError::DiskFull(msg)) => Ok(Some(DownloadPhaseOutcome::PausedByDiskFull(msg))),
@@ -1515,8 +1526,7 @@ pub(super) async fn finalize_or_defer_active_file(
                 }
             }
 
-            let par2_verify_enabled =
-                job.pp_level.as_i32() >= PostProcessLevel::Repair.as_i32();
+            let par2_verify_enabled = job.pp_level.as_i32() >= PostProcessLevel::Repair.as_i32();
             let auth_size = af.assembler.authoritative_size();
             let full_auth_verify = par2_verify_enabled
                 && auth_size.is_some_and(|len| af.assembler.has_complete_written_coverage(len));
@@ -1547,7 +1557,12 @@ pub(super) async fn finalize_or_defer_active_file(
                 du.abort("Incomplete/corrupt volume requires PAR2 repair");
             }
             completed_for_du.insert(af.order_idx, None);
-            drain_direct_unpack_ordered(direct_unpacker, completed_for_du, next_du_order, DirectUnpacker::feed_volume);
+            drain_direct_unpack_ordered(
+                direct_unpacker,
+                completed_for_du,
+                next_du_order,
+                DirectUnpacker::feed_volume,
+            );
 
             // Per-file check: an unprotected file with conflicting yEnc sizes or conflicting
             // overlapping segments fails immediately unless THIS file itself is missing its
@@ -1613,7 +1628,12 @@ pub(super) fn finalize_unmatched_deferred_files(
             du.abort("Conflicting yEnc file assembly without matching PAR2");
         }
         completed_for_du.insert(df.order_idx, None);
-        drain_direct_unpack_ordered(direct_unpacker, completed_for_du, next_du_order, DirectUnpacker::feed_volume);
+        drain_direct_unpack_ordered(
+            direct_unpacker,
+            completed_for_du,
+            next_du_order,
+            DirectUnpacker::feed_volume,
+        );
         let file_missing_hash16k_prefix =
             df.assembler.contiguous_verified_prefix() < 16384 && df.verified_segment_count > 0;
         let can_attempt_par2_rolling_rescue = file_missing_hash16k_prefix

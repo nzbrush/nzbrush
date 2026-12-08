@@ -293,7 +293,11 @@ pub(super) const MAX_GROUP_SCRATCH_BYTES: usize = 4 * 1024 * 1024;
 
 /// Verify `expected.len()` (<= `md5_lanes::MAX_LANES`) full, adjacent equal-sized slices with
 /// multi-buffer MD5, without altering the last-slice zero padding rules.
-pub(super) fn verify_slice_group(data: &[u8], size: usize, expected: &[Par2SliceChecksum]) -> Vec<bool> {
+pub(super) fn verify_slice_group(
+    data: &[u8],
+    size: usize,
+    expected: &[Par2SliceChecksum],
+) -> Vec<bool> {
     let g = expected.len();
     debug_assert!((1..=md5_lanes::MAX_LANES).contains(&g));
     let mut slices: [&[u8]; md5_lanes::MAX_LANES] = [&[]; md5_lanes::MAX_LANES];
@@ -886,9 +890,8 @@ impl StreamingPar2Verifier {
     /// registered PAR2 sets or verification state for other files in the job.
     pub fn clear_file_state(&mut self, filename: &str) {
         if let Some(removed) = self.verified.remove(filename) {
-            self.streaming_verified_slices = self
-                .streaming_verified_slices
-                .saturating_sub(removed.len());
+            self.streaming_verified_slices =
+                self.streaming_verified_slices.saturating_sub(removed.len());
         }
         self.partial_crcs.remove(filename);
     }
@@ -1163,7 +1166,13 @@ impl StreamingPar2Verifier {
 
     /// Feed a full contiguous file buffer or aligned slices from download memory.
     /// Any complete PAR2 slice within `[offset, offset + data.len())` is verified immediately!
-    pub fn feed_contiguous_range(&mut self, filename: &str, offset: u64, data: &[u8], file_len: u64) {
+    pub fn feed_contiguous_range(
+        &mut self,
+        filename: &str,
+        offset: u64,
+        data: &[u8],
+        file_len: u64,
+    ) {
         self.feed_contiguous_range_with_mode(filename, offset, data, file_len, None, false);
     }
 

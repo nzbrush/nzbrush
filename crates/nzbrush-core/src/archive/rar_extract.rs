@@ -3,16 +3,16 @@ use super::io_helpers::{
     map_write_io_error, safe_join_extract_path, ArchiveFormat, ExtractOptions, ExtractOutcome,
     ExtractReport, PasswordCandidate,
 };
-use crate::error::{NzbError, Result};
 use super::rar::{
     create_rar4_volumes_real, decode_rar_file_payload_ex, decode_rar_file_to_file,
-    decode_rar_file_to_file_with_options, parse_any_rar_volume,
-    parse_rar_volume_headers_from_file, parse_rar_volume_headers_from_file_cached,
-    parse_rar_volume_headers_from_file_cancellable, rar4_derive_aes128_key_iv_cached,
-    rar5_derive_keys_cached, rar5_mac_blake2, rar5_mac_crc32, AesCbcStreamDecryptor,
-    Blake2spHasher, Rar5EncryptionInfo, Rar5StreamDecoder, RarArchiveDecoderState,
-    RarChunkDiskSlice, RarDecodeFailure, RarFileStreamSpec, RarKeyCache, RarVolumeHeaderInfo,
+    decode_rar_file_to_file_with_options, parse_any_rar_volume, parse_rar_volume_headers_from_file,
+    parse_rar_volume_headers_from_file_cached, parse_rar_volume_headers_from_file_cancellable,
+    rar4_derive_aes128_key_iv_cached, rar5_derive_keys_cached, rar5_mac_blake2, rar5_mac_crc32,
+    AesCbcStreamDecryptor, Blake2spHasher, Rar5EncryptionInfo, Rar5StreamDecoder,
+    RarArchiveDecoderState, RarChunkDiskSlice, RarDecodeFailure, RarFileStreamSpec, RarKeyCache,
+    RarVolumeHeaderInfo,
 };
+use crate::error::{NzbError, Result};
 use std::fs::File;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -269,7 +269,11 @@ pub fn is_first_rar_volume(path: &Path) -> bool {
     if let Ok(info) = parse_rar_volume_headers_from_file(path, None) {
         return info.is_first_volume
             || (!info.is_multivolume && !info.chunks.is_empty())
-            || info.chunks.first().map(|c| !c.split_before).unwrap_or(false);
+            || info
+                .chunks
+                .first()
+                .map(|c| !c.split_before)
+                .unwrap_or(false);
     }
     false
 }
@@ -821,11 +825,7 @@ impl DirectUnpacker {
     }
 
     /// Convenience constructor accepting raw password strings.
-    pub fn with_password_strings(
-        unpack_dir: PathBuf,
-        flat: bool,
-        passwords: Vec<String>,
-    ) -> Self {
+    pub fn with_password_strings(unpack_dir: PathBuf, flat: bool, passwords: Vec<String>) -> Self {
         let candidates = passwords
             .into_iter()
             .filter(|s| !s.trim().is_empty())
@@ -993,8 +993,7 @@ impl DirectUnpacker {
         };
 
         if !self.started {
-            if !info.is_first_volume
-                && info.chunks.first().map(|c| c.split_before).unwrap_or(true)
+            if !info.is_first_volume && info.chunks.first().map(|c| c.split_before).unwrap_or(true)
             {
                 self.abort("First volume arrived out of order or obfuscated");
                 return Ok(false);
@@ -1121,12 +1120,11 @@ impl DirectUnpacker {
                 }
 
                 let desired_target = target;
-                let (target, reserved_file) = match create_unique_rar_extract_file(&desired_target) {
+                let (target, reserved_file) = match create_unique_rar_extract_file(&desired_target)
+                {
                     Ok(pair) => pair,
                     Err(e) => {
-                        self.abort(&format!(
-                            "Direct Unpack failed to create output file: {e}"
-                        ));
+                        self.abort(&format!("Direct Unpack failed to create output file: {e}"));
                         return Err(e.into());
                     }
                 };
@@ -1209,10 +1207,7 @@ impl DirectUnpacker {
                     let to_read = (read_buf.len() as u64).min(remaining) as usize;
                     let n = vf.read(&mut read_buf[..to_read])?;
                     if n == 0 {
-                        self.abort(&format!(
-                            "Truncated RAR volume chunk on '{}'",
-                            ch.filename
-                        ));
+                        self.abort(&format!("Truncated RAR volume chunk on '{}'", ch.filename));
                         return Ok(false);
                     }
                     remaining -= n as u64;
@@ -1475,7 +1470,11 @@ impl DirectUnpacker {
 
     pub fn finish(mut self) -> Option<ExtractReport> {
         self.progress.store(0, Ordering::Relaxed);
-        if !self.started || self.aborted || self.expecting_more_volumes || !self.active_files.is_empty() {
+        if !self.started
+            || self.aborted
+            || self.expecting_more_volumes
+            || !self.active_files.is_empty()
+        {
             self.active_files.clear();
             if self.unpack_dir.exists() {
                 let _ = std::fs::remove_dir_all(&self.unpack_dir);
@@ -1504,4 +1503,3 @@ impl Drop for DirectUnpacker {
         }
     }
 }
-

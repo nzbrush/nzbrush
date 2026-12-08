@@ -37,7 +37,9 @@ pub(crate) fn make_deterministic_payload(size: usize) -> Vec<u8> {
     let mut buf = vec![0u8; size];
     let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
     for b in &mut buf {
-        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         *b = (state >> 56) as u8;
     }
     buf
@@ -90,8 +92,8 @@ async fn test_par2_range_and_plus_recovery_volume_equivalence_when_optional_volu
     let payload_path = payload_dir.join("payload.bin");
     std::fs::write(&payload_path, &payload).unwrap();
 
-    let par2_paths = create_par2_set(&[payload_path], &payload_dir, "proof", 16_384, &[(0, 2)])
-        .unwrap();
+    let par2_paths =
+        create_par2_set(&[payload_path], &payload_dir, "proof", 16_384, &[(0, 2)]).unwrap();
     let idx_bytes = std::fs::read(&par2_paths[0]).unwrap();
     let vol_bytes = std::fs::read(&par2_paths[1]).unwrap();
 
@@ -148,7 +150,10 @@ async fn test_par2_range_and_plus_recovery_volume_equivalence_when_optional_volu
 
         // Confirm classification stored in SQLite
         let db_files = engine.get_job_files(&nzo_id).unwrap();
-        let idx_rec = db_files.iter().find(|f| f.filename == "proof.par2").unwrap();
+        let idx_rec = db_files
+            .iter()
+            .find(|f| f.filename == "proof.par2")
+            .unwrap();
         assert!(idx_rec.is_par2 && !idx_rec.is_par2_recovery);
         let vol_rec = db_files.iter().find(|f| f.filename == vol_name).unwrap();
         assert!(vol_rec.is_par2 && vol_rec.is_par2_recovery);
@@ -163,7 +168,10 @@ async fn test_par2_range_and_plus_recovery_volume_equivalence_when_optional_volu
             job.fail_message
         );
         let final_dir = job.final_dir.unwrap();
-        assert_eq!(sha256_hex(&read_published_payload(&final_dir)), expected_sha);
+        assert_eq!(
+            sha256_hex(&read_published_payload(&final_dir)),
+            expected_sha
+        );
 
         // Optional recovery volume articles must never have been requested
         let requested: HashSet<String> = nntp_state.requested_ids.lock().iter().cloned().collect();
@@ -263,7 +271,10 @@ async fn test_par2_range_recovery_volume_fetches_by_missing_slice_count_and_repa
         job.fail_message
     );
     let final_dir = job.final_dir.unwrap();
-    assert_eq!(sha256_hex(&read_published_payload(&final_dir)), expected_sha);
+    assert_eq!(
+        sha256_hex(&read_published_payload(&final_dir)),
+        expected_sha
+    );
 
     let requested: HashSet<String> = nntp_state.requested_ids.lock().iter().cloned().collect();
     for mid in &vol2_mids {
@@ -286,8 +297,8 @@ async fn test_par2_range_recovery_volume_fetches_by_missing_slice_count_and_repa
 /// are reclassified on BOTH normal `retry_job` AND restart (`StateStore::open` / `NzbEngine::new`),
 /// while preserving all already-`verified` data segments without re-fetching them.
 #[tokio::test]
-async fn test_historical_misclassified_range_par2_reclassifies_on_retry_and_restart_preserving_verified_segments()
-{
+async fn test_historical_misclassified_range_par2_reclassifies_on_retry_and_restart_preserving_verified_segments(
+) {
     let tmp = TempDir::new().unwrap();
     let payload_dir = tmp.path().join("src");
     std::fs::create_dir_all(&payload_dir).unwrap();
@@ -378,7 +389,6 @@ async fn test_historical_misclassified_range_par2_reclassifies_on_retry_and_rest
             .file_index;
 
         engine
-            
             .mark_segments_verified_batch(
                 &nzo_id,
                 payload_fidx,
@@ -387,7 +397,6 @@ async fn test_historical_misclassified_range_par2_reclassifies_on_retry_and_rest
             )
             .unwrap();
         engine
-            
             .update_job_file_meta(
                 &nzo_id,
                 payload_fidx,
@@ -436,10 +445,7 @@ async fn test_historical_misclassified_range_par2_reclassifies_on_retry_and_rest
             vol_after.is_par2_recovery,
             "normal Retry must reclassify legacy.vol31-63.par2 as is_par2_recovery=true"
         );
-        let payload_segs = engine
-            
-            .get_file_segments(&nzo_id, payload_fidx)
-            .unwrap();
+        let payload_segs = engine.get_file_segments(&nzo_id, payload_fidx).unwrap();
         assert_eq!(
             payload_segs[0].state,
             SegmentState::Verified,
@@ -514,23 +520,26 @@ async fn test_historical_misclassified_range_par2_reclassifies_on_retry_and_rest
                 .unwrap()
                 .file_index;
 
-            eng1
-                .mark_segments_verified_batch(
-                    &nzo_id,
-                    payload_fidx,
-                    &[(1, 0, slice_size as u64, crc32fast::hash(&payload[..slice_size]))],
+            eng1.mark_segments_verified_batch(
+                &nzo_id,
+                payload_fidx,
+                &[(
+                    1,
+                    0,
                     slice_size as u64,
-                )
-                .unwrap();
-            eng1
-                .update_job_file_meta(
-                    &nzo_id,
-                    payload_fidx,
-                    Some(payload.len() as u64),
-                    Some(crc32fast::hash(&payload)),
-                    false,
-                )
-                .unwrap();
+                    crc32fast::hash(&payload[..slice_size]),
+                )],
+                slice_size as u64,
+            )
+            .unwrap();
+            eng1.update_job_file_meta(
+                &nzo_id,
+                payload_fidx,
+                Some(payload.len() as u64),
+                Some(crc32fast::hash(&payload)),
+                false,
+            )
+            .unwrap();
 
             let raw_conn = rusqlite::Connection::open(eng1.state_db_path()).unwrap();
             raw_conn
@@ -554,10 +563,7 @@ async fn test_historical_misclassified_range_par2_reclassifies_on_retry_and_rest
             vol_reopened.is_par2_recovery,
             "restart read-back must reclassify legacy.vol31-63.par2 as is_par2_recovery=true"
         );
-        let segs_reopened = eng2
-            
-            .get_file_segments(&nzo_id, payload_fidx)
-            .unwrap();
+        let segs_reopened = eng2.get_file_segments(&nzo_id, payload_fidx).unwrap();
         assert_eq!(segs_reopened[0].state, SegmentState::Verified);
 
         eng2.run_until_idle().await.unwrap();
@@ -610,9 +616,7 @@ async fn test_nntp_502_simultaneous_ip_limit_recovers_pauses_and_contrasts_with_
         cfg.max_art_tries = 4;
 
         let engine = NzbEngine::new(cfg).unwrap();
-        engine
-            
-            .set_connection_limit_backoff_base(Duration::from_millis(15));
+        engine.set_connection_limit_backoff_base(Duration::from_millis(15));
 
         let add = engine
             .add_nzb_bytes(
@@ -657,9 +661,7 @@ async fn test_nntp_502_simultaneous_ip_limit_recovers_pauses_and_contrasts_with_
         cfg.max_art_tries = 2;
 
         let engine = NzbEngine::new(cfg).unwrap();
-        engine
-            
-            .set_connection_limit_backoff_base(Duration::from_millis(15));
+        engine.set_connection_limit_backoff_base(Duration::from_millis(15));
 
         let add = engine
             .add_nzb_bytes(
@@ -972,7 +974,10 @@ async fn test_healthy_primary_430_with_optional_or_backup_auth_failure_does_not_
     for backup_optional in [true, false] {
         let primary_state = Arc::new(MockNntpState::default());
         primary_state.insert_articles(fix.articles.clone());
-        primary_state.articles.lock().remove("part2@nzbrush.invalid");
+        primary_state
+            .articles
+            .lock()
+            .remove("part2@nzbrush.invalid");
         let primary = MockNntpServer::start_plain(primary_state.clone()).await;
 
         let backup_state = Arc::new(MockNntpState::default());
@@ -1019,10 +1024,8 @@ async fn test_healthy_primary_430_with_optional_or_backup_auth_failure_does_not_
 
         let warnings = engine.list_warnings().unwrap();
         assert!(
-            warnings
-                .iter()
-                .any(|w| w.text.contains("backup_bad_auth")
-                    && w.text.contains("502 Authentication failed")),
+            warnings.iter().any(|w| w.text.contains("backup_bad_auth")
+                && w.text.contains("502 Authentication failed")),
             "backup auth warning should be recorded (optional={backup_optional}), got {:?}",
             warnings
         );
@@ -1139,9 +1142,7 @@ async fn test_required_server_transient_502_limit_recovers_via_timed_pause() {
     cfg.servers = vec![srv_req, srv_fill];
 
     let engine = NzbEngine::new(cfg).unwrap();
-    engine
-        
-        .set_connection_limit_backoff_base(Duration::from_millis(15));
+    engine.set_connection_limit_backoff_base(Duration::from_millis(15));
 
     let add = engine
         .add_nzb_bytes(
@@ -1223,9 +1224,7 @@ async fn test_persistent_502_limit_escalates_backoff_dedups_warnings_and_caps_au
     cfg.max_art_tries = 1;
 
     let engine = NzbEngine::new(cfg).unwrap();
-    engine
-        
-        .set_connection_limit_backoff_base(Duration::from_millis(10));
+    engine.set_connection_limit_backoff_base(Duration::from_millis(10));
 
     let add = engine
         .add_nzb_bytes(
@@ -1296,9 +1295,7 @@ async fn test_persistent_502_limit_escalates_backoff_dedups_warnings_and_caps_au
     for _ in 0..8 {
         let _ = engine.next_escalated_pause_for_server_name("escalate_srv");
     }
-    let (_, manual_required, _) = engine
-        
-        .next_escalated_pause_for_server_name("escalate_srv");
+    let (_, manual_required, _) = engine.next_escalated_pause_for_server_name("escalate_srv");
     assert!(
         manual_required,
         "persistent 502 rounds must cap auto-retries and require manual resume"
@@ -1322,9 +1319,14 @@ async fn test_par2_recovery_fetch_during_primary_backoff_does_not_fail_on_backup
     let payload_path = src_dir.join("payload.bin");
     std::fs::write(&payload_path, &payload).unwrap();
 
-    let par2_paths =
-        create_par2_set(&[payload_path], &src_dir, "recover", slice_size as u64, &[(0, 2)])
-            .unwrap();
+    let par2_paths = create_par2_set(
+        &[payload_path],
+        &src_dir,
+        "recover",
+        slice_size as u64,
+        &[(0, 2)],
+    )
+    .unwrap();
     let idx_bytes = std::fs::read(&par2_paths[0]).unwrap();
     let vol_bytes = std::fs::read(&par2_paths[1]).unwrap();
 
@@ -1371,9 +1373,7 @@ async fn test_par2_recovery_fetch_during_primary_backoff_does_not_fail_on_backup
     cfg.max_art_tries = 1;
 
     let engine = NzbEngine::new(cfg).unwrap();
-    engine
-        
-        .set_connection_limit_backoff_base(Duration::from_millis(15));
+    engine.set_connection_limit_backoff_base(Duration::from_millis(15));
 
     let add = engine
         .add_nzb_bytes(
@@ -1453,9 +1453,7 @@ async fn test_temporary_provider_limit_does_not_shorten_existing_manual_pause() 
     cfg.max_art_tries = 1;
 
     let engine = NzbEngine::new(cfg).unwrap();
-    engine
-        
-        .set_connection_limit_backoff_base(Duration::from_millis(15));
+    engine.set_connection_limit_backoff_base(Duration::from_millis(15));
 
     // User manually pauses indefinitely while a Force job still executes and hits a temporary 502 limit.
     engine.pause_global(Some("Manual user pause".into())).await;

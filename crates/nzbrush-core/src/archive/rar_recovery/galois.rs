@@ -214,7 +214,10 @@ pub(super) fn gf256_mul_acc(dst: &mut [u8], src: &[u8], coeff: u8) {
 
 /// Builds the systematic Vandermonde encoding rows `E[row]` (`0..data_count`) for embedded
 /// RAR5 RR sector groups over GF(2^8).
-pub(super) fn build_rs_rows_gf256(data_count: usize, rec_indices: &[usize]) -> Result<Vec<Vec<u8>>> {
+pub(super) fn build_rs_rows_gf256(
+    data_count: usize,
+    rec_indices: &[usize],
+) -> Result<Vec<Vec<u8>>> {
     if data_count == 0 || rec_indices.is_empty() {
         return Err(NzbError::Archive("Empty GF(2^8) RS dimensions".into()));
     }
@@ -459,7 +462,9 @@ pub(super) fn build_cauchy_rows_gf65536(
     cancel: Option<&AtomicBool>,
 ) -> Result<Vec<Vec<u16>>> {
     if data_count == 0 || rec_count == 0 || rev_indices.is_empty() {
-        return Err(NzbError::Archive("Empty GF(2^16) Cauchy RS dimensions".into()));
+        return Err(NzbError::Archive(
+            "Empty GF(2^16) Cauchy RS dimensions".into(),
+        ));
     }
     if data_count.checked_add(rec_count).is_none_or(|t| t > 65535) {
         return Err(NzbError::Archive(format!(
@@ -612,7 +617,9 @@ pub(super) fn read_sector_padded(
         .checked_mul(sector_size as u64)
         .ok_or_else(|| NzbError::Archive("Sector offset overflow".into()))?;
     if off >= protected_end {
-        return Err(NzbError::Archive("Sector offset past protected range".into()));
+        return Err(NzbError::Archive(
+            "Sector offset past protected range".into(),
+        ));
     }
     let avail = (protected_end - off).min(sector_size as u64) as usize;
     file.seek(SeekFrom::Start(off))?;
@@ -663,7 +670,11 @@ pub(super) fn copy_range_cancellable(
     Ok(())
 }
 
-pub(super) fn copy_file_cancellable(src_path: &Path, dst_path: &Path, cancel: Option<&AtomicBool>) -> Result<u64> {
+pub(super) fn copy_file_cancellable(
+    src_path: &Path,
+    dst_path: &Path,
+    cancel: Option<&AtomicBool>,
+) -> Result<u64> {
     let mut src = File::open(src_path)?;
     let len = src.metadata()?.len();
     let mut dst = File::create(dst_path)?;

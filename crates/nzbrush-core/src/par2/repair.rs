@@ -4,16 +4,18 @@ use super::gf16::{
     gf_mul_add_slice, gf_pow, input_slice_constants, interleave_slice,
     split_interleaved_to_nibbles, split_planar_to_nibbles, Gf16NibbleTable,
 };
+use super::md5_lanes;
 use super::packets::{
-    Par2RecoverySliceData, Par2Set, Par2SliceChecksum,
-    PAR2_MAGIC, TYPE_CREATOR, TYPE_FILEDESC, TYPE_IFSC, TYPE_MAIN, TYPE_RECV_SLIC,
+    Par2RecoverySliceData, Par2Set, Par2SliceChecksum, PAR2_MAGIC, TYPE_CREATOR, TYPE_FILEDESC,
+    TYPE_IFSC, TYPE_MAIN, TYPE_RECV_SLIC,
 };
 use super::streaming::{
     atomic_rename_file, compute_slice_checksum, par2_temp_path_for_target, safe_par2_target_path,
     RepairMd5, TempFileGuard,
 };
-use super::md5_lanes;
-use super::verify::{verify_file_md5_streaming, Par2FileVerifyStatus, Par2RepairReport, Par2VerifyReport};
+use super::verify::{
+    verify_file_md5_streaming, Par2FileVerifyStatus, Par2RepairReport, Par2VerifyReport,
+};
 use crate::error::{NzbError, Result};
 use md5::{Digest, Md5};
 use std::collections::{HashMap, HashSet};
@@ -71,10 +73,7 @@ pub(super) fn compute_repair_stripe_and_batch(
     let m_eff = m.max(1);
     let by_stripe_budget = stripe_budget / (m_eff * 2);
     let by_min_slots = effective_budget / (m_eff * 2 + 2);
-    let max_stripe = by_stripe_budget
-        .min(by_min_slots)
-        .clamp(4096, 1024 * 1024)
-        & !1usize;
+    let max_stripe = by_stripe_budget.min(by_min_slots).clamp(4096, 1024 * 1024) & !1usize;
     let stripe_size = slice_size.min(max_stripe).max(2);
     let batch_cap = (slot_batch_mem_budget / stripe_size.max(1)).clamp(1, 8);
     (stripe_size, batch_cap)
@@ -177,13 +176,12 @@ pub fn repair_par2_set_cancellable(
             .map(|st| st.damaged_slices.iter().copied().collect())
             .unwrap_or_default();
         for lidx in 0..num_slices {
-            let (source_path, source_offset) = if let Some(loc) =
-                st_opt.and_then(|st| st.relocated_slices.get(&lidx))
-            {
-                (loc.source_path.clone(), loc.byte_offset)
-            } else {
-                (canonical_path.clone(), (lidx as u64) * set.slice_size)
-            };
+            let (source_path, source_offset) =
+                if let Some(loc) = st_opt.and_then(|st| st.relocated_slices.get(&lidx)) {
+                    (loc.source_path.clone(), loc.byte_offset)
+                } else {
+                    (canonical_path.clone(), (lidx as u64) * set.slice_size)
+                };
             global_slices.push(GlobalSlice {
                 file_id: *fid,
                 filename: desc.filename.clone(),
@@ -268,15 +266,16 @@ pub fn repair_par2_set_cancellable(
             continue;
         }
         let mut slice_count = 0usize;
-        let all_sequential_in_src = global_slices
-            .iter()
-            .filter(|gs| gs.file_id == *fid)
-            .all(|gs| {
-                slice_count += 1;
-                gs.valid
-                    && gs.source_path == *src_path
-                    && gs.source_offset == (gs.local_idx as u64) * set.slice_size
-            });
+        let all_sequential_in_src =
+            global_slices
+                .iter()
+                .filter(|gs| gs.file_id == *fid)
+                .all(|gs| {
+                    slice_count += 1;
+                    gs.valid
+                        && gs.source_path == *src_path
+                        && gs.source_offset == (gs.local_idx as u64) * set.slice_size
+                });
         if all_sequential_in_src && slice_count == num_slices {
             claimed_zero_copy_srcs.insert(src_path.clone());
             zero_copy_renames.insert(desc.filename.clone(), (src_path.clone(), target_path));
@@ -358,9 +357,7 @@ pub fn repair_par2_set_cancellable(
 
             let actual_full: [u8; 16] = full_md5.finalize().into();
             if actual_full != desc.hash_full {
-                return Err(NzbError::Par2(
-                    "Post-repair MD5 verification failed".into(),
-                ));
+                return Err(NzbError::Par2("Post-repair MD5 verification failed".into()));
             }
             pending_renames.push((tmp_path, target_path, desc.filename.clone()));
         }
@@ -465,11 +462,7 @@ pub fn repair_par2_set_cancellable(
 
     // Precompute inverse matrix nibble tables once for all stripes (m x m).
     let inv_tables: Vec<Vec<Gf16NibbleTable>> = (0..m)
-        .map(|c| {
-            (0..m)
-                .map(|r| build_nibble_table(mat[c][m + r]))
-                .collect()
-        })
+        .map(|c| (0..m).map(|r| build_nibble_table(mat[c][m + r])).collect())
         .collect();
     let inv_coeffs: Vec<Vec<u16>> = (0..m)
         .map(|c| (0..m).map(|r| mat[c][m + r]).collect())
@@ -902,10 +895,18 @@ pub fn repair_par2_set_cancellable(
                                                         && coeffs[b + 3] != 0
                                                     {
                                                         gf_mul_add_bytes_4out(
-                                                            [d0_lo, d0_hi, d1_lo, d1_hi, d2_lo, d2_hi, d3_lo, d3_hi],
+                                                            [
+                                                                d0_lo, d0_hi, d1_lo, d1_hi, d2_lo,
+                                                                d2_hi, d3_lo, d3_hi,
+                                                            ],
                                                             s_lo,
                                                             s_hi,
-                                                            [&tables[b], &tables[b + 1], &tables[b + 2], &tables[b + 3]],
+                                                            [
+                                                                &tables[b],
+                                                                &tables[b + 1],
+                                                                &tables[b + 2],
+                                                                &tables[b + 3],
+                                                            ],
                                                         );
                                                     } else {
                                                         if coeffs[b] != 0 && coeffs[b + 1] != 0 {
@@ -916,11 +917,21 @@ pub fn repair_par2_set_cancellable(
                                                                 [&tables[b], &tables[b + 1]],
                                                             );
                                                         } else if coeffs[b] != 0 {
-                                                            gf_mul_add_bytes_1out(d0_lo, d0_hi, s_lo, s_hi, &tables[b]);
+                                                            gf_mul_add_bytes_1out(
+                                                                d0_lo, d0_hi, s_lo, s_hi,
+                                                                &tables[b],
+                                                            );
                                                         } else if coeffs[b + 1] != 0 {
-                                                            gf_mul_add_bytes_1out(d1_lo, d1_hi, s_lo, s_hi, &tables[b + 1]);
+                                                            gf_mul_add_bytes_1out(
+                                                                d1_lo,
+                                                                d1_hi,
+                                                                s_lo,
+                                                                s_hi,
+                                                                &tables[b + 1],
+                                                            );
                                                         }
-                                                        if coeffs[b + 2] != 0 && coeffs[b + 3] != 0 {
+                                                        if coeffs[b + 2] != 0 && coeffs[b + 3] != 0
+                                                        {
                                                             gf_mul_add_bytes_2out(
                                                                 [d2_lo, d2_hi, d3_lo, d3_hi],
                                                                 s_lo,
@@ -928,9 +939,21 @@ pub fn repair_par2_set_cancellable(
                                                                 [&tables[b + 2], &tables[b + 3]],
                                                             );
                                                         } else if coeffs[b + 2] != 0 {
-                                                            gf_mul_add_bytes_1out(d2_lo, d2_hi, s_lo, s_hi, &tables[b + 2]);
+                                                            gf_mul_add_bytes_1out(
+                                                                d2_lo,
+                                                                d2_hi,
+                                                                s_lo,
+                                                                s_hi,
+                                                                &tables[b + 2],
+                                                            );
                                                         } else if coeffs[b + 3] != 0 {
-                                                            gf_mul_add_bytes_1out(d3_lo, d3_hi, s_lo, s_hi, &tables[b + 3]);
+                                                            gf_mul_add_bytes_1out(
+                                                                d3_lo,
+                                                                d3_hi,
+                                                                s_lo,
+                                                                s_hi,
+                                                                &tables[b + 3],
+                                                            );
                                                         }
                                                     }
                                                 }
@@ -958,9 +981,21 @@ pub fn repair_par2_set_cancellable(
                                                         [&tables[base_idx], &tables[base_idx + 1]],
                                                     );
                                                 } else if c0 != 0 {
-                                                    gf_mul_add_bytes_1out(d0_lo, d0_hi, s_lo, s_hi, &tables[base_idx]);
+                                                    gf_mul_add_bytes_1out(
+                                                        d0_lo,
+                                                        d0_hi,
+                                                        s_lo,
+                                                        s_hi,
+                                                        &tables[base_idx],
+                                                    );
                                                 } else if c1 != 0 {
-                                                    gf_mul_add_bytes_1out(d1_lo, d1_hi, s_lo, s_hi, &tables[base_idx + 1]);
+                                                    gf_mul_add_bytes_1out(
+                                                        d1_lo,
+                                                        d1_hi,
+                                                        s_lo,
+                                                        s_hi,
+                                                        &tables[base_idx + 1],
+                                                    );
                                                 }
                                             }
                                             r += 2;
@@ -1096,10 +1131,26 @@ pub fn repair_par2_set_cancellable(
                     // Final m x m multiply `recovered = mat_inv * rhs` dynamically stolen per chunk.
                     let mut rec_lo = vec![vec![0u8; tile_words]; m];
                     let mut rec_hi = vec![vec![0u8; tile_words]; m];
-                    let mut r_n0 = if use_gfni_bytes { Vec::new() } else { vec![0u8; tile_words] };
-                    let mut r_n1 = if use_gfni_bytes { Vec::new() } else { vec![0u8; tile_words] };
-                    let mut r_n2 = if use_gfni_bytes { Vec::new() } else { vec![0u8; tile_words] };
-                    let mut r_n3 = if use_gfni_bytes { Vec::new() } else { vec![0u8; tile_words] };
+                    let mut r_n0 = if use_gfni_bytes {
+                        Vec::new()
+                    } else {
+                        vec![0u8; tile_words]
+                    };
+                    let mut r_n1 = if use_gfni_bytes {
+                        Vec::new()
+                    } else {
+                        vec![0u8; tile_words]
+                    };
+                    let mut r_n2 = if use_gfni_bytes {
+                        Vec::new()
+                    } else {
+                        vec![0u8; tile_words]
+                    };
+                    let mut r_n3 = if use_gfni_bytes {
+                        Vec::new()
+                    } else {
+                        vec![0u8; tile_words]
+                    };
 
                     loop {
                         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
@@ -1151,7 +1202,10 @@ pub fn repair_par2_set_cancellable(
                                                 && inv_coeffs_ref[c + 3][r] != 0
                                             {
                                                 gf_mul_add_bytes_4out(
-                                                    [d0_lo, d0_hi, d1_lo, d1_hi, d2_lo, d2_hi, d3_lo, d3_hi],
+                                                    [
+                                                        d0_lo, d0_hi, d1_lo, d1_hi, d2_lo, d2_hi,
+                                                        d3_lo, d3_hi,
+                                                    ],
                                                     s_lo,
                                                     s_hi,
                                                     [
@@ -1162,29 +1216,63 @@ pub fn repair_par2_set_cancellable(
                                                     ],
                                                 );
                                             } else {
-                                                if inv_coeffs_ref[c][r] != 0 && inv_coeffs_ref[c + 1][r] != 0 {
+                                                if inv_coeffs_ref[c][r] != 0
+                                                    && inv_coeffs_ref[c + 1][r] != 0
+                                                {
                                                     gf_mul_add_bytes_2out(
                                                         [d0_lo, d0_hi, d1_lo, d1_hi],
                                                         s_lo,
                                                         s_hi,
-                                                        [&inv_tables_ref[c][r], &inv_tables_ref[c + 1][r]],
+                                                        [
+                                                            &inv_tables_ref[c][r],
+                                                            &inv_tables_ref[c + 1][r],
+                                                        ],
                                                     );
                                                 } else if inv_coeffs_ref[c][r] != 0 {
-                                                    gf_mul_add_bytes_1out(d0_lo, d0_hi, s_lo, s_hi, &inv_tables_ref[c][r]);
+                                                    gf_mul_add_bytes_1out(
+                                                        d0_lo,
+                                                        d0_hi,
+                                                        s_lo,
+                                                        s_hi,
+                                                        &inv_tables_ref[c][r],
+                                                    );
                                                 } else if inv_coeffs_ref[c + 1][r] != 0 {
-                                                    gf_mul_add_bytes_1out(d1_lo, d1_hi, s_lo, s_hi, &inv_tables_ref[c + 1][r]);
+                                                    gf_mul_add_bytes_1out(
+                                                        d1_lo,
+                                                        d1_hi,
+                                                        s_lo,
+                                                        s_hi,
+                                                        &inv_tables_ref[c + 1][r],
+                                                    );
                                                 }
-                                                if inv_coeffs_ref[c + 2][r] != 0 && inv_coeffs_ref[c + 3][r] != 0 {
+                                                if inv_coeffs_ref[c + 2][r] != 0
+                                                    && inv_coeffs_ref[c + 3][r] != 0
+                                                {
                                                     gf_mul_add_bytes_2out(
                                                         [d2_lo, d2_hi, d3_lo, d3_hi],
                                                         s_lo,
                                                         s_hi,
-                                                        [&inv_tables_ref[c + 2][r], &inv_tables_ref[c + 3][r]],
+                                                        [
+                                                            &inv_tables_ref[c + 2][r],
+                                                            &inv_tables_ref[c + 3][r],
+                                                        ],
                                                     );
                                                 } else if inv_coeffs_ref[c + 2][r] != 0 {
-                                                    gf_mul_add_bytes_1out(d2_lo, d2_hi, s_lo, s_hi, &inv_tables_ref[c + 2][r]);
+                                                    gf_mul_add_bytes_1out(
+                                                        d2_lo,
+                                                        d2_hi,
+                                                        s_lo,
+                                                        s_hi,
+                                                        &inv_tables_ref[c + 2][r],
+                                                    );
                                                 } else if inv_coeffs_ref[c + 3][r] != 0 {
-                                                    gf_mul_add_bytes_1out(d3_lo, d3_hi, s_lo, s_hi, &inv_tables_ref[c + 3][r]);
+                                                    gf_mul_add_bytes_1out(
+                                                        d3_lo,
+                                                        d3_hi,
+                                                        s_lo,
+                                                        s_hi,
+                                                        &inv_tables_ref[c + 3][r],
+                                                    );
                                                 }
                                             }
                                             c += 4;
@@ -1207,9 +1295,21 @@ pub fn repair_par2_set_cancellable(
                                                 [&inv_tables_ref[c][r], &inv_tables_ref[c + 1][r]],
                                             );
                                         } else if k0 != 0 {
-                                            gf_mul_add_bytes_1out(d0_lo, d0_hi, s_lo, s_hi, &inv_tables_ref[c][r]);
+                                            gf_mul_add_bytes_1out(
+                                                d0_lo,
+                                                d0_hi,
+                                                s_lo,
+                                                s_hi,
+                                                &inv_tables_ref[c][r],
+                                            );
                                         } else if k1 != 0 {
-                                            gf_mul_add_bytes_1out(d1_lo, d1_hi, s_lo, s_hi, &inv_tables_ref[c + 1][r]);
+                                            gf_mul_add_bytes_1out(
+                                                d1_lo,
+                                                d1_hi,
+                                                s_lo,
+                                                s_hi,
+                                                &inv_tables_ref[c + 1][r],
+                                            );
                                         }
                                         c += 2;
                                     }
@@ -1350,10 +1450,10 @@ pub fn repair_par2_set_cancellable(
                             },
                         };
                         let canonical_slice_start = (gs.local_idx as u64) * set.slice_size;
-                        let slice_data_len = gs
-                            .file_len
-                            .saturating_sub(canonical_slice_start)
-                            .min(set.slice_size) as usize;
+                        let slice_data_len =
+                            gs.file_len
+                                .saturating_sub(canonical_slice_start)
+                                .min(set.slice_size) as usize;
                         let buf = &mut guard.bufs[slot][..stripe_len];
                         if stripe_off < slice_data_len {
                             let read_len = (slice_data_len - stripe_off).min(stripe_len);
@@ -1429,9 +1529,7 @@ pub fn repair_par2_set_cancellable(
         if let Some(err) = io_error {
             return Err(err);
         }
-        if cancel.is_some_and(|c| c.load(Ordering::Relaxed))
-            || sync_mu.lock().unwrap().cancelled
-        {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) || sync_mu.lock().unwrap().cancelled {
             return Err(NzbError::Cancelled);
         }
 
@@ -1593,7 +1691,10 @@ pub fn repair_par2_set_cancellable(
                     rw_files.get_mut(&desc.filename).unwrap()
                 }
             };
-            for gs in global_slices.iter().filter(|g| g.file_id == *fid && g.valid) {
+            for gs in global_slices
+                .iter()
+                .filter(|g| g.file_id == *fid && g.valid)
+            {
                 if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                     return Err(NzbError::Cancelled);
                 }
@@ -1704,9 +1805,7 @@ pub fn repair_par2_set_cancellable(
     }
 
     if !verified_after {
-        return Err(NzbError::Par2(
-            "Post-repair MD5 verification failed".into(),
-        ));
+        return Err(NzbError::Par2("Post-repair MD5 verification failed".into()));
     }
 
     // Atomically move verified staging temp files and zero-copy renamed files onto their
@@ -1786,7 +1885,10 @@ pub fn create_par2_set(
         for sidx in 0..num_slices {
             let start = (sidx as u64 * slice_size) as usize;
             let end = ((sidx as u64 + 1) * slice_size).min(length) as usize;
-            checksums.push(compute_slice_checksum(&data[start..end], slice_size as usize));
+            checksums.push(compute_slice_checksum(
+                &data[start..end],
+                slice_size as usize,
+            ));
         }
 
         metas.push(FileMeta {
@@ -1890,13 +1992,10 @@ pub fn create_par2_set(
         }
         // Include metadata copies in recovery volume just like par2cmdline
         vol_bytes.extend_from_slice(&meta_packets);
-        let vol_path = output_dir.join(format!(
-            "{base_name}.vol{start_exp:02}+{count:02}.par2"
-        ));
+        let vol_path = output_dir.join(format!("{base_name}.vol{start_exp:02}+{count:02}.par2"));
         std::fs::write(&vol_path, &vol_bytes)?;
         created_paths.push(vol_path);
     }
 
     Ok(created_paths)
 }
-

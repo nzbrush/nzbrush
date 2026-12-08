@@ -322,10 +322,17 @@ pub fn detect_archive_format(path: &Path) -> Option<ArchiveFormat> {
             .file_name()
             .map(|s| s.to_string_lossy().to_ascii_lowercase())
             .unwrap_or_default();
-        if n >= 2 && header[0] == 0x1F && header[1] == 0x8B && (lower.ends_with(".tar.gz") || lower.ends_with(".tgz")) {
+        if n >= 2
+            && header[0] == 0x1F
+            && header[1] == 0x8B
+            && (lower.ends_with(".tar.gz") || lower.ends_with(".tgz"))
+        {
             return Some(ArchiveFormat::TarGz);
         }
-        if n >= 3 && &header[..3] == b"BZh" && (lower.ends_with(".tar.bz2") || lower.ends_with(".tbz2")) {
+        if n >= 3
+            && &header[..3] == b"BZh"
+            && (lower.ends_with(".tar.bz2") || lower.ends_with(".tbz2"))
+        {
             return Some(ArchiveFormat::TarBz2);
         }
         // Check TAR ustar magic at offset 257
@@ -412,6 +419,8 @@ pub enum ExtractOutcome {
         report: ExtractReport,
         reason: String,
     },
-    WrongPassword { encrypted: bool },
+    WrongPassword {
+        encrypted: bool,
+    },
     Corrupt(String),
 }

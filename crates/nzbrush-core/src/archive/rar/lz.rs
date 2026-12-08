@@ -1157,7 +1157,12 @@ impl Rar20Decoder {
         solid: bool,
     ) -> Result<Vec<u8>> {
         let mut out = Vec::with_capacity(unpacked_size);
-        self.decode_to_writer(Cursor::new(compressed), unpacked_size as u64, solid, &mut out)?;
+        self.decode_to_writer(
+            Cursor::new(compressed),
+            unpacked_size as u64,
+            solid,
+            &mut out,
+        )?;
         Ok(out)
     }
 
@@ -1207,8 +1212,7 @@ impl Rar20Decoder {
                 if self.last_length > 0 {
                     let dist = self.last_dist;
                     let length = self.last_length;
-                    produced +=
-                        self.copy_string20(dist, length, unpacked_size - produced, out)?;
+                    produced += self.copy_string20(dist, length, unpacked_size - produced, out)?;
                 }
             } else if (257..261).contains(&sym) {
                 // Circular ring-buffer lookup: (old_dist_ptr - (sym - 256)) & 3
@@ -1293,7 +1297,9 @@ impl Rar20Decoder {
         self.tables_ready = false;
         let is_audio = br.read_bits(1)? != 0;
         if is_audio {
-            return Err(NzbError::Archive("RAR 2.0 audio block not supported".into()));
+            return Err(NzbError::Archive(
+                "RAR 2.0 audio block not supported".into(),
+            ));
         }
         let keep_old = br.read_bits(1)? != 0;
         if !keep_old {

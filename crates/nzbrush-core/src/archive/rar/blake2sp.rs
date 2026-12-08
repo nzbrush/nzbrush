@@ -21,8 +21,14 @@
 use crate::simd::{SimdCaps, SimdLevel};
 
 const IV: [u32; 8] = [
-    0x6A09_E667, 0xBB67_AE85, 0x3C6E_F372, 0xA54F_F53A,
-    0x510E_527F, 0x9B05_688C, 0x1F83_D9AB, 0x5BE0_CD19,
+    0x6A09_E667,
+    0xBB67_AE85,
+    0x3C6E_F372,
+    0xA54F_F53A,
+    0x510E_527F,
+    0x9B05_688C,
+    0x1F83_D9AB,
+    0x5BE0_CD19,
 ];
 
 const SIGMA: [[usize; 16]; 10] = [
@@ -257,8 +263,24 @@ unsafe fn stripes_simd<V: V8>(h: &mut [[u32; LEAVES]; 8], t: &mut u64, data: &[u
     for stripe in data.as_chunks::<STRIPE>().0 {
         *t = t.wrapping_add(64);
         let m = V::load_msg(stripe.as_ptr());
-        let mut v = [s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], iv[0], iv[1], iv[2], iv[3],
-            V::splat(IV[4] ^ *t as u32), V::splat(IV[5] ^ (*t >> 32) as u32), iv[6], iv[7]];
+        let mut v = [
+            s[0],
+            s[1],
+            s[2],
+            s[3],
+            s[4],
+            s[5],
+            s[6],
+            s[7],
+            iv[0],
+            iv[1],
+            iv[2],
+            iv[3],
+            V::splat(IV[4] ^ *t as u32),
+            V::splat(IV[5] ^ (*t >> 32) as u32),
+            iv[6],
+            iv[7],
+        ];
         macro_rules! round {
             ($r:literal) => {{
                 const S: [usize; 16] = SIGMA[$r];
@@ -341,19 +363,27 @@ mod neon {
         }
         #[inline(always)]
         fn ror16(self) -> Self {
-            map1(self, |a| unsafe { vreinterpretq_u32_u16(vrev32q_u16(vreinterpretq_u16_u32(a))) })
+            map1(self, |a| unsafe {
+                vreinterpretq_u32_u16(vrev32q_u16(vreinterpretq_u16_u32(a)))
+            })
         }
         #[inline(always)]
         fn ror12(self) -> Self {
-            map1(self, |a| unsafe { vsriq_n_u32::<12>(vshlq_n_u32::<20>(a), a) })
+            map1(self, |a| unsafe {
+                vsriq_n_u32::<12>(vshlq_n_u32::<20>(a), a)
+            })
         }
         #[inline(always)]
         fn ror8(self) -> Self {
-            map1(self, |a| unsafe { vsriq_n_u32::<8>(vshlq_n_u32::<24>(a), a) })
+            map1(self, |a| unsafe {
+                vsriq_n_u32::<8>(vshlq_n_u32::<24>(a), a)
+            })
         }
         #[inline(always)]
         fn ror7(self) -> Self {
-            map1(self, |a| unsafe { vsriq_n_u32::<7>(vshlq_n_u32::<25>(a), a) })
+            map1(self, |a| unsafe {
+                vsriq_n_u32::<7>(vshlq_n_u32::<25>(a), a)
+            })
         }
     }
 }
@@ -390,7 +420,10 @@ mod x86 {
     impl<const SSSE3: bool> V8 for X128<SSSE3> {
         #[inline(always)]
         unsafe fn load(src: *const u32) -> Self {
-            X128([_mm_loadu_si128(src.cast()), _mm_loadu_si128(src.add(4).cast())])
+            X128([
+                _mm_loadu_si128(src.cast()),
+                _mm_loadu_si128(src.add(4).cast()),
+            ])
         }
         #[inline(always)]
         unsafe fn store(self, dst: *mut u32) {
@@ -423,7 +456,9 @@ mod x86 {
                     _mm_shuffle_epi8(a, k)
                 })
             } else {
-                self.map1(|a| unsafe { _mm_shufflehi_epi16::<0xB1>(_mm_shufflelo_epi16::<0xB1>(a)) })
+                self.map1(|a| unsafe {
+                    _mm_shufflehi_epi16::<0xB1>(_mm_shufflelo_epi16::<0xB1>(a))
+                })
             }
         }
         #[inline(always)]
@@ -458,7 +493,10 @@ mod x86 {
                 if AVX512 {
                     X256(_mm256_ror_epi32::<R>(self.0))
                 } else {
-                    X256(_mm256_or_si256(_mm256_srli_epi32::<R>(self.0), _mm256_slli_epi32::<L>(self.0)))
+                    X256(_mm256_or_si256(
+                        _mm256_srli_epi32::<R>(self.0),
+                        _mm256_slli_epi32::<L>(self.0),
+                    ))
                 }
             }
         }
@@ -593,7 +631,8 @@ impl Blake2spHasher {
     pub fn update(&mut self, mut data: &[u8]) {
         // A buffered stripe becomes compressible once enough bytes follow it.
         if self.buflen >= STRIPE && self.buflen - STRIPE + data.len() > TAIL_AFTER_STRIPE {
-            self.kernel.stripes(&mut self.h, &mut self.t, &self.buf[..STRIPE]);
+            self.kernel
+                .stripes(&mut self.h, &mut self.t, &self.buf[..STRIPE]);
             self.buf.copy_within(STRIPE..self.buflen, 0);
             self.buflen -= STRIPE;
         }
@@ -604,14 +643,16 @@ impl Blake2spHasher {
             self.buflen += take;
             data = &data[take..];
             if self.buflen == STRIPE && data.len() > TAIL_AFTER_STRIPE {
-                self.kernel.stripes(&mut self.h, &mut self.t, &self.buf[..STRIPE]);
+                self.kernel
+                    .stripes(&mut self.h, &mut self.t, &self.buf[..STRIPE]);
                 self.buflen = 0;
             }
         }
         // Bulk stripes straight from the input, keeping every leaf's final block back.
         if self.buflen == 0 {
             let n = data.len().saturating_sub(TAIL_AFTER_STRIPE + 1) / STRIPE;
-            self.kernel.stripes(&mut self.h, &mut self.t, &data[..n * STRIPE]);
+            self.kernel
+                .stripes(&mut self.h, &mut self.t, &data[..n * STRIPE]);
             data = &data[n * STRIPE..];
         }
         debug_assert!(self.buflen + data.len() <= BUF_CAP);
@@ -621,7 +662,11 @@ impl Blake2spHasher {
 
     pub fn finalize(self) -> [u8; 32] {
         let mut leaves: [Blake2sNode; LEAVES] = std::array::from_fn(|leaf| {
-            Blake2sNode::resume(std::array::from_fn(|w| self.h[w][leaf]), self.t, leaf == LEAVES - 1)
+            Blake2sNode::resume(
+                std::array::from_fn(|w| self.h[w][leaf]),
+                self.t,
+                leaf == LEAVES - 1,
+            )
         });
         for (i, chunk) in self.buf[..self.buflen].chunks(64).enumerate() {
             leaves[i % LEAVES].update(chunk);
@@ -640,8 +685,9 @@ mod tests {
 
     /// Obviously-correct one-shot BLAKE2sp: deal 64-byte blocks round-robin, hash each leaf.
     fn reference(data: &[u8]) -> [u8; 32] {
-        let mut leaves: Vec<Blake2sNode> =
-            (0..LEAVES).map(|i| Blake2sNode::new(i as u32, 0, i == LEAVES - 1)).collect();
+        let mut leaves: Vec<Blake2sNode> = (0..LEAVES)
+            .map(|i| Blake2sNode::new(i as u32, 0, i == LEAVES - 1))
+            .collect();
         for (i, chunk) in data.chunks(64).enumerate() {
             leaves[i % LEAVES].update(chunk);
         }
@@ -666,8 +712,15 @@ mod tests {
 
     #[test]
     fn empty_input_matches_published_blake2sp_digest() {
-        let hex: String = Blake2spHasher::new().finalize().iter().map(|b| format!("{b:02x}")).collect();
-        assert_eq!(hex, "dd0e891776933f43c7d032b08a917e25741f8aa9a12c12e1cac8801500f2ca4f");
+        let hex: String = Blake2spHasher::new()
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(
+            hex,
+            "dd0e891776933f43c7d032b08a917e25741f8aa9a12c12e1cac8801500f2ca4f"
+        );
     }
 
     #[test]
@@ -676,7 +729,20 @@ mod tests {
             0usize, 1, 63, 64, 65, 448, 449, 511, 512, 513, 959, 960, 961, 1023, 1024, 1025, 1472,
             1473, 1536, 4096, 4097, 9000, 65_536, 65_537,
         ];
-        let chunkings = [usize::MAX, 1, 7, 64, 448, 449, 511, 512, 513, 960, 1000, 4096];
+        let chunkings = [
+            usize::MAX,
+            1,
+            7,
+            64,
+            448,
+            449,
+            511,
+            512,
+            513,
+            960,
+            1000,
+            4096,
+        ];
         let data = pattern(*lens.iter().max().unwrap());
         for caps in crate::simd::all_supported() {
             for &len in &lens {

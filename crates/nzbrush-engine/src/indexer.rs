@@ -47,7 +47,8 @@ pub async fn search_indexers(
         let cat = category.map(|s| s.to_string());
         join_set.spawn(async move {
             let name = idx.name.clone();
-            let result = query_single_indexer(&cfg_clone, &idx, &q, cat.as_deref(), offset, limit).await;
+            let result =
+                query_single_indexer(&cfg_clone, &idx, &q, cat.as_deref(), offset, limit).await;
             (order_idx, name, result)
         });
     }
@@ -113,11 +114,12 @@ async fn query_single_indexer(
     let url_str = url.to_string();
     let client = build_http_client(&cfg.proxy, &url_str, 20)
         .map_err(|e| nzbrush_core::config::redact_urls_in_text(&e.to_string()))?;
-    let http_resp = client
-        .get(&url_str)
-        .send()
-        .await
-        .map_err(|e| format!("Request failed: {}", nzbrush_core::config::redact_urls_in_text(&e.without_url().to_string())))?;
+    let http_resp = client.get(&url_str).send().await.map_err(|e| {
+        format!(
+            "Request failed: {}",
+            nzbrush_core::config::redact_urls_in_text(&e.without_url().to_string())
+        )
+    })?;
     if !http_resp.status().is_success() {
         return Err(format!("HTTP {}", http_resp.status()));
     }
@@ -125,7 +127,8 @@ async fn query_single_indexer(
         .text()
         .await
         .map_err(|e| nzbrush_core::config::redact_urls_in_text(&e.without_url().to_string()))?;
-    let parsed = parse_rss_xml(&body).map_err(|e| nzbrush_core::config::redact_urls_in_text(&e.to_string()))?;
+    let parsed = parse_rss_xml(&body)
+        .map_err(|e| nzbrush_core::config::redact_urls_in_text(&e.to_string()))?;
     Ok(parsed
         .into_iter()
         .map(|e| IndexerSearchItem {

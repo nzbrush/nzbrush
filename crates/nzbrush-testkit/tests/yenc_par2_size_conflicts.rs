@@ -14,12 +14,7 @@ use std::time::Duration;
 use tempfile::tempdir;
 use tokio::sync::Notify;
 
-fn make_server_cfg(
-    name: &str,
-    addr: std::net::SocketAddr,
-    prio: u8,
-    conns: usize,
-) -> ServerConfig {
+fn make_server_cfg(name: &str, addr: std::net::SocketAddr, prio: u8, conns: usize) -> ServerConfig {
     ServerConfig {
         name: name.into(),
         display_name: name.into(),
@@ -119,7 +114,11 @@ fn build_4mib_6seg_fixture() -> SixSegFixture {
         &[],
     )
     .unwrap();
-    assert_eq!(par2_paths.len(), 1, "index-only PAR2 must emit 1 .par2 file");
+    assert_eq!(
+        par2_paths.len(),
+        1,
+        "index-only PAR2 must emit 1 .par2 file"
+    );
     let par2_index_bytes = std::fs::read(&par2_paths[0]).unwrap();
 
     // 6 segments partitioning 4,194,304 bytes (5 x 700,000 + 1 x 694,304)
@@ -438,12 +437,7 @@ async fn legacy_poisoned_checkpoint_resume_keeps_seg1_without_double_counting_by
                     &id,
                     data_file.file_index,
                     &[
-                        (
-                            1,
-                            0,
-                            seg1_bytes.len() as u64,
-                            crc32fast::hash(seg1_bytes),
-                        ),
+                        (1, 0, seg1_bytes.len() as u64, crc32fast::hash(seg1_bytes)),
                         (
                             6,
                             3_500_000,
@@ -511,9 +505,7 @@ async fn legacy_poisoned_checkpoint_resume_keeps_seg1_without_double_counting_by
 
             engine2.run_until_idle().await.unwrap();
             engine2.request_shutdown();
-            engine2
-                .wait_for_active_flush(Duration::from_secs(2))
-                .await;
+            engine2.wait_for_active_flush(Duration::from_secs(2)).await;
         }
 
         let mid_job_check = {
@@ -979,12 +971,7 @@ async fn field_reproduction_326_segments_250mb_volume_resumed_from_seg1() {
     }
 
     let par2_mid = "r41-index-par2@test.invalid".to_string();
-    let par2_yenc = encode_yenc(
-        &par2_index_bytes,
-        "rune-control.resonant.par2",
-        128,
-        None,
-    );
+    let par2_yenc = encode_yenc(&par2_index_bytes, "rune-control.resonant.par2", 128, None);
     let par2_wire_len = par2_yenc.len() as u64;
     articles.insert(par2_mid.clone(), par2_yenc);
 
@@ -1115,7 +1102,10 @@ async fn field_reproduction_326_segments_250mb_volume_resumed_from_seg1() {
     let pub_vol = find_published_file(&dir.path().join("complete"), VOL_NAME)
         .expect("published rune-control.resonant.r41 not found");
     let pub_dir = pub_vol.parent().unwrap();
-    assert_eq!(std::fs::metadata(&pub_vol).unwrap().len(), TOTAL_SIZE as u64);
+    assert_eq!(
+        std::fs::metadata(&pub_vol).unwrap().len(),
+        TOTAL_SIZE as u64
+    );
 
     // Run independent full PAR2 verification over the final 250,000,000-byte output volume
     let vrep = verify_par2_set(par2_set, pub_dir, None).unwrap();
@@ -1136,10 +1126,9 @@ async fn review_followups_benign_overlap_unprotected_companion_and_quota() {
     // 1b. Corrupted segment #1 `[0..700_000)` (valid yEnc CRC32, non-PAR2 bytes; retains first
     //     16 KiB so `hash_16k` still binds!) + valid segments 2..6 + conflicting duplicate #7
     //     with index-only PAR2 -> post-processing PAR2 verification catches damaged slice and FAILS!
-    for (corrupt_first_seg, expect_status) in [
-        (false, JobStatus::Completed),
-        (true, JobStatus::Failed),
-    ] {
+    for (corrupt_first_seg, expect_status) in
+        [(false, JobStatus::Completed), (true, JobStatus::Failed)]
+    {
         let mut arts = fx.obfuscated_articles.clone();
         if corrupt_first_seg {
             let mut bad_seg1 = fx.payload[fx.seg_ranges[0].0..fx.seg_ranges[0].1].to_vec();
@@ -1215,7 +1204,11 @@ async fn review_followups_benign_overlap_unprotected_companion_and_quota() {
 
         let engine = NzbEngine::new(cfg).unwrap();
         let added = engine
-            .add_nzb_bytes("dup_overlap.nzb", nzb_xml.as_bytes(), AddJobOptions::default())
+            .add_nzb_bytes(
+                "dup_overlap.nzb",
+                nzb_xml.as_bytes(),
+                AddJobOptions::default(),
+            )
             .await
             .unwrap();
         let nzo_id = added.nzo_ids[0].clone();
@@ -1270,7 +1263,12 @@ async fn review_followups_benign_overlap_unprotected_companion_and_quota() {
         // Companion unprotected file with two segments carrying conflicting `=ybegin size` headers
         let comp1 = deterministic_bytes(40_000, 0xA11);
         let comp2 = deterministic_bytes(40_000, 0xB22);
-        let comp1_raw = encode_yenc(&comp1, "comp1.bin", 128, Some((1, 2, 1, 40_000, 190_000, None)));
+        let comp1_raw = encode_yenc(
+            &comp1,
+            "comp1.bin",
+            128,
+            Some((1, 2, 1, 40_000, 190_000, None)),
+        );
         let comp2_raw = encode_yenc(
             &comp2,
             "comp2.bin",
@@ -1510,7 +1508,12 @@ async fn review_followups_benign_overlap_unprotected_companion_and_quota() {
         engine.run_until_idle().await.unwrap();
 
         let j1 = engine.get_job(&id1).unwrap().unwrap();
-        assert_eq!(j1.status, JobStatus::Completed, "job1 failed: {}", j1.fail_message);
+        assert_eq!(
+            j1.status,
+            JobStatus::Completed,
+            "job1 failed: {}",
+            j1.fail_message
+        );
         assert_eq!(
             j1.bytes_downloaded, valid_job1_bytes,
             "evicted out-of-bounds segment must be rolled back from job.bytes_downloaded"

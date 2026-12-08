@@ -45,9 +45,15 @@ fn sanitize_error_paths_with_spaces_leaks_zero_path_prefix() {
 
     // Even without passing the root explicitly, heuristic fallback must strip space-containing prefixes!
     let clean_fallback_quoted = sanitize_error_paths(quoted);
-    assert_eq!(clean_fallback_quoted, "Unpack failed on 'part 01.rar': corrupt");
+    assert_eq!(
+        clean_fallback_quoted,
+        "Unpack failed on 'part 01.rar': corrupt"
+    );
     let clean_fallback_unquoted = sanitize_error_paths(unquoted);
-    assert_eq!(clean_fallback_unquoted, "Cannot open part 01.rar: permission denied");
+    assert_eq!(
+        clean_fallback_unquoted,
+        "Cannot open part 01.rar: permission denied"
+    );
     assert!(!clean_fallback_unquoted.contains("Downloads"));
     assert!(!clean_fallback_unquoted.contains("incomplete"));
 }
@@ -69,8 +75,16 @@ fn stage_file_hardlink_or_copy_shares_inode_and_preserves_source_on_cleanup() {
         use std::os::unix::fs::MetadataExt;
         let m_src = std::fs::metadata(&src).unwrap();
         let m_dst = std::fs::metadata(&staged).unwrap();
-        assert_eq!(m_src.ino(), m_dst.ino(), "staged file should hard-link same inode");
-        assert_eq!(m_dst.nlink(), 2, "hard-linked file should have link count 2");
+        assert_eq!(
+            m_src.ino(),
+            m_dst.ino(),
+            "staged file should hard-link same inode"
+        );
+        assert_eq!(
+            m_dst.nlink(),
+            2,
+            "hard-linked file should have link count 2"
+        );
     }
 
     // Removing staging leaves original intact for safe retry.
@@ -104,14 +118,20 @@ fn cross_device_publish_cancels_cleanly_without_partial_or_duplicate_output() {
         !complete.join("._nzbrush_tmp_xdev_job").exists(),
         "cancelled publish must remove sibling temp dir"
     );
-    assert!(src.join("big.bin").exists(), "source must remain intact for retry");
+    assert!(
+        src.join("big.bin").exists(),
+        "source must remain intact for retry"
+    );
 
     // 2) Subsequent uncancelled publish succeeds cleanly to the exact original name (no `.1`).
     cancel.store(false, Ordering::Relaxed);
     publish_directory(&src, &dest, true, &cancel).unwrap();
     assert!(dest.join("big.bin").exists());
     assert!(!complete.join("xdev_job.1").exists());
-    assert_eq!(std::fs::read(dest.join("big.bin")).unwrap().len(), payload.len());
+    assert_eq!(
+        std::fs::read(dest.join("big.bin")).unwrap().len(),
+        payload.len()
+    );
 }
 
 #[test]
@@ -137,7 +157,10 @@ fn move_dir_contents_removes_orphaned_job_temp_dir_from_prior_crash() {
         "stale deterministic flat temp dir must be cleaned up on retry"
     );
     assert_eq!(published, vec![dest.join("movie.mkv")]);
-    assert_eq!(std::fs::read(dest.join("movie.mkv")).unwrap(), b"complete-payload");
+    assert_eq!(
+        std::fs::read(dest.join("movie.mkv")).unwrap(),
+        b"complete-payload"
+    );
 }
 
 #[test]
@@ -198,9 +221,18 @@ fn move_dir_contents_returns_only_newly_published_files_excluding_existing() {
     ];
     expected.sort();
     assert_eq!(published, expected);
-    assert_eq!(std::fs::read(dest.join("unrelated.mkv")).unwrap(), b"other-job");
-    assert_eq!(std::fs::read(dest.join("dup.txt")).unwrap(), b"existing-dup");
-    assert_eq!(std::fs::read(dest.join("dup.1.txt")).unwrap(), b"incoming-dup");
+    assert_eq!(
+        std::fs::read(dest.join("unrelated.mkv")).unwrap(),
+        b"other-job"
+    );
+    assert_eq!(
+        std::fs::read(dest.join("dup.txt")).unwrap(),
+        b"existing-dup"
+    );
+    assert_eq!(
+        std::fs::read(dest.join("dup.1.txt")).unwrap(),
+        b"incoming-dup"
+    );
 
     // Same-filesystem mode (`force_cross_fs = false`)
     let src_same = dir.path().join("src_same");

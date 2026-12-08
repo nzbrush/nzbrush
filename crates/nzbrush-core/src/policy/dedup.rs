@@ -1,5 +1,5 @@
-use crate::config::{Config, DupAction};
 use super::sorting::{parse_media_name, ParsedMedia};
+use crate::config::{Config, DupAction};
 use crate::state::StateStore;
 use serde::{Deserialize, Serialize};
 
@@ -22,19 +22,34 @@ pub fn smart_dedup_key(title: &str) -> Option<String> {
             season,
             episode: Some(ep),
             ..
-        } => Some(format!("tv:{}:s{:02}e{:02}", show.to_ascii_lowercase(), season, ep)),
+        } => Some(format!(
+            "tv:{}:s{:02}e{:02}",
+            show.to_ascii_lowercase(),
+            season,
+            ep
+        )),
         ParsedMedia::Tv {
             show,
             season,
             episode: None,
             ..
-        } => Some(format!("tv_pack:{}:s{:02}", show.to_ascii_lowercase(), season)),
+        } => Some(format!(
+            "tv_pack:{}:s{:02}",
+            show.to_ascii_lowercase(),
+            season
+        )),
         ParsedMedia::Date {
             show,
             year,
             month,
             day,
-        } => Some(format!("date:{}:{}-{}-{}", show.to_ascii_lowercase(), year, month, day)),
+        } => Some(format!(
+            "date:{}:{}-{}-{}",
+            show.to_ascii_lowercase(),
+            year,
+            month,
+            day
+        )),
         ParsedMedia::Movie { title, year } => {
             Some(format!("movie:{}:{}", title.to_ascii_lowercase(), year))
         }

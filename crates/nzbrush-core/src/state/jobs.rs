@@ -166,7 +166,8 @@ impl StateStore {
     pub fn take_fetching_placeholder_job(&self, nzo_id: &str) -> Result<Option<JobRecord>> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction().map_err(db_err)?;
-        let sql = format!("SELECT {JOB_SELECT_COLS} FROM jobs WHERE nzo_id = ?1 AND status = 'Fetching'");
+        let sql =
+            format!("SELECT {JOB_SELECT_COLS} FROM jobs WHERE nzo_id = ?1 AND status = 'Fetching'");
         let existing = tx
             .query_row(&sql, params![nzo_id], row_to_job)
             .optional()
@@ -547,7 +548,9 @@ impl StateStore {
                     .to_ascii_lowercase()
                     .cmp(&b.name.to_ascii_lowercase()),
                 "size" | "bytes" => a.bytes_total.cmp(&b.bytes_total),
-                "avg_age" | "age" | "date" => a.post_date.unwrap_or(0).cmp(&b.post_date.unwrap_or(0)),
+                "avg_age" | "age" | "date" => {
+                    a.post_date.unwrap_or(0).cmp(&b.post_date.unwrap_or(0))
+                }
                 "cat" | "category" => a
                     .category
                     .to_ascii_lowercase()
@@ -576,7 +579,11 @@ impl StateStore {
         Ok(true)
     }
 
-    pub fn get_file_segments(&self, nzo_id: &str, file_index: usize) -> Result<Vec<JobSegmentRecord>> {
+    pub fn get_file_segments(
+        &self,
+        nzo_id: &str,
+        file_index: usize,
+    ) -> Result<Vec<JobSegmentRecord>> {
         let conn = self.conn.lock();
         query_rows(
             &conn,

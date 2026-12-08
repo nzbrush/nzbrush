@@ -94,7 +94,10 @@ async fn test_default_backoff_oneshot_481_completes_job_b_subsecond_and_recovers
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(expired, "wave 1 deferral must expire within 5s under default 2s backoff");
+    assert!(
+        expired,
+        "wave 1 deferral must expire within 5s under default 2s backoff"
+    );
 
     engine.run_until_idle().await.unwrap();
     let elapsed_a = t0.elapsed();
@@ -136,9 +139,15 @@ async fn test_natural_wave_recovery_wakes_all_deferred_jobs_without_manual_resum
         let missing_mid = fx.job_a_mids[1].clone();
         for (mid, body) in &fx.job_a_articles {
             if mid != &missing_mid {
-                primary_state.articles.lock().insert(mid.clone(), body.clone());
+                primary_state
+                    .articles
+                    .lock()
+                    .insert(mid.clone(), body.clone());
             }
-            backup_state.articles.lock().insert(mid.clone(), body.clone());
+            backup_state
+                .articles
+                .lock()
+                .insert(mid.clone(), body.clone());
         }
         job_specs.push(fx);
     }
@@ -155,9 +164,7 @@ async fn test_natural_wave_recovery_wakes_all_deferred_jobs_without_manual_resum
     cfg.servers = vec![srv_p, srv_b];
 
     let engine = NzbEngine::new(cfg).unwrap();
-    engine
-        
-        .set_connection_limit_backoff_base(Duration::from_millis(20));
+    engine.set_connection_limit_backoff_base(Duration::from_millis(20));
 
     let mut ids = Vec::with_capacity(job_count);
     for (i, fx) in job_specs.iter().enumerate() {
@@ -181,10 +188,17 @@ async fn test_natural_wave_recovery_wakes_all_deferred_jobs_without_manual_resum
     // Run 3 waves of 481 via the normal auto-retry expiry path.
     for wave in 1..=3usize {
         engine.run_until_idle().await.unwrap();
-        assert!(!engine.is_global_paused(), "wave {wave}: must not pause globally");
+        assert!(
+            !engine.is_global_paused(),
+            "wave {wave}: must not pause globally"
+        );
         for id in &ids {
             let j = engine.get_job(id).unwrap().unwrap();
-            assert_eq!(j.status, JobStatus::Queued, "wave {wave}: job {id} must stay Queued");
+            assert_eq!(
+                j.status,
+                JobStatus::Queued,
+                "wave {wave}: job {id} must stay Queued"
+            );
             assert!(engine.is_job_provider_deferred(id));
         }
         if wave < 3 {
@@ -245,13 +259,19 @@ async fn test_late_arriving_job_gets_independent_8_wave_budget_with_single_probe
     for i in 0..3usize {
         let fx = build_dual_job_fixtures(&format!("m18-early-{i}"), now_ts - 3600, now_ts - 3600);
         for (mid, body) in &fx.job_a_articles {
-            backup_state.articles.lock().insert(mid.clone(), body.clone());
+            backup_state
+                .articles
+                .lock()
+                .insert(mid.clone(), body.clone());
         }
         early_specs.push(fx);
     }
     let late_fx = build_dual_job_fixtures("m18-late", now_ts - 3600, now_ts - 3600);
     for (mid, body) in &late_fx.job_a_articles {
-        backup_state.articles.lock().insert(mid.clone(), body.clone());
+        backup_state
+            .articles
+            .lock()
+            .insert(mid.clone(), body.clone());
     }
 
     let primary = MockNntpServer::start_plain(primary_state.clone()).await;
@@ -266,9 +286,7 @@ async fn test_late_arriving_job_gets_independent_8_wave_budget_with_single_probe
     cfg.servers = vec![srv_p, srv_b];
 
     let engine = NzbEngine::new(cfg).unwrap();
-    engine
-        
-        .set_connection_limit_backoff_base(Duration::from_millis(20));
+    engine.set_connection_limit_backoff_base(Duration::from_millis(20));
 
     let mut early_ids = Vec::new();
     for (i, fx) in early_specs.iter().enumerate() {
@@ -326,13 +344,21 @@ async fn test_late_arriving_job_gets_independent_8_wave_budget_with_single_probe
         if wave < 9 {
             for id in &early_ids {
                 let j = engine.get_job(id).unwrap().unwrap();
-                assert_eq!(j.status, JobStatus::Queued, "wave {wave}: early job {id} must stay Queued");
+                assert_eq!(
+                    j.status,
+                    JobStatus::Queued,
+                    "wave {wave}: early job {id} must stay Queued"
+                );
                 assert!(engine.is_job_provider_deferred(id));
             }
         } else if wave == 9 {
             for id in &early_ids {
                 let j = engine.get_job(id).unwrap().unwrap();
-                assert_eq!(j.status, JobStatus::Failed, "wave 9: early job {id} must exhaust 8-wave budget");
+                assert_eq!(
+                    j.status,
+                    JobStatus::Failed,
+                    "wave 9: early job {id} must exhaust 8-wave budget"
+                );
                 assert!(
                     j.fail_message
                         .contains("temporarily unavailable after repeated retries"),
@@ -355,7 +381,11 @@ async fn test_late_arriving_job_gets_independent_8_wave_budget_with_single_probe
                     "wave {wave}: late job must remain deferred"
                 );
             } else {
-                assert_eq!(jl.status, JobStatus::Failed, "wave 13: late job must fail on wave 13");
+                assert_eq!(
+                    jl.status,
+                    JobStatus::Failed,
+                    "wave 13: late job must fail on wave 13"
+                );
                 assert!(
                     jl.fail_message
                         .contains("temporarily unavailable after repeated retries"),
@@ -388,7 +418,10 @@ async fn test_flapping_backup_without_job_progress_still_exhausts_8_wave_budget(
     let primary_state = Arc::new(MockNntpState::default());
     for (mid, body) in &target_fx.job_a_articles {
         if mid != &target_missing {
-            primary_state.articles.lock().insert(mid.clone(), body.clone());
+            primary_state
+                .articles
+                .lock()
+                .insert(mid.clone(), body.clone());
         }
     }
     let primary = MockNntpServer::start_plain(primary_state.clone()).await;
@@ -407,9 +440,7 @@ async fn test_flapping_backup_without_job_progress_still_exhausts_8_wave_budget(
     cfg.servers = vec![srv_p, srv_b];
 
     let engine = NzbEngine::new(cfg).unwrap();
-    engine
-        
-        .set_connection_limit_backoff_base(Duration::from_millis(20));
+    engine.set_connection_limit_backoff_base(Duration::from_millis(20));
 
     let target_id = engine
         .add_nzb_bytes(
@@ -429,7 +460,10 @@ async fn test_flapping_backup_without_job_progress_still_exhausts_8_wave_budget(
     // Wave 1: target job hits 481 on backup and defers.
     engine.run_until_idle().await.unwrap();
     assert!(!engine.is_global_paused());
-    assert_eq!(engine.get_job(&target_id).unwrap().unwrap().status, JobStatus::Queued);
+    assert_eq!(
+        engine.get_job(&target_id).unwrap().unwrap().status,
+        JobStatus::Queued
+    );
     assert!(engine.is_job_provider_deferred(&target_id));
 
     for wave in 2..=9usize {
@@ -488,7 +522,10 @@ async fn test_flapping_backup_without_job_progress_still_exhausts_8_wave_budget(
         }
 
         engine.run_until_idle().await.unwrap();
-        assert!(!engine.is_global_paused(), "wave {wave}: must never pause globally");
+        assert!(
+            !engine.is_global_paused(),
+            "wave {wave}: must never pause globally"
+        );
 
         let jt = engine.get_job(&target_id).unwrap().unwrap();
         if wave < 9 {
@@ -556,9 +593,15 @@ async fn test_large_job_finishes_all_healthy_primary_segments_in_wave_1_before_j
     let backup_state = Arc::new(MockNntpState::default());
     for (mid, body) in &articles {
         if mid != &missing_mid {
-            primary_state.articles.lock().insert(mid.clone(), body.clone());
+            primary_state
+                .articles
+                .lock()
+                .insert(mid.clone(), body.clone());
         }
-        backup_state.articles.lock().insert(mid.clone(), body.clone());
+        backup_state
+            .articles
+            .lock()
+            .insert(mid.clone(), body.clone());
     }
     *backup_state.auth_error_always.lock() = Some(ERR_481_TEMP_AUTH.to_string());
 
@@ -574,9 +617,7 @@ async fn test_large_job_finishes_all_healthy_primary_segments_in_wave_1_before_j
     cfg.servers = vec![srv_p, srv_b];
 
     let engine = NzbEngine::new(cfg).unwrap();
-    engine
-        
-        .set_connection_limit_backoff_base(Duration::from_millis(20));
+    engine.set_connection_limit_backoff_base(Duration::from_millis(20));
 
     let job_id = engine
         .add_nzb_bytes(
@@ -681,7 +722,8 @@ async fn test_three_tier_chain_skips_dead_middle_provider_and_completes_in_wave_
             let tmp = TempDir::new().unwrap();
             let now_ts = Timestamp::now().as_second();
 
-            let payload = make_deterministic_bytes(seg_count * 4 * 1024, 0x2100_0000 + seg_count as u64);
+            let payload =
+                make_deterministic_bytes(seg_count * 4 * 1024, 0x2100_0000 + seg_count as u64);
             let expected_sha = sha256_hex(&payload);
             let files: Vec<(&str, &[u8])> = vec![("tier3.bin", payload.as_slice())];
             let (nzb_xml, articles) = build_nzb_for_files(
@@ -706,7 +748,10 @@ async fn test_three_tier_chain_skips_dead_middle_provider_and_completes_in_wave_
             for (idx, mid) in mids.iter().enumerate() {
                 let body = articles[mid].clone();
                 if idx % 2 == 0 {
-                    primary_state.articles.lock().insert(mid.clone(), body.clone());
+                    primary_state
+                        .articles
+                        .lock()
+                        .insert(mid.clone(), body.clone());
                 } else {
                     missing_count += 1;
                 }
@@ -737,7 +782,8 @@ async fn test_three_tier_chain_skips_dead_middle_provider_and_completes_in_wave_
                 }
             };
 
-            let mut cfg = Config::with_base_dir(tmp.path().join(format!("m21_{label}_{seg_count}")));
+            let mut cfg =
+                Config::with_base_dir(tmp.path().join(format!("m21_{label}_{seg_count}")));
             cfg.max_art_tries = 1;
             let srv_p = local_srv("primary", primary.addr.port(), 4, 0);
             let mut srv_b1 = local_srv("b1_mid", b1_port, 2, 1);
@@ -752,9 +798,7 @@ async fn test_three_tier_chain_skips_dead_middle_provider_and_completes_in_wave_
             cfg.servers = vec![srv_p, srv_b1, srv_b2];
 
             let engine = NzbEngine::new(cfg).unwrap();
-            engine
-                
-                .set_connection_limit_backoff_base(Duration::from_millis(20));
+            engine.set_connection_limit_backoff_base(Duration::from_millis(20));
 
             let job_id = engine
                 .add_nzb_bytes(
@@ -817,8 +861,8 @@ async fn test_three_tier_chain_skips_dead_middle_provider_and_completes_in_wave_
 /// `global_paused == false`, and complete in-place PAR2 repair with exact SHA-256 once Backup
 /// recovers.
 #[tokio::test]
-async fn test_par2_fetcher_drains_healthy_primary_segments_before_job_only_481_deferral_and_repairs()
-{
+async fn test_par2_fetcher_drains_healthy_primary_segments_before_job_only_481_deferral_and_repairs(
+) {
     let tmp = TempDir::new().unwrap();
     let now_ts = Timestamp::now().as_second();
     let src_dir = tmp.path().join("src_m22");
@@ -901,9 +945,7 @@ async fn test_par2_fetcher_drains_healthy_primary_segments_before_job_only_481_d
     cfg.servers = vec![srv_p, srv_b];
 
     let engine = NzbEngine::new(cfg).unwrap();
-    engine
-        
-        .set_connection_limit_backoff_base(Duration::from_millis(20));
+    engine.set_connection_limit_backoff_base(Duration::from_millis(20));
 
     let job_id = engine
         .add_nzb_bytes(

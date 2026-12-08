@@ -51,10 +51,7 @@ pub async fn ui_index_handler(State(engine): State<Arc<NzbEngine>>) -> Response 
         header::REFERRER_POLICY,
         HeaderValue::from_static("same-origin"),
     );
-    headers.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("no-store"),
-    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
 
     (headers, Html(html)).into_response()
 }

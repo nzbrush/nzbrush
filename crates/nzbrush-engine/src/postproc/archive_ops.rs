@@ -24,7 +24,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-
 pub(super) fn record_extract_password_meta(
     rep: &ExtractReport,
     passwords: &[PasswordCandidate],
@@ -103,10 +102,8 @@ pub(super) async fn run_nested_par2_verify_and_repair(
         let mut sets = match load_res {
             Ok(s) => s,
             Err(e) => {
-                let msg = sanitize_error_paths_for_config(
-                    &format!("Nested PAR2 load failed: {e}"),
-                    cfg,
-                );
+                let msg =
+                    sanitize_error_paths_for_config(&format!("Nested PAR2 load failed: {e}"), cfg);
                 if cfg.keep_broken_archives {
                     let warn_msg = format!("{msg}; continuing due to keep_broken_archives");
                     nested_actions.push(warn_msg.clone());
@@ -164,7 +161,9 @@ pub(super) async fn run_nested_par2_verify_and_repair(
                     Ok::<_, NzbError>((set, vrep))
                 })
                 .await
-                .map_err(|je| NzbError::Par2(format!("Nested PAR2 verify worker panicked: {je}")))??;
+                .map_err(|je| {
+                    NzbError::Par2(format!("Nested PAR2 verify worker panicked: {je}"))
+                })??;
                 let owned = par2_report_owned_paths(&dir, &vrep);
                 if !owned.is_empty() {
                     owned_by_set.insert(sid, owned);
@@ -192,7 +191,9 @@ pub(super) async fn run_nested_par2_verify_and_repair(
                     Ok::<_, NzbError>((set, vrep))
                 })
                 .await
-                .map_err(|je| NzbError::Par2(format!("Nested PAR2 verify worker panicked: {je}")))??;
+                .map_err(|je| {
+                    NzbError::Par2(format!("Nested PAR2 verify worker panicked: {je}"))
+                })??;
                 prepared_inner.push((sid, set, vrep));
             }
         }

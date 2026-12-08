@@ -101,7 +101,10 @@ pub fn import_legacy_ini_with_context(
                     }
                 }
                 "servers" if !subsection.is_empty() => {
-                    servers.entry(subsection.clone()).or_default().insert(key, val);
+                    servers
+                        .entry(subsection.clone())
+                        .or_default()
+                        .insert(key, val);
                 }
                 "categories" if !subsection.is_empty() => {
                     categories
@@ -168,7 +171,9 @@ pub fn import_legacy_ini_with_context(
     if let Some(v) = misc.get("socks5_proxy_url").filter(|s| !s.is_empty()) {
         cfg.proxy.socks5_url = Some(v.clone());
         report.redacted_secrets_count += 1;
-        report.imported_keys.push("socks5_proxy_url (redacted)".into());
+        report
+            .imported_keys
+            .push("socks5_proxy_url (redacted)".into());
     }
     if let Some(v) = misc.get("url_base") {
         cfg.url_base = v.clone();
@@ -195,12 +200,14 @@ pub fn import_legacy_ini_with_context(
         cfg.bandwidth_max_bps = max_bps;
         report.imported_keys.push("bandwidth_max_bps".into());
     }
-    if let Some(v) = misc.get("bandwidth_perc").and_then(|s| s.parse::<u8>().ok()) {
+    if let Some(v) = misc
+        .get("bandwidth_perc")
+        .and_then(|s| s.parse::<u8>().ok())
+    {
         let pct = v.min(100);
         cfg.speedlimit_percent = Some(pct);
         if cfg.bandwidth_max_bps > 0 && pct > 0 {
-            cfg.bandwidth_limit_bps =
-                ((cfg.bandwidth_max_bps as u128 * pct as u128) / 100) as u64;
+            cfg.bandwidth_limit_bps = ((cfg.bandwidth_max_bps as u128 * pct as u128) / 100) as u64;
         }
         report.imported_keys.push("speedlimit_percent".into());
     }
@@ -226,7 +233,10 @@ pub fn import_legacy_ini_with_context(
 
     // Apply email notification settings from [misc]
     if misc.get("email_endjob").map(|v| v != "0").unwrap_or(false)
-        || misc.get("email_server").map(|s| !s.is_empty()).unwrap_or(false)
+        || misc
+            .get("email_server")
+            .map(|s| !s.is_empty())
+            .unwrap_or(false)
     {
         if let Some(srv) = misc.get("email_server").filter(|s| !s.is_empty()) {
             let (host, port) = srv
@@ -308,7 +318,10 @@ pub fn import_legacy_ini_with_context(
         .map(|v| parse_ini_bool(v))
         .unwrap_or(false)
     {
-        if let Some(sc) = nscript.get("nscript_script").filter(|s| !s.is_empty() && *s != "None") {
+        if let Some(sc) = nscript
+            .get("nscript_script")
+            .filter(|s| !s.is_empty() && *s != "None")
+        {
             cfg.notifications.push(NotificationChannel {
                 name: "nscript".into(),
                 enabled: true,
@@ -391,10 +404,7 @@ pub fn import_legacy_ini_with_context(
                 .map(|v| parse_ini_bool(v))
                 .unwrap_or(false),
             notes: map.get("notes").cloned().unwrap_or_default(),
-            expire_date: map
-                .get("expire_date")
-                .cloned()
-                .filter(|s| !s.is_empty()),
+            expire_date: map.get("expire_date").cloned().filter(|s| !s.is_empty()),
             ..ServerConfig::default()
         };
         if !sc.password.is_empty() {
@@ -439,7 +449,10 @@ pub fn import_legacy_ini_with_context(
                 name: cname.clone(),
                 order: map.get("order").and_then(|s| s.parse().ok()).unwrap_or(0),
                 pp,
-                script: map.get("script").cloned().filter(|s| !s.is_empty() && s != "None"),
+                script: map
+                    .get("script")
+                    .cloned()
+                    .filter(|s| !s.is_empty() && s != "None"),
                 dir: map.get("dir").cloned().unwrap_or_default(),
                 priority,
                 groups,
@@ -473,7 +486,10 @@ pub fn import_legacy_ini_with_context(
             uri,
             uris: Vec::new(),
             enabled: map.get("enable").map(|v| parse_ini_bool(v)).unwrap_or(true),
-            category: map.get("cat").cloned().filter(|s| !s.is_empty() && s != "*"),
+            category: map
+                .get("cat")
+                .cloned()
+                .filter(|s| !s.is_empty() && s != "*"),
             pp: map
                 .get("pp")
                 .and_then(|s| s.parse::<i32>().ok())
@@ -539,9 +555,7 @@ fn normalize_script_env_prefix(raw: &str) -> Option<String> {
     }
     let body = upper.trim_end_matches('_');
     if body.is_empty()
-        || !body
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        || !body.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
         || !body.chars().any(|c| c.is_ascii_alphabetic())
     {
         return None;
@@ -723,7 +737,10 @@ fn parse_legacy_rss_filter(line: &str) -> Option<RssFilterRule> {
             action,
             pattern: parts[4].to_string(),
             category: (!parts[0].is_empty() && parts[0] != "*").then(|| parts[0].to_string()),
-            pp: parts[1].parse::<i32>().ok().and_then(PostProcessLevel::from_i32),
+            pp: parts[1]
+                .parse::<i32>()
+                .ok()
+                .and_then(PostProcessLevel::from_i32),
             script: (!parts[2].is_empty() && parts[2] != "Default").then(|| parts[2].to_string()),
             priority: parts
                 .get(5)
@@ -739,7 +756,10 @@ fn parse_legacy_rss_filter(line: &str) -> Option<RssFilterRule> {
                 action,
                 pattern: parts[5].to_string(),
                 category: (!parts[0].is_empty() && parts[0] != "*").then(|| parts[0].to_string()),
-                pp: parts[1].parse::<i32>().ok().and_then(PostProcessLevel::from_i32),
+                pp: parts[1]
+                    .parse::<i32>()
+                    .ok()
+                    .and_then(PostProcessLevel::from_i32),
                 priority: parts[2].parse::<i32>().ok().and_then(Priority::from_i32),
                 script: (!parts[3].is_empty() && parts[3] != "Default")
                     .then(|| parts[3].to_string()),
@@ -883,11 +903,7 @@ fn parse_legacy_schedule_action(
     }
 }
 
-fn parse_legacy_schedule(
-    idx: usize,
-    line: &str,
-    bandwidth_max_bps: u64,
-) -> Option<ScheduleItem> {
+fn parse_legacy_schedule(idx: usize, line: &str, bandwidth_max_bps: u64) -> Option<ScheduleItem> {
     let parts: Vec<&str> = line.split_whitespace().collect();
     if parts.len() < 4 {
         return None;
@@ -946,6 +962,8 @@ fn parse_legacy_schedule(
 }
 
 fn parse_ini_bool(s: &str) -> bool {
-    matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+    matches!(
+        s.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
 }
-

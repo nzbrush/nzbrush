@@ -103,7 +103,11 @@ async fn offline_download_out_of_order_chunking_dot_unstuff_and_corrupt_checks()
         let b_rel = barrier.clone();
         tokio::spawn(async move {
             for _ in 0..100 {
-                if st_poll.bodies_completed.load(std::sync::atomic::Ordering::SeqCst) >= 2 {
+                if st_poll
+                    .bodies_completed
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    >= 2
+                {
                     b_rel.notify_one();
                     return;
                 }
@@ -124,7 +128,9 @@ async fn offline_download_out_of_order_chunking_dot_unstuff_and_corrupt_checks()
     {
         let dir = tempdir().unwrap();
         // Byte 4 = 0x04 -> 0x04 + 42 = 46 = '.'! Build raw data that forces leading-dot lines
-        let raw_dot_data: Vec<u8> = (0..512).map(|i| if i % 16 == 0 { 4u8 } else { (i % 251) as u8 }).collect();
+        let raw_dot_data: Vec<u8> = (0..512)
+            .map(|i| if i % 16 == 0 { 4u8 } else { (i % 251) as u8 })
+            .collect();
         let (nzb_xml, arts) = build_nzb_for_files(
             "dot-test",
             &[("dots.bin", &raw_dot_data)],
@@ -172,14 +178,21 @@ async fn offline_download_out_of_order_chunking_dot_unstuff_and_corrupt_checks()
         cfg.servers.push(make_server_cfg("s1", srv.addr, 0, 1));
         let engine = NzbEngine::new(cfg).unwrap();
         let add = engine
-            .add_nzb_bytes("bad.nzb", fixture.nzb_xml.as_bytes(), AddJobOptions::default())
+            .add_nzb_bytes(
+                "bad.nzb",
+                fixture.nzb_xml.as_bytes(),
+                AddJobOptions::default(),
+            )
             .await
             .unwrap();
         engine.run_until_idle().await.unwrap();
 
         let hist = engine.get_history_item(&add.nzo_ids[0]).unwrap().unwrap();
         assert_eq!(hist.status, "Failed");
-        assert!(!dir.path().join("complete/three-part-v1/payload.bin").exists());
+        assert!(!dir
+            .path()
+            .join("complete/three-part-v1/payload.bin")
+            .exists());
         srv.shutdown();
     }
 }
@@ -211,7 +224,11 @@ async fn pipeline_mid_stream_disconnect_and_430_correlation() {
 
         let engine = NzbEngine::new(cfg).unwrap();
         engine
-            .add_nzb_bytes("pipeline.nzb", fixture.nzb_xml.as_bytes(), AddJobOptions::default())
+            .add_nzb_bytes(
+                "pipeline.nzb",
+                fixture.nzb_xml.as_bytes(),
+                AddJobOptions::default(),
+            )
             .await
             .unwrap();
         engine.run_until_idle().await.unwrap();
@@ -222,7 +239,12 @@ async fn pipeline_mid_stream_disconnect_and_430_correlation() {
         // Part1 succeeded on conn 1 -> requested only ONCE; part2 & part3 retried on conn 2!
         assert_eq!(state.requests_for("part1@nzbrush.invalid"), 1);
         assert_eq!(state.requests_for("part2@nzbrush.invalid"), 2);
-        assert!(state.sessions_opened.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+        assert!(
+            state
+                .sessions_opened
+                .load(std::sync::atomic::Ordering::SeqCst)
+                >= 2
+        );
         srv.shutdown();
     }
 
@@ -256,7 +278,11 @@ async fn pipeline_mid_stream_disconnect_and_430_correlation() {
 
         let engine = NzbEngine::new(cfg).unwrap();
         engine
-            .add_nzb_bytes("missing_430.nzb", fixture.nzb_xml.as_bytes(), AddJobOptions::default())
+            .add_nzb_bytes(
+                "missing_430.nzb",
+                fixture.nzb_xml.as_bytes(),
+                AddJobOptions::default(),
+            )
             .await
             .unwrap();
         engine.run_until_idle().await.unwrap();
@@ -300,7 +326,11 @@ async fn multi_server_priority_required_optional_quota_and_tls() {
 
         let engine = NzbEngine::new(cfg).unwrap();
         engine
-            .add_nzb_bytes("v03a.nzb", fixture.nzb_xml.as_bytes(), AddJobOptions::default())
+            .add_nzb_bytes(
+                "v03a.nzb",
+                fixture.nzb_xml.as_bytes(),
+                AddJobOptions::default(),
+            )
             .await
             .unwrap();
         engine.run_until_idle().await.unwrap();
@@ -324,7 +354,8 @@ async fn multi_server_priority_required_optional_quota_and_tls() {
             .unwrap();
         engine.run_until_idle().await.unwrap();
         assert_eq!(st_c.requests_for("part2@nzbrush.invalid"), 1);
-        let bytes2 = std::fs::read(dir.path().join("complete/three-part-fill/payload.bin")).unwrap();
+        let bytes2 =
+            std::fs::read(dir.path().join("complete/three-part-fill/payload.bin")).unwrap();
         assert_eq!(sha256_hex(&bytes2), THREE_PART_SHA256);
 
         srv_a.shutdown();
@@ -336,7 +367,8 @@ async fn multi_server_priority_required_optional_quota_and_tls() {
     {
         let dir = tempdir().unwrap();
         let st_a = Arc::new(MockNntpState::default());
-        st_a.force_quota_502.store(true, std::sync::atomic::Ordering::SeqCst);
+        st_a.force_quota_502
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         let st_c = Arc::new(MockNntpState::default());
         st_c.insert_articles(fixture.articles.clone());
         let srv_a = MockNntpServer::start_plain(st_a.clone()).await;
@@ -351,13 +383,24 @@ async fn multi_server_priority_required_optional_quota_and_tls() {
 
         let engine = NzbEngine::new(cfg).unwrap();
         engine
-            .add_nzb_bytes("required_srv.nzb", fixture.nzb_xml.as_bytes(), AddJobOptions::default())
+            .add_nzb_bytes(
+                "required_srv.nzb",
+                fixture.nzb_xml.as_bytes(),
+                AddJobOptions::default(),
+            )
             .await
             .unwrap();
         engine.run_until_idle().await.unwrap();
 
-        assert!(engine.is_global_paused(), "Queue must pause when Required server fails");
-        assert_eq!(st_c.requested_ids.lock().len(), 0, "Fill server C must not be burned");
+        assert!(
+            engine.is_global_paused(),
+            "Queue must pause when Required server fails"
+        );
+        assert_eq!(
+            st_c.requested_ids.lock().len(),
+            0,
+            "Fill server C must not be burned"
+        );
         srv_a.shutdown();
         srv_c.shutdown();
     }
@@ -384,12 +427,22 @@ async fn multi_server_priority_required_optional_quota_and_tls() {
 
         let eng_bad = NzbEngine::new(cfg_bad).unwrap();
         let add_bad = eng_bad
-            .add_nzb_bytes("t.nzb", fixture.nzb_xml.as_bytes(), AddJobOptions::default())
+            .add_nzb_bytes(
+                "t.nzb",
+                fixture.nzb_xml.as_bytes(),
+                AddJobOptions::default(),
+            )
             .await
             .unwrap();
         eng_bad.run_until_idle().await.unwrap();
-        let h_bad = eng_bad.get_history_item(&add_bad.nzo_ids[0]).unwrap().unwrap();
-        assert_eq!(h_bad.status, "Failed", "Untrusted TLS cert must fail verification");
+        let h_bad = eng_bad
+            .get_history_item(&add_bad.nzo_ids[0])
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            h_bad.status, "Failed",
+            "Untrusted TLS cert must fail verification"
+        );
 
         // Second: trusted custom CA + correct credentials -> succeeds!
         let mut cfg_ok = Config::with_base_dir(dir.path().join("ok_tls"));
@@ -405,11 +458,16 @@ async fn multi_server_priority_required_optional_quota_and_tls() {
 
         let eng_ok = NzbEngine::new(cfg_ok).unwrap();
         eng_ok
-            .add_nzb_bytes("t.nzb", fixture.nzb_xml.as_bytes(), AddJobOptions::default())
+            .add_nzb_bytes(
+                "t.nzb",
+                fixture.nzb_xml.as_bytes(),
+                AddJobOptions::default(),
+            )
             .await
             .unwrap();
         eng_ok.run_until_idle().await.unwrap();
-        let bytes = std::fs::read(dir.path().join("ok_tls/complete/three-part-v1/payload.bin")).unwrap();
+        let bytes =
+            std::fs::read(dir.path().join("ok_tls/complete/three-part-v1/payload.bin")).unwrap();
         assert_eq!(sha256_hex(&bytes), THREE_PART_SHA256);
         srv_tls.shutdown();
     }
@@ -429,11 +487,18 @@ async fn nzb_tolerance_containers_watch_url_failure_and_missing_only_retry() {
 
     let trailing = format!("{}\nEXTRA GARBAGE", fixture.nzb_xml);
     assert!(parse_nzb(trailing.as_bytes(), false).is_err());
-    assert!(parse_nzb(trailing.as_bytes(), true).unwrap().recovered_incomplete);
+    assert!(
+        parse_nzb(trailing.as_bytes(), true)
+            .unwrap()
+            .recovered_incomplete
+    );
 
     let empty_nzb = b"<nzb></nzb>";
     assert!(parse_nzb(empty_nzb, false).is_err());
-    assert!(parse_nzb(empty_nzb, true).is_err(), "Zero valid files must fail even in tolerant mode");
+    assert!(
+        parse_nzb(empty_nzb, true).is_err(),
+        "Zero valid files must fail even in tolerant mode"
+    );
 
     // 2. Containers (.gz, .bz2, .zip with multi-NZB + .nfo, .7z, .rar) & watch dir stability
     let dir = tempdir().unwrap();
@@ -468,7 +533,10 @@ async fn nzb_tolerance_containers_watch_url_failure_and_missing_only_retry() {
     ]);
     let rar_dir = tempdir().unwrap();
     let rar_paths = create_rar4_volumes(
-        &[("info.nfo", b"ignore"), ("inside.nzb", fixture.nzb_xml.as_bytes())],
+        &[
+            ("info.nfo", b"ignore"),
+            ("inside.nzb", fixture.nzb_xml.as_bytes()),
+        ],
         rar_dir.path(),
         &["pack.rar".into()],
         None,
@@ -481,11 +549,19 @@ async fn nzb_tolerance_containers_watch_url_failure_and_missing_only_retry() {
 
     let watch_dir = cfg.watch_dir.clone().unwrap();
     // Write an in-progress .part file -> must be skipped
-    std::fs::write(watch_dir.join("writing.nzb.part"), fixture.nzb_xml.as_bytes()).unwrap();
+    std::fs::write(
+        watch_dir.join("writing.nzb.part"),
+        fixture.nzb_xml.as_bytes(),
+    )
+    .unwrap();
     std::fs::write(watch_dir.join("a.nzb.gz"), &gz).unwrap();
     std::fs::write(watch_dir.join("b.nzb.bz2"), &bz).unwrap();
     std::fs::write(watch_dir.join("c.zip"), &zp).unwrap();
-    std::fs::write(watch_dir.join("d.rar"), std::fs::read(&rar_paths[0]).unwrap()).unwrap();
+    std::fs::write(
+        watch_dir.join("d.rar"),
+        std::fs::read(&rar_paths[0]).unwrap(),
+    )
+    .unwrap();
     std::fs::write(watch_dir.join("e.7z"), std::fs::read(&sz_out).unwrap()).unwrap();
     std::fs::write(watch_dir.join("corrupt.zip"), b"PK\x03\x04corrupt").unwrap();
 
@@ -495,9 +571,18 @@ async fn nzb_tolerance_containers_watch_url_failure_and_missing_only_retry() {
     let scan2 = engine.scan_watch_dir(true).await.unwrap();
     // 1(gz) + 1(bz2) + 2(zip) + 1(rar) + 1(7z) = 6 jobs!
     assert_eq!(scan2.enqueued_jobs.len(), 6);
-    assert!(!watch_dir.join("a.nzb.gz").exists(), "Accepted watch file must be removed");
-    assert!(watch_dir.join("writing.nzb.part").exists(), "In-progress file must stay");
-    assert!(watch_dir.join("corrupt.zip").exists(), "Corrupt archive retained");
+    assert!(
+        !watch_dir.join("a.nzb.gz").exists(),
+        "Accepted watch file must be removed"
+    );
+    assert!(
+        watch_dir.join("writing.nzb.part").exists(),
+        "In-progress file must stay"
+    );
+    assert!(
+        watch_dir.join("corrupt.zip").exists(),
+        "Corrupt archive retained"
+    );
     for id in &scan2.enqueued_jobs {
         engine.delete_job(id, true).unwrap();
     }
@@ -505,14 +590,14 @@ async fn nzb_tolerance_containers_watch_url_failure_and_missing_only_retry() {
     // 3. Missing-only Retry with supplemental NZB:
     //    First NZB is missing segment 2; download part1 & part3, fails -> retry with complete NZB ->
     //    part1 & part3 are NOT re-downloaded over NNTP, only part2 is fetched!
-    let missing_part2_nzb = fixture
-        .nzb_xml
-        .replace(
-            r#"<segment bytes="842" number="2">part2@nzbrush.invalid</segment>"#,
-            "",
-        );
+    let missing_part2_nzb = fixture.nzb_xml.replace(
+        r#"<segment bytes="842" number="2">part2@nzbrush.invalid</segment>"#,
+        "",
+    );
     // Build clean 2-segment NZB missing segment 2
-    let mut partial_doc = parse_nzb(fixture.nzb_xml.as_bytes(), false).unwrap().document;
+    let mut partial_doc = parse_nzb(fixture.nzb_xml.as_bytes(), false)
+        .unwrap()
+        .document;
     partial_doc.files[0].segments.retain(|s| s.number != 2);
     let partial_xml = partial_doc.to_xml();
     let _ = missing_part2_nzb;
@@ -600,7 +685,8 @@ async fn nzb_tolerance_containers_watch_url_failure_and_missing_only_retry() {
     engine.run_until_idle().await.unwrap();
 
     // Replacement NZB succeeded and published payload.bin!
-    let rep_bytes = std::fs::read(dir.path().join("complete/dnzb-auto-replace/payload.bin")).unwrap();
+    let rep_bytes =
+        std::fs::read(dir.path().join("complete/dnzb-auto-replace/payload.bin")).unwrap();
     assert_eq!(sha256_hex(&rep_bytes), THREE_PART_SHA256);
 
     http_srv.shutdown();
@@ -622,9 +708,16 @@ async fn crash_recovery_disk_full_and_cross_fs_publish() {
 
     // 1. Inject temp disk-full during download -> pauses cleanly with persisted partial progress -> recover & finish!
     let engine1 = NzbEngine::new(cfg.clone()).unwrap();
-    engine1.faults.disk_full_temp.store(true, std::sync::atomic::Ordering::SeqCst);
+    engine1
+        .faults
+        .disk_full_temp
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     let add = engine1
-        .add_nzb_bytes("crash_recovery.nzb", fixture.nzb_xml.as_bytes(), AddJobOptions::default())
+        .add_nzb_bytes(
+            "crash_recovery.nzb",
+            fixture.nzb_xml.as_bytes(),
+            AddJobOptions::default(),
+        )
         .await
         .unwrap();
     let nzo_id = add.nzo_ids[0].clone();
@@ -632,28 +725,49 @@ async fn crash_recovery_disk_full_and_cross_fs_publish() {
 
     let paused_job = engine1.get_job(&nzo_id).unwrap().unwrap();
     assert_eq!(paused_job.status, JobStatus::Paused);
-    assert!(paused_job.fail_message.to_ascii_lowercase().contains("disk full"));
+    assert!(paused_job
+        .fail_message
+        .to_ascii_lowercase()
+        .contains("disk full"));
 
     // Simulate process restart on same SQLite DB & directories with disk space restored + cross-FS copy enabled!
     drop(engine1);
     let engine2 = NzbEngine::new(cfg.clone()).unwrap();
-    engine2.faults.force_cross_device_copy.store(true, std::sync::atomic::Ordering::SeqCst);
+    engine2
+        .faults
+        .force_cross_device_copy
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     engine2.resume_job(&nzo_id).unwrap();
 
     // 2. Inject complete-disk-full at publish boundary -> job pauses without losing downloaded temp files!
-    engine2.faults.disk_full_complete.store(true, std::sync::atomic::Ordering::SeqCst);
+    engine2
+        .faults
+        .disk_full_complete
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     engine2.run_until_idle().await.unwrap();
     let paused_pub = engine2.get_job(&nzo_id).unwrap().unwrap();
     assert_eq!(paused_pub.status, JobStatus::Paused);
-    assert!(!dir.path().join("complete/three-part-v1/payload.bin").exists());
+    assert!(!dir
+        .path()
+        .join("complete/three-part-v1/payload.bin")
+        .exists());
 
     // Clear complete disk full, inject crash *after* publish before DB commit -> verify queue_repair finalizes without re-publishing!
-    engine2.faults.disk_full_complete.store(false, std::sync::atomic::Ordering::SeqCst);
-    engine2.faults.fail_after_publish_before_commit.store(true, std::sync::atomic::Ordering::SeqCst);
+    engine2
+        .faults
+        .disk_full_complete
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    engine2
+        .faults
+        .fail_after_publish_before_commit
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     engine2.resume_job(&nzo_id).unwrap();
     engine2.run_until_idle().await.unwrap();
 
-    assert!(dir.path().join("complete/three-part-v1/payload.bin").exists());
+    assert!(dir
+        .path()
+        .join("complete/three-part-v1/payload.bin")
+        .exists());
     // Restart & run queue_repair: must finalize already-published job WITHOUT creating three-part-v1.1 duplicate!
     drop(engine2);
     let engine3 = NzbEngine::new(cfg.clone()).unwrap();
@@ -662,7 +776,10 @@ async fn crash_recovery_disk_full_and_cross_fs_publish() {
     engine3.run_until_idle().await.unwrap();
 
     let published = dir.path().join("complete/three-part-v1/payload.bin");
-    assert_eq!(sha256_hex(&std::fs::read(&published).unwrap()), THREE_PART_SHA256);
+    assert_eq!(
+        sha256_hex(&std::fs::read(&published).unwrap()),
+        THREE_PART_SHA256
+    );
     assert!(
         !dir.path().join("complete/three-part-v1.1").exists(),
         "Restart after publish must NOT duplicate published output"

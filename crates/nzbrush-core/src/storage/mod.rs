@@ -351,11 +351,11 @@ impl StorageMetrics {
     }
 
     pub fn record_cache_sub(&self, delta: usize) {
-        let _ = self.current_cache_bytes.try_update(
-            Ordering::SeqCst,
-            Ordering::SeqCst,
-            |cur| Some(cur.saturating_sub(delta)),
-        );
+        let _ = self
+            .current_cache_bytes
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+                Some(cur.saturating_sub(delta))
+            });
     }
 
     pub fn record_write(&self, bytes: u64) {
@@ -485,9 +485,10 @@ impl FileAssembler {
             }
             let end = seg.offset.saturating_add(seg.len);
             if self.verified_ranges.overlaps(seg.offset, end)
-                && !self.verified_segments.values().any(|s| {
-                    s.offset == seg.offset && s.len == seg.len && s.crc32 == seg.crc32
-                })
+                && !self
+                    .verified_segments
+                    .values()
+                    .any(|s| s.offset == seg.offset && s.len == seg.len && s.crc32 == seg.crc32)
             {
                 self.overlap_conflict = Some(format!(
                     "Conflicting overlapping persisted segment #{} at [{}, {end})",
@@ -511,11 +512,7 @@ impl FileAssembler {
     }
 
     /// Set expected file metadata (useful when resuming pre-existing partial files on disk).
-    pub fn set_expected_meta(
-        &mut self,
-        total_size: Option<u64>,
-        declared_file_crc32: Option<u32>,
-    ) {
+    pub fn set_expected_meta(&mut self, total_size: Option<u64>, declared_file_crc32: Option<u32>) {
         if let Some(sz) = total_size {
             if self.authoritative_size.is_none() {
                 self.total_size = Some(sz);
@@ -830,12 +827,22 @@ impl FileAssembler {
         for (start, len, pre_crc) in disk_reads {
             let bytes = self.read_verified_range(start, len)?;
             if full_md5_verify {
-                let hits =
-                    crate::par2::verify_par2_range_fast(spec, start, &bytes, spec.length, pre_crc, true);
+                let hits = crate::par2::verify_par2_range_fast(
+                    spec,
+                    start,
+                    &bytes,
+                    spec.length,
+                    pre_crc,
+                    true,
+                );
                 verifier.record_verified_slices(filename, &hits);
             } else {
                 let frags = crate::par2::compute_par2_range_crc_fragments(
-                    spec, start, &bytes, spec.length, pre_crc,
+                    spec,
+                    start,
+                    &bytes,
+                    spec.length,
+                    pre_crc,
                 );
                 verifier.record_slice_crc_fragments(filename, &frags);
             }
@@ -1102,7 +1109,9 @@ impl FileAssembler {
                 } else if off == cursor {
                     seq_keys.push(off);
                     seq_bytes += buf.len();
-                    cursor = self.written_ranges.advance_over_covered(off + buf.len() as u64);
+                    cursor = self
+                        .written_ranges
+                        .advance_over_covered(off + buf.len() as u64);
                 } else {
                     break;
                 }
@@ -1155,7 +1164,9 @@ impl FileAssembler {
             } else if off == cursor {
                 seq_keys.push(off);
                 seq_bytes += buf.len();
-                cursor = self.written_ranges.advance_over_covered(off + buf.len() as u64);
+                cursor = self
+                    .written_ranges
+                    .advance_over_covered(off + buf.len() as u64);
             } else {
                 break;
             }
@@ -1315,9 +1326,9 @@ impl FileAssembler {
             }
         }
 
-        let total_size = self
-            .total_size
-            .ok_or_else(|| NzbError::Integrity("Cannot finalize file with unknown total size".into()))?;
+        let total_size = self.total_size.ok_or_else(|| {
+            NzbError::Integrity("Cannot finalize file with unknown total size".into())
+        })?;
 
         let max_written = self.written_ranges.max_end();
         if max_written > total_size {
@@ -1453,9 +1464,10 @@ impl FileAssembler {
                 continue;
             }
             if seg.len > 0 && self.verified_ranges.overlaps(seg.offset, end) {
-                let exact_dup = self.verified_segments.values().any(|s| {
-                    s.offset == seg.offset && s.len == seg.len && s.crc32 == seg.crc32
-                });
+                let exact_dup = self
+                    .verified_segments
+                    .values()
+                    .any(|s| s.offset == seg.offset && s.len == seg.len && s.crc32 == seg.crc32);
                 if !exact_dup {
                     invalidated_bytes = invalidated_bytes.saturating_add(seg.len);
                     invalidated.push(seg.seg_number);
@@ -1678,7 +1690,11 @@ pub struct ResourceLimiter {
 }
 
 impl ResourceLimiter {
-    pub fn new(cache_limit_bytes: usize, max_inflight_articles: usize, max_open_handles: usize) -> Self {
+    pub fn new(
+        cache_limit_bytes: usize,
+        max_inflight_articles: usize,
+        max_open_handles: usize,
+    ) -> Self {
         Self {
             metrics: Arc::new(StorageMetrics::default()),
             cache_limit_bytes,

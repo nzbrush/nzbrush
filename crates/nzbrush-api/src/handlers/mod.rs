@@ -2,15 +2,15 @@ mod config;
 mod history;
 mod queue;
 mod status;
-mod upload;
 #[cfg(test)]
 pub(crate) mod tests;
 #[cfg(test)]
 mod tests_retry;
 #[cfg(test)]
-mod tests_upload;
-#[cfg(test)]
 mod tests_sabconnect;
+#[cfg(test)]
+mod tests_upload;
+mod upload;
 
 pub use upload::{
     MAX_CONCURRENT_NZB_UPLOAD_STREAMS, MAX_CONCURRENT_UPLOADS, MAX_CONCURRENT_UPLOAD_STREAMS,
@@ -32,9 +32,10 @@ use upload::{
 };
 
 use crate::auth::{
-    auth_failure_status, authorize_api_action, authorize_api_call, authorize_file_upload, evaluate_key,
-    extract_provided_key, extract_session_id, is_auth_enabled, is_config_pause, is_session_readonly_mode,
-    resolve_client_access, validate_early_request_auth, verify_session_csrf, ClientAccess, KeyScope,
+    auth_failure_status, authorize_api_action, authorize_api_call, authorize_file_upload,
+    evaluate_key, extract_provided_key, extract_session_id, is_auth_enabled, is_config_pause,
+    is_session_readonly_mode, resolve_client_access, validate_early_request_auth,
+    verify_session_csrf, ClientAccess, KeyScope,
 };
 use crate::format::format_api_response;
 use crate::web_api;
@@ -113,10 +114,7 @@ fn auth_error_response(
     code: StatusCode,
     err_msg: &str,
 ) -> Response {
-    let output_fmt = params
-        .get("output")
-        .map(|s| s.as_str())
-        .unwrap_or("json");
+    let output_fmt = params.get("output").map(|s| s.as_str()).unwrap_or("json");
     format_api_response(
         code,
         output_fmt,
@@ -126,7 +124,6 @@ fn auth_error_response(
         }),
     )
 }
-
 
 /// Unified POST `/api` handler supporting three request body modes:
 ///
@@ -213,8 +210,8 @@ pub async fn api_post_handler(
         let mut text_bytes_total: usize = 0;
 
         loop {
-            let Some(wait) = rate_tracker
-                .next_read_timeout(state.upload_chunk_idle_timeout, upload_deadline)
+            let Some(wait) =
+                rate_tracker.next_read_timeout(state.upload_chunk_idle_timeout, upload_deadline)
             else {
                 drop(streamed_file);
                 return upload_timeout_response(&params);
@@ -235,7 +232,9 @@ pub async fn api_post_handler(
                 || (field_name.eq_ignore_ascii_case("name")
                     && params
                         .get("mode")
-                        .map(|m| m.eq_ignore_ascii_case("addfile") || m.eq_ignore_ascii_case("retry"))
+                        .map(|m| {
+                            m.eq_ignore_ascii_case("addfile") || m.eq_ignore_ascii_case("retry")
+                        })
                         .unwrap_or(false));
 
             if is_file_field {
@@ -244,10 +243,16 @@ pub async fn api_post_handler(
                         .get("mode")
                         .map(|s| s.to_ascii_lowercase())
                         .unwrap_or_else(|| "addfile".into());
-                    let eff_mode = if mode_l.is_empty() { "addfile" } else { mode_l.as_str() };
+                    let eff_mode = if mode_l.is_empty() {
+                        "addfile"
+                    } else {
+                        mode_l.as_str()
+                    };
                     match authorize_api_call(&cfg, eff_mode, KeyScope::ApiKey, &client) {
                         Ok(()) => KeyScope::ApiKey,
-                        Err(msg) => return auth_error_response(&params, StatusCode::FORBIDDEN, msg),
+                        Err(msg) => {
+                            return auth_error_response(&params, StatusCode::FORBIDDEN, msg)
+                        }
                     }
                 } else {
                     match authorize_file_upload(&cfg, &params, &headers, &client) {
@@ -450,10 +455,7 @@ pub async fn api_post_handler(
                 } else {
                     StatusCode::BAD_REQUEST
                 };
-                let output_fmt = params
-                    .get("output")
-                    .map(|s| s.as_str())
-                    .unwrap_or("json");
+                let output_fmt = params.get("output").map(|s| s.as_str()).unwrap_or("json");
                 return format_api_response(
                     status,
                     output_fmt,
@@ -467,7 +469,12 @@ pub async fn api_post_handler(
         };
 
         for (k, v) in url::form_urlencoded::parse(&body_bytes) {
-            merge_form_param(&mut params, k.into_owned(), v.into_owned(), query_has_apikey);
+            merge_form_param(
+                &mut params,
+                k.into_owned(),
+                v.into_owned(),
+                query_has_apikey,
+            );
         }
 
         return dispatch_api(state, peer, headers, params, None, true).await;
@@ -676,7 +683,11 @@ pub(crate) async fn route_api_mode(
         }
         "addfile" => handle_addfile(&engine, &params, uploaded).await,
         "addurl" => {
-            if let Some(tok) = params.get("download_token").cloned().filter(|s| !s.trim().is_empty()) {
+            if let Some(tok) = params
+                .get("download_token")
+                .cloned()
+                .filter(|s| !s.trim().is_empty())
+            {
                 if scope != KeyScope::ApiKey {
                     return (
                         StatusCode::FORBIDDEN,
@@ -716,7 +727,10 @@ pub(crate) async fn route_api_mode(
         "pause" => match parse_pause_duration_secs(params.get("value")) {
             Ok(Some(secs)) => {
                 engine.pause_global_for(secs, None).await;
-                (StatusCode::OK, json!({ "status": true, "pause_secs": secs }))
+                (
+                    StatusCode::OK,
+                    json!({ "status": true, "pause_secs": secs }),
+                )
             }
             Ok(None) => {
                 engine.pause_global(Some("Manual pause".into())).await;
@@ -788,10 +802,12 @@ pub(crate) async fn route_api_mode(
                     // RC3 clears the user pause on an empty, negative or non-integer value.
                     engine.clear_queue_pause().await;
                 }
-                _ => return (
-                    StatusCode::BAD_REQUEST,
-                    json!({ "status": false, "error": "Pause exceeds 365 days" }),
-                ),
+                _ => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        json!({ "status": false, "error": "Pause exceeds 365 days" }),
+                    )
+                }
             }
             (StatusCode::OK, json!({ "status": true }))
         }
@@ -806,7 +822,10 @@ pub(crate) async fn route_api_mode(
             for r in &mut records {
                 r.error = r.error.as_deref().map(redact_urls_in_text);
             }
-            (StatusCode::OK, json!({ "status": true, "records": records }))
+            (
+                StatusCode::OK,
+                json!({ "status": true, "records": records }),
+            )
         }
         "get_rss" => {
             let feeds: Vec<_> = cfg
@@ -1229,7 +1248,8 @@ fn compute_speedlimit_display(cfg: &Config, effective_limit_bps: u64) -> String 
     } else if effective_limit_bps == 0 {
         "0".to_string()
     } else if cfg.bandwidth_max_bps > 0 {
-        let pct = ((effective_limit_bps as u128 * 100) / cfg.bandwidth_max_bps as u128).clamp(1, 100);
+        let pct =
+            ((effective_limit_bps as u128 * 100) / cfg.bandwidth_max_bps as u128).clamp(1, 100);
         pct.to_string()
     } else {
         effective_limit_bps.to_string()

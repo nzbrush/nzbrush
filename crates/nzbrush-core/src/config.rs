@@ -598,12 +598,25 @@ pub enum ScheduleAction {
     ResumeDownload,
     PausePostProc,
     ResumePostProc,
-    SpeedLimit { bps: u64 },
-    EnableServer { server: String },
-    DisableServer { server: String },
-    PauseCategory { category: String },
-    ResumeCategory { category: String },
-    SetPriority { category: String, priority: Priority },
+    SpeedLimit {
+        bps: u64,
+    },
+    EnableServer {
+        server: String,
+    },
+    DisableServer {
+        server: String,
+    },
+    PauseCategory {
+        category: String,
+    },
+    ResumeCategory {
+        category: String,
+    },
+    SetPriority {
+        category: String,
+        priority: Priority,
+    },
     ScanWatchDir,
     ReadRss,
     Backup,
@@ -974,8 +987,8 @@ impl Config {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let content =
-            toml::to_string_pretty(self).map_err(|e| crate::error::NzbError::Config(e.to_string()))?;
+        let content = toml::to_string_pretty(self)
+            .map_err(|e| crate::error::NzbError::Config(e.to_string()))?;
         let base_name = path
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())

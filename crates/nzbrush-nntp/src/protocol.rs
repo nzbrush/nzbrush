@@ -213,7 +213,9 @@ fn has_connection_limit_keyword(lower: &str) -> bool {
     if has_connection_limit_global_exclusion(lower) {
         return false;
     }
-    lower.split([';', '(', ')']).any(clause_has_connection_limit)
+    lower
+        .split([';', '(', ')'])
+        .any(clause_has_connection_limit)
 }
 
 fn has_quota_keyword(lower: &str) -> bool {
@@ -303,9 +305,9 @@ impl StatusLine {
                 "Status line too short: '{trimmed}'"
             )));
         }
-        let code = trimmed[..3].parse::<u16>().map_err(|_| {
-            NntpError::Protocol(format!("Invalid NNTP status code: '{trimmed}'"))
-        })?;
+        let code = trimmed[..3]
+            .parse::<u16>()
+            .map_err(|_| NntpError::Protocol(format!("Invalid NNTP status code: '{trimmed}'")))?;
         let message = trimmed[3..].trim().to_string();
         Ok(Self { code, message })
     }
@@ -571,7 +573,10 @@ impl NntpStreamReader {
         &mut self,
         reader: &mut R,
         expected_bytes: usize,
-    ) -> NntpResult<(usize, nzbrush_core::error::Result<nzbrush_core::yenc::YencFrame>)> {
+    ) -> NntpResult<(
+        usize,
+        nzbrush_core::error::Result<nzbrush_core::yenc::YencFrame>,
+    )> {
         let mut dec = nzbrush_core::yenc::YencStreamDecoder::new(expected_bytes);
         let unstuffed_len = self
             .read_multiline_body_into(reader, |chunk| dec.feed(chunk))
@@ -844,7 +849,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_dot_unstuffing_and_1byte_chunking() {
-        let raw_payload = b"=ybegin line=128 size=5 name=a.bin\r\n.leadingdot\r\n..twodots\r\n=yend size=5\r\n";
+        let raw_payload =
+            b"=ybegin line=128 size=5 name=a.bin\r\n.leadingdot\r\n..twodots\r\n=yend size=5\r\n";
         let stuffed = dot_stuff_body(raw_payload);
         let mut wire = b"222 0 <id@test>\r\n".to_vec();
         wire.extend_from_slice(&stuffed);
@@ -880,7 +886,9 @@ mod tests {
 
     #[test]
     fn test_status_classification_503_502_451_482() {
-        let s503 = StatusLine::parse(b"503 Server busy").unwrap().classify_error();
+        let s503 = StatusLine::parse(b"503 Server busy")
+            .unwrap()
+            .classify_error();
         assert!(matches!(s503, NntpError::ServiceUnavailable(_)));
         assert!(s503.is_transient_reconnectable());
         assert!(s503.breaks_connection());
@@ -1176,7 +1184,11 @@ mod tests {
                     buf[target + 18] = b'\n';
                     buf[target + 19] = b'.';
                 }
-                assert_eq!(find_lf_dot(&buf), Some(target), "len={total_len} target={target}");
+                assert_eq!(
+                    find_lf_dot(&buf),
+                    Some(target),
+                    "len={total_len} target={target}"
+                );
                 assert_eq!(find_lf_dot(&buf), find_lf_dot_scalar(&buf));
             }
         }
@@ -1201,15 +1213,25 @@ mod tests {
 
     #[tokio::test]
     async fn test_read_multiline_yenc_pipelined_1byte_and_corrupt_recovery() {
-        let payload1: Vec<u8> = (0..4096usize).map(|i| ((i * 29 + 7) & 0xFF) as u8).collect();
+        let payload1: Vec<u8> = (0..4096usize)
+            .map(|i| ((i * 29 + 7) & 0xFF) as u8)
+            .collect();
         let raw1 = nzbrush_core::yenc::encode_yenc(
             &payload1,
             "part1.bin",
             128,
-            Some((1, 2, 1, payload1.len() as u64, payload1.len() as u64 * 2, None)),
+            Some((
+                1,
+                2,
+                1,
+                payload1.len() as u64,
+                payload1.len() as u64 * 2,
+                None,
+            )),
         );
         let corrupt_raw = b"not a valid yenc article\r\n..leading dot line\r\n";
-        let mut overlong_yend = b"=ybegin line=128 size=4 name=bad.bin\r\nabcd\r\n=yend size=4 ".to_vec();
+        let mut overlong_yend =
+            b"=ybegin line=128 size=4 name=bad.bin\r\nabcd\r\n=yend size=4 ".to_vec();
         overlong_yend.resize(overlong_yend.len() + 65 * 1024, b' ');
         overlong_yend.extend_from_slice(b"crc32=ffffffff\r\n");
         let payload2: Vec<u8> = (0..512usize).map(|i| (i ^ 0xA5) as u8).collect();

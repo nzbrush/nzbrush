@@ -52,8 +52,7 @@ fn test_direct_write_and_crash_reconcile() {
     assert_eq!(std::fs::metadata(&path).unwrap().len(), 2048);
     assert!(asm.finalize().is_err());
 
-    let persisted: Vec<VerifiedSegmentRecord> =
-        asm.verified_segments().values().cloned().collect();
+    let persisted: Vec<VerifiedSegmentRecord> = asm.verified_segments().values().cloned().collect();
     drop(asm);
 
     // Restart and reconcile
@@ -417,7 +416,9 @@ fn test_authoritative_size_late_revalidation_and_overlap_conflicts() {
     let metrics = Arc::new(StorageMetrics::default());
 
     let true_len = 3000usize;
-    let payload: Vec<u8> = (0..true_len).map(|i| ((i * 43 + 17) & 0xFF) as u8).collect();
+    let payload: Vec<u8> = (0..true_len)
+        .map(|i| ((i * 43 + 17) & 0xFF) as u8)
+        .collect();
 
     // 1. Conflicting tentative yEnc sizes WITHOUT authoritative PAR2 must fail `finalize()`.
     {
@@ -454,7 +455,14 @@ fn test_authoritative_size_late_revalidation_and_overlap_conflicts() {
             .write_segment(2, 1000, s2.clone(), crc32fast::hash(&s2), 800, None)
             .unwrap());
         assert!(asm
-            .write_segment(99, 2000, bad_oob.clone(), crc32fast::hash(&bad_oob), 900, None)
+            .write_segment(
+                99,
+                2000,
+                bad_oob.clone(),
+                crc32fast::hash(&bad_oob),
+                900,
+                None
+            )
             .unwrap());
         asm.flush_all().unwrap();
         assert_eq!(std::fs::metadata(&p_late).unwrap().len(), 3200);
@@ -509,12 +517,26 @@ fn test_authoritative_size_late_revalidation_and_overlap_conflicts() {
             .unwrap());
         // Partial conflicting overlap is rejected
         let ov_err = asm
-            .write_segment(2, 500, b_partial.clone(), crc32fast::hash(&b_partial), 2000, None)
+            .write_segment(
+                2,
+                500,
+                b_partial.clone(),
+                crc32fast::hash(&b_partial),
+                2000,
+                None,
+            )
             .unwrap_err();
         assert!(ov_err.to_string().contains("overlapping"), "got {ov_err}");
         // Even if `[1000..2000)` arrives so `[0..2000)` is covered on disk, `finalize()` still flags the conflict
         assert!(asm
-            .write_segment(3, 1000, c_tail.clone(), crc32fast::hash(&c_tail), 2000, None)
+            .write_segment(
+                3,
+                1000,
+                c_tail.clone(),
+                crc32fast::hash(&c_tail),
+                2000,
+                None
+            )
             .unwrap());
         assert!(asm.finalize().is_err());
     }

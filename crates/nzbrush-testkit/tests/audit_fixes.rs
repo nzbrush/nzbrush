@@ -127,7 +127,10 @@ async fn test_queue_migration_nested_admin_nzb_gz_and_empty_job_guard() {
     let files1: Vec<(String, Vec<u8>)> = (0..4)
         .map(|i| (format!("alpha_{i}.bin"), vec![(i as u8 + 1) * 17; 1024]))
         .collect();
-    let files1_ref: Vec<(&str, &[u8])> = files1.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
+    let files1_ref: Vec<(&str, &[u8])> = files1
+        .iter()
+        .map(|(n, b)| (n.as_str(), b.as_slice()))
+        .collect();
     let (nzb1_xml, articles1) = build_nzb_for_files(
         "LegacyJobOne",
         &files1_ref,
@@ -148,7 +151,10 @@ async fn test_queue_migration_nested_admin_nzb_gz_and_empty_job_guard() {
     let files2: Vec<(String, Vec<u8>)> = (0..3)
         .map(|i| (format!("beta_{i}.bin"), vec![(i as u8 + 5) * 23; 1024]))
         .collect();
-    let files2_ref: Vec<(&str, &[u8])> = files2.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
+    let files2_ref: Vec<(&str, &[u8])> = files2
+        .iter()
+        .map(|(n, b)| (n.as_str(), b.as_slice()))
+        .collect();
     let (nzb2_xml, articles2) = build_nzb_for_files(
         "LegacyJobTwo",
         &files2_ref,
@@ -195,8 +201,14 @@ async fn test_queue_migration_nested_admin_nzb_gz_and_empty_job_guard() {
         Some(&leg_incomplete),
     )
     .unwrap();
-    assert_eq!(jobs_imported, 2, "Only the 2 jobs with valid NZBs must be imported");
-    assert_eq!(files_imported, 7, "All 7 files across both jobs must be imported");
+    assert_eq!(
+        jobs_imported, 2,
+        "Only the 2 jobs with valid NZBs must be imported"
+    );
+    assert_eq!(
+        files_imported, 7,
+        "All 7 files across both jobs must be imported"
+    );
     assert_eq!(warnings.len(), 1, "Missing-NZB job must produce a warning");
     assert!(store.get_job("leg_nzo_3").unwrap().is_none());
     assert_eq!(store.get_job_files("leg_nzo_1").unwrap().len(), 4);
@@ -278,7 +290,9 @@ async fn test_queue_migration_nested_admin_nzb_gz_and_empty_job_guard() {
 #[tokio::test]
 async fn test_corrupt_crc_primary_provider_fails_over_to_backup() {
     let tmp = TempDir::new().unwrap();
-    let payload: Vec<u8> = (0..(16 * 1024)).map(|i| ((i * 73 + 19) & 0xFF) as u8).collect();
+    let payload: Vec<u8> = (0..(16 * 1024))
+        .map(|i| ((i * 73 + 19) & 0xFF) as u8)
+        .collect();
     let expected_hash = sha256_hex(&payload);
 
     let full_crc = crc32fast::hash(&payload);
@@ -353,7 +367,10 @@ async fn test_corrupt_crc_primary_provider_fails_over_to_backup() {
     engine.run_until_idle().await.unwrap();
 
     let hist = engine.get_history_item(nzo_id).unwrap().unwrap();
-    assert_eq!(hist.status, "Completed", "Backup provider must repair bad CRC segment");
+    assert_eq!(
+        hist.status, "Completed",
+        "Backup provider must repair bad CRC segment"
+    );
     let final_path = if Path::new(&hist.storage).is_file() {
         std::path::PathBuf::from(&hist.storage)
     } else {
@@ -379,7 +396,10 @@ async fn test_global_pause_stops_mid_download_after_inflight_article() {
     let files: Vec<(String, Vec<u8>)> = (0..6)
         .map(|i| (format!("part_{i}.bin"), vec![(i as u8 + 1) * 31; 1024]))
         .collect();
-    let files_ref: Vec<(&str, &[u8])> = files.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
+    let files_ref: Vec<(&str, &[u8])> = files
+        .iter()
+        .map(|(n, b)| (n.as_str(), b.as_slice()))
+        .collect();
     let (nzb_xml, articles) = build_nzb_for_files(
         "PauseMidJob",
         &files_ref,
@@ -415,7 +435,9 @@ async fn test_global_pause_stops_mid_download_after_inflight_article() {
     cfg.servers = vec![local_srv("srv1", nntp.addr.port(), 0, 1)];
 
     let engine = NzbEngine::new(cfg).unwrap();
-    let (addr, srv_h) = spawn_http_server(engine.clone(), "127.0.0.1:0").await.unwrap();
+    let (addr, srv_h) = spawn_http_server(engine.clone(), "127.0.0.1:0")
+        .await
+        .unwrap();
     let base = format!("http://{addr}/api");
     let loops = engine.spawn_background_loops();
 
@@ -590,7 +612,10 @@ fn test_encrypted_archives_rar4_long_pw_hp_7z_aes256_and_zip_aes256() {
             }],
         )
         .unwrap();
-        assert!(matches!(bad_res, ExtractOutcome::WrongPassword { encrypted: true }));
+        assert!(matches!(
+            bad_res,
+            ExtractOutcome::WrongPassword { encrypted: true }
+        ));
 
         // Right password must extract exact bytes
         let ok_out = tmp.path().join(format!("ok_{tag}"));
@@ -660,7 +685,10 @@ fn test_encrypted_archives_rar4_long_pw_hp_7z_aes256_and_zip_aes256() {
     {
         ExtractOutcome::Success(rep) => {
             assert!(rep.encrypted);
-            assert_eq!(std::fs::read(out_7z_ok.join("hello7z.txt")).unwrap(), sample_a);
+            assert_eq!(
+                std::fs::read(out_7z_ok.join("hello7z.txt")).unwrap(),
+                sample_a
+            );
         }
         other => panic!("Expected 7z AES256SHA256 success, got {other:?}"),
     }
@@ -707,7 +735,10 @@ fn test_encrypted_archives_rar4_long_pw_hp_7z_aes256_and_zip_aes256() {
     {
         ExtractOutcome::Success(rep) => {
             assert!(rep.encrypted);
-            assert_eq!(std::fs::read(out_zip_ok.join("hellozip.txt")).unwrap(), sample_b);
+            assert_eq!(
+                std::fs::read(out_zip_ok.join("hellozip.txt")).unwrap(),
+                sample_b
+            );
         }
         other => panic!("Expected AES-256 ZIP success, got {other:?}"),
     }
@@ -726,7 +757,9 @@ async fn test_runtime_config_persists_across_restart() {
     let engine =
         NzbEngine::with_config_path(Config::load_toml(&cfg_path).unwrap(), cfg_path.clone())
             .unwrap();
-    let (addr, srv_h) = spawn_http_server(engine.clone(), "127.0.0.1:0").await.unwrap();
+    let (addr, srv_h) = spawn_http_server(engine.clone(), "127.0.0.1:0")
+        .await
+        .unwrap();
     let base = format!("http://{addr}/api");
     let client = reqwest::Client::new();
 
@@ -775,7 +808,10 @@ async fn test_runtime_config_persists_across_restart() {
     // Simulate restart: reload Config from disk into a fresh NzbEngine!
     let reloaded_cfg = Config::load_toml(&cfg_path).unwrap();
     assert!(
-        reloaded_cfg.servers.iter().any(|s| s.name == "newprov" && s.port == 1199),
+        reloaded_cfg
+            .servers
+            .iter()
+            .any(|s| s.name == "newprov" && s.port == 1199),
         "Added provider must survive restart"
     );
     assert_eq!(reloaded_cfg.bandwidth_max_bps, 10 * 1024 * 1024);
@@ -792,7 +828,6 @@ async fn test_runtime_config_persists_across_restart() {
         "Restarted engine must enforce 100% of persisted bandwidth_max_bps"
     );
     assert!(restarted
-        
         .server_stats()
         .iter()
         .any(|s| s.server_name == "newprov"));
@@ -811,7 +846,9 @@ async fn test_queue_switch_by_id_move_nzf_bulk_get_files_and_rolling_stats() {
     let engine = NzbEngine::new(cfg).unwrap();
     engine.pause_global(None).await;
 
-    let (addr, srv_h) = spawn_http_server(engine.clone(), "127.0.0.1:0").await.unwrap();
+    let (addr, srv_h) = spawn_http_server(engine.clone(), "127.0.0.1:0")
+        .await
+        .unwrap();
     let base = format!("http://{addr}/api");
     let client = reqwest::Client::new();
 
@@ -891,7 +928,10 @@ async fn test_queue_switch_by_id_move_nzf_bulk_get_files_and_rolling_stats() {
     let flist = gf_json["files"].as_array().unwrap();
     assert_eq!(flist.len(), 3);
     for f in flist {
-        assert!(f.get("age").and_then(|v| v.as_str()).is_some(), "missing age: {f}");
+        assert!(
+            f.get("age").and_then(|v| v.as_str()).is_some(),
+            "missing age: {f}"
+        );
         assert!(
             f.get("mbleft").and_then(|v| v.as_str()).is_some(),
             "missing mbleft: {f}"

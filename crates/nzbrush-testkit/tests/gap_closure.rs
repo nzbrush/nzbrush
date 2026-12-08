@@ -1,4 +1,3 @@
-use nzbrush_core::schedule::local_timezone;
 use jiff::Timestamp;
 use nzbrush_api::spawn_http_server;
 use nzbrush_core::config::{
@@ -9,6 +8,7 @@ use nzbrush_core::config::{
 use nzbrush_core::migrate::{import_legacy_history_json, import_legacy_ini};
 use nzbrush_core::nzb::NzbMeta;
 use nzbrush_core::rar::{create_rar4_volumes_real, create_rar5_volumes};
+use nzbrush_core::schedule::local_timezone;
 use nzbrush_core::state::{JobStatus, StateStore};
 use nzbrush_engine::engine::{AddJobOptions, NzbEngine};
 use nzbrush_nntp::client::NntpConnection;
@@ -25,7 +25,10 @@ fn deterministic_bytes(seed: u8, len: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(len);
     let mut x = seed.wrapping_mul(31).wrapping_add(7);
     for i in 0..len {
-        x = x.wrapping_mul(73).wrapping_add((i as u8).wrapping_mul(17)).wrapping_add(3);
+        x = x
+            .wrapping_mul(73)
+            .wrapping_add((i as u8).wrapping_mul(17))
+            .wrapping_add(3);
         out.push(x);
     }
     out
@@ -409,7 +412,9 @@ async fn test_api_delete_nzf_move_bulk_sort_speedlimit_and_live_metrics() {
     let engine = NzbEngine::new(cfg).unwrap();
     engine.pause_global(None).await;
 
-    let (addr, srv_handle) = spawn_http_server(engine.clone(), "127.0.0.1:0").await.unwrap();
+    let (addr, srv_handle) = spawn_http_server(engine.clone(), "127.0.0.1:0")
+        .await
+        .unwrap();
     let base = format!("http://{addr}/api");
     let client = reqwest::Client::new();
 
@@ -456,7 +461,9 @@ async fn test_api_delete_nzf_move_bulk_sort_speedlimit_and_live_metrics() {
 
     // 1. get_files -> delete_nzf using exact `nzf_id` returned by `get_files`!
     let files_res: serde_json::Value = client
-        .get(format!("{base}?mode=get_files&value={id_a}&apikey=test_full_key"))
+        .get(format!(
+            "{base}?mode=get_files&value={id_a}&apikey=test_full_key"
+        ))
         .send()
         .await
         .unwrap()
@@ -478,10 +485,15 @@ async fn test_api_delete_nzf_move_bulk_sort_speedlimit_and_live_metrics() {
         .json()
         .await
         .unwrap();
-    assert_eq!(del_res["status"], true, "delete_nzf with nzf_id must succeed");
+    assert_eq!(
+        del_res["status"], true,
+        "delete_nzf with nzf_id must succeed"
+    );
 
     let files_after: serde_json::Value = client
-        .get(format!("{base}?mode=get_files&value={id_a}&apikey=test_full_key"))
+        .get(format!(
+            "{base}?mode=get_files&value={id_a}&apikey=test_full_key"
+        ))
         .send()
         .await
         .unwrap()
@@ -490,7 +502,9 @@ async fn test_api_delete_nzf_move_bulk_sort_speedlimit_and_live_metrics() {
         .unwrap();
     let rem = files_after["files"].as_array().unwrap();
     assert_eq!(rem.len(), 2);
-    assert!(rem.iter().all(|f| f["nzf_id"].as_str() != Some(&second_nzf_id)));
+    assert!(rem
+        .iter()
+        .all(|f| f["nzf_id"].as_str() != Some(&second_nzf_id)));
 
     // 2. move_nzf_bulk -> move `c_third.bin` to position 0 (must return 200 + status:true)
     let move_resp = client
@@ -504,7 +518,9 @@ async fn test_api_delete_nzf_move_bulk_sort_speedlimit_and_live_metrics() {
     let move_json: serde_json::Value = move_resp.json().await.unwrap();
     assert_eq!(move_json["status"], true);
     let files_reordered: serde_json::Value = client
-        .get(format!("{base}?mode=get_files&value={id_a}&apikey=test_full_key"))
+        .get(format!(
+            "{base}?mode=get_files&value={id_a}&apikey=test_full_key"
+        ))
         .send()
         .await
         .unwrap()
@@ -586,7 +602,10 @@ async fn test_api_delete_nzf_move_bulk_sort_speedlimit_and_live_metrics() {
         .unwrap();
     assert_eq!(sl_res["status"], true);
     assert_eq!(sl_res["speedlimit"], 2 * 1024 * 1024);
-    assert_eq!(engine.config_snapshot().bandwidth_limit_bps, 2 * 1024 * 1024);
+    assert_eq!(
+        engine.config_snapshot().bandwidth_limit_bps,
+        2 * 1024 * 1024
+    );
 
     // 5. Live download speed & ETA: resume and download Charlie while Alpha/Bravo remain queued
     engine.set_speed_limit(0);
@@ -801,8 +820,7 @@ async fn test_concurrency_zero_reread_expiry_and_tls_levels() {
 
     // 4. ssl_ciphers validation on valid 127.0.0.1 cert
     let good_certs = generate_test_tls_certs(&["127.0.0.1", "localhost"]);
-    let tls_srv2 =
-        MockNntpServer::start_tls(Arc::new(MockNntpState::default()), &good_certs).await;
+    let tls_srv2 = MockNntpServer::start_tls(Arc::new(MockNntpState::default()), &good_certs).await;
 
     let mut s_cipher_ok = local_server_cfg("tls_c_ok", tls_srv2.addr.port(), 1);
     s_cipher_ok.ssl = true;
@@ -911,11 +929,13 @@ async fn test_smtp_tls_apprise_and_desktop_notifications() {
     assert!(st_starttls.emails.lock()[0].used_tls);
     assert!(st_implicit.emails.lock()[0].used_tls);
     assert!(
-        recs.iter().any(|r| r.channel == "smtp_starttls" && r.success),
+        recs.iter()
+            .any(|r| r.channel == "smtp_starttls" && r.success),
         "STARTTLS record: {recs:?}"
     );
     assert!(
-        recs.iter().any(|r| r.channel == "smtp_implicit" && r.success),
+        recs.iter()
+            .any(|r| r.channel == "smtp_implicit" && r.success),
         "ImplicitTLS record: {recs:?}"
     );
     // Apprise valid URL delivered JSON payload even though 2nd URL failed!
@@ -938,7 +958,9 @@ async fn test_webui_live_management_and_full_migration() {
     let mut cfg = Config::with_base_dir(tmp.path().join("ui_data"));
     cfg.api_key = "ui_secret".into();
     let engine = NzbEngine::new(cfg).unwrap();
-    let (addr, srv_handle) = spawn_http_server(engine.clone(), "127.0.0.1:0").await.unwrap();
+    let (addr, srv_handle) = spawn_http_server(engine.clone(), "127.0.0.1:0")
+        .await
+        .unwrap();
     let client = reqwest::Client::new();
 
     // 1. Web UI contains interactive Upload, URL, Indexer Search, Providers & Categories controls
@@ -1015,7 +1037,9 @@ async fn test_webui_live_management_and_full_migration() {
         .any(|c| c["name"] == "anime" && c["dir"] == "AnimeDir"));
 
     let del_cat: serde_json::Value = client
-        .get(format!("{api}?mode=del_category&name=anime&apikey=ui_secret"))
+        .get(format!(
+            "{api}?mode=del_category&name=anime&apikey=ui_secret"
+        ))
         .send()
         .await
         .unwrap()
@@ -1025,7 +1049,9 @@ async fn test_webui_live_management_and_full_migration() {
     assert_eq!(del_cat["status"], true);
 
     let del_srv: serde_json::Value = client
-        .get(format!("{api}?mode=del_server&name=new_prov&apikey=ui_secret"))
+        .get(format!(
+            "{api}?mode=del_server&name=new_prov&apikey=ui_secret"
+        ))
         .send()
         .await
         .unwrap()
@@ -1087,7 +1113,8 @@ apprise_urls = json://127.0.0.1:9000/hook, ntfy://ntfy.local/alerts
 nscript_enable = 1
 nscript_script = notify_hook.sh
 "#;
-    let (migrated_cfg, report) = import_legacy_ini(legacy_ini, tmp.path().join("mig_data")).unwrap();
+    let (migrated_cfg, report) =
+        import_legacy_ini(legacy_ini, tmp.path().join("mig_data")).unwrap();
     assert_eq!(migrated_cfg.api_key, "migrated_api");
     assert_eq!(migrated_cfg.rss_rate_mins, 15);
     assert_eq!(report.imported_servers.len(), 1);

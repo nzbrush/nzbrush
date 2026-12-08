@@ -1,15 +1,15 @@
 use axum::http::StatusCode;
-use nzbrush_core::schedule::local_timezone;
 use nzbrush_api::spawn_http_server;
-use nzbrush_core::config::{
-    Config, DupAction, IndexerConfig, InetExposure, PostProcessLevel, ProxyConfig, RssFeedConfig,
-    RssFilterAction, RssFilterRule, ScheduleAction, ScheduleItem, ServerConfig, TlsVerifyLevel,
-};
 #[cfg(unix)]
 use nzbrush_core::config::{
     CategoryConfig, NotificationChannel, NotificationChannelKind, NotifyEvent, Priority,
 };
+use nzbrush_core::config::{
+    Config, DupAction, IndexerConfig, InetExposure, PostProcessLevel, ProxyConfig, RssFeedConfig,
+    RssFilterAction, RssFilterRule, ScheduleAction, ScheduleItem, ServerConfig, TlsVerifyLevel,
+};
 use nzbrush_core::migrate::import_legacy_ini;
+use nzbrush_core::schedule::local_timezone;
 use nzbrush_engine::engine::{AddJobOptions, NzbEngine};
 use nzbrush_testkit::fixtures::{build_three_part_fixture, sha256_hex, THREE_PART_SHA256};
 use nzbrush_testkit::mock_http::{MockHttpReply, MockHttpServer, MockHttpState};
@@ -87,23 +87,34 @@ async fn outbound_socks5_http_connect_tls_and_inbound_reverse_proxy() {
         });
 
         let engine = NzbEngine::new(cfg).unwrap();
-        let url = format!("http://http.proxyonly.invalid:{}/test.nzb", http_srv.addr.port());
+        let url = format!(
+            "http://http.proxyonly.invalid:{}/test.nzb",
+            http_srv.addr.port()
+        );
         engine
             .add_nzb_url(&url, AddJobOptions::default())
             .await
             .unwrap();
         engine.run_until_idle().await.unwrap();
 
-        let out = std::fs::read(dir.path().join("socks_ok/complete/three-part-v1/payload.bin")).unwrap();
+        let out = std::fs::read(
+            dir.path()
+                .join("socks_ok/complete/three-part-v1/payload.bin"),
+        )
+        .unwrap();
         assert_eq!(sha256_hex(&out), THREE_PART_SHA256);
 
         let evs = socks_st.events.lock().clone();
         assert!(
-            evs.iter().any(|e| e.target_host == "nntp.proxyonly.invalid" && e.resolved_via_override && e.auth_ok),
+            evs.iter().any(|e| e.target_host == "nntp.proxyonly.invalid"
+                && e.resolved_via_override
+                && e.auth_ok),
             "NNTP-TLS must traverse SOCKS5 with remote DNS"
         );
         assert!(
-            evs.iter().any(|e| e.target_host == "http.proxyonly.invalid" && e.resolved_via_override && e.auth_ok),
+            evs.iter().any(|e| e.target_host == "http.proxyonly.invalid"
+                && e.resolved_via_override
+                && e.auth_ok),
             "HTTP NZB fetch must traverse SOCKS5 with remote DNS"
         );
     }
@@ -130,13 +141,19 @@ async fn outbound_socks5_http_connect_tls_and_inbound_reverse_proxy() {
         });
         let engine = NzbEngine::new(cfg).unwrap();
         let add = engine
-            .add_nzb_bytes("t.nzb", fixture.nzb_xml.as_bytes(), AddJobOptions::default())
+            .add_nzb_bytes(
+                "t.nzb",
+                fixture.nzb_xml.as_bytes(),
+                AddJobOptions::default(),
+            )
             .await
             .unwrap();
         engine.run_until_idle().await.unwrap();
 
         assert_eq!(
-            direct_nntp_st.sessions_opened.load(std::sync::atomic::Ordering::SeqCst),
+            direct_nntp_st
+                .sessions_opened
+                .load(std::sync::atomic::Ordering::SeqCst),
             0,
             "MUST NOT bypass failing SOCKS5 proxy with direct connection"
         );
@@ -176,7 +193,11 @@ async fn outbound_socks5_http_connect_tls_and_inbound_reverse_proxy() {
             .unwrap();
         engine.run_until_idle().await.unwrap();
 
-        let out = std::fs::read(dir.path().join("http_connect/complete/three-part-v1/payload.bin")).unwrap();
+        let out = std::fs::read(
+            dir.path()
+                .join("http_connect/complete/three-part-v1/payload.bin"),
+        )
+        .unwrap();
         assert_eq!(sha256_hex(&out), THREE_PART_SHA256);
         let evs = hp_st.events.lock().clone();
         assert!(evs.iter().any(|e| e.protocol == "http_connect"));
@@ -194,17 +215,25 @@ async fn outbound_socks5_http_connect_tls_and_inbound_reverse_proxy() {
         cfg.xff_trusted_hosts = vec!["127.0.0.1".into()];
 
         let engine = NzbEngine::new(cfg).unwrap();
-        let (addr, srv_h) = spawn_http_server(engine.clone(), "127.0.0.1:0").await.unwrap();
+        let (addr, srv_h) = spawn_http_server(engine.clone(), "127.0.0.1:0")
+            .await
+            .unwrap();
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
         // UI & API work under `/nzbrush` prefix
-        let ui_resp = client.get(format!("http://{addr}/nzbrush")).send().await.unwrap();
+        let ui_resp = client
+            .get(format!("http://{addr}/nzbrush"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(ui_resp.status(), 200);
         assert!(ui_resp.text().await.unwrap().contains("/nzbrush/api"));
 
         // Trusted proxy forwarding an external client IP (`8.8.8.8`) -> denied by LocalOnly!
         let ext_resp = client
-            .get(format!("http://{addr}/nzbrush/api?mode=queue&apikey=secret-api-key"))
+            .get(format!(
+                "http://{addr}/nzbrush/api?mode=queue&apikey=secret-api-key"
+            ))
             .header("X-Forwarded-For", "8.8.8.8")
             .send()
             .await
@@ -213,7 +242,9 @@ async fn outbound_socks5_http_connect_tls_and_inbound_reverse_proxy() {
 
         // Trusted proxy forwarding a local client IP -> allowed!
         let loc_resp = client
-            .get(format!("http://{addr}/nzbrush/api?mode=queue&apikey=secret-api-key"))
+            .get(format!(
+                "http://{addr}/nzbrush/api?mode=queue&apikey=secret-api-key"
+            ))
             .header("X-Forwarded-For", "192.168.1.50")
             .send()
             .await
@@ -458,7 +489,10 @@ exit 0
 
     // Verify probe log: argc=0 (NZBRUSH_* env vars, NO positional args), EOQ ran ONCE when queue emptied!
     let probe = std::fs::read_to_string(&probe_log).unwrap();
-    assert!(probe.contains("POST argc=0"), "Post script must use NZBRUSH_* env vars: {probe}");
+    assert!(
+        probe.contains("POST argc=0"),
+        "Post script must use NZBRUSH_* env vars: {probe}"
+    );
     assert_eq!(
         probe.matches("EOQ status=finished").count(),
         1,
@@ -471,7 +505,9 @@ exit 0
     assert_eq!(emails.len(), 1);
     assert!(emails[0].data.contains("Cat=special"));
     let deliv = engine.notification_records();
-    assert!(deliv.iter().any(|d| d.channel == "bad_webhook" && !d.success));
+    assert!(deliv
+        .iter()
+        .any(|d| d.channel == "bad_webhook" && !d.success));
     assert!(deliv.iter().any(|d| d.channel == "good_smtp" && d.success));
 
     nntp_srv.shutdown();
@@ -517,7 +553,10 @@ async fn rss_multi_feed_rules_dedup_cart_and_builtin_indexers() {
     );
 
     // Feed 1 starts with v1; Feed 2 errors with 500 on first poll then recovers with cart_xml!
-    http_st.set_sticky("/rss/f1", MockHttpReply::ok("application/xml", feed1_v1.into_bytes()));
+    http_st.set_sticky(
+        "/rss/f1",
+        MockHttpReply::ok("application/xml", feed1_v1.into_bytes()),
+    );
     http_st.push_once(
         "/rss/f2",
         MockHttpReply {
@@ -526,7 +565,10 @@ async fn rss_multi_feed_rules_dedup_cart_and_builtin_indexers() {
             body: b"upstream down".to_vec(),
         },
     );
-    http_st.set_sticky("/rss/f2", MockHttpReply::ok("application/xml", cart_xml.into_bytes()));
+    http_st.set_sticky(
+        "/rss/f2",
+        MockHttpReply::ok("application/xml", cart_xml.into_bytes()),
+    );
 
     // Newznab indexers: idx1 returns hit, idx2 returns 500 (partial failure tolerance!)
     let idx_xml = format!(
@@ -534,7 +576,10 @@ async fn rss_multi_feed_rules_dedup_cart_and_builtin_indexers() {
         <item><title>Indexed.Movie.2026</title><guid>idx-1</guid><link>{nzb_url_1}</link><category>Movies</category></item>
         </channel></rss>"#
     );
-    http_st.set_sticky("/idx/ok", MockHttpReply::ok("application/xml", idx_xml.into_bytes()));
+    http_st.set_sticky(
+        "/idx/ok",
+        MockHttpReply::ok("application/xml", idx_xml.into_bytes()),
+    );
     http_st.set_sticky(
         "/idx/err",
         MockHttpReply {
@@ -634,15 +679,24 @@ async fn rss_multi_feed_rules_dedup_cart_and_builtin_indexers() {
     let p1 = engine.poll_rss(false).await.unwrap();
     assert_eq!(p1.feeds_polled, 2);
     assert_eq!(p1.feeds_failed.len(), 1);
-    assert!(p1.items_enqueued.is_empty(), "Initial feed poll must not auto-download old items");
+    assert!(
+        p1.items_enqueued.is_empty(),
+        "Initial feed poll must not auto-download old items"
+    );
 
     // Poll 2: f1 updated to v2 (CAM rejected, WEB accepted!), f2 recovers as cart (enqueues & clears!)
-    http_st.set_sticky("/rss/f1", MockHttpReply::ok("application/xml", feed1_v2.into_bytes()));
+    http_st.set_sticky(
+        "/rss/f1",
+        MockHttpReply::ok("application/xml", feed1_v2.into_bytes()),
+    );
     let p2 = engine.poll_rss(false).await.unwrap();
     assert!(p2.feeds_failed.is_empty());
     assert_eq!(p2.items_enqueued.len(), 2);
     assert!(p2.items_enqueued.iter().any(|(_, t, _)| t.contains("WEB")));
-    assert!(p2.items_enqueued.iter().any(|(_, t, _)| t.contains("Cart.Release")));
+    assert!(p2
+        .items_enqueued
+        .iter()
+        .any(|(_, t, _)| t.contains("Cart.Release")));
     assert!(
         engine.list_rss_items("f2_cart").unwrap().is_empty(),
         "Cart feed clears stored items after fetch"
@@ -651,7 +705,10 @@ async fn rss_multi_feed_rules_dedup_cart_and_builtin_indexers() {
     // Poll 3 with same f1: already-seen GUIDs skipped when allow_duplicates=false
     let p3 = engine.poll_rss(false).await.unwrap();
     assert_eq!(
-        p3.items_enqueued.iter().filter(|(f, _, _)| f == "f1").count(),
+        p3.items_enqueued
+            .iter()
+            .filter(|(f, _, _)| f == "f1")
+            .count(),
         0
     );
 
@@ -659,7 +716,10 @@ async fn rss_multi_feed_rules_dedup_cart_and_builtin_indexers() {
     engine.update_config(|c| c.rss_feeds[0].allow_duplicates = true);
     let p4 = engine.poll_rss(false).await.unwrap();
     assert_eq!(
-        p4.items_enqueued.iter().filter(|(f, _, _)| f == "f1").count(),
+        p4.items_enqueued
+            .iter()
+            .filter(|(f, _, _)| f == "f1")
+            .count(),
         1
     );
 
@@ -717,7 +777,9 @@ async fn api_contract_auth_backup_schedule_migration_and_client_flow() {
     });
 
     let engine = NzbEngine::new(cfg).unwrap();
-    let (addr, srv_h) = spawn_http_server(engine.clone(), "127.0.0.1:0").await.unwrap();
+    let (addr, srv_h) = spawn_http_server(engine.clone(), "127.0.0.1:0")
+        .await
+        .unwrap();
     let base = format!("http://{addr}/api");
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
@@ -740,11 +802,19 @@ async fn api_contract_auth_backup_schedule_migration_and_client_flow() {
         .text()
         .await
         .unwrap();
-    assert!(v_xml.contains(&format!("<version>{}</version>", nzbrush_api::handlers::API_VERSION)));
+    assert!(v_xml.contains(&format!(
+        "<version>{}</version>",
+        nzbrush_api::handlers::API_VERSION
+    )));
 
     // 2. Three key scopes: none -> 401, wrong -> 401, nzbkey -> addfile ok / queue 403, apikey -> ok
     assert_eq!(
-        client.get(format!("{base}?mode=queue")).send().await.unwrap().status(),
+        client
+            .get(format!("{base}?mode=queue"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
         401
     );
     assert_eq!(
@@ -772,7 +842,9 @@ async fn api_contract_auth_backup_schedule_migration_and_client_flow() {
         multipart::Part::bytes(fixture.nzb_xml.as_bytes().to_vec()).file_name("via_name.nzb"),
     );
     let r1: Value = client
-        .post(format!("{base}?mode=addfile&apikey=only-nzb-key&nzbname=ClientJob1"))
+        .post(format!(
+            "{base}?mode=addfile&apikey=only-nzb-key&nzbname=ClientJob1"
+        ))
         .multipart(form1)
         .send()
         .await
@@ -788,7 +860,9 @@ async fn api_contract_auth_backup_schedule_migration_and_client_flow() {
         multipart::Part::bytes(fixture.nzb_xml.as_bytes().to_vec()).file_name("via_nzbfile.nzb"),
     );
     let r2: Value = client
-        .post(format!("{base}?mode=addfile&apikey=full-api-key&nzbname=ClientJob2"))
+        .post(format!(
+            "{base}?mode=addfile&apikey=full-api-key&nzbname=ClientJob2"
+        ))
         .multipart(form2)
         .send()
         .await
@@ -801,7 +875,9 @@ async fn api_contract_auth_backup_schedule_migration_and_client_flow() {
 
     // 3. Queue inspection, pagination, switch order, get_files
     let q_page: Value = client
-        .get(format!("{base}?mode=queue&apikey=full-api-key&start=0&limit=1"))
+        .get(format!(
+            "{base}?mode=queue&apikey=full-api-key&start=0&limit=1"
+        ))
         .send()
         .await
         .unwrap()
@@ -814,7 +890,9 @@ async fn api_contract_auth_backup_schedule_migration_and_client_flow() {
 
     // Switch job2 to position 0
     client
-        .get(format!("{base}?mode=switch&apikey=full-api-key&value={id2}&value2=0"))
+        .get(format!(
+            "{base}?mode=switch&apikey=full-api-key&value={id2}&value2=0"
+        ))
         .send()
         .await
         .unwrap();
@@ -829,7 +907,9 @@ async fn api_contract_auth_backup_schedule_migration_and_client_flow() {
     assert_eq!(q_after["queue"]["slots"][0]["nzo_id"], id2);
 
     let files_resp: Value = client
-        .get(format!("{base}?mode=get_files&apikey=full-api-key&value={id1}"))
+        .get(format!(
+            "{base}?mode=get_files&apikey=full-api-key&value={id1}"
+        ))
         .send()
         .await
         .unwrap()
@@ -887,7 +967,9 @@ async fn api_contract_auth_backup_schedule_migration_and_client_flow() {
 
     // 6. Archive & scriptlog & config_lock
     client
-        .get(format!("{base}?mode=history&name=archive&value={id1}&apikey=full-api-key"))
+        .get(format!(
+            "{base}?mode=history&name=archive&value={id1}&apikey=full-api-key"
+        ))
         .send()
         .await
         .unwrap();
@@ -902,7 +984,9 @@ async fn api_contract_auth_backup_schedule_migration_and_client_flow() {
     assert_eq!(arch_hist["history"]["noofslots"], 1);
 
     let sl: Value = client
-        .get(format!("{base}?mode=scriptlog&name={id1}&apikey=full-api-key"))
+        .get(format!(
+            "{base}?mode=scriptlog&name={id1}&apikey=full-api-key"
+        ))
         .send()
         .await
         .unwrap()
@@ -913,7 +997,9 @@ async fn api_contract_auth_backup_schedule_migration_and_client_flow() {
 
     engine.update_config(|c| c.config_lock = true);
     let locked = client
-        .get(format!("{base}?mode=set_config&keyword=speedlimit&value=100&apikey=full-api-key"))
+        .get(format!(
+            "{base}?mode=set_config&keyword=speedlimit&value=100&apikey=full-api-key"
+        ))
         .send()
         .await
         .unwrap();
@@ -950,7 +1036,10 @@ async fn api_contract_auth_backup_schedule_migration_and_client_flow() {
         .await
         .unwrap();
     assert_eq!(r_resp["status"], true);
-    assert_eq!(engine.list_history(false, false, None, None).unwrap().len(), 1);
+    assert_eq!(
+        engine.list_history(false, false, None, None).unwrap().len(),
+        1
+    );
 
     // Schedule boundary test at local 00:00
     let midnight = local_timezone()

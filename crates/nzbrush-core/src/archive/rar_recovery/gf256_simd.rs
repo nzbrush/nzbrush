@@ -69,7 +69,11 @@ impl Kernel {
     fn for_caps(caps: SimdCaps) -> Self {
         #[cfg(target_arch = "x86_64")]
         if caps.gfni() {
-            return if caps.avx512() { Kernel::Avx512Gfni } else { Kernel::Avx2Gfni };
+            return if caps.avx512() {
+                Kernel::Avx512Gfni
+            } else {
+                Kernel::Avx2Gfni
+            };
         }
         match caps.level {
             #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
@@ -167,7 +171,10 @@ unsafe fn neon(dst: &mut [u8], src: &[u8], lo: &[u8; 16], hi: &[u8; 16]) -> usiz
     while i < n {
         for k in [0usize, 16] {
             let x = vld1q_u8(s.add(i + k));
-            let p = veorq_u8(vqtbl1q_u8(tl, vandq_u8(x, mask)), vqtbl1q_u8(th, vshrq_n_u8::<4>(x)));
+            let p = veorq_u8(
+                vqtbl1q_u8(tl, vandq_u8(x, mask)),
+                vqtbl1q_u8(th, vshrq_n_u8::<4>(x)),
+            );
             vst1q_u8(d.add(i + k), veorq_u8(vld1q_u8(d.add(i + k)), p));
         }
         i += 32;
@@ -181,7 +188,10 @@ mod x86 {
 
     #[target_feature(enable = "ssse3")]
     pub(super) unsafe fn ssse3(dst: &mut [u8], src: &[u8], lo: &[u8; 16], hi: &[u8; 16]) -> usize {
-        let (tl, th) = (_mm_loadu_si128(lo.as_ptr().cast()), _mm_loadu_si128(hi.as_ptr().cast()));
+        let (tl, th) = (
+            _mm_loadu_si128(lo.as_ptr().cast()),
+            _mm_loadu_si128(hi.as_ptr().cast()),
+        );
         let mask = _mm_set1_epi8(15);
         let n = dst.len() & !15;
         let (d, s) = (dst.as_mut_ptr(), src.as_ptr());
@@ -276,7 +286,11 @@ mod tests {
         for c in 0..=255u8 {
             let m = affine_matrix(c);
             for x in 0..=255u8 {
-                assert_eq!(crate::simd::gf2p8_affine_model(x, m), gmul(c, x), "c={c} x={x}");
+                assert_eq!(
+                    crate::simd::gf2p8_affine_model(x, m),
+                    gmul(c, x),
+                    "c={c} x={x}"
+                );
             }
         }
     }
@@ -304,14 +318,28 @@ mod tests {
         let base: Vec<u8> = (0..4099).map(|_| next()).collect();
         for caps in crate::simd::all_supported() {
             for &coeff in &[0u8, 1, 2, 3, 0x1D, 0x80, 0xFF, 0x53] {
-                for &(off, len) in &[(0usize, 0usize), (0, 1), (3, 31), (1, 32), (5, 33), (7, 64), (0, 4099), (9, 4000)] {
+                for &(off, len) in &[
+                    (0usize, 0usize),
+                    (0, 1),
+                    (3, 31),
+                    (1, 32),
+                    (5, 33),
+                    (7, 64),
+                    (0, 4099),
+                    (9, 4000),
+                ] {
                     let mut want = base.clone();
                     for i in 0..len {
                         want[off + i] ^= gmul(coeff, src[off + i]);
                     }
                     let mut got = base.clone();
                     mul_acc_with(caps, &mut got[off..off + len], &src[off..off + len], coeff);
-                    assert_eq!(got, want, "{} coeff={coeff} off={off} len={len}", caps.describe());
+                    assert_eq!(
+                        got,
+                        want,
+                        "{} coeff={coeff} off={off} len={len}",
+                        caps.describe()
+                    );
                 }
             }
         }

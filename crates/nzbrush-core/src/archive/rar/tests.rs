@@ -14,7 +14,10 @@ fn rar5_dict_size_decodes_exponent_and_rar7_fraction() {
     // Method / solid bits do not leak into the size.
     assert_eq!(rar5_dict_size((7 << 10) | (3 << 7) | 0x40), 16 << 20);
     // RAR 7.0 (version 1): base + base/32 * F, F in bits 15..=19.
-    assert_eq!(rar5_dict_size(1 | (15 << 10) | (16 << 15)), (4u64 << 30) * 3 / 2);
+    assert_eq!(
+        rar5_dict_size(1 | (15 << 10) | (16 << 15)),
+        (4u64 << 30) * 3 / 2
+    );
     // Version 0 ignores the fraction field.
     assert_eq!(rar5_dict_size((15 << 10) | (16 << 15)), 4u64 << 30);
 }
@@ -138,12 +141,18 @@ fn delta_and_arm_filters_match_scalar_across_boundaries() {
 #[test]
 fn test_rar5_compressed_and_aes256_pbkdf2_multivolume_roundtrip() {
     let dir = tempdir().unwrap();
-    let payload = b"RAR5 real LZ77 Huffman compression and AES-256-CBC PBKDF2-HMAC-SHA256 encryption test! ".repeat(50);
+    let payload =
+        b"RAR5 real LZ77 Huffman compression and AES-256-CBC PBKDF2-HMAC-SHA256 encryption test! "
+            .repeat(50);
 
     let vols = create_rar5_volumes(
         &[("movie_rar5.mkv", &payload)],
         dir.path(),
-        &["r5.part1.rar".into(), "r5.part2.rar".into(), "r5.part3.rar".into()],
+        &[
+            "r5.part1.rar".into(),
+            "r5.part2.rar".into(),
+            "r5.part3.rar".into(),
+        ],
         true,
         Some("UltraSecretRar5!"),
     )
@@ -170,7 +179,17 @@ fn test_rar5_compressed_and_aes256_pbkdf2_multivolume_roundtrip() {
     assert_eq!(method, 3);
     // Wrong password rejected cleanly by PswCheck!
     assert!(matches!(
-        decode_rar_file_payload(true, &packed, unp, crc, method, true, None, crypt.as_ref(), Some("wrong")),
+        decode_rar_file_payload(
+            true,
+            &packed,
+            unp,
+            crc,
+            method,
+            true,
+            None,
+            crypt.as_ref(),
+            Some("wrong")
+        ),
         Err(RarDecodeFailure::WrongPassword)
     ));
     // Real password decrypts AES-256-CBC + verifies CHKSUM HMAC-CRC32 + decompresses LZ77/Huffman identically!
@@ -192,7 +211,8 @@ fn test_rar5_compressed_and_aes256_pbkdf2_multivolume_roundtrip() {
 #[test]
 fn test_rar4_compressed_and_aes128_sha1_salted_roundtrip() {
     let dir = tempdir().unwrap();
-    let payload = b"RAR4 real AES-128-CBC SHA-1 salted encryption and compressed payload data. ".repeat(40);
+    let payload =
+        b"RAR4 real AES-128-CBC SHA-1 salted encryption and compressed payload data. ".repeat(40);
     let vols = create_rar4_volumes_real(
         &[("legacy_rar4.bin", &payload)],
         dir.path(),
@@ -223,7 +243,17 @@ fn test_rar4_compressed_and_aes128_sha1_salted_roundtrip() {
     assert_eq!(method, 0x33);
     assert!(salt.is_some());
     assert!(matches!(
-        decode_rar_file_payload(false, &packed, unp, crc, method, true, salt, None, Some("bad")),
+        decode_rar_file_payload(
+            false,
+            &packed,
+            unp,
+            crc,
+            method,
+            true,
+            salt,
+            None,
+            Some("bad")
+        ),
         Err(RarDecodeFailure::WrongPassword)
     ));
     let decoded = decode_rar_file_payload(
@@ -246,7 +276,9 @@ fn test_rar4_and_rar5_independent_bsdtar_interoperability_and_streaming_du() {
     let dir = tempdir().unwrap();
     // Large enough (> 32 KiB) so RAR5 produces multiple 16 KiB LZ77 blocks across 2 volumes
     let payload: Vec<u8> = (0..1200u32)
-        .flat_map(|i| format!("Line {i:04}: Unicode-多卷-RAR4/RAR5-LZ77-Stream-Verify!\n").into_bytes())
+        .flat_map(|i| {
+            format!("Line {i:04}: Unicode-多卷-RAR4/RAR5-LZ77-Stream-Verify!\n").into_bytes()
+        })
         .collect();
 
     // 1. Compressed RAR5 multi-volume with Unicode filename -> verify streaming Direct Unpack writes plaintext on Vol 1!
@@ -299,18 +331,40 @@ fn test_rar4_and_rar5_independent_bsdtar_interoperability_and_streaming_du() {
         std::fs::create_dir_all(&out_r5).unwrap();
 
         let st4 = std::process::Command::new("/usr/bin/bsdtar")
-            .args(["-xf", r4_single[0].to_str().unwrap(), "-C", out_r4.to_str().unwrap()])
+            .args([
+                "-xf",
+                r4_single[0].to_str().unwrap(),
+                "-C",
+                out_r4.to_str().unwrap(),
+            ])
             .status()
             .unwrap();
-        assert!(st4.success(), "Independent bsdtar/libarchive must extract NZBrush RAR 2.9 compressed archive!");
-        assert_eq!(std::fs::read(out_r4.join("compat_rar29.txt")).unwrap(), payload);
+        assert!(
+            st4.success(),
+            "Independent bsdtar/libarchive must extract NZBrush RAR 2.9 compressed archive!"
+        );
+        assert_eq!(
+            std::fs::read(out_r4.join("compat_rar29.txt")).unwrap(),
+            payload
+        );
 
         let st5 = std::process::Command::new("/usr/bin/bsdtar")
-            .args(["-xf", r5_single[0].to_str().unwrap(), "-C", out_r5.to_str().unwrap()])
+            .args([
+                "-xf",
+                r5_single[0].to_str().unwrap(),
+                "-C",
+                out_r5.to_str().unwrap(),
+            ])
             .status()
             .unwrap();
-        assert!(st5.success(), "Independent bsdtar/libarchive must extract NZBrush RAR 5.0 compressed archive!");
-        assert_eq!(std::fs::read(out_r5.join("compat_rar5.txt")).unwrap(), payload);
+        assert!(
+            st5.success(),
+            "Independent bsdtar/libarchive must extract NZBrush RAR 5.0 compressed archive!"
+        );
+        assert_eq!(
+            std::fs::read(out_r5.join("compat_rar5.txt")).unwrap(),
+            payload
+        );
     }
 }
 
@@ -327,25 +381,31 @@ fn test_undo_delta_matches_scalar_at_every_simd_level() {
             crate::simd::with_caps(caps, || {
                 super::codec::undo_delta(&mut got);
             });
-            assert_eq!(got, expected, "undo_delta mismatch len={len} {}", caps.describe());
+            assert_eq!(
+                got,
+                expected,
+                "undo_delta mismatch len={len} {}",
+                caps.describe()
+            );
         }
     }
 }
 
 #[test]
 fn test_rar5_output_callback_failure_is_sticky_until_next_file() {
-    let payload: Vec<u8> = (0..4096usize).map(|i| ((i * 19 + 7) & 0xFF) as u8).collect();
+    let payload: Vec<u8> = (0..4096usize)
+        .map(|i| ((i * 19 + 7) & 0xFF) as u8)
+        .collect();
     let compressed = super::compress_rar5_stream(&payload);
-    let mut dec = super::Rar5StreamDecoder::new(
-        Some(payload.len()),
-        false,
-        super::RAR5_DICT_UNKNOWN,
-    );
+    let mut dec =
+        super::Rar5StreamDecoder::new(Some(payload.len()), false, super::RAR5_DICT_UNKNOWN);
     dec.feed(&compressed);
     let err = dec
         .decode_available_with(None, |chunk| {
             assert_eq!(chunk.len(), payload.len());
-            Err(crate::error::NzbError::Archive("simulated disk write failure".into()))
+            Err(crate::error::NzbError::Archive(
+                "simulated disk write failure".into(),
+            ))
         })
         .unwrap_err();
     assert!(err.to_string().contains("simulated disk write failure"));

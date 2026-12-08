@@ -57,9 +57,14 @@ async fn streaming_par2_verify_on_demand_fetch_inplace_repair_multiset_and_unico
         &[(0, 2), (2, 2)],
     )
     .unwrap();
-    let par2_set2 =
-        create_par2_set(std::slice::from_ref(&fc), src_dir.path(), "set2", 512, &[(0, 2)])
-            .unwrap();
+    let par2_set2 = create_par2_set(
+        std::slice::from_ref(&fc),
+        src_dir.path(),
+        "set2",
+        512,
+        &[(0, 2)],
+    )
+    .unwrap();
 
     // 1. Clean run: recovery volumes MUST NOT be requested over NNTP!
     let mut file_entries: Vec<(String, Vec<u8>)> = vec![
@@ -110,7 +115,13 @@ async fn streaming_par2_verify_on_demand_fetch_inplace_repair_multiset_and_unico
         "Expected 0B disk reread with streaming PAR2 verify: {stage_text}"
     );
     assert_eq!(
-        sha256_hex(&std::fs::read(dir.path().join("clean/complete/par2-clean/set1_中文文件.bin")).unwrap()),
+        sha256_hex(
+            &std::fs::read(
+                dir.path()
+                    .join("clean/complete/par2-clean/set1_中文文件.bin")
+            )
+            .unwrap()
+        ),
         sha256_hex(&data_b)
     );
 
@@ -149,13 +160,29 @@ async fn streaming_par2_verify_on_demand_fetch_inplace_repair_multiset_and_unico
     engine2.run_until_idle().await.unwrap();
 
     let hist2 = engine2.get_history_item(&add2.nzo_ids[0]).unwrap().unwrap();
-    assert_eq!(hist2.status, "Completed", "PAR2 repair should succeed: {:?}", hist2.fail_message);
     assert_eq!(
-        sha256_hex(&std::fs::read(dir.path().join("repair/complete/par2-repaired/set1_alpha.bin")).unwrap()),
+        hist2.status, "Completed",
+        "PAR2 repair should succeed: {:?}",
+        hist2.fail_message
+    );
+    assert_eq!(
+        sha256_hex(
+            &std::fs::read(
+                dir.path()
+                    .join("repair/complete/par2-repaired/set1_alpha.bin")
+            )
+            .unwrap()
+        ),
         sha256_hex(&data_a)
     );
     assert_eq!(
-        sha256_hex(&std::fs::read(dir.path().join("repair/complete/par2-repaired/set2_gamma.bin")).unwrap()),
+        sha256_hex(
+            &std::fs::read(
+                dir.path()
+                    .join("repair/complete/par2-repaired/set2_gamma.bin")
+            )
+            .unwrap()
+        ),
         sha256_hex(&data_c)
     );
 
@@ -199,7 +226,11 @@ async fn direct_unpack_fallback_passwords_formats_levels_and_cleanup() {
         let vols = create_rar4_volumes(
             &[("video.mkv", &payload)],
             work_tmp.path(),
-            &["rel.part1.rar".into(), "rel.part2.rar".into(), "rel.part3.rar".into()],
+            &[
+                "rel.part1.rar".into(),
+                "rel.part2.rar".into(),
+                "rel.part3.rar".into(),
+            ],
             None,
         )
         .unwrap();
@@ -223,7 +254,9 @@ async fn direct_unpack_fallback_passwords_formats_levels_and_cleanup() {
         );
 
         // Find msg_id for rel.part3.rar and gate it behind a barrier
-        let parsed = nzbrush_core::nzb::parse_nzb(nzb_xml.as_bytes(), false).unwrap().document;
+        let parsed = nzbrush_core::nzb::parse_nzb(nzb_xml.as_bytes(), false)
+            .unwrap()
+            .document;
         let part3_mid = parsed
             .files
             .iter()
@@ -288,12 +321,21 @@ async fn direct_unpack_fallback_passwords_formats_levels_and_cleanup() {
         let out_dir = dir.path().join("du_ok/complete/du-release");
         assert_eq!(std::fs::read(out_dir.join("video.mkv")).unwrap(), payload);
         assert!(out_dir.join("keep.txt").exists(), "Control file retained");
-        assert!(!out_dir.join("trash.nfo").exists(), "Cleanup pattern removed .nfo");
-        assert!(!out_dir.join("rel.part1.rar").exists(), "Level 3 deleted source RARs");
+        assert!(
+            !out_dir.join("trash.nfo").exists(),
+            "Cleanup pattern removed .nfo"
+        );
+        assert!(
+            !out_dir.join("rel.part1.rar").exists(),
+            "Level 3 deleted source RARs"
+        );
 
         let hist = engine.get_history_item(&nzo_id).unwrap().unwrap();
         let slog = serde_json::to_string(&hist.stage_log).unwrap();
-        assert!(slog.contains("Direct Unpack completed"), "Stage log: {slog}");
+        assert!(
+            slog.contains("Direct Unpack completed"),
+            "Stage log: {slog}"
+        );
         srv.shutdown();
     }
 
@@ -472,7 +514,9 @@ async fn category_conflict_matrix_queue_control_and_sorting() {
         "alt.binaries.tv.hd",
         1_700_000_000,
     );
-    let nzb_doc = nzbrush_core::nzb::parse_nzb(nzb_xml.as_bytes(), false).unwrap().document;
+    let nzb_doc = nzbrush_core::nzb::parse_nzb(nzb_xml.as_bytes(), false)
+        .unwrap()
+        .document;
 
     // API category ("movies") beats NZB category ("books")
     let c1 = resolve_category(
@@ -585,7 +629,11 @@ async fn category_conflict_matrix_queue_control_and_sorting() {
     // Only Force job runs while globally paused!
     engine.run_until_idle().await.unwrap();
     assert_eq!(
-        engine.get_history_item(&add_force.nzo_ids[0]).unwrap().unwrap().status,
+        engine
+            .get_history_item(&add_force.nzo_ids[0])
+            .unwrap()
+            .unwrap()
+            .status,
         "Completed"
     );
     assert!(

@@ -99,7 +99,9 @@ pub async fn connect_tcp_with_proxy(
 async fn connect_direct(host: &str, port: u16, ip_version: IpVersion) -> NntpResult<TcpStream> {
     let addrs: Vec<SocketAddr> = lookup_host((host, port))
         .await
-        .map_err(|e| NntpError::ConnectFailed(format!("DNS resolve failed for {host}:{port}: {e}")))?
+        .map_err(|e| {
+            NntpError::ConnectFailed(format!("DNS resolve failed for {host}:{port}: {e}"))
+        })?
         .filter(|addr| match ip_version {
             IpVersion::Auto => true,
             IpVersion::V4Only => addr.is_ipv4(),

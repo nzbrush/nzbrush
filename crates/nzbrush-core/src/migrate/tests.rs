@@ -1,7 +1,7 @@
 use super::pickle::decode_pickle;
 use super::*;
-use crate::state::{JobStatus, StateStore};
 use crate::state::SegmentState;
+use crate::state::{JobStatus, StateStore};
 use crate::storage::{FileAssembler, StorageMetrics};
 use std::sync::Arc;
 use tempfile::tempdir;
@@ -239,8 +239,24 @@ fn test_queue_migration_inherits_partial_and_finished_progress_and_reconciles() 
     p_str(&mut pkl, "decodetable");
     pkl.push(0x5d); // EMPTY_LIST
     pkl.push(0x28); // MARK
-    encode_article(&mut pkl, "part.1@test", true, true, Some(0), Some(1000), Some(crc_p1));
-    encode_article(&mut pkl, "part.2@test", true, false, Some(1000), Some(1000), Some(crc_p2));
+    encode_article(
+        &mut pkl,
+        "part.1@test",
+        true,
+        true,
+        Some(0),
+        Some(1000),
+        Some(crc_p1),
+    );
+    encode_article(
+        &mut pkl,
+        "part.2@test",
+        true,
+        false,
+        Some(1000),
+        Some(1000),
+        Some(crc_p2),
+    );
     encode_article(&mut pkl, "part.3@test", false, false, None, None, None);
     encode_article(&mut pkl, "part.4@test", false, false, None, None, None);
     pkl.push(0x65); // APPENDS
@@ -311,7 +327,9 @@ fn test_queue_migration_inherits_partial_and_finished_progress_and_reconciles() 
     // done.bin: both segments verified with real on-disk CRCs
     let done_segs = store.get_file_segments("nzo_partial_1", 0).unwrap();
     assert!(done_segs.iter().all(|s| s.state == SegmentState::Verified));
-    let done_verified = store.get_verified_segments_for_file("nzo_partial_1", 0).unwrap();
+    let done_verified = store
+        .get_verified_segments_for_file("nzo_partial_1", 0)
+        .unwrap();
     assert_eq!(done_verified.len(), 2);
 
     // partial.bin: segments 1 & 2 verified, segments 3 & 4 pending
@@ -322,7 +340,9 @@ fn test_queue_migration_inherits_partial_and_finished_progress_and_reconciles() 
     assert_eq!(part_segs[3].state, SegmentState::Pending);
 
     // Verify FileAssembler::reconcile_from_disk accepts all migrated segments and completes cleanly!
-    let part_verified = store.get_verified_segments_for_file("nzo_partial_1", 1).unwrap();
+    let part_verified = store
+        .get_verified_segments_for_file("nzo_partial_1", 1)
+        .unwrap();
     assert_eq!(part_verified.len(), 2);
     let part_meta = &store.get_job_files("nzo_partial_1").unwrap()[1];
     assert_eq!(part_meta.actual_total_size, Some(4000));
@@ -368,8 +388,14 @@ fn test_dynamic_legacy_script_env_prefix_derivation_and_nscript_params() {
     .unwrap();
     assert_eq!(cfg_abc.script_env_prefixes, vec!["ABC_", "NZBRUSH_"]);
     assert_eq!(cfg_abc.nscript_parameters, "--verbose --tag=alpha");
-    assert!(rep_abc.imported_keys.iter().any(|k| k == "script_env_prefixes"));
-    assert!(rep_abc.imported_keys.iter().any(|k| k == "nscript_parameters"));
+    assert!(rep_abc
+        .imported_keys
+        .iter()
+        .any(|k| k == "script_env_prefixes"));
+    assert!(rep_abc
+        .imported_keys
+        .iter()
+        .any(|k| k == "nscript_parameters"));
 
     // 2) Longer stem: `legacynzbd.ini` -> ["LEGACY_", "NZBRUSH_"]
     let ini_leg = dir.path().join("legacynzbd.ini");
@@ -532,8 +558,24 @@ fn test_migration_rejects_unverified_and_corrupted_disk_files() {
     p_str(&mut pkl, "decodetable");
     pkl.push(0x5d);
     pkl.push(0x28);
-    encode_article(&mut pkl, "cfin.1@test", true, true, Some(0), Some(1000), Some(good_crc_a));
-    encode_article(&mut pkl, "cfin.2@test", true, true, Some(1000), Some(1000), Some(wrong_crc_b));
+    encode_article(
+        &mut pkl,
+        "cfin.1@test",
+        true,
+        true,
+        Some(0),
+        Some(1000),
+        Some(good_crc_a),
+    );
+    encode_article(
+        &mut pkl,
+        "cfin.2@test",
+        true,
+        true,
+        Some(1000),
+        Some(1000),
+        Some(wrong_crc_b),
+    );
     pkl.push(0x65);
     pkl.push(0x75);
     pkl.push(0x62);
@@ -564,10 +606,42 @@ fn test_migration_rejects_unverified_and_corrupted_disk_files() {
     p_str(&mut pkl, "decodetable");
     pkl.push(0x5d);
     pkl.push(0x28);
-    encode_article(&mut pkl, "mix.1@test", true, true, Some(0), Some(1000), Some(crc_m1));
-    encode_article(&mut pkl, "mix.2@test", true, true, Some(1000), Some(1000), Some(bad_crc_m2));
-    encode_article(&mut pkl, "mix.3@test", true, false, Some(2000), Some(1000), None);
-    encode_article(&mut pkl, "mix.4@test", false, true, Some(3000), Some(1000), None);
+    encode_article(
+        &mut pkl,
+        "mix.1@test",
+        true,
+        true,
+        Some(0),
+        Some(1000),
+        Some(crc_m1),
+    );
+    encode_article(
+        &mut pkl,
+        "mix.2@test",
+        true,
+        true,
+        Some(1000),
+        Some(1000),
+        Some(bad_crc_m2),
+    );
+    encode_article(
+        &mut pkl,
+        "mix.3@test",
+        true,
+        false,
+        Some(2000),
+        Some(1000),
+        None,
+    );
+    encode_article(
+        &mut pkl,
+        "mix.4@test",
+        false,
+        true,
+        Some(3000),
+        Some(1000),
+        None,
+    );
     pkl.push(0x65);
     pkl.push(0x75);
     pkl.push(0x62);
@@ -631,7 +705,11 @@ fn test_legacy_schedlines_quoted_and_multi_entry_migration() {
 schedlines = "1 33 3 1234567 pause ",
 "#;
     let (cfg1, rep1) = import_legacy_ini(ini_single, dir.path().join("s1")).unwrap();
-    assert!(rep1.warnings.is_empty(), "unexpected warnings: {:?}", rep1.warnings);
+    assert!(
+        rep1.warnings.is_empty(),
+        "unexpected warnings: {:?}",
+        rep1.warnings
+    );
     assert_eq!(rep1.imported_schedules, 1);
     assert_eq!(cfg1.schedules.len(), 1);
     let s = &cfg1.schedules[0];
@@ -648,7 +726,11 @@ bandwidth_max = 10M
 schedlines = "1 33 3 1234567 pause ", "0 15 22 12345 speedlimit 2M", "1 0 6 * resume_all", "1 30 12 * speedlimit 50%", "0 45 23 67 pause_all",
 "#;
     let (cfg2, rep2) = import_legacy_ini(ini_multi, dir.path().join("s2")).unwrap();
-    assert!(rep2.warnings.is_empty(), "unexpected warnings: {:?}", rep2.warnings);
+    assert!(
+        rep2.warnings.is_empty(),
+        "unexpected warnings: {:?}",
+        rep2.warnings
+    );
     assert_eq!(rep2.imported_schedules, 5);
     assert_eq!(cfg2.schedules.len(), 5);
 
@@ -656,7 +738,10 @@ schedlines = "1 33 3 1234567 pause ", "0 15 22 12345 speedlimit 2M", "1 0 6 * re
     assert_eq!(cfg2.schedules[0].hour, 3);
     assert_eq!(cfg2.schedules[0].minute, 33);
     assert_eq!(cfg2.schedules[0].days, vec![1, 2, 3, 4, 5, 6, 7]);
-    assert!(matches!(cfg2.schedules[0].action, ScheduleAction::PauseDownload));
+    assert!(matches!(
+        cfg2.schedules[0].action,
+        ScheduleAction::PauseDownload
+    ));
 
     assert!(!cfg2.schedules[1].enabled);
     assert_eq!(cfg2.schedules[1].hour, 22);
@@ -671,7 +756,10 @@ schedlines = "1 33 3 1234567 pause ", "0 15 22 12345 speedlimit 2M", "1 0 6 * re
     assert_eq!(cfg2.schedules[2].hour, 6);
     assert_eq!(cfg2.schedules[2].minute, 0);
     assert!(cfg2.schedules[2].days.is_empty());
-    assert!(matches!(cfg2.schedules[2].action, ScheduleAction::ResumeDownload));
+    assert!(matches!(
+        cfg2.schedules[2].action,
+        ScheduleAction::ResumeDownload
+    ));
 
     assert!(cfg2.schedules[3].enabled);
     assert_eq!(cfg2.schedules[3].hour, 12);
@@ -685,7 +773,10 @@ schedlines = "1 33 3 1234567 pause ", "0 15 22 12345 speedlimit 2M", "1 0 6 * re
     assert_eq!(cfg2.schedules[4].hour, 23);
     assert_eq!(cfg2.schedules[4].minute, 45);
     assert_eq!(cfg2.schedules[4].days, vec![6, 7]);
-    assert!(matches!(cfg2.schedules[4].action, ScheduleAction::PauseDownload));
+    assert!(matches!(
+        cfg2.schedules[4].action,
+        ScheduleAction::PauseDownload
+    ));
 
     // Existing 4-token `schedules =` format remains supported
     let ini_legacy4 = r#"
@@ -693,7 +784,11 @@ schedlines = "1 33 3 1234567 pause ", "0 15 22 12345 speedlimit 2M", "1 0 6 * re
 schedules = 0 22 * speedlimit 500K, 30 7 12345 resume
 "#;
     let (cfg3, rep3) = import_legacy_ini(ini_legacy4, dir.path().join("s3")).unwrap();
-    assert!(rep3.warnings.is_empty(), "unexpected warnings: {:?}", rep3.warnings);
+    assert!(
+        rep3.warnings.is_empty(),
+        "unexpected warnings: {:?}",
+        rep3.warnings
+    );
     assert_eq!(rep3.imported_schedules, 2);
     assert!(cfg3.schedules[0].enabled);
     assert_eq!(cfg3.schedules[0].hour, 22);
@@ -706,7 +801,10 @@ schedules = 0 22 * speedlimit 500K, 30 7 12345 resume
     assert_eq!(cfg3.schedules[1].hour, 7);
     assert_eq!(cfg3.schedules[1].minute, 30);
     assert_eq!(cfg3.schedules[1].days, vec![1, 2, 3, 4, 5]);
-    assert!(matches!(cfg3.schedules[1].action, ScheduleAction::ResumeDownload));
+    assert!(matches!(
+        cfg3.schedules[1].action,
+        ScheduleAction::ResumeDownload
+    ));
 }
 
 #[test]
@@ -750,7 +848,11 @@ fn test_optional_external_snapshot_migration_if_env_set() {
                 let recs = store
                     .get_verified_segments_for_file(&job.nzo_id, jf.file_index)
                     .unwrap();
-                assert_eq!(recs.len(), v, "All verified segments must have full offset/crc32");
+                assert_eq!(
+                    recs.len(),
+                    v,
+                    "All verified segments must have full offset/crc32"
+                );
                 let mut asm = FileAssembler::new(
                     job.work_dir.join(&jf.filename),
                     true,

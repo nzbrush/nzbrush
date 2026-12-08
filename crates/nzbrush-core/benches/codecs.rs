@@ -8,8 +8,8 @@ use nzbrush_core::{
         verify_par2_set, Par2FileSpec, Par2SliceChecksum,
     },
     rar::{
-        aes_cbc_encrypt, Blake2spHasher, compress_rar5_stream, decompress_rar4_stream, decompress_rar5_stream,
-        AesCbcStreamDecryptor,
+        aes_cbc_encrypt, compress_rar5_stream, decompress_rar4_stream, decompress_rar5_stream,
+        AesCbcStreamDecryptor, Blake2spHasher,
     },
     rar4_lz::compress_rar29_stream,
     rar_recovery::{bench_gf_mul_acc, create_rar4_rev_volumes, create_rar5_rev_volumes},
@@ -45,7 +45,11 @@ fn main() {
         .find(|s| !s.starts_with('-'))
         .unwrap_or_default();
     let caps = nzbrush_core::simd::caps();
-    println!("simd {:?}{}", caps.level, if caps.gfni { " +gfni" } else { "" });
+    println!(
+        "simd {:?}{}",
+        caps.level,
+        if caps.gfni { " +gfni" } else { "" }
+    );
     let mut seed = 0x1a7126u32;
     let data: Vec<_> = (0..512 * 1024)
         .map(|_| {

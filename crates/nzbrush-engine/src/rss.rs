@@ -1,7 +1,9 @@
 use crate::http_client::build_http_client;
-use jiff::Timestamp;
 use globset::Glob;
-use nzbrush_core::config::{Config, PostProcessLevel, Priority, RssFeedConfig, RssFilterAction, RssFilterRule};
+use jiff::Timestamp;
+use nzbrush_core::config::{
+    Config, PostProcessLevel, Priority, RssFeedConfig, RssFilterAction, RssFilterRule,
+};
 use nzbrush_core::error::{NzbError, Result};
 use nzbrush_core::state::{RssItemRecord, StateStore};
 use quick_xml::events::Event;
@@ -62,7 +64,8 @@ pub fn parse_rss_xml(xml: &str) -> Result<Vec<ParsedRssEntry>> {
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
-                let is_empty = matches!(e.name().as_ref(), b"enclosure" | b"newznab:attr" | b"attr");
+                let is_empty =
+                    matches!(e.name().as_ref(), b"enclosure" | b"newznab:attr" | b"attr");
                 let local = String::from_utf8_lossy(e.local_name().as_ref()).to_ascii_lowercase();
                 if local == "item" {
                     in_item = true;
@@ -77,7 +80,10 @@ pub fn parse_rss_xml(xml: &str) -> Result<Vec<ParsedRssEntry>> {
                     if local == "enclosure" {
                         for attr in e.attributes().flatten() {
                             let k = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
-                            let v = attr.unescape_value().map(|s| s.into_owned()).unwrap_or_default();
+                            let v = attr
+                                .unescape_value()
+                                .map(|s| s.into_owned())
+                                .unwrap_or_default();
                             if k == "url" && !v.is_empty() {
                                 enclosure_url = v;
                             } else if k == "length" {
@@ -91,7 +97,10 @@ pub fn parse_rss_xml(xml: &str) -> Result<Vec<ParsedRssEntry>> {
                         let mut aval = String::new();
                         for attr in e.attributes().flatten() {
                             let k = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
-                            let v = attr.unescape_value().map(|s| s.into_owned()).unwrap_or_default();
+                            let v = attr
+                                .unescape_value()
+                                .map(|s| s.into_owned())
+                                .unwrap_or_default();
                             if k == "name" {
                                 aname = v.to_ascii_lowercase();
                             } else if k == "value" {

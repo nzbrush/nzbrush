@@ -53,7 +53,10 @@ fn test_file_backed_recovery_and_tight_memory_multi_stripe_repair() {
     assert_eq!(batch_256, 8);
 
     let (stripe_64, batch_64) = compute_repair_stripe_and_batch(768_000, 140, 64);
-    assert!(stripe_64 < 768_000, "64 MiB budget must split into multiple stripes");
+    assert!(
+        stripe_64 < 768_000,
+        "64 MiB budget must split into multiple stripes"
+    );
     assert_eq!(stripe_64 % 2, 0);
     let peak_64 = (2 * 140 + 2 * batch_64) * stripe_64;
     assert!(
@@ -62,7 +65,10 @@ fn test_file_backed_recovery_and_tight_memory_multi_stripe_repair() {
     );
 
     let (stripe_1, batch_1) = compute_repair_stripe_and_batch(131_072, 10, 1);
-    assert!(stripe_1 < 131_072, "1 MiB budget must force multi-stripe repair");
+    assert!(
+        stripe_1 < 131_072,
+        "1 MiB budget must force multi-stripe repair"
+    );
     assert_eq!(stripe_1 % 2, 0);
     assert!((2 * 10 + 2 * batch_1) * stripe_1 <= 1024 * 1024);
 
@@ -118,19 +124,17 @@ fn test_file_backed_recovery_and_tight_memory_multi_stripe_repair() {
     let mut sets = load_par2_files(&index_and_vol1).unwrap();
     let mut set = sets.drain().next().unwrap().1;
     assert_eq!(set.recovery_slice_count(), 6);
-    assert!(set
-        .recovery_slices
-        .values()
-        .all(|v| matches!(v, Par2RecoverySliceData::File { len, .. } if *len == slice_size as usize)));
+    assert!(set.recovery_slices.values().all(
+        |v| matches!(v, Par2RecoverySliceData::File { len, .. } if *len == slice_size as usize)
+    ));
 
-    let added = load_recovery_slices_from_files(&mut set, std::slice::from_ref(&vol2_path))
-        .unwrap();
+    let added =
+        load_recovery_slices_from_files(&mut set, std::slice::from_ref(&vol2_path)).unwrap();
     assert_eq!(added, 6);
     assert_eq!(set.recovery_slice_count(), 12);
-    assert!(set
-        .recovery_slices
-        .values()
-        .all(|v| matches!(v, Par2RecoverySliceData::File { len, .. } if *len == slice_size as usize)));
+    assert!(set.recovery_slices.values().all(
+        |v| matches!(v, Par2RecoverySliceData::File { len, .. } if *len == slice_size as usize)
+    ));
 
     // Corrupt 8 slices in alpha.bin and 2 slices (including the final partial slice) in beta.bin
     // => m = 10 missing slices, exercising multi-stripe + 4-way MD5 + partial tail slice.
@@ -200,16 +204,13 @@ fn test_par2_recovers_obfuscated_renamed_file_with_zero_recovery_slices() {
     let data1: Vec<u8> = (0..25_123)
         .map(|i| ((i * 53 + (i >> 5) * 11 + 7) & 0xFF) as u8)
         .collect();
-    let data2: Vec<u8> = (0..1_777)
-        .map(|i| ((i * 19 + 41) & 0xFF) as u8)
-        .collect();
+    let data2: Vec<u8> = (0..1_777).map(|i| ((i * 19 + 41) & 0xFF) as u8).collect();
     std::fs::write(&f1, &data1).unwrap();
     std::fs::write(&f2, &data2).unwrap();
 
     // Generate index .par2 ONLY (0 recovery slices!)
     let par2_paths =
-        create_par2_set(&[f1.clone(), f2.clone()], dir.path(), "obf_zero", 2048, &[])
-            .unwrap();
+        create_par2_set(&[f1.clone(), f2.clone()], dir.path(), "obf_zero", 2048, &[]).unwrap();
     let sets = load_par2_files(&par2_paths).unwrap();
     let set = sets.values().next().unwrap();
     assert_eq!(set.recovery_slice_count(), 0);
@@ -252,8 +253,8 @@ fn test_par2_recovers_renamed_and_damaged_file_with_rs_repair() {
     // and every slice has distinct non-repeating content.
     let data1: Vec<u8> = (0..(12 * slice_size as usize + 733))
         .map(|i| {
-            ((i.wrapping_mul(71) ^ (i >> 8).wrapping_mul(37) ^ (i >> 12).wrapping_mul(19))
-                & 0xFF) as u8
+            ((i.wrapping_mul(71) ^ (i >> 8).wrapping_mul(37) ^ (i >> 12).wrapping_mul(19)) & 0xFF)
+                as u8
         })
         .collect();
     let data2: Vec<u8> = (0..(4 * slice_size as usize))
@@ -286,7 +287,11 @@ fn test_par2_recovers_renamed_and_damaged_file_with_rs_repair() {
     assert!(vrep.needs_repair);
     assert!(vrep.repairable);
     assert_eq!(vrep.missing_or_damaged_slices, 2);
-    let st1 = vrep.files.iter().find(|f| f.filename == "archive.r00").unwrap();
+    let st1 = vrep
+        .files
+        .iter()
+        .find(|f| f.filename == "archive.r00")
+        .unwrap();
     assert_eq!(st1.damaged_slices, vec![9, 11]);
     assert_eq!(st1.matched_source_path.as_ref(), Some(&obf1));
     assert!(st1.needs_reconstruction);
@@ -311,7 +316,11 @@ fn test_par2_recovers_renamed_and_damaged_file_with_rs_repair() {
     assert!(vrep2.needs_repair);
     assert!(vrep2.repairable);
     assert_eq!(vrep2.missing_or_damaged_slices, 2);
-    let st2 = vrep2.files.iter().find(|f| f.filename == "archive.r00").unwrap();
+    let st2 = vrep2
+        .files
+        .iter()
+        .find(|f| f.filename == "archive.r00")
+        .unwrap();
     assert_eq!(st2.damaged_slices, vec![0, 10]);
     assert_eq!(st2.matched_source_path.as_ref(), Some(&obf2));
     assert!(st2.needs_reconstruction);
@@ -373,13 +382,21 @@ fn test_par2_sliding_window_recovers_byte_inserted_and_deleted_shifted_files() {
     assert!(vrep.repairable);
     assert_eq!(vrep.missing_or_damaged_slices, 2);
 
-    let st_ins = vrep.files.iter().find(|f| f.filename == "inserted.bin").unwrap();
+    let st_ins = vrep
+        .files
+        .iter()
+        .find(|f| f.filename == "inserted.bin")
+        .unwrap();
     assert_eq!(st_ins.damaged_slices, vec![2]);
     assert!(st_ins.needs_reconstruction);
     assert_eq!(st_ins.relocated_slices[&3].byte_offset, 3 * slice_size + 37);
     assert_eq!(st_ins.relocated_slices[&8].byte_offset, 8 * slice_size + 37);
 
-    let st_del = vrep.files.iter().find(|f| f.filename == "deleted.bin").unwrap();
+    let st_del = vrep
+        .files
+        .iter()
+        .find(|f| f.filename == "deleted.bin")
+        .unwrap();
     assert_eq!(st_del.damaged_slices, vec![3]);
     assert!(st_del.needs_reconstruction);
     assert_eq!(st_del.relocated_slices[&4].byte_offset, 4 * slice_size - 29);
@@ -460,8 +477,7 @@ fn test_par2_sliding_window_respects_cancellation() {
     let vrep = verify_par2_set(set, dir.path(), None).unwrap();
     assert!(vrep.needs_repair);
     assert_eq!(vrep.missing_or_damaged_slices, 0);
-    let rep_res =
-        repair_par2_set_cancellable(set, dir.path(), &vrep, true, 0, 64, Some(&cancel));
+    let rep_res = repair_par2_set_cancellable(set, dir.path(), &vrep, true, 0, 64, Some(&cancel));
     assert!(matches!(rep_res, Err(NzbError::Cancelled)));
     assert!(obf.exists(), "cancelled repair must not remove source file");
 }
@@ -611,14 +627,8 @@ fn test_par2_safe_target_paths_and_non_fatal_unsafe_filenames() {
         let fx = p35_dir.join("XXXX.bin");
         std::fs::write(&fa, &data_a).unwrap();
         std::fs::write(&fx, &data_x).unwrap();
-        let par2_p35 = create_par2_set(
-            &[fa.clone(), fx.clone()],
-            &p35_dir,
-            "p35",
-            1024,
-            &[(0, 2)],
-        )
-        .unwrap();
+        let par2_p35 =
+            create_par2_set(&[fa.clone(), fx.clone()], &p35_dir, "p35", 1024, &[(0, 2)]).unwrap();
         let mut psets = load_par2_files(&par2_p35).unwrap();
         let mut pset = psets.drain().next().unwrap().1;
         for desc in pset.files.values_mut() {
@@ -687,7 +697,10 @@ fn test_par2_safe_target_paths_and_non_fatal_unsafe_filenames() {
             .unwrap_or_else(|e| {
                 panic!("verify must not fail with Err on unsafe filename {bad_name:?}: {e}")
             });
-        assert!(vrep.needs_repair, "unsafe filename {bad_name:?} should need repair");
+        assert!(
+            vrep.needs_repair,
+            "unsafe filename {bad_name:?} should need repair"
+        );
         assert!(
             !vrep.repairable,
             "unsafe filename {bad_name:?} must not be marked repairable"
@@ -725,7 +738,9 @@ fn test_par2_zero_copy_rename_preserves_inode_and_reads_zero_bytes() {
         .collect();
 
     for full_md5 in [false, true] {
-        let sub = dir.path().join(if full_md5 { "full_md5" } else { "crc_first" });
+        let sub = dir
+            .path()
+            .join(if full_md5 { "full_md5" } else { "crc_first" });
         std::fs::create_dir_all(&sub).unwrap();
         let target = sub.join("movie_release.mkv");
         std::fs::write(&target, &data).unwrap();
@@ -836,8 +851,7 @@ fn test_par2_phase2_exclusion_skips_other_sets_files() {
     // Run Phase 1 on both sets
     let mut vrep_a =
         verify_par2_set_phase1_cancellable(set_a, dir.path(), None, false, None).unwrap();
-    let vrep_b =
-        verify_par2_set_phase1_cancellable(set_b, dir.path(), None, false, None).unwrap();
+    let vrep_b = verify_par2_set_phase1_cancellable(set_b, dir.path(), None, false, None).unwrap();
     assert!(vrep_a.needs_repair);
     assert_eq!(vrep_a.missing_or_damaged_slices, 1);
     assert!(!vrep_b.needs_repair);
@@ -855,15 +869,9 @@ fn test_par2_phase2_exclusion_skips_other_sets_files() {
     );
 
     // Also test combined `verify_par2_set_with_exclusions_cancellable` vs unexcluded verify
-    let vrep_with_excl = verify_par2_set_with_exclusions_cancellable(
-        set_a,
-        dir.path(),
-        None,
-        false,
-        &exclude,
-        None,
-    )
-    .unwrap();
+    let vrep_with_excl =
+        verify_par2_set_with_exclusions_cancellable(set_a, dir.path(), None, false, &exclude, None)
+            .unwrap();
     let vrep_no_excl = verify_par2_set_cancellable(set_a, dir.path(), None, false, None).unwrap();
     assert!(
         vrep_with_excl.disk_reread_bytes < data_b.len() as u64,
@@ -960,13 +968,8 @@ fn test_try_bind_by_prefix_unambiguous_and_ambiguous_guard() {
     assert_eq!(sv.file_spec("obf_alpha.dat").unwrap().length, 40_000);
 
     // Snapshot roundtrip preserves alias even when `restore_snapshot` runs before `register_set`
-    let frags = compute_par2_range_crc_fragments(
-        &spec1,
-        0,
-        &d1,
-        spec1.length,
-        Some(crc32fast::hash(&d1)),
-    );
+    let frags =
+        compute_par2_range_crc_fragments(&spec1, 0, &d1, spec1.length, Some(crc32fast::hash(&d1)));
     sv.record_slice_crc_fragments("obf_alpha.dat", &frags);
     assert_eq!(sv.streaming_verified_slices, 3);
 

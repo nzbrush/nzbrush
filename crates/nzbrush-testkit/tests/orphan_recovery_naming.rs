@@ -152,7 +152,13 @@ async fn test_orphan_recovery_from_failed_job_restores_renamed_title_and_publish
     let old_nzo_id = add.nzo_ids[0].clone();
     let renamed_title = "Ocean Documentary 2026 (Custom)";
     assert!(engine
-        .change_job_options(&old_nzo_id, Some(renamed_title.to_string()), None, None, None)
+        .change_job_options(
+            &old_nzo_id,
+            Some(renamed_title.to_string()),
+            None,
+            None,
+            None
+        )
         .unwrap());
 
     engine.run_until_idle().await.unwrap();
@@ -169,9 +175,15 @@ async fn test_orphan_recovery_from_failed_job_restores_renamed_title_and_publish
         "retryable Failed job directory must not be reported as an orphan"
     );
     let rej_add = engine.handle_orphan(&old_nzo_id, "add").await.unwrap();
-    assert!(!rej_add.ok, "handle_orphan add must reject directory owned by Failed job");
+    assert!(
+        !rej_add.ok,
+        "handle_orphan add must reject directory owned by Failed job"
+    );
     let rej_del = engine.handle_orphan(&old_nzo_id, "delete").await.unwrap();
-    assert!(!rej_del.ok, "handle_orphan delete must reject directory owned by Failed job");
+    assert!(
+        !rej_del.ok,
+        "handle_orphan delete must reject directory owned by Failed job"
+    );
     assert!(failed_job.work_dir.join("__nzbrush_job.nzb").exists());
 
     let rep_owned_1 = engine.queue_repair().unwrap();
@@ -305,7 +317,8 @@ async fn test_orphan_recovery_from_failed_job_restores_renamed_title_and_publish
 /// and UI manual `handle_orphan("add")` fall back to unanimous bracketed subject release names
 /// AND never misattribute an unrelated job that happens to share the same `content_hash`.
 #[tokio::test]
-async fn test_orphan_recovery_without_prior_record_uses_consistent_subjects_not_unrelated_same_hash() {
+async fn test_orphan_recovery_without_prior_record_uses_consistent_subjects_not_unrelated_same_hash(
+) {
     let tmp = TempDir::new().unwrap();
     let files: Vec<(&str, &[u8])> = vec![
         ("alpine.part01.rar", b"part1-bytes"),
@@ -369,11 +382,7 @@ async fn test_orphan_recovery_without_prior_record_uses_consistent_subjects_not_
     // Entrypoint 2: startup queue_repair()
     let rep = engine.queue_repair().unwrap();
     assert_eq!(rep.recovered_orphans.len(), 1);
-    let rec_job = engine
-        
-        .get_job(&rep.recovered_orphans[0])
-        .unwrap()
-        .unwrap();
+    let rec_job = engine.get_job(&rep.recovered_orphans[0]).unwrap().unwrap();
     assert_eq!(rec_job.name, release_name);
     assert_ne!(rec_job.name, "Unrelated Same Hash Job");
     assert_eq!(
@@ -452,7 +461,6 @@ async fn test_orphan_recovery_rejects_id_hash_mismatch_title_conflicts_and_path_
     let rep_a = engine.queue_repair().unwrap();
     assert_eq!(rep_a.recovered_orphans.len(), 1);
     let rec_a = engine
-        
         .get_job(&rep_a.recovered_orphans[0])
         .unwrap()
         .unwrap();
@@ -525,10 +533,8 @@ async fn test_orphan_recovery_rejects_id_hash_mismatch_title_conflicts_and_path_
 async fn test_orphan_recovery_repeated_queue_repair_and_restart_are_idempotent() {
     let tmp = TempDir::new().unwrap();
     let base_dir = tmp.path().join("idempotent_restart");
-    let files: Vec<(&str, &[u8])> = vec![
-        ("doc.part01.rar", b"part1"),
-        ("doc.part02.rar", b"part2"),
-    ];
+    let files: Vec<(&str, &[u8])> =
+        vec![("doc.part01.rar", b"part1"), ("doc.part02.rar", b"part2")];
     let (raw_nzb, _) = build_nzb_for_files(
         "idemp",
         &files,
@@ -857,7 +863,11 @@ async fn test_long_multivolume_and_over255_filenames_preserve_uniqueness_without
     let db_files_a = engine.get_job_files(&id_a).unwrap();
     let unique_a: std::collections::HashSet<&str> =
         db_files_a.iter().map(|f| f.filename.as_str()).collect();
-    assert_eq!(unique_a.len(), 5, "all 5 long multi-volume filenames must be unique");
+    assert_eq!(
+        unique_a.len(),
+        5,
+        "all 5 long multi-volume filenames must be unique"
+    );
     assert!(unique_a.contains(rar1_name.as_str()));
     assert!(unique_a.contains(rar2_name.as_str()));
     assert!(unique_a.contains(rar3_name.as_str()));
@@ -881,7 +891,11 @@ async fn test_long_multivolume_and_over255_filenames_preserve_uniqueness_without
     let db_files_b = engine.get_job_files(&id_b).unwrap();
     let unique_b: std::collections::HashSet<&str> =
         db_files_b.iter().map(|f| f.filename.as_str()).collect();
-    assert_eq!(unique_b.len(), 3, "all 3 overlong sibling filenames must be unique");
+    assert_eq!(
+        unique_b.len(),
+        3,
+        "all 3 overlong sibling filenames must be unique"
+    );
     for f in &db_files_b {
         assert!(f.filename.len() <= 255);
     }

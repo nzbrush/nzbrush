@@ -380,10 +380,9 @@ impl ProviderPool {
         post_date: Option<i64>,
         excluded_servers: &HashSet<String>,
     ) -> bool {
-        self.providers
-            .lock()
-            .iter()
-            .any(|p| p.is_eligible_for_article_other_than(exclude_name, post_date, excluded_servers))
+        self.providers.lock().iter().any(|p| {
+            p.is_eligible_for_article_other_than(exclude_name, post_date, excluded_servers)
+        })
     }
 
     /// Returns `true` if another enabled provider in the pool is currently healthy and able to
@@ -492,7 +491,10 @@ impl ProviderPool {
             )
         } else {
             let _ = self.apply_connection_limit_backoff(provider, err);
-            format!("Optional provider '{}' temporarily skipped: {}", srv_name, err)
+            format!(
+                "Optional provider '{}' temporarily skipped: {}",
+                srv_name, err
+            )
         }
     }
 
@@ -632,8 +634,12 @@ impl ProviderPool {
     ) -> Option<TemporaryProviderUnavailable> {
         let now = Instant::now();
         let providers = self.providers.lock().clone();
-        let mut best: Option<(Arc<ProviderRuntime>, String, bool, health::ActiveLimitBackoff)> =
-            None;
+        let mut best: Option<(
+            Arc<ProviderRuntime>,
+            String,
+            bool,
+            health::ActiveLimitBackoff,
+        )> = None;
         for p in providers {
             let cfg = p.config_snapshot();
             if !cfg.enabled
@@ -861,7 +867,11 @@ impl ProviderPool {
     }
 
     /// Reset statistics for one named server or all servers (`scope`: `"day" | "week" | "month" | "all"`).
-    pub fn reset_server_stats(&self, server_name: Option<&str>, scope: &str) -> Vec<ServerStatsRecord> {
+    pub fn reset_server_stats(
+        &self,
+        server_name: Option<&str>,
+        scope: &str,
+    ) -> Vec<ServerStatsRecord> {
         let guard = self.providers.lock();
         for p in guard.iter() {
             let matches = server_name.map(|n| p.matches_name(n)).unwrap_or(true);

@@ -104,13 +104,18 @@ impl NzbEngine {
             return rest.parse::<usize>().ok();
         }
         // Fallback: take suffix after last `_`
-        t.rsplit_once('_').and_then(|(_, s)| s.parse::<usize>().ok())
+        t.rsplit_once('_')
+            .and_then(|(_, s)| s.parse::<usize>().ok())
     }
 
     /// Delete one or more job files by numeric index or `nzf_id` (supports comma-separated list).
     pub fn delete_job_files_by_nzf_ids(&self, nzo_id: &str, tokens_csv: &str) -> Result<bool> {
         let mut deleted_any = false;
-        for tok in tokens_csv.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        for tok in tokens_csv
+            .split(',')
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
             if let Some(idx) = Self::parse_nzf_index(nzo_id, tok) {
                 if self.delete_job_file(nzo_id, idx)? {
                     deleted_any = true;
@@ -283,8 +288,8 @@ impl NzbEngine {
             let deletable_roots = deletable_roots_for_config(&cfg);
             let canon_admin = canonical_or_normalized(&cfg.admin_dir);
             let canon_work = canonical_or_normalized(&work_dir);
-            let is_protected = is_protected_root_dir(&canon_work, &cfg)
-                || canon_work.starts_with(&canon_admin);
+            let is_protected =
+                is_protected_root_dir(&canon_work, &cfg) || canon_work.starts_with(&canon_admin);
             if is_protected {
                 file_error = Some("Refused to delete protected root or admin directory".into());
             } else if !work_dir.exists() {
@@ -381,8 +386,8 @@ impl NzbEngine {
                 }
                 Some(ref p) => {
                     let canon_p = canonical_or_normalized(p);
-                    let is_protected = is_protected_root_dir(&canon_p, &cfg)
-                        || canon_p.starts_with(&canon_admin);
+                    let is_protected =
+                        is_protected_root_dir(&canon_p, &cfg) || canon_p.starts_with(&canon_admin);
                     if is_protected {
                         file_error = Some(format!(
                             "Refused to delete protected root/category/admin directory '{}'",
@@ -395,8 +400,10 @@ impl NzbEngine {
                     } else if p.is_dir() {
                         // Refuse recursive removal if directory is shared with any other job/history entry
                         // OR does not correspond to a job-owned subdirectory (e.g. omit_subdir `*` category dir).
-                        let shared_with_other = self.is_dir_shared_with_other_records(&canon_p, nzo_id);
-                        let job_owned_name = is_job_owned_directory(&canon_p, &rec.name, nzo_id, &cfg);
+                        let shared_with_other =
+                            self.is_dir_shared_with_other_records(&canon_p, nzo_id);
+                        let job_owned_name =
+                            is_job_owned_directory(&canon_p, &rec.name, nzo_id, &cfg);
                         if shared_with_other || !job_owned_name {
                             file_error = Some(format!(
                                 "Refused to recursively delete shared or non-job-specific directory '{}'",
@@ -406,10 +413,8 @@ impl NzbEngine {
                             match std::fs::remove_dir_all(p) {
                                 Ok(()) => files_deleted = true,
                                 Err(e) => {
-                                    file_error = Some(format!(
-                                        "Failed to delete '{}': {e}",
-                                        p.display()
-                                    ));
+                                    file_error =
+                                        Some(format!("Failed to delete '{}': {e}", p.display()));
                                 }
                             }
                         }
@@ -417,10 +422,8 @@ impl NzbEngine {
                         match std::fs::remove_file(p) {
                             Ok(()) => files_deleted = true,
                             Err(e) => {
-                                file_error = Some(format!(
-                                    "Failed to delete '{}': {e}",
-                                    p.display()
-                                ));
+                                file_error =
+                                    Some(format!("Failed to delete '{}': {e}", p.display()));
                             }
                         }
                     }
@@ -489,7 +492,12 @@ impl NzbEngine {
         let timeout = Duration::from_secs(candidate.timeout_secs.clamp(2, 15));
         let mut test_cfg = candidate.clone();
         test_cfg.timeout_secs = timeout.as_secs();
-        match tokio::time::timeout(timeout + Duration::from_secs(1), NntpConnection::connect(&test_cfg, &cfg.proxy)).await {
+        match tokio::time::timeout(
+            timeout + Duration::from_secs(1),
+            NntpConnection::connect(&test_cfg, &cfg.proxy),
+        )
+        .await
+        {
             Ok(Ok(conn)) => {
                 let latency_ms = started.elapsed().as_millis() as u64;
                 conn.quit().await;
@@ -534,7 +542,10 @@ impl NzbEngine {
                     {
                         "tls_error"
                     }
-                    _ if lower.contains("auth") || lower.contains("481") || lower.contains("482") => {
+                    _ if lower.contains("auth")
+                        || lower.contains("481")
+                        || lower.contains("482") =>
+                    {
                         "auth_failed"
                     }
                     _ if lower.contains("timed out") || lower.contains("timeout") => "timeout",
@@ -615,9 +626,8 @@ impl NzbEngine {
                     let sp = sub.path();
                     if sp.is_file() {
                         file_count += 1;
-                        size_bytes = size_bytes.saturating_add(
-                            sub.metadata().map(|m| m.len()).unwrap_or(0),
-                        );
+                        size_bytes =
+                            size_bytes.saturating_add(sub.metadata().map(|m| m.len()).unwrap_or(0));
                         let fname = sub.file_name().to_string_lossy().to_ascii_lowercase();
                         if fname.ends_with(".nzb") {
                             has_nzb = true;
@@ -898,7 +908,8 @@ impl NzbEngine {
             } else {
                 evaluate_rss_rules(&entry, &feed.filters, now)
             };
-            let decision = if prev_status.as_deref() == Some("downloaded") && !feed.allow_duplicates {
+            let decision = if prev_status.as_deref() == Some("downloaded") && !feed.allow_duplicates
+            {
                 "downloaded"
             } else if prev_status.is_some() && !feed.allow_duplicates {
                 "seen"
@@ -953,9 +964,12 @@ impl NzbEngine {
             .find(|f| f.name.eq_ignore_ascii_case(feed_name))
             .cloned()
         else {
-            return Err(NzbError::Config(format!("RSS feed '{feed_name}' not found")));
+            return Err(NzbError::Config(format!(
+                "RSS feed '{feed_name}' not found"
+            )));
         };
-        self.poll_rss_feeds_list(&cfg, &[feed], force_download).await
+        self.poll_rss_feeds_list(&cfg, &[feed], force_download)
+            .await
     }
 
     /// Clear stored downloaded/seen markers for an RSS feed so entries can be re-evaluated.
@@ -993,17 +1007,20 @@ impl NzbEngine {
             )
             .await;
         let records = self.notifier.records();
-        records.get(before).cloned().unwrap_or(NotificationDeliveryRecord {
-            event: NotifyEvent::Other,
-            channel: channel.name.clone(),
-            category: "*".into(),
-            nzo_id: None,
-            title: "NZBrush Test Notification".into(),
-            message: "Test notification completed".into(),
-            success: false,
-            error: Some("No delivery record produced".into()),
-            timestamp: Timestamp::now().as_second(),
-        })
+        records
+            .get(before)
+            .cloned()
+            .unwrap_or(NotificationDeliveryRecord {
+                event: NotifyEvent::Other,
+                channel: channel.name.clone(),
+                category: "*".into(),
+                nzo_id: None,
+                title: "NZBrush Test Notification".into(),
+                message: "Test notification completed".into(),
+                success: false,
+                error: Some("No delivery record produced".into()),
+                timestamp: Timestamp::now().as_second(),
+            })
     }
 
     /// Explain effective proxy routing for HTTP subsystems and NNTP using real routing logic.
@@ -1024,7 +1041,12 @@ impl NzbEngine {
                 "bypassed": true,
                 "reason": "Matched configured no_proxy bypass rule"
             })
-        } else if let Some(socks) = cfg.proxy.socks5_url.as_deref().filter(|s| !s.trim().is_empty()) {
+        } else if let Some(socks) = cfg
+            .proxy
+            .socks5_url
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
             serde_json::json!({
                 "target": format!("{nntp_host}:{nntp_port}"),
                 "mode": "socks5",
@@ -1038,7 +1060,12 @@ impl NzbEngine {
                 .https_proxy
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
-                .or_else(|| cfg.proxy.http_proxy.as_deref().filter(|s| !s.trim().is_empty()));
+                .or_else(|| {
+                    cfg.proxy
+                        .http_proxy
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                });
             if let Some(pu) = hp {
                 serde_json::json!({
                     "target": format!("{nntp_host}:{nntp_port}"),
@@ -1084,7 +1111,10 @@ impl NzbEngine {
     }
 
     /// Test an indexer configuration without mutating saved config.
-    pub async fn test_indexer_config(&self, idx: &IndexerConfig) -> std::result::Result<(usize, u64), String> {
+    pub async fn test_indexer_config(
+        &self,
+        idx: &IndexerConfig,
+    ) -> std::result::Result<(usize, u64), String> {
         let cfg = self.config_snapshot();
         test_indexer(&cfg, idx).await
     }
@@ -1193,8 +1223,7 @@ impl NzbEngine {
         let mut removed = false;
         self.update_config(|cfg| {
             let before = cfg.rss_feeds.len();
-            cfg.rss_feeds
-                .retain(|f| !f.name.eq_ignore_ascii_case(name));
+            cfg.rss_feeds.retain(|f| !f.name.eq_ignore_ascii_case(name));
             removed = cfg.rss_feeds.len() != before;
         });
         removed
@@ -1218,8 +1247,7 @@ impl NzbEngine {
         let mut removed = false;
         self.update_config(|cfg| {
             let before = cfg.indexers.len();
-            cfg.indexers
-                .retain(|i| !i.name.eq_ignore_ascii_case(name));
+            cfg.indexers.retain(|i| !i.name.eq_ignore_ascii_case(name));
             removed = cfg.indexers.len() != before;
         });
         removed

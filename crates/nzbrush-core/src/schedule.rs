@@ -250,7 +250,10 @@ mod tests {
             .to_timestamp(jiff::civil::date(2026, 12, 3).at(19, 34, 0, 0))
             .unwrap();
         let startup = startup_effective_actions_in_tz(&items, one_min_later, &tz_plus8);
-        assert!(matches!(startup.last(), Some(ScheduleAction::PauseDownload)));
+        assert!(matches!(
+            startup.last(),
+            Some(ScheduleAction::PauseDownload)
+        ));
 
         // Verify POSIX TZ parsing works for fixed/DST rules as well
         let posix_plus8 = resolve_tz_env("CST-8").expect("CST-8 must parse");

@@ -10,17 +10,34 @@ use tempfile::tempdir;
 fn gf16_planar_and_slice_kernels_match_scalar_at_every_simd_level() {
     let coeffs = [1u16, 2, 0x100B, 0x8001, 0xBEEF];
     // Word counts straddling every kernel width (16 / 32 / 64) and their tails.
-    for words in [0usize, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 200, 1000] {
-        let src: Vec<u16> = (0..words).map(|i| (i as u16).wrapping_mul(0x9E37) ^ 0x5AC3).collect();
+    for words in [
+        0usize, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 200, 1000,
+    ] {
+        let src: Vec<u16> = (0..words)
+            .map(|i| (i as u16).wrapping_mul(0x9E37) ^ 0x5AC3)
+            .collect();
         let planes: [Vec<u8>; 4] =
             std::array::from_fn(|k| src.iter().map(|w| ((w >> (4 * k)) & 0xF) as u8).collect());
-        let init: Vec<u16> = (0..words).map(|i| (i as u16).wrapping_mul(0x3141)).collect();
-        let expect = |c: u16| -> Vec<u16> { init.iter().zip(&src).map(|(d, s)| d ^ gf_mul(c, *s)).collect() };
+        let init: Vec<u16> = (0..words)
+            .map(|i| (i as u16).wrapping_mul(0x3141))
+            .collect();
+        let expect = |c: u16| -> Vec<u16> {
+            init.iter()
+                .zip(&src)
+                .map(|(d, s)| d ^ gf_mul(c, *s))
+                .collect()
+        };
         let split = |v: &[u16]| -> (Vec<u8>, Vec<u8>) {
-            (v.iter().map(|w| *w as u8).collect(), v.iter().map(|w| (w >> 8) as u8).collect())
+            (
+                v.iter().map(|w| *w as u8).collect(),
+                v.iter().map(|w| (w >> 8) as u8).collect(),
+            )
         };
         let join = |lo: &[u8], hi: &[u8]| -> Vec<u16> {
-            lo.iter().zip(hi).map(|(l, h)| u16::from_le_bytes([*l, *h])).collect()
+            lo.iter()
+                .zip(hi)
+                .map(|(l, h)| u16::from_le_bytes([*l, *h]))
+                .collect()
         };
         let src_bytes: Vec<u8> = src.iter().flat_map(|w| w.to_le_bytes()).collect();
         for caps in crate::simd::all_supported() {
@@ -32,19 +49,30 @@ fn gf16_planar_and_slice_kernels_match_scalar_at_every_simd_level() {
 
                     let (mut lo, mut hi) = split(&init);
                     gf_mul_add_planar_1out(&mut lo, &mut hi, n0, n1, n2, n3, &t0);
-                    assert_eq!(join(&lo, &hi), expect(c0), "1out {caps:?} words={words} c={c0:#x}");
+                    assert_eq!(
+                        join(&lo, &hi),
+                        expect(c0),
+                        "1out {caps:?} words={words} c={c0:#x}"
+                    );
 
                     let (mut l0, mut h0) = split(&init);
                     let (mut l1, mut h1) = split(&init);
-                    gf_mul_add_planar_2out(&mut l0, &mut h0, &mut l1, &mut h1, n0, n1, n2, n3, &t0, &t1);
+                    gf_mul_add_planar_2out(
+                        &mut l0, &mut h0, &mut l1, &mut h1, n0, n1, n2, n3, &t0, &t1,
+                    );
                     assert_eq!(join(&l0, &h0), expect(c0), "2out[0] {caps:?} words={words}");
                     assert_eq!(join(&l1, &h1), expect(c1), "2out[1] {caps:?} words={words}");
 
                     let mut dst: Vec<u8> = init.iter().flat_map(|w| w.to_le_bytes()).collect();
                     gf_mul_add_slice(&mut dst, &src_bytes, c0);
-                    assert_eq!(join(&dst.iter().step_by(2).copied().collect::<Vec<_>>(),
-                                    &dst.iter().skip(1).step_by(2).copied().collect::<Vec<_>>()),
-                               expect(c0), "slice {caps:?} words={words} c={c0:#x}");
+                    assert_eq!(
+                        join(
+                            &dst.iter().step_by(2).copied().collect::<Vec<_>>(),
+                            &dst.iter().skip(1).step_by(2).copied().collect::<Vec<_>>()
+                        ),
+                        expect(c0),
+                        "slice {caps:?} words={words} c={c0:#x}"
+                    );
                 }
             });
         }
@@ -73,8 +101,7 @@ fn strict_range_verify_preserves_slice_indices_and_checks_both_hashes() {
         }
         let got = verify_par2_range_fast(&spec, 3, &data[3..], spec.length, None, true);
         assert_eq!(got, (1..=9).map(|i| (i, i != lane)).collect::<Vec<_>>());
-        spec.checksums[lane] =
-            compute_slice_checksum(&data[lane * size..(lane + 1) * size], size);
+        spec.checksums[lane] = compute_slice_checksum(&data[lane * size..(lane + 1) * size], size);
     }
 }
 
@@ -88,9 +115,14 @@ fn test_pure_rust_par2_create_verify_and_inplace_repair() {
     std::fs::write(&f1, &data1).unwrap();
     std::fs::write(&f2, &data2).unwrap();
 
-    let par2_paths =
-        create_par2_set(&[f1.clone(), f2.clone()], dir.path(), "test", 512, &[(0, 2), (2, 2)])
-            .unwrap();
+    let par2_paths = create_par2_set(
+        &[f1.clone(), f2.clone()],
+        dir.path(),
+        "test",
+        512,
+        &[(0, 2), (2, 2)],
+    )
+    .unwrap();
 
     let sets = load_par2_files(&par2_paths).unwrap();
     assert_eq!(sets.len(), 1);
@@ -155,7 +187,10 @@ fn test_gf_mul_add_slice_fast_matches_reference() {
 
             let mut fast_dst = init_dst.clone();
             gf_mul_add_slice(&mut fast_dst, &src, coeff);
-            assert_eq!(fast_dst, ref_dst, "fast mismatch len={len} coeff={coeff:#x}");
+            assert_eq!(
+                fast_dst, ref_dst,
+                "fast mismatch len={len} coeff={coeff:#x}"
+            );
 
             let mut tbl_dst = init_dst.clone();
             if coeff == 0 {
@@ -165,7 +200,10 @@ fn test_gf_mul_add_slice_fast_matches_reference() {
             } else {
                 gf_mul_add_slice_table(&mut tbl_dst, &src, coeff);
             }
-            assert_eq!(tbl_dst, ref_dst, "table mismatch len={len} coeff={coeff:#x}");
+            assert_eq!(
+                tbl_dst, ref_dst,
+                "table mismatch len={len} coeff={coeff:#x}"
+            );
         }
     }
 }
@@ -178,8 +216,12 @@ fn test_per_slice_streaming_reuse_and_incremental_recovery_refresh() {
 
     let slice_size = 1024u64;
     // 16 slices in big.bin (16 KiB), 8 slices in clean.bin (8 KiB)
-    let data1: Vec<u8> = (0..(16 * 1024)).map(|i| ((i * 37 + 5) % 256) as u8).collect();
-    let data2: Vec<u8> = (0..(8 * 1024)).map(|i| ((i * 19 + 9) % 256) as u8).collect();
+    let data1: Vec<u8> = (0..(16 * 1024))
+        .map(|i| ((i * 37 + 5) % 256) as u8)
+        .collect();
+    let data2: Vec<u8> = (0..(8 * 1024))
+        .map(|i| ((i * 19 + 9) % 256) as u8)
+        .collect();
     std::fs::write(&f1, &data1).unwrap();
     std::fs::write(&f2, &data2).unwrap();
 
@@ -233,7 +275,10 @@ fn test_per_slice_streaming_reuse_and_incremental_recovery_refresh() {
     assert_eq!(vrep.available_recovery_slices, 2);
     assert!(vrep.repairable);
     // Refreshing again adds 0 duplicate slices
-    assert_eq!(refresh_recovery_slices(&mut set, &mut vrep, dir.path()).unwrap(), 0);
+    assert_eq!(
+        refresh_recovery_slices(&mut set, &mut vrep, dir.path()).unwrap(),
+        0
+    );
 
     // Repair with multiple threads & small stripe bound (forces multi-stripe + in-memory slice MD5)
     let rrep = repair_par2_set_with_limits(&set, dir.path(), &vrep, true, 4, 1).unwrap();
@@ -251,7 +296,9 @@ fn test_single_missing_slice_parallel_repair() {
     let dir = tempdir().unwrap();
     let f1 = dir.path().join("single.bin");
     let slice_size = 8192u64;
-    let data: Vec<u8> = (0..(4 * 8192)).map(|i| ((i * 29 + 3) % 256) as u8).collect();
+    let data: Vec<u8> = (0..(4 * 8192))
+        .map(|i| ((i * 29 + 3) % 256) as u8)
+        .collect();
     std::fs::write(&f1, &data).unwrap();
 
     let par2_paths = create_par2_set(
@@ -282,7 +329,9 @@ fn test_single_missing_slice_parallel_repair() {
 #[test]
 fn test_compute_slice_crc32_zero_pad_matches_padded_hash() {
     let slice_sizes = [512usize, 4096, 10_000, 16_384];
-    let data_lens = [0usize, 1, 3, 17, 255, 511, 512, 4095, 4096, 4097, 8193, 9999, 16_384];
+    let data_lens = [
+        0usize, 1, 3, 17, 255, 511, 512, 4095, 4096, 4097, 8193, 9999, 16_384,
+    ];
     for &slice_size in &slice_sizes {
         for &len in &data_lens {
             if len > slice_size {
@@ -304,7 +353,9 @@ fn test_compute_slice_crc32_zero_pad_matches_padded_hash() {
 #[test]
 fn test_compute_slice_checksum_zero_pad_matches_heap_padded() {
     let slice_size = 16_384usize;
-    for &len in &[0usize, 1, 13, 4095, 4096, 4097, 8192, 12_289, 16_383, 16_384] {
+    for &len in &[
+        0usize, 1, 13, 4095, 4096, 4097, 8192, 12_289, 16_383, 16_384,
+    ] {
         let data: Vec<u8> = (0..len).map(|i| ((i * 41 + 7) % 256) as u8).collect();
         let mut padded = vec![0u8; slice_size];
         padded[..len].copy_from_slice(&data);
@@ -441,9 +492,14 @@ fn test_verify_par2_range_fast_catches_corrupted_slice_with_valid_yenc_crc_and_r
     assert_eq!(full_res, vec![(2, false)]);
 
     // Feed all slices (good slices + the 1 corrupted slice) into StreamingPar2Verifier
-    for (sidx, (start, end)) in [(0usize, 1024usize), (1024, 2048), (2048, 3072), (3072, 3500)]
-        .into_iter()
-        .enumerate()
+    for (sidx, (start, end)) in [
+        (0usize, 1024usize),
+        (1024, 2048),
+        (2048, 3072),
+        (3072, 3500),
+    ]
+    .into_iter()
+    .enumerate()
     {
         let seg = &bad_data[start..end];
         let seg_crc = crc32fast::hash(seg);
@@ -533,8 +589,11 @@ fn test_crc32_combine_arbitrary_splits_and_orders() {
                 let (s1, l1, c1) = runs[pos];
                 let (s2, l2, c2) = runs[pos + 1];
                 if s1 + l1 == s2 {
-                    runs[pos] =
-                        (s1, l1 + l2, crate::checksum::crc32_combine(c1, c2, l2 as u64));
+                    runs[pos] = (
+                        s1,
+                        l1 + l2,
+                        crate::checksum::crc32_combine(c1, c2, l2 as u64),
+                    );
                     runs.remove(pos + 1);
                 }
             }
@@ -542,8 +601,11 @@ fn test_crc32_combine_arbitrary_splits_and_orders() {
                 let (s1, l1, c1) = runs[pos - 1];
                 let (s2, l2, c2) = runs[pos];
                 if s1 + l1 == s2 {
-                    runs[pos - 1] =
-                        (s1, l1 + l2, crate::checksum::crc32_combine(c1, c2, l2 as u64));
+                    runs[pos - 1] = (
+                        s1,
+                        l1 + l2,
+                        crate::checksum::crc32_combine(c1, c2, l2 as u64),
+                    );
                     runs.remove(pos);
                 }
             }
@@ -559,7 +621,7 @@ fn test_streaming_crc_fragments_k4_out_of_order_zero_reread() {
     let f1 = dir.path().join("k4_payload.bin");
     let article_size = 4_096usize;
     let slice_size = (article_size * 4) as u64; // 4 articles per slice (16 KiB)
-    // 3 full slices + 1 short final slice (2.5 articles) = 59,392 bytes
+                                                // 3 full slices + 1 short final slice (2.5 articles) = 59,392 bytes
     let total_len = (slice_size as usize) * 3 + article_size * 2 + 2_048;
     let data: Vec<u8> = (0..total_len).map(|i| ((i * 73 + 5) % 256) as u8).collect();
     std::fs::write(&f1, &data).unwrap();
@@ -624,7 +686,9 @@ fn test_streaming_crc_fragments_unaligned_large_slices_out_of_order_zero_reread(
     let article_size = 768_000usize;
     // 3 full slices (3,000,000) + short final slice (412,345) = 3,412,345 bytes
     let total_len = 3_412_345usize;
-    let data: Vec<u8> = (0..total_len).map(|i| ((i * 37 + 19) % 256) as u8).collect();
+    let data: Vec<u8> = (0..total_len)
+        .map(|i| ((i * 37 + 19) % 256) as u8)
+        .collect();
     std::fs::write(&f1, &data).unwrap();
 
     let par2_paths = create_par2_set(
@@ -683,7 +747,9 @@ fn test_streaming_crc_fragments_catches_unaligned_corruption_and_repairs() {
     let slice_size = 1_000_000u64;
     let article_size = 768_000usize;
     let total_len = 3_412_345usize;
-    let orig_data: Vec<u8> = (0..total_len).map(|i| ((i * 53 + 29) % 256) as u8).collect();
+    let orig_data: Vec<u8> = (0..total_len)
+        .map(|i| ((i * 53 + 29) % 256) as u8)
+        .collect();
     std::fs::write(&f1, &orig_data).unwrap();
 
     let par2_paths = create_par2_set(
@@ -884,14 +950,17 @@ fn test_split_planar_neon_kernels_match_reference() {
         let src: Vec<u8> = (0..byte_len)
             .map(|i| ((i * 71 + 19) & 0xFF) as u8)
             .collect();
-        let init0: Vec<u8> = (0..byte_len)
-            .map(|i| ((i * 43 + 7) & 0xFF) as u8)
-            .collect();
+        let init0: Vec<u8> = (0..byte_len).map(|i| ((i * 43 + 7) & 0xFF) as u8).collect();
         let init1: Vec<u8> = (0..byte_len)
             .map(|i| ((i * 29 + 53) & 0xFF) as u8)
             .collect();
 
-        for &(c0, c1) in &[(0u16, 1u16), (1, 0xFFFF), (0x1234, 0xABCD), (0x8001, 0x0002)] {
+        for &(c0, c1) in &[
+            (0u16, 1u16),
+            (1, 0xFFFF),
+            (0x1234, 0xABCD),
+            (0x8001, 0x0002),
+        ] {
             let mut ref0 = init0.clone();
             let mut ref1 = init1.clone();
             if c0 != 0 {
@@ -917,24 +986,21 @@ fn test_split_planar_neon_kernels_match_reference() {
             let t0 = build_nibble_table(c0);
             let t1 = build_nibble_table(c1);
             gf_mul_add_planar_2out(
-                &mut d0_lo,
-                &mut d0_hi,
-                &mut d1_lo,
-                &mut d1_hi,
-                &n0,
-                &n1,
-                &n2,
-                &n3,
-                &t0,
-                &t1,
+                &mut d0_lo, &mut d0_hi, &mut d1_lo, &mut d1_hi, &n0, &n1, &n2, &n3, &t0, &t1,
             );
 
             let mut out0 = vec![0u8; byte_len];
             let mut out1 = vec![0u8; byte_len];
             interleave_slice(&d0_lo, &d0_hi, &mut out0);
             interleave_slice(&d1_lo, &d1_hi, &mut out1);
-            assert_eq!(out0, ref0, "2out lane 0 mismatch for len={byte_len} c0={c0:#x}");
-            assert_eq!(out1, ref1, "2out lane 1 mismatch for len={byte_len} c1={c1:#x}");
+            assert_eq!(
+                out0, ref0,
+                "2out lane 0 mismatch for len={byte_len} c0={c0:#x}"
+            );
+            assert_eq!(
+                out1, ref1,
+                "2out lane 1 mismatch for len={byte_len} c1={c1:#x}"
+            );
 
             // Also verify 1out path directly
             let mut s0_lo = vec![0u8; words];
@@ -947,4 +1013,3 @@ fn test_split_planar_neon_kernels_match_reference() {
         }
     }
 }
-

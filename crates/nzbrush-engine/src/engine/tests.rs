@@ -189,10 +189,8 @@ async fn wait_for_active_flush_waits_for_postproc_workers() {
     // Simulate an active post-processing worker running for 80ms
     let eng_bg = Arc::clone(&engine);
     let pp_task = tokio::spawn(async move {
-        let _g = ActiveWorkerGuard::enter(
-            &eng_bg.active_postproc_workers,
-            &eng_bg.flush_done_notify,
-        );
+        let _g =
+            ActiveWorkerGuard::enter(&eng_bg.active_postproc_workers, &eng_bg.flush_done_notify);
         tokio::time::sleep(Duration::from_millis(80)).await;
     });
     tokio::time::sleep(Duration::from_millis(15)).await;
@@ -238,7 +236,11 @@ async fn pause_global_stops_new_body_commands_immediately_and_resumes_cleanly() 
                 (start + 1) as u64,
                 end as u64,
                 full_data.len() as u64,
-                if p + 1 == num_parts { Some(file_crc) } else { None },
+                if p + 1 == num_parts {
+                    Some(file_crc)
+                } else {
+                    None
+                },
             )),
         );
         bodies.insert(format!("<{mid}>"), yenc);
@@ -521,7 +523,10 @@ async fn multifile_job_streams_concurrently_across_connections_in_one_stream() {
     let out_dir = PathBuf::from(&hist.path);
     for i in 0..num_files {
         let p = out_dir.join(format!("small_{i:02}.bin"));
-        assert_eq!(std::fs::read(&p).unwrap(), vec![(i as u8).wrapping_add(1); 1024]);
+        assert_eq!(
+            std::fs::read(&p).unwrap(),
+            vec![(i as u8).wrapping_add(1); 1024]
+        );
     }
     assert!(
         conns_accepted.load(Ordering::SeqCst) >= 2,
@@ -759,7 +764,11 @@ async fn in_process_pause_resume_zero_reread_and_tamper_fallback() {
         "tampered partial file must fall back to reconcile_from_disk"
     );
     assert_eq!(
-        req_counts.lock().get("<zrseg0@engine.test>").copied().unwrap_or(0),
+        req_counts
+            .lock()
+            .get("<zrseg0@engine.test>")
+            .copied()
+            .unwrap_or(0),
         2,
         "corrupted segment 0 must be re-fetched after reconciliation"
     );
@@ -809,7 +818,10 @@ async fn bandwidth_max_enforced_on_startup_restart_and_download() {
 
     // 3. Updating bandwidth_max when no percentage override is active immediately updates limiter
     restarted.set_bandwidth_max(10 * 1024 * 1024);
-    assert_eq!(restarted.diagnostics().bandwidth_limit_bps, 10 * 1024 * 1024);
+    assert_eq!(
+        restarted.diagnostics().bandwidth_limit_bps,
+        10 * 1024 * 1024
+    );
 
     // 4. Actual download throttling at bandwidth_max_bps = 64 KiB/s across 112 KiB payload
     // Initial 1s token bucket allows 64 KiB burst; remaining ~48 KiB+ takes >= ~0.65s.
@@ -1440,7 +1452,10 @@ async fn enqueue_add_url_async_valid_nzb_replaces_placeholder_under_same_nzo_id(
     let segs = engine.store.get_file_segments(&nzo_id, 0).unwrap();
     assert_eq!(segs.len(), 2);
     assert!(
-        tmp.path().join("backup").join(format!("{nzo_id}.nzb")).is_file(),
+        tmp.path()
+            .join("backup")
+            .join(format!("{nzo_id}.nzb"))
+            .is_file(),
         "NZB backup file must be written under the placeholder's nzo_id"
     );
 
@@ -1582,7 +1597,10 @@ async fn test_recover_pending_fetches_resumes_and_cleans_legacy_placeholders() {
         }
         if !legacy_failed {
             let hist = eng2.store.list_history(false, true, None, None).unwrap();
-            if hist.iter().any(|h| h.nzo_id == nzo_legacy && h.status == "Failed") {
+            if hist
+                .iter()
+                .any(|h| h.nzo_id == nzo_legacy && h.status == "Failed")
+            {
                 legacy_failed = true;
             }
         }
@@ -1593,17 +1611,26 @@ async fn test_recover_pending_fetches_resumes_and_cleans_legacy_placeholders() {
     }
 
     let job = recovered_job.expect("Fetching placeholder with stored URL must resume on restart");
-    assert!(seen_secret.load(Ordering::SeqCst), "indexer must receive unredacted raw URL");
+    assert!(
+        seen_secret.load(Ordering::SeqCst),
+        "indexer must receive unredacted raw URL"
+    );
     assert_eq!(job.name, "CustomRestartJob");
     assert_eq!(job.priority, Priority::High);
     assert_eq!(job.status, JobStatus::Paused);
     assert!(job.paused);
     assert!(!job.source.origin.contains("RestartSecret99"));
     assert!(
-        eng2.store.list_fetching_jobs_with_urls().unwrap().is_empty(),
+        eng2.store
+            .list_fetching_jobs_with_urls()
+            .unwrap()
+            .is_empty(),
         "no Fetching jobs or pending_fetches may remain after recovery"
     );
-    assert!(legacy_failed, "legacy Fetching job without raw URL must transition to Failed history");
+    assert!(
+        legacy_failed,
+        "legacy Fetching job without raw URL must transition to Failed history"
+    );
 
     eng2.request_shutdown();
     srv.abort();
@@ -1638,7 +1665,9 @@ async fn queue_timer_cancellation_and_expiry_preserve_automatic_holds() {
 
     // An earlier retry deadline can expire while credentials still require attention.
     engine.provider_auth_paused.store(true, Ordering::SeqCst);
-    engine.pause_global(Some("Authentication failed".into())).await;
+    engine
+        .pause_global(Some("Authentication failed".into()))
+        .await;
     engine.pp_provider_paused_jobs.lock().insert("pp".into());
     *engine.provider_limit_backoff_until.lock() = Some(Timestamp::now());
     engine.check_timed_pause_expiry();

@@ -22,9 +22,7 @@ use nzbrush_core::archive::{
     detect_archive_format, resolve_password_candidates, ArchiveFormat, ExtractOptions,
     ExtractOutcome, ExtractReport,
 };
-use nzbrush_core::config::{
-    Config, EncryptedArchivePolicy, PostProcessLevel, UnwantedExtAction,
-};
+use nzbrush_core::config::{Config, EncryptedArchivePolicy, PostProcessLevel, UnwantedExtAction};
 use nzbrush_core::error::{NzbError, Result};
 use nzbrush_core::nzb::extract_braced_password;
 use nzbrush_core::par2::{
@@ -230,7 +228,9 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                         Ok::<_, NzbError>((set, vrep))
                     })
                     .await
-                    .map_err(|je| NzbError::Par2(format!("PAR2 Phase 2 worker panicked: {je}")))??;
+                    .map_err(|je| {
+                        NzbError::Par2(format!("PAR2 Phase 2 worker panicked: {je}"))
+                    })??;
                     set = s2;
                     vrep = v2;
                 }
@@ -284,11 +284,8 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                             let work_dir_r = job.work_dir.clone();
                             let (refreshed_set, refreshed_vrep) =
                                 tokio::task::spawn_blocking(move || {
-                                    let _ = refresh_recovery_slices(
-                                        &mut set,
-                                        &mut vrep,
-                                        &work_dir_r,
-                                    )?;
+                                    let _ =
+                                        refresh_recovery_slices(&mut set, &mut vrep, &work_dir_r)?;
                                     Ok::<_, NzbError>((set, vrep))
                                 })
                                 .await
@@ -321,8 +318,7 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                             if rrep.did_repair() {
                                 had_rar_repair = true;
                                 for act in &rrep.actions {
-                                    verify_actions
-                                        .push(sanitize_error_paths_for_config(act, cfg));
+                                    verify_actions.push(sanitize_error_paths_for_config(act, cfg));
                                 }
                                 let mut exclude_extra: HashSet<PathBuf> = HashSet::new();
                                 for (other_sid, paths) in &owned_by_set {
@@ -333,15 +329,16 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                                 let work_dir_v2 = job.work_dir.clone();
                                 let cancel_v2 = Arc::clone(&cancel);
                                 let (re_set, re_vrep) = tokio::task::spawn_blocking(move || {
-                                    let rv = verify_par2_set_with_exclusions_and_threads_cancellable(
-                                        &set,
-                                        &work_dir_v2,
-                                        None,
-                                        full_md5,
-                                        &exclude_extra,
-                                        par2_verify_threads,
-                                        Some(&cancel_v2),
-                                    )?;
+                                    let rv =
+                                        verify_par2_set_with_exclusions_and_threads_cancellable(
+                                            &set,
+                                            &work_dir_v2,
+                                            None,
+                                            full_md5,
+                                            &exclude_extra,
+                                            par2_verify_threads,
+                                            Some(&cancel_v2),
+                                        )?;
                                     Ok::<_, NzbError>((set, rv))
                                 })
                                 .await
@@ -393,7 +390,11 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                             let _ = store.record_warning("WARNING", &warn_msg);
                             partial_broken_reasons.push(msg);
                             partial_broken_pp_status |= 1;
-                            collect_damaged_par2_paths(&job.work_dir, &vrep, &mut broken_output_files);
+                            collect_damaged_par2_paths(
+                                &job.work_dir,
+                                &vrep,
+                                &mut broken_output_files,
+                            );
                             par2_verify_reports.push(vrep);
                             all_sets_ok = false;
                             continue;
@@ -498,8 +499,10 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                         });
                     }
                     Err(e) => {
-                        let reason =
-                            sanitize_error_paths_for_config(&format!("SFV verification failed: {e}"), cfg);
+                        let reason = sanitize_error_paths_for_config(
+                            &format!("SFV verification failed: {e}"),
+                            cfg,
+                        );
                         verify_actions.push(reason.clone());
                         stages.push(StageLogEntry {
                             name: "Verify".into(),
@@ -546,8 +549,12 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
             let _ = store.update_job(job);
         }
         let mut unpack_actions = Vec::new();
-        let name_pw = extract_braced_password(&job.name)
-            .or_else(|| job.source.original_filename.as_deref().and_then(extract_braced_password));
+        let name_pw = extract_braced_password(&job.name).or_else(|| {
+            job.source
+                .original_filename
+                .as_deref()
+                .and_then(extract_braced_password)
+        });
         let passwords = resolve_password_candidates(
             job.password.as_deref(),
             name_pw.as_deref(),
@@ -562,7 +569,12 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
             if let Some(du_rep) = direct_unpack_report {
                 used_direct_unpack = true;
                 extracted_any = true;
-                record_extract_password_meta(&du_rep, &passwords, job.password.as_deref(), &mut script_ctx);
+                record_extract_password_meta(
+                    &du_rep,
+                    &passwords,
+                    job.password.as_deref(),
+                    &mut script_ctx,
+                );
                 for src in &du_rep.source_volumes {
                     archive_source_files.insert(src.clone());
                 }
@@ -688,15 +700,16 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                             job.status = JobStatus::Repairing;
                             let _ = store.update_job(job);
                         }
-                        let rrep =
-                            match run_rar_recovery_in_dir(&job.work_dir, rar_cands, &cancel).await {
-                                Ok(r) => r,
-                                Err(NzbError::Cancelled) => {
-                                    let _ = std::fs::remove_dir_all(&unpack_staging);
-                                    return Err(NzbError::Cancelled);
-                                }
-                                Err(e) => return Err(e),
-                            };
+                        let rrep = match run_rar_recovery_in_dir(&job.work_dir, rar_cands, &cancel)
+                            .await
+                        {
+                            Ok(r) => r,
+                            Err(NzbError::Cancelled) => {
+                                let _ = std::fs::remove_dir_all(&unpack_staging);
+                                return Err(NzbError::Cancelled);
+                            }
+                            Err(e) => return Err(e),
+                        };
                         if job.status != JobStatus::Unpacking {
                             job.status = JobStatus::Unpacking;
                             let _ = store.update_job(job);
@@ -1030,15 +1043,15 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                             .cloned()
                             .collect();
                         let rar_cands = collect_rar_candidates(&dir_files);
-                        let rrep =
-                            match run_rar_recovery_in_dir(&parent, rar_cands, &cancel).await {
-                                Ok(r) => r,
-                                Err(NzbError::Cancelled) => {
-                                    let _ = std::fs::remove_dir_all(&unpack_staging);
-                                    return Err(NzbError::Cancelled);
-                                }
-                                Err(e) => return Err(e),
-                            };
+                        let rrep = match run_rar_recovery_in_dir(&parent, rar_cands, &cancel).await
+                        {
+                            Ok(r) => r,
+                            Err(NzbError::Cancelled) => {
+                                let _ = std::fs::remove_dir_all(&unpack_staging);
+                                return Err(NzbError::Cancelled);
+                            }
+                            Err(e) => return Err(e),
+                        };
                         if rrep.did_repair() {
                             if let ExtractOutcome::PartialCorrupt { ref report, .. } = outcome {
                                 for f in &report.extracted_files {
@@ -1248,11 +1261,11 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
     // Detect DVD/Blu-ray disc trees (`BDMV`, `VIDEO_TS`, `CERTIFICATE`, etc.) and pick at most
     // one job-level deobfuscation target so disc trees and multi-file obfuscated packs stay intact
     // while single-payload releases (even inside subdirectories) are cleanly renamed.
-    let skip_deobfuscate = (extracted_any
-        && unpack_staging.exists()
-        && contains_disc_structure(&unpack_staging))
-        || contains_disc_structure(&job.work_dir);
-    let deobf_target = select_deobfuscation_target(&job.name, &candidate_files, skip_deobfuscate, cfg);
+    let skip_deobfuscate =
+        (extracted_any && unpack_staging.exists() && contains_disc_structure(&unpack_staging))
+            || contains_disc_structure(&job.work_dir);
+    let deobf_target =
+        select_deobfuscation_target(&job.name, &candidate_files, skip_deobfuscate, cfg);
 
     // Apply Sorting, Deobfuscation & Magic-byte extension recovery
     let mut staged_files = Vec::new();
@@ -1305,7 +1318,10 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
             .iter()
             .filter_map(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
             .collect();
-        let msg = format!("Unwanted extension detected in final files: {}", names.join(", "));
+        let msg = format!(
+            "Unwanted extension detected in final files: {}",
+            names.join(", ")
+        );
         match cfg.unwanted_extensions_mode {
             UnwantedExtAction::Pause => {
                 let _ = std::fs::remove_dir_all(&publish_staging);
@@ -1368,7 +1384,9 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
     std::fs::create_dir_all(&target_base)?;
 
     let force_cross = faults.force_cross_device_copy.load(Ordering::SeqCst);
-    let fail_after_publish = faults.fail_after_publish_before_commit.load(Ordering::SeqCst);
+    let fail_after_publish = faults
+        .fail_after_publish_before_commit
+        .load(Ordering::SeqCst);
     let has_script = {
         let s = job.script.trim();
         !s.is_empty() && !s.eq_ignore_ascii_case("none") && !s.eq_ignore_ascii_case("default")
@@ -1564,7 +1582,10 @@ async fn maybe_run_pp_script(
     faults: &FaultInjector,
 ) -> Option<ScriptLogRecord> {
     let sname = job.script.trim();
-    if sname.is_empty() || sname.eq_ignore_ascii_case("none") || sname.eq_ignore_ascii_case("default") {
+    if sname.is_empty()
+        || sname.eq_ignore_ascii_case("none")
+        || sname.eq_ignore_ascii_case("default")
+    {
         return None;
     }
     faults.script_invocations.fetch_add(1, Ordering::SeqCst);

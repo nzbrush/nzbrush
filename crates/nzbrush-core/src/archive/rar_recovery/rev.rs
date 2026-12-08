@@ -1,7 +1,9 @@
-use super::galois::*;
-use super::records::{inspect_rar4_archive, repair_rar4_recovery_record, repair_rar5_recovery_record};
-use crate::error::{NzbError, Result};
 use super::super::rar::{RAR4_SIGNATURE, RAR5_SIGNATURE};
+use super::galois::*;
+use super::records::{
+    inspect_rar4_archive, repair_rar4_recovery_record, repair_rar5_recovery_record,
+};
+use crate::error::{NzbError, Result};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -149,7 +151,10 @@ fn parse_legacy_rar4_rev_stem(base_without_rev_ext: &str) -> Option<(&str, usize
     Some((stem, data_count, rec_count, rev_idx))
 }
 
-pub(super) fn parse_rar4_rev_volume(path: &Path, cancel: Option<&AtomicBool>) -> Result<ParsedRevVolume> {
+pub(super) fn parse_rar4_rev_volume(
+    path: &Path,
+    cancel: Option<&AtomicBool>,
+) -> Result<ParsedRevVolume> {
     check_cancel(cancel)?;
     let mut file = File::open(path)?;
     let file_len = file.metadata()?.len();
@@ -161,7 +166,11 @@ pub(super) fn parse_rar4_rev_volume(path: &Path, cancel: Option<&AtomicBool>) ->
     // `[data_count - 1, rec_count - 1, rev_idx, crc32(bytes[0..file_len - 4]) LE]`.
     if file_len >= RAR4_REV_FOOTER_LEN as u64 {
         let mut footer = [0u8; RAR4_REV_FOOTER_LEN];
-        read_exact_at(&mut file, file_len - RAR4_REV_FOOTER_LEN as u64, &mut footer)?;
+        read_exact_at(
+            &mut file,
+            file_len - RAR4_REV_FOOTER_LEN as u64,
+            &mut footer,
+        )?;
         let data_count = (footer[0] as usize) + 1;
         let rec_count = (footer[1] as usize) + 1;
         let rev_idx = footer[2] as usize;
@@ -195,8 +204,7 @@ pub(super) fn parse_rar4_rev_volume(path: &Path, cancel: Option<&AtomicBool>) ->
     // Attempt 2: Legacy RAR 3.0 `.rev` naming `<stem>_<data_count>_<rec_count>_<rev_1based>.rev`.
     if is_rar_rev_file(path) {
         if let Some(stem_full) = path.file_stem().and_then(|s| s.to_str()) {
-            if let Some((_, data_count, rec_count, rev_idx)) =
-                parse_legacy_rar4_rev_stem(stem_full)
+            if let Some((_, data_count, rec_count, rev_idx)) = parse_legacy_rar4_rev_stem(stem_full)
             {
                 return Ok(ParsedRevVolume {
                     path: path.to_path_buf(),
@@ -220,7 +228,10 @@ pub(super) fn parse_rar4_rev_volume(path: &Path, cancel: Option<&AtomicBool>) ->
     ))
 }
 
-pub(super) fn parse_rar5_rev_volume(path: &Path, cancel: Option<&AtomicBool>) -> Result<ParsedRevVolume> {
+pub(super) fn parse_rar5_rev_volume(
+    path: &Path,
+    cancel: Option<&AtomicBool>,
+) -> Result<ParsedRevVolume> {
     check_cancel(cancel)?;
     let mut file = File::open(path)?;
     let file_len = file.metadata()?.len();
@@ -464,9 +475,7 @@ fn classify_rar_volume(path: &Path) -> Option<(String, VolumeNamingScheme, usize
     if ext.len() == 3 {
         let bytes = ext.as_bytes();
         let letter = bytes[0].to_ascii_lowercase();
-        if (b'r'..=b'z').contains(&letter)
-            && bytes[1].is_ascii_digit()
-            && bytes[2].is_ascii_digit()
+        if (b'r'..=b'z').contains(&letter) && bytes[1].is_ascii_digit() && bytes[2].is_ascii_digit()
         {
             let num: usize = ext[1..].parse().ok()?;
             let idx = 1 + ((letter - b'r') as usize) * 100 + num;
@@ -502,7 +511,11 @@ fn classify_rev_file(path: &Path) -> Option<(String, String, Option<usize>)> {
         if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) {
             let stem = &base[..d2];
             if !stem.is_empty() {
-                return Some((stem.to_ascii_lowercase(), stem.to_string(), Some(tail.len())));
+                return Some((
+                    stem.to_ascii_lowercase(),
+                    stem.to_string(),
+                    Some(tail.len()),
+                ));
             }
         }
     }
@@ -538,7 +551,10 @@ fn create_rev_volumes_impl(
         RevFormat::Rar4Gf256 => 255usize,
         RevFormat::Rar5Gf65536 => 65535usize,
     };
-    if data_count.checked_add(rev_count).is_none_or(|t| t > max_total) {
+    if data_count
+        .checked_add(rev_count)
+        .is_none_or(|t| t > max_total)
+    {
         return Err(NzbError::Archive(format!(
             "Total volumes {} exceeds field limit {max_total}",
             data_count.saturating_add(rev_count)
@@ -609,9 +625,12 @@ fn create_rev_volumes_impl(
         RevFormat::Rar5Gf65536 => None,
     };
     let rows_gf65536 = match format {
-        RevFormat::Rar5Gf65536 => {
-            Some(build_cauchy_rows_gf65536(data_count, rev_count, &rec_indices, None)?)
-        }
+        RevFormat::Rar5Gf65536 => Some(build_cauchy_rows_gf65536(
+            data_count,
+            rev_count,
+            &rec_indices,
+            None,
+        )?),
         RevFormat::Rar4Gf256 => None,
     };
 
@@ -711,9 +730,7 @@ fn create_rev_volumes_impl(
             let header_size = u32::try_from(header_size_u64)
                 .ok()
                 .filter(|&sz| sz <= RAR5_REV_MAX_HEADER_SIZE)
-                .ok_or_else(|| {
-                    NzbError::Archive("RAR5 .rev header exceeds 1 MiB limit".into())
-                })?;
+                .ok_or_else(|| NzbError::Archive("RAR5 .rev header exceeds 1 MiB limit".into()))?;
 
             // Assemble final wire-compatible `Rar!\x1aRev` files via atomic temp rename.
             let mut final_tmp_paths = Vec::with_capacity(rev_count);
@@ -952,12 +969,11 @@ pub fn repair_rar_rev_volumes(
                                         len > 0 && len <= vol_size
                                     };
                                     let ok = if size_ok {
-                                        inspect_rar4_archive(&mut f, len, true, cancel)?.is_some_and(
-                                            |st| {
+                                        inspect_rar4_archive(&mut f, len, true, cancel)?
+                                            .is_some_and(|st| {
                                                 st.endarc
                                                     .is_some_and(|(_, next_pos)| next_pos == len)
-                                            },
-                                        )
+                                            })
                                     } else {
                                         false
                                     };
@@ -1149,11 +1165,23 @@ pub fn repair_rar_rev_volumes(
             match format {
                 RevFormat::Rar4Gf256 => {
                     let inv = inv_256.as_ref().unwrap();
-                    rows_mul_acc(&mut out_bufs, stripe_len, &srcs, &|j, i| inv[j][i], gf256_mul_acc);
+                    rows_mul_acc(
+                        &mut out_bufs,
+                        stripe_len,
+                        &srcs,
+                        &|j, i| inv[j][i],
+                        gf256_mul_acc,
+                    );
                 }
                 RevFormat::Rar5Gf65536 => {
                     let inv = inv_65536.as_ref().unwrap();
-                    rows_mul_acc(&mut out_bufs, stripe_len, &srcs, &|j, i| inv[j][i], gf65536_mul_acc);
+                    rows_mul_acc(
+                        &mut out_bufs,
+                        stripe_len,
+                        &srcs,
+                        &|j, i| inv[j][i],
+                        gf65536_mul_acc,
+                    );
                 }
             }
             for (j, &bad_d) in bad_indices.iter().enumerate() {
@@ -1164,9 +1192,8 @@ pub fn repair_rar_rev_volumes(
                     }
                     RevFormat::Rar5Gf65536 => {
                         if stripe_off < orig_sizes[bad_d] {
-                            let write_len = (orig_sizes[bad_d] - stripe_off)
-                                .min(stripe_len as u64)
-                                as usize;
+                            let write_len =
+                                (orig_sizes[bad_d] - stripe_off).min(stripe_len as u64) as usize;
                             tmp_files[j].write_all(&out_buf[..write_len])?;
                             hashers[j].update(&out_buf[..write_len]);
                         }
@@ -1204,8 +1231,7 @@ pub fn repair_rar_rev_volumes(
                     }
                 }
                 RevFormat::Rar4Gf256 => {
-                    let Some(st) =
-                        inspect_rar4_archive(&mut tmp_files[j], vol_size, true, cancel)?
+                    let Some(st) = inspect_rar4_archive(&mut tmp_files[j], vol_size, true, cancel)?
                     else {
                         all_verified = false;
                         report.actions.push(format!(
@@ -1274,9 +1300,9 @@ pub fn repair_rar_rev_volumes(
             };
             if existed_before {
                 report.repaired_volumes.push(target.clone());
-                report
-                    .actions
-                    .push(format!("Repaired damaged volume {fname} via {fmt_label} .rev"));
+                report.actions.push(format!(
+                    "Repaired damaged volume {fname} via {fmt_label} .rev"
+                ));
             } else {
                 report.reconstructed_volumes.push(target.clone());
                 report.actions.push(format!(
@@ -1385,4 +1411,3 @@ pub fn attempt_rar_recovery(
 
     Ok(report)
 }
-

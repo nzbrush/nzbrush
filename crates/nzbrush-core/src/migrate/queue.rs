@@ -219,9 +219,7 @@ pub fn import_legacy_queue_json_detailed(
             .map(String::from);
 
         let candidate_dir = find_legacy_job_dir(item, &nzo_id, &name, legacy_download_dir);
-        let parsed_doc = candidate_dir
-            .as_deref()
-            .and_then(locate_legacy_nzb_in_dir);
+        let parsed_doc = candidate_dir.as_deref().and_then(locate_legacy_nzb_in_dir);
 
         let Some(nzb) = parsed_doc.filter(|d| !d.files.is_empty()) else {
             warnings.push(format!(
@@ -231,9 +229,7 @@ pub fn import_legacy_queue_json_detailed(
             continue;
         };
 
-        let legacy_progress = candidate_dir
-            .as_deref()
-            .and_then(load_legacy_job_progress);
+        let legacy_progress = candidate_dir.as_deref().and_then(load_legacy_job_progress);
 
         let status_str = status_opt
             .or_else(|| legacy_progress.as_ref().and_then(|p| p.status.as_deref()))
@@ -310,13 +306,8 @@ pub fn import_legacy_queue_json_detailed(
         store.insert_job(&job, &nzb)?;
 
         if let Some(ref progress) = legacy_progress {
-            let inherited_bytes = reconcile_migrated_job_progress(
-                store,
-                &job.nzo_id,
-                &work_dir,
-                &nzb,
-                progress,
-            )?;
+            let inherited_bytes =
+                reconcile_migrated_job_progress(store, &job.nzo_id, &work_dir, &nzb, progress)?;
             if inherited_bytes > 0 {
                 job.bytes_downloaded = inherited_bytes.min(job.bytes_total);
                 store.update_job(&job)?;
@@ -485,7 +476,6 @@ fn normalize_mid(mid: &str) -> &str {
 // Self-contained pure-Rust Python Pickle (protocols 2–5) value reader
 // ---------------------------------------------------------------------------
 
-
 #[derive(Debug, Default)]
 struct LegacyArticleProgress {
     message_id: String,
@@ -519,7 +509,11 @@ struct LegacyJobProgress {
 fn find_legacy_admin_file(job_dir: &Path, suffix: &str) -> Option<PathBuf> {
     let admin_dir = std::fs::read_dir(job_dir).ok()?.flatten().find_map(|e| {
         let p = e.path();
-        if p.is_dir() && e.file_name().to_string_lossy().eq_ignore_ascii_case("__admin__") {
+        if p.is_dir()
+            && e.file_name()
+                .to_string_lossy()
+                .eq_ignore_ascii_case("__admin__")
+        {
             Some(p)
         } else {
             None
@@ -569,7 +563,11 @@ fn extract_article_progress(arena: &PickleArena, id: NodeId) -> Option<LegacyArt
     let data_size = arena
         .field(id, "data_size")
         .and_then(|v| arena.as_u64(v))
-        .or_else(|| arena.field(id, "decoded_size").and_then(|v| arena.as_u64(v)));
+        .or_else(|| {
+            arena
+                .field(id, "decoded_size")
+                .and_then(|v| arena.as_u64(v))
+        });
     let crc32 = arena.field(id, "crc32").and_then(|v| arena.as_u32(v));
 
     Some(LegacyArticleProgress {
@@ -897,7 +895,11 @@ fn reconcile_migrated_job_progress(
         let first_seg_unstarted = nzb_file
             .segments
             .first()
-            .map(|s| progress.first_articles.contains(normalize_mid(&s.message_id)))
+            .map(|s| {
+                progress
+                    .first_articles
+                    .contains(normalize_mid(&s.message_id))
+            })
             .unwrap_or(false);
         if first_seg_unstarted || disk_len == 0 || lfile.decodetable.is_empty() {
             continue;

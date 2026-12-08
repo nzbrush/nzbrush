@@ -17,7 +17,6 @@ use std::path::{Path, PathBuf};
 
 /// Job lifecycle status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-
 #[serde(rename_all = "PascalCase")]
 pub enum JobStatus {
     Fetching,
@@ -73,7 +72,11 @@ impl JobStatus {
     pub fn is_postproc(self) -> bool {
         matches!(
             self,
-            Self::Verifying | Self::Repairing | Self::Unpacking | Self::RunningScript | Self::Moving
+            Self::Verifying
+                | Self::Repairing
+                | Self::Unpacking
+                | Self::RunningScript
+                | Self::Moving
         )
     }
 }

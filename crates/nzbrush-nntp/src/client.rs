@@ -76,14 +76,9 @@ pub struct NntpConnection {
 impl NntpConnection {
     pub async fn connect(server: &ServerConfig, proxy: &ProxyConfig) -> NntpResult<Self> {
         let timeout = Duration::from_secs(server.timeout_secs.max(1));
-        let tcp = connect_tcp_with_proxy(
-            &server.host,
-            server.port,
-            server.ip_version,
-            proxy,
-            timeout,
-        )
-        .await?;
+        let tcp =
+            connect_tcp_with_proxy(&server.host, server.port, server.ip_version, proxy, timeout)
+                .await?;
         let _ = tcp.set_nodelay(true);
 
         let transport = if server.ssl {
@@ -118,7 +113,8 @@ impl NntpConnection {
 
         // Authenticate if username is configured
         if !server.username.is_empty() {
-            conn.authenticate(&server.username, &server.password).await?;
+            conn.authenticate(&server.username, &server.password)
+                .await?;
         }
 
         Ok(conn)
@@ -253,7 +249,10 @@ impl NntpConnection {
         &mut self,
         expected_bytes: usize,
     ) -> (
-        NntpResult<(usize, nzbrush_core::error::Result<nzbrush_core::yenc::YencFrame>)>,
+        NntpResult<(
+            usize,
+            nzbrush_core::error::Result<nzbrush_core::yenc::YencFrame>,
+        )>,
         u64,
         bool,
     ) {
@@ -384,7 +383,10 @@ impl NntpConnection {
     async fn read_yenc_body_timeout_with_hint(
         &mut self,
         expected_bytes: usize,
-    ) -> NntpResult<(usize, nzbrush_core::error::Result<nzbrush_core::yenc::YencFrame>)> {
+    ) -> NntpResult<(
+        usize,
+        nzbrush_core::error::Result<nzbrush_core::yenc::YencFrame>,
+    )> {
         tokio::time::timeout(
             self.timeout,
             self.reader
@@ -482,7 +484,9 @@ fn build_tls_config(server: &ServerConfig) -> NntpResult<ClientConfig> {
         return Ok(cfg);
     }
 
-    let cfg = builder.with_root_certificates(root_store).with_no_client_auth();
+    let cfg = builder
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
     Ok(cfg)
 }
 
@@ -501,10 +505,13 @@ impl ServerCertVerifier for MinimalCertVerifier {
         ocsp_response: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        match self
-            .inner
-            .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
-        {
+        match self.inner.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        ) {
             Ok(v) => Ok(v),
             Err(rustls::Error::InvalidCertificate(
                 rustls::CertificateError::NotValidForName

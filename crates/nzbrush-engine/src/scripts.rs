@@ -49,7 +49,10 @@ pub struct ScriptRunResult {
 /// Resolve a script path strictly within `script_dir` (prevents traversal outside script_dir).
 pub fn resolve_script_path(cfg: &Config, script_name: &str) -> Result<PathBuf> {
     let trimmed = script_name.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("default") {
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("default")
+    {
         return Err(NzbError::Config("No script specified".into()));
     }
     let dir = cfg
@@ -86,17 +89,15 @@ pub fn redact_secrets(text: &str, secrets: &[&str]) -> String {
 
 fn format_api_url(cfg: &Config) -> String {
     let raw_host = cfg.host.trim();
-    let host = if raw_host.is_empty()
-        || raw_host == "0.0.0.0"
-        || raw_host == "::"
-        || raw_host == "[::]"
-    {
-        "127.0.0.1".to_string()
-    } else if raw_host.contains(':') && !(raw_host.starts_with('[') && raw_host.ends_with(']')) {
-        format!("[{raw_host}]")
-    } else {
-        raw_host.to_string()
-    };
+    let host =
+        if raw_host.is_empty() || raw_host == "0.0.0.0" || raw_host == "::" || raw_host == "[::]" {
+            "127.0.0.1".to_string()
+        } else if raw_host.contains(':') && !(raw_host.starts_with('[') && raw_host.ends_with(']'))
+        {
+            format!("[{raw_host}]")
+        } else {
+            raw_host.to_string()
+        };
     format!("http://{host}:{}/api", cfg.port)
 }
 
@@ -201,8 +202,13 @@ pub async fn run_pre_queue_script(
         ],
     );
 
-    let (exit_code, raw_stdout, raw_stderr, timed_out) =
-        exec_script(&path, cfg.script_dir.as_deref(), &env_vars, cfg.script_timeout_secs).await?;
+    let (exit_code, raw_stdout, raw_stderr, timed_out) = exec_script(
+        &path,
+        cfg.script_dir.as_deref(),
+        &env_vars,
+        cfg.script_timeout_secs,
+    )
+    .await?;
 
     let combined = format_output(&raw_stdout, &raw_stderr, timed_out);
     let redacted = redact_secrets(&combined, secrets_to_redact);
@@ -386,8 +392,13 @@ pub async fn run_post_proc_script(
         ],
     );
 
-    let (exit_code, stdout, stderr, timed_out) =
-        exec_script(&path, Some(complete_dir), &env_vars, cfg.script_timeout_secs).await?;
+    let (exit_code, stdout, stderr, timed_out) = exec_script(
+        &path,
+        Some(complete_dir),
+        &env_vars,
+        cfg.script_timeout_secs,
+    )
+    .await?;
     let finished_at = Timestamp::now().as_second();
     let combined = format_output(&stdout, &stderr, timed_out);
     let redacted = redact_secrets(&combined, secrets_to_redact);
@@ -452,8 +463,13 @@ pub async fn run_notification_script(
         ],
     );
 
-    let (exit_code, stdout, stderr, timed_out) =
-        exec_script(&path, cfg.script_dir.as_deref(), &env_vars, cfg.script_timeout_secs).await?;
+    let (exit_code, stdout, stderr, timed_out) = exec_script(
+        &path,
+        cfg.script_dir.as_deref(),
+        &env_vars,
+        cfg.script_timeout_secs,
+    )
+    .await?;
     let finished_at = Timestamp::now().as_second();
     let combined = format_output(&stdout, &stderr, timed_out);
     let redacted = redact_secrets(&combined, secrets_to_redact);
@@ -497,8 +513,13 @@ pub async fn run_end_of_queue_script(
         ],
     );
 
-    let (exit_code, stdout, stderr, timed_out) =
-        exec_script(&path, cfg.script_dir.as_deref(), &env_vars, cfg.script_timeout_secs).await?;
+    let (exit_code, stdout, stderr, timed_out) = exec_script(
+        &path,
+        cfg.script_dir.as_deref(),
+        &env_vars,
+        cfg.script_timeout_secs,
+    )
+    .await?;
     let finished_at = Timestamp::now().as_second();
     let combined = format_output(&stdout, &stderr, timed_out);
 
@@ -556,7 +577,12 @@ async fn exec_script(
             Ok((code, stdout, stderr, false))
         }
         Ok(Err(e)) => Err(NzbError::Io(e)),
-        Err(_) => Ok((-1, String::new(), format!("Script timed out after {timeout_secs}s"), true)),
+        Err(_) => Ok((
+            -1,
+            String::new(),
+            format!("Script timed out after {timeout_secs}s"),
+            true,
+        )),
     }
 }
 
@@ -718,7 +744,10 @@ mod tests {
                 "URL=https://indexer.local/dl/42.nzb",
             ] {
                 let needle = format!("{prefix}{key}");
-                assert!(pp_env.contains(&needle), "Missing {needle} in post-proc env");
+                assert!(
+                    pp_env.contains(&needle),
+                    "Missing {needle} in post-proc env"
+                );
             }
         }
 
@@ -758,7 +787,10 @@ mod tests {
     #[test]
     fn script_age_and_ipv6_api_url_formatting() {
         let now = 2_000_000_000i64;
-        assert_eq!(format_script_age(Some(now - 1114 * 86_400 - 120), now), "1114d");
+        assert_eq!(
+            format_script_age(Some(now - 1114 * 86_400 - 120), now),
+            "1114d"
+        );
         assert_eq!(format_script_age(Some(now - 5 * 3_600 - 45), now), "5h");
         assert_eq!(format_script_age(Some(now - 12 * 60 - 10), now), "12m");
         assert_eq!(format_script_age(None, now), "0m");
@@ -879,9 +911,18 @@ mod tests {
 
         let pp_env = std::fs::read_to_string(&pp_dump).unwrap();
         for prefix in ["NZBRUSH_", "ALT_"] {
-            assert!(pp_env.contains(&format!("{prefix}AGE=12m\n")), "env:\n{pp_env}");
-            assert!(pp_env.contains(&format!("{prefix}AVG_BPS=2000000\n")), "env:\n{pp_env}");
-            assert!(pp_env.contains(&format!("{prefix}DUPLICATE=\n")), "env:\n{pp_env}");
+            assert!(
+                pp_env.contains(&format!("{prefix}AGE=12m\n")),
+                "env:\n{pp_env}"
+            );
+            assert!(
+                pp_env.contains(&format!("{prefix}AVG_BPS=2000000\n")),
+                "env:\n{pp_env}"
+            );
+            assert!(
+                pp_env.contains(&format!("{prefix}DUPLICATE=\n")),
+                "env:\n{pp_env}"
+            );
             assert!(
                 pp_env.contains(&format!("{prefix}RAR_COMMAND=/usr/local/bin/unrar\n")),
                 "env:\n{pp_env}"

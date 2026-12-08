@@ -125,9 +125,7 @@ fn strip_known_root_paths(msg: &str, roots: &[String]) -> String {
                 };
                 let end = find_hard_path_end(tail, quote);
                 let matched = &tail[..end];
-                let trimmed_len = matched
-                    .trim_end_matches(|c: char| c.is_whitespace())
-                    .len();
+                let trimmed_len = matched.trim_end_matches(|c: char| c.is_whitespace()).len();
                 let candidate = &matched[..trimmed_len];
                 out.push_str(before);
                 out.push_str(path_replacement(candidate));
@@ -155,7 +153,9 @@ fn strip_heuristic_paths(msg: &str) -> String {
         // Preserve URLs such as `http://host/path` or `https://host/path` verbatim
         if prev_char == Some(':') && tail.starts_with("//") {
             let end = tail
-                .find(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | ')' | ']' | ',' | ';'))
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, '\'' | '"' | ')' | ']' | ',' | ';')
+                })
                 .unwrap_or(tail.len());
             out.push_str(before);
             out.push_str(&tail[..end]);
@@ -724,4 +724,3 @@ pub(super) fn stage_file_hardlink_or_copy(src: &Path, dest: &Path) -> std::io::R
         }
     }
 }
-

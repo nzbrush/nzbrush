@@ -67,9 +67,11 @@ impl ProviderPool {
                 summary.cancelled_items = items;
                 return summary;
             }
-            if let Some(af) =
-                self.auth_failure_from_disabled_providers(options.post_date, &options.excluded_servers, None)
-            {
+            if let Some(af) = self.auth_failure_from_disabled_providers(
+                options.post_date,
+                &options.excluded_servers,
+                None,
+            ) {
                 summary.auth_failure = Some(af.clone());
                 let err = NntpError::AuthFailed(af.reason);
                 for item in items {
@@ -189,7 +191,11 @@ impl ProviderPool {
             let mut conns_per_provider: Vec<usize> = Vec::with_capacity(num_providers);
             let mut spawned_total = 0usize;
             for provider in &prio_group {
-                let mut conns = provider.config_snapshot().connections.max(1).min(work_count);
+                let mut conns = provider
+                    .config_snapshot()
+                    .connections
+                    .max(1)
+                    .min(work_count);
                 if options.max_connections > 0 {
                     let budget = options.max_connections.saturating_sub(spawned_total);
                     conns = conns.min(budget);
@@ -326,10 +332,7 @@ impl ProviderPool {
             return summary;
         }
 
-        if let Some(af) = remaining
-            .iter()
-            .find_map(|p| p.primary_auth_hit.clone())
-        {
+        if let Some(af) = remaining.iter().find_map(|p| p.primary_auth_hit.clone()) {
             summary.auth_failure = Some(af);
         }
 
@@ -835,8 +838,7 @@ impl ProviderPool {
                     st.queue.push_front(item);
                 }
                 if let Some(mut h) = head {
-                    h.attempts_by_provider[p_idx] =
-                        h.attempts_by_provider[p_idx].saturating_sub(1);
+                    h.attempts_by_provider[p_idx] = h.attempts_by_provider[p_idx].saturating_sub(1);
                     st.queue.push_front(h);
                 }
                 work_notify.notify_waiters();
@@ -987,7 +989,13 @@ impl ProviderPool {
                     h.done_providers[p_idx] = true;
                     h.last_error = Some((srv_name.to_string(), err.clone()));
                     st.route_after_provider_done(h);
-                    self.record_provider_error(provider, &err, is_optional, g_idx, &mut st.quota_alerts);
+                    self.record_provider_error(
+                        provider,
+                        &err,
+                        is_optional,
+                        g_idx,
+                        &mut st.quota_alerts,
+                    );
                     if is_required {
                         st.required_failure = Some(RequiredServerFailure {
                             server_name: srv_name.to_string(),
@@ -1066,10 +1074,7 @@ impl ProviderPool {
         for item in collateral {
             st.route_after_provider_done(apply_err(item));
         }
-        st.sweep_orphaned_items_with_limit(
-            None,
-            if g_idx == 0 { auth_hit.as_ref() } else { None },
-        );
+        st.sweep_orphaned_items_with_limit(None, if g_idx == 0 { auth_hit.as_ref() } else { None });
         work_notify.notify_waiters();
         true
     }
@@ -1224,4 +1229,3 @@ async fn pop_or_wait_work(
         }
     }
 }
-

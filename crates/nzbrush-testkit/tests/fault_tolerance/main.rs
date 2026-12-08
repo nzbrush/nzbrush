@@ -33,7 +33,11 @@ impl Par2VolumeFetcher for NoopFetcher {
     }
 }
 
-pub(crate) fn make_test_env(base: &Path, name: &str, keep_broken: bool) -> (Config, Arc<StateStore>, JobRecord) {
+pub(crate) fn make_test_env(
+    base: &Path,
+    name: &str,
+    keep_broken: bool,
+) -> (Config, Arc<StateStore>, JobRecord) {
     let mut cfg = Config::with_base_dir(base);
     cfg.keep_broken_archives = keep_broken;
     cfg.recursive_unpack = true;
@@ -148,7 +152,9 @@ async fn test_par2_obfuscated_rename_and_byte_shifted_repair_end_to_end() {
                     par2_repair[0].disk_read_bytes, 0,
                     "pure obfuscated rename must use zero-copy fs::rename"
                 );
-                assert!(par2_repair[0].repaired_files.contains(&"release.zip".to_string()));
+                assert!(par2_repair[0]
+                    .repaired_files
+                    .contains(&"release.zip".to_string()));
                 assert_eq!(final_files.len(), 1);
                 assert_eq!(
                     std::fs::read(final_dir.join("extracted_movie.bin")).unwrap(),
@@ -163,7 +169,8 @@ async fn test_par2_obfuscated_rename_and_byte_shifted_repair_end_to_end() {
 
     // (b) Byte-inserted shifted file repaired via rolling CRC32 sliding window + RS
     {
-        let (cfg, store, mut job) = make_test_env(&tmp.path().join("case_b"), "shifted_file", false);
+        let (cfg, store, mut job) =
+            make_test_env(&tmp.path().join("case_b"), "shifted_file", false);
         let orig: Vec<u8> = (0..16384u32)
             .map(|i| ((i.wrapping_mul(37).wrapping_add(19)) % 251) as u8)
             .collect();
@@ -224,10 +231,7 @@ async fn test_par2_obfuscated_rename_and_byte_shifted_repair_end_to_end() {
     }
 
     // (c) Real `par2create` CLI interop (when installed on host)
-    if let Ok(status) = std::process::Command::new("par2create")
-        .arg("-V")
-        .output()
-    {
+    if let Ok(status) = std::process::Command::new("par2create").arg("-V").output() {
         if status.status.success() {
             let (cfg, store, mut job) =
                 make_test_env(&tmp.path().join("case_c"), "par2cli_interop", false);
@@ -566,8 +570,14 @@ async fn test_rar_recovery_record_and_rev_volume_repair_end_to_end() {
             u16::from_le_bytes([v1_bytes[v1_bytes.len() - 15], v1_bytes[v1_bytes.len() - 14]]);
         let v3_eflags =
             u16::from_le_bytes([v3_bytes[v3_bytes.len() - 15], v3_bytes[v3_bytes.len() - 14]]);
-        assert_eq!(v1_eflags, 0x0007, "non-final RAR4 volume must set NEXT_VOLUME|DATACRC|REVSPACE");
-        assert_eq!(v3_eflags, 0x0006, "final RAR4 volume must set DATACRC|REVSPACE without NEXT_VOLUME");
+        assert_eq!(
+            v1_eflags, 0x0007,
+            "non-final RAR4 volume must set NEXT_VOLUME|DATACRC|REVSPACE"
+        );
+        assert_eq!(
+            v3_eflags, 0x0006,
+            "final RAR4 volume must set DATACRC|REVSPACE without NEXT_VOLUME"
+        );
 
         // Corrupt payload bytes inside the FINAL volume (keeping headers valid!)
         let mut dmg_last = v3_bytes;
@@ -619,7 +629,8 @@ async fn test_nested_archive_inner_par2_repair_and_recursive_unpack_end_to_end()
 
     // (a) Outer ZIP contains a damaged inner RAR4 + inner PAR2 set -> nested PAR2 repairs inner RAR4 -> recursive unpack extracts final payload!
     {
-        let (cfg, store, mut job) = make_test_env(&tmp.path().join("nested_ok"), "nested_ok", false);
+        let (cfg, store, mut job) =
+            make_test_env(&tmp.path().join("nested_ok"), "nested_ok", false);
         let inner_stage_dir = tmp.path().join("inner_build");
         std::fs::create_dir_all(&inner_stage_dir).unwrap();
 
@@ -1325,11 +1336,7 @@ async fn test_multiset_on_demand_recovery_fetch_end_to_end() {
             .unwrap();
         engine.run_until_idle().await.unwrap();
 
-        let h = engine
-            
-            .get_history_item(&add.nzo_ids[0])
-            .unwrap()
-            .unwrap();
+        let h = engine.get_history_item(&add.nzo_ids[0]).unwrap().unwrap();
         assert_eq!(
             h.status, "Completed",
             "all 4 damaged PAR2 sets must repair via targeted on-demand fetch! fail_msg={}",
@@ -1398,11 +1405,7 @@ async fn test_multiset_on_demand_recovery_fetch_end_to_end() {
             .unwrap();
         engine.run_until_idle().await.unwrap();
 
-        let h = engine
-            
-            .get_history_item(&add.nzo_ids[0])
-            .unwrap()
-            .unwrap();
+        let h = engine.get_history_item(&add.nzo_ids[0]).unwrap().unwrap();
         assert_eq!(
             h.status, "Failed",
             "partial broken output must NOT report clean Completed in history"
@@ -1424,4 +1427,3 @@ async fn test_multiset_on_demand_recovery_fetch_end_to_end() {
         srv.shutdown();
     }
 }
-

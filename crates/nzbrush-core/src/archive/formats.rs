@@ -11,7 +11,6 @@ use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
-
 pub(super) fn extract_tar<R: Read>(
     reader: R,
     source: &Path,
@@ -498,10 +497,8 @@ pub(super) fn extract_7z(
                     }
                 };
                 let was_renamed = target != desired_target;
-                let mut out = CancellableWriter::new(
-                    BufWriter::with_capacity(64 * 1024, out_file),
-                    cancel,
-                );
+                let mut out =
+                    CancellableWriter::new(BufWriter::with_capacity(64 * 1024, out_file), cancel);
                 match copy_cancellable_tracked(reader, &mut out, &mut copy_buf, cancel) {
                     Ok(_) => {}
                     Err(CopySideError::Cancelled) => {
@@ -679,4 +676,3 @@ pub(super) fn extract_7z(
 // Unified Pure-Rust RAR4 & RAR5 Multi-Volume Extraction and Direct Unpack
 // (Stored + Compressed + Real AES-128/256 CBC Encryption)
 // ============================================================================
-

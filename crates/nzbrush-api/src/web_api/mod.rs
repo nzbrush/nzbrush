@@ -29,7 +29,6 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
-
 const SESSION_TTL_SECS: i64 = 7 * 24 * 3600;
 const LOGIN_MAX_FAILURES: u32 = 5;
 const LOGIN_WINDOW_SECS: i64 = 300;
@@ -287,7 +286,10 @@ fn handle_list_sessions(state: &ApiState, headers: &HeaderMap) -> (StatusCode, V
             })
         })
         .collect();
-    (StatusCode::OK, json!({ "status": true, "sessions": sessions }))
+    (
+        StatusCode::OK,
+        json!({ "status": true, "sessions": sessions }),
+    )
 }
 
 fn handle_revoke_session(
@@ -306,19 +308,14 @@ fn handle_revoke_session(
             g.clear();
             n
         };
-        return (
-            StatusCode::OK,
-            json!({ "status": true, "revoked": count }),
-        );
+        return (StatusCode::OK, json!({ "status": true, "revoked": count }));
     }
     let mut guard = state.sessions.lock();
     let key_to_remove = guard
         .iter()
         .find(|(_, s)| s.revoke_id == target)
         .map(|(k, _)| k.clone());
-    let removed = key_to_remove
-        .and_then(|k| guard.remove(&k))
-        .is_some();
+    let removed = key_to_remove.and_then(|k| guard.remove(&k)).is_some();
     (StatusCode::OK, json!({ "status": removed }))
 }
 
@@ -359,7 +356,10 @@ async fn handle_test_server(
             json!({ "status": false, "error": "Missing server host" }),
         );
     }
-    if let Some(p) = params.get("port").and_then(|s| s.trim().parse::<u16>().ok()) {
+    if let Some(p) = params
+        .get("port")
+        .and_then(|s| s.trim().parse::<u16>().ok())
+    {
         candidate.port = p;
     }
     if let Some(ssl) = parse_bool_opt(params.get("ssl")) {
@@ -469,10 +469,7 @@ fn handle_reset_server_stats(
     )
 }
 
-fn handle_set_proxy(
-    engine: &NzbEngine,
-    params: &HashMap<String, String>,
-) -> (StatusCode, Value) {
+fn handle_set_proxy(engine: &NzbEngine, params: &HashMap<String, String>) -> (StatusCode, Value) {
     let mut next_proxy = engine.config_snapshot().proxy;
     let update_url_field = |slot: &mut Option<String>,
                             key: &str,
@@ -579,7 +576,10 @@ fn handle_proxy_explain(
         .and_then(|s| s.trim().parse::<u16>().ok())
         .unwrap_or(563);
     let explained = engine.explain_proxy_routes(target_url, nntp_host, nntp_port);
-    (StatusCode::OK, json!({ "status": true, "proxy": explained }))
+    (
+        StatusCode::OK,
+        json!({ "status": true, "proxy": explained }),
+    )
 }
 
 async fn handle_proxy_test(
@@ -696,7 +696,9 @@ fn handle_reset_special(
     let mut ok = true;
     engine.update_config(|cfg| match key.as_str() {
         "articles_per_request" => cfg.articles_per_request = def.articles_per_request,
-        "article_cache_limit_bytes" => cfg.article_cache_limit_bytes = def.article_cache_limit_bytes,
+        "article_cache_limit_bytes" => {
+            cfg.article_cache_limit_bytes = def.article_cache_limit_bytes
+        }
         "max_inflight_articles" => cfg.max_inflight_articles = def.max_inflight_articles,
         "max_open_file_handles" => cfg.max_open_file_handles = def.max_open_file_handles,
         "par2_streaming_verify" => cfg.par2_streaming_verify = def.par2_streaming_verify,
@@ -727,10 +729,7 @@ fn handle_reset_special(
 }
 
 /// Browse directories strictly within the server's configured allowed root directories.
-fn handle_browse_dir(
-    engine: &NzbEngine,
-    params: &HashMap<String, String>,
-) -> (StatusCode, Value) {
+fn handle_browse_dir(engine: &NzbEngine, params: &HashMap<String, String>) -> (StatusCode, Value) {
     let cfg = engine.config_snapshot();
     let allowed_roots = cfg.effective_root_dirs();
     let canon_roots: Vec<PathBuf> = allowed_roots
@@ -936,7 +935,11 @@ fn handle_backup_config(
             }
         })
         .unwrap_or_else(|| cfg.admin_dir.join("nzbrush_config_backup.toml"));
-    let dest = match resolve_path_within_roots(&raw_dest, std::slice::from_ref(&cfg.admin_dir), false) {
+    let dest = match resolve_path_within_roots(
+        &raw_dest,
+        std::slice::from_ref(&cfg.admin_dir),
+        false,
+    ) {
         Ok(p) => p,
         Err(e) => {
             return (
@@ -1012,7 +1015,8 @@ fn validate_backup_destination(
     }
 
     if resolved_dest.exists() {
-        let canon_admin = std::fs::canonicalize(&cfg.admin_dir).unwrap_or_else(|_| cfg.admin_dir.clone());
+        let canon_admin =
+            std::fs::canonicalize(&cfg.admin_dir).unwrap_or_else(|_| cfg.admin_dir.clone());
         if !resolved_dest.starts_with(&canon_admin) {
             return Err(
                 "Refusing to overwrite an existing file outside admin_dir; choose a new backup filename"
@@ -1044,7 +1048,8 @@ fn handle_restore_config(
             }
         })
         .unwrap_or_else(|| cfg.admin_dir.join("nzbrush_config_backup.toml"));
-    let src = match resolve_path_within_roots(&raw_src, std::slice::from_ref(&cfg.admin_dir), true) {
+    let src = match resolve_path_within_roots(&raw_src, std::slice::from_ref(&cfg.admin_dir), true)
+    {
         Ok(p) => p,
         Err(e) => {
             return (
@@ -1062,8 +1067,8 @@ fn handle_restore_config(
                 loaded.web_username = cfg.web_username.clone();
                 loaded.web_password = cfg.web_password.clone();
             }
-            let web_creds_changed = loaded.web_username != cfg.web_username
-                || loaded.web_password != cfg.web_password;
+            let web_creds_changed =
+                loaded.web_username != cfg.web_username || loaded.web_password != cfg.web_password;
             let restart_needed = loaded.host != cfg.host
                 || loaded.port != cfg.port
                 || loaded.url_base != cfg.url_base;
@@ -1126,7 +1131,10 @@ fn handle_set_ui_prefs(
         }
     };
     let path = engine.config_snapshot().admin_dir.join("ui_prefs.json");
-    match std::fs::write(&path, serde_json::to_string_pretty(&parsed).unwrap_or_default()) {
+    match std::fs::write(
+        &path,
+        serde_json::to_string_pretty(&parsed).unwrap_or_default(),
+    ) {
         Ok(()) => (
             StatusCode::OK,
             json!({ "status": true, "scope": "global_server", "prefs": parsed }),

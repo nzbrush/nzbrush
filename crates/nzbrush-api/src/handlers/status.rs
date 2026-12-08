@@ -15,7 +15,6 @@ pub(super) fn handle_status(engine: &NzbEngine, full: bool) -> (StatusCode, Valu
     let diag = engine.diagnostics();
     let active_jobs = engine.list_active_jobs().unwrap_or_default();
     let warnings: Vec<_> = engine
-        
         .list_warnings()
         .unwrap_or_default()
         .into_iter()
@@ -40,7 +39,6 @@ pub(super) fn handle_status(engine: &NzbEngine, full: bool) -> (StatusCode, Valu
         0
     };
     let stats_by_name: HashMap<String, _> = engine
-        
         .server_stats()
         .into_iter()
         .map(|s| (s.server_name.clone(), s))
@@ -55,10 +53,8 @@ pub(super) fn handle_status(engine: &NzbEngine, full: bool) -> (StatusCode, Valu
                 .and_then(|st| st.last_error.as_deref())
                 .map(redact_urls_in_text)
                 .unwrap_or_default();
-            let (active_conn, idle_conn, srv_bps) = live_by_name
-                .get(&s.name)
-                .copied()
-                .unwrap_or((0, 0, 0));
+            let (active_conn, idle_conn, srv_bps) =
+                live_by_name.get(&s.name).copied().unwrap_or((0, 0, 0));
             json!({
                 "servername": s.name,
                 "serveractive": s.enabled,
@@ -97,10 +93,7 @@ pub(super) fn handle_status(engine: &NzbEngine, full: bool) -> (StatusCode, Valu
             .iana_name()
             .unwrap_or("Local")),
     );
-    obj.insert(
-        "my_lcldata".into(),
-        json!(cfg.admin_dir.to_string_lossy()),
-    );
+    obj.insert("my_lcldata".into(), json!(cfg.admin_dir.to_string_lossy()));
     obj.insert("my_home".into(), json!(cfg.admin_dir.to_string_lossy()));
     obj.insert("webdir".into(), json!(""));
     obj.insert("url_base".into(), json!(cfg.url_base));
@@ -133,7 +126,10 @@ pub(super) fn handle_status(engine: &NzbEngine, full: bool) -> (StatusCode, Valu
     );
     obj.insert("have_warnings".into(), json!(warnings.len().to_string()));
     obj.insert("finishaction".into(), Value::Null);
-    obj.insert("quota".into(), json!(format_short_bytes(cfg.quota_size_bytes)));
+    obj.insert(
+        "quota".into(),
+        json!(format_short_bytes(cfg.quota_size_bytes)),
+    );
     obj.insert("have_quota".into(), json!(have_quota));
     obj.insert(
         "left_quota".into(),
@@ -151,7 +147,10 @@ pub(super) fn handle_status(engine: &NzbEngine, full: bool) -> (StatusCode, Valu
         "logfile".into(),
         json!(cfg.admin_dir.join("nzbrush.log").to_string_lossy()),
     );
-    obj.insert("log_output_mode".into(), json!("stderr + in-memory ring buffer"));
+    obj.insert(
+        "log_output_mode".into(),
+        json!("stderr + in-memory ring buffer"),
+    );
     obj.insert("weblogfile".into(), Value::Null);
     obj.insert("loglevel".into(), json!(engine.log_level().to_string()));
     obj.insert("folders".into(), json!(folders));
@@ -211,7 +210,10 @@ pub(super) fn handle_status(engine: &NzbEngine, full: bool) -> (StatusCode, Valu
         "kbpersec".into(),
         json!(format!("{:.2}", diag.current_bytes_per_sec / 1024.0)),
     );
-    obj.insert("speed".into(), json!(format_speed(diag.current_bytes_per_sec)));
+    obj.insert(
+        "speed".into(),
+        json!(format_speed(diag.current_bytes_per_sec)),
+    );
     obj.insert("expiry_warnings".into(), json!(diag.expiry_warnings));
     if full {
         obj.insert(

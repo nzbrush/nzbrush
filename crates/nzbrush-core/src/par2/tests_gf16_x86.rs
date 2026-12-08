@@ -162,7 +162,9 @@ fn test_x86_gfni_direct_byte_plane_1_2_4out_match_reference() {
     let tbls = coeffs.map(build_nibble_table);
     for &words in &[1usize, 31, 32, 33, 63, 64, 65, 96, 97, 193] {
         let byte_len = words * 2;
-        let src: Vec<u8> = (0..byte_len).map(|i| ((i * 67 + 11) & 0xFF) as u8).collect();
+        let src: Vec<u8> = (0..byte_len)
+            .map(|i| ((i * 67 + 11) & 0xFF) as u8)
+            .collect();
         let inits: [Vec<u8>; 4] = std::array::from_fn(|k| {
             (0..byte_len)
                 .map(|i| ((i * (29 + k * 6) + k * 17 + 3) & 0xFF) as u8)
@@ -187,7 +189,10 @@ fn test_x86_gfni_direct_byte_plane_1_2_4out_match_reference() {
                 gf_mul_add_bytes_1out(&mut d_lo, &mut d_hi, &s_lo, &s_hi, &tbls[0]);
                 let mut out = vec![0u8; byte_len];
                 interleave_slice(&d_lo, &d_hi, &mut out);
-                assert_eq!(out, expected[0], "1out mismatch words={words} caps={caps:?}");
+                assert_eq!(
+                    out, expected[0],
+                    "1out mismatch words={words} caps={caps:?}"
+                );
 
                 // 2-out
                 let mut lo2 = [vec![0u8; words], vec![0u8; words]];
@@ -201,7 +206,10 @@ fn test_x86_gfni_direct_byte_plane_1_2_4out_match_reference() {
                 for k in 0..2 {
                     let mut o = vec![0u8; byte_len];
                     interleave_slice(&lo2[k], &hi2[k], &mut o);
-                    assert_eq!(o, expected[k], "2out[{k}] mismatch words={words} caps={caps:?}");
+                    assert_eq!(
+                        o, expected[k],
+                        "2out[{k}] mismatch words={words} caps={caps:?}"
+                    );
                 }
 
                 // 4-out
@@ -221,7 +229,10 @@ fn test_x86_gfni_direct_byte_plane_1_2_4out_match_reference() {
                 for k in 0..4 {
                     let mut o = vec![0u8; byte_len];
                     interleave_slice(&lo4[k], &hi4[k], &mut o);
-                    assert_eq!(o, expected[k], "4out[{k}] mismatch words={words} caps={caps:?}");
+                    assert_eq!(
+                        o, expected[k],
+                        "4out[{k}] mismatch words={words} caps={caps:?}"
+                    );
                 }
             });
         }
@@ -237,7 +248,9 @@ fn test_x86_gfni_byte_plane_mismatched_slice_lengths_use_minimum() {
     // Cover AVX2-only (33, 40), AVX-512 main (64), AVX-512 + AVX2 tail (96), and + scalar tail (97).
     for &min_len in &[33usize, 40, 64, 96, 97] {
         let full = min_len + 37;
-        let src: Vec<u8> = (0..full * 2).map(|i| ((i * 53 + 17) & 0xFF) as u8).collect();
+        let src: Vec<u8> = (0..full * 2)
+            .map(|i| ((i * 53 + 17) & 0xFF) as u8)
+            .collect();
         let mut s_lo_full = vec![0u8; full];
         let mut s_hi_full = vec![0u8; full];
         deinterleave_slice(&src, &mut s_lo_full, &mut s_hi_full);
@@ -253,10 +266,19 @@ fn test_x86_gfni_byte_plane_mismatched_slice_lengths_use_minimum() {
                 // 1-out: `src_hi` is shortest (`min_len`)
                 let mut d0_lo = vec![sentinel; full];
                 let mut d0_hi = vec![sentinel; min_len + 13];
-                gf_mul_add_bytes_1out(&mut d0_lo, &mut d0_hi, &s_lo_full, &s_hi_full[..min_len], &tbls[0]);
+                gf_mul_add_bytes_1out(
+                    &mut d0_lo,
+                    &mut d0_hi,
+                    &s_lo_full,
+                    &s_hi_full[..min_len],
+                    &tbls[0],
+                );
                 let mut out0 = vec![0u8; min_len * 2];
                 interleave_slice(&d0_lo[..min_len], &d0_hi[..min_len], &mut out0);
-                assert_eq!(out0, expected[0], "1out prefix min_len={min_len} caps={caps:?}");
+                assert_eq!(
+                    out0, expected[0],
+                    "1out prefix min_len={min_len} caps={caps:?}"
+                );
                 assert!(d0_lo[min_len..].iter().all(|&b| b == sentinel));
                 assert!(d0_hi[min_len..].iter().all(|&b| b == sentinel));
 
@@ -265,11 +287,19 @@ fn test_x86_gfni_byte_plane_mismatched_slice_lengths_use_minimum() {
                 let mut hi2 = [vec![sentinel; full], vec![sentinel; full]];
                 let [l0, l1] = &mut lo2;
                 let [h0, h1] = &mut hi2;
-                gf_mul_add_bytes_2out([l0, h0, l1, h1], &s_lo_full, &s_hi_full, [&tbls[0], &tbls[1]]);
+                gf_mul_add_bytes_2out(
+                    [l0, h0, l1, h1],
+                    &s_lo_full,
+                    &s_hi_full,
+                    [&tbls[0], &tbls[1]],
+                );
                 for k in 0..2 {
                     let mut out = vec![0u8; min_len * 2];
                     interleave_slice(&lo2[k][..min_len], &hi2[k][..min_len], &mut out);
-                    assert_eq!(out, expected[k], "2out[{k}] prefix min_len={min_len} caps={caps:?}");
+                    assert_eq!(
+                        out, expected[k],
+                        "2out[{k}] prefix min_len={min_len} caps={caps:?}"
+                    );
                     assert!(lo2[k][min_len..].iter().all(|&b| b == sentinel));
                     assert!(hi2[k][min_len..].iter().all(|&b| b == sentinel));
                 }
@@ -289,7 +319,10 @@ fn test_x86_gfni_byte_plane_mismatched_slice_lengths_use_minimum() {
                 for k in 0..4 {
                     let mut out = vec![0u8; min_len * 2];
                     interleave_slice(&lo4[k][..min_len], &hi4[k][..min_len], &mut out);
-                    assert_eq!(out, expected[k], "4out[{k}] prefix min_len={min_len} caps={caps:?}");
+                    assert_eq!(
+                        out, expected[k],
+                        "4out[{k}] prefix min_len={min_len} caps={caps:?}"
+                    );
                     assert!(lo4[k][min_len..].iter().all(|&b| b == sentinel));
                     assert!(hi4[k][min_len..].iter().all(|&b| b == sentinel));
                 }
