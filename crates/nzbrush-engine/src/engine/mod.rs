@@ -83,7 +83,11 @@ pub struct AddJobOptions {
     pub password: Option<String>,
     pub rss_rule_cat: Option<String>,
     pub rss_feed_cat: Option<String>,
+    #[serde(default)]
+    pub rss_entry_cat: Option<String>,
     pub watch_subdir_cat: Option<String>,
+    #[serde(default)]
+    pub indexer_header_cats: Vec<String>,
     pub failure_url: Option<String>,
     pub indexer_header_pw: Option<String>,
     pub source_kind: String,

@@ -102,8 +102,8 @@ impl NzbEngine {
         if opts.name.is_none() {
             opts.name = fetched.dnzb_name.clone();
         }
-        if opts.category.is_none() && fetched.dnzb_category.is_some() {
-            opts.category = fetched.dnzb_category.clone();
+        if opts.indexer_header_cats.is_empty() {
+            opts.indexer_header_cats = fetched.category_header_candidates();
         }
         if opts.failure_url.is_none() {
             opts.failure_url = fetched.dnzb_failure_url.clone();
@@ -141,11 +141,13 @@ impl NzbEngine {
                 explicit_api_cat: opts.category.as_deref(),
                 rss_rule_cat: opts.rss_rule_cat.as_deref(),
                 rss_feed_cat: opts.rss_feed_cat.as_deref(),
+                rss_entry_cat: opts.rss_entry_cat.as_deref(),
                 watch_subdir_cat: opts.watch_subdir_cat.as_deref(),
                 filename: opts
                     .original_filename
                     .as_deref()
                     .or(url_filename.as_deref()),
+                indexer_header_cats: &opts.indexer_header_cats,
                 nzb: None,
             },
             opts.pp,
@@ -304,8 +306,8 @@ impl NzbEngine {
                     if bg_opts.name.is_none() {
                         bg_opts.name = fetched.dnzb_name.clone();
                     }
-                    if bg_opts.category.is_none() && fetched.dnzb_category.is_some() {
-                        bg_opts.category = fetched.dnzb_category.clone();
+                    if bg_opts.indexer_header_cats.is_empty() {
+                        bg_opts.indexer_header_cats = fetched.category_header_candidates();
                     }
                     if bg_opts.failure_url.is_none() {
                         bg_opts.failure_url = fetched.dnzb_failure_url.clone();
@@ -534,8 +536,10 @@ impl NzbEngine {
                 explicit_api_cat: opts.category.as_deref(),
                 rss_rule_cat: opts.rss_rule_cat.as_deref(),
                 rss_feed_cat: opts.rss_feed_cat.as_deref(),
+                rss_entry_cat: opts.rss_entry_cat.as_deref(),
                 watch_subdir_cat: opts.watch_subdir_cat.as_deref(),
                 filename: Some(entry_name),
+                indexer_header_cats: &opts.indexer_header_cats,
                 nzb: Some(&nzb),
             },
             opts.pp,
@@ -1022,6 +1026,8 @@ impl NzbEngine {
                     name: Some(entry.title.clone()),
                     rss_rule_cat: eval.category.clone(),
                     rss_feed_cat: feed.category.clone(),
+                    rss_entry_cat: (!entry.category.trim().is_empty())
+                        .then(|| entry.category.clone()),
                     pp: eval.pp.or(feed.pp),
                     script: eval.script.clone().or_else(|| feed.script.clone()),
                     priority: eval.priority.or(feed.priority),
@@ -1087,6 +1093,7 @@ impl NzbEngine {
                 name: Some(item.title.clone()),
                 rss_rule_cat: eval.category.clone(),
                 rss_feed_cat: feed.category.clone(),
+                rss_entry_cat: (!item.category.trim().is_empty()).then(|| item.category.clone()),
                 pp: eval.pp.or(feed.pp),
                 script: eval.script.clone().or_else(|| feed.script.clone()),
                 priority: eval.priority.or(feed.priority),

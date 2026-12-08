@@ -1754,3 +1754,256 @@ fn direct_unpack_progress_formats_known_and_unknown_set_sizes() {
     assert_eq!(single_rar_set_volume_count(two.into_iter()), None);
     assert_eq!(single_rar_set_volume_count(["x.mkv"].into_iter()), None);
 }
+
+#[tokio::test]
+async fn category_auto_matching_for_upload_and_url_headers_matches_sabnzbd() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let make_nzb = |meta_cats: &[&str], mid_suffix: &str| {
+        let mut head = String::new();
+        for c in meta_cats {
+            let escaped = c
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;");
+            head.push_str(&format!("    <meta type=\"category\">{escaped}</meta>\n"));
+        }
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n\
+               <head>\n{head}  </head>\n\
+               <file poster=\"t@cat.test\" date=\"1700000000\" subject='Rel \"a.bin\" yEnc (1/1)'>\n\
+                 <groups><group>alt.binaries.test</group></groups>\n\
+                 <segments><segment bytes=\"512\" number=\"1\">m-{mid_suffix}@cat.test</segment></segments>\n\
+               </file>\n\
+             </nzb>"
+        )
+    };
+
+    let nzb_movie_hier = make_nzb(&["MOVIE > HD"], "hier");
+    let nzb_multi_cat = make_nzb(&["Unmapped > Misc", "MOVIE > HD"], "multi");
+    let nzb_unmapped = make_nzb(&["Unmapped > Misc"], "unmapped");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let body_unmapped = nzb_unmapped.clone().into_bytes();
+    let body_movie = nzb_movie_hier.clone().into_bytes();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let body_unmapped = body_unmapped.clone();
+            let body_movie = body_movie.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let (extra_hdr, body) = match path {
+                    "/dnzb-movie" => ("X-DNZB-Category: MOVIE > HD\r\n", body_unmapped),
+                    "/catid-movie" => ("Category_ID: MOVIEHD\r\n", body_unmapped),
+                    "/unmapped-hdr-falls-through" => {
+                        ("X-DNZB-Category: Other > Unknown\r\n", body_movie)
+                    }
+                    "/unmapped-hdr-to-default" => {
+                        ("X-DNZB-Category: Other > Unknown\r\n", body_unmapped)
+                    }
+                    _ => ("", body_unmapped),
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\n\
+                     Content-Type: application/x-nzb\r\n\
+                     Content-Disposition: attachment; filename=\"item.nzb\"\r\n\
+                     {extra_hdr}\
+                     Content-Length: {}\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+                let _ = sock.flush().await;
+            });
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+    cfg.proxy.no_proxy = vec!["127.0.0.1".into()];
+    cfg.categories = vec![
+        CategoryConfig::default(),
+        CategoryConfig {
+            name: "movies".into(),
+            order: 0,
+            dir: "movies".into(),
+            groups: vec![],
+            ..Default::default()
+        },
+        CategoryConfig {
+            name: "movie".into(),
+            order: 1,
+            dir: "MOVIE".into(),
+            groups: vec![], // No explicit aliases — relies on SABnzbd prefix matching!
+            ..Default::default()
+        },
+        CategoryConfig {
+            name: "tv".into(),
+            order: 2,
+            dir: "tv".into(),
+            groups: vec![],
+            ..Default::default()
+        },
+    ];
+    let engine = NzbEngine::new(cfg).unwrap();
+
+    // 1. Direct upload with `<meta type="category">MOVIE > HD</meta>` and empty `movie.groups`
+    let up1 = engine
+        .add_nzb_bytes(
+            "upload_hier.nzb",
+            nzb_movie_hier.as_bytes(),
+            AddJobOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        engine.get_job(&up1.nzo_ids[0]).unwrap().unwrap().category,
+        "movie"
+    );
+
+    // 2. Direct upload with multiple `<meta type="category">` tags takes first matching tag
+    let up2 = engine
+        .add_nzb_bytes(
+            "upload_multi.nzb",
+            nzb_multi_cat.as_bytes(),
+            AddJobOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        engine.get_job(&up2.nzo_ids[0]).unwrap().unwrap().category,
+        "movie"
+    );
+
+    // 3. Direct upload with `cat=*` still auto-categorizes from `<meta type="category">`
+    let up3 = engine
+        .add_nzb_bytes(
+            "upload_star.nzb",
+            nzb_movie_hier.as_bytes(),
+            AddJobOptions {
+                category: Some("*".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        engine.get_job(&up3.nzo_ids[0]).unwrap().unwrap().category,
+        "movie"
+    );
+
+    // 4. URL fetch with `X-DNZB-Category: MOVIE > HD` and caller passing `cat=*`
+    let url1 = engine
+        .add_nzb_url(
+            &format!("http://127.0.0.1:{port}/dnzb-movie"),
+            AddJobOptions {
+                name: Some("UrlDnzbMovie".into()),
+                category: Some("*".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        engine.get_job(&url1.nzo_ids[0]).unwrap().unwrap().category,
+        "movie"
+    );
+
+    // 5. Async URL fetch with `Category_ID: MOVIEHD` resolves to `movie`
+    let async_id = engine
+        .enqueue_add_url_async(
+            format!("http://127.0.0.1:{port}/catid-movie"),
+            AddJobOptions {
+                name: Some("AsyncCatIdMovie".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let mut async_job = None;
+    for _ in 0..100 {
+        if let Some(j) = engine.store.get_job(&async_id).unwrap() {
+            if j.status == JobStatus::Queued {
+                async_job = Some(j);
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(async_job.unwrap().category, "movie");
+
+    // 6. Unmapped `X-DNZB-Category` falls through to NZB `<meta type="category">` (`movie`),
+    //    and when NZB is also unmapped, resolves to default `*` (never a phantom unknown cat!).
+    let url_ft = engine
+        .add_nzb_url(
+            &format!("http://127.0.0.1:{port}/unmapped-hdr-falls-through"),
+            AddJobOptions {
+                name: Some("UrlFallthrough".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        engine
+            .get_job(&url_ft.nzo_ids[0])
+            .unwrap()
+            .unwrap()
+            .category,
+        "movie"
+    );
+
+    let url_def = engine
+        .add_nzb_url(
+            &format!("http://127.0.0.1:{port}/unmapped-hdr-to-default"),
+            AddJobOptions {
+                name: Some("UrlDefault".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        engine
+            .get_job(&url_def.nzo_ids[0])
+            .unwrap()
+            .unwrap()
+            .category,
+        "*"
+    );
+
+    // 7. RSS feed / rule category beats `X-DNZB-Category` header on URL fetch!
+    let url_rss = engine
+        .add_nzb_url(
+            &format!("http://127.0.0.1:{port}/dnzb-movie"),
+            AddJobOptions {
+                name: Some("UrlRssWins".into()),
+                rss_feed_cat: Some("movies".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        engine
+            .get_job(&url_rss.nzo_ids[0])
+            .unwrap()
+            .unwrap()
+            .category,
+        "movies"
+    );
+
+    srv.abort();
+}

@@ -11,9 +11,28 @@ pub struct FetchedNzb {
     pub filename: Option<String>,
     pub dnzb_name: Option<String>,
     pub dnzb_category: Option<String>,
+    pub category_id: Option<String>,
     pub dnzb_failure_url: Option<String>,
     pub dnzb_password: Option<String>,
     pub attempts: usize,
+}
+
+impl FetchedNzb {
+    /// Ordered non-empty category header candidates (`X-DNZB-Category`, `Category_ID`).
+    pub fn category_header_candidates(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for cand in [self.dnzb_category.as_deref(), self.category_id.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            let trimmed = cand.trim();
+            if !trimmed.is_empty() && !out.iter().any(|s: &String| s.eq_ignore_ascii_case(trimmed))
+            {
+                out.push(trimmed.to_string());
+            }
+        }
+        out
+    }
 }
 
 /// Effective HTTP proxy routing decision for diagnostics and UI transparency.
@@ -393,6 +412,7 @@ async fn fetch_nzb_url_with_limit(
                     let headers = resp.headers().clone();
                     let dnzb_name = header_str(&headers, "x-dnzb-name");
                     let dnzb_category = header_str(&headers, "x-dnzb-category");
+                    let category_id = header_str(&headers, "category_id");
                     let dnzb_failure_url = header_str(&headers, "x-dnzb-failure");
                     let dnzb_password = header_str(&headers, "x-dnzb-password");
                     let filename = extract_content_disposition_filename(&headers).or_else(|| {
@@ -424,6 +444,7 @@ async fn fetch_nzb_url_with_limit(
                         filename,
                         dnzb_name,
                         dnzb_category,
+                        category_id,
                         dnzb_failure_url,
                         dnzb_password,
                         attempts: attempt,
