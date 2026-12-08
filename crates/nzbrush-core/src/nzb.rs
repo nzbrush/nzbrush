@@ -19,8 +19,32 @@ pub struct NzbMeta {
     pub title_conflict: bool,
     pub password: Option<String>,
     pub category: Option<String>,
+    /// All non-empty `<meta type="category">` values in document order.
+    #[serde(default)]
+    pub categories: Vec<String>,
     pub tags: Vec<String>,
     pub extra: HashMap<String, String>,
+}
+
+impl NzbMeta {
+    /// Return all non-empty `<meta type="category">` values in document order,
+    /// supporting callers that populate either `categories` or legacy `category`.
+    pub fn all_categories(&self) -> Vec<&str> {
+        let mut out = Vec::new();
+        for c in &self.categories {
+            let t = c.trim();
+            if !t.is_empty() && !out.contains(&t) {
+                out.push(t);
+            }
+        }
+        if let Some(ref c) = self.category {
+            let t = c.trim();
+            if !t.is_empty() && !out.contains(&t) {
+                out.push(t);
+            }
+        }
+        out
+    }
 }
 
 /// Single NNTP article segment inside an NZB `<file>`.
@@ -209,9 +233,10 @@ impl NzbDocument {
     pub fn to_xml(&self) -> String {
         let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
         out.push_str("<nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n");
+        let meta_categories = self.meta.all_categories();
         if self.meta.title.is_some()
             || self.meta.password.is_some()
-            || self.meta.category.is_some()
+            || !meta_categories.is_empty()
             || !self.meta.tags.is_empty()
             || !self.meta.extra.is_empty()
         {
@@ -228,7 +253,7 @@ impl NzbDocument {
                     xml_escape(p)
                 ));
             }
-            if let Some(ref c) = self.meta.category {
+            for c in meta_categories {
                 out.push_str(&format!(
                     "    <meta type=\"category\">{}</meta>\n",
                     xml_escape(c)
@@ -611,7 +636,14 @@ pub fn parse_nzb(raw: &[u8], allow_incomplete: bool) -> Result<NzbParseReport> {
                                     }
                                 }
                                 "password" => meta.password = Some(val),
-                                "category" => meta.category = Some(val),
+                                "category" => {
+                                    if !val.is_empty() {
+                                        if meta.category.is_none() {
+                                            meta.category = Some(val.clone());
+                                        }
+                                        meta.categories.push(val);
+                                    }
+                                }
                                 "tag" => meta.tags.push(val),
                                 other => {
                                     meta.extra.insert(other.to_string(), val);
@@ -1953,5 +1985,36 @@ mod tests {
         let s_dir = sanitize_dir_name(&dir_long);
         assert!(s_dir.len() <= 220);
         assert!(!s_dir.is_empty());
+    }
+
+    #[test]
+    fn test_multiple_meta_categories_preserve_order_and_roundtrip() {
+        let xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+  <head>
+    <meta type="category">Unmapped &gt; Misc</meta>
+    <meta type="category">   </meta>
+    <meta type="category">MOVIE &gt; HD</meta>
+  </head>
+  <file poster="a@b.com" date="1700000000" subject='test "a.bin" yEnc (1/1)'>
+    <groups><group>alt.binaries.test</group></groups>
+    <segments><segment bytes="100" number="1">m1@test</segment></segments>
+  </file>
+</nzb>"#;
+        let parsed = parse_nzb(xml, false).unwrap();
+        assert_eq!(
+            parsed.document.meta.category.as_deref(),
+            Some("Unmapped > Misc")
+        );
+        assert_eq!(
+            parsed.document.meta.all_categories(),
+            vec!["Unmapped > Misc", "MOVIE > HD"]
+        );
+
+        let rt = parse_nzb(parsed.document.to_xml().as_bytes(), false).unwrap();
+        assert_eq!(
+            rt.document.meta.all_categories(),
+            vec!["Unmapped > Misc", "MOVIE > HD"]
+        );
     }
 }
