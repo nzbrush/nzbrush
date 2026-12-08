@@ -2686,3 +2686,527 @@ async fn sevenz_recursive_nested_multivolume_unpack() {
 
     srv.abort();
 }
+
+#[tokio::test]
+async fn concurrent_retry_while_resume_completes_does_not_requeue_or_delete_history() {
+    use nzbrush_core::archive::create_7z_volumes;
+    use nzbrush_core::config::{EncryptedArchivePolicy, PostProcessLevel};
+    use nzbrush_core::par2::create_par2_set;
+    use nzbrush_core::yenc::encode_yenc;
+    use nzbrush_nntp::protocol::dot_stuff_body;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let src_dir = tmp.path().join("src");
+    let mut seed: u64 = 0x1122_3344_5566_7788;
+    let payload: Vec<u8> = (0..12_288)
+        .map(|_| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as u8
+        })
+        .collect();
+    let real_pw = "ConcurrentRacePass#1";
+    let wrong_pw = "ConcurrentRaceWrong#0";
+    let vols = create_7z_volumes(
+        &[("movie.mkv", &payload)],
+        &src_dir,
+        "race",
+        4096,
+        Some(real_pw),
+        true,
+    )
+    .unwrap();
+    let par2_paths = create_par2_set(&vols, &src_dir, "race", 2048, &[]).unwrap();
+
+    let mut bodies: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut files_xml = String::new();
+    for (idx, p) in par2_paths.iter().chain(vols.iter()).enumerate() {
+        let raw = std::fs::read(p).unwrap();
+        let fname = p.file_name().unwrap().to_str().unwrap();
+        let mid = format!("race_{idx}@concurrent.test");
+        let yenc = encode_yenc(
+            &raw,
+            fname,
+            128,
+            Some((
+                1,
+                1,
+                1,
+                raw.len() as u64,
+                raw.len() as u64,
+                Some(crc32fast::hash(&raw)),
+            )),
+        );
+        bodies.insert(format!("<{mid}>"), yenc);
+        files_xml.push_str(&format!(
+            "  <file poster=\"t@concurrent.test\" date=\"1700000000\" subject=\"race - &quot;{fname}&quot; yEnc (1/1)\">\n\
+             <groups><group>alt.binaries.test</group></groups>\n\
+             <segments><segment bytes=\"{}\" number=\"1\">{mid}</segment></segments>\n\
+             </file>\n",
+            raw.len()
+        ));
+    }
+    let nzb_xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n{files_xml}</nzb>"
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv_bodies = Arc::new(bodies);
+    let srv = tokio::spawn({
+        let srv_bodies = Arc::clone(&srv_bodies);
+        async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let srv_bodies = Arc::clone(&srv_bodies);
+                tokio::spawn(async move {
+                    let (r, mut w) = socket.into_split();
+                    let mut br = BufReader::new(r);
+                    let _ = w.write_all(b"200 ready\r\n").await;
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        let Ok(n) = br.read_line(&mut line).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        let trimmed = line.trim();
+                        let upper = trimmed.to_ascii_uppercase();
+                        if upper == "QUIT" {
+                            let _ = w.write_all(b"205 bye\r\n").await;
+                            break;
+                        } else if upper.starts_with("GROUP ") {
+                            let _ = w.write_all(b"211 1 1 1 alt.binaries.test\r\n").await;
+                        } else if upper.starts_with("BODY ") || upper.starts_with("ARTICLE ") {
+                            let mid = trimmed.split_whitespace().nth(1).unwrap_or("").to_string();
+                            if let Some(raw) = srv_bodies.get(&mid) {
+                                let mut resp = format!("222 0 {mid}\r\n").into_bytes();
+                                resp.extend_from_slice(&dot_stuff_body(raw));
+                                let _ = w.write_all(&resp).await;
+                            } else {
+                                let _ = w.write_all(b"430 no such article\r\n").await;
+                            }
+                            let _ = w.flush().await;
+                        } else {
+                            let _ = w.write_all(b"500 unknown\r\n").await;
+                        }
+                    }
+                });
+            }
+        }
+    });
+
+    let data_dir = tmp.path().join("data");
+    let mut cfg = Config::with_base_dir(&data_dir);
+    cfg.pause_on_pwrar = EncryptedArchivePolicy::Pause;
+    cfg.default_pp = PostProcessLevel::Delete;
+    cfg.servers = vec![ServerConfig {
+        name: "sim".into(),
+        display_name: "sim".into(),
+        host: "127.0.0.1".into(),
+        port,
+        connections: 2,
+        priority: 0,
+        enabled: true,
+        timeout_secs: 10,
+        ..Default::default()
+    }];
+
+    let eng = NzbEngine::new(cfg).unwrap();
+    let add = eng
+        .add_nzb_bytes(
+            "race.nzb",
+            nzb_xml.as_bytes(),
+            AddJobOptions {
+                name: Some("RaceRelease".into()),
+                password: Some(wrong_pw.into()),
+                pp: Some(PostProcessLevel::Delete),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let nzo_id = add.nzo_ids[0].clone();
+    eng.run_until_idle().await.unwrap();
+    assert_eq!(
+        eng.get_job(&nzo_id).unwrap().unwrap().status,
+        JobStatus::Paused
+    );
+
+    // Pause concurrent `retry_job_async` right after its async disk verification completes,
+    // then race `resume_job_async` + full publish to `Completed` before releasing Retry!
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    *eng.retry_pre_apply_hook.lock() = Some(Arc::clone(&barrier));
+    let retry_task = tokio::spawn({
+        let eng = Arc::clone(&eng);
+        let nzo_id = nzo_id.clone();
+        async move {
+            eng.retry_job_async(&nzo_id, None, Some(real_pw.into()))
+                .await
+        }
+    });
+
+    // Wait briefly until Retry has passed disk verification and consumed the test hook.
+    for _ in 0..100 {
+        if eng.retry_pre_apply_hook.lock().is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        eng.retry_pre_apply_hook.lock().is_none(),
+        "retry task must reach pre-apply barrier"
+    );
+
+    // Concurrently supply the valid password, resume, and run to Completed + published!
+    eng.change_job_options(&nzo_id, None, None, None, Some(real_pw.into()))
+        .unwrap();
+    assert!(eng.resume_job_async(&nzo_id).await.unwrap());
+    eng.run_until_idle().await.unwrap();
+
+    let completed = eng.get_job(&nzo_id).unwrap().unwrap();
+    assert_eq!(completed.status, JobStatus::Completed);
+    assert!(completed.published);
+    let final_dir = completed.final_dir.clone().unwrap();
+    assert_eq!(std::fs::read(final_dir.join("movie.mkv")).unwrap(), payload);
+    assert_eq!(eng.list_history(false, false, None, None).unwrap().len(), 1);
+
+    // Release Retry so `apply_retry_in_place` runs against the now-Completed job.
+    barrier.wait().await;
+    let retry_outcome = retry_task.await.unwrap().unwrap();
+    assert!(
+        matches!(retry_outcome, RetryOutcome::Refused(_)),
+        "concurrent Retry after completion must be Refused, got {retry_outcome:?}"
+    );
+
+    // Job MUST remain Completed + published and its History entry MUST remain intact!
+    let after = eng.get_job(&nzo_id).unwrap().unwrap();
+    assert_eq!(after.status, JobStatus::Completed);
+    assert!(after.published);
+    let history = eng.list_history(false, false, None, None).unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].nzo_id, nzo_id);
+    assert_eq!(history[0].status, "Completed");
+    assert_eq!(std::fs::read(final_dir.join("movie.mkv")).unwrap(), payload);
+
+    // Direct store-level retry helpers must also refuse Completed/published jobs atomically.
+    assert!(eng
+        .store
+        .reset_missing_segments_for_retry(&nzo_id, None)
+        .is_err());
+    let parsed = nzbrush_core::nzb::parse_nzb(nzb_xml.as_bytes(), false)
+        .unwrap()
+        .document;
+    assert!(eng.store.merge_retry_nzb(&nzo_id, &parsed).is_err());
+    assert_eq!(
+        eng.get_job(&nzo_id).unwrap().unwrap().status,
+        JobStatus::Completed
+    );
+    assert!(eng.get_job(&nzo_id).unwrap().unwrap().published);
+    assert_eq!(eng.list_history(false, false, None, None).unwrap().len(), 1);
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn legacy_resume_re_fetches_missing_par2_index_and_allows_same_set_substitute() {
+    use nzbrush_core::archive::create_7z_volumes;
+    use nzbrush_core::config::{EncryptedArchivePolicy, PostProcessLevel};
+    use nzbrush_core::par2::create_par2_set;
+    use nzbrush_core::yenc::encode_yenc;
+    use nzbrush_nntp::protocol::dot_stuff_body;
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    enum MissingPar2Case {
+        MissingIndexWithCorruptFile,
+        SubstitutedBySameSetRecoveryVolume,
+    }
+
+    async fn run_case(case: MissingPar2Case) {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let gen_bytes = |seed: u64, len: usize| -> Vec<u8> {
+            let mut s = seed;
+            (0..len)
+                .map(|_| {
+                    s = s
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    (s >> 33) as u8
+                })
+                .collect()
+        };
+
+        let archive_payload = gen_bytes(0xAAAA_0001, 10_000);
+        let file_b_orig = gen_bytes(0xBBBB_0002, 24_576); // > 16 KiB so we can corrupt past 16 KiB too
+        let real_pw = "TwoPar2Pass#2026";
+        let wrong_pw = "TwoPar2Wrong#0000";
+
+        let vols_a = create_7z_volumes(
+            &[("video.mkv", &archive_payload)],
+            &src_dir,
+            "set_a",
+            4096,
+            Some(real_pw),
+            true,
+        )
+        .unwrap();
+        let file_b_path = src_dir.join("companion_b.bin");
+        std::fs::write(&file_b_path, &file_b_orig).unwrap();
+
+        // Two independent PAR2 sets: Set A protects the 7z volumes, Set B protects companion_b.bin.
+        let par2_a = create_par2_set(&vols_a, &src_dir, "set_a", 2048, &[]).unwrap();
+        let par2_b = create_par2_set(
+            std::slice::from_ref(&file_b_path),
+            &src_dir,
+            "set_b",
+            2048,
+            &[(0, 4)],
+        )
+        .unwrap();
+
+        let mut bodies: HashMap<String, Vec<u8>> = HashMap::new();
+        let mut files_xml = String::new();
+        let mut all_paths: Vec<PathBuf> = Vec::new();
+        all_paths.extend(par2_a.iter().cloned());
+        all_paths.extend(par2_b.iter().cloned());
+        all_paths.extend(vols_a.iter().cloned());
+        all_paths.push(file_b_path.clone());
+
+        for (idx, p) in all_paths.iter().enumerate() {
+            let raw = std::fs::read(p).unwrap();
+            let fname = p.file_name().unwrap().to_str().unwrap();
+            let mid = format!("twopar_{idx}@par2miss.test");
+            let yenc = encode_yenc(
+                &raw,
+                fname,
+                128,
+                Some((
+                    1,
+                    1,
+                    1,
+                    raw.len() as u64,
+                    raw.len() as u64,
+                    Some(crc32fast::hash(&raw)),
+                )),
+            );
+            bodies.insert(format!("<{mid}>"), yenc);
+            files_xml.push_str(&format!(
+                "  <file poster=\"t@par2miss.test\" date=\"1700000000\" subject=\"twopar - &quot;{fname}&quot; yEnc (1/1)\">\n\
+                 <groups><group>alt.binaries.test</group></groups>\n\
+                 <segments><segment bytes=\"{}\" number=\"1\">{mid}</segment></segments>\n\
+                 </file>\n",
+                raw.len()
+            ));
+        }
+        let nzb_xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n{files_xml}</nzb>"
+        );
+
+        let body_requests = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv_bodies = Arc::new(bodies);
+        let srv = tokio::spawn({
+            let srv_bodies = Arc::clone(&srv_bodies);
+            let body_requests = Arc::clone(&body_requests);
+            async move {
+                loop {
+                    let Ok((socket, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let srv_bodies = Arc::clone(&srv_bodies);
+                    let body_requests = Arc::clone(&body_requests);
+                    tokio::spawn(async move {
+                        let (r, mut w) = socket.into_split();
+                        let mut br = BufReader::new(r);
+                        let _ = w.write_all(b"200 ready\r\n").await;
+                        let mut line = String::new();
+                        loop {
+                            line.clear();
+                            let Ok(n) = br.read_line(&mut line).await else {
+                                break;
+                            };
+                            if n == 0 {
+                                break;
+                            }
+                            let trimmed = line.trim();
+                            let upper = trimmed.to_ascii_uppercase();
+                            if upper == "QUIT" {
+                                let _ = w.write_all(b"205 bye\r\n").await;
+                                break;
+                            } else if upper.starts_with("GROUP ") {
+                                let _ = w.write_all(b"211 1 1 1 alt.binaries.test\r\n").await;
+                            } else if upper.starts_with("BODY ") || upper.starts_with("ARTICLE ") {
+                                body_requests.fetch_add(1, Ordering::SeqCst);
+                                let mid =
+                                    trimmed.split_whitespace().nth(1).unwrap_or("").to_string();
+                                if let Some(raw) = srv_bodies.get(&mid) {
+                                    let mut resp = format!("222 0 {mid}\r\n").into_bytes();
+                                    resp.extend_from_slice(&dot_stuff_body(raw));
+                                    let _ = w.write_all(&resp).await;
+                                } else {
+                                    let _ = w.write_all(b"430 no such article\r\n").await;
+                                }
+                                let _ = w.flush().await;
+                            } else {
+                                let _ = w.write_all(b"500 unknown\r\n").await;
+                            }
+                        }
+                    });
+                }
+            }
+        });
+
+        let data_dir = tmp.path().join("data");
+        let make_cfg = || {
+            let mut cfg = Config::with_base_dir(&data_dir);
+            cfg.pause_on_pwrar = EncryptedArchivePolicy::Pause;
+            cfg.default_pp = PostProcessLevel::Delete;
+            cfg.servers = vec![ServerConfig {
+                name: "sim".into(),
+                display_name: "sim".into(),
+                host: "127.0.0.1".into(),
+                port,
+                connections: 2,
+                priority: 0,
+                enabled: true,
+                timeout_secs: 10,
+                ..Default::default()
+            }];
+            cfg
+        };
+
+        let nzo_id = {
+            let eng1 = NzbEngine::new(make_cfg()).unwrap();
+            let add = eng1
+                .add_nzb_bytes(
+                    "two_par2.nzb",
+                    nzb_xml.as_bytes(),
+                    AddJobOptions {
+                        name: Some("TwoPar2Release".into()),
+                        password: Some(wrong_pw.into()),
+                        pp: Some(PostProcessLevel::Delete),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let nzo_id = add.nzo_ids[0].clone();
+            eng1.run_until_idle().await.unwrap();
+            let paused = eng1.get_job(&nzo_id).unwrap().unwrap();
+            assert_eq!(paused.status, JobStatus::Paused);
+
+            // Simulate legacy paused job without checkpoint.
+            eng1.store.clear_postproc_checkpoint(&nzo_id).unwrap();
+
+            // Delete Set B's base index `set_b.par2` and corrupt `companion_b.bin` in-place
+            // preserving exact length!
+            std::fs::remove_file(paused.work_dir.join("set_b.par2")).unwrap();
+            let mut corrupt_b = file_b_orig.clone();
+            match case {
+                MissingPar2Case::MissingIndexWithCorruptFile => {
+                    // Corrupt first bytes (and keep exact length) with NO Set B metadata on disk.
+                    for b in &mut corrupt_b[..64] {
+                        *b ^= 0xFF;
+                    }
+                    std::fs::write(paused.work_dir.join("companion_b.bin"), &corrupt_b).unwrap();
+                }
+                MissingPar2Case::SubstitutedBySameSetRecoveryVolume => {
+                    // Place Set B's same-set recovery volume on disk as a metadata substitute,
+                    // and corrupt companion_b.bin past 16 KiB (same length + same hash_16k!).
+                    let rec_src = par2_b
+                        .iter()
+                        .find(|p| p.file_name().unwrap().to_str().unwrap().contains(".vol"))
+                        .unwrap();
+                    let rec_name = rec_src.file_name().unwrap();
+                    std::fs::copy(rec_src, paused.work_dir.join(rec_name)).unwrap();
+                    for b in &mut corrupt_b[18_000..18_064] {
+                        *b ^= 0xAA;
+                    }
+                    std::fs::write(paused.work_dir.join("companion_b.bin"), &corrupt_b).unwrap();
+                }
+            }
+            nzo_id
+        };
+
+        let fetches_before = body_requests.load(Ordering::SeqCst);
+        let eng2 = NzbEngine::new(make_cfg()).unwrap();
+        let _ = eng2.queue_repair();
+        eng2.change_job_options(&nzo_id, None, None, None, Some(real_pw.into()))
+            .unwrap();
+        assert!(eng2.resume_job_async(&nzo_id).await.unwrap());
+
+        let after_resume = eng2.get_job(&nzo_id).unwrap().unwrap();
+        match case {
+            MissingPar2Case::MissingIndexWithCorruptFile => {
+                assert_eq!(
+                    after_resume.status,
+                    JobStatus::Queued,
+                    "missing required PAR2 index with no same-set metadata substitute must fall back to Queued"
+                );
+            }
+            MissingPar2Case::SubstitutedBySameSetRecoveryVolume => {
+                assert_eq!(
+                    after_resume.status,
+                    JobStatus::Verifying,
+                    "same-set PAR2 volume with complete metadata should substitute for missing base index"
+                );
+            }
+        }
+
+        eng2.run_until_idle().await.unwrap();
+        let done = eng2.get_job(&nzo_id).unwrap().unwrap();
+        assert_eq!(
+            done.status,
+            JobStatus::Completed,
+            "fail_message={:?}, stage_log={:?}",
+            done.fail_message,
+            done.stage_log
+        );
+        let final_dir = done.final_dir.unwrap();
+        assert_eq!(
+            std::fs::read(final_dir.join("video.mkv")).unwrap(),
+            archive_payload
+        );
+        // Crucially, in BOTH cases Set B caught and repaired the corrupted companion_b.bin!
+        assert_eq!(
+            std::fs::read(final_dir.join("companion_b.bin")).unwrap(),
+            file_b_orig,
+            "corrupted companion_b.bin must NEVER be published unverified/unrepaired"
+        );
+
+        let fetches_after = body_requests.load(Ordering::SeqCst);
+        match case {
+            MissingPar2Case::MissingIndexWithCorruptFile => {
+                assert!(
+                    fetches_after > fetches_before,
+                    "missing set_b.par2 must trigger re-download before verify/repair"
+                );
+            }
+            MissingPar2Case::SubstitutedBySameSetRecoveryVolume => {
+                assert_eq!(
+                    fetches_after, fetches_before,
+                    "same-set recovery volume on disk should verify and repair with zero extra NNTP fetches"
+                );
+            }
+        }
+
+        srv.abort();
+    }
+
+    run_case(MissingPar2Case::MissingIndexWithCorruptFile).await;
+    run_case(MissingPar2Case::SubstitutedBySameSetRecoveryVolume).await;
+}

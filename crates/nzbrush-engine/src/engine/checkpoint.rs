@@ -218,6 +218,16 @@ fn collect_par2_files_in_dir(work_dir: &Path) -> Vec<PathBuf> {
     par2_paths
 }
 
+fn par2_set_has_complete_metadata(set: &nzbrush_core::par2::Par2Set) -> bool {
+    !set.recovery_file_ids.is_empty()
+        && set.recovery_file_ids.iter().all(|fid| {
+            let Some(desc) = set.files.get(fid) else {
+                return false;
+            };
+            desc.length == 0 || set.checksums.contains_key(fid)
+        })
+}
+
 fn verify_legacy_par2_postproc_resumable(
     store: &StateStore,
     work_dir: &Path,
@@ -241,7 +251,17 @@ fn verify_legacy_par2_postproc_resumable(
         return false;
     }
 
+    let required_par2_files: Vec<&JobFileRecord> = non_recovery_files
+        .iter()
+        .copied()
+        .filter(|f| f.is_par2)
+        .collect();
     let par2_paths = collect_par2_files_in_dir(work_dir);
+
+    if !required_par2_files.is_empty() && par2_paths.is_empty() {
+        return false;
+    }
+
     if !par2_paths.is_empty() {
         let Ok(sets) = load_par2_metadata_files(&par2_paths) else {
             return false;
@@ -249,9 +269,110 @@ fn verify_legacy_par2_postproc_resumable(
         if sets.is_empty() {
             return false;
         }
+
+        struct DiskPar2Index {
+            path: PathBuf,
+            set_ids: Vec<[u8; 16]>,
+            cached_crc: Option<Option<(u64, u32)>>,
+        }
+
+        // Load per-file set IDs so we can verify every required PAR2 index file is either intact
+        // on disk or validly substituted by complete metadata from another volume of the same set.
+        let mut per_file_par2: Vec<DiskPar2Index> = Vec::with_capacity(par2_paths.len());
+        for p in &par2_paths {
+            let set_ids: Vec<[u8; 16]> = load_par2_metadata_files(std::slice::from_ref(p))
+                .map(|m| m.keys().copied().collect())
+                .unwrap_or_default();
+            per_file_par2.push(DiskPar2Index {
+                path: p.clone(),
+                set_ids,
+                cached_crc: None,
+            });
+        }
+
+        for pf in &required_par2_files {
+            let expected_path = work_dir.join(&pf.filename);
+            let expected_crc = expected_job_file_len_and_crc32(store, &job.nzo_id, pf);
+            let mut present_ok = false;
+
+            if let Ok(meta) = std::fs::metadata(&expected_path) {
+                if meta.is_file() {
+                    let bytes_ok = if let Some((exp_len, exp_crc)) = expected_crc {
+                        compute_file_len_and_crc32(&expected_path)
+                            .is_ok_and(|(l, c)| l == exp_len && c == exp_crc)
+                    } else {
+                        pf.actual_total_size
+                            .map(|sz| meta.len() == sz)
+                            .unwrap_or(meta.len() > 0)
+                    };
+                    if bytes_ok {
+                        let parsed_ok = per_file_par2
+                            .iter()
+                            .find(|item| item.path == expected_path)
+                            .is_some_and(|item| {
+                                !item.set_ids.is_empty()
+                                    && item.set_ids.iter().all(|sid| {
+                                        sets.get(sid).is_some_and(par2_set_has_complete_metadata)
+                                    })
+                            });
+                        if parsed_ok {
+                            present_ok = true;
+                        }
+                    }
+                }
+            }
+
+            if !present_ok {
+                // Allow substitution ONLY if another on-disk `.par2` file either has the exact
+                // `(len, full_crc32)` of this index file (renamed copy) OR belongs to the same
+                // PAR2 base stem in the same directory and supplies complete metadata for its set.
+                let req_stem = nzbrush_core::nzb::par2_base_stem(&pf.filename);
+                let req_parent = expected_path.parent();
+                let mut substituted = false;
+                for alt in &mut per_file_par2 {
+                    if alt.path == expected_path {
+                        continue;
+                    }
+                    let alt_complete = !alt.set_ids.is_empty()
+                        && alt
+                            .set_ids
+                            .iter()
+                            .all(|sid| sets.get(sid).is_some_and(par2_set_has_complete_metadata));
+                    if !alt_complete {
+                        continue;
+                    }
+                    if let Some((exp_len, exp_crc)) = expected_crc {
+                        let actual = *alt
+                            .cached_crc
+                            .get_or_insert_with(|| compute_file_len_and_crc32(&alt.path).ok());
+                        if actual == Some((exp_len, exp_crc)) {
+                            substituted = true;
+                            break;
+                        }
+                    }
+                    let alt_stem = alt
+                        .path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .and_then(nzbrush_core::nzb::par2_base_stem);
+                    if req_stem.is_some() && alt_stem == req_stem && alt.path.parent() == req_parent
+                    {
+                        substituted = true;
+                        break;
+                    }
+                }
+                if !substituted {
+                    return false;
+                }
+            }
+        }
+
         let mut verified_par2_files: Vec<VerifiedPar2DiskFile> = Vec::new();
         let mut total_specs = 0usize;
         for set in sets.values() {
+            if !par2_set_has_complete_metadata(set) {
+                return false;
+            }
             for fid in &set.recovery_file_ids {
                 let Some(desc) = set.files.get(fid) else {
                     return false;
@@ -297,7 +418,7 @@ fn verify_legacy_par2_postproc_resumable(
         // Claim any PAR2-listed file that is already accounted for by an on-disk `.par2` file row
         // (e.g. a second PAR2 set protecting another `.par2` file) so it can never cover a missing
         // data file.
-        for pf in non_recovery_files.iter().copied().filter(|f| f.is_par2) {
+        for pf in &required_par2_files {
             let p = work_dir.join(&pf.filename);
             if let Ok(meta) = std::fs::metadata(&p) {
                 if meta.is_file() {
