@@ -949,11 +949,24 @@ impl NzbEngine {
                 eval.priority.or(feed.priority),
                 eval.script.as_deref().or(feed.script.as_deref()),
             );
-            let effective_category = if resolved.matched_source != "default" {
-                Some(resolved.category)
-            } else {
-                None
-            };
+            let (effective_category, effective_priority, effective_pp, effective_script) =
+                if resolved.matched_source != "default" {
+                    (
+                        Some(resolved.category),
+                        Some(resolved.priority.label().to_string()),
+                        Some(resolved.pp_level.as_i32()),
+                        (!resolved.script.is_empty()).then_some(resolved.script),
+                    )
+                } else {
+                    (
+                        None,
+                        eval.priority
+                            .or(feed.priority)
+                            .map(|p| p.label().to_string()),
+                        eval.pp.or(feed.pp).map(|p| p.as_i32()),
+                        eval.script.or_else(|| feed.script.clone()),
+                    )
+                };
             items.push(RssPreviewItem {
                 guid: entry.guid,
                 title: entry.title,
@@ -963,12 +976,9 @@ impl NzbEngine {
                 decision: decision.to_string(),
                 matched_rule_index: eval.matched_rule_index,
                 effective_category,
-                effective_priority: eval
-                    .priority
-                    .or(feed.priority)
-                    .map(|p| p.label().to_string()),
-                effective_pp: eval.pp.or(feed.pp).map(|p| p.as_i32()),
-                effective_script: eval.script.or_else(|| feed.script.clone()),
+                effective_priority,
+                effective_pp,
+                effective_script,
                 warnings: eval.warnings,
             });
         }

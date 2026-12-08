@@ -2339,8 +2339,10 @@ async fn rss_preview_matches_actual_enqueue_category_resolution() {
             name: "movie".into(),
             order: 0,
             dir: "MOVIE".into(),
+            pp: Some(PostProcessLevel::Repair),
+            priority: Some(Priority::High),
+            script: Some("notify-movie.sh".into()),
             groups: vec![],
-            ..Default::default()
         },
     ];
     cfg.rss_feeds = vec![feed.clone()];
@@ -2350,8 +2352,20 @@ async fn rss_preview_matches_actual_enqueue_category_resolution() {
     assert_eq!(preview.items.len(), 2);
     assert_eq!(preview.items[0].title, "Clip One 1080p");
     assert_eq!(preview.items[0].effective_category.as_deref(), Some("movie"));
+    assert_eq!(
+        preview.items[0].effective_pp,
+        Some(PostProcessLevel::Repair.as_i32())
+    );
+    assert_eq!(preview.items[0].effective_priority.as_deref(), Some("High"));
+    assert_eq!(
+        preview.items[0].effective_script.as_deref(),
+        Some("notify-movie.sh")
+    );
     assert_eq!(preview.items[1].title, "Clip Two Misc");
     assert_eq!(preview.items[1].effective_category, None);
+    assert_eq!(preview.items[1].effective_pp, None);
+    assert_eq!(preview.items[1].effective_priority, None);
+    assert_eq!(preview.items[1].effective_script, None);
 
     let poll = engine.poll_rss(true).await.unwrap();
     assert_eq!(poll.items_enqueued.len(), 2, "poll report: {poll:?}");
@@ -2362,6 +2376,15 @@ async fn rss_preview_matches_actual_enqueue_category_resolution() {
     assert_eq!(
         preview.items[0].effective_category.as_deref(),
         Some(job1.category.as_str())
+    );
+    assert_eq!(preview.items[0].effective_pp, Some(job1.pp_level.as_i32()));
+    assert_eq!(
+        preview.items[0].effective_priority.as_deref(),
+        Some(job1.priority.label())
+    );
+    assert_eq!(
+        preview.items[0].effective_script.as_deref(),
+        Some(job1.script.as_str())
     );
     assert_eq!(job2.name, "Clip Two Misc");
     assert_eq!(job2.category, "*");
