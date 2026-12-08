@@ -313,3 +313,21 @@ fn test_rar4_and_rar5_independent_bsdtar_interoperability_and_streaming_du() {
         assert_eq!(std::fs::read(out_r5.join("compat_rar5.txt")).unwrap(), payload);
     }
 }
+
+#[test]
+fn test_undo_delta_matches_scalar_at_every_simd_level() {
+    let input: Vec<u8> = (0..131).map(|i| ((i * 37 + 11) & 0xFF) as u8).collect();
+    for len in [0usize, 1, 15, 16, 17, 31, 32, 33, 64, 131] {
+        let mut expected = input[..len].to_vec();
+        crate::simd::with_caps(crate::simd::SimdCaps::SCALAR, || {
+            super::codec::undo_delta(&mut expected);
+        });
+        for caps in crate::simd::all_supported() {
+            let mut got = input[..len].to_vec();
+            crate::simd::with_caps(caps, || {
+                super::codec::undo_delta(&mut got);
+            });
+            assert_eq!(got, expected, "undo_delta mismatch len={len} {}", caps.describe());
+        }
+    }
+}

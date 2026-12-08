@@ -65,47 +65,61 @@ fn read_rar5_filter_vint(br: &mut BitReader<'_>) -> Result<usize> {
     Ok(val)
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn undo_delta_sse2(groups: &mut [[u8; 16]], carry: &mut u8) {
+    use std::arch::x86_64::*;
+    for group in groups {
+        let mut sum = _mm_loadu_si128(group.as_ptr().cast());
+        sum = _mm_add_epi8(sum, _mm_slli_si128::<1>(sum));
+        sum = _mm_add_epi8(sum, _mm_slli_si128::<2>(sum));
+        sum = _mm_add_epi8(sum, _mm_slli_si128::<4>(sum));
+        sum = _mm_add_epi8(sum, _mm_slli_si128::<8>(sum));
+        _mm_storeu_si128(
+            group.as_mut_ptr().cast(),
+            _mm_sub_epi8(_mm_set1_epi8(*carry as i8), sum),
+        );
+        *carry = group[15];
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[target_feature(enable = "neon")]
+unsafe fn undo_delta_neon(groups: &mut [[u8; 16]], carry: &mut u8) {
+    use std::arch::aarch64::*;
+    let zero = vdupq_n_u8(0);
+    for group in groups {
+        let mut sum = vld1q_u8(group.as_ptr());
+        sum = vaddq_u8(sum, vextq_u8::<15>(zero, sum));
+        sum = vaddq_u8(sum, vextq_u8::<14>(zero, sum));
+        sum = vaddq_u8(sum, vextq_u8::<12>(zero, sum));
+        sum = vaddq_u8(sum, vextq_u8::<8>(zero, sum));
+        vst1q_u8(group.as_mut_ptr(), vsubq_u8(vdupq_n_u8(*carry), sum));
+        *carry = group[15];
+    }
+}
+
 // Decode 16 differential bytes with a vector prefix sum. The last byte carries
 // into the next group, and each interleaved channel has its own carry.
 pub(super) fn undo_delta(bytes: &mut [u8]) {
     let mut carry = 0u8;
-    #[cfg(any(
-        target_arch = "x86_64",
-        all(target_arch = "aarch64", target_feature = "neon")
-    ))]
-    let bytes = {
+    #[cfg(target_arch = "x86_64")]
+    let bytes = if crate::simd::caps().sse2() {
         let (groups, tail) = bytes.as_chunks_mut::<16>();
-        for group in groups {
-            // SAFETY: these architectures have baseline SSE2/NEON and group is exactly 16 bytes.
-            unsafe {
-                #[cfg(target_arch = "x86_64")]
-                {
-                    use std::arch::x86_64::*;
-                    let mut sum = _mm_loadu_si128(group.as_ptr().cast());
-                    sum = _mm_add_epi8(sum, _mm_slli_si128::<1>(sum));
-                    sum = _mm_add_epi8(sum, _mm_slli_si128::<2>(sum));
-                    sum = _mm_add_epi8(sum, _mm_slli_si128::<4>(sum));
-                    sum = _mm_add_epi8(sum, _mm_slli_si128::<8>(sum));
-                    _mm_storeu_si128(
-                        group.as_mut_ptr().cast(),
-                        _mm_sub_epi8(_mm_set1_epi8(carry as i8), sum),
-                    );
-                }
-                #[cfg(target_arch = "aarch64")]
-                {
-                    use std::arch::aarch64::*;
-                    let zero = vdupq_n_u8(0);
-                    let mut sum = vld1q_u8(group.as_ptr());
-                    sum = vaddq_u8(sum, vextq_u8::<15>(zero, sum));
-                    sum = vaddq_u8(sum, vextq_u8::<14>(zero, sum));
-                    sum = vaddq_u8(sum, vextq_u8::<12>(zero, sum));
-                    sum = vaddq_u8(sum, vextq_u8::<8>(zero, sum));
-                    vst1q_u8(group.as_mut_ptr(), vsubq_u8(vdupq_n_u8(carry), sum));
-                }
-            }
-            carry = group[15];
-        }
+        // SAFETY: SSE2 support verified via the shared SIMD dispatch.
+        unsafe { undo_delta_sse2(groups, &mut carry) };
         tail
+    } else {
+        bytes
+    };
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    let bytes = if crate::simd::neon() {
+        let (groups, tail) = bytes.as_chunks_mut::<16>();
+        // SAFETY: NEON support verified via the shared SIMD dispatch.
+        unsafe { undo_delta_neon(groups, &mut carry) };
+        tail
+    } else {
+        bytes
     };
     for byte in bytes {
         carry = carry.wrapping_sub(*byte);

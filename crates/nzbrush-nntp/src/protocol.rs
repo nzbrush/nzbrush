@@ -681,20 +681,17 @@ pub fn dot_stuff_body(raw: &[u8]) -> Vec<u8> {
 #[inline]
 fn find_lf_dot(avail: &[u8]) -> Option<usize> {
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    {
-        // SAFETY: NEON is a mandatory baseline architectural feature on aarch64.
-        unsafe { find_lf_dot_neon(avail) }
+    if nzbrush_core::simd::neon() {
+        // SAFETY: NEON support verified via the shared SIMD dispatch.
+        return unsafe { find_lf_dot_neon(avail) };
     }
-    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
-    {
-        // memmem dispatches to the platform vector backend (including SSE2/AVX2).
-        static NEEDLE: std::sync::OnceLock<memchr::memmem::Finder<'static>> =
-            std::sync::OnceLock::new();
-        NEEDLE
-            .get_or_init(|| memchr::memmem::Finder::new(b"\n."))
-            .find(avail)
-            .map(|i| i + 1)
-    }
+    // memmem dispatches to the platform vector backend (including SSE2/AVX2).
+    static NEEDLE: std::sync::OnceLock<memchr::memmem::Finder<'static>> =
+        std::sync::OnceLock::new();
+    NEEDLE
+        .get_or_init(|| memchr::memmem::Finder::new(b"\n."))
+        .find(avail)
+        .map(|i| i + 1)
 }
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
