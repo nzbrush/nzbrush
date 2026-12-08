@@ -1,5 +1,17 @@
 use super::*;
 
+/// Releases `NzbEngine::retry_gate` however an async retry ends, including a dropped request.
+struct RetryGateGuard<'a> {
+    gate: &'a Mutex<HashSet<String>>,
+    nzo_id: &'a str,
+}
+
+impl Drop for RetryGateGuard<'_> {
+    fn drop(&mut self) {
+        self.gate.lock().remove(self.nzo_id);
+    }
+}
+
 impl NzbEngine {
     /// Dispatch warning notifications for any expired or soon-expiring NNTP servers.
     pub async fn check_and_notify_server_expiries(&self) -> Vec<String> {
@@ -1354,6 +1366,52 @@ impl NzbEngine {
                 ))),
             };
         }
+        self.retry_missing_job_fallback(nzo_id, new_password)
+    }
+
+    /// Non-blocking async variant of [`Self::retry_job`] for Tokio handlers: offloads on-disk
+    /// post-processing checkpoint / PAR2 verification to `spawn_blocking` when resuming a paused
+    /// job in place.
+    pub async fn retry_job_async(
+        self: &Arc<Self>,
+        nzo_id: &str,
+        supplemental_nzb: Option<&[u8]>,
+        new_password: Option<String>,
+    ) -> Result<RetryOutcome> {
+        let _gate = {
+            let mut gate = self.retry_gate.lock();
+            if !gate.insert(nzo_id.to_string()) {
+                return Ok(RetryOutcome::Refused(
+                    "A retry of this job is already starting".into(),
+                ));
+            }
+            RetryGateGuard {
+                gate: &self.retry_gate,
+                nzo_id,
+            }
+        };
+        if let Some(job) = self.store.get_job(nzo_id)? {
+            return match job.status {
+                JobStatus::Failed => self.retry_failed_job(&job, supplemental_nzb, new_password),
+                JobStatus::Queued | JobStatus::Paused => {
+                    self.retry_in_place_async(nzo_id, supplemental_nzb, new_password)
+                        .await?;
+                    Ok(RetryOutcome::Started(nzo_id.to_string()))
+                }
+                _ => Ok(RetryOutcome::Refused(format!(
+                    "Job is {}, not a failed attempt",
+                    job.status.as_str()
+                ))),
+            };
+        }
+        self.retry_missing_job_fallback(nzo_id, new_password)
+    }
+
+    fn retry_missing_job_fallback(
+        self: &Arc<Self>,
+        nzo_id: &str,
+        new_password: Option<String>,
+    ) -> Result<RetryOutcome> {
         if let Some(source) = self.store.retry_source(nzo_id)? {
             let mut opts: AddJobOptions =
                 serde_json::from_str(&source.opts_json).unwrap_or_default();
@@ -1448,6 +1506,45 @@ impl NzbEngine {
         supplemental_nzb: Option<&[u8]>,
         new_password: Option<String>,
     ) -> Result<()> {
+        let resume_in_postproc = if supplemental_nzb.is_none() {
+            match self.store.get_job(nzo_id)? {
+                Some(job) if job.status == JobStatus::Paused && !job.published => {
+                    self.can_resume_in_postproc(&job)?
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
+        self.apply_retry_in_place(nzo_id, supplemental_nzb, new_password, resume_in_postproc)
+    }
+
+    async fn retry_in_place_async(
+        &self,
+        nzo_id: &str,
+        supplemental_nzb: Option<&[u8]>,
+        new_password: Option<String>,
+    ) -> Result<()> {
+        let resume_in_postproc = if supplemental_nzb.is_none() {
+            match self.store.get_job(nzo_id)? {
+                Some(job) if job.status == JobStatus::Paused && !job.published => {
+                    self.can_resume_in_postproc_async(&job).await?
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
+        self.apply_retry_in_place(nzo_id, supplemental_nzb, new_password, resume_in_postproc)
+    }
+
+    fn apply_retry_in_place(
+        &self,
+        nzo_id: &str,
+        supplemental_nzb: Option<&[u8]>,
+        new_password: Option<String>,
+        resume_in_postproc: bool,
+    ) -> Result<()> {
         self.pending_postproc.lock().remove(nzo_id);
         self.clear_clean_resume_cache_for_job(nzo_id);
         if let Some(raw) = supplemental_nzb {
@@ -1459,10 +1556,7 @@ impl NzbEngine {
                 self.change_job_options(nzo_id, None, None, None, Some(pw))?;
             }
         } else if let Some(mut job) = self.store.get_job(nzo_id)? {
-            if job.status == JobStatus::Paused
-                && !job.published
-                && self.can_resume_in_postproc(&job)?
-            {
+            if resume_in_postproc && job.status == JobStatus::Paused && !job.published {
                 if let Some(pw) = new_password {
                     job.password = Some(pw);
                 }
@@ -1496,16 +1590,6 @@ impl NzbEngine {
         raw: &[u8],
         password: Option<String>,
     ) -> Result<RetryOutcome> {
-        /// Releases the retry gate however the add ends, including a dropped request.
-        struct RetryGateGuard<'a> {
-            gate: &'a Mutex<HashSet<String>>,
-            nzo_id: &'a str,
-        }
-        impl Drop for RetryGateGuard<'_> {
-            fn drop(&mut self) {
-                self.gate.lock().remove(self.nzo_id);
-            }
-        }
         let (hist, old_job, source, _gate) = {
             let mut gate = self.retry_gate.lock();
             let hist = match self.store.get_history_item(nzo_id)? {

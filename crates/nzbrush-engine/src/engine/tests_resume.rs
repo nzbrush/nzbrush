@@ -2021,7 +2021,11 @@ async fn par2_rename_unpack_pause_restart_resumes_in_place_without_nntp() {
         let _ = eng2.queue_repair();
         match mode {
             ResumeMode::RetryInPlaceWithCheckpoint => {
-                match eng2.retry_job(&nzo_id, None, Some(real_pw.into())).unwrap() {
+                match eng2
+                    .retry_job_async(&nzo_id, None, Some(real_pw.into()))
+                    .await
+                    .unwrap()
+                {
                     RetryOutcome::Started(retry_id) => {
                         assert_eq!(
                             retry_id, nzo_id,
@@ -2030,6 +2034,11 @@ async fn par2_rename_unpack_pause_restart_resumes_in_place_without_nntp() {
                     }
                     other => panic!("expected RetryOutcome::Started, got {other:?}"),
                 }
+            }
+            ResumeMode::WithCheckpoint | ResumeMode::LegacyMissingLocalVolumeFallback => {
+                eng2.change_job_options(&nzo_id, None, None, None, Some(real_pw.into()))
+                    .unwrap();
+                assert!(eng2.resume_job_async(&nzo_id).await.unwrap());
             }
             _ => {
                 eng2.change_job_options(&nzo_id, None, None, None, Some(real_pw.into()))
@@ -2090,17 +2099,12 @@ async fn par2_rename_unpack_pause_restart_resumes_in_place_without_nntp() {
                     "in-place postproc resume must issue ZERO NNTP data requests"
                 );
             }
-            ResumeMode::MissingLocalVolumeFallback => {
+            ResumeMode::MissingLocalVolumeFallback
+            | ResumeMode::LegacyMissingLocalVolumeFallback => {
                 assert_eq!(
                     fetches_after_resume,
                     fetches_before_restart + 1,
-                    "synced job_files must re-fetch ONLY the 1 missing local volume"
-                );
-            }
-            ResumeMode::LegacyMissingLocalVolumeFallback => {
-                assert!(
-                    fetches_after_resume > fetches_before_restart,
-                    "legacy missing local volume fallback must re-fetch missing data over NNTP"
+                    "synced/reconciled job_files must re-fetch ONLY the 1 missing local volume"
                 );
             }
         }
@@ -2141,6 +2145,363 @@ async fn par2_rename_unpack_pause_restart_resumes_in_place_without_nntp() {
     run_case(ResumeMode::LegacyWithoutCheckpoint).await;
     run_case(ResumeMode::MissingLocalVolumeFallback).await;
     run_case(ResumeMode::LegacyMissingLocalVolumeFallback).await;
+}
+
+#[tokio::test]
+async fn legacy_resume_does_not_skip_missing_unprotected_nzb_file() {
+    use nzbrush_core::archive::create_7z_volumes;
+    use nzbrush_core::config::{EncryptedArchivePolicy, PostProcessLevel};
+    use nzbrush_core::par2::create_par2_set;
+    use nzbrush_core::yenc::encode_yenc;
+    use nzbrush_nntp::protocol::dot_stuff_body;
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let src_dir = tmp.path().join("src");
+    let gen_bytes = |seed: u64, len: usize| -> Vec<u8> {
+        let mut s = seed;
+        (0..len)
+            .map(|_| {
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (s >> 33) as u8
+            })
+            .collect()
+    };
+    let payload_a = gen_bytes(0xBEEF_0001, 16_384);
+    let payload_b = gen_bytes(0xBEEF_0002, 8_192);
+
+    let real_pw = "RealExtrasPass#2026";
+    let wrong_pw = "WrongExtrasPass#0000";
+    let vols = create_7z_volumes(
+        &[("video.mkv", &payload_a), ("audio.flac", &payload_b)],
+        &src_dir,
+        "release",
+        4096,
+        Some(real_pw),
+        true,
+    )
+    .unwrap();
+    assert!(vols.len() >= 4);
+
+    // Primary PAR2 set covering the multi-volume 7z archive.
+    let par2_paths = create_par2_set(&vols, &src_dir, "release", 2048, &[(0, 2)]).unwrap();
+    let base_par2 = par2_paths
+        .iter()
+        .find(|p| p.file_name().and_then(|n| n.to_str()) == Some("release.par2"))
+        .expect("base release.par2 must exist")
+        .clone();
+    let base_par2_len = std::fs::metadata(&base_par2).unwrap().len() as usize;
+
+    // Second PAR2 set protecting `release.par2` itself so total PAR2-covered files on disk
+    // (`vols.len() + 1`) equals `data_job_files.len()` (`vols.len() + 1` including `extras.txt`),
+    // ensuring a pure count heuristic would falsely mask the missing unprotected `extras.txt`.
+    let meta_par2_paths = create_par2_set(
+        std::slice::from_ref(&base_par2),
+        &src_dir,
+        "meta",
+        1024,
+        &[],
+    )
+    .unwrap();
+
+    // Unprotected companion NZB file padded to the exact same byte length as `release.par2`
+    // (different content/CRC32) so length-only matching would also fail without CRC32 verification.
+    let mut extras_bytes = b"Release notes and metadata for legacy resume test\n".to_vec();
+    extras_bytes.resize(base_par2_len.max(extras_bytes.len()), b'X');
+    assert_eq!(extras_bytes.len(), base_par2_len);
+
+    let mut bodies: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut files_xml = String::new();
+
+    for (idx, p) in par2_paths.iter().chain(meta_par2_paths.iter()).enumerate() {
+        let raw = std::fs::read(p).unwrap();
+        let pname = p.file_name().unwrap().to_str().unwrap();
+        let mid = format!("par2_{idx}@extras7z.test");
+        let yenc = encode_yenc(
+            &raw,
+            pname,
+            128,
+            Some((
+                1,
+                1,
+                1,
+                raw.len() as u64,
+                raw.len() as u64,
+                Some(crc32fast::hash(&raw)),
+            )),
+        );
+        bodies.insert(format!("<{mid}>"), yenc);
+        files_xml.push_str(&format!(
+            "  <file poster=\"t@extras7z.test\" date=\"1700000000\" subject=\"rel - &quot;{pname}&quot; yEnc (1/1)\">\n\
+             <groups><group>alt.binaries.test</group></groups>\n\
+             <segments><segment bytes=\"{}\" number=\"1\">{mid}</segment></segments>\n\
+             </file>\n",
+            raw.len()
+        ));
+    }
+
+    // Publish the 7z volumes under obfuscated names so PAR2 renames them on disk.
+    for (idx, vp) in vols.iter().enumerate() {
+        let raw = std::fs::read(vp).unwrap();
+        let obf_name = format!("obf_{:04}.dat", idx + 1);
+        let mid = format!("data_{idx}@extras7z.test");
+        let yenc = encode_yenc(
+            &raw,
+            &obf_name,
+            128,
+            Some((
+                1,
+                1,
+                1,
+                raw.len() as u64,
+                raw.len() as u64,
+                Some(crc32fast::hash(&raw)),
+            )),
+        );
+        bodies.insert(format!("<{mid}>"), yenc);
+        files_xml.push_str(&format!(
+            "  <file poster=\"t@extras7z.test\" date=\"1700000000\" subject=\"rel - &quot;{obf_name}&quot; yEnc (1/1)\">\n\
+             <groups><group>alt.binaries.test</group></groups>\n\
+             <segments><segment bytes=\"{}\" number=\"1\">{mid}</segment></segments>\n\
+             </file>\n",
+            raw.len()
+        ));
+    }
+
+    // Unprotected companion file `extras.txt` (not covered by any PAR2 set).
+    let extras_mid = "extras_0@extras7z.test";
+    let extras_yenc = encode_yenc(
+        &extras_bytes,
+        "extras.txt",
+        128,
+        Some((
+            1,
+            1,
+            1,
+            extras_bytes.len() as u64,
+            extras_bytes.len() as u64,
+            Some(crc32fast::hash(&extras_bytes)),
+        )),
+    );
+    bodies.insert(format!("<{extras_mid}>"), extras_yenc);
+    files_xml.push_str(&format!(
+        "  <file poster=\"t@extras7z.test\" date=\"1700000000\" subject=\"rel - &quot;extras.txt&quot; yEnc (1/1)\">\n\
+         <groups><group>alt.binaries.test</group></groups>\n\
+         <segments><segment bytes=\"{}\" number=\"1\">{extras_mid}</segment></segments>\n\
+         </file>\n",
+        extras_bytes.len()
+    ));
+
+    let nzb_xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n{files_xml}</nzb>"
+    );
+
+    let body_requests = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv_bodies = Arc::new(bodies);
+    let srv = tokio::spawn({
+        let srv_bodies = Arc::clone(&srv_bodies);
+        let body_requests = Arc::clone(&body_requests);
+        async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let srv_bodies = Arc::clone(&srv_bodies);
+                let body_requests = Arc::clone(&body_requests);
+                tokio::spawn(async move {
+                    let (r, mut w) = socket.into_split();
+                    let mut br = BufReader::new(r);
+                    let _ = w.write_all(b"200 ready\r\n").await;
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        let Ok(n) = br.read_line(&mut line).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        let trimmed = line.trim();
+                        let upper = trimmed.to_ascii_uppercase();
+                        if upper == "QUIT" {
+                            let _ = w.write_all(b"205 bye\r\n").await;
+                            break;
+                        } else if upper.starts_with("GROUP ") {
+                            let _ = w.write_all(b"211 1 1 1 alt.binaries.test\r\n").await;
+                        } else if upper.starts_with("BODY ") || upper.starts_with("ARTICLE ") {
+                            body_requests.fetch_add(1, Ordering::SeqCst);
+                            let mid = trimmed.split_whitespace().nth(1).unwrap_or("").to_string();
+                            if let Some(raw) = srv_bodies.get(&mid) {
+                                let mut resp = format!("222 0 {mid}\r\n").into_bytes();
+                                resp.extend_from_slice(&dot_stuff_body(raw));
+                                let _ = w.write_all(&resp).await;
+                            } else {
+                                let _ = w.write_all(b"430 no such article\r\n").await;
+                            }
+                            let _ = w.flush().await;
+                        } else {
+                            let _ = w.write_all(b"500 unknown\r\n").await;
+                        }
+                    }
+                });
+            }
+        }
+    });
+
+    let data_dir = tmp.path().join("data");
+    let make_cfg = || {
+        let mut cfg = Config::with_base_dir(&data_dir);
+        cfg.pause_on_pwrar = EncryptedArchivePolicy::Pause;
+        cfg.default_pp = PostProcessLevel::Delete;
+        cfg.servers = vec![ServerConfig {
+            name: "sim".into(),
+            display_name: "sim".into(),
+            host: "127.0.0.1".into(),
+            port,
+            connections: 2,
+            priority: 0,
+            enabled: true,
+            timeout_secs: 10,
+            ..Default::default()
+        }];
+        cfg
+    };
+
+    // Phase 1: Download everything -> PAR2 renames obfuscated 7z volumes -> pause on wrong password.
+    let nzo_id = {
+        let eng1 = NzbEngine::new(make_cfg()).unwrap();
+        let add = eng1
+            .add_nzb_bytes(
+                "obf_with_extras.nzb",
+                nzb_xml.as_bytes(),
+                AddJobOptions {
+                    name: Some("ObfWithExtras".into()),
+                    password: Some(wrong_pw.into()),
+                    pp: Some(PostProcessLevel::Delete),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let nzo_id = add.nzo_ids[0].clone();
+        eng1.run_until_idle().await.unwrap();
+
+        let paused = eng1.get_job(&nzo_id).unwrap().unwrap();
+        assert_eq!(paused.status, JobStatus::Paused);
+        assert!(paused.work_dir.join("release.7z.001").is_file());
+        assert!(paused.work_dir.join("extras.txt").is_file());
+
+        // Simulate legacy pre-checkpoint state: clear checkpoint, revert DB names to obfuscated
+        // names, AND delete the unprotected `extras.txt` from `work_dir`.
+        eng1.store.clear_postproc_checkpoint(&nzo_id).unwrap();
+        for idx in 0..vols.len() {
+            let canon = format!("release.7z.{:03}", idx + 1);
+            let obf = format!("obf_{:04}.dat", idx + 1);
+            eng1.store.rename_job_file(&nzo_id, &canon, &obf).unwrap();
+        }
+        std::fs::remove_file(paused.work_dir.join("extras.txt")).unwrap();
+        nzo_id
+    };
+
+    let fetches_before = body_requests.load(Ordering::SeqCst);
+    assert!(fetches_before > 0);
+
+    // Phase 2: Fresh engine -> supply correct password and resume via `resume_job_async`.
+    let eng2 = NzbEngine::new(make_cfg()).unwrap();
+    let _ = eng2.queue_repair();
+    eng2.change_job_options(&nzo_id, None, None, None, Some(real_pw.into()))
+        .unwrap();
+    assert!(eng2.resume_job_async(&nzo_id).await.unwrap());
+
+    let after_resume = eng2.get_job(&nzo_id).unwrap().unwrap();
+    assert_eq!(
+        after_resume.status,
+        JobStatus::Queued,
+        "missing unprotected extras.txt must NOT jump directly to Verifying"
+    );
+
+    eng2.run_until_idle().await.unwrap();
+
+    let done = eng2.get_job(&nzo_id).unwrap().unwrap();
+    assert_eq!(
+        done.status,
+        JobStatus::Completed,
+        "fail_message={:?}, stage_log={:?}",
+        done.fail_message,
+        done.stage_log
+    );
+    assert!(done.published);
+
+    let fetches_after = body_requests.load(Ordering::SeqCst);
+    assert_eq!(
+        fetches_after,
+        fetches_before + 1,
+        "must re-fetch ONLY the 1 missing unprotected file (extras.txt), not the intact PAR2-renamed 7z volumes"
+    );
+
+    let final_dir = done.final_dir.unwrap();
+    assert_eq!(
+        std::fs::read(final_dir.join("video.mkv")).unwrap(),
+        payload_a
+    );
+    assert_eq!(
+        std::fs::read(final_dir.join("audio.flac")).unwrap(),
+        payload_b
+    );
+    assert_eq!(
+        std::fs::read(final_dir.join("extras.txt")).unwrap(),
+        extras_bytes
+    );
+
+    srv.abort();
+}
+
+#[test]
+fn postproc_checkpoint_validates_known_stages() {
+    use nzbrush_core::par2::compute_file_prefix_16k_md5;
+    use nzbrush_core::state::{PostProcCheckpoint, PostProcCheckpointFile};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let fpath = tmp.path().join("sample.7z.001");
+    std::fs::write(&fpath, b"checkpoint payload bytes").unwrap();
+    let (file_len, prefix_16k_md5) = compute_file_prefix_16k_md5(&fpath).unwrap();
+    let make_cp = |stage: &str| PostProcCheckpoint {
+        stage: stage.into(),
+        verified_ok: true,
+        files: vec![PostProcCheckpointFile {
+            relative_path: "sample.7z.001".into(),
+            file_len,
+            prefix_16k_md5,
+        }],
+    };
+
+    assert!(checkpoint::verify_postproc_checkpoint(
+        tmp.path(),
+        &make_cp("unpack")
+    ));
+    assert!(checkpoint::verify_postproc_checkpoint(
+        tmp.path(),
+        &make_cp("cleanup")
+    ));
+    assert!(checkpoint::verify_postproc_checkpoint(
+        tmp.path(),
+        &make_cp("unwanted_ext")
+    ));
+    assert!(!checkpoint::verify_postproc_checkpoint(
+        tmp.path(),
+        &make_cp("unknown_stage")
+    ));
+    assert!(!checkpoint::verify_postproc_checkpoint(
+        tmp.path(),
+        &make_cp("")
+    ));
 }
 
 #[tokio::test]

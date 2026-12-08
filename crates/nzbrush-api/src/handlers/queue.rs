@@ -53,7 +53,7 @@ pub(super) async fn handle_queue(
                 }
                 let mut ok = true;
                 for id in ids {
-                    ok &= engine.resume_job(id).unwrap_or(false);
+                    ok &= engine.resume_job_async(id).await.unwrap_or(false);
                 }
                 return (StatusCode::OK, json!({ "status": ok }));
             }

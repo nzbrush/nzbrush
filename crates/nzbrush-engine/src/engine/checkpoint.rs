@@ -45,11 +45,14 @@ pub(super) fn is_par2_file_on_disk(declared_is_par2: bool, path: &Path) -> bool 
     declared_is_par2 || crate::postproc::is_par2_file_path(path)
 }
 
-fn verify_postproc_checkpoint(
+pub(super) fn verify_postproc_checkpoint(
     work_dir: &Path,
     cp: &nzbrush_core::state::PostProcCheckpoint,
 ) -> bool {
-    if cp.files.is_empty() || !work_dir.is_dir() {
+    if !matches!(cp.stage.as_str(), "unpack" | "cleanup" | "unwanted_ext")
+        || cp.files.is_empty()
+        || !work_dir.is_dir()
+    {
         return false;
     }
     for entry in &cp.files {
@@ -66,6 +69,117 @@ fn verify_postproc_checkpoint(
         }
     }
     true
+}
+
+fn path_rel_forward_slash(root: &Path, path: &Path) -> Option<String> {
+    let rel = path.strip_prefix(root).ok()?;
+    let rel_str = rel.to_string_lossy().replace('\\', "/");
+    (!rel_str.is_empty()).then_some(rel_str)
+}
+
+fn file_dev_ino(meta: &std::fs::Metadata) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        None
+    }
+}
+
+pub(super) fn compute_file_len_and_crc32(path: &Path) -> std::io::Result<(u64, u32)> {
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    let mut hasher = crc32fast::Hasher::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut total_len = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total_len = total_len.saturating_add(n as u64);
+    }
+    Ok((total_len, hasher.finalize()))
+}
+
+pub(super) fn expected_job_file_len_and_crc32(
+    store: &StateStore,
+    nzo_id: &str,
+    jf: &JobFileRecord,
+) -> Option<(u64, u32)> {
+    if let Ok(mut segs) = store.get_verified_segments_for_file(nzo_id, jf.file_index) {
+        if !segs.is_empty() {
+            segs.sort_by_key(|s| (s.offset, s.seg_number));
+            let mut cursor = 0u64;
+            let mut acc = 0u32;
+            let mut contiguous = true;
+            for seg in &segs {
+                if seg.len == 0 || seg.offset != cursor {
+                    contiguous = false;
+                    break;
+                }
+                let Some(next_cursor) = cursor.checked_add(seg.len) else {
+                    contiguous = false;
+                    break;
+                };
+                acc = if cursor == 0 {
+                    seg.crc32
+                } else {
+                    nzbrush_core::checksum::crc32_combine(acc, seg.crc32, seg.len)
+                };
+                cursor = next_cursor;
+            }
+            if contiguous && cursor > 0 && jf.actual_total_size.is_none_or(|sz| cursor == sz) {
+                return Some((cursor, acc));
+            }
+        }
+    }
+    if let (Some(sz), Some(crc)) = (jf.actual_total_size, jf.declared_crc32) {
+        if sz > 0 {
+            return Some((sz, crc));
+        }
+    }
+    None
+}
+
+struct VerifiedPar2DiskFile {
+    path: PathBuf,
+    canonical_rel: String,
+    len: u64,
+    dev_ino: Option<(u64, u64)>,
+    crc32: Option<u32>,
+    claimed: bool,
+}
+
+impl VerifiedPar2DiskFile {
+    fn matches_path(&self, other_path: &Path, other_dev_ino: Option<(u64, u64)>) -> bool {
+        self.path == other_path || (other_dev_ino.is_some() && self.dev_ino == other_dev_ino)
+    }
+
+    fn lazy_crc32(&mut self) -> Option<u32> {
+        if let Some(crc) = self.crc32 {
+            return Some(crc);
+        }
+        let (actual_len, crc) = compute_file_len_and_crc32(&self.path).ok()?;
+        if actual_len != self.len {
+            return None;
+        }
+        self.crc32 = Some(crc);
+        Some(crc)
+    }
 }
 
 fn collect_par2_files_in_dir(work_dir: &Path) -> Vec<PathBuf> {
@@ -105,6 +219,7 @@ fn collect_par2_files_in_dir(work_dir: &Path) -> Vec<PathBuf> {
 }
 
 fn verify_legacy_par2_postproc_resumable(
+    store: &StateStore,
     work_dir: &Path,
     job: &JobRecord,
     job_files: &[JobFileRecord],
@@ -112,19 +227,17 @@ fn verify_legacy_par2_postproc_resumable(
     if job.published || !work_dir.is_dir() {
         return false;
     }
-    let has_postproc_stage = job.stage_log.iter().any(|s| {
-        matches!(
-            s.name.as_str(),
-            "Verify" | "Repair" | "Unpack" | "Cleanup" | "DirectUnpack"
-        )
-    });
+    let has_postproc_stage = job
+        .stage_log
+        .iter()
+        .any(|s| matches!(s.name.as_str(), "Verify" | "Repair" | "Unpack" | "Cleanup"));
     let non_recovery_files: Vec<&JobFileRecord> = job_files
         .iter()
         .filter(|f| !f.deleted && !f.is_par2_recovery)
         .collect();
     let all_non_recovery_completed =
         !non_recovery_files.is_empty() && non_recovery_files.iter().all(|f| f.completed);
-    if !has_postproc_stage && !all_non_recovery_completed {
+    if !all_non_recovery_completed {
         return false;
     }
 
@@ -136,13 +249,16 @@ fn verify_legacy_par2_postproc_resumable(
         if sets.is_empty() {
             return false;
         }
-        let mut verified_par2_paths: HashSet<PathBuf> = HashSet::new();
+        let mut verified_par2_files: Vec<VerifiedPar2DiskFile> = Vec::new();
         let mut total_specs = 0usize;
         for set in sets.values() {
-            for desc in set.files.values() {
+            for fid in &set.recovery_file_ids {
+                let Some(desc) = set.files.get(fid) else {
+                    return false;
+                };
                 total_specs += 1;
                 let Ok(target) =
-                    nzbrush_core::archive::safe_join_extract_path(work_dir, &desc.filename, false)
+                    nzbrush_core::par2::safe_par2_target_path(work_dir, &desc.filename)
                 else {
                     return false;
                 };
@@ -153,40 +269,105 @@ fn verify_legacy_par2_postproc_resumable(
                 if len != desc.length || digest != desc.hash_16k {
                     return false;
                 }
-                verified_par2_paths.insert(target);
+                let Some(canonical_rel) = path_rel_forward_slash(work_dir, &target) else {
+                    return false;
+                };
+                let dev_ino = std::fs::metadata(&target)
+                    .ok()
+                    .and_then(|m| file_dev_ino(&m));
+                if !verified_par2_files
+                    .iter()
+                    .any(|existing| existing.matches_path(&target, dev_ino))
+                {
+                    verified_par2_files.push(VerifiedPar2DiskFile {
+                        path: target,
+                        canonical_rel,
+                        len,
+                        dev_ino,
+                        crc32: None,
+                        claimed: false,
+                    });
+                }
             }
         }
         if total_specs == 0 {
             return false;
         }
+
+        // Claim any PAR2-listed file that is already accounted for by an on-disk `.par2` file row
+        // (e.g. a second PAR2 set protecting another `.par2` file) so it can never cover a missing
+        // data file.
+        for pf in non_recovery_files.iter().copied().filter(|f| f.is_par2) {
+            let p = work_dir.join(&pf.filename);
+            if let Ok(meta) = std::fs::metadata(&p) {
+                if meta.is_file() {
+                    let p_dev_ino = file_dev_ino(&meta);
+                    for entry in &mut verified_par2_files {
+                        if entry.matches_path(&p, p_dev_ino) {
+                            entry.claimed = true;
+                        }
+                    }
+                }
+            }
+        }
+
         let data_job_files: Vec<&JobFileRecord> = non_recovery_files
             .iter()
             .copied()
             .filter(|f| !f.is_par2)
             .collect();
-        let mut extra_existing = 0usize;
+
+        // Pass 1: account for every data file still present at its DB path and claim any matching
+        // verified PAR2 disk file 1-to-1 so it cannot also cover a different missing DB file.
+        let mut unaccounted: Vec<&JobFileRecord> = Vec::new();
         for jf in &data_job_files {
             let p = work_dir.join(&jf.filename);
-            if verified_par2_paths.contains(&p) {
-                continue;
+            if let Ok(meta) = std::fs::metadata(&p) {
+                let len_ok = meta.is_file()
+                    && jf
+                        .actual_total_size
+                        .map(|sz| meta.len() == sz)
+                        .unwrap_or(meta.len() > 0);
+                if len_ok {
+                    let p_dev_ino = file_dev_ino(&meta);
+                    for entry in &mut verified_par2_files {
+                        if entry.matches_path(&p, p_dev_ino) {
+                            entry.claimed = true;
+                        }
+                    }
+                    continue;
+                }
             }
-            let ok = std::fs::metadata(&p)
-                .map(|m| {
-                    m.is_file()
-                        && jf
-                            .actual_total_size
-                            .map(|sz| m.len() == sz)
-                            .unwrap_or(m.len() > 0)
-                })
-                .unwrap_or(false);
-            if ok {
-                extra_existing += 1;
+            unaccounted.push(jf);
+        }
+
+        // Pass 2: every missing DB data file must match a distinct unclaimed verified PAR2 disk
+        // file by exact `(len, full_crc32)` — never guess by counts or lengths alone.
+        for jf in unaccounted {
+            let Some((expected_len, expected_crc32)) =
+                expected_job_file_len_and_crc32(store, &job.nzo_id, jf)
+            else {
+                return false;
+            };
+            let mut matched = false;
+            for entry in &mut verified_par2_files {
+                if entry.claimed || entry.len != expected_len {
+                    continue;
+                }
+                if entry.lazy_crc32() == Some(expected_crc32) {
+                    entry.claimed = true;
+                    matched = true;
+                    break;
+                }
+            }
+            if !matched {
+                return false;
             }
         }
-        return verified_par2_paths.len() + extra_existing >= data_job_files.len();
+        return true;
     }
 
-    if !has_postproc_stage || non_recovery_files.is_empty() {
+    if !has_postproc_stage {
         return false;
     }
     non_recovery_files.iter().all(|jf| {
@@ -201,6 +382,113 @@ fn verify_legacy_par2_postproc_resumable(
             })
             .unwrap_or(false)
     })
+}
+
+/// Blocking pre-download reconciliation for legacy jobs paused after PAR2 renamed obfuscated files
+/// on disk while `job_files` still holds the old names. Matches each missing completed non-PAR2 DB
+/// file 1-to-1 against intact `(len, hash_16k)`-verified canonical PAR2 files on disk by exact
+/// `(len, full_crc32)`, returning `(file_index, old_filename, new_canonical_rel)`.
+pub(super) fn reconcile_legacy_par2_renamed_files(
+    store: &StateStore,
+    nzo_id: &str,
+    work_dir: &Path,
+    ordered_files: &[JobFileRecord],
+    active_filenames: &HashSet<String>,
+) -> Vec<(usize, String, String)> {
+    if !work_dir.is_dir() {
+        return Vec::new();
+    }
+    let par2_paths = collect_par2_files_in_dir(work_dir);
+    if par2_paths.is_empty() {
+        return Vec::new();
+    }
+    let Ok(sets) = load_par2_metadata_files(&par2_paths) else {
+        return Vec::new();
+    };
+    if sets.is_empty() {
+        return Vec::new();
+    }
+
+    let present_dev_inos: HashSet<(u64, u64)> = ordered_files
+        .iter()
+        .filter_map(|f| std::fs::metadata(work_dir.join(&f.filename)).ok())
+        .filter(|m| m.is_file())
+        .filter_map(|m| file_dev_ino(&m))
+        .collect();
+
+    let mut candidates: Vec<VerifiedPar2DiskFile> = Vec::new();
+    for set in sets.values() {
+        for fid in &set.recovery_file_ids {
+            let Some(desc) = set.files.get(fid) else {
+                continue;
+            };
+            let Ok(target) = nzbrush_core::par2::safe_par2_target_path(work_dir, &desc.filename)
+            else {
+                continue;
+            };
+            let Some(canonical_rel) = path_rel_forward_slash(work_dir, &target) else {
+                continue;
+            };
+            if active_filenames.contains(&canonical_rel) {
+                continue;
+            }
+            let Ok((len, digest)) = nzbrush_core::par2::compute_file_prefix_16k_md5(&target) else {
+                continue;
+            };
+            if len != desc.length || digest != desc.hash_16k {
+                continue;
+            }
+            let dev_ino = std::fs::metadata(&target)
+                .ok()
+                .and_then(|m| file_dev_ino(&m));
+            if dev_ino.is_some_and(|di| present_dev_inos.contains(&di)) {
+                continue;
+            }
+            if !candidates.iter().any(|existing| {
+                existing.canonical_rel == canonical_rel || existing.matches_path(&target, dev_ino)
+            }) {
+                candidates.push(VerifiedPar2DiskFile {
+                    path: target,
+                    canonical_rel,
+                    len,
+                    dev_ino,
+                    crc32: None,
+                    claimed: false,
+                });
+            }
+        }
+    }
+
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+
+    let mut renames = Vec::new();
+    for jf in ordered_files {
+        if !jf.completed || jf.is_par2 || work_dir.join(&jf.filename).is_file() {
+            continue;
+        }
+        let Some((expected_len, expected_crc32)) =
+            expected_job_file_len_and_crc32(store, nzo_id, jf)
+        else {
+            continue;
+        };
+        for cand in &mut candidates {
+            if cand.claimed || cand.len != expected_len {
+                continue;
+            }
+            if cand.lazy_crc32() == Some(expected_crc32) {
+                cand.claimed = true;
+                renames.push((
+                    jf.file_index,
+                    jf.filename.clone(),
+                    cand.canonical_rel.clone(),
+                ));
+                break;
+            }
+        }
+    }
+    renames
 }
 
 pub(super) async fn register_existing_par2_in_dir_async(
@@ -666,6 +954,7 @@ impl NzbEngine {
         }
         let job_files = self.store.get_job_files(&job.nzo_id)?;
         Ok(verify_legacy_par2_postproc_resumable(
+            &self.store,
             &job.work_dir,
             job,
             &job_files,
@@ -673,7 +962,7 @@ impl NzbEngine {
     }
 
     /// Async wrapper running on-disk post-processing checkpoint / PAR2 verification off the
-    /// Tokio worker thread (used by `download_job_files` as a zero-redownload safety net).
+    /// Tokio worker thread (used by `download_job_files`, `resume_job_async`, and `retry_job_async`).
     pub(super) async fn can_resume_in_postproc_async(&self, job: &JobRecord) -> Result<bool> {
         if job.published || !job.work_dir.is_dir() {
             return Ok(false);
@@ -691,10 +980,11 @@ impl NzbEngine {
             return Ok(false);
         }
         let job_files = self.store.get_job_files(&job.nzo_id)?;
+        let store = Arc::clone(&self.store);
         let work_dir = job.work_dir.clone();
         let job_snap = job.clone();
         let valid = tokio::task::spawn_blocking(move || {
-            verify_legacy_par2_postproc_resumable(&work_dir, &job_snap, &job_files)
+            verify_legacy_par2_postproc_resumable(&store, &work_dir, &job_snap, &job_files)
         })
         .await
         .unwrap_or(false);

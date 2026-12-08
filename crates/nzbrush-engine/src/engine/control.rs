@@ -688,19 +688,23 @@ impl NzbEngine {
         Ok(true)
     }
 
-    pub fn resume_job(&self, nzo_id: &str) -> Result<bool> {
+    fn clear_resume_pause_state(&self, nzo_id: &str) {
         self.paused_jobs.lock().remove(nzo_id);
         self.deferred_job_rounds.lock().remove(nzo_id);
         if let Some(wait) = self.deferred_jobs.lock().remove(nzo_id) {
             self.pool
                 .clear_provider_backoff_for_server(&wait.server_name);
         }
+    }
+
+    fn apply_resume_job(&self, nzo_id: &str, resume_in_postproc: bool) -> Result<bool> {
+        self.clear_resume_pause_state(nzo_id);
         let Some(mut job) = self.store.get_job(nzo_id)? else {
             return Ok(false);
         };
         job.paused = false;
         if job.status == JobStatus::Paused {
-            job.status = if self.can_resume_in_postproc(&job)? {
+            job.status = if resume_in_postproc {
                 JobStatus::Verifying
             } else {
                 JobStatus::Queued
@@ -711,6 +715,34 @@ impl NzbEngine {
         self.queue_was_active.store(true, Ordering::SeqCst);
         self.notify_queue();
         Ok(true)
+    }
+
+    pub fn resume_job(&self, nzo_id: &str) -> Result<bool> {
+        let Some(job) = self.store.get_job(nzo_id)? else {
+            self.clear_resume_pause_state(nzo_id);
+            return Ok(false);
+        };
+        let resume_in_postproc = if job.status == JobStatus::Paused {
+            self.can_resume_in_postproc(&job)?
+        } else {
+            false
+        };
+        self.apply_resume_job(nzo_id, resume_in_postproc)
+    }
+
+    /// Non-blocking async variant of [`Self::resume_job`] for Tokio handlers and async engine
+    /// paths: runs on-disk post-processing checkpoint / PAR2 verification on `spawn_blocking`.
+    pub async fn resume_job_async(&self, nzo_id: &str) -> Result<bool> {
+        let Some(job) = self.store.get_job(nzo_id)? else {
+            self.clear_resume_pause_state(nzo_id);
+            return Ok(false);
+        };
+        let resume_in_postproc = if job.status == JobStatus::Paused {
+            self.can_resume_in_postproc_async(&job).await?
+        } else {
+            false
+        };
+        self.apply_resume_job(nzo_id, resume_in_postproc)
     }
 
     pub(super) fn should_pause_download(&self, job: &JobRecord) -> bool {

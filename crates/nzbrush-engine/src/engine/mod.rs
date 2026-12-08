@@ -835,7 +835,7 @@ impl NzbEngine {
         if let Ok(active) = self.store.list_active_jobs() {
             for cand in active {
                 if cand.duplicate_of.as_deref() == Some(job.nzo_id.as_str()) && cand.paused {
-                    let _ = self.resume_job(&cand.nzo_id);
+                    let _ = self.resume_job_async(&cand.nzo_id).await;
                     let _ = self.change_job_priority(&cand.nzo_id, Priority::Normal);
                     break;
                 }

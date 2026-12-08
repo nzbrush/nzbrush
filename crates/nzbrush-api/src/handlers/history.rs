@@ -456,7 +456,11 @@ pub(super) async fn handle_retry(
                 .retry_with_replacement_nzb(nzo_id, name, bytes, password.clone())
                 .await
         }
-        _ => engine.retry_job(nzo_id, nzb_bytes, password.clone()),
+        _ => {
+            engine
+                .retry_job_async(nzo_id, nzb_bytes, password.clone())
+                .await
+        }
     };
     if let (Ok(RetryOutcome::Refused(_)), Some((name, bytes))) = (&outcome, &uploaded) {
         if has_job && !engine.history_retry_available(nzo_id) {

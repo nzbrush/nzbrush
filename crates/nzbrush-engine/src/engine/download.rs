@@ -2,10 +2,11 @@ use super::checkpoint::{
     apply_par2_spec_to_active_file, backfill_par2_for_assembler_async, cached_resume_matches_disk,
     compute_streaming_par2_slice_work, compute_streaming_par2_work, disk_signature_matches,
     drain_direct_unpack_ordered, finalize_or_defer_active_file, finalize_unmatched_deferred_files,
-    flush_segment_db_batches, probe_disk_prefix, register_existing_par2_in_dir_async,
-    resolve_par2_spec_for_assembler, resolve_par2_spec_from_probe,
-    resolve_par2_spec_with_gen_cache, validate_frame_against_spec, ActiveFileState,
-    DeferredTentativeFile, DiskPrefixProbe, DownloadPhaseOutcome, StreamingPar2Work,
+    flush_segment_db_batches, probe_disk_prefix, reconcile_legacy_par2_renamed_files,
+    register_existing_par2_in_dir_async, resolve_par2_spec_for_assembler,
+    resolve_par2_spec_from_probe, resolve_par2_spec_with_gen_cache, validate_frame_against_spec,
+    ActiveFileState, DeferredTentativeFile, DiskPrefixProbe, DownloadPhaseOutcome,
+    StreamingPar2Work,
 };
 use super::*;
 
@@ -170,6 +171,51 @@ impl NzbEngine {
                 direct_unpack_report: du_report.map(Box::new),
                 bytes_tried: job.bytes_downloaded.max(job.bytes_total),
             });
+        }
+
+        // Pre-download legacy PAR2-rename reconciliation: when `.par2` metadata is already on disk
+        // and some completed non-PAR2 files are missing at their stored DB filenames (e.g. a
+        // pre-upgrade job paused after PAR2 renamed obfuscated volumes, then resumed with one
+        // volume deleted), reconcile intact canonical PAR2 files into `job_files` via exact
+        // `(len, full_crc32)` matching so only genuinely missing files are re-fetched over NNTP.
+        if streaming_par2.has_registered_specs()
+            && ordered_files
+                .iter()
+                .any(|f| f.completed && !f.is_par2 && !job.work_dir.join(&f.filename).is_file())
+        {
+            let store_for_reconcile = Arc::clone(&self.store);
+            let nzo_id_for_reconcile = job.nzo_id.clone();
+            let work_dir_for_reconcile = job.work_dir.clone();
+            let ordered_snap = ordered_files.clone();
+            let active_names: HashSet<String> = all_files
+                .iter()
+                .filter(|f| !f.deleted)
+                .map(|f| f.filename.replace('\\', "/"))
+                .collect();
+            let renames = tokio::task::spawn_blocking(move || {
+                reconcile_legacy_par2_renamed_files(
+                    &store_for_reconcile,
+                    &nzo_id_for_reconcile,
+                    &work_dir_for_reconcile,
+                    &ordered_snap,
+                    &active_names,
+                )
+            })
+            .await
+            .unwrap_or_default();
+            for (file_index, old_name, new_name) in renames {
+                if self
+                    .store
+                    .rename_job_file(&job.nzo_id, &old_name, &new_name)?
+                {
+                    if let Some(f) = ordered_files
+                        .iter_mut()
+                        .find(|f| f.file_index == file_index)
+                    {
+                        f.filename = new_name;
+                    }
+                }
+            }
         }
 
         // Completed data files whose names do not match a registered descriptor need their leading
