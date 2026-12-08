@@ -756,10 +756,49 @@ impl StateStore {
         Ok(())
     }
 
-    /// Merge missing files/segments from a supplemental NZB into an existing job for Retry.
-    /// Already-verified segments are preserved untouched!
-    pub fn merge_retry_nzb(&self, nzo_id: &str, new_nzb: &NzbDocument) -> Result<usize> {
-        let existing_files = self.get_job_files(nzo_id)?;
+    fn check_retry_eligible_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        nzo_id: &str,
+        allowed_statuses: &[&str],
+    ) -> Result<std::result::Result<String, String>> {
+        let row: Option<(String, i32)> = tx
+            .query_row(
+                "SELECT status, published FROM jobs WHERE nzo_id = ?1",
+                params![nzo_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(db_err)?;
+        let Some((status, published)) = row else {
+            return Ok(Err("No such job".into()));
+        };
+        if published != 0 {
+            return Ok(Err(
+                "Files were already published; retry with a replacement NZB".into(),
+            ));
+        }
+        if !allowed_statuses.contains(&status.as_str()) {
+            return Ok(Err(format!("Job is {status}, not a failed attempt")));
+        }
+        Ok(Ok(status))
+    }
+
+    fn merge_retry_nzb_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        nzo_id: &str,
+        new_nzb: &NzbDocument,
+        new_password: Option<&str>,
+        clear_postproc_checkpoint: bool,
+    ) -> Result<usize> {
+        let existing_files: Vec<JobFileRecord> = query_rows(
+            tx,
+            "SELECT nzo_id, file_index, filename, subject, poster, post_date, declared_bytes,
+                    actual_total_size, declared_crc32, groups_json, is_par2, is_par2_recovery,
+                    completed, deleted
+             FROM job_files WHERE nzo_id = ?1 ORDER BY file_order ASC, file_index ASC",
+            params![nzo_id],
+            row_to_job_file,
+        )?;
         let mut by_name: HashMap<String, usize> = existing_files
             .iter()
             .map(|f| (f.filename.clone(), f.file_index))
@@ -771,9 +810,6 @@ impl StateStore {
             .unwrap_or(0);
 
         let mut added_segments = 0usize;
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction().map_err(db_err)?;
-
         {
             let mut upsert_seg_stmt = tx
                 .prepare_cached(
@@ -796,7 +832,7 @@ impl StateStore {
                     let idx = next_fidx;
                     next_fidx += 1;
                     by_name.insert(file.filename.clone(), idx);
-                    insert_job_file_row(&tx, nzo_id, idx, file)?;
+                    insert_job_file_row(tx, nzo_id, idx, file)?;
                     idx
                 };
                 let fidx_i64 = fidx as i64;
@@ -816,8 +852,16 @@ impl StateStore {
             }
         }
 
+        if clear_postproc_checkpoint {
+            tx.execute(
+                "DELETE FROM postproc_checkpoints WHERE nzo_id = ?1",
+                params![nzo_id],
+            )
+            .map_err(db_err)?;
+        }
+
         // Reconcile historical PAR2 recovery volume flags while preserving verified segments
-        Self::reconcile_par2_recovery_flags_on_conn(&tx, Some(nzo_id))?;
+        Self::reconcile_par2_recovery_flags_on_conn(tx, Some(nzo_id))?;
 
         // Also reset any non-verified segments in existing files back to pending so retry fetches only missing
         tx.execute(
@@ -835,19 +879,64 @@ impl StateStore {
             )
             .map_err(db_err)?;
 
+        if let Some(pw) = new_password {
+            tx.execute(
+                "UPDATE jobs SET password = ?2 WHERE nzo_id = ?1",
+                params![nzo_id, pw],
+            )
+            .map_err(db_err)?;
+        }
+
         tx.execute(
             "UPDATE jobs SET bytes_total = ?2, status = 'Queued', paused = 0, fail_message = '',
                              completed_at = NULL, published = 0, retry_count = retry_count + 1
-             WHERE nzo_id = ?1",
+             WHERE nzo_id = ?1 AND published = 0",
             params![nzo_id, total],
         )
         .map_err(db_err)?;
 
-        tx.commit().map_err(db_err)?;
+        tx.execute("DELETE FROM history WHERE nzo_id = ?1", params![nzo_id])
+            .map_err(db_err)?;
+
         Ok(added_segments)
     }
 
+    /// Merge missing files/segments from a supplemental NZB into an existing retryable job.
+    /// Already-verified segments are preserved untouched; refuses published or active/completed jobs.
+    pub fn merge_retry_nzb(&self, nzo_id: &str, new_nzb: &NzbDocument) -> Result<usize> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction().map_err(db_err)?;
+        if let Err(reason) =
+            Self::check_retry_eligible_in_tx(&tx, nzo_id, &["Failed", "Queued", "Paused"])?
+        {
+            return Err(NzbError::Database(reason));
+        }
+        let added = Self::merge_retry_nzb_in_tx(&tx, nzo_id, new_nzb, None, false)?;
+        tx.commit().map_err(db_err)?;
+        Ok(added)
+    }
+
+    /// Atomically validate that `nzo_id` is still in `Queued` or `Paused` (and unpublished)
+    /// inside a single SQLite transaction, merge a supplemental NZB, clear any stale postproc
+    /// checkpoint, update optional password, and remove any stale history row.
+    pub fn merge_retry_nzb_in_place_tx(
+        &self,
+        nzo_id: &str,
+        new_nzb: &NzbDocument,
+        new_password: Option<&str>,
+    ) -> Result<std::result::Result<usize, String>> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction().map_err(db_err)?;
+        if let Err(reason) = Self::check_retry_eligible_in_tx(&tx, nzo_id, &["Queued", "Paused"])? {
+            return Ok(Err(reason));
+        }
+        let added = Self::merge_retry_nzb_in_tx(&tx, nzo_id, new_nzb, new_password, true)?;
+        tx.commit().map_err(db_err)?;
+        Ok(Ok(added))
+    }
+
     /// Reset only missing/failed segments back to pending for missing-only retry.
+    /// Refuses published or non-retryable jobs inside the same SQLite transaction.
     pub fn reset_missing_segments_for_retry(
         &self,
         nzo_id: &str,
@@ -855,6 +944,12 @@ impl StateStore {
     ) -> Result<usize> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction().map_err(db_err)?;
+
+        if let Err(reason) =
+            Self::check_retry_eligible_in_tx(&tx, nzo_id, &["Failed", "Queued", "Paused"])?
+        {
+            return Err(NzbError::Database(reason));
+        }
 
         Self::reconcile_par2_recovery_flags_on_conn(&tx, Some(nzo_id))?;
 
@@ -877,7 +972,7 @@ impl StateStore {
         tx.execute(
             "UPDATE jobs SET status = 'Queued', paused = 0, fail_message = '',
                              completed_at = NULL, published = 0, retry_count = retry_count + 1
-             WHERE nzo_id = ?1",
+             WHERE nzo_id = ?1 AND published = 0",
             params![nzo_id],
         )
         .map_err(db_err)?;
@@ -887,5 +982,117 @@ impl StateStore {
 
         tx.commit().map_err(db_err)?;
         Ok(reset_count)
+    }
+
+    /// Atomically validate inside one SQLite transaction that `nzo_id` is still `Queued` or
+    /// `Paused` (and unpublished) before transitioning it for an in-place retry (either directly
+    /// to `Verifying` when `resume_in_postproc && status == 'Paused'` or resetting missing
+    /// segments back to `Queued`). Prevents concurrent completion/publish from being overwritten.
+    pub fn retry_in_place_tx(
+        &self,
+        nzo_id: &str,
+        new_password: Option<String>,
+        resume_in_postproc: bool,
+    ) -> Result<std::result::Result<(), String>> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction().map_err(db_err)?;
+
+        let current_status =
+            match Self::check_retry_eligible_in_tx(&tx, nzo_id, &["Queued", "Paused"])? {
+                Ok(st) => st,
+                Err(reason) => return Ok(Err(reason)),
+            };
+
+        if resume_in_postproc && current_status == "Paused" {
+            if let Some(pw) = new_password {
+                tx.execute(
+                    "UPDATE jobs SET password = ?2 WHERE nzo_id = ?1",
+                    params![nzo_id, pw],
+                )
+                .map_err(db_err)?;
+            }
+            tx.execute(
+                "UPDATE jobs SET status = 'Verifying', paused = 0, fail_message = '',
+                                 completed_at = NULL, retry_count = retry_count + 1
+                 WHERE nzo_id = ?1 AND status = 'Paused' AND published = 0",
+                params![nzo_id],
+            )
+            .map_err(db_err)?;
+        } else {
+            Self::reconcile_par2_recovery_flags_on_conn(&tx, Some(nzo_id))?;
+            tx.execute(
+                "UPDATE job_segments SET state = 'pending', attempts = 0
+                 WHERE nzo_id = ?1 AND state != 'verified'",
+                params![nzo_id],
+            )
+            .map_err(db_err)?;
+            if let Some(pw) = new_password {
+                tx.execute(
+                    "UPDATE jobs SET password = ?2 WHERE nzo_id = ?1",
+                    params![nzo_id, pw],
+                )
+                .map_err(db_err)?;
+            }
+            tx.execute(
+                "UPDATE jobs SET status = 'Queued', paused = 0, fail_message = '',
+                                 completed_at = NULL, published = 0, retry_count = retry_count + 1
+                 WHERE nzo_id = ?1 AND status IN ('Queued', 'Paused') AND published = 0",
+                params![nzo_id],
+            )
+            .map_err(db_err)?;
+        }
+
+        tx.execute("DELETE FROM history WHERE nzo_id = ?1", params![nzo_id])
+            .map_err(db_err)?;
+
+        tx.commit().map_err(db_err)?;
+        Ok(Ok(()))
+    }
+
+    /// Atomically resume a non-terminal job inside one SQLite transaction. Leaves `Completed`,
+    /// `Failed`, and `Deleted` rows untouched and returns `Ok(false)` for them or missing rows.
+    pub fn resume_job_tx(&self, nzo_id: &str, resume_in_postproc: bool) -> Result<bool> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction().map_err(db_err)?;
+
+        let status: Option<String> = tx
+            .query_row(
+                "SELECT status FROM jobs WHERE nzo_id = ?1",
+                params![nzo_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_err)?;
+
+        let Some(status) = status else {
+            return Ok(false);
+        };
+        if matches!(status.as_str(), "Completed" | "Failed" | "Deleted") {
+            return Ok(false);
+        }
+
+        if status == "Paused" {
+            let next_status = if resume_in_postproc {
+                "Verifying"
+            } else {
+                "Queued"
+            };
+            tx.execute(
+                "UPDATE jobs SET paused = 0, status = ?2, fail_message = ''
+                 WHERE nzo_id = ?1 AND status = 'Paused'",
+                params![nzo_id, next_status],
+            )
+            .map_err(db_err)?;
+        } else {
+            tx.execute(
+                "UPDATE jobs SET paused = 0
+                 WHERE nzo_id = ?1 AND status NOT IN ('Completed', 'Failed', 'Deleted')",
+                params![nzo_id],
+            )
+            .map_err(db_err)?;
+        }
+
+        tx.commit().map_err(db_err)?;
+        Ok(true)
     }
 }

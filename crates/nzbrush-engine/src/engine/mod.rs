@@ -394,6 +394,8 @@ pub struct NzbEngine {
     flush_done_notify: Arc<tokio::sync::Notify>,
     active_streams: Mutex<Vec<ActiveStreamEntry>>,
     next_stream_id: AtomicU64,
+    #[cfg(test)]
+    pub(super) retry_pre_apply_hook: Mutex<Option<Arc<tokio::sync::Barrier>>>,
 }
 
 impl NzbEngine {

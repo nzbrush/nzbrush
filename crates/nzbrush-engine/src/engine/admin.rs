@@ -1375,8 +1375,7 @@ impl NzbEngine {
             return match job.status {
                 JobStatus::Failed => self.retry_failed_job(&job, supplemental_nzb, new_password),
                 JobStatus::Queued | JobStatus::Paused => {
-                    self.retry_in_place(nzo_id, supplemental_nzb, new_password)?;
-                    Ok(RetryOutcome::Started(nzo_id.to_string()))
+                    self.retry_in_place(nzo_id, supplemental_nzb, new_password)
                 }
                 _ => Ok(RetryOutcome::Refused(format!(
                     "Job is {}, not a failed attempt",
@@ -1413,8 +1412,7 @@ impl NzbEngine {
                 JobStatus::Failed => self.retry_failed_job(&job, supplemental_nzb, new_password),
                 JobStatus::Queued | JobStatus::Paused => {
                     self.retry_in_place_async(nzo_id, supplemental_nzb, new_password)
-                        .await?;
-                    Ok(RetryOutcome::Started(nzo_id.to_string()))
+                        .await
                 }
                 _ => Ok(RetryOutcome::Refused(format!(
                     "Job is {}, not a failed attempt",
@@ -1523,7 +1521,7 @@ impl NzbEngine {
         nzo_id: &str,
         supplemental_nzb: Option<&[u8]>,
         new_password: Option<String>,
-    ) -> Result<()> {
+    ) -> Result<RetryOutcome> {
         let resume_in_postproc = if supplemental_nzb.is_none() {
             match self.store.get_job(nzo_id)? {
                 Some(job) if job.status == JobStatus::Paused && !job.published => {
@@ -1542,7 +1540,7 @@ impl NzbEngine {
         nzo_id: &str,
         supplemental_nzb: Option<&[u8]>,
         new_password: Option<String>,
-    ) -> Result<()> {
+    ) -> Result<RetryOutcome> {
         let resume_in_postproc = if supplemental_nzb.is_none() {
             match self.store.get_job(nzo_id)? {
                 Some(job) if job.status == JobStatus::Paused && !job.published => {
@@ -1553,6 +1551,13 @@ impl NzbEngine {
         } else {
             false
         };
+        #[cfg(test)]
+        {
+            let hook = self.retry_pre_apply_hook.lock().take();
+            if let Some(barrier) = hook {
+                barrier.wait().await;
+            }
+        }
         self.apply_retry_in_place(nzo_id, supplemental_nzb, new_password, resume_in_postproc)
     }
 
@@ -1562,40 +1567,41 @@ impl NzbEngine {
         supplemental_nzb: Option<&[u8]>,
         new_password: Option<String>,
         resume_in_postproc: bool,
-    ) -> Result<()> {
-        self.pending_postproc.lock().remove(nzo_id);
-        self.clear_clean_resume_cache_for_job(nzo_id);
+    ) -> Result<RetryOutcome> {
+        if self.active_download_ids.lock().contains(nzo_id)
+            || self.active_postproc_ids.lock().contains(nzo_id)
+        {
+            return Ok(RetryOutcome::Refused(
+                "Job is currently active and cannot be retried in place".into(),
+            ));
+        }
+
         if let Some(raw) = supplemental_nzb {
-            let _ = self.store.clear_postproc_checkpoint(nzo_id);
             let allow_inc = self.config.lock().allow_incomplete_nzb;
             let parsed = parse_nzb(raw, allow_inc)?;
-            self.store.merge_retry_nzb(nzo_id, &parsed.document)?;
-            if let Some(pw) = new_password {
-                self.change_job_options(nzo_id, None, None, None, Some(pw))?;
-            }
-        } else if let Some(mut job) = self.store.get_job(nzo_id)? {
-            if resume_in_postproc && job.status == JobStatus::Paused && !job.published {
-                if let Some(pw) = new_password {
-                    job.password = Some(pw);
-                }
-                job.paused = false;
-                job.status = JobStatus::Verifying;
-                job.fail_message.clear();
-                job.completed_at = None;
-                job.retry_count = job.retry_count.saturating_add(1);
-                self.store.update_job(&job)?;
-                let _ = self.store.delete_history_item(nzo_id);
-            } else {
-                self.store
-                    .reset_missing_segments_for_retry(nzo_id, new_password)?;
+            match self.store.merge_retry_nzb_in_place_tx(
+                nzo_id,
+                &parsed.document,
+                new_password.as_deref(),
+            )? {
+                Ok(_) => {}
+                Err(reason) => return Ok(RetryOutcome::Refused(reason)),
             }
         } else {
-            self.store
-                .reset_missing_segments_for_retry(nzo_id, new_password)?;
+            match self
+                .store
+                .retry_in_place_tx(nzo_id, new_password, resume_in_postproc)?
+            {
+                Ok(()) => {}
+                Err(reason) => return Ok(RetryOutcome::Refused(reason)),
+            }
         }
+
+        self.pending_postproc.lock().remove(nzo_id);
+        self.clear_clean_resume_cache_for_job(nzo_id);
         self.queue_was_active.store(true, Ordering::SeqCst);
         self.notify_queue();
-        Ok(())
+        Ok(RetryOutcome::Started(nzo_id.to_string()))
     }
 
     /// Retry a failed History row from a replacement NZB when nothing is left to resume

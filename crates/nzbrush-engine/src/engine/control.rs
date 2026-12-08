@@ -698,20 +698,11 @@ impl NzbEngine {
     }
 
     fn apply_resume_job(&self, nzo_id: &str, resume_in_postproc: bool) -> Result<bool> {
+        let resumed = self.store.resume_job_tx(nzo_id, resume_in_postproc)?;
         self.clear_resume_pause_state(nzo_id);
-        let Some(mut job) = self.store.get_job(nzo_id)? else {
+        if !resumed {
             return Ok(false);
-        };
-        job.paused = false;
-        if job.status == JobStatus::Paused {
-            job.status = if resume_in_postproc {
-                JobStatus::Verifying
-            } else {
-                JobStatus::Queued
-            };
-            job.fail_message.clear();
         }
-        self.store.update_job(&job)?;
         self.queue_was_active.store(true, Ordering::SeqCst);
         self.notify_queue();
         Ok(true)
@@ -986,6 +977,8 @@ impl NzbEngine {
             flush_done_notify: Arc::new(tokio::sync::Notify::new()),
             active_streams: Mutex::new(Vec::new()),
             next_stream_id: AtomicU64::new(1),
+            #[cfg(test)]
+            retry_pre_apply_hook: Mutex::new(None),
         });
 
         // Apply startup schedule recomputation
