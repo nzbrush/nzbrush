@@ -303,6 +303,11 @@ pub fn detect_archive_format(path: &Path) -> Option<ArchiveFormat> {
     if super::rar_recovery::is_rar_rev_file(path) {
         return None;
     }
+    // Split 7z continuation volumes (`.7z.002`, `.7z.003`, ...) contain raw payload slices and
+    // must never be misclassified as ZIP/RAR/TAR if their leading bytes happen to match another magic.
+    if super::sevenz::is_7z_continuation_volume(path) {
+        return Some(ArchiveFormat::SevenZ);
+    }
     let mut header = [0u8; 8];
     if let Ok(mut f) = File::open(path) {
         let n = f.read(&mut header).unwrap_or(0);
@@ -355,7 +360,7 @@ pub fn detect_archive_format(path: &Path) -> Option<ArchiveFormat> {
         Some(ArchiveFormat::Tar)
     } else if lower.ends_with(".zip") {
         Some(ArchiveFormat::Zip)
-    } else if lower.ends_with(".7z") {
+    } else if lower.ends_with(".7z") || super::sevenz::parse_7z_volume_name(&lower).is_some() {
         Some(ArchiveFormat::SevenZ)
     } else {
         None

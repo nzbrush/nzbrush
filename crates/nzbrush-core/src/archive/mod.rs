@@ -3,6 +3,7 @@ mod io_helpers;
 pub mod rar;
 mod rar_extract;
 pub mod rar_recovery;
+mod sevenz;
 #[cfg(test)]
 mod tests;
 
@@ -16,13 +17,18 @@ pub use rar_extract::{
     rar_volume_order, read_rar_stored_entries, sort_rar_volumes_within_sets, DirectUnpacker,
     ParsedRarVolume, RarVolumeScheme,
 };
+pub use sevenz::{
+    create_7z_volumes, discover_7z_volumes, is_7z_continuation_volume, parse_7z_volume_name,
+    parse_7z_volume_path, select_7z_entrypoints, ParsedSevenZVolume, SevenZVolumeSetError,
+};
 
 use crate::error::{NzbError, Result};
 use bzip2::read::BzDecoder;
 use flate2::read::GzDecoder;
-use formats::{extract_7z, extract_tar, extract_zip};
+use formats::{extract_tar, extract_zip};
 use io_helpers::{check_cancelled, CancellableReader};
 use rar_extract::{discover_rar_volumes_cancellable, extract_rar_volumes};
+use sevenz::extract_7z_volumes;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -104,7 +110,14 @@ pub fn extract_archive_set_with_options(
             extract_tar(dec, first_volume, dest_dir, options, fmt, cancel)
         }
         ArchiveFormat::Zip => extract_zip(first_volume, dest_dir, options, passwords, cancel),
-        ArchiveFormat::SevenZ => extract_7z(first_volume, dest_dir, options, passwords, cancel),
+        ArchiveFormat::SevenZ => extract_7z_volumes(
+            first_volume,
+            all_dir_files,
+            dest_dir,
+            options,
+            passwords,
+            cancel,
+        ),
         ArchiveFormat::Rar4 | ArchiveFormat::Rar5 => {
             let volumes = discover_rar_volumes_cancellable(first_volume, all_dir_files, cancel)?;
             extract_rar_volumes(&volumes, dest_dir, options, passwords, fmt, cancel)

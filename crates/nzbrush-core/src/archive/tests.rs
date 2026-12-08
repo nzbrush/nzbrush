@@ -1886,3 +1886,386 @@ fn test_sort_rar_volumes_within_sets_reorders_only_set_slots() {
     sort_rar_volumes_within_sets(&mut already, |n| Some(*n));
     assert_eq!(already, vec!["a.rar", "a.r00", "a.r01", "b.bin"]);
 }
+
+#[test]
+fn test_multivolume_reader_seek_cross_boundary_zero_read_and_premature_eof() {
+    use super::sevenz::MultiVolumeReader;
+    use std::io::{Read, Seek, SeekFrom};
+
+    let dir = tempdir().unwrap();
+    let v1 = dir.path().join("set.7z.001");
+    let v2 = dir.path().join("set.7z.002");
+    let v3 = dir.path().join("set.7z.003");
+    let v4 = dir.path().join("set.7z.004");
+    std::fs::write(&v1, b"AAAA").unwrap();
+    std::fs::write(&v2, b"").unwrap(); // 0-byte volume
+    std::fs::write(&v3, b"BBBBBB").unwrap();
+    std::fs::write(&v4, b"CCCC").unwrap();
+
+    let vols = vec![v1.clone(), v2.clone(), v3.clone(), v4.clone()];
+    let mut r = MultiVolumeReader::open(&vols).unwrap();
+    assert_eq!(r.total_len(), 14);
+
+    // Zero-byte read leaves position unchanged
+    let mut empty = [];
+    assert_eq!(r.read(&mut empty).unwrap(), 0);
+    assert_eq!(r.stream_position().unwrap(), 0);
+
+    // Full cross-volume read skipping 0-byte volume seamlessly
+    let mut all = Vec::new();
+    r.read_to_end(&mut all).unwrap();
+    assert_eq!(all, b"AAAABBBBBBCCCC");
+    assert_eq!(r.read(&mut [0u8; 4]).unwrap(), 0);
+
+    // SeekFrom::End, SeekFrom::Current, and SeekFrom::Start across volume boundaries
+    assert_eq!(r.seek(SeekFrom::End(-6)).unwrap(), 8);
+    let mut tail = [0u8; 6];
+    r.read_exact(&mut tail).unwrap();
+    assert_eq!(&tail, b"BBCCCC");
+
+    assert_eq!(r.seek(SeekFrom::Current(-12)).unwrap(), 2);
+    let mut mid = [0u8; 5];
+    r.read_exact(&mut mid).unwrap();
+    assert_eq!(&mid, b"AABBB");
+
+    assert!(r.seek(SeekFrom::End(-15)).is_err());
+    assert!(r.seek(SeekFrom::Current(-100)).is_err());
+
+    // Premature EOF: shrink v4 after open -> read must error with UnexpectedEof (not silent EOF)
+    let mut r2 = MultiVolumeReader::open(&vols).unwrap();
+    std::fs::write(&v4, b"CC").unwrap();
+    r2.seek(SeekFrom::Start(10)).unwrap();
+    let mut buf = [0u8; 4];
+    let err = r2.read_exact(&mut buf).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+}
+
+#[test]
+fn test_7z_volume_discovery_entrypoints_and_continuation_magic() {
+    let dir = tempdir().unwrap();
+    let sub_a = dir.path().join("A");
+    let sub_b = dir.path().join("B");
+    std::fs::create_dir_all(&sub_a).unwrap();
+    std::fs::create_dir_all(&sub_b).unwrap();
+
+    // Create 11 volumes out of order (verifies numeric sort .002 before .010, .011)
+    let mut files = Vec::new();
+    for i in [11u32, 2, 10, 1, 3, 4, 5, 6, 7, 8, 9] {
+        let p = sub_a.join(format!("Release.7z.{i:03}"));
+        let body: &[u8] = if i == 1 {
+            b"\x37\x7A\xBC\xAF\x27\x1C\x00\x04rest"
+        } else if i == 2 {
+            // Leading bytes happen to match ZIP magic; continuation volume must stay SevenZ!
+            b"PK\x03\x04random_payload"
+        } else {
+            b"payload"
+        };
+        std::fs::write(&p, body).unwrap();
+        files.push(p);
+    }
+    let single = sub_a.join("Release.7z");
+    std::fs::write(&single, b"\x37\x7A\xBC\xAF\x27\x1C\x00\x04single").unwrap();
+    files.push(single.clone());
+
+    let sibling = sub_b.join("Release.7z.001");
+    std::fs::write(&sibling, b"\x37\x7A\xBC\xAF\x27\x1C\x00\x04sib").unwrap();
+    files.push(sibling.clone());
+
+    assert_eq!(
+        detect_archive_format(&sub_a.join("Release.7z.002")),
+        Some(ArchiveFormat::SevenZ),
+        "continuation .7z.002 with accidental PK magic must not be misclassified as Zip"
+    );
+
+    let eps = select_7z_entrypoints(&files);
+    assert_eq!(
+        eps,
+        vec![
+            sub_a.join("Release.7z.001"),
+            single.clone(),
+            sibling.clone()
+        ]
+    );
+
+    let discovered = discover_7z_volumes(&sub_a.join("Release.7z.001"), &files).unwrap();
+    assert_eq!(discovered.len(), 11);
+    assert_eq!(discovered[0], sub_a.join("Release.7z.001"));
+    assert_eq!(discovered[9], sub_a.join("Release.7z.010"));
+    assert_eq!(discovered[10], sub_a.join("Release.7z.011"));
+
+    // Duplicate volume number (`.01` and `.001`) must error explicitly
+    let dup = sub_a.join("Release.7z.01");
+    std::fs::write(&dup, b"dup").unwrap();
+    let mut with_dup = files.clone();
+    with_dup.push(dup);
+    assert!(matches!(
+        discover_7z_volumes(&sub_a.join("Release.7z.001"), &with_dup),
+        Err(SevenZVolumeSetError::DuplicateVolume {
+            volume_number: 1,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn test_encrypted_multivolume_7z_success_wrong_password_and_structural_errors() {
+    let dir = tempdir().unwrap();
+    let gen_bytes = |seed: u64, len: usize| -> Vec<u8> {
+        let mut s = seed;
+        (0..len)
+            .map(|_| {
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (s >> 33) as u8
+            })
+            .collect()
+    };
+    let payload_a = gen_bytes(0xA11CE, 16_384);
+    let payload_b = gen_bytes(0xBEEF, 8_192);
+
+    // Split into small volumes (~4 KiB) so the encrypted archive spans many volumes and the
+    // end header sits strictly in the final volume (mirroring the 41-volume 2.66 GiB failure).
+    let vol_dir = dir.path().join("vols");
+    let vols = create_7z_volumes(
+        &[("dir/alpha.txt", &payload_a), ("beta.bin", &payload_b)],
+        &vol_dir,
+        "pack",
+        4096,
+        Some("Secret7zPass!"),
+        true,
+    )
+    .unwrap();
+    assert!(
+        vols.len() >= 4,
+        "expected >= 4 split volumes, got {}",
+        vols.len()
+    );
+
+    let good_pws = vec![
+        PasswordCandidate {
+            source: "wrong_cand".into(),
+            value: "nope".into(),
+        },
+        PasswordCandidate {
+            source: "nzb_meta".into(),
+            value: "Secret7zPass!".into(),
+        },
+    ];
+    let bad_pws = vec![PasswordCandidate {
+        source: "nzb_meta".into(),
+        value: "WrongPass!".into(),
+    }];
+
+    // 1. Correct password -> extracts all files and reports ALL source volumes
+    let out_ok = dir.path().join("out_ok");
+    match extract_archive_set(&vols[0], &vols, &out_ok, false, &good_pws).unwrap() {
+        ExtractOutcome::Success(rep) => {
+            assert_eq!(rep.format, ArchiveFormat::SevenZ);
+            assert!(rep.encrypted);
+            assert_eq!(rep.used_password_source.as_deref(), Some("nzb_meta"));
+            assert_eq!(rep.source_volumes, vols);
+            assert_eq!(
+                std::fs::read(out_ok.join("dir/alpha.txt")).unwrap(),
+                payload_a
+            );
+            assert_eq!(std::fs::read(out_ok.join("beta.bin")).unwrap(), payload_b);
+        }
+        other => panic!("expected Success for multi-volume encrypted 7z, got {other:?}"),
+    }
+
+    // 2. Wrong password -> WrongPassword (never leaves partial output)
+    let out_wrong = dir.path().join("out_wrong");
+    match extract_archive_set(&vols[0], &vols, &out_wrong, false, &bad_pws).unwrap() {
+        ExtractOutcome::WrongPassword { encrypted: true } => {}
+        other => panic!("expected WrongPassword, got {other:?}"),
+    }
+    assert!(
+        std::fs::read_dir(&out_wrong).unwrap().next().is_none(),
+        "failed password attempt must not leave partial output files"
+    );
+
+    // 3. Missing first volume (.002..N only) WITH candidate password -> Corrupt (NOT WrongPassword!)
+    let missing_first = &vols[1..];
+    match extract_archive_set(
+        &missing_first[0],
+        missing_first,
+        &dir.path().join("out_mf"),
+        false,
+        &good_pws,
+    )
+    .unwrap()
+    {
+        ExtractOutcome::Corrupt(msg) => {
+            assert!(
+                msg.contains("missing first volume"),
+                "unexpected msg: {msg}"
+            );
+        }
+        other => panic!("missing first volume must return Corrupt, got {other:?}"),
+    }
+
+    // 4. Missing middle volume WITH candidate password -> Corrupt (NOT WrongPassword!)
+    let mut missing_mid = vols.clone();
+    missing_mid.remove(1);
+    match extract_archive_set(
+        &missing_mid[0],
+        &missing_mid,
+        &dir.path().join("out_mm"),
+        false,
+        &good_pws,
+    )
+    .unwrap()
+    {
+        ExtractOutcome::Corrupt(msg) => {
+            assert!(msg.contains("missing volume"), "unexpected msg: {msg}");
+            assert!(msg.contains('2'), "expected missing volume 2 in msg: {msg}");
+        }
+        other => panic!("missing middle volume must return Corrupt, got {other:?}"),
+    }
+
+    // 5. Missing trailing volume (truncated tail) WITH candidate password -> Corrupt (NOT WrongPassword!)
+    let truncated_tail = &vols[..vols.len() - 1];
+    match extract_archive_set(
+        &truncated_tail[0],
+        truncated_tail,
+        &dir.path().join("out_trunc"),
+        false,
+        &good_pws,
+    )
+    .unwrap()
+    {
+        ExtractOutcome::Corrupt(msg) => {
+            assert!(
+                msg.contains("truncated") || msg.contains("incomplete tail"),
+                "unexpected truncated tail msg: {msg}"
+            );
+        }
+        other => panic!("truncated tail must return Corrupt, got {other:?}"),
+    }
+
+    // 6. Corrupted start header CRC WITH candidate password -> Corrupt (NOT WrongPassword!)
+    let bad_hdr_dir = dir.path().join("bad_start_crc");
+    std::fs::create_dir_all(&bad_hdr_dir).unwrap();
+    let mut bad_hdr_vols = Vec::new();
+    for v in &vols {
+        let dst = bad_hdr_dir.join(v.file_name().unwrap());
+        std::fs::copy(v, &dst).unwrap();
+        bad_hdr_vols.push(dst);
+    }
+    let mut v1_bytes = std::fs::read(&bad_hdr_vols[0]).unwrap();
+    v1_bytes[10] ^= 0xFF; // corrupt start_header_crc
+    std::fs::write(&bad_hdr_vols[0], &v1_bytes).unwrap();
+    match extract_archive_set(
+        &bad_hdr_vols[0],
+        &bad_hdr_vols,
+        &dir.path().join("out_bad_start"),
+        false,
+        &good_pws,
+    )
+    .unwrap()
+    {
+        ExtractOutcome::Corrupt(msg) => {
+            assert!(msg.contains("start header CRC"), "unexpected msg: {msg}");
+        }
+        other => panic!("corrupt start header CRC must return Corrupt, got {other:?}"),
+    }
+
+    // 7. Corrupted next header CRC (last byte of last volume flipped) WITH candidate password -> Corrupt!
+    let bad_next_dir = dir.path().join("bad_next_crc");
+    std::fs::create_dir_all(&bad_next_dir).unwrap();
+    let mut bad_next_vols = Vec::new();
+    for v in &vols {
+        let dst = bad_next_dir.join(v.file_name().unwrap());
+        std::fs::copy(v, &dst).unwrap();
+        bad_next_vols.push(dst);
+    }
+    let last_path = bad_next_vols.last().unwrap();
+    let mut last_bytes = std::fs::read(last_path).unwrap();
+    *last_bytes.last_mut().unwrap() ^= 0xFF;
+    std::fs::write(last_path, &last_bytes).unwrap();
+    match extract_archive_set(
+        &bad_next_vols[0],
+        &bad_next_vols,
+        &dir.path().join("out_bad_next"),
+        false,
+        &good_pws,
+    )
+    .unwrap()
+    {
+        ExtractOutcome::Corrupt(msg) => {
+            assert!(msg.contains("next header CRC"), "unexpected msg: {msg}");
+        }
+        other => panic!("corrupt next header CRC must return Corrupt, got {other:?}"),
+    }
+
+    // 8. Single-volume encrypted .7z continues to work
+    let single_vols = create_7z_volumes(
+        &[("solo.txt", &payload_b)],
+        &dir.path().join("single"),
+        "solo",
+        0,
+        Some("Secret7zPass!"),
+        true,
+    )
+    .unwrap();
+    assert_eq!(single_vols.len(), 1);
+    let out_single = dir.path().join("out_single");
+    match extract_archive_set(&single_vols[0], &single_vols, &out_single, false, &good_pws).unwrap()
+    {
+        ExtractOutcome::Success(rep) => {
+            assert_eq!(rep.source_volumes, single_vols);
+            assert_eq!(
+                std::fs::read(out_single.join("solo.txt")).unwrap(),
+                payload_b
+            );
+        }
+        other => panic!("single-volume encrypted 7z failed: {other:?}"),
+    }
+
+    // 9. Zeroed start header (CRC=0 + 20 zero bytes) preserves `sevenz-rust` end-header recovery
+    //    path (`try_to_locale_end_header`): build a minimal valid unencoded-header 7z with 9 empty
+    //    files (so the raw header has no interior 0x01/0x17 bytes that confuse sevenz-rust 0.6.1's
+    //    backward scanner), zero bytes 8..32, and verify extraction still succeeds end-to-end.
+    let zero_hdr_dir = dir.path().join("zero_hdr");
+    std::fs::create_dir_all(&zero_hdr_dir).unwrap();
+    let zero_hdr_path = zero_hdr_dir.join("zero.7z");
+    let mut raw_header = vec![
+        0x01, // K_HEADER
+        0x05, // K_FILES_INFO
+        0x09, // num_files = 9
+        0x0e, // K_EMPTY_STREAM
+        0x02, // property size = 2 bytes (9 bits)
+        0xff, 0x80, // all 9 files have empty stream
+        0x0f, // K_EMPTY_FILE
+        0x02, // property size = 2 bytes
+        0xff, 0x80, // all 9 are empty files (not dirs)
+        0x11, // K_NAME
+        0x25, // size = 1 (external) + 9 * 4 bytes (UTF-16LE "a\0".."i\0") = 37 (0x25)
+        0x00, // external = 0
+    ];
+    for ch in b'a'..=b'i' {
+        raw_header.extend_from_slice(&[ch, 0x00, 0x00, 0x00]);
+    }
+    raw_header.extend_from_slice(&[0x00, 0x00]); // K_END (FilesInfo), K_END (Header)
+    assert!(
+        !raw_header[1..].contains(&0x01) && !raw_header[1..].contains(&0x17),
+        "test fixture header must not contain interior K_HEADER/K_ENCODED_HEADER bytes"
+    );
+    let mut zero_raw = Vec::with_capacity(32 + raw_header.len());
+    zero_raw.extend_from_slice(&[b'7', b'z', 0xBC, 0xAF, 0x27, 0x1C, 0x00, 0x04]);
+    zero_raw.extend_from_slice(&[0u8; 24]); // start_header_crc=0 + 20 zero bytes
+    zero_raw.extend_from_slice(&raw_header);
+    std::fs::write(&zero_hdr_path, &zero_raw).unwrap();
+    let zero_hdr_vols = vec![zero_hdr_path];
+    let out_zero = dir.path().join("out_zero");
+    match extract_archive_set(&zero_hdr_vols[0], &zero_hdr_vols, &out_zero, false, &[]).unwrap() {
+        ExtractOutcome::Success(rep) => {
+            assert_eq!(rep.extracted_files.len(), 9);
+            assert!(out_zero.join("a").is_file());
+            assert!(out_zero.join("i").is_file());
+            assert_eq!(rep.source_volumes, zero_hdr_vols);
+        }
+        other => panic!("zeroed start header recovery path regressed: {other:?}"),
+    }
+}
