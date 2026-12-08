@@ -1209,6 +1209,9 @@ mod tests {
             Some((1, 2, 1, payload1.len() as u64, payload1.len() as u64 * 2, None)),
         );
         let corrupt_raw = b"not a valid yenc article\r\n..leading dot line\r\n";
+        let mut overlong_yend = b"=ybegin line=128 size=4 name=bad.bin\r\nabcd\r\n=yend size=4 ".to_vec();
+        overlong_yend.resize(overlong_yend.len() + 65 * 1024, b' ');
+        overlong_yend.extend_from_slice(b"crc32=ffffffff\r\n");
         let payload2: Vec<u8> = (0..512usize).map(|i| (i ^ 0xA5) as u8).collect();
         let raw2 = nzbrush_core::yenc::encode_yenc(&payload2, "part2.bin", 64, None);
 
@@ -1217,6 +1220,8 @@ mod tests {
         wire.extend_from_slice(&dot_stuff_body(&raw1));
         wire.extend_from_slice(b"222 0 <bad@test>\r\n");
         wire.extend_from_slice(&dot_stuff_body(corrupt_raw));
+        wire.extend_from_slice(b"222 0 <overlong@test>\r\n");
+        wire.extend_from_slice(&dot_stuff_body(&overlong_yend));
         wire.extend_from_slice(b"222 0 <p2@test>\r\n");
         wire.extend_from_slice(&dot_stuff_body(&raw2));
 
@@ -1241,6 +1246,12 @@ mod tests {
             let (len_bad, frame_bad) = sr.read_multiline_yenc_with_hint(&mut r, 0).await.unwrap();
             assert_eq!(len_bad, corrupt_raw.len());
             assert!(frame_bad.is_err());
+
+            // Overlong `=yend ` must fail yEnc without desynchronizing the NNTP connection.
+            assert_eq!(sr.read_status(&mut r).await.unwrap().code, 222);
+            let (len_ov, frame_ov) = sr.read_multiline_yenc_with_hint(&mut r, 4).await.unwrap();
+            assert_eq!(len_ov, overlong_yend.len());
+            assert!(frame_ov.is_err());
 
             // Connection stream must still be perfectly synchronized for the next pipelined article!
             assert_eq!(sr.read_status(&mut r).await.unwrap().code, 222);
