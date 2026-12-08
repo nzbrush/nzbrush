@@ -366,3 +366,39 @@ fn legacy_rar_rollover_candidates_entrypoints_and_pre_unpack_recovery() {
     with_orphan.push(orphan);
     assert!(!needs_pre_unpack_rar_recovery(&with_orphan, &entrypoints));
 }
+
+#[test]
+fn sevenz_multivolume_entrypoints_cover_complete_and_missing_first_sets() {
+    use super::archive_ops::find_archive_entrypoints;
+    use nzbrush_core::archive::create_7z_volumes;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = 0x1234_5678u64;
+    let payload: Vec<u8> = (0..10_240)
+        .map(|_| {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (s >> 33) as u8
+        })
+        .collect();
+    let vols = create_7z_volumes(
+        &[("item.bin", &payload)],
+        dir.path(),
+        "movie",
+        2048,
+        None,
+        false,
+    )
+    .unwrap();
+    assert!(vols.len() >= 3);
+
+    // Complete split set yields only `.001`.
+    assert_eq!(find_archive_entrypoints(&vols), vec![vols[0].clone()]);
+
+    // Missing `.001` still yields a single entrypoint (`.002`) so unpack reports missing first volume
+    // instead of publishing raw `.002`..`.00N`.
+    let without_first = &vols[1..];
+    assert_eq!(
+        find_archive_entrypoints(without_first),
+        vec![vols[1].clone()]
+    );
+}

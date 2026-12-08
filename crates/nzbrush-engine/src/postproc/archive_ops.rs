@@ -5,8 +5,8 @@ use super::fs_ops::{
 use crate::scripts::PostProcScriptContext;
 use nzbrush_core::archive::{
     detect_archive_format, extract_archive_set_with_options, is_first_rar_volume,
-    parse_rar_volume_name, ArchiveFormat, ExtractOptions, ExtractOutcome, ExtractReport,
-    PasswordCandidate, RarVolumeScheme,
+    parse_rar_volume_name, select_7z_entrypoints, ArchiveFormat, ExtractOptions, ExtractOutcome,
+    ExtractReport, PasswordCandidate, RarVolumeScheme,
 };
 use nzbrush_core::config::{Config, PostProcessLevel};
 use nzbrush_core::error::{NzbError, Result};
@@ -550,10 +550,21 @@ pub(super) fn needs_pre_unpack_rar_recovery(files: &[PathBuf], entrypoints: &[Pa
         .any(|stem| !ep_stems.contains(&stem))
 }
 
-/// Find archive entrypoints (skipping non-first RAR volumes so each multi-volume set is unpacked once).
+/// Find archive entrypoints (skipping non-first RAR and split 7z volumes so each
+/// multi-volume set is unpacked once with consistent rules for outer and recursive unpack).
 pub(super) fn find_archive_entrypoints(files: &[PathBuf]) -> Vec<PathBuf> {
+    let mut sevenz_all = Vec::new();
+    for f in files {
+        if matches!(detect_archive_format(f), Some(ArchiveFormat::SevenZ)) {
+            sevenz_all.push(f.clone());
+        }
+    }
+    let sevenz_selected: HashSet<PathBuf> =
+        select_7z_entrypoints(&sevenz_all).into_iter().collect();
+
     let mut out = Vec::new();
     let mut seen_rar_sets: HashSet<String> = HashSet::new();
+    let mut seen_sevenz: HashSet<PathBuf> = HashSet::new();
     for f in files {
         let Some(fmt) = detect_archive_format(f) else {
             continue;
@@ -565,6 +576,11 @@ pub(super) fn find_archive_entrypoints(files: &[PathBuf]) -> Vec<PathBuf> {
                     if seen_rar_sets.insert(key) {
                         out.push(f.clone());
                     }
+                }
+            }
+            ArchiveFormat::SevenZ => {
+                if sevenz_selected.contains(f) && seen_sevenz.insert(f.clone()) {
+                    out.push(f.clone());
                 }
             }
             _ => out.push(f.clone()),
