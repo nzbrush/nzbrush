@@ -281,6 +281,7 @@ pub struct Rar5StreamDecoder {
     filter_scratch: Vec<u8>,
     delta_scratch: Vec<u8>,
     finished: bool,
+    output_failed: bool,
 }
 
 impl Rar5StreamDecoder {
@@ -307,6 +308,7 @@ impl Rar5StreamDecoder {
             filter_scratch: Vec::new(),
             delta_scratch: Vec::new(),
             finished: false,
+            output_failed: false,
         }
     }
 
@@ -331,6 +333,7 @@ impl Rar5StreamDecoder {
         self.dict_retain = if solid { self.dict_retain.max(retain) } else { retain };
         self.filters.clear();
         self.finished = false;
+        self.output_failed = false;
         if !solid {
             self.window.clear();
             if let Some(sz) = unpacked_size {
@@ -381,6 +384,11 @@ impl Rar5StreamDecoder {
     where
         F: FnMut(&[u8]) -> Result<()>,
     {
+        if self.output_failed {
+            return Err(NzbError::Archive(
+                "RAR5 decoder output previously failed".into(),
+            ));
+        }
         self.decode_blocks_cancellable(cancel)?;
         let produced_in_file =
             self.window_discarded + self.window.len().saturating_sub(self.file_start);
@@ -714,8 +722,11 @@ impl Rar5StreamDecoder {
             if has_bytes {
                 let rel_start = self.file_start + emit_base.saturating_sub(self.window_discarded);
                 let rel_end = self.file_start + safe_limit.saturating_sub(self.window_discarded);
+                if let Err(e) = on_chunk(&self.window[rel_start..rel_end]) {
+                    self.output_failed = true;
+                    return Err(e);
+                }
                 self.emitted_in_file = safe_limit;
-                on_chunk(&self.window[rel_start..rel_end])?;
             }
             return Ok(());
         }
@@ -768,8 +779,12 @@ impl Rar5StreamDecoder {
                 }
             }
         }
+        if let Err(e) = on_chunk(&self.filter_scratch) {
+            self.output_failed = true;
+            return Err(e);
+        }
         self.emitted_in_file = safe_limit;
-        on_chunk(&self.filter_scratch)
+        Ok(())
     }
 
     fn trim_window_if_safe(&mut self) {
@@ -815,6 +830,11 @@ impl Rar5StreamDecoder {
     where
         F: FnMut(&[u8]) -> Result<()>,
     {
+        if self.output_failed {
+            return Err(NzbError::Archive(
+                "RAR5 decoder output previously failed".into(),
+            ));
+        }
         self.decode_available_with(cancel, &mut on_chunk)?;
         if is_cancelled(cancel) {
             return Err(NzbError::Cancelled);

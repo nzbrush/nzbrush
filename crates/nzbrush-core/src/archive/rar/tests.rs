@@ -331,3 +331,33 @@ fn test_undo_delta_matches_scalar_at_every_simd_level() {
         }
     }
 }
+
+#[test]
+fn test_rar5_output_callback_failure_is_sticky_until_next_file() {
+    let payload: Vec<u8> = (0..4096usize).map(|i| ((i * 19 + 7) & 0xFF) as u8).collect();
+    let compressed = super::compress_rar5_stream(&payload);
+    let mut dec = super::Rar5StreamDecoder::new(
+        Some(payload.len()),
+        false,
+        super::RAR5_DICT_UNKNOWN,
+    );
+    dec.feed(&compressed);
+    let err = dec
+        .decode_available_with(None, |chunk| {
+            assert_eq!(chunk.len(), payload.len());
+            Err(crate::error::NzbError::Archive("simulated disk write failure".into()))
+        })
+        .unwrap_err();
+    assert!(err.to_string().contains("simulated disk write failure"));
+
+    // Subsequent finish/decode calls on the same failed stream must keep failing instead of
+    // silently returning `Ok(vec![])`.
+    assert!(dec.finish().is_err());
+    assert!(dec.decode_available().is_err());
+
+    // Starting a new non-solid file resets the sticky error and decodes cleanly.
+    dec.start_next_file(Some(payload.len()), false, false, super::RAR5_DICT_UNKNOWN);
+    dec.feed(&compressed);
+    let recovered = dec.finish().unwrap();
+    assert_eq!(recovered, payload);
+}

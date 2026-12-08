@@ -297,8 +297,8 @@ pub(crate) struct CanonHuff {
     first_code: [u32; 16],
     first_sym: [usize; 16],
     symbols: [u16; MAX_HUFF_SYMBOLS],
-    /// Packed `((symbol as u16) << 4) | (bit_len as u16)`; `0` means `bit_len > 11` or unmapped.
-    /// Fast literals (`sym < 256, bits in 1..=11`) satisfy `entry.wrapping_sub(1) < 0x0FFF`.
+    /// Packed `((symbol as u16) << 4) | (bit_len as u16)`; `0` means `bit_len > 10` or unmapped.
+    /// Fast literals (`sym < 256, bits in 1..=10`) satisfy `entry.wrapping_sub(1) < 0x0FFF`.
     fast: [u16; FAST_HUFF_SIZE],
 }
 
