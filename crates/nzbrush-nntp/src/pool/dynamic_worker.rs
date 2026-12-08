@@ -589,10 +589,24 @@ impl ProviderPool {
             let c = conn
                 .as_mut()
                 .expect("connection must be active while commands are in flight");
-            let read_res = tokio::select! {
-                biased;
-                _ = wait_dynamic_abort_reads(&control, &internal_stop) => None,
-                res = c.read_body_response(expected_bytes) => Some(res),
+            let read_res = if decode_yenc_inline {
+                tokio::select! {
+                    biased;
+                    _ = wait_dynamic_abort_reads(&control, &internal_stop) => None,
+                    res = c.read_yenc_body_response(expected_bytes) => {
+                        let (out, wire, healthy) = res;
+                        Some((out.map(|(blen, dec)| (blen as u64, Vec::new(), Some(dec))), wire, healthy))
+                    }
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = wait_dynamic_abort_reads(&control, &internal_stop) => None,
+                    res = c.read_body_response(expected_bytes) => {
+                        let (out, wire, healthy) = res;
+                        Some((out.map(|body| (body.len() as u64, body, None)), wire, healthy))
+                    }
+                }
             };
 
             let Some((outcome, wire_bytes, healthy)) = read_res else {
@@ -605,8 +619,7 @@ impl ProviderPool {
             provider.on_article_tried();
 
             match outcome {
-                Ok(body) => {
-                    let blen = body.len() as u64;
+                Ok((blen, body, decoded)) => {
                     provider.on_article_success(blen, Timestamp::now());
                     self.total_bytes_downloaded
                         .fetch_add(blen, Ordering::Relaxed);
@@ -698,13 +711,7 @@ impl ProviderPool {
                         }
                     }
 
-                    let (outcome, decoded) = if decode_yenc_inline {
-                        let dec = nzbrush_core::yenc::decode_yenc(&body);
-                        nzbrush_core::storage::release_article_buf(body);
-                        (Ok(Vec::new()), Some(dec))
-                    } else {
-                        (Ok(body), None)
-                    };
+                    let outcome = Ok(body);
 
                     let work_res = FetchWorkResult {
                         id: current.item.id,

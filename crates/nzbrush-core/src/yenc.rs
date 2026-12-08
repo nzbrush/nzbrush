@@ -192,9 +192,17 @@ fn extract_line_at(body: &[u8], start: usize) -> &[u8] {
     }
 }
 
-/// Hash newly decoded output incrementally in 32 KiB chunks on non-NEON paths.
+/// Hash newly decoded output incrementally in 32 KiB chunks on scalar/SWAR paths.
 #[allow(dead_code)]
 const FUSED_CRC_CHUNK_BYTES: usize = 32 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BodyPrefixStop {
+    /// Consumed `n` bytes from the input slice with clean boundary state.
+    Consumed(usize),
+    /// Found `=yend ` starting at byte offset `pos` in the input slice.
+    FoundYend(usize),
+}
 
 #[cfg(any(
     all(target_arch = "aarch64", target_endian = "little"),
@@ -236,27 +244,77 @@ const KEEP_COUNT: [u8; 256] = {
 
 #[inline]
 fn decode_yenc_body_fast<'a>(body: &'a [u8], out: &mut Vec<u8>) -> Result<(Option<&'a [u8]>, u32)> {
+    let start_out_len = out.len();
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     if crate::simd::neon() {
         // SAFETY: NEON availability checked via the shared SIMD dispatch.
-        return unsafe { decode_yenc_body_simd(body, out) };
+        let stop = unsafe { decode_yenc_body_simd(body, body.len(), out) }?;
+        let end_line = match stop {
+            BodyPrefixStop::FoundYend(pos) => Some(extract_line_at(body, pos)),
+            BodyPrefixStop::Consumed(i) => decode_yenc_body_scalar_tail(body, i, out)?,
+        };
+        return Ok((end_line, crc32fast::hash(&out[start_out_len..])));
     }
     #[cfg(target_arch = "x86_64")]
     if crate::simd::x86_avx512_vbmi2() {
         // SAFETY: AVX-512 F/BW/VL + VBMI2 availability checked via the shared SIMD dispatch.
-        return unsafe { decode_yenc_body_vbmi2(body, out) };
+        let stop = unsafe { decode_yenc_body_vbmi2(body, body.len(), out) }?;
+        let end_line = match stop {
+            BodyPrefixStop::FoundYend(pos) => Some(extract_line_at(body, pos)),
+            BodyPrefixStop::Consumed(i) => decode_yenc_body_scalar_tail(body, i, out)?,
+        };
+        return Ok((end_line, crc32fast::hash(&out[start_out_len..])));
     }
     #[cfg(target_arch = "x86_64")]
     if crate::simd::x86_avx2() {
         // SAFETY: AVX2 availability checked via the shared SIMD dispatch.
-        return unsafe { decode_yenc_body_avx2(body, out) };
+        let stop = unsafe { decode_yenc_body_avx2(body, body.len(), out) }?;
+        let end_line = match stop {
+            BodyPrefixStop::FoundYend(pos) => Some(extract_line_at(body, pos)),
+            BodyPrefixStop::Consumed(i) => decode_yenc_body_scalar_tail(body, i, out)?,
+        };
+        return Ok((end_line, crc32fast::hash(&out[start_out_len..])));
     }
     #[cfg(target_arch = "x86_64")]
     if crate::simd::x86_ssse3() {
         // SAFETY: SSSE3 availability checked via the shared SIMD dispatch.
-        return unsafe { decode_yenc_body_simd(body, out) };
+        let stop = unsafe { decode_yenc_body_simd(body, body.len(), out) }?;
+        let end_line = match stop {
+            BodyPrefixStop::FoundYend(pos) => Some(extract_line_at(body, pos)),
+            BodyPrefixStop::Consumed(i) => decode_yenc_body_scalar_tail(body, i, out)?,
+        };
+        return Ok((end_line, crc32fast::hash(&out[start_out_len..])));
     }
     decode_yenc_body_swar(body, out)
+}
+
+#[inline]
+fn decode_yenc_body_prefix(
+    body: &[u8],
+    safe_limit: usize,
+    out: &mut Vec<u8>,
+) -> Result<BodyPrefixStop> {
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if crate::simd::neon() {
+        // SAFETY: NEON availability checked via the shared SIMD dispatch.
+        return unsafe { decode_yenc_body_simd(body, safe_limit, out) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    if crate::simd::x86_avx512_vbmi2() {
+        // SAFETY: AVX-512 F/BW/VL + VBMI2 availability checked via the shared SIMD dispatch.
+        return unsafe { decode_yenc_body_vbmi2(body, safe_limit, out) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    if crate::simd::x86_avx2() {
+        // SAFETY: AVX2 availability checked via the shared SIMD dispatch.
+        return unsafe { decode_yenc_body_avx2(body, safe_limit, out) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    if crate::simd::x86_ssse3() {
+        // SAFETY: SSSE3 availability checked via the shared SIMD dispatch.
+        return unsafe { decode_yenc_body_simd(body, safe_limit, out) };
+    }
+    decode_yenc_body_swar_prefix(body, safe_limit, out)
 }
 
 /// Exact scalar decoding of `body[*i..chunk_end]` for the rare SIMD chunks containing
@@ -272,15 +330,13 @@ fn decode_yenc_body_fast<'a>(body: &'a [u8], out: &mut Vec<u8>) -> Result<(Optio
     target_arch = "x86_64"
 ))]
 #[inline(always)]
-#[allow(clippy::type_complexity)] // `Some(result)` ends the caller's decode with its own result type.
-unsafe fn decode_chunk_exact<'a>(
-    body: &'a [u8],
+unsafe fn decode_chunk_exact(
+    body: &[u8],
     i: &mut usize,
     chunk_end: usize,
     out: &mut Vec<u8>,
     out_len: &mut usize,
-    start_out_len: usize,
-) -> Option<Result<(Option<&'a [u8]>, u32)>> {
+) -> Option<Result<BodyPrefixStop>> {
     let body_len = body.len();
     let src_ptr = body.as_ptr();
     let dst_ptr = out.as_mut_ptr();
@@ -315,8 +371,7 @@ unsafe fn decode_chunk_exact<'a>(
                         *i += 2;
                         if body[*i..].starts_with(b"=yend ") {
                             out.set_len(*out_len);
-                            let crc = crc32fast::hash(&out[start_out_len..]);
-                            return Some(Ok((Some(extract_line_at(body, *i)), crc)));
+                            return Some(Ok(BodyPrefixStop::FoundYend(*i)));
                         }
                     } else if *i + 1 >= body_len {
                         *i += 1;
@@ -330,8 +385,7 @@ unsafe fn decode_chunk_exact<'a>(
                     *i += 1;
                     if body[*i..].starts_with(b"=yend ") {
                         out.set_len(*out_len);
-                        let crc = crc32fast::hash(&out[start_out_len..]);
-                        return Some(Ok((Some(extract_line_at(body, *i)), crc)));
+                        return Some(Ok(BodyPrefixStop::FoundYend(*i)));
                     }
                 }
                 b => {
@@ -374,26 +428,26 @@ where
 /// AVX2 variant of [`decode_yenc_body_simd`]: 32 input bytes per step.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn decode_yenc_body_avx2<'a>(
-    body: &'a [u8],
+unsafe fn decode_yenc_body_avx2(
+    body: &[u8],
+    safe_limit: usize,
     out: &mut Vec<u8>,
-) -> Result<(Option<&'a [u8]>, u32)> {
+) -> Result<BodyPrefixStop> {
     use std::arch::x86_64::*;
-    if body.starts_with(b"=yend ") {
-        return Ok((Some(extract_line_at(body, 0)), crc32fast::hash(out)));
+    if safe_limit == body.len() && body.starts_with(b"=yend ") {
+        return Ok(BodyPrefixStop::FoundYend(0));
     }
     let body_len = body.len();
     let src_ptr = body.as_ptr();
-    let start_out_len = out.len();
-    let mut out_len = start_out_len;
+    let mut out_len = out.len();
     let mut i = 0usize;
-    while i + 32 <= body_len {
+    while i + 32 <= safe_limit {
         if out.capacity() - out_len < 32 {
             // SAFETY: out[..out_len] is initialized.
             unsafe { out.set_len(out_len) };
             out.reserve((body_len - i).max(64));
         }
-        // SAFETY: i + 32 <= body_len and out has >= 32 spare bytes of capacity.
+        // SAFETY: i + 32 <= safe_limit <= body_len and out has >= 32 spare bytes of capacity.
         unsafe {
             let v = _mm256_loadu_si256(src_ptr.add(i).cast());
             let eq_v = _mm256_cmpeq_epi8(v, _mm256_set1_epi8(b'=' as i8));
@@ -426,40 +480,39 @@ unsafe fn decode_yenc_body_avx2<'a>(
                 continue;
             }
             let chunk_end = i + 32;
-            if let Some(done) = decode_chunk_exact(body, &mut i, chunk_end, out, &mut out_len, start_out_len) {
+            if let Some(done) = decode_chunk_exact(body, &mut i, chunk_end, out, &mut out_len) {
                 return done;
             }
         }
     }
     // SAFETY: out[..out_len] is initialized.
     unsafe { out.set_len(out_len) };
-    let end_line = decode_yenc_body_scalar_tail(body, i, out)?;
-    Ok((end_line, crc32fast::hash(&out[start_out_len..])))
+    Ok(BodyPrefixStop::Consumed(i))
 }
 
 /// AVX-512 VBMI2 variant: 64 input bytes per step, compacted with `vpcompressb`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi2,avx2")]
-unsafe fn decode_yenc_body_vbmi2<'a>(
-    body: &'a [u8],
+unsafe fn decode_yenc_body_vbmi2(
+    body: &[u8],
+    safe_limit: usize,
     out: &mut Vec<u8>,
-) -> Result<(Option<&'a [u8]>, u32)> {
+) -> Result<BodyPrefixStop> {
     use std::arch::x86_64::*;
-    if body.starts_with(b"=yend ") {
-        return Ok((Some(extract_line_at(body, 0)), crc32fast::hash(out)));
+    if safe_limit == body.len() && body.starts_with(b"=yend ") {
+        return Ok(BodyPrefixStop::FoundYend(0));
     }
     let body_len = body.len();
     let src_ptr = body.as_ptr();
-    let start_out_len = out.len();
-    let mut out_len = start_out_len;
+    let mut out_len = out.len();
     let mut i = 0usize;
-    while i + 64 <= body_len {
+    while i + 64 <= safe_limit {
         if out.capacity() - out_len < 64 {
             // SAFETY: out[..out_len] is initialized.
             unsafe { out.set_len(out_len) };
             out.reserve((body_len - i).max(128));
         }
-        // SAFETY: i + 64 <= body_len and out has >= 64 spare bytes of capacity.
+        // SAFETY: i + 64 <= safe_limit <= body_len and out has >= 64 spare bytes of capacity.
         unsafe {
             let v = _mm512_loadu_si512(src_ptr.add(i).cast());
             let eq = _mm512_cmpeq_epi8_mask(v, _mm512_set1_epi8(b'=' as i8));
@@ -477,15 +530,14 @@ unsafe fn decode_yenc_body_vbmi2<'a>(
                 continue;
             }
             let chunk_end = i + 64;
-            if let Some(done) = decode_chunk_exact(body, &mut i, chunk_end, out, &mut out_len, start_out_len) {
+            if let Some(done) = decode_chunk_exact(body, &mut i, chunk_end, out, &mut out_len) {
                 return done;
             }
         }
     }
     // SAFETY: out[..out_len] is initialized.
     unsafe { out.set_len(out_len) };
-    let end_line = decode_yenc_body_scalar_tail(body, i, out)?;
-    Ok((end_line, crc32fast::hash(&out[start_out_len..])))
+    Ok(BodyPrefixStop::Consumed(i))
 }
 
 #[cfg(any(
@@ -494,10 +546,11 @@ unsafe fn decode_yenc_body_vbmi2<'a>(
 ))]
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 #[cfg_attr(target_arch = "x86_64", target_feature(enable = "ssse3"))]
-unsafe fn decode_yenc_body_simd<'a>(
-    body: &'a [u8],
+unsafe fn decode_yenc_body_simd(
+    body: &[u8],
+    safe_limit: usize,
     out: &mut Vec<u8>,
-) -> Result<(Option<&'a [u8]>, u32)> {
+) -> Result<BodyPrefixStop> {
     #[cfg(target_arch = "aarch64")]
     use std::arch::aarch64::*;
     #[cfg(target_arch = "x86_64")]
@@ -506,8 +559,8 @@ unsafe fn decode_yenc_body_simd<'a>(
     let body_len = body.len();
     let mut i = 0usize;
 
-    if body.starts_with(b"=yend ") {
-        return Ok((Some(extract_line_at(body, 0)), crc32fast::hash(out)));
+    if safe_limit == body_len && body.starts_with(b"=yend ") {
+        return Ok(BodyPrefixStop::FoundYend(0));
     }
 
     #[cfg(target_arch = "aarch64")]
@@ -523,13 +576,12 @@ unsafe fn decode_yenc_body_simd<'a>(
         (v42, v64, v_zero, v_eq, v_cr, v_lf, v_weights)
     };
 
-    let start_out_len = out.len();
-    let mut out_len = start_out_len;
+    let mut out_len = out.len();
     let mut out_cap = out.capacity();
     let src_ptr = body.as_ptr();
     let mut dst_ptr = out.as_mut_ptr();
 
-    while i + 16 <= body_len {
+    while i + 16 <= safe_limit {
         if out_cap - out_len < 16 {
             // SAFETY: out[..out_len] is fully initialized.
             unsafe {
@@ -540,7 +592,7 @@ unsafe fn decode_yenc_body_simd<'a>(
             dst_ptr = out.as_mut_ptr();
         }
 
-        // SAFETY: i + 16 <= body_len and out_len + 16 <= out_cap.
+        // SAFETY: i + 16 <= safe_limit <= body_len and out_len + 16 <= out_cap.
         unsafe {
             #[cfg(target_arch = "aarch64")]
             let (decoded, eq_bits, cr_bits, lf_bits) = {
@@ -585,12 +637,6 @@ unsafe fn decode_yenc_body_simd<'a>(
                 )
             };
 
-            // Detect rare chunks that require exact scalar handling:
-            // - '=' or '\r' on lane 15 (spans chunk boundary)
-            // - '==' (second '=' is escaped data, not escape prefix)
-            // - '=\r' or '=\n' (dangling escape or escaped '\r')
-            // - standalone '\r' not followed by '\n'
-            // - '\n=' (possible '=yend ' trailer)
             let boundary_lf_eq =
                 (lf_bits & 0x8000) != 0 && i + 16 < body_len && *src_ptr.add(i + 16) == b'=';
 
@@ -619,14 +665,13 @@ unsafe fn decode_yenc_body_simd<'a>(
                     );
                 }
                 out_len += KEEP_COUNT[lo_skip] as usize + KEEP_COUNT[hi_skip] as usize;
-
                 i += 16;
                 continue;
             }
 
             // Rare boundary/control chunk: exact scalar semantics up to the chunk end.
             let chunk_end = i + 16;
-            if let Some(done) = decode_chunk_exact(body, &mut i, chunk_end, out, &mut out_len, start_out_len) {
+            if let Some(done) = decode_chunk_exact(body, &mut i, chunk_end, out, &mut out_len) {
                 return done;
             }
         }
@@ -636,10 +681,7 @@ unsafe fn decode_yenc_body_simd<'a>(
     unsafe {
         out.set_len(out_len);
     }
-
-    let end_line = decode_yenc_body_scalar_tail(body, i, out)?;
-    let crc = crc32fast::hash(&out[start_out_len..]);
-    Ok((end_line, crc))
+    Ok(BodyPrefixStop::Consumed(i))
 }
 
 #[inline(always)]
@@ -655,46 +697,45 @@ fn sub42_le(word: u64) -> u64 {
     ((word | HI).wrapping_sub(C42)) ^ (!word & HI)
 }
 
-fn decode_yenc_body_swar<'a>(body: &'a [u8], out: &mut Vec<u8>) -> Result<(Option<&'a [u8]>, u32)> {
+fn decode_yenc_body_swar_prefix(
+    body: &[u8],
+    safe_limit: usize,
+    out: &mut Vec<u8>,
+) -> Result<BodyPrefixStop> {
     #[cfg(target_arch = "x86_64")]
     let use_sse2 = crate::simd::caps().sse2();
     let body_len = body.len();
     let mut i = 0usize;
-    let mut hasher = crc32fast::Hasher::new();
-    let mut hashed_up_to = out.len();
 
-    if body.starts_with(b"=yend ") {
-        return Ok((Some(extract_line_at(body, 0)), hasher.finalize()));
+    if safe_limit == body_len && body.starts_with(b"=yend ") {
+        return Ok(BodyPrefixStop::FoundYend(0));
     }
 
-    while i + 8 <= body_len {
-        // Older x86-64 CPUs still have SSE2, even when byte shuffle is unavailable.
+    while i + 8 <= safe_limit {
         #[cfg(target_arch = "x86_64")]
-        if let Some(group) = body[i..].first_chunk::<16>().filter(|_| use_sse2) {
-            use std::arch::x86_64::*;
-            // SAFETY: SSE2 is baseline on x86-64 and group has exactly 16 bytes.
-            unsafe {
-                let v = _mm_loadu_si128(group.as_ptr().cast());
-                let control = _mm_or_si128(
-                    _mm_cmpeq_epi8(v, _mm_set1_epi8(61)),
-                    _mm_or_si128(
-                        _mm_cmpeq_epi8(v, _mm_set1_epi8(10)),
-                        _mm_cmpeq_epi8(v, _mm_set1_epi8(13)),
-                    ),
-                );
-                if _mm_movemask_epi8(control) == 0 {
-                    let mut bytes = [0u8; 16];
-                    _mm_storeu_si128(
-                        bytes.as_mut_ptr().cast(),
-                        _mm_sub_epi8(v, _mm_set1_epi8(42)),
+        if use_sse2 && i + 16 <= safe_limit {
+            if let Some(group) = body[i..].first_chunk::<16>() {
+                use std::arch::x86_64::*;
+                // SAFETY: SSE2 is baseline on x86-64 and group has exactly 16 bytes.
+                unsafe {
+                    let v = _mm_loadu_si128(group.as_ptr().cast());
+                    let control = _mm_or_si128(
+                        _mm_cmpeq_epi8(v, _mm_set1_epi8(61)),
+                        _mm_or_si128(
+                            _mm_cmpeq_epi8(v, _mm_set1_epi8(10)),
+                            _mm_cmpeq_epi8(v, _mm_set1_epi8(13)),
+                        ),
                     );
-                    out.extend_from_slice(&bytes);
-                    i += 16;
-                    if out.len() - hashed_up_to >= FUSED_CRC_CHUNK_BYTES {
-                        hasher.update(&out[hashed_up_to..]);
-                        hashed_up_to = out.len();
+                    if _mm_movemask_epi8(control) == 0 {
+                        let mut bytes = [0u8; 16];
+                        _mm_storeu_si128(
+                            bytes.as_mut_ptr().cast(),
+                            _mm_sub_epi8(v, _mm_set1_epi8(42)),
+                        );
+                        out.extend_from_slice(&bytes);
+                        i += 16;
+                        continue;
                     }
-                    continue;
                 }
             }
         }
@@ -705,10 +746,6 @@ fn decode_yenc_body_swar<'a>(body: &'a [u8], out: &mut Vec<u8>) -> Result<(Optio
         if mask == 0 {
             out.extend_from_slice(&decoded);
             i += 8;
-            if out.len() - hashed_up_to >= FUSED_CRC_CHUNK_BYTES {
-                hasher.update(&out[hashed_up_to..]);
-                hashed_up_to = out.len();
-            }
             continue;
         }
 
@@ -738,10 +775,7 @@ fn decode_yenc_body_swar<'a>(body: &'a [u8], out: &mut Vec<u8>) -> Result<(Optio
                 if i + 1 < body_len && body[i + 1] == b'\n' {
                     i += 2;
                     if body[i..].starts_with(b"=yend ") {
-                        if out.len() > hashed_up_to {
-                            hasher.update(&out[hashed_up_to..]);
-                        }
-                        return Ok((Some(extract_line_at(body, i)), hasher.finalize()));
+                        return Ok(BodyPrefixStop::FoundYend(i));
                     }
                 } else if i + 1 >= body_len {
                     i += 1;
@@ -753,26 +787,541 @@ fn decode_yenc_body_swar<'a>(body: &'a [u8], out: &mut Vec<u8>) -> Result<(Optio
             b'\n' => {
                 i += 1;
                 if body[i..].starts_with(b"=yend ") {
-                    if out.len() > hashed_up_to {
-                        hasher.update(&out[hashed_up_to..]);
-                    }
-                    return Ok((Some(extract_line_at(body, i)), hasher.finalize()));
+                    return Ok(BodyPrefixStop::FoundYend(i));
                 }
             }
             _ => unreachable!(),
         }
-
-        if out.len() - hashed_up_to >= FUSED_CRC_CHUNK_BYTES {
-            hasher.update(&out[hashed_up_to..]);
-            hashed_up_to = out.len();
-        }
     }
 
-    let end_line = decode_yenc_body_scalar_tail(body, i, out)?;
+    Ok(BodyPrefixStop::Consumed(i))
+}
+
+fn decode_yenc_body_swar<'a>(body: &'a [u8], out: &mut Vec<u8>) -> Result<(Option<&'a [u8]>, u32)> {
+    let mut hasher = crc32fast::Hasher::new();
+    let mut hashed_up_to = out.len();
+    let mut pos = 0usize;
+    while pos < body.len() {
+        let end = (pos + FUSED_CRC_CHUNK_BYTES).min(body.len());
+        let chunk = &body[pos..];
+        let safe_limit = if end == body.len() {
+            chunk.len()
+        } else {
+            (end - pos).saturating_sub(8)
+        };
+        if safe_limit < 8 {
+            break;
+        }
+        match decode_yenc_body_swar_prefix(chunk, safe_limit, out)? {
+            BodyPrefixStop::FoundYend(yend_rel) => {
+                if out.len() > hashed_up_to {
+                    hasher.update(&out[hashed_up_to..]);
+                }
+                return Ok((Some(extract_line_at(body, pos + yend_rel)), hasher.finalize()));
+            }
+            BodyPrefixStop::Consumed(n) => {
+                pos += n;
+                if out.len() > hashed_up_to {
+                    hasher.update(&out[hashed_up_to..]);
+                    hashed_up_to = out.len();
+                }
+                if end == body.len() || n == 0 {
+                    break;
+                }
+            }
+        }
+    }
+    let end_line = decode_yenc_body_scalar_tail(body, pos, out)?;
     if out.len() > hashed_up_to {
         hasher.update(&out[hashed_up_to..]);
     }
     Ok((end_line, hasher.finalize()))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum YencStreamPhase {
+    SeekBegin,
+    ExpectPart,
+    Body,
+    ReadingEnd,
+    Done,
+    Failed,
+}
+
+/// Incremental streaming yEnc decoder that decodes directly from NNTP socket read chunks
+/// (using the same SIMD kernels and incremental L1-resident CRC32) without materializing
+/// a full intermediate unstuffed article buffer.
+pub struct YencStreamDecoder {
+    phase: YencStreamPhase,
+    line_buf: Vec<u8>,
+    raw_name: Vec<u8>,
+    total_size: u64,
+    part: Option<u32>,
+    total_parts: Option<u32>,
+    offset: u64,
+    ypart_len: Option<u64>,
+    expected_len: u64,
+    warnings: Vec<String>,
+    data: Vec<u8>,
+    hasher: crc32fast::Hasher,
+    at_line_start: bool,
+    yend_probe: [u8; 6],
+    yend_probe_len: u8,
+    pending_escape: bool,
+    pending_cr: bool,
+    pending_escape_cr: bool,
+    end_line: Option<Vec<u8>>,
+    error: Option<NzbError>,
+    size_hint: usize,
+}
+
+impl Drop for YencStreamDecoder {
+    fn drop(&mut self) {
+        if self.data.capacity() > 0 {
+            let buf = std::mem::take(&mut self.data);
+            crate::storage::release_article_buf(buf);
+        }
+    }
+}
+
+impl YencStreamDecoder {
+    /// Create a new streaming decoder. `size_hint` is the optional expected article payload size
+    /// in bytes (`0` if unknown).
+    pub fn new(size_hint: usize) -> Self {
+        Self {
+            phase: YencStreamPhase::SeekBegin,
+            line_buf: Vec::new(),
+            raw_name: Vec::new(),
+            total_size: 0,
+            part: None,
+            total_parts: None,
+            offset: 0,
+            ypart_len: None,
+            expected_len: 0,
+            warnings: Vec::new(),
+            data: Vec::new(),
+            hasher: crc32fast::Hasher::new(),
+            at_line_start: false,
+            yend_probe: [0u8; 6],
+            yend_probe_len: 0,
+            pending_escape: false,
+            pending_cr: false,
+            pending_escape_cr: false,
+            end_line: None,
+            error: None,
+            size_hint,
+        }
+    }
+
+    fn fail(&mut self, err: NzbError) {
+        if self.error.is_none() {
+            self.error = Some(err);
+        }
+        self.phase = YencStreamPhase::Failed;
+    }
+
+    fn begin_body(&mut self) {
+        let expected_len = self.ypart_len.unwrap_or(self.total_size);
+        self.expected_len = expected_len;
+        let hint_cap = if self.size_hint > 0 {
+            (self.size_hint as u64).saturating_add(4096)
+        } else {
+            1024 * 1024
+        };
+        let initial_cap = expected_len.min(hint_cap).min(32 * 1024 * 1024) as usize;
+        self.data = crate::storage::acquire_article_buf(initial_cap.saturating_add(64));
+        self.at_line_start = true;
+        self.phase = YencStreamPhase::Body;
+    }
+
+    fn handle_begin_line(&mut self, line: &[u8]) {
+        if !line.starts_with(b"=ybegin ") {
+            return;
+        }
+        match parse_ybegin(line) {
+            Ok((part, total_parts, total_size, raw_name)) => {
+                self.part = part;
+                self.total_parts = total_parts;
+                self.total_size = total_size;
+                self.raw_name = raw_name;
+                if part.is_some() {
+                    self.phase = YencStreamPhase::ExpectPart;
+                } else {
+                    self.begin_body();
+                }
+            }
+            Err(e) => self.fail(e),
+        }
+    }
+
+    fn handle_part_line(&mut self, line: &[u8]) {
+        if !line.starts_with(b"=ypart ") {
+            self.fail(NzbError::Integrity(
+                "Multipart =ybegin missing =ypart header".into(),
+            ));
+            return;
+        }
+        match parse_ypart(line) {
+            Ok((begin_1based, end_1based)) => {
+                if begin_1based == 0 || end_1based < begin_1based {
+                    self.fail(NzbError::Integrity(format!(
+                        "Invalid =ypart range begin={begin_1based} end={end_1based}"
+                    )));
+                    return;
+                }
+                let Some(plen) = (end_1based - begin_1based).checked_add(1) else {
+                    self.fail(NzbError::Integrity(format!(
+                        "=ypart range length overflow begin={begin_1based} end={end_1based}"
+                    )));
+                    return;
+                };
+                let zero_based_off = begin_1based - 1;
+                if usize::try_from(plen).is_err() || zero_based_off.checked_add(plen).is_none() {
+                    self.fail(NzbError::Integrity(format!(
+                        "=ypart range exceeds addressable bounds begin={begin_1based} end={end_1based}"
+                    )));
+                    return;
+                }
+                if end_1based > self.total_size {
+                    self.warnings.push(format!(
+                        "=ypart end ({end_1based}) exceeds =ybegin size hint ({})",
+                        self.total_size
+                    ));
+                }
+                self.offset = zero_based_off;
+                self.ypart_len = Some(plen);
+                self.begin_body();
+            }
+            Err(e) => self.fail(e),
+        }
+    }
+
+    #[inline(always)]
+    fn has_pending_body_state(&self) -> bool {
+        self.at_line_start
+            || self.yend_probe_len != 0
+            || self.pending_escape
+            || self.pending_cr
+            || self.pending_escape_cr
+    }
+
+    fn feed_body_byte(&mut self, b: u8) {
+        if self.pending_escape_cr {
+            self.pending_escape_cr = false;
+            if b == b'\n' {
+                self.fail(NzbError::Integrity(
+                    "Dangling yEnc escape character '=' at end of line".into(),
+                ));
+                return;
+            }
+            self.data.push(b'\r'.wrapping_sub(106));
+            // Fall through to process `b` normally.
+        } else if self.pending_escape {
+            self.pending_escape = false;
+            if b == b'\n' {
+                self.fail(NzbError::Integrity(
+                    "Dangling yEnc escape character '=' at end of line".into(),
+                ));
+                return;
+            }
+            if b == b'\r' {
+                self.pending_escape_cr = true;
+                return;
+            }
+            self.data.push(b.wrapping_sub(106));
+            return;
+        } else if self.pending_cr {
+            self.pending_cr = false;
+            if b == b'\n' {
+                self.at_line_start = true;
+                return;
+            }
+            self.data.push(b'\r'.wrapping_sub(42));
+            // Fall through to process `b` normally.
+        }
+
+        if self.at_line_start {
+            let idx = self.yend_probe_len as usize;
+            if b == b"=yend "[idx] {
+                self.yend_probe[idx] = b;
+                self.yend_probe_len += 1;
+                if self.yend_probe_len == 6 {
+                    self.yend_probe_len = 0;
+                    self.at_line_start = false;
+                    self.line_buf.clear();
+                    self.line_buf.extend_from_slice(b"=yend ");
+                    self.phase = YencStreamPhase::ReadingEnd;
+                }
+                return;
+            }
+            self.at_line_start = false;
+            if self.yend_probe_len > 0 {
+                let probe = self.yend_probe;
+                let plen = self.yend_probe_len as usize;
+                self.yend_probe_len = 0;
+                for &pb in &probe[..plen] {
+                    self.feed_body_byte(pb);
+                    if self.phase != YencStreamPhase::Body {
+                        return;
+                    }
+                }
+                self.feed_body_byte(b);
+                return;
+            }
+        }
+
+        match b {
+            b'=' => self.pending_escape = true,
+            b'\r' => self.pending_cr = true,
+            b'\n' => self.at_line_start = true,
+            _ => self.data.push(b.wrapping_sub(42)),
+        }
+    }
+
+    /// Feed the next dot-unstuffed chunk from the NNTP stream.
+    pub fn feed(&mut self, mut chunk: &[u8]) {
+        const MAX_HEADER_LINE: usize = 64 * 1024;
+        while !chunk.is_empty() {
+            match self.phase {
+                YencStreamPhase::Done | YencStreamPhase::Failed => return,
+                YencStreamPhase::SeekBegin => {
+                    if let Some(nl) = memchr::memchr(b'\n', chunk) {
+                        let seg = &chunk[..nl];
+                        chunk = &chunk[nl + 1..];
+                        if self.line_buf.is_empty() {
+                            let line = seg.strip_suffix(b"\r").unwrap_or(seg);
+                            self.handle_begin_line(line);
+                        } else {
+                            let rem_cap = MAX_HEADER_LINE.saturating_sub(self.line_buf.len());
+                            self.line_buf.extend_from_slice(&seg[..seg.len().min(rem_cap)]);
+                            if self.line_buf.ends_with(b"\r") {
+                                self.line_buf.pop();
+                            }
+                            let line = std::mem::take(&mut self.line_buf);
+                            self.handle_begin_line(&line);
+                            self.line_buf = line;
+                            self.line_buf.clear();
+                        }
+                    } else {
+                        let rem_cap = MAX_HEADER_LINE.saturating_sub(self.line_buf.len());
+                        self.line_buf
+                            .extend_from_slice(&chunk[..chunk.len().min(rem_cap)]);
+                        return;
+                    }
+                }
+                YencStreamPhase::ExpectPart => {
+                    if let Some(nl) = memchr::memchr(b'\n', chunk) {
+                        let seg = &chunk[..nl];
+                        chunk = &chunk[nl + 1..];
+                        if self.line_buf.is_empty() {
+                            let line = seg.strip_suffix(b"\r").unwrap_or(seg);
+                            self.handle_part_line(line);
+                        } else {
+                            let rem_cap = MAX_HEADER_LINE.saturating_sub(self.line_buf.len());
+                            self.line_buf.extend_from_slice(&seg[..seg.len().min(rem_cap)]);
+                            if self.line_buf.ends_with(b"\r") {
+                                self.line_buf.pop();
+                            }
+                            let line = std::mem::take(&mut self.line_buf);
+                            self.handle_part_line(&line);
+                            self.line_buf = line;
+                            self.line_buf.clear();
+                        }
+                    } else {
+                        let rem_cap = MAX_HEADER_LINE.saturating_sub(self.line_buf.len());
+                        self.line_buf
+                            .extend_from_slice(&chunk[..chunk.len().min(rem_cap)]);
+                        return;
+                    }
+                }
+                YencStreamPhase::Body => {
+                    let prev_out_len = self.data.len();
+                    let mut i = 0usize;
+                    while i < chunk.len() && self.has_pending_body_state() {
+                        self.feed_body_byte(chunk[i]);
+                        i += 1;
+                        if self.phase != YencStreamPhase::Body {
+                            break;
+                        }
+                    }
+                    if self.phase == YencStreamPhase::Body {
+                        let rem = &chunk[i..];
+                        if rem.len() >= 24 {
+                            let safe_limit = rem.len() - 8;
+                            match decode_yenc_body_prefix(rem, safe_limit, &mut self.data) {
+                                Ok(BodyPrefixStop::FoundYend(yend_rel)) => {
+                                    if self.data.len() > prev_out_len {
+                                        self.hasher.update(&self.data[prev_out_len..]);
+                                    }
+                                    self.line_buf.clear();
+                                    self.phase = YencStreamPhase::ReadingEnd;
+                                    chunk = &rem[yend_rel..];
+                                    continue;
+                                }
+                                Ok(BodyPrefixStop::Consumed(consumed)) => {
+                                    i += consumed;
+                                }
+                                Err(e) => {
+                                    self.fail(e);
+                                    return;
+                                }
+                            }
+                        }
+                        while i < chunk.len() && self.phase == YencStreamPhase::Body {
+                            self.feed_body_byte(chunk[i]);
+                            i += 1;
+                        }
+                    }
+                    if self.data.len() > prev_out_len {
+                        self.hasher.update(&self.data[prev_out_len..]);
+                    }
+                    chunk = &chunk[i..];
+                }
+                YencStreamPhase::ReadingEnd => {
+                    if let Some(nl) = memchr::memchr(b'\n', chunk) {
+                        let seg = &chunk[..nl];
+                        let rem_cap = MAX_HEADER_LINE.saturating_sub(self.line_buf.len());
+                        self.line_buf.extend_from_slice(&seg[..seg.len().min(rem_cap)]);
+                        if self.line_buf.ends_with(b"\r") {
+                            self.line_buf.pop();
+                        }
+                        self.end_line = Some(std::mem::take(&mut self.line_buf));
+                        self.phase = YencStreamPhase::Done;
+                        return;
+                    } else {
+                        let rem_cap = MAX_HEADER_LINE.saturating_sub(self.line_buf.len());
+                        self.line_buf
+                            .extend_from_slice(&chunk[..chunk.len().min(rem_cap)]);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Finalize the streaming decode after the NNTP `.\r\n` terminator is reached.
+    pub fn finish(mut self) -> Result<YencFrame> {
+        // Flush any unterminated final line (no trailing `\n` before EOF).
+        if !self.line_buf.is_empty() {
+            if self.line_buf.ends_with(b"\r") {
+                self.line_buf.pop();
+            }
+            match self.phase {
+                YencStreamPhase::SeekBegin => {
+                    let line = std::mem::take(&mut self.line_buf);
+                    self.handle_begin_line(&line);
+                }
+                YencStreamPhase::ExpectPart => {
+                    let line = std::mem::take(&mut self.line_buf);
+                    self.handle_part_line(&line);
+                }
+                YencStreamPhase::ReadingEnd => {
+                    self.end_line = Some(std::mem::take(&mut self.line_buf));
+                    self.phase = YencStreamPhase::Done;
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(err) = self.error.take() {
+            return Err(err);
+        }
+
+        match self.phase {
+            YencStreamPhase::SeekBegin => {
+                return Err(NzbError::Integrity("Missing =ybegin header".into()));
+            }
+            YencStreamPhase::ExpectPart => {
+                return Err(NzbError::Integrity(
+                    "Truncated yEnc stream after =ybegin".into(),
+                ));
+            }
+            YencStreamPhase::Body => {
+                if self.pending_escape || self.pending_escape_cr || self.yend_probe_len == 1 {
+                    return Err(NzbError::Integrity(
+                        "Dangling yEnc escape character '=' at end of line".into(),
+                    ));
+                }
+                return Err(NzbError::Integrity(
+                    "Truncated yEnc article: missing =yend trailer".into(),
+                ));
+            }
+            YencStreamPhase::ReadingEnd | YencStreamPhase::Done => {}
+            YencStreamPhase::Failed => {
+                return Err(NzbError::Integrity("yEnc stream decode failed".into()));
+            }
+        }
+
+        let end_line = self.end_line.as_deref().ok_or_else(|| {
+            NzbError::Integrity("Truncated yEnc article: missing =yend trailer".into())
+        })?;
+        let (yend_size, yend_part, pcrc32, crc32) = parse_yend(end_line)?;
+
+        if let (Some(bp), Some(ep)) = (self.part, yend_part) {
+            if bp != ep {
+                return Err(NzbError::Integrity(format!(
+                    "yEnc part number mismatch: =ybegin part={bp} vs =yend part={ep}"
+                )));
+            }
+        }
+
+        let actual_len = self.data.len() as u64;
+        if actual_len != yend_size {
+            return Err(NzbError::Integrity(format!(
+                "yEnc decoded length ({actual_len}) != =yend size ({yend_size})"
+            )));
+        }
+
+        if let Some(plen) = self.ypart_len {
+            if actual_len != plen {
+                return Err(NzbError::Integrity(format!(
+                    "yEnc decoded length ({actual_len}) != =ypart range length ({plen})"
+                )));
+            }
+        } else if actual_len != self.total_size {
+            return Err(NzbError::Integrity(format!(
+                "Single-part yEnc decoded length ({actual_len}) != =ybegin size ({})",
+                self.total_size
+            )));
+        }
+
+        let actual_crc32 = self.hasher.clone().finalize();
+        let declared_part_crc32 = if self.part.is_some() {
+            pcrc32
+        } else {
+            crc32.or(pcrc32)
+        };
+        if let Some(expected_crc) = declared_part_crc32 {
+            if actual_crc32 != expected_crc {
+                return Err(NzbError::Integrity(format!(
+                    "yEnc CRC32 mismatch: expected {expected_crc:08x}, got {actual_crc32:08x}"
+                )));
+            }
+        } else {
+            self.warnings
+                .push("Missing CRC32/pCRC32 in =yend trailer".into());
+        }
+
+        let raw_name = std::mem::take(&mut self.raw_name);
+        let name = String::from_utf8_lossy(&raw_name).into_owned();
+        let data = std::mem::take(&mut self.data);
+        let warnings = std::mem::take(&mut self.warnings);
+
+        Ok(YencFrame {
+            name,
+            raw_name,
+            total_size: self.total_size,
+            part: self.part,
+            total_parts: self.total_parts,
+            offset: self.offset,
+            expected_len: self.expected_len,
+            data,
+            actual_crc32,
+            declared_part_crc32,
+            declared_file_crc32: crc32,
+            warnings,
+        })
+    }
 }
 
 fn decode_yenc_body_scalar_tail<'a>(
@@ -1345,5 +1894,70 @@ mod tests {
             err_single.to_string().contains("Single-part yEnc decoded length"),
             "got {err_single}"
         );
+    }
+
+    #[test]
+    fn test_stream_decoder_matches_oneshot_across_chunk_sizes_and_edge_cases() {
+        let mut payload = Vec::with_capacity(4096);
+        for i in 0..4096usize {
+            payload.push(((i * 31 + (i >> 3)) & 0xFF) as u8);
+        }
+        let multipart = encode_yenc(&payload, "stream test.bin", 128, Some((2, 5, 4097, 8192, 20480, None)));
+        let single = encode_yenc(&payload, "single.bin", 64, None);
+        let empty = encode_yenc(&[], "empty.bin", 128, None);
+        // Synthetic tricky body with `=y` at line start, `==` at line start, escaped CR (`=\rX`), bare CR, and bare LF.
+        let mut tricky = b"preamble line\r\n=ybegin line=128 size=12 name=tricky.bin\r\n=yX\n==Z\r\n=\rQ\rW\n".to_vec();
+        let tricky_decoded = vec![
+            b'y'.wrapping_sub(106), b'X'.wrapping_sub(42),
+            b'='.wrapping_sub(106), b'Z'.wrapping_sub(42),
+            b'\r'.wrapping_sub(106), b'Q'.wrapping_sub(42),
+            b'\r'.wrapping_sub(42), b'W'.wrapping_sub(42),
+        ];
+        // Pad to 12 bytes
+        tricky.extend_from_slice(b"ABCD\n");
+        let mut expected_tricky = tricky_decoded;
+        expected_tricky.extend(b"ABCD".iter().map(|b| b.wrapping_sub(42)));
+        let tcrc = crc32fast::hash(&expected_tricky);
+        tricky.extend_from_slice(format!("=yend size=12 crc32={tcrc:08x}").as_bytes()); // no trailing \n!
+
+        for sample in [&multipart, &single, &empty, &tricky] {
+            let want = decode_yenc(sample).unwrap();
+            for step in [1, 2, 3, 5, 7, 13, 16, 17, 31, 32, 63, 64, 127, 4096, sample.len().max(1)] {
+                let mut dec = YencStreamDecoder::new(want.expected_len as usize);
+                for chunk in sample.chunks(step) {
+                    dec.feed(chunk);
+                }
+                let got = dec.finish().unwrap();
+                assert_eq!(got.data, want.data, "step={step}");
+                assert_eq!(got.actual_crc32, want.actual_crc32, "step={step}");
+                assert_eq!(got.name, want.name, "step={step}");
+                assert_eq!(got.offset, want.offset, "step={step}");
+                assert_eq!(got.expected_len, want.expected_len, "step={step}");
+                assert_eq!(got.part, want.part, "step={step}");
+                assert_eq!(got.declared_part_crc32, want.declared_part_crc32, "step={step}");
+                assert_eq!(got.declared_file_crc32, want.declared_file_crc32, "step={step}");
+            }
+        }
+
+        // Error cases must match one-shot error behavior across arbitrary splits (including 1-byte).
+        let bad_cases: &[&[u8]] = &[
+            b"not yenc at all\r\n",
+            b"=ybegin part=1 size=10 name=a.bin\r\n",
+            b"=ybegin line=128 size=10 name=a.bin\r\nabcd=\r\n=yend size=5 crc32=00000000\r\n",
+            b"=ybegin line=128 size=10 name=a.bin\r\n=\r\n=yend size=1 crc32=00000000\r\n",
+            b"=ybegin line=128 size=10 name=a.bin\r\nabc=",
+            b"=ybegin line=128 size=4 name=a.bin\r\nabcd\r\n=yend size=4 crc32=deadbeef\r\n",
+            b"=ybegin line=128 size=4 name=a.bin\r\nabcd\r\n",
+        ];
+        for &bad in bad_cases {
+            assert!(decode_yenc(bad).is_err());
+            for step in [1, 3, 16, bad.len().max(1)] {
+                let mut dec = YencStreamDecoder::new(0);
+                for chunk in bad.chunks(step) {
+                    dec.feed(chunk);
+                }
+                assert!(dec.finish().is_err(), "expected err for {bad:?} step={step}");
+            }
+        }
     }
 }

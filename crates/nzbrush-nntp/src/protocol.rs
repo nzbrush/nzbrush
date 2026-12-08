@@ -558,6 +558,37 @@ impl NntpStreamReader {
             DEFAULT_BODY_CAPACITY
         };
         let mut out = nzbrush_core::storage::acquire_article_buf(initial_cap);
+        self.read_multiline_body_into(reader, |chunk| out.extend_from_slice(chunk))
+            .await?;
+        Ok(out)
+    }
+
+    /// Read an RFC 3977 dot-stuffed multiline response and incrementally yEnc-decode directly
+    /// from the socket read buffer without allocating or copying an intermediate body buffer.
+    /// Returns `(unstuffed_body_bytes, yenc_decode_result)`. Always drains to the `.\r\n`
+    /// terminator so the NNTP connection remains synchronized even on yEnc integrity errors.
+    pub async fn read_multiline_yenc_with_hint<R: AsyncRead + Unpin>(
+        &mut self,
+        reader: &mut R,
+        expected_bytes: usize,
+    ) -> NntpResult<(usize, nzbrush_core::error::Result<nzbrush_core::yenc::YencFrame>)> {
+        let mut dec = nzbrush_core::yenc::YencStreamDecoder::new(expected_bytes);
+        let unstuffed_len = self
+            .read_multiline_body_into(reader, |chunk| dec.feed(chunk))
+            .await?;
+        Ok((unstuffed_len, dec.finish()))
+    }
+
+    async fn read_multiline_body_into<R, F>(
+        &mut self,
+        reader: &mut R,
+        mut on_chunk: F,
+    ) -> NntpResult<usize>
+    where
+        R: AsyncRead + Unpin,
+        F: FnMut(&[u8]),
+    {
+        let mut total_len = 0usize;
         let mut state = BodyScanState::LineStart;
 
         loop {
@@ -585,27 +616,29 @@ impl NntpStreamReader {
                     b'\n' => {
                         // Bare-LF terminator (`.\n`)
                         self.consume(1);
-                        return Ok(out);
+                        return Ok(total_len);
                     }
                     b'.' => {
                         // RFC 3977 §3.1.1: leading `..` is unstuffed to single `.`
-                        if out.len() + 1 > MAX_BODY_BYTES {
+                        if total_len + 1 > MAX_BODY_BYTES {
                             return Err(NntpError::Protocol(format!(
                                 "NNTP multiline body exceeded {MAX_BODY_BYTES} bytes"
                             )));
                         }
-                        out.push(b'.');
+                        on_chunk(b".");
+                        total_len += 1;
                         self.consume(1);
                         state = BodyScanState::InLine;
                     }
                     _ => {
                         // Single dot followed by non-CRLF/non-dot (tolerant handling)
-                        if out.len() + 1 > MAX_BODY_BYTES {
+                        if total_len + 1 > MAX_BODY_BYTES {
                             return Err(NntpError::Protocol(format!(
                                 "NNTP multiline body exceeded {MAX_BODY_BYTES} bytes"
                             )));
                         }
-                        out.push(b'.');
+                        on_chunk(b".");
+                        total_len += 1;
                         state = BodyScanState::InLine;
                     }
                 },
@@ -613,14 +646,15 @@ impl NntpStreamReader {
                     if avail[0] == b'\n' {
                         // Standard RFC 3977 terminator (`.\r\n`)
                         self.consume(1);
-                        return Ok(out);
+                        return Ok(total_len);
                     } else {
-                        if out.len() + 2 > MAX_BODY_BYTES {
+                        if total_len + 2 > MAX_BODY_BYTES {
                             return Err(NntpError::Protocol(format!(
                                 "NNTP multiline body exceeded {MAX_BODY_BYTES} bytes"
                             )));
                         }
-                        out.extend_from_slice(b".\r");
+                        on_chunk(b".\r");
+                        total_len += 2;
                         state = BodyScanState::InLine;
                     }
                 }
@@ -629,23 +663,25 @@ impl NntpStreamReader {
                     // every interior `.` byte in binary yEnc payloads.
                     // Because `state == InLine`, the byte before `avail[0]` was not `\n`.
                     if let Some(dot_idx) = find_lf_dot(avail) {
-                        if out.len() + dot_idx > MAX_BODY_BYTES {
+                        if total_len + dot_idx > MAX_BODY_BYTES {
                             return Err(NntpError::Protocol(format!(
                                 "NNTP multiline body exceeded {MAX_BODY_BYTES} bytes"
                             )));
                         }
-                        out.extend_from_slice(&avail[..dot_idx]);
+                        on_chunk(&avail[..dot_idx]);
+                        total_len += dot_idx;
                         self.consume(dot_idx + 1);
                         state = BodyScanState::AfterDot;
                     } else {
                         let len = avail.len();
-                        if out.len() + len > MAX_BODY_BYTES {
+                        if total_len + len > MAX_BODY_BYTES {
                             return Err(NntpError::Protocol(format!(
                                 "NNTP multiline body exceeded {MAX_BODY_BYTES} bytes"
                             )));
                         }
                         let ends_with_lf = avail[len - 1] == b'\n';
-                        out.extend_from_slice(avail);
+                        on_chunk(avail);
+                        total_len += len;
                         self.consume(len);
                         if ends_with_lf {
                             state = BodyScanState::LineStart;
@@ -1160,6 +1196,61 @@ mod tests {
                     "subslice [{start}..{end}]"
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_read_multiline_yenc_pipelined_1byte_and_corrupt_recovery() {
+        let payload1: Vec<u8> = (0..4096usize).map(|i| ((i * 29 + 7) & 0xFF) as u8).collect();
+        let raw1 = nzbrush_core::yenc::encode_yenc(
+            &payload1,
+            "part1.bin",
+            128,
+            Some((1, 2, 1, payload1.len() as u64, payload1.len() as u64 * 2, None)),
+        );
+        let corrupt_raw = b"not a valid yenc article\r\n..leading dot line\r\n";
+        let payload2: Vec<u8> = (0..512usize).map(|i| (i ^ 0xA5) as u8).collect();
+        let raw2 = nzbrush_core::yenc::encode_yenc(&payload2, "part2.bin", 64, None);
+
+        let mut wire = Vec::new();
+        wire.extend_from_slice(b"222 0 <p1@test>\r\n");
+        wire.extend_from_slice(&dot_stuff_body(&raw1));
+        wire.extend_from_slice(b"222 0 <bad@test>\r\n");
+        wire.extend_from_slice(&dot_stuff_body(corrupt_raw));
+        wire.extend_from_slice(b"222 0 <p2@test>\r\n");
+        wire.extend_from_slice(&dot_stuff_body(&raw2));
+
+        for chunk_sz in [1, 7, 64, 4096, DEFAULT_READ_BUF_CAPACITY] {
+            let mut r = ChunkedReader {
+                data: &wire,
+                pos: 0,
+                chunk_size: chunk_sz,
+            };
+            let mut sr = NntpStreamReader::new();
+
+            assert_eq!(sr.read_status(&mut r).await.unwrap().code, 222);
+            let (len1, frame1) = sr
+                .read_multiline_yenc_with_hint(&mut r, payload1.len())
+                .await
+                .unwrap();
+            assert_eq!(len1, raw1.len());
+            let frame1 = frame1.unwrap();
+            assert_eq!(frame1.data, payload1);
+
+            assert_eq!(sr.read_status(&mut r).await.unwrap().code, 222);
+            let (len_bad, frame_bad) = sr.read_multiline_yenc_with_hint(&mut r, 0).await.unwrap();
+            assert_eq!(len_bad, corrupt_raw.len());
+            assert!(frame_bad.is_err());
+
+            // Connection stream must still be perfectly synchronized for the next pipelined article!
+            assert_eq!(sr.read_status(&mut r).await.unwrap().code, 222);
+            let (len2, frame2) = sr
+                .read_multiline_yenc_with_hint(&mut r, payload2.len())
+                .await
+                .unwrap();
+            assert_eq!(len2, raw2.len());
+            assert_eq!(frame2.unwrap().data, payload2);
+            assert_eq!(sr.bytes_consumed() as usize, wire.len());
         }
     }
 }

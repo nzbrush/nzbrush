@@ -246,6 +246,48 @@ impl NntpConnection {
         }
     }
 
+    /// Read a single in-flight `BODY` response and incrementally yEnc-decode directly from the
+    /// socket read buffer (zero intermediate unstuffed article buffer).
+    #[allow(clippy::type_complexity)]
+    pub async fn read_yenc_body_response(
+        &mut self,
+        expected_bytes: usize,
+    ) -> (
+        NntpResult<(usize, nzbrush_core::error::Result<nzbrush_core::yenc::YencFrame>)>,
+        u64,
+        bool,
+    ) {
+        let start_wire = self.reader.bytes_consumed();
+        match self.read_status_timeout().await {
+            Ok(st) => match st.code {
+                222 => match self.read_yenc_body_timeout_with_hint(expected_bytes).await {
+                    Ok(decoded) => {
+                        let wire = self.reader.bytes_consumed().saturating_sub(start_wire);
+                        (Ok(decoded), wire, true)
+                    }
+                    Err(e) => {
+                        let wire = self.reader.bytes_consumed().saturating_sub(start_wire);
+                        (Err(e), wire, false)
+                    }
+                },
+                430 => {
+                    let wire = self.reader.bytes_consumed().saturating_sub(start_wire);
+                    (Err(NntpError::ArticleNotFound), wire, true)
+                }
+                _ => {
+                    let err = st.classify_error();
+                    let wire = self.reader.bytes_consumed().saturating_sub(start_wire);
+                    let healthy = !err.breaks_connection();
+                    (Err(err), wire, healthy)
+                }
+            },
+            Err(e) => {
+                let wire = self.reader.bytes_consumed().saturating_sub(start_wire);
+                (Err(e), wire, false)
+            }
+        }
+    }
+
     /// Fetch a single article body (`BODY <bracketed_id>`).
     pub async fn fetch_body(&mut self, bracketed_id: &str) -> (NntpResult<Vec<u8>>, bool) {
         self.clear_queued_commands();
@@ -334,6 +376,19 @@ impl NntpConnection {
             self.timeout,
             self.reader
                 .read_multiline_body_with_hint(&mut self.transport, expected_bytes),
+        )
+        .await
+        .map_err(|_| NntpError::Timeout)?
+    }
+
+    async fn read_yenc_body_timeout_with_hint(
+        &mut self,
+        expected_bytes: usize,
+    ) -> NntpResult<(usize, nzbrush_core::error::Result<nzbrush_core::yenc::YencFrame>)> {
+        tokio::time::timeout(
+            self.timeout,
+            self.reader
+                .read_multiline_yenc_with_hint(&mut self.transport, expected_bytes),
         )
         .await
         .map_err(|_| NntpError::Timeout)?
