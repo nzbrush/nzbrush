@@ -402,3 +402,679 @@ fn sevenz_multivolume_entrypoints_cover_complete_and_missing_first_sets() {
         vec![vols[1].clone()]
     );
 }
+
+struct NoopPar2Fetcher;
+
+impl Par2VolumeFetcher for NoopPar2Fetcher {
+    async fn fetch_recovery_volumes(
+        &self,
+        _target_set_id: [u8; 16],
+        _needed_slices: usize,
+    ) -> Result<(usize, u64)> {
+        Ok((0, 0))
+    }
+}
+
+fn make_postproc_test_env(
+    base: &Path,
+    name: &str,
+    nzb_filenames: &[&str],
+) -> (Config, Arc<StateStore>, JobRecord) {
+    use nzbrush_core::config::Priority;
+    use nzbrush_core::nzb::{NzbDocument, NzbFile, NzbMeta, NzbSegment};
+    use nzbrush_core::state::JobSource;
+
+    let mut cfg = Config::with_base_dir(base);
+    cfg.recursive_unpack = true;
+    cfg.flat_unpack = false;
+    let work_dir = cfg.download_dir.join(name);
+    std::fs::create_dir_all(&work_dir).unwrap();
+    std::fs::create_dir_all(&cfg.complete_dir).unwrap();
+    std::fs::create_dir_all(&cfg.admin_dir).unwrap();
+
+    let store = Arc::new(StateStore::open(cfg.admin_dir.join("state.sqlite")).unwrap());
+    let nzo_id = format!("nzo_{name}");
+    let job = JobRecord {
+        nzo_id: nzo_id.clone(),
+        name: name.to_string(),
+        source: JobSource {
+            kind: "local".into(),
+            origin: "test".into(),
+            original_filename: Some(format!("{name}.nzb")),
+        },
+        category: "Default".to_string(),
+        priority: Priority::Normal,
+        pp_level: PostProcessLevel::Delete,
+        script: "None".into(),
+        password: None,
+        status: JobStatus::Verifying,
+        paused: false,
+        fail_message: String::new(),
+        recovered_incomplete: false,
+        recovered_files: 0,
+        recovered_segments: 0,
+        warnings: Vec::new(),
+        content_hash: format!("hash_{name}"),
+        failure_url: None,
+        work_dir,
+        final_dir: None,
+        queue_order: 0,
+        created_at: 1_700_000_000,
+        completed_at: None,
+        bytes_total: 0,
+        bytes_downloaded: 0,
+        post_date: None,
+        retry_count: 0,
+        pre_check_done: false,
+        duplicate_of: None,
+        published: false,
+        stage_log: Vec::new(),
+    };
+    let files: Vec<NzbFile> = nzb_filenames
+        .iter()
+        .enumerate()
+        .map(|(idx, fname)| NzbFile {
+            poster: "test@example.com".into(),
+            date: 1_700_000_000,
+            subject: format!("{name} - \"{fname}\" yEnc (1/1)"),
+            filename: (*fname).to_string(),
+            groups: vec!["alt.binaries.test".into()],
+            segments: vec![NzbSegment {
+                number: 1,
+                bytes: 1024,
+                message_id: format!("{name}_f{idx}@postproc.test"),
+            }],
+        })
+        .collect();
+    let nzb = NzbDocument {
+        meta: NzbMeta::default(),
+        files,
+        content_hash: format!("hash_{name}"),
+    };
+    store.insert_job(&job, &nzb).unwrap();
+    (cfg, store, job)
+}
+
+#[tokio::test]
+async fn par2_verify_does_not_delete_independent_file_with_identical_bytes() {
+    use nzbrush_core::par2::create_par2_set;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let src_dir = tmp.path().join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+
+    let payload =
+        b"Release NFO payload shared verbatim by an independent preview file\n".repeat(64);
+    let named_src = src_dir.join("named.nfo");
+    std::fs::write(&named_src, &payload).unwrap();
+    let par2_paths = create_par2_set(
+        std::slice::from_ref(&named_src),
+        &src_dir,
+        "release",
+        2048,
+        &[(0, 1)],
+    )
+    .unwrap();
+    let par2_name = par2_paths[0].file_name().unwrap().to_str().unwrap();
+
+    // `job_files` has an obfuscated entry for the PAR2-covered file (`obf_named.bin`, not
+    // `named.nfo`) alongside an independent user file (`preview.nfo`) whose bytes happen to match
+    // `named.nfo`. Post-PAR2 processing must NEVER heuristically delete `preview.nfo` or rename
+    // its `job_files` row to `named.nfo`.
+    let (cfg, store, mut job) = make_postproc_test_env(
+        tmp.path(),
+        "identical_nfo_job",
+        &[par2_name, "obf_named.bin", "preview.nfo"],
+    );
+    std::fs::copy(&par2_paths[0], job.work_dir.join(par2_name)).unwrap();
+    std::fs::write(job.work_dir.join("named.nfo"), &payload).unwrap();
+    std::fs::write(job.work_dir.join("preview.nfo"), &payload).unwrap();
+
+    let faults = FaultInjector::new();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let res = run_post_processing(
+        &cfg,
+        &store,
+        &mut job,
+        "alt.binaries.test",
+        1,
+        10,
+        (payload.len() * 2) as u64,
+        None,
+        None,
+        None,
+        &NoopPar2Fetcher,
+        &faults,
+        cancel,
+    )
+    .await
+    .unwrap();
+
+    match res {
+        PostProcResult::Completed {
+            final_dir,
+            final_files,
+            ..
+        } => {
+            assert_eq!(
+                final_files.len(),
+                2,
+                "both named.nfo and preview.nfo must be published: {final_files:?}"
+            );
+            assert_eq!(std::fs::read(final_dir.join("named.nfo")).unwrap(), payload);
+            assert_eq!(
+                std::fs::read(final_dir.join("preview.nfo")).unwrap(),
+                payload
+            );
+        }
+        other => panic!("expected Completed, got {other:?}"),
+    }
+
+    let job_files: Vec<String> = store
+        .get_job_files(&job.nzo_id)
+        .unwrap()
+        .into_iter()
+        .filter(|f| !f.deleted)
+        .map(|f| f.filename)
+        .collect();
+    assert!(
+        job_files.iter().any(|n| n == "preview.nfo"),
+        "preview.nfo must never be deleted or renamed in job_files: {job_files:?}"
+    );
+    assert!(
+        !job_files.iter().any(|n| n == "named.nfo"),
+        "preview.nfo must not have been reassigned to named.nfo: {job_files:?}"
+    );
+}
+
+#[tokio::test]
+async fn par2_verify_preserves_unicode_nfd_and_non_ascii_case_files() {
+    use nzbrush_core::par2::create_par2_set;
+
+    let canonical_nfc = "\u{00e9}t\u{00e9}.mkv"; // "été.mkv" (NFC)
+    let nfd_variant = "e\u{0301}te\u{0301}.mkv"; // "été.mkv" (NFD)
+    let upper_variant = "\u{00c9}T\u{00c9}.mkv"; // "ÉTÉ.mkv" (non-ASCII uppercase)
+    let payload: Vec<u8> = (0..12_288).map(|i| ((i * 31 + 17) & 0xFF) as u8).collect();
+
+    for (tag, disk_name) in [("nfd", nfd_variant), ("upper", upper_variant)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+
+        let canon_src = src_dir.join(canonical_nfc);
+        std::fs::write(&canon_src, &payload).unwrap();
+        let par2_paths = create_par2_set(
+            std::slice::from_ref(&canon_src),
+            &src_dir,
+            "unicode_set",
+            2048,
+            &[(0, 1)],
+        )
+        .unwrap();
+        let par2_name = par2_paths[0].file_name().unwrap().to_str().unwrap();
+
+        let (cfg, store, mut job) = make_postproc_test_env(
+            tmp.path(),
+            &format!("unicode_{tag}"),
+            &[par2_name, disk_name],
+        );
+        std::fs::copy(&par2_paths[0], job.work_dir.join(par2_name)).unwrap();
+        std::fs::write(job.work_dir.join(disk_name), &payload).unwrap();
+
+        let faults = FaultInjector::new();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            10,
+            payload.len() as u64,
+            None,
+            None,
+            None,
+            &NoopPar2Fetcher,
+            &faults,
+            cancel,
+        )
+        .await
+        .unwrap();
+
+        match res {
+            PostProcResult::Completed { final_files, .. } => {
+                assert_eq!(
+                    final_files.len(),
+                    1,
+                    "{tag}: Unicode file must be published intact (never deleted as duplicate): {final_files:?}"
+                );
+                assert_eq!(
+                    std::fs::read(&final_files[0]).unwrap(),
+                    payload,
+                    "{tag}: published Unicode file bytes must match"
+                );
+            }
+            other => panic!("{tag}: expected Completed, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn sync_par2_renamed_job_files_checks_same_inode_and_skips_distinct_files() {
+    use nzbrush_core::par2::{Par2FileVerifyStatus, Par2VerifyReport};
+    use std::collections::BTreeMap;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (_cfg, store, job) = make_postproc_test_env(
+        tmp.path(),
+        "sync_inode_job",
+        &["distinct_src.bin", "alias_src.bin", "moved_src.bin"],
+    );
+
+    // 1. Distinct files on disk at both `src_path` and `target_path` -> MUST skip syncing.
+    let distinct_src = job.work_dir.join("distinct_src.bin");
+    let distinct_dst = job.work_dir.join("distinct_dst.bin");
+    std::fs::write(&distinct_src, b"payload-distinct").unwrap();
+    std::fs::write(&distinct_dst, b"payload-distinct").unwrap();
+    assert!(!paths_refer_to_same_file(&distinct_src, &distinct_dst));
+
+    // 2. Same underlying file (hardlink / case- or NFD/NFC-alias) -> MUST sync safely.
+    let alias_src = job.work_dir.join("alias_src.bin");
+    let alias_dst = job.work_dir.join("alias_dst.bin");
+    std::fs::write(&alias_src, b"payload-alias").unwrap();
+    #[cfg(unix)]
+    std::fs::hard_link(&alias_src, &alias_dst).unwrap();
+    #[cfg(not(unix))]
+    std::fs::write(&alias_dst, b"payload-alias").unwrap();
+
+    // 3. Source already renamed away (`!src_path.exists()`) -> MUST sync.
+    let moved_src = job.work_dir.join("moved_src.bin");
+    let moved_dst = job.work_dir.join("moved_dst.bin");
+    std::fs::write(&moved_dst, b"payload-moved").unwrap();
+
+    let mk_status = |filename: &str, src: PathBuf| Par2FileVerifyStatus {
+        filename: filename.to_string(),
+        present: true,
+        total_slices: 1,
+        valid_slices: 1,
+        damaged_slices: Vec::new(),
+        verified_without_reread: false,
+        matched_source_path: Some(src),
+        relocated_slices: BTreeMap::new(),
+        needs_reconstruction: false,
+        unsafe_path: false,
+    };
+    let vrep = Par2VerifyReport {
+        set_id: "0123456789abcdef0123456789abcdef".into(),
+        total_slices: 3,
+        valid_slices: 3,
+        missing_or_damaged_slices: 0,
+        available_recovery_slices: 0,
+        repairable: true,
+        needs_repair: false,
+        disk_reread_bytes: 0,
+        files: vec![
+            mk_status("distinct_dst.bin", distinct_src.clone()),
+            mk_status("alias_dst.bin", alias_src.clone()),
+            mk_status("moved_dst.bin", moved_src.clone()),
+        ],
+        full_md5_verified: true,
+    };
+
+    sync_par2_renamed_job_files(&store, &job.nzo_id, &job.work_dir, &vrep);
+
+    let names: Vec<String> = store
+        .get_job_files(&job.nzo_id)
+        .unwrap()
+        .into_iter()
+        .map(|f| f.filename)
+        .collect();
+    assert!(
+        names.iter().any(|n| n == "distinct_src.bin")
+            && !names.iter().any(|n| n == "distinct_dst.bin"),
+        "distinct existing src_path must not be synced away: {names:?}"
+    );
+    assert!(
+        names.iter().any(|n| n == "moved_dst.bin"),
+        "renamed-away src_path must sync to canonical name: {names:?}"
+    );
+    #[cfg(unix)]
+    {
+        assert!(paths_refer_to_same_file(&alias_src, &alias_dst));
+        assert!(
+            names.iter().any(|n| n == "alias_dst.bin"),
+            "same-inode alias must sync to canonical name: {names:?}"
+        );
+        assert!(alias_src.is_file() && alias_dst.is_file());
+    }
+
+    // 4. On normalization- or case-insensitive filesystems (e.g. macOS APFS), NFD/NFC and
+    //    non-ASCII case aliases resolve to the same file and sync safely without deleting anything.
+    let nfd_path = job.work_dir.join("e\u{0301}te\u{0301}.mkv");
+    let nfc_path = job.work_dir.join("\u{00e9}t\u{00e9}.mkv");
+    std::fs::write(&nfd_path, b"unicode-inode-check").unwrap();
+    if nfc_path.exists() {
+        assert!(
+            paths_refer_to_same_file(&nfd_path, &nfc_path),
+            "NFD and NFC paths resolving to the same entry must report same file"
+        );
+    }
+    let upper_path = job.work_dir.join("\u{00c9}T\u{00c9}_case.mkv");
+    let lower_path = job.work_dir.join("\u{00e9}t\u{00e9}_case.mkv");
+    std::fs::write(&upper_path, b"unicode-case-inode-check").unwrap();
+    if lower_path.exists() {
+        assert!(
+            paths_refer_to_same_file(&upper_path, &lower_path),
+            "non-ASCII case-alias paths resolving to the same entry must report same file"
+        );
+    }
+}
+
+#[tokio::test]
+async fn recursive_unpack_propagates_truncated_inner_multivolume_7z_errors() {
+    use nzbrush_core::archive::create_7z_volumes;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let inner_dir = tmp.path().join("inner_src");
+    let mut seed: u64 = 0x51A7_9901_0000_0001;
+    let inner_payload: Vec<u8> = (0..18_000)
+        .map(|_| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as u8
+        })
+        .collect();
+    let inner_vols = create_7z_volumes(
+        &[("episode.mkv", &inner_payload)],
+        &inner_dir,
+        "inner",
+        4096,
+        None,
+        false,
+    )
+    .unwrap();
+    assert!(
+        inner_vols.len() >= 4,
+        "need >= 4 inner volumes, got {}",
+        inner_vols.len()
+    );
+
+    // Omit the final inner volume (`inner.7z.00N`) so the nested 7z has a truncated tail.
+    let truncated_entries_owned: Vec<(String, Vec<u8>)> = inner_vols[..inner_vols.len() - 1]
+        .iter()
+        .map(|p| {
+            (
+                p.file_name().unwrap().to_str().unwrap().to_string(),
+                std::fs::read(p).unwrap(),
+            )
+        })
+        .collect();
+    let truncated_entries: Vec<(&str, &[u8])> = truncated_entries_owned
+        .iter()
+        .map(|(n, b)| (n.as_str(), b.as_slice()))
+        .collect();
+
+    // (a) keep_broken_archives = false -> MUST return Failed (not Completed) with truncation detail.
+    {
+        let (mut cfg, store, mut job) = make_postproc_test_env(
+            &tmp.path().join("fail_case"),
+            "nested_trunc_fail",
+            &["outer.7z"],
+        );
+        cfg.keep_broken_archives = false;
+        create_7z_volumes(&truncated_entries, &job.work_dir, "outer", 0, None, false).unwrap();
+
+        let faults = FaultInjector::new();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            10,
+            10_000,
+            None,
+            None,
+            None,
+            &NoopPar2Fetcher,
+            &faults,
+            cancel,
+        )
+        .await
+        .unwrap();
+
+        match res {
+            PostProcResult::Failed { reason, .. } => {
+                assert!(
+                    reason.contains("truncated") || reason.contains("incomplete"),
+                    "expected truncated/incomplete tail detail, got {reason:?}"
+                );
+                assert_eq!(job.fail_message, reason);
+            }
+            other => panic!("expected Failed for truncated inner 7z, got {other:?}"),
+        }
+        assert!(
+            !job.work_dir
+                .join(format!("_UNPACK_{}", job.nzo_id))
+                .exists(),
+            "_UNPACK_ staging must be cleaned up on recursive unpack failure"
+        );
+        assert!(
+            std::fs::read_dir(&cfg.complete_dir)
+                .unwrap()
+                .next()
+                .is_none(),
+            "nothing may be published to complete_dir on failure"
+        );
+    }
+
+    // (b) keep_broken_archives = true -> MUST return CompletedPartial (not plain Completed).
+    {
+        let (mut cfg, store, mut job) = make_postproc_test_env(
+            &tmp.path().join("partial_case"),
+            "nested_trunc_partial",
+            &["outer.7z"],
+        );
+        cfg.keep_broken_archives = true;
+        create_7z_volumes(&truncated_entries, &job.work_dir, "outer", 0, None, false).unwrap();
+
+        let faults = FaultInjector::new();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            10,
+            10_000,
+            None,
+            None,
+            None,
+            &NoopPar2Fetcher,
+            &faults,
+            cancel,
+        )
+        .await
+        .unwrap();
+
+        match res {
+            PostProcResult::CompletedPartial {
+                final_files,
+                reason,
+                ..
+            } => {
+                assert!(
+                    reason.contains("truncated") || reason.contains("incomplete"),
+                    "expected truncated/incomplete tail detail in CompletedPartial, got {reason:?}"
+                );
+                assert!(
+                    final_files.iter().any(|p| p
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|n| n.ends_with(".broken"))),
+                    "corrupt inner archive entrypoint should be marked .broken: {final_files:?}"
+                );
+            }
+            other => {
+                panic!("expected CompletedPartial when keep_broken_archives=true, got {other:?}")
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn recursive_unpack_propagates_wrong_password_inner_multivolume_7z() {
+    use nzbrush_core::archive::create_7z_volumes;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let inner_dir = tmp.path().join("inner_enc_src");
+    let mut seed: u64 = 0xBEEF_4242_0000_0001;
+    let inner_payload: Vec<u8> = (0..18_000)
+        .map(|_| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as u8
+        })
+        .collect();
+    let real_pw = "CorrectInner7zPass#2026";
+    let wrong_pw = "WrongInner7zSecret#9999";
+    let inner_vols = create_7z_volumes(
+        &[("secret_movie.mkv", &inner_payload)],
+        &inner_dir,
+        "inner_enc",
+        4096,
+        Some(real_pw),
+        true,
+    )
+    .unwrap();
+    assert!(inner_vols.len() >= 4);
+
+    let enc_entries_owned: Vec<(String, Vec<u8>)> = inner_vols
+        .iter()
+        .map(|p| {
+            (
+                p.file_name().unwrap().to_str().unwrap().to_string(),
+                std::fs::read(p).unwrap(),
+            )
+        })
+        .collect();
+    let enc_entries: Vec<(&str, &[u8])> = enc_entries_owned
+        .iter()
+        .map(|(n, b)| (n.as_str(), b.as_slice()))
+        .collect();
+
+    // (a) pause_on_pwrar = Pause -> MUST return Paused, never leak password, mention source.
+    {
+        let (mut cfg, store, mut job) = make_postproc_test_env(
+            &tmp.path().join("pause_case"),
+            "nested_pw_pause",
+            &["outer.7z"],
+        );
+        cfg.pause_on_pwrar = EncryptedArchivePolicy::Pause;
+        job.password = Some(wrong_pw.into());
+        create_7z_volumes(&enc_entries, &job.work_dir, "outer", 0, None, false).unwrap();
+
+        let faults = FaultInjector::new();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            10,
+            10_000,
+            None,
+            None,
+            None,
+            &NoopPar2Fetcher,
+            &faults,
+            cancel,
+        )
+        .await
+        .unwrap();
+
+        match res {
+            PostProcResult::Paused { reason, .. } => {
+                assert!(
+                    !reason.contains(wrong_pw) && !reason.contains(real_pw),
+                    "Paused reason must NEVER leak password values: {reason:?}"
+                );
+                assert!(
+                    reason.contains("manual"),
+                    "Paused reason must mention password source: {reason:?}"
+                );
+            }
+            other => {
+                panic!("expected Paused for encrypted inner 7z with Pause policy, got {other:?}")
+            }
+        }
+        assert!(
+            !job.work_dir
+                .join(format!("_UNPACK_{}", job.nzo_id))
+                .exists(),
+            "_UNPACK_ staging must be cleaned up when pausing on inner WrongPassword"
+        );
+        assert!(
+            std::fs::read_dir(&cfg.complete_dir)
+                .unwrap()
+                .next()
+                .is_none(),
+            "nothing may be published to complete_dir when paused"
+        );
+    }
+
+    // (b) pause_on_pwrar = Abort or Ignore (default) -> MUST return Failed (matching outer unpack).
+    for (tag, policy) in [
+        ("abort", EncryptedArchivePolicy::Abort),
+        ("ignore", EncryptedArchivePolicy::Ignore),
+    ] {
+        let (mut cfg, store, mut job) = make_postproc_test_env(
+            &tmp.path().join(format!("{tag}_case")),
+            &format!("nested_pw_{tag}"),
+            &["outer.7z"],
+        );
+        cfg.pause_on_pwrar = policy;
+        job.password = Some(wrong_pw.into());
+        create_7z_volumes(&enc_entries, &job.work_dir, "outer", 0, None, false).unwrap();
+
+        let faults = FaultInjector::new();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            10,
+            10_000,
+            None,
+            None,
+            None,
+            &NoopPar2Fetcher,
+            &faults,
+            cancel,
+        )
+        .await
+        .unwrap();
+
+        match res {
+            PostProcResult::Failed { reason, .. } => {
+                assert!(
+                    !reason.contains(wrong_pw) && !reason.contains(real_pw),
+                    "{tag}: Failed reason must NEVER leak password values: {reason:?}"
+                );
+                assert!(
+                    reason.contains("manual"),
+                    "{tag}: Failed reason must mention password source: {reason:?}"
+                );
+                assert_eq!(job.fail_message, reason);
+            }
+            other => panic!("{tag}: expected Failed for encrypted inner 7z, got {other:?}"),
+        }
+    }
+}

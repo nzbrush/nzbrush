@@ -27,7 +27,7 @@ use nzbrush_core::error::{NzbError, Result};
 use nzbrush_core::nzb::extract_braced_password;
 use nzbrush_core::par2::{
     compute_file_prefix_16k_md5, load_par2_files, par2_report_owned_paths, refresh_recovery_slices,
-    repair_par2_set_cancellable, safe_par2_target_path, verify_file_md5_streaming,
+    repair_par2_set_cancellable, safe_par2_target_path,
     verify_par2_set_phase1_with_threads_cancellable, verify_par2_set_phase2_cancellable,
     verify_par2_set_with_exclusions_and_threads_cancellable,
     verify_par2_set_with_threads_cancellable, Par2RepairReport, Par2Set, Par2VerifyReport,
@@ -52,6 +52,26 @@ fn path_rel_forward_slash(root: &Path, path: &Path) -> Option<String> {
     let rel = path.strip_prefix(root).ok()?;
     let rel_str = rel.to_string_lossy().replace('\\', "/");
     (!rel_str.is_empty()).then_some(rel_str)
+}
+
+fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (std::fs::metadata(a), std::fs::metadata(b)) {
+            (Ok(ma), Ok(mb)) => ma.dev() == mb.dev() && ma.ino() == mb.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+            (Ok(ca), Ok(cb)) => ca == cb,
+            _ => a
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&b.to_string_lossy()),
+        }
+    }
 }
 
 fn sync_par2_renamed_job_files(
@@ -82,40 +102,10 @@ fn sync_par2_renamed_job_files(
         if old_rel == new_rel {
             continue;
         }
-        let case_only = old_rel.eq_ignore_ascii_case(&new_rel);
-        if !case_only && src_path.exists() {
+        if src_path.exists() && !paths_refer_to_same_file(src_path, &target_path) {
             continue;
         }
         let _ = store.rename_job_file(nzo_id, &old_rel, &new_rel);
-    }
-}
-
-struct VerifiedPar2FileRef {
-    canonical_path: PathBuf,
-    canonical_rel: String,
-    length: u64,
-    hash_16k: [u8; 16],
-    hash_full: [u8; 16],
-}
-
-fn collect_verified_par2_descs(work_dir: &Path, set: &Par2Set, out: &mut Vec<VerifiedPar2FileRef>) {
-    for fid in &set.recovery_file_ids {
-        let Some(desc) = set.files.get(fid) else {
-            continue;
-        };
-        let Ok(canonical_path) = safe_par2_target_path(work_dir, &desc.filename) else {
-            continue;
-        };
-        let Some(canonical_rel) = path_rel_forward_slash(work_dir, &canonical_path) else {
-            continue;
-        };
-        out.push(VerifiedPar2FileRef {
-            canonical_path,
-            canonical_rel,
-            length: desc.length,
-            hash_16k: desc.hash_16k,
-            hash_full: desc.hash_full,
-        });
     }
 }
 
@@ -329,7 +319,6 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
 
             let mut all_sets_ok = true;
             let mut any_recovery_fetched = false;
-            let mut verified_par2_descs: Vec<VerifiedPar2FileRef> = Vec::new();
             for (sid, mut set, mut vrep) in prepared_sets {
                 if cancel.load(Ordering::Relaxed) {
                     return Err(NzbError::Cancelled);
@@ -484,7 +473,6 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                     }
 
                     if !vrep.needs_repair {
-                        collect_verified_par2_descs(&job.work_dir, &set, &mut verified_par2_descs);
                         par2_verify_reports.push(vrep);
                         all_sets_ok &= true;
                         continue;
@@ -561,24 +549,20 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                     let par2_threads = cfg.par2_threads;
                     let par2_memory_mb = cfg.par2_memory_mb;
                     let cancel_rep = Arc::clone(&cancel);
-                    let (repaired_set, repaired_vrep, rrep) =
-                        tokio::task::spawn_blocking(move || {
-                            let rrep = repair_par2_set_cancellable(
-                                &set,
-                                &work_dir_rep,
-                                &vrep,
-                                par2_inplace,
-                                par2_threads,
-                                par2_memory_mb,
-                                Some(&cancel_rep),
-                            )?;
-                            Ok::<_, NzbError>((set, vrep, rrep))
-                        })
-                        .await
-                        .map_err(|je| {
-                            NzbError::Par2(format!("PAR2 repair worker panicked: {je}"))
-                        })??;
-                    set = repaired_set;
+                    let (repaired_vrep, rrep) = tokio::task::spawn_blocking(move || {
+                        let rrep = repair_par2_set_cancellable(
+                            &set,
+                            &work_dir_rep,
+                            &vrep,
+                            par2_inplace,
+                            par2_threads,
+                            par2_memory_mb,
+                            Some(&cancel_rep),
+                        )?;
+                        Ok::<_, NzbError>((vrep, rrep))
+                    })
+                    .await
+                    .map_err(|je| NzbError::Par2(format!("PAR2 repair worker panicked: {je}")))??;
                     vrep = repaired_vrep;
                     if rrep.verified_after_repair {
                         sync_par2_renamed_job_files(store, &job.nzo_id, &job.work_dir, &vrep);
@@ -605,87 +589,8 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                     par2_repair_reports.push(rrep);
                 }
 
-                collect_verified_par2_descs(&job.work_dir, &set, &mut verified_par2_descs);
                 par2_verify_reports.push(vrep);
                 all_sets_ok &= true;
-            }
-            if all_sets_ok && !verified_par2_descs.is_empty() {
-                let job_files = store.get_job_files(&job.nzo_id).unwrap_or_default();
-                let active_names: HashSet<String> = job_files
-                    .iter()
-                    .filter(|f| !f.deleted)
-                    .map(|f| f.filename.replace('\\', "/"))
-                    .collect();
-                let canonical_paths: HashSet<PathBuf> = verified_par2_descs
-                    .iter()
-                    .map(|d| d.canonical_path.clone())
-                    .collect();
-                let unmapped_descs: Vec<VerifiedPar2FileRef> = verified_par2_descs
-                    .into_iter()
-                    .filter(|d| {
-                        d.length > 0
-                            && !active_names.contains(&d.canonical_rel)
-                            && d.canonical_path.is_file()
-                    })
-                    .collect();
-                if !unmapped_descs.is_empty() {
-                    let work_dir_dup = job.work_dir.clone();
-                    let removed = tokio::task::spawn_blocking(move || {
-                        let mut renames: Vec<(String, String)> = Vec::new();
-                        let Ok(work_files) = list_non_meta_files(&work_dir_dup) else {
-                            return renames;
-                        };
-                        let mut claimed = vec![false; unmapped_descs.len()];
-                        for path in work_files {
-                            if canonical_paths.contains(&path) {
-                                continue;
-                            }
-                            let Some(rel) = path_rel_forward_slash(&work_dir_dup, &path) else {
-                                continue;
-                            };
-                            if !active_names.contains(&rel) {
-                                continue;
-                            }
-                            let Ok((len, h16k)) = compute_file_prefix_16k_md5(&path) else {
-                                continue;
-                            };
-                            let mut matched_idx = None;
-                            for (idx, desc) in unmapped_descs.iter().enumerate() {
-                                if claimed[idx]
-                                    || desc.length != len
-                                    || desc.hash_16k != h16k
-                                    || rel.eq_ignore_ascii_case(&desc.canonical_rel)
-                                {
-                                    continue;
-                                }
-                                if let Ok((true, _)) =
-                                    verify_file_md5_streaming(&path, desc.length, &desc.hash_full)
-                                {
-                                    matched_idx = Some(idx);
-                                    break;
-                                }
-                            }
-                            if let Some(idx) = matched_idx {
-                                if std::fs::remove_file(&path).is_ok() {
-                                    claimed[idx] = true;
-                                    renames.push((rel, unmapped_descs[idx].canonical_rel.clone()));
-                                }
-                            }
-                        }
-                        renames
-                    })
-                    .await
-                    .unwrap_or_default();
-                    for (old_rel, new_rel) in &removed {
-                        let _ = store.rename_job_file(&job.nzo_id, old_rel, new_rel);
-                    }
-                    if !removed.is_empty() {
-                        verify_actions.push(format!(
-                            "Removed {} redundant obfuscated duplicate file(s) already verified by PAR2",
-                            removed.len()
-                        ));
-                    }
-                }
             }
             verified_ok = all_sets_ok;
             stages.push(StageLogEntry {
@@ -1382,7 +1287,101 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                             unpack_actions.push(warn_msg.clone());
                             let _ = store.record_warning("WARNING", &warn_msg);
                         }
-                        ExtractOutcome::Corrupt(_) | ExtractOutcome::WrongPassword { .. } => {}
+                        ExtractOutcome::WrongPassword { .. } => {
+                            let _ = std::fs::remove_dir_all(&unpack_staging);
+                            script_ctx.encrypted = true;
+                            let msg = if passwords.is_empty() {
+                                format!(
+                                    "Recursive unpack depth {} failed, archive requires a password",
+                                    depth + 1
+                                )
+                            } else {
+                                let sources: Vec<&str> =
+                                    passwords.iter().map(|c| c.source.as_str()).collect();
+                                format!(
+                                    "Recursive unpack depth {} failed: decryption or integrity check failed (tried password sources: {})",
+                                    depth + 1,
+                                    sources.join(", ")
+                                )
+                            };
+                            unpack_actions.push(msg.clone());
+                            stages.push(StageLogEntry {
+                                name: "Unpack".into(),
+                                actions: unpack_actions,
+                            });
+                            return match cfg.pause_on_pwrar {
+                                EncryptedArchivePolicy::Pause => {
+                                    if used_direct_unpack {
+                                        if let Ok(files) = list_non_meta_files(&job.work_dir) {
+                                            if !files.is_empty() {
+                                                persist_postproc_checkpoint(
+                                                    store,
+                                                    &job.nzo_id,
+                                                    &job.work_dir,
+                                                    "unpack",
+                                                    verified_ok,
+                                                    &files,
+                                                )
+                                                .await;
+                                            }
+                                        }
+                                    }
+                                    Ok(PostProcResult::Paused {
+                                        reason: msg,
+                                        stages,
+                                    })
+                                }
+                                EncryptedArchivePolicy::Abort | EncryptedArchivePolicy::Ignore => {
+                                    job.fail_message = msg.clone();
+                                    let script_log = maybe_run_pp_script(
+                                        cfg,
+                                        job,
+                                        &job.work_dir,
+                                        2,
+                                        false,
+                                        &[],
+                                        primary_group,
+                                        &script_ctx,
+                                        faults,
+                                    )
+                                    .await;
+                                    Ok(PostProcResult::Failed {
+                                        reason: msg,
+                                        stages,
+                                        script_log,
+                                    })
+                                }
+                            };
+                        }
+                        ExtractOutcome::Corrupt(err) => {
+                            let _ = std::fs::remove_dir_all(&unpack_staging);
+                            let clean_err = sanitize_error_paths_for_config(&err, cfg);
+                            let reason =
+                                format!("Recursive unpack depth {} failed: {clean_err}", depth + 1);
+                            unpack_actions.push(reason.clone());
+                            stages.push(StageLogEntry {
+                                name: "Unpack".into(),
+                                actions: unpack_actions,
+                            });
+                            job.fail_message = reason.clone();
+                            let script_log = maybe_run_pp_script(
+                                cfg,
+                                job,
+                                &job.work_dir,
+                                2,
+                                false,
+                                &[],
+                                primary_group,
+                                &script_ctx,
+                                faults,
+                            )
+                            .await;
+                            return Ok(PostProcResult::Failed {
+                                reason,
+                                stages,
+                                script_log,
+                            });
+                        }
                     }
                 }
                 if !unpacked_round {
