@@ -1805,21 +1805,47 @@ async fn category_auto_matching_for_upload_and_url_headers_matches_sabnzbd() {
                     .next()
                     .and_then(|l| l.split_whitespace().nth(1))
                     .unwrap_or("/");
-                let (extra_hdr, body) = match path {
-                    "/dnzb-movie" => ("X-DNZB-Category: MOVIE > HD\r\n", body_unmapped),
-                    "/catid-movie" => ("Category_ID: MOVIEHD\r\n", body_unmapped),
+                let (disp_filename, extra_hdr, body) = match path {
+                    "/dnzb-movie" => (
+                        "item.nzb",
+                        "X-DNZB-Category: MOVIE > HD\r\n",
+                        body_unmapped,
+                    ),
+                    "/catid-movie" => ("item.nzb", "Category_ID: MOVIEHD\r\n", body_unmapped),
                     "/unmapped-hdr-falls-through" => {
-                        ("X-DNZB-Category: Other > Unknown\r\n", body_movie)
+                        ("item.nzb", "X-DNZB-Category: Other > Unknown\r\n", body_movie)
                     }
-                    "/unmapped-hdr-to-default" => {
-                        ("X-DNZB-Category: Other > Unknown\r\n", body_unmapped)
-                    }
-                    _ => ("", body_unmapped),
+                    "/unmapped-hdr-to-default" => (
+                        "item.nzb",
+                        "X-DNZB-Category: Other > Unknown\r\n",
+                        body_unmapped,
+                    ),
+                    "/wire-catid-first" => (
+                        "item.nzb",
+                        "Category_ID: movies\r\nX-DNZB-Category: tv\r\n",
+                        body_unmapped,
+                    ),
+                    "/wire-dnzb-first" => (
+                        "item.nzb",
+                        "X-DNZB-Category: tv\r\nCategory_ID: movies\r\n",
+                        body_unmapped,
+                    ),
+                    "/hdr-beats-filename-prefix" => (
+                        "{{tv}}clip.nzb",
+                        "X-DNZB-Category: movies\r\n",
+                        body_unmapped,
+                    ),
+                    "/unmapped-hdr-falls-to-filename-prefix" => (
+                        "{{tv}}clip.nzb",
+                        "X-DNZB-Category: Unmapped\r\n",
+                        body_unmapped,
+                    ),
+                    _ => ("item.nzb", "", body_unmapped),
                 };
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\n\
                      Content-Type: application/x-nzb\r\n\
-                     Content-Disposition: attachment; filename=\"item.nzb\"\r\n\
+                     Content-Disposition: attachment; filename=\"{disp_filename}\"\r\n\
                      {extra_hdr}\
                      Content-Length: {}\r\n\r\n",
                     body.len()
@@ -1888,8 +1914,9 @@ async fn category_auto_matching_for_upload_and_url_headers_matches_sabnzbd() {
         "movie"
     );
 
-    // 3. Direct upload with `cat=*` still auto-categorizes from `<meta type="category">`
-    let up3 = engine
+    // 3. Direct upload with explicit `cat=*` / `cat=Default` stays `*`, whereas
+    //    `cat=None` (omitted or literal `"None"`) auto-categorizes from `<meta type="category">`.
+    let up3_star = engine
         .add_nzb_bytes(
             "upload_star.nzb",
             nzb_movie_hier.as_bytes(),
@@ -1901,11 +1928,56 @@ async fn category_auto_matching_for_upload_and_url_headers_matches_sabnzbd() {
         .await
         .unwrap();
     assert_eq!(
-        engine.get_job(&up3.nzo_ids[0]).unwrap().unwrap().category,
+        engine
+            .get_job(&up3_star.nzo_ids[0])
+            .unwrap()
+            .unwrap()
+            .category,
+        "*"
+    );
+
+    let up3_default = engine
+        .add_nzb_bytes(
+            "upload_default.nzb",
+            nzb_movie_hier.as_bytes(),
+            AddJobOptions {
+                category: Some("Default".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        engine
+            .get_job(&up3_default.nzo_ids[0])
+            .unwrap()
+            .unwrap()
+            .category,
+        "*"
+    );
+
+    let up3_none_literal = engine
+        .add_nzb_bytes(
+            "upload_none_literal.nzb",
+            nzb_movie_hier.as_bytes(),
+            AddJobOptions {
+                category: Some("None".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        engine
+            .get_job(&up3_none_literal.nzo_ids[0])
+            .unwrap()
+            .unwrap()
+            .category,
         "movie"
     );
 
-    // 4. URL fetch with `X-DNZB-Category: MOVIE > HD` and caller passing `cat=*`
+    // 4. URL fetch with `cat=*` + `X-DNZB-Category: MOVIE > HD` resolves to `movie`,
+    //    while `cat=*` + unmapped `X-DNZB-Category` stays `*` (does NOT fall through to NZB `<meta>`).
     let url1 = engine
         .add_nzb_url(
             &format!("http://127.0.0.1:{port}/dnzb-movie"),
@@ -1920,6 +1992,26 @@ async fn category_auto_matching_for_upload_and_url_headers_matches_sabnzbd() {
     assert_eq!(
         engine.get_job(&url1.nzo_ids[0]).unwrap().unwrap().category,
         "movie"
+    );
+
+    let url1_unmapped_star = engine
+        .add_nzb_url(
+            &format!("http://127.0.0.1:{port}/unmapped-hdr-falls-through"),
+            AddJobOptions {
+                name: Some("UrlUnmappedStar".into()),
+                category: Some("*".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        engine
+            .get_job(&url1_unmapped_star.nzo_ids[0])
+            .unwrap()
+            .unwrap()
+            .category,
+        "*"
     );
 
     // 5. Async URL fetch with `Category_ID: MOVIEHD` resolves to `movie`
@@ -2004,6 +2096,227 @@ async fn category_auto_matching_for_upload_and_url_headers_matches_sabnzbd() {
             .category,
         "movies"
     );
+
+    // 8. URL fetch preserves HTTP response header wire arrival order for `Category_ID` / `X-DNZB-Category`.
+    let url_catid_first = engine
+        .add_nzb_url(
+            &format!("http://127.0.0.1:{port}/wire-catid-first"),
+            AddJobOptions {
+                name: Some("UrlWireCatIdFirst".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        engine
+            .get_job(&url_catid_first.nzo_ids[0])
+            .unwrap()
+            .unwrap()
+            .category,
+        "movies"
+    );
+
+    let url_dnzb_first = engine
+        .add_nzb_url(
+            &format!("http://127.0.0.1:{port}/wire-dnzb-first"),
+            AddJobOptions {
+                name: Some("UrlWireDnzbFirst".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        engine
+            .get_job(&url_dnzb_first.nzo_ids[0])
+            .unwrap()
+            .unwrap()
+            .category,
+        "tv"
+    );
+
+    // 9. Matched URL `X-DNZB-Category` takes precedence over `{{cat}}` filename prefix;
+    //    unmapped `X-DNZB-Category` falls through to `{{cat}}` filename prefix.
+    let url_hdr_beats_prefix = engine
+        .add_nzb_url(
+            &format!("http://127.0.0.1:{port}/hdr-beats-filename-prefix"),
+            AddJobOptions {
+                name: Some("UrlHdrBeatsPrefix".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        engine
+            .get_job(&url_hdr_beats_prefix.nzo_ids[0])
+            .unwrap()
+            .unwrap()
+            .category,
+        "movies"
+    );
+
+    let url_unmapped_hdr_prefix = engine
+        .add_nzb_url(
+            &format!("http://127.0.0.1:{port}/unmapped-hdr-falls-to-filename-prefix"),
+            AddJobOptions {
+                name: Some("UrlUnmappedHdrPrefix".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        engine
+            .get_job(&url_unmapped_hdr_prefix.nzo_ids[0])
+            .unwrap()
+            .unwrap()
+            .category,
+        "tv"
+    );
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn rss_preview_matches_actual_enqueue_category_resolution() {
+    use nzbrush_core::config::{RssFilterAction, RssFilterRule};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let make_nzb = |mid_suffix: &str| {
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n\
+               <head>\n    <meta type=\"category\">Unmapped &gt; Misc</meta>\n  </head>\n\
+               <file poster=\"t@rss.test\" date=\"1700000000\" subject='Rel \"a.bin\" yEnc (1/1)'>\n\
+                 <groups><group>alt.binaries.test</group></groups>\n\
+                 <segments><segment bytes=\"512\" number=\"1\">rss-{mid_suffix}@rss.test</segment></segments>\n\
+               </file>\n\
+             </nzb>"
+        )
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let rss_xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <rss version=\"2.0\">\n\
+           <channel>\n\
+             <title>Test Feed</title>\n\
+             <item>\n\
+               <title>Clip One 1080p</title>\n\
+               <guid>guid-item-1</guid>\n\
+               <link>http://127.0.0.1:{port}/nzb-1.nzb</link>\n\
+               <category>MOVIE &gt; HD</category>\n\
+             </item>\n\
+             <item>\n\
+               <title>Clip Two Misc</title>\n\
+               <guid>guid-item-2</guid>\n\
+               <link>http://127.0.0.1:{port}/nzb-2.nzb</link>\n\
+               <category>Unmapped &gt; Misc</category>\n\
+             </item>\n\
+           </channel>\n\
+         </rss>"
+    )
+    .into_bytes();
+    let nzb1 = make_nzb("item1").into_bytes();
+    let nzb2 = make_nzb("item2").into_bytes();
+
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let rss_xml = rss_xml.clone();
+            let nzb1 = nzb1.clone();
+            let nzb2 = nzb2.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let (content_type, body) = match path {
+                    "/feed.xml" => ("application/rss+xml", rss_xml),
+                    "/nzb-1.nzb" => ("application/x-nzb", nzb1),
+                    "/nzb-2.nzb" => ("application/x-nzb", nzb2),
+                    _ => ("text/plain", b"not found".to_vec()),
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\n\
+                     Content-Type: {content_type}\r\n\
+                     Content-Length: {}\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+                let _ = sock.flush().await;
+            });
+        }
+    });
+
+    let feed = RssFeedConfig {
+        name: "preview_parity".into(),
+        uri: format!("http://127.0.0.1:{port}/feed.xml"),
+        uris: vec![],
+        enabled: true,
+        category: None,
+        pp: None,
+        script: None,
+        priority: None,
+        filters: vec![RssFilterRule {
+            action: RssFilterAction::Accept,
+            pattern: "*".into(),
+            category: None,
+            pp: None,
+            script: None,
+            priority: None,
+            enabled: true,
+        }],
+        is_cart: false,
+        allow_duplicates: false,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+    cfg.proxy.no_proxy = vec!["127.0.0.1".into()];
+    cfg.categories = vec![
+        CategoryConfig::default(),
+        CategoryConfig {
+            name: "movie".into(),
+            order: 0,
+            dir: "MOVIE".into(),
+            groups: vec![],
+            ..Default::default()
+        },
+    ];
+    cfg.rss_feeds = vec![feed.clone()];
+    let engine = NzbEngine::new(cfg).unwrap();
+
+    let preview = engine.preview_rss_feed(&feed).await.unwrap();
+    assert_eq!(preview.items.len(), 2);
+    assert_eq!(preview.items[0].title, "Clip One 1080p");
+    assert_eq!(preview.items[0].effective_category.as_deref(), Some("movie"));
+    assert_eq!(preview.items[1].title, "Clip Two Misc");
+    assert_eq!(preview.items[1].effective_category, None);
+
+    let poll = engine.poll_rss(true).await.unwrap();
+    assert_eq!(poll.items_enqueued.len(), 2, "poll report: {poll:?}");
+    let job1 = engine.get_job(&poll.items_enqueued[0].2).unwrap().unwrap();
+    let job2 = engine.get_job(&poll.items_enqueued[1].2).unwrap().unwrap();
+    assert_eq!(job1.name, "Clip One 1080p");
+    assert_eq!(job1.category, "movie");
+    assert_eq!(
+        preview.items[0].effective_category.as_deref(),
+        Some(job1.category.as_str())
+    );
+    assert_eq!(job2.name, "Clip Two Misc");
+    assert_eq!(job2.category, "*");
 
     srv.abort();
 }

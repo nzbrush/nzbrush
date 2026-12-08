@@ -12,14 +12,30 @@ pub struct FetchedNzb {
     pub dnzb_name: Option<String>,
     pub dnzb_category: Option<String>,
     pub category_id: Option<String>,
+    pub category_headers: Vec<String>,
     pub dnzb_failure_url: Option<String>,
     pub dnzb_password: Option<String>,
     pub attempts: usize,
 }
 
 impl FetchedNzb {
-    /// Ordered non-empty category header candidates (`X-DNZB-Category`, `Category_ID`).
+    /// Ordered non-empty category header candidates (`X-DNZB-Category`, `Category_ID`)
+    /// in HTTP response header arrival order.
     pub fn category_header_candidates(&self) -> Vec<String> {
+        if !self.category_headers.is_empty() {
+            let mut out = Vec::with_capacity(self.category_headers.len());
+            for cand in &self.category_headers {
+                let trimmed = cand.trim();
+                if !trimmed.is_empty()
+                    && !out.iter().any(|s: &String| s.eq_ignore_ascii_case(trimmed))
+                {
+                    out.push(trimmed.to_string());
+                }
+            }
+            if !out.is_empty() {
+                return out;
+            }
+        }
         let mut out = Vec::new();
         for cand in [self.dnzb_category.as_deref(), self.category_id.as_deref()]
             .into_iter()
@@ -413,6 +429,7 @@ async fn fetch_nzb_url_with_limit(
                     let dnzb_name = header_str(&headers, "x-dnzb-name");
                     let dnzb_category = header_str(&headers, "x-dnzb-category");
                     let category_id = header_str(&headers, "category_id");
+                    let category_headers = extract_category_headers(&headers);
                     let dnzb_failure_url = header_str(&headers, "x-dnzb-failure");
                     let dnzb_password = header_str(&headers, "x-dnzb-password");
                     let filename = extract_content_disposition_filename(&headers).or_else(|| {
@@ -445,6 +462,7 @@ async fn fetch_nzb_url_with_limit(
                         dnzb_name,
                         dnzb_category,
                         category_id,
+                        category_headers,
                         dnzb_failure_url,
                         dnzb_password,
                         attempts: attempt,
@@ -494,6 +512,25 @@ fn header_str(headers: &reqwest::header::HeaderMap, name: &str) -> Option<String
         .and_then(|v| v.to_str().ok())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+}
+
+fn extract_category_headers(headers: &reqwest::header::HeaderMap) -> Vec<String> {
+    let mut out = Vec::new();
+    for (name, val) in headers.iter() {
+        if name.as_str().eq_ignore_ascii_case("x-dnzb-category")
+            || name.as_str().eq_ignore_ascii_case("category_id")
+        {
+            if let Ok(raw) = val.to_str() {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty()
+                    && !out.iter().any(|s: &String| s.eq_ignore_ascii_case(trimmed))
+                {
+                    out.push(trimmed.to_string());
+                }
+            }
+        }
+    }
+    out
 }
 
 fn extract_content_disposition_filename(headers: &reqwest::header::HeaderMap) -> Option<String> {
@@ -760,6 +797,69 @@ mod tests {
         assert!(
             chunks_sent.load(Ordering::SeqCst) < 200,
             "client must abort streaming early rather than buffering unbounded bytes"
+        );
+    }
+
+    #[test]
+    fn category_header_candidates_preserve_arrival_order_and_fallback() {
+        use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+
+        let mut headers = HeaderMap::new();
+        headers.append(
+            HeaderName::from_static("category_id"),
+            HeaderValue::from_static("  movies "),
+        );
+        headers.append(
+            HeaderName::from_static("x-dnzb-category"),
+            HeaderValue::from_static("   "),
+        );
+        headers.append(
+            HeaderName::from_static("x-dnzb-category"),
+            HeaderValue::from_static("MOVIES"),
+        );
+        headers.append(
+            HeaderName::from_static("x-dnzb-category"),
+            HeaderValue::from_static("tv"),
+        );
+        headers.append(
+            HeaderName::from_static("category_id"),
+            HeaderValue::from_static("movie"),
+        );
+        assert_eq!(
+            extract_category_headers(&headers),
+            vec!["movies", "movie", "tv"]
+        );
+
+        let fetched_with_order = FetchedNzb {
+            bytes: Vec::new(),
+            filename: None,
+            dnzb_name: None,
+            dnzb_category: Some("tv".into()),
+            category_id: Some("movies".into()),
+            category_headers: vec!["movies".into(), "tv".into()],
+            dnzb_failure_url: None,
+            dnzb_password: None,
+            attempts: 1,
+        };
+        assert_eq!(
+            fetched_with_order.category_header_candidates(),
+            vec!["movies", "tv"]
+        );
+
+        let fetched_fallback = FetchedNzb {
+            bytes: Vec::new(),
+            filename: None,
+            dnzb_name: None,
+            dnzb_category: Some("tv".into()),
+            category_id: Some("movies".into()),
+            category_headers: Vec::new(),
+            dnzb_failure_url: None,
+            dnzb_password: None,
+            attempts: 1,
+        };
+        assert_eq!(
+            fetched_fallback.category_header_candidates(),
+            vec!["tv", "movies"]
         );
     }
 }
