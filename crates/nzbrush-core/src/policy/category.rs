@@ -101,23 +101,28 @@ fn is_api_omitted(categories: &[CategoryConfig], s: &str) -> bool {
     false
 }
 
-/// Returns true when an API/UI `cat` value explicitly requests the default category (`"*"`, or
-/// `"default"` when no category is literally named `"default"`).
-fn is_api_explicit_default(categories: &[CategoryConfig], s: &str) -> bool {
+/// Returns true when an API/UI `cat` value explicitly requests `"*"` default categorization.
+/// Matches SABnzbd RC3: allows URL indexer headers (`X-DNZB-Category` / `Category_ID`) to
+/// populate the category, otherwise stays on default `"*"` without falling through to `{{cat}}`
+/// or NZB metadata.
+fn is_api_explicit_star(s: &str) -> bool {
+    s.trim() == "*"
+}
+
+/// Returns true when an API/UI `cat` value explicitly requests `"default"` (case-insensitive)
+/// and no category is literally named `"default"`.
+/// Matches SABnzbd RC3: always stays on default `"*"`, even when URL indexer headers are present.
+fn is_api_explicit_default_keyword(categories: &[CategoryConfig], s: &str) -> bool {
     let t = s.trim();
-    if t == "*" {
-        return true;
-    }
-    if t.eq_ignore_ascii_case("default") {
-        return !has_literal_category(categories, t);
-    }
-    false
+    t.eq_ignore_ascii_case("default") && !has_literal_category(categories, t)
 }
 
 /// Returns true when a non-API override (`rss_rule_cat`, `rss_feed_cat`, `watch_subdir_cat`, or
 /// `{{cat}}` filename prefix) specifies no override so auto-categorization still runs.
 fn is_explicit_unspecified(categories: &[CategoryConfig], s: &str) -> bool {
-    is_api_omitted(categories, s) || is_api_explicit_default(categories, s)
+    is_api_omitted(categories, s)
+        || is_api_explicit_star(s)
+        || is_api_explicit_default_keyword(categories, s)
 }
 
 fn has_globset_syntax(pat: &str) -> bool {
@@ -128,7 +133,35 @@ fn has_glob_meta(pat: &str) -> bool {
     pat.contains(['*', '?', '[', ']', '{', '}'])
 }
 
-/// Tier 1a: Ordered `groups` exact / `*`,`?` full-string wildcard match (case-insensitive).
+fn is_category_hierarchy_delimiter(ch: char) -> bool {
+    matches!(ch, '.' | '>' | '/' | ':') || ch.is_whitespace()
+}
+
+/// Returns true when a legacy plain `groups` rule (no glob metacharacters) matches `lower` on a
+/// hierarchy boundary (newsgroup dot `.` or indexer subcategory delimiter `>`, `/`, `:`, or
+/// whitespace). Preserves legacy rules like `"alt.binaries.tv"` matching `"alt.binaries.tv.hd"`
+/// without rewriting distinct explicit category slugs like `"tv_4k"` onto a `"tv"` group alias.
+fn matches_legacy_group_prefix_boundary(pattern: &str, lower: &str) -> bool {
+    if !lower.starts_with(pattern) {
+        return false;
+    }
+    if lower.len() == pattern.len() {
+        return true;
+    }
+    if pattern
+        .chars()
+        .last()
+        .is_some_and(is_category_hierarchy_delimiter)
+    {
+        return true;
+    }
+    lower[pattern.len()..]
+        .chars()
+        .next()
+        .is_some_and(is_category_hierarchy_delimiter)
+}
+
+/// Tier 1: Ordered `groups` exact / `*`,`?` full-string wildcard match (case-insensitive).
 /// Treats `[`/`]`/`{`/`}` literally so patterns like `"movie > [hd]*"` match literal brackets.
 fn match_groups_wildcard<'a>(
     ordered: &[&'a CategoryConfig],
@@ -149,7 +182,7 @@ fn match_groups_wildcard<'a>(
     None
 }
 
-/// Tier 1b: Ordered `groups` legacy `globset::Glob` fallback for patterns containing
+/// Ordered `groups` legacy `globset::Glob` fallback for patterns containing
 /// `[`/`]`/`{`/`}` (e.g. `show[0-9]`, `{movies,films}*`).
 fn match_groups_globset<'a>(
     ordered: &[&'a CategoryConfig],
@@ -171,19 +204,26 @@ fn match_groups_globset<'a>(
     None
 }
 
-/// Legacy `groups` non-wildcard plain-prefix fallback (`!has_glob_meta && lower.starts_with(&p)`)
-/// in configured `order`.
-fn match_groups_plain_prefix<'a>(
+/// Tier 4 (auto-match): Per-category legacy `groups` fallback in configured `order`, combining
+/// `globset::Glob` (`[`/`]`/`{`/`}`) and non-wildcard plain-prefix matching after SABnzbd's
+/// Tiers 1-3 have had priority.
+fn match_groups_legacy_auto_fallback<'a>(
     ordered: &[&'a CategoryConfig],
     lower: &str,
 ) -> Option<&'a CategoryConfig> {
     for &cat in ordered {
         for pat in &cat.groups {
             let p = pat.trim().to_lowercase();
-            if p.is_empty() || has_glob_meta(&p) {
+            if p.is_empty() {
                 continue;
             }
-            if lower.starts_with(&p) {
+            if has_globset_syntax(&p) {
+                if let Ok(g) = Glob::new(&p) {
+                    if g.compile_matcher().is_match(lower) {
+                        return Some(cat);
+                    }
+                }
+            } else if !has_glob_meta(&p) && lower.starts_with(&p) {
                 return Some(cat);
             }
         }
@@ -196,11 +236,11 @@ fn match_groups_plain_prefix<'a>(
 /// configured user category following SABnzbd's ordered `cat_convert` precedence with
 /// backwards-compatible legacy `groups` fallbacks:
 ///
-/// - **Tier 1a**: Ordered `groups` exact / `*`,`?` full-string wildcard match (literal brackets)
-/// - **Tier 1b**: Ordered `groups` legacy `globset::Glob` match for `[`/`]`/`{`/`}` patterns
+/// - **Tier 1**: Ordered `groups` exact / `*`,`?` full-string wildcard match (literal brackets)
 /// - **Tier 2**: Exact case-insensitive category name match (excluding default `*`)
 /// - **Tier 3**: Case-insensitive category name prefix match in configured `order` (excluding `*`)
-/// - **Tier 4**: Legacy `groups` non-wildcard plain-prefix fallback in configured `order`
+/// - **Tier 4**: Per-category legacy `groups` fallback (`globset::Glob` and non-wildcard
+///   plain-prefix) in configured `order`
 pub fn match_auto_category<'a>(
     categories: &'a [CategoryConfig],
     candidate: &str,
@@ -213,13 +253,8 @@ pub fn match_auto_category<'a>(
     let lower = trimmed.to_lowercase();
     let text_chars: Vec<char> = lower.chars().collect();
 
-    // Tier 1a: Ordered configured `groups` exact / `*`,`?` full-string wildcards
+    // Tier 1: Ordered configured `groups` exact / `*`,`?` full-string wildcards (literal brackets)
     if let Some(c) = match_groups_wildcard(&ordered, &text_chars) {
-        return Some(c);
-    }
-
-    // Tier 1b: Ordered configured `groups` legacy `globset::Glob` fallback (`[`/`]`/`{`/`}`)
-    if let Some(c) = match_groups_globset(&ordered, &lower) {
         return Some(c);
     }
 
@@ -246,14 +281,17 @@ pub fn match_auto_category<'a>(
         }
     }
 
-    // Tier 4: Legacy `groups` non-wildcard plain-prefix fallback in configured order
-    match_groups_plain_prefix(&ordered, &lower)
+    // Tier 4: Per-category legacy `groups` fallback (`globset::Glob` + non-wildcard plain-prefix)
+    match_groups_legacy_auto_fallback(&ordered, &lower)
 }
 
 /// Match an explicit user/API/RSS-rule/watch/`{{cat}}` category selection:
-/// checks exact case-insensitive category name first (excluding `*`), then configured `groups`
-/// via Tier 1a (`wildcard_match_chars`), Tier 1b (legacy `globset::Glob`), and legacy non-wildcard
-/// plain-prefix fallback (without ever prefix-rewriting unknown explicit labels onto category names).
+/// 1. Exact case-insensitive category name match (excluding `*`).
+/// 2. Per-category ordered `groups` scan checking exact / `*`,`?` wildcards (literal brackets) and
+///    hierarchy-delimited legacy plain prefixes (e.g. `alt.binaries.tv` -> `alt.binaries.tv.hd`)
+///    in each category's configured `order`, without rewriting distinct unknown slugs like `tv_4k`
+///    onto a `tv` group alias or onto category names.
+/// 3. Legacy `globset::Glob` fallback (`[`/`]`/`{`/`}`) in configured `order`.
 fn find_explicit_category_config<'a>(
     categories: &'a [CategoryConfig],
     candidate: &str,
@@ -276,13 +314,23 @@ fn find_explicit_category_config<'a>(
     }
 
     let text_chars: Vec<char> = lower.chars().collect();
-    if let Some(c) = match_groups_wildcard(&ordered, &text_chars) {
-        return Some(c);
+    for &cat in &ordered {
+        for pat in &cat.groups {
+            let p = pat.trim().to_lowercase();
+            if p.is_empty() {
+                continue;
+            }
+            let pat_chars: Vec<char> = p.chars().collect();
+            if wildcard_match_chars(&pat_chars, &text_chars) {
+                return Some(cat);
+            }
+            if !has_glob_meta(&p) && matches_legacy_group_prefix_boundary(&p, &lower) {
+                return Some(cat);
+            }
+        }
     }
-    if let Some(c) = match_groups_globset(&ordered, &lower) {
-        return Some(c);
-    }
-    match_groups_plain_prefix(&ordered, &lower)
+
+    match_groups_globset(&ordered, &lower)
 }
 
 /// Resolve category and effective defaults according to precedence rules.
@@ -291,10 +339,12 @@ fn find_explicit_category_config<'a>(
 /// 1. Explicit UI/API category:
 ///    - Truly omitted (`None`, `""`, or `"None"` when no literal `"none"` category exists):
 ///      proceeds through stages 2–8 below.
-///    - Explicit default (`"*"`, or `"Default"` when no literal `"default"` category exists):
-///      checks `indexer_header_cats` via `match_auto_category` (`"indexer_header"`), otherwise
-///      resolves directly to default category `"*"` (`"api_default"`) without falling through
-///      to `{{cat}}` filename prefix or NZB metadata.
+///    - Explicit `"*"`: checks `indexer_header_cats` via `match_auto_category`
+///      (`"indexer_header"`), otherwise resolves directly to default category `"*"`
+///      (`"api_default"`) without falling through to `{{cat}}` filename prefix or NZB metadata.
+///    - Explicit `"Default"` (when no literal `"default"` category exists): resolves directly to
+///      default category `"*"` (`"api_default"`), ignoring URL indexer headers, `{{cat}}`, and NZB
+///      metadata.
 ///    - Explicit non-default category: matches via `find_explicit_category_config` (`"api"`),
 ///      otherwise preserves the label as `"api_unknown"`.
 /// 2. RSS accept rule category -> RSS feed default category (RSS rule > feed default > auto)
@@ -320,7 +370,7 @@ pub fn resolve_category(
     if let Some(api_cat) = inputs.explicit_api_cat {
         let t = api_cat.trim();
         if !is_api_omitted(&cfg.categories, t) {
-            if is_api_explicit_default(&cfg.categories, t) {
+            if is_api_explicit_star(t) {
                 for hdr_cat in inputs.indexer_header_cats {
                     if let Some(c) = match_auto_category(&cfg.categories, hdr_cat) {
                         chosen = Some((c, "indexer_header".into()));
@@ -330,6 +380,8 @@ pub fn resolve_category(
                 if chosen.is_none() {
                     fallback_cat_name = Some(("*".to_string(), "api_default".into()));
                 }
+            } else if is_api_explicit_default_keyword(&cfg.categories, t) {
+                fallback_cat_name = Some(("*".to_string(), "api_default".into()));
             } else if let Some(c) = find_explicit_category_config(&cfg.categories, t) {
                 chosen = Some((c, "api".into()));
             } else {
@@ -582,10 +634,16 @@ mod tests {
             match_auto_category(&cfg.categories, "TV > Anime").map(|c| c.name.as_str()),
             Some("anime")
         );
-        // Literal bracket characters in `groups` match literally (not as glob character class).
+        // Literal bracket characters in `groups` match literally in Tier 1, while SAB-style
+        // bracket rules (`movie > [hd]*`) must NOT hijack Tier 3 category-name prefix matching
+        // (`MOVIE > HD` -> `movie`) via legacy globset character-class fallback.
         assert_eq!(
             match_auto_category(&cfg.categories, "MOVIE > [HD] Clip").map(|c| c.name.as_str()),
             Some("anime")
+        );
+        assert_eq!(
+            match_auto_category(&cfg.categories, "MOVIE > HD").map(|c| c.name.as_str()),
+            Some("movie")
         );
         assert_eq!(
             match_auto_category(&cfg.categories, "TV > HD").map(|c| c.name.as_str()),
@@ -604,7 +662,7 @@ mod tests {
             match_auto_category(&cfg.categories, "tv_4k").map(|c| c.name.as_str()),
             Some("tv_4k")
         );
-        // Plain group token without `*` does exact match in Tier 1a and falls back to plain-prefix
+        // Plain group token without `*` does exact match in Tier 1 and falls back to plain-prefix
         // only in Tier 4 (after Tiers 2–3), so `TV > HD` still resolves to `tv` via Tier 3.
         cfg.categories.push(CategoryConfig {
             name: "exact_alias".into(),
@@ -622,8 +680,8 @@ mod tests {
             Some("tv")
         );
 
-        // Legacy `groups` non-wildcard plain-prefix fallback (Tier 4) and legacy `globset::Glob`
-        // character-class / brace-expansion fallback (Tier 1b).
+        // Legacy `groups` non-wildcard plain-prefix and `globset::Glob` character-class /
+        // brace-expansion fallbacks (Tier 4).
         cfg.categories.push(CategoryConfig {
             name: "shows".into(),
             order: 3,
@@ -640,7 +698,7 @@ mod tests {
             match_auto_category(&cfg.categories, "alt.binaries.shows.hd").map(|c| c.name.as_str()),
             Some("shows")
         );
-        // Auto lookup: legacy globset character class and brace expansion match in Tier 1b.
+        // Auto lookup: legacy globset character class and brace expansion match in Tier 4.
         assert_eq!(
             match_auto_category(&cfg.categories, "show5").map(|c| c.name.as_str()),
             Some("shows")
@@ -756,9 +814,11 @@ mod tests {
             );
         }
 
-        // 3. Explicit `cat=*` / `cat=Default` on URL fetch: matched URL header resolves to that
-        //    category (`indexer_header`), whereas unmapped URL header stays `"*"` (`api_default`)
+        // 3. Explicit `cat=*` on URL fetch: matched URL header resolves to that category
+        //    (`indexer_header`), whereas unmapped URL header stays `"*"` (`api_default`)
         //    without falling through to `{{cat}}` or NZB `<meta>`.
+        //    Explicit `cat=Default` on URL fetch ALWAYS stays `"*"` (`api_default`) and is NOT
+        //    overridden by URL indexer headers (SABnzbd RC3 parity).
         let movie_hdr = vec!["MOVIE > HD".to_string()];
         let r_star_mapped = resolve_category(
             &cfg,
@@ -777,7 +837,23 @@ mod tests {
         assert_eq!(r_star_mapped.matched_source, "indexer_header");
 
         let mapped_hdr = vec!["Unmapped".to_string(), "Movies > UHD".to_string()];
-        let r_default_mapped = resolve_category(
+        let r_star_second_hdr = resolve_category(
+            &cfg,
+            &CategoryInputs {
+                explicit_api_cat: Some("*"),
+                filename: Some("{{tv}}clip.nzb"),
+                indexer_header_cats: &mapped_hdr,
+                nzb: Some(&nzb),
+                ..Default::default()
+            },
+            None,
+            None,
+            None,
+        );
+        assert_eq!(r_star_second_hdr.category, "movies");
+        assert_eq!(r_star_second_hdr.matched_source, "indexer_header");
+
+        let r_default_ignores_hdr = resolve_category(
             &cfg,
             &CategoryInputs {
                 explicit_api_cat: Some("Default"),
@@ -790,8 +866,8 @@ mod tests {
             None,
             None,
         );
-        assert_eq!(r_default_mapped.category, "movies");
-        assert_eq!(r_default_mapped.matched_source, "indexer_header");
+        assert_eq!(r_default_ignores_hdr.category, "*");
+        assert_eq!(r_default_ignores_hdr.matched_source, "api_default");
 
         let unmapped_hdr = vec!["Other > Unmapped".to_string()];
         let r_star_unmapped = resolve_category(
@@ -998,5 +1074,92 @@ mod tests {
         );
         assert_eq!(r_glob.category, "shows");
         assert_eq!(r_glob.matched_source, "api");
+
+        // Regression: per-category `order` is preserved for overlapping explicit legacy prefix vs
+        // later wildcard rule (`alt.binaries.tv` at lower order beats `alt.binaries.tv.*` at higher
+        // order when explicit `cat=alt.binaries.tv.hd`).
+        let mut order_cfg = Config::with_base_dir("/tmp/nzbrush-order-test");
+        order_cfg.categories = vec![
+            CategoryConfig::default(),
+            CategoryConfig {
+                name: "tv_plain".into(),
+                order: 0,
+                dir: "tv_plain".into(),
+                groups: vec!["alt.binaries.tv".into()],
+                ..Default::default()
+            },
+            CategoryConfig {
+                name: "tv_wild".into(),
+                order: 1,
+                dir: "tv_wild".into(),
+                groups: vec!["alt.binaries.tv.*".into()],
+                ..Default::default()
+            },
+        ];
+        let r_order = resolve_category(
+            &order_cfg,
+            &CategoryInputs {
+                explicit_api_cat: Some("alt.binaries.tv.hd"),
+                ..Default::default()
+            },
+            None,
+            None,
+            None,
+        );
+        assert_eq!(r_order.category, "tv_plain");
+        assert_eq!(r_order.matched_source, "api");
+
+        // Regression: explicit unknown category slugs (e.g. `cat=tv_4k`) must NOT be rewritten to
+        // a category whose `groups` has plain alias `"tv"`, while exact alias `"tv"` and
+        // hierarchy-delimited `"TV > HD"` still match `series`.
+        let mut slug_cfg = Config::with_base_dir("/tmp/nzbrush-slug-test");
+        slug_cfg.categories = vec![
+            CategoryConfig::default(),
+            CategoryConfig {
+                name: "series".into(),
+                order: 0,
+                dir: "series".into(),
+                groups: vec!["tv".into()],
+                ..Default::default()
+            },
+        ];
+        let r_unknown_slug = resolve_category(
+            &slug_cfg,
+            &CategoryInputs {
+                explicit_api_cat: Some("tv_4k"),
+                ..Default::default()
+            },
+            None,
+            None,
+            None,
+        );
+        assert_eq!(r_unknown_slug.category, "tv_4k");
+        assert_eq!(r_unknown_slug.matched_source, "api_unknown");
+
+        let r_exact_alias = resolve_category(
+            &slug_cfg,
+            &CategoryInputs {
+                explicit_api_cat: Some("tv"),
+                ..Default::default()
+            },
+            None,
+            None,
+            None,
+        );
+        assert_eq!(r_exact_alias.category, "series");
+        assert_eq!(r_exact_alias.matched_source, "api");
+
+        let r_delim_alias = resolve_category(
+            &slug_cfg,
+            &CategoryInputs {
+                explicit_api_cat: Some("TV > HD"),
+                ..Default::default()
+            },
+            None,
+            None,
+            None,
+        );
+        assert_eq!(r_delim_alias.category, "series");
+        assert_eq!(r_delim_alias.matched_source, "api");
     }
 }

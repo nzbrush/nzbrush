@@ -515,17 +515,23 @@ fn header_str(headers: &reqwest::header::HeaderMap, name: &str) -> Option<String
 }
 
 fn extract_category_headers(headers: &reqwest::header::HeaderMap) -> Vec<String> {
+    // Walk distinct header names in first-seen response order and take only the first value per
+    // header name (matching SABnzbd RC3). Iterating `HeaderMap::iter` groups duplicate header
+    // values under the same bucket, which can promote a later value of an earlier header ahead of
+    // a distinct header received earlier on the wire.
     let mut out = Vec::new();
-    for (name, val) in headers.iter() {
+    for name in headers.keys() {
         if name.as_str().eq_ignore_ascii_case("x-dnzb-category")
             || name.as_str().eq_ignore_ascii_case("category_id")
         {
-            if let Ok(raw) = val.to_str() {
-                let trimmed = raw.trim();
-                if !trimmed.is_empty()
-                    && !out.iter().any(|s: &String| s.eq_ignore_ascii_case(trimmed))
-                {
-                    out.push(trimmed.to_string());
+            if let Some(val) = headers.get(name) {
+                if let Ok(raw) = val.to_str() {
+                    let trimmed = raw.trim();
+                    if !trimmed.is_empty()
+                        && !out.iter().any(|s: &String| s.eq_ignore_ascii_case(trimmed))
+                    {
+                        out.push(trimmed.to_string());
+                    }
                 }
             }
         }
@@ -804,31 +810,54 @@ mod tests {
     fn category_header_candidates_preserve_arrival_order_and_fallback() {
         use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 
-        let mut headers = HeaderMap::new();
-        headers.append(
+        // Regression: duplicate headers must keep only the first value per header name in
+        // first-seen wire order so later `Category_ID` values cannot jump ahead of an earlier
+        // `X-DNZB-Category` header (matching SABnzbd RC3).
+        let mut dup_headers = HeaderMap::new();
+        dup_headers.append(
             HeaderName::from_static("category_id"),
-            HeaderValue::from_static("  movies "),
+            HeaderValue::from_static("unrecognized"),
         );
-        headers.append(
-            HeaderName::from_static("x-dnzb-category"),
-            HeaderValue::from_static("   "),
-        );
-        headers.append(
-            HeaderName::from_static("x-dnzb-category"),
-            HeaderValue::from_static("MOVIES"),
-        );
-        headers.append(
+        dup_headers.append(
             HeaderName::from_static("x-dnzb-category"),
             HeaderValue::from_static("tv"),
         );
-        headers.append(
+        dup_headers.append(
             HeaderName::from_static("category_id"),
-            HeaderValue::from_static("movie"),
+            HeaderValue::from_static("movies"),
         );
         assert_eq!(
-            extract_category_headers(&headers),
-            vec!["movies", "movie", "tv"]
+            extract_category_headers(&dup_headers),
+            vec!["unrecognized", "tv"]
         );
+
+        // Blank first value for a header name is skipped without pulling in a later duplicate.
+        let mut blank_first = HeaderMap::new();
+        blank_first.append(
+            HeaderName::from_static("category_id"),
+            HeaderValue::from_static("   "),
+        );
+        blank_first.append(
+            HeaderName::from_static("x-dnzb-category"),
+            HeaderValue::from_static("  tv "),
+        );
+        blank_first.append(
+            HeaderName::from_static("category_id"),
+            HeaderValue::from_static("movies"),
+        );
+        assert_eq!(extract_category_headers(&blank_first), vec!["tv"]);
+
+        // Case-insensitive deduplication across distinct header names keeps first-seen order.
+        let mut dedup_headers = HeaderMap::new();
+        dedup_headers.append(
+            HeaderName::from_static("category_id"),
+            HeaderValue::from_static("  movies "),
+        );
+        dedup_headers.append(
+            HeaderName::from_static("x-dnzb-category"),
+            HeaderValue::from_static("MOVIES"),
+        );
+        assert_eq!(extract_category_headers(&dedup_headers), vec!["movies"]);
 
         let fetched_with_order = FetchedNzb {
             bytes: Vec::new(),

@@ -1830,6 +1830,11 @@ async fn category_auto_matching_for_upload_and_url_headers_matches_sabnzbd() {
                         "X-DNZB-Category: tv\r\nCategory_ID: movies\r\n",
                         body_unmapped,
                     ),
+                    "/dup-catid-unrecognized-dnzb-tv" => (
+                        "item.nzb",
+                        "Category_ID: unrecognized\r\nX-DNZB-Category: tv\r\nCategory_ID: movies\r\n",
+                        body_unmapped,
+                    ),
                     "/hdr-beats-filename-prefix" => (
                         "{{tv}}clip.nzb",
                         "X-DNZB-Category: movies\r\n",
@@ -2014,6 +2019,28 @@ async fn category_auto_matching_for_upload_and_url_headers_matches_sabnzbd() {
         "*"
     );
 
+    // Explicit `cat=Default` on URL fetch stays `*` even when the server returns a mapped
+    // `X-DNZB-Category` header (SABnzbd RC3 only allows header override on omitted cat or `*`).
+    let url1_explicit_default = engine
+        .add_nzb_url(
+            &format!("http://127.0.0.1:{port}/hdr-beats-filename-prefix"),
+            AddJobOptions {
+                name: Some("UrlExplicitDefault".into()),
+                category: Some("Default".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        engine
+            .get_job(&url1_explicit_default.nzo_ids[0])
+            .unwrap()
+            .unwrap()
+            .category,
+        "*"
+    );
+
     // 5. Async URL fetch with `Category_ID: MOVIEHD` resolves to `movie`
     let async_id = engine
         .enqueue_add_url_async(
@@ -2130,6 +2157,27 @@ async fn category_auto_matching_for_upload_and_url_headers_matches_sabnzbd() {
     assert_eq!(
         engine
             .get_job(&url_dnzb_first.nzo_ids[0])
+            .unwrap()
+            .unwrap()
+            .category,
+        "tv"
+    );
+
+    // Duplicate response headers take only the first value per header name:
+    // `Category_ID: unrecognized`, `X-DNZB-Category: tv`, `Category_ID: movies` -> `tv`.
+    let url_dup_hdrs = engine
+        .add_nzb_url(
+            &format!("http://127.0.0.1:{port}/dup-catid-unrecognized-dnzb-tv"),
+            AddJobOptions {
+                name: Some("UrlDupHeaders".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        engine
+            .get_job(&url_dup_hdrs.nzo_ids[0])
             .unwrap()
             .unwrap()
             .category,
