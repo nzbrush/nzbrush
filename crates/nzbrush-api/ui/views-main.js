@@ -907,7 +907,7 @@
       const script = document.getElementById("add-script").value;
       if (name) p.nzbname = name;
       if (pw) p.password = pw;
-      if (cat && cat !== "*") p.cat = cat;
+      if (cat) p.cat = cat;
       if (prio && prio !== "-100") p.priority = prio;
       if (pp && pp !== "-1") p.pp = pp;
       if (script && script !== "Default") p.script = script;
@@ -1037,8 +1037,12 @@
     const catSel = document.getElementById("add-cat");
     if (catSel) {
       const prev = catSel.value;
-      catSel.innerHTML = st.cats.map((c) => `<option value="${esc(c)}">${c === "*" ? "Default (*)" : esc(c)}</option>`).join("");
-      if (prev && st.cats.includes(prev)) catSel.value = prev;
+      const namedCats = st.cats.filter((c) => c !== "*");
+      catSel.innerHTML =
+        `<option value="">Auto (detect)</option>` +
+        `<option value="*">Default (*)</option>` +
+        namedCats.map((c) => `<option value="${esc(c)}">${esc(c)}</option>`).join("");
+      if (prev === "" || prev === "*" || namedCats.includes(prev)) catSel.value = prev;
     }
     const scSel = document.getElementById("add-script");
     if (scSel) {

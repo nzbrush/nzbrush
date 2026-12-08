@@ -66,3 +66,28 @@ pub fn normalize_url_base(raw: &str) -> String {
         format!("/{trimmed}")
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn add_category_dropdown_separates_auto_and_explicit_default_star() {
+        assert!(
+            MAIN_JS.contains(r#"<option value="">Auto (detect)</option>"#),
+            "Web UI add dropdown must provide an explicit Auto option that omits cat"
+        );
+        assert!(
+            MAIN_JS.contains(r#"<option value="*">Default (*)</option>"#),
+            "Web UI add dropdown must provide an explicit Default (*) option"
+        );
+        assert!(
+            MAIN_JS.contains("if (cat) p.cat = cat;"),
+            "collectSharedAddParams must serialize explicit cat=* while omitting empty Auto"
+        );
+        assert!(
+            !MAIN_JS.contains(r#"if (cat && cat !== "*") p.cat = cat;"#),
+            "collectSharedAddParams must not drop explicit Default (*) selection"
+        );
+    }
+}
