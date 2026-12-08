@@ -936,6 +936,24 @@ impl NzbEngine {
             } else {
                 "rejected"
             };
+            let resolved = resolve_category(
+                &cfg,
+                &CategoryInputs {
+                    rss_rule_cat: eval.category.as_deref(),
+                    rss_feed_cat: feed.category.as_deref(),
+                    rss_entry_cat: (!entry.category.trim().is_empty())
+                        .then_some(entry.category.as_str()),
+                    ..Default::default()
+                },
+                eval.pp.or(feed.pp),
+                eval.priority.or(feed.priority),
+                eval.script.as_deref().or(feed.script.as_deref()),
+            );
+            let effective_category = if resolved.matched_source != "default" {
+                Some(resolved.category)
+            } else {
+                None
+            };
             items.push(RssPreviewItem {
                 guid: entry.guid,
                 title: entry.title,
@@ -944,7 +962,7 @@ impl NzbEngine {
                 pub_date: entry.pub_date,
                 decision: decision.to_string(),
                 matched_rule_index: eval.matched_rule_index,
-                effective_category: eval.category.or_else(|| feed.category.clone()),
+                effective_category,
                 effective_priority: eval
                     .priority
                     .or(feed.priority)

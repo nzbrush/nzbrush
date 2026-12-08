@@ -1775,7 +1775,7 @@
       <div class="table-wrap"><table><thead><tr><th>Title</th><th>Decision</th><th>Rule #</th><th>Size</th><th>Effective Cat</th></tr></thead><tbody>
         ${data.items
           .map(
-            (it) => `<tr><td>${esc(it.title)}</td><td><span class="pill ${it.decision === "matched" ? "ok" : it.decision === "rejected" ? "danger" : "warn"}">${esc(it.decision)}</span></td><td>${it.matched_rule_index != null ? "#" + (it.matched_rule_index + 1) : "—"}</td><td>${esc(I18N.formatBytes(it.size_bytes))}</td><td>${esc(it.effective_category || "*")}</td></tr>`
+            (it) => `<tr><td>${esc(it.title)}</td><td><span class="pill ${it.decision === "matched" ? "ok" : it.decision === "rejected" ? "danger" : "warn"}">${esc(it.decision)}</span></td><td>${it.matched_rule_index != null ? "#" + (it.matched_rule_index + 1) : "—"}</td><td>${esc(I18N.formatBytes(it.size_bytes))}</td><td>${esc(it.effective_category || "Auto (*)")}</td></tr>`
           )
           .join("")}
       </tbody></table></div>
