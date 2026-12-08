@@ -155,3 +155,75 @@ fn test_x86_ssse3_and_avx2_planar_kernels_match_reference() {
         }
     }
 }
+
+#[test]
+fn test_x86_gfni_direct_byte_plane_1_2_4out_match_reference() {
+    let coeffs = [0x9E37u16, 0x1234, 0xABCD, 0xFFFF];
+    let tbls = coeffs.map(build_nibble_table);
+    for &words in &[1usize, 31, 32, 33, 63, 64, 65, 193] {
+        let byte_len = words * 2;
+        let src: Vec<u8> = (0..byte_len).map(|i| ((i * 67 + 11) & 0xFF) as u8).collect();
+        let inits: [Vec<u8>; 4] = std::array::from_fn(|k| {
+            (0..byte_len)
+                .map(|i| ((i * (29 + k * 6) + k * 17 + 3) & 0xFF) as u8)
+                .collect()
+        });
+        let expected: [Vec<u8>; 4] = std::array::from_fn(|k| {
+            let mut e = inits[k].clone();
+            gf_mul_add_slice_table(&mut e, &src, coeffs[k]);
+            e
+        });
+
+        let mut s_lo = vec![0u8; words];
+        let mut s_hi = vec![0u8; words];
+        deinterleave_slice(&src, &mut s_lo, &mut s_hi);
+
+        // Verify 1-out, 2-out, and 4-out direct byte-plane entry points at every supported SIMD cap.
+        for caps in crate::simd::all_supported() {
+            crate::simd::with_caps(caps, || {
+                // 1-out
+                let (mut d_lo, mut d_hi) = (vec![0u8; words], vec![0u8; words]);
+                deinterleave_slice(&inits[0], &mut d_lo, &mut d_hi);
+                gf_mul_add_bytes_1out(&mut d_lo, &mut d_hi, &s_lo, &s_hi, &tbls[0]);
+                let mut out = vec![0u8; byte_len];
+                interleave_slice(&d_lo, &d_hi, &mut out);
+                assert_eq!(out, expected[0], "1out mismatch words={words} caps={caps:?}");
+
+                // 2-out
+                let mut lo2 = [vec![0u8; words], vec![0u8; words]];
+                let mut hi2 = [vec![0u8; words], vec![0u8; words]];
+                for k in 0..2 {
+                    deinterleave_slice(&inits[k], &mut lo2[k], &mut hi2[k]);
+                }
+                let [l0, l1] = &mut lo2;
+                let [h0, h1] = &mut hi2;
+                gf_mul_add_bytes_2out([l0, h0, l1, h1], &s_lo, &s_hi, [&tbls[0], &tbls[1]]);
+                for k in 0..2 {
+                    let mut o = vec![0u8; byte_len];
+                    interleave_slice(&lo2[k], &hi2[k], &mut o);
+                    assert_eq!(o, expected[k], "2out[{k}] mismatch words={words} caps={caps:?}");
+                }
+
+                // 4-out
+                let mut lo4: [Vec<u8>; 4] = std::array::from_fn(|_| vec![0u8; words]);
+                let mut hi4: [Vec<u8>; 4] = std::array::from_fn(|_| vec![0u8; words]);
+                for k in 0..4 {
+                    deinterleave_slice(&inits[k], &mut lo4[k], &mut hi4[k]);
+                }
+                let [l0, l1, l2, l3] = &mut lo4;
+                let [h0, h1, h2, h3] = &mut hi4;
+                gf_mul_add_bytes_4out(
+                    [l0, h0, l1, h1, l2, h2, l3, h3],
+                    &s_lo,
+                    &s_hi,
+                    [&tbls[0], &tbls[1], &tbls[2], &tbls[3]],
+                );
+                for k in 0..4 {
+                    let mut o = vec![0u8; byte_len];
+                    interleave_slice(&lo4[k], &hi4[k], &mut o);
+                    assert_eq!(o, expected[k], "4out[{k}] mismatch words={words} caps={caps:?}");
+                }
+            });
+        }
+    }
+}

@@ -1,7 +1,8 @@
 use super::gf16::{
-    build_nibble_table, deinterleave_slice, gf_div, gf_mul, gf_mul_add_planar_1out,
-    gf_mul_add_planar_2out, gf_mul_add_slice, gf_pow, input_slice_constants,
-    interleave_slice, split_interleaved_to_nibbles, split_planar_to_nibbles, Gf16NibbleTable,
+    build_nibble_table, deinterleave_slice, gf_div, gf_mul, gf_mul_add_bytes_1out,
+    gf_mul_add_bytes_2out, gf_mul_add_bytes_4out, gf_mul_add_planar_1out, gf_mul_add_planar_2out,
+    gf_mul_add_slice, gf_pow, input_slice_constants, interleave_slice,
+    split_interleaved_to_nibbles, split_planar_to_nibbles, Gf16NibbleTable,
 };
 use super::packets::{
     Par2RecoverySliceData, Par2Set, Par2SliceChecksum,
@@ -793,15 +794,24 @@ pub fn repair_par2_set_cancellable(
             let mut handles = Vec::with_capacity(active_workers);
             for _ in 0..active_workers {
                 handles.push(s.spawn(move || {
-                    // Reusable L1-resident nibble scratch for up to `batch_cap` slices of a tile.
+                    let simd_caps = crate::simd::caps();
+                    let use_gfni_bytes = simd_caps.gfni();
+                    let use_4out = use_gfni_bytes && simd_caps.avx512();
+                    // Reusable L1-resident scratch: 2 byte planes on GFNI, 4 nibble planes otherwise.
                     let mut nib_n0: Vec<Vec<u8>> =
                         (0..batch_cap).map(|_| vec![0u8; tile_words]).collect();
                     let mut nib_n1: Vec<Vec<u8>> =
                         (0..batch_cap).map(|_| vec![0u8; tile_words]).collect();
-                    let mut nib_n2: Vec<Vec<u8>> =
-                        (0..batch_cap).map(|_| vec![0u8; tile_words]).collect();
-                    let mut nib_n3: Vec<Vec<u8>> =
-                        (0..batch_cap).map(|_| vec![0u8; tile_words]).collect();
+                    let mut nib_n2: Vec<Vec<u8>> = if use_gfni_bytes {
+                        Vec::new()
+                    } else {
+                        (0..batch_cap).map(|_| vec![0u8; tile_words]).collect()
+                    };
+                    let mut nib_n3: Vec<Vec<u8>> = if use_gfni_bytes {
+                        Vec::new()
+                    } else {
+                        (0..batch_cap).map(|_| vec![0u8; tile_words]).collect()
+                    };
 
                     let mut seen_gen = 0usize;
                     let mut aborted = false;
@@ -857,85 +867,189 @@ pub fn repair_par2_set_cancellable(
                                     let abs_b0 = (w_start + tw0) * 2;
                                     let abs_b1 = abs_b0 + tw_len * 2;
 
-                                    for sl in 0..n_in {
-                                        split_interleaved_to_nibbles(
-                                            &guard.bufs[sl][abs_b0..abs_b1],
-                                            &mut nib_n0[sl][..tw_len],
-                                            &mut nib_n1[sl][..tw_len],
-                                            &mut nib_n2[sl][..tw_len],
-                                            &mut nib_n3[sl][..tw_len],
-                                        );
-                                    }
-
-                                    let mut r = 0usize;
-                                    while r + 1 < m {
-                                        let (lo_left, lo_right) = rhs_lo.split_at_mut(r + 1);
-                                        let (hi_left, hi_right) = rhs_hi.split_at_mut(r + 1);
-                                        let d0_lo = &mut lo_left[r][tw0..tw0 + tw_len];
-                                        let d0_hi = &mut hi_left[r][tw0..tw0 + tw_len];
-                                        let d1_lo = &mut lo_right[0][tw0..tw0 + tw_len];
-                                        let d1_hi = &mut hi_right[0][tw0..tw0 + tw_len];
-
+                                    if use_gfni_bytes {
                                         for sl in 0..n_in {
-                                            let base_idx = sl * m + r;
-                                            let c0 = coeffs[base_idx];
-                                            let c1 = coeffs[base_idx + 1];
-                                            let n0 = &nib_n0[sl][..tw_len];
-                                            let n1 = &nib_n1[sl][..tw_len];
-                                            let n2 = &nib_n2[sl][..tw_len];
-                                            let n3 = &nib_n3[sl][..tw_len];
-                                            if c0 != 0 && c1 != 0 {
-                                                gf_mul_add_planar_2out(
-                                                    d0_lo,
-                                                    d0_hi,
-                                                    d1_lo,
-                                                    d1_hi,
-                                                    n0,
-                                                    n1,
-                                                    n2,
-                                                    n3,
-                                                    &tables[base_idx],
-                                                    &tables[base_idx + 1],
-                                                );
-                                            } else if c0 != 0 {
-                                                gf_mul_add_planar_1out(
-                                                    d0_lo,
-                                                    d0_hi,
-                                                    n0,
-                                                    n1,
-                                                    n2,
-                                                    n3,
-                                                    &tables[base_idx],
-                                                );
-                                            } else if c1 != 0 {
-                                                gf_mul_add_planar_1out(
-                                                    d1_lo,
-                                                    d1_hi,
-                                                    n0,
-                                                    n1,
-                                                    n2,
-                                                    n3,
-                                                    &tables[base_idx + 1],
-                                                );
+                                            deinterleave_slice(
+                                                &guard.bufs[sl][abs_b0..abs_b1],
+                                                &mut nib_n0[sl][..tw_len],
+                                                &mut nib_n1[sl][..tw_len],
+                                            );
+                                        }
+                                        let mut r = 0usize;
+                                        if use_4out {
+                                            while r + 3 < m {
+                                                let (l0, l123) = rhs_lo.split_at_mut(r + 1);
+                                                let (l1, l23) = l123.split_at_mut(1);
+                                                let (l2, l3) = l23.split_at_mut(1);
+                                                let (h0, h123) = rhs_hi.split_at_mut(r + 1);
+                                                let (h1, h23) = h123.split_at_mut(1);
+                                                let (h2, h3) = h23.split_at_mut(1);
+                                                let d0_lo = &mut l0[r][tw0..tw0 + tw_len];
+                                                let d0_hi = &mut h0[r][tw0..tw0 + tw_len];
+                                                let d1_lo = &mut l1[0][tw0..tw0 + tw_len];
+                                                let d1_hi = &mut h1[0][tw0..tw0 + tw_len];
+                                                let d2_lo = &mut l2[0][tw0..tw0 + tw_len];
+                                                let d2_hi = &mut h2[0][tw0..tw0 + tw_len];
+                                                let d3_lo = &mut l3[0][tw0..tw0 + tw_len];
+                                                let d3_hi = &mut h3[0][tw0..tw0 + tw_len];
+                                                for sl in 0..n_in {
+                                                    let b = sl * m + r;
+                                                    let s_lo = &nib_n0[sl][..tw_len];
+                                                    let s_hi = &nib_n1[sl][..tw_len];
+                                                    if coeffs[b] != 0
+                                                        && coeffs[b + 1] != 0
+                                                        && coeffs[b + 2] != 0
+                                                        && coeffs[b + 3] != 0
+                                                    {
+                                                        gf_mul_add_bytes_4out(
+                                                            [d0_lo, d0_hi, d1_lo, d1_hi, d2_lo, d2_hi, d3_lo, d3_hi],
+                                                            s_lo,
+                                                            s_hi,
+                                                            [&tables[b], &tables[b + 1], &tables[b + 2], &tables[b + 3]],
+                                                        );
+                                                    } else {
+                                                        if coeffs[b] != 0 {
+                                                            gf_mul_add_bytes_1out(d0_lo, d0_hi, s_lo, s_hi, &tables[b]);
+                                                        }
+                                                        if coeffs[b + 1] != 0 {
+                                                            gf_mul_add_bytes_1out(d1_lo, d1_hi, s_lo, s_hi, &tables[b + 1]);
+                                                        }
+                                                        if coeffs[b + 2] != 0 {
+                                                            gf_mul_add_bytes_1out(d2_lo, d2_hi, s_lo, s_hi, &tables[b + 2]);
+                                                        }
+                                                        if coeffs[b + 3] != 0 {
+                                                            gf_mul_add_bytes_1out(d3_lo, d3_hi, s_lo, s_hi, &tables[b + 3]);
+                                                        }
+                                                    }
+                                                }
+                                                r += 4;
                                             }
                                         }
-                                        r += 2;
-                                    }
-                                    if r < m {
-                                        let d0_lo = &mut rhs_lo[r][tw0..tw0 + tw_len];
-                                        let d0_hi = &mut rhs_hi[r][tw0..tw0 + tw_len];
+                                        while r + 1 < m {
+                                            let (lo_left, lo_right) = rhs_lo.split_at_mut(r + 1);
+                                            let (hi_left, hi_right) = rhs_hi.split_at_mut(r + 1);
+                                            let d0_lo = &mut lo_left[r][tw0..tw0 + tw_len];
+                                            let d0_hi = &mut hi_left[r][tw0..tw0 + tw_len];
+                                            let d1_lo = &mut lo_right[0][tw0..tw0 + tw_len];
+                                            let d1_hi = &mut hi_right[0][tw0..tw0 + tw_len];
+                                            for sl in 0..n_in {
+                                                let base_idx = sl * m + r;
+                                                let c0 = coeffs[base_idx];
+                                                let c1 = coeffs[base_idx + 1];
+                                                let s_lo = &nib_n0[sl][..tw_len];
+                                                let s_hi = &nib_n1[sl][..tw_len];
+                                                if c0 != 0 && c1 != 0 {
+                                                    gf_mul_add_bytes_2out(
+                                                        [d0_lo, d0_hi, d1_lo, d1_hi],
+                                                        s_lo,
+                                                        s_hi,
+                                                        [&tables[base_idx], &tables[base_idx + 1]],
+                                                    );
+                                                } else if c0 != 0 {
+                                                    gf_mul_add_bytes_1out(d0_lo, d0_hi, s_lo, s_hi, &tables[base_idx]);
+                                                } else if c1 != 0 {
+                                                    gf_mul_add_bytes_1out(d1_lo, d1_hi, s_lo, s_hi, &tables[base_idx + 1]);
+                                                }
+                                            }
+                                            r += 2;
+                                        }
+                                        if r < m {
+                                            let d0_lo = &mut rhs_lo[r][tw0..tw0 + tw_len];
+                                            let d0_hi = &mut rhs_hi[r][tw0..tw0 + tw_len];
+                                            for sl in 0..n_in {
+                                                let base_idx = sl * m + r;
+                                                if coeffs[base_idx] != 0 {
+                                                    gf_mul_add_bytes_1out(
+                                                        d0_lo,
+                                                        d0_hi,
+                                                        &nib_n0[sl][..tw_len],
+                                                        &nib_n1[sl][..tw_len],
+                                                        &tables[base_idx],
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    } else {
                                         for sl in 0..n_in {
-                                            let base_idx = sl * m + r;
-                                            if coeffs[base_idx] != 0 {
-                                                gf_mul_add_planar_1out(
-                                                    d0_lo,
-                                                    d0_hi,
-                                                    &nib_n0[sl][..tw_len],
-                                                    &nib_n1[sl][..tw_len],
-                                                    &nib_n2[sl][..tw_len],
-                                                    &nib_n3[sl][..tw_len],
-                                                    &tables[base_idx],
-                                                );
+                                            split_interleaved_to_nibbles(
+                                                &guard.bufs[sl][abs_b0..abs_b1],
+                                                &mut nib_n0[sl][..tw_len],
+                                                &mut nib_n1[sl][..tw_len],
+                                                &mut nib_n2[sl][..tw_len],
+                                                &mut nib_n3[sl][..tw_len],
+                                            );
+                                        }
+
+                                        let mut r = 0usize;
+                                        while r + 1 < m {
+                                            let (lo_left, lo_right) = rhs_lo.split_at_mut(r + 1);
+                                            let (hi_left, hi_right) = rhs_hi.split_at_mut(r + 1);
+                                            let d0_lo = &mut lo_left[r][tw0..tw0 + tw_len];
+                                            let d0_hi = &mut hi_left[r][tw0..tw0 + tw_len];
+                                            let d1_lo = &mut lo_right[0][tw0..tw0 + tw_len];
+                                            let d1_hi = &mut hi_right[0][tw0..tw0 + tw_len];
+
+                                            for sl in 0..n_in {
+                                                let base_idx = sl * m + r;
+                                                let c0 = coeffs[base_idx];
+                                                let c1 = coeffs[base_idx + 1];
+                                                let n0 = &nib_n0[sl][..tw_len];
+                                                let n1 = &nib_n1[sl][..tw_len];
+                                                let n2 = &nib_n2[sl][..tw_len];
+                                                let n3 = &nib_n3[sl][..tw_len];
+                                                if c0 != 0 && c1 != 0 {
+                                                    gf_mul_add_planar_2out(
+                                                        d0_lo,
+                                                        d0_hi,
+                                                        d1_lo,
+                                                        d1_hi,
+                                                        n0,
+                                                        n1,
+                                                        n2,
+                                                        n3,
+                                                        &tables[base_idx],
+                                                        &tables[base_idx + 1],
+                                                    );
+                                                } else if c0 != 0 {
+                                                    gf_mul_add_planar_1out(
+                                                        d0_lo,
+                                                        d0_hi,
+                                                        n0,
+                                                        n1,
+                                                        n2,
+                                                        n3,
+                                                        &tables[base_idx],
+                                                    );
+                                                } else if c1 != 0 {
+                                                    gf_mul_add_planar_1out(
+                                                        d1_lo,
+                                                        d1_hi,
+                                                        n0,
+                                                        n1,
+                                                        n2,
+                                                        n3,
+                                                        &tables[base_idx + 1],
+                                                    );
+                                                }
+                                            }
+                                            r += 2;
+                                        }
+                                        if r < m {
+                                            let d0_lo = &mut rhs_lo[r][tw0..tw0 + tw_len];
+                                            let d0_hi = &mut rhs_hi[r][tw0..tw0 + tw_len];
+                                            for sl in 0..n_in {
+                                                let base_idx = sl * m + r;
+                                                if coeffs[base_idx] != 0 {
+                                                    gf_mul_add_planar_1out(
+                                                        d0_lo,
+                                                        d0_hi,
+                                                        &nib_n0[sl][..tw_len],
+                                                        &nib_n1[sl][..tw_len],
+                                                        &nib_n2[sl][..tw_len],
+                                                        &nib_n3[sl][..tw_len],
+                                                        &tables[base_idx],
+                                                    );
+                                                }
                                             }
                                         }
                                     }
@@ -970,10 +1084,10 @@ pub fn repair_par2_set_cancellable(
                     // Final m x m multiply `recovered = mat_inv * rhs` dynamically stolen per chunk.
                     let mut rec_lo = vec![vec![0u8; tile_words]; m];
                     let mut rec_hi = vec![vec![0u8; tile_words]; m];
-                    let mut r_n0 = vec![0u8; tile_words];
-                    let mut r_n1 = vec![0u8; tile_words];
-                    let mut r_n2 = vec![0u8; tile_words];
-                    let mut r_n3 = vec![0u8; tile_words];
+                    let mut r_n0 = if use_gfni_bytes { Vec::new() } else { vec![0u8; tile_words] };
+                    let mut r_n1 = if use_gfni_bytes { Vec::new() } else { vec![0u8; tile_words] };
+                    let mut r_n2 = if use_gfni_bytes { Vec::new() } else { vec![0u8; tile_words] };
+                    let mut r_n3 = if use_gfni_bytes { Vec::new() } else { vec![0u8; tile_words] };
 
                     loop {
                         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
@@ -998,71 +1112,160 @@ pub fn repair_par2_set_cancellable(
                                 rec_lo[c][..tw_len].fill(0);
                                 rec_hi[c][..tw_len].fill(0);
                             }
-                            for r in 0..m {
-                                split_planar_to_nibbles(
-                                    &ch.rhs_lo[r][tw0..tw0 + tw_len],
-                                    &ch.rhs_hi[r][tw0..tw0 + tw_len],
-                                    &mut r_n0[..tw_len],
-                                    &mut r_n1[..tw_len],
-                                    &mut r_n2[..tw_len],
-                                    &mut r_n3[..tw_len],
-                                );
-                                let mut c = 0usize;
-                                while c + 1 < m {
-                                    let (lo_left, lo_right) = rec_lo.split_at_mut(c + 1);
-                                    let (hi_left, hi_right) = rec_hi.split_at_mut(c + 1);
-                                    let d0_lo = &mut lo_left[c][..tw_len];
-                                    let d0_hi = &mut hi_left[c][..tw_len];
-                                    let d1_lo = &mut lo_right[0][..tw_len];
-                                    let d1_hi = &mut hi_right[0][..tw_len];
-                                    let k0 = inv_coeffs_ref[c][r];
-                                    let k1 = inv_coeffs_ref[c + 1][r];
-                                    if k0 != 0 && k1 != 0 {
-                                        gf_mul_add_planar_2out(
-                                            d0_lo,
-                                            d0_hi,
-                                            d1_lo,
-                                            d1_hi,
-                                            &r_n0[..tw_len],
-                                            &r_n1[..tw_len],
-                                            &r_n2[..tw_len],
-                                            &r_n3[..tw_len],
+                            if use_gfni_bytes {
+                                for r in 0..m {
+                                    let s_lo = &ch.rhs_lo[r][tw0..tw0 + tw_len];
+                                    let s_hi = &ch.rhs_hi[r][tw0..tw0 + tw_len];
+                                    let mut c = 0usize;
+                                    if use_4out {
+                                        while c + 3 < m {
+                                            let (l0, l123) = rec_lo.split_at_mut(c + 1);
+                                            let (l1, l23) = l123.split_at_mut(1);
+                                            let (l2, l3) = l23.split_at_mut(1);
+                                            let (h0, h123) = rec_hi.split_at_mut(c + 1);
+                                            let (h1, h23) = h123.split_at_mut(1);
+                                            let (h2, h3) = h23.split_at_mut(1);
+                                            let d0_lo = &mut l0[c][..tw_len];
+                                            let d0_hi = &mut h0[c][..tw_len];
+                                            let d1_lo = &mut l1[0][..tw_len];
+                                            let d1_hi = &mut h1[0][..tw_len];
+                                            let d2_lo = &mut l2[0][..tw_len];
+                                            let d2_hi = &mut h2[0][..tw_len];
+                                            let d3_lo = &mut l3[0][..tw_len];
+                                            let d3_hi = &mut h3[0][..tw_len];
+                                            if inv_coeffs_ref[c][r] != 0
+                                                && inv_coeffs_ref[c + 1][r] != 0
+                                                && inv_coeffs_ref[c + 2][r] != 0
+                                                && inv_coeffs_ref[c + 3][r] != 0
+                                            {
+                                                gf_mul_add_bytes_4out(
+                                                    [d0_lo, d0_hi, d1_lo, d1_hi, d2_lo, d2_hi, d3_lo, d3_hi],
+                                                    s_lo,
+                                                    s_hi,
+                                                    [
+                                                        &inv_tables_ref[c][r],
+                                                        &inv_tables_ref[c + 1][r],
+                                                        &inv_tables_ref[c + 2][r],
+                                                        &inv_tables_ref[c + 3][r],
+                                                    ],
+                                                );
+                                            } else {
+                                                if inv_coeffs_ref[c][r] != 0 {
+                                                    gf_mul_add_bytes_1out(d0_lo, d0_hi, s_lo, s_hi, &inv_tables_ref[c][r]);
+                                                }
+                                                if inv_coeffs_ref[c + 1][r] != 0 {
+                                                    gf_mul_add_bytes_1out(d1_lo, d1_hi, s_lo, s_hi, &inv_tables_ref[c + 1][r]);
+                                                }
+                                                if inv_coeffs_ref[c + 2][r] != 0 {
+                                                    gf_mul_add_bytes_1out(d2_lo, d2_hi, s_lo, s_hi, &inv_tables_ref[c + 2][r]);
+                                                }
+                                                if inv_coeffs_ref[c + 3][r] != 0 {
+                                                    gf_mul_add_bytes_1out(d3_lo, d3_hi, s_lo, s_hi, &inv_tables_ref[c + 3][r]);
+                                                }
+                                            }
+                                            c += 4;
+                                        }
+                                    }
+                                    while c + 1 < m {
+                                        let (lo_left, lo_right) = rec_lo.split_at_mut(c + 1);
+                                        let (hi_left, hi_right) = rec_hi.split_at_mut(c + 1);
+                                        let d0_lo = &mut lo_left[c][..tw_len];
+                                        let d0_hi = &mut hi_left[c][..tw_len];
+                                        let d1_lo = &mut lo_right[0][..tw_len];
+                                        let d1_hi = &mut hi_right[0][..tw_len];
+                                        let k0 = inv_coeffs_ref[c][r];
+                                        let k1 = inv_coeffs_ref[c + 1][r];
+                                        if k0 != 0 && k1 != 0 {
+                                            gf_mul_add_bytes_2out(
+                                                [d0_lo, d0_hi, d1_lo, d1_hi],
+                                                s_lo,
+                                                s_hi,
+                                                [&inv_tables_ref[c][r], &inv_tables_ref[c + 1][r]],
+                                            );
+                                        } else if k0 != 0 {
+                                            gf_mul_add_bytes_1out(d0_lo, d0_hi, s_lo, s_hi, &inv_tables_ref[c][r]);
+                                        } else if k1 != 0 {
+                                            gf_mul_add_bytes_1out(d1_lo, d1_hi, s_lo, s_hi, &inv_tables_ref[c + 1][r]);
+                                        }
+                                        c += 2;
+                                    }
+                                    if c < m && inv_coeffs_ref[c][r] != 0 {
+                                        gf_mul_add_bytes_1out(
+                                            &mut rec_lo[c][..tw_len],
+                                            &mut rec_hi[c][..tw_len],
+                                            s_lo,
+                                            s_hi,
                                             &inv_tables_ref[c][r],
-                                            &inv_tables_ref[c + 1][r],
-                                        );
-                                    } else if k0 != 0 {
-                                        gf_mul_add_planar_1out(
-                                            d0_lo,
-                                            d0_hi,
-                                            &r_n0[..tw_len],
-                                            &r_n1[..tw_len],
-                                            &r_n2[..tw_len],
-                                            &r_n3[..tw_len],
-                                            &inv_tables_ref[c][r],
-                                        );
-                                    } else if k1 != 0 {
-                                        gf_mul_add_planar_1out(
-                                            d1_lo,
-                                            d1_hi,
-                                            &r_n0[..tw_len],
-                                            &r_n1[..tw_len],
-                                            &r_n2[..tw_len],
-                                            &r_n3[..tw_len],
-                                            &inv_tables_ref[c + 1][r],
                                         );
                                     }
-                                    c += 2;
                                 }
-                                if c < m && inv_coeffs_ref[c][r] != 0 {
-                                    gf_mul_add_planar_1out(
-                                        &mut rec_lo[c][..tw_len],
-                                        &mut rec_hi[c][..tw_len],
-                                        &r_n0[..tw_len],
-                                        &r_n1[..tw_len],
-                                        &r_n2[..tw_len],
-                                        &r_n3[..tw_len],
-                                        &inv_tables_ref[c][r],
+                            } else {
+                                for r in 0..m {
+                                    split_planar_to_nibbles(
+                                        &ch.rhs_lo[r][tw0..tw0 + tw_len],
+                                        &ch.rhs_hi[r][tw0..tw0 + tw_len],
+                                        &mut r_n0[..tw_len],
+                                        &mut r_n1[..tw_len],
+                                        &mut r_n2[..tw_len],
+                                        &mut r_n3[..tw_len],
                                     );
+                                    let mut c = 0usize;
+                                    while c + 1 < m {
+                                        let (lo_left, lo_right) = rec_lo.split_at_mut(c + 1);
+                                        let (hi_left, hi_right) = rec_hi.split_at_mut(c + 1);
+                                        let d0_lo = &mut lo_left[c][..tw_len];
+                                        let d0_hi = &mut hi_left[c][..tw_len];
+                                        let d1_lo = &mut lo_right[0][..tw_len];
+                                        let d1_hi = &mut hi_right[0][..tw_len];
+                                        let k0 = inv_coeffs_ref[c][r];
+                                        let k1 = inv_coeffs_ref[c + 1][r];
+                                        if k0 != 0 && k1 != 0 {
+                                            gf_mul_add_planar_2out(
+                                                d0_lo,
+                                                d0_hi,
+                                                d1_lo,
+                                                d1_hi,
+                                                &r_n0[..tw_len],
+                                                &r_n1[..tw_len],
+                                                &r_n2[..tw_len],
+                                                &r_n3[..tw_len],
+                                                &inv_tables_ref[c][r],
+                                                &inv_tables_ref[c + 1][r],
+                                            );
+                                        } else if k0 != 0 {
+                                            gf_mul_add_planar_1out(
+                                                d0_lo,
+                                                d0_hi,
+                                                &r_n0[..tw_len],
+                                                &r_n1[..tw_len],
+                                                &r_n2[..tw_len],
+                                                &r_n3[..tw_len],
+                                                &inv_tables_ref[c][r],
+                                            );
+                                        } else if k1 != 0 {
+                                            gf_mul_add_planar_1out(
+                                                d1_lo,
+                                                d1_hi,
+                                                &r_n0[..tw_len],
+                                                &r_n1[..tw_len],
+                                                &r_n2[..tw_len],
+                                                &r_n3[..tw_len],
+                                                &inv_tables_ref[c + 1][r],
+                                            );
+                                        }
+                                        c += 2;
+                                    }
+                                    if c < m && inv_coeffs_ref[c][r] != 0 {
+                                        gf_mul_add_planar_1out(
+                                            &mut rec_lo[c][..tw_len],
+                                            &mut rec_hi[c][..tw_len],
+                                            &r_n0[..tw_len],
+                                            &r_n1[..tw_len],
+                                            &r_n2[..tw_len],
+                                            &r_n3[..tw_len],
+                                            &inv_tables_ref[c][r],
+                                        );
+                                    }
                                 }
                             }
                             let b0 = tw0 * 2;
