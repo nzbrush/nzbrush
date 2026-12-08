@@ -406,36 +406,55 @@ fn test_overlong_yenc_control_lines_rejected_without_dropping_crc() {
     bad_yend.extend_from_slice(
         format!("=yend size={}{pad} crc32=ffffffff\r\n", payload.len()).as_bytes(),
     );
-    assert!(decode_yenc(&bad_yend).is_err());
+    let err = decode_yenc(&bad_yend).unwrap_err();
+    assert!(err.to_string().contains("exceeds maximum line length"), "got {err}");
     for step in [1, 1024, 16384, bad_yend.len()] {
         let mut dec = YencStreamDecoder::new(payload.len());
         for chunk in bad_yend.chunks(step) {
             dec.feed(chunk);
         }
-        assert!(dec.finish().is_err(), "overlong =yend must fail for step={step}");
+        let err = dec.finish().unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds maximum line length"),
+            "overlong =yend must fail with line-length error for step={step}, got {err}"
+        );
     }
 
-    // Overlong `=ybegin ` and `=ypart ` must also be rejected consistently on both paths.
-    let bad_ybegin = format!("=ybegin line=128 size=4 name={pad}x.bin\r\nabcd\r\n=yend size=4 crc32=00000000\r\n");
-    assert!(decode_yenc(bad_ybegin.as_bytes()).is_err());
+    // Overlong `=ybegin ` and `=ypart ` with valid body/CRC must fail specifically on line length.
+    let valid4: Vec<u8> = b"abcd".iter().map(|b| b.wrapping_sub(42)).collect();
+    let crc4 = crc32fast::hash(&valid4);
+    let bad_ybegin = format!(
+        "=ybegin line=128 size=4 name={pad}x.bin\r\nabcd\r\n=yend size=4 crc32={crc4:08x}\r\n"
+    );
+    let err = decode_yenc(bad_ybegin.as_bytes()).unwrap_err();
+    assert!(err.to_string().contains("exceeds maximum line length"), "got {err}");
     for step in [3, 4096, bad_ybegin.len()] {
         let mut dec = YencStreamDecoder::new(4);
         for chunk in bad_ybegin.as_bytes().chunks(step) {
             dec.feed(chunk);
         }
-        assert!(dec.finish().is_err(), "overlong =ybegin must fail for step={step}");
+        let err = dec.finish().unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds maximum line length"),
+            "overlong =ybegin must fail with line-length error for step={step}, got {err}"
+        );
     }
 
     let bad_ypart = format!(
-        "=ybegin part=1 total=2 line=128 size=8 name=p.bin\r\n=ypart begin=1{pad} end=4\r\nabcd\r\n=yend size=4 part=1 pcrc32=00000000\r\n"
+        "=ybegin part=1 total=2 line=128 size=8 name=p.bin\r\n=ypart begin=1{pad} end=4\r\nabcd\r\n=yend size=4 part=1 pcrc32={crc4:08x}\r\n"
     );
-    assert!(decode_yenc(bad_ypart.as_bytes()).is_err());
+    let err = decode_yenc(bad_ypart.as_bytes()).unwrap_err();
+    assert!(err.to_string().contains("exceeds maximum line length"), "got {err}");
     for step in [5, 4096, bad_ypart.len()] {
         let mut dec = YencStreamDecoder::new(4);
         for chunk in bad_ypart.as_bytes().chunks(step) {
             dec.feed(chunk);
         }
-        assert!(dec.finish().is_err(), "overlong =ypart must fail for step={step}");
+        let err = dec.finish().unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds maximum line length"),
+            "overlong =ypart must fail with line-length error for step={step}, got {err}"
+        );
     }
 
     // A non-`=ybegin ` preamble line > 64 KiB must still be skipped cleanly on both paths.
@@ -477,11 +496,8 @@ fn test_midline_yend_at_32k_swar_chunk_boundary_succeeds_all_simd_levels() {
     // right at the internal `FUSED_CRC_CHUNK_BYTES - 8` (32760) SWAR chunk boundary.
     let mut body = Vec::new();
     let mut decoded = Vec::new();
-    // Emit 255 full 128-byte lines + CRLF = 255 * 130 = 33,150? Aim just under 32,760!
-    // 251 * 130 = 32,630 bytes; then 130 bytes brings us to 32,760. Put 100 plain bytes then `=yend `
-    // starting at exact offset 32,760 (251 * 130 + 100 = 32,730, wait: 32760 - 32630 = 130 -> 252 * 130 = 32,760!).
-    // Use 251 lines of 130 bytes (32,630), then 1 line of 110 bytes + CRLF (112 -> 32,742),
-    // then 18 plain bytes (reaching exact offset 32,760 mid-line!), followed by `=yend ` + `ABCD\r\n`.
+    // 251 full 128-byte lines + CRLF (32,630 B), one 110-byte line + CRLF (32,742 B),
+    // and an 18-byte prefix bring `body.len()` to exact offset 32,760 mid-line before `=yend `.
     for _ in 0..251 {
         body.extend_from_slice(&[b'A'; 128]);
         body.extend_from_slice(b"\r\n");

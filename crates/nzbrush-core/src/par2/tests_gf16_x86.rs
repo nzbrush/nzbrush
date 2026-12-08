@@ -160,7 +160,7 @@ fn test_x86_ssse3_and_avx2_planar_kernels_match_reference() {
 fn test_x86_gfni_direct_byte_plane_1_2_4out_match_reference() {
     let coeffs = [0x9E37u16, 0x1234, 0xABCD, 0xFFFF];
     let tbls = coeffs.map(build_nibble_table);
-    for &words in &[1usize, 31, 32, 33, 63, 64, 65, 193] {
+    for &words in &[1usize, 31, 32, 33, 63, 64, 65, 96, 97, 193] {
         let byte_len = words * 2;
         let src: Vec<u8> = (0..byte_len).map(|i| ((i * 67 + 11) & 0xFF) as u8).collect();
         let inits: [Vec<u8>; 4] = std::array::from_fn(|k| {
@@ -230,35 +230,70 @@ fn test_x86_gfni_direct_byte_plane_1_2_4out_match_reference() {
 
 #[test]
 fn test_x86_gfni_byte_plane_mismatched_slice_lengths_use_minimum() {
-    let tbls = [0x9E37u16, 0x1234, 0xABCD, 0xFFFF].map(build_nibble_table);
-    let src_lo = vec![0x5Au8; 96];
-    let src_hi = vec![0xC3u8; 40]; // shorter than dsts (min_len = 40)
+    let coeffs = [0x9E37u16, 0x1234, 0xABCD, 0xFFFF];
+    let tbls = coeffs.map(build_nibble_table);
     let sentinel = 0xEEu8;
 
-    let mut d0_lo = vec![sentinel; 96];
-    let mut d0_hi = vec![sentinel; 80];
-    gf_mul_add_bytes_1out(&mut d0_lo, &mut d0_hi, &src_lo, &src_hi, &tbls[0]);
-    assert!(d0_lo[40..].iter().all(|&b| b == sentinel));
-    assert!(d0_hi[40..].iter().all(|&b| b == sentinel));
+    // Cover AVX2-only (33, 40), AVX-512 main (64), AVX-512 + AVX2 tail (96), and + scalar tail (97).
+    for &min_len in &[33usize, 40, 64, 96, 97] {
+        let full = min_len + 37;
+        let src: Vec<u8> = (0..full * 2).map(|i| ((i * 53 + 17) & 0xFF) as u8).collect();
+        let mut s_lo_full = vec![0u8; full];
+        let mut s_hi_full = vec![0u8; full];
+        deinterleave_slice(&src, &mut s_lo_full, &mut s_hi_full);
 
-    let mut lo2 = [vec![sentinel; 96], vec![sentinel; 35]]; // min_len = 35
-    let mut hi2 = [vec![sentinel; 96], vec![sentinel; 96]];
-    let [l0, l1] = &mut lo2;
-    let [h0, h1] = &mut hi2;
-    gf_mul_add_bytes_2out([l0, h0, l1, h1], &src_lo, &src_hi, [&tbls[0], &tbls[1]]);
-    assert!(lo2[0][35..].iter().all(|&b| b == sentinel));
-    assert!(hi2[1][35..].iter().all(|&b| b == sentinel));
+        let expected: [Vec<u8>; 4] = std::array::from_fn(|k| {
+            let mut e = vec![sentinel; min_len * 2];
+            gf_mul_add_slice_table(&mut e, &src[..min_len * 2], coeffs[k]);
+            e
+        });
 
-    let mut lo4: [Vec<u8>; 4] = std::array::from_fn(|k| vec![sentinel; if k == 3 { 33 } else { 96 }]);
-    let mut hi4: [Vec<u8>; 4] = std::array::from_fn(|_| vec![sentinel; 96]);
-    let [l0, l1, l2, l3] = &mut lo4;
-    let [h0, h1, h2, h3] = &mut hi4;
-    gf_mul_add_bytes_4out(
-        [l0, h0, l1, h1, l2, h2, l3, h3],
-        &src_lo,
-        &src_hi,
-        [&tbls[0], &tbls[1], &tbls[2], &tbls[3]],
-    );
-    assert!(lo4[0][33..].iter().all(|&b| b == sentinel));
-    assert!(hi4[3][33..].iter().all(|&b| b == sentinel));
+        for caps in crate::simd::all_supported() {
+            crate::simd::with_caps(caps, || {
+                // 1-out: `src_hi` is shortest (`min_len`)
+                let mut d0_lo = vec![sentinel; full];
+                let mut d0_hi = vec![sentinel; min_len + 13];
+                gf_mul_add_bytes_1out(&mut d0_lo, &mut d0_hi, &s_lo_full, &s_hi_full[..min_len], &tbls[0]);
+                let mut out0 = vec![0u8; min_len * 2];
+                interleave_slice(&d0_lo[..min_len], &d0_hi[..min_len], &mut out0);
+                assert_eq!(out0, expected[0], "1out prefix min_len={min_len} caps={caps:?}");
+                assert!(d0_lo[min_len..].iter().all(|&b| b == sentinel));
+                assert!(d0_hi[min_len..].iter().all(|&b| b == sentinel));
+
+                // 2-out: `d1_lo` is shortest (`min_len`)
+                let mut lo2 = [vec![sentinel; full], vec![sentinel; min_len]];
+                let mut hi2 = [vec![sentinel; full], vec![sentinel; full]];
+                let [l0, l1] = &mut lo2;
+                let [h0, h1] = &mut hi2;
+                gf_mul_add_bytes_2out([l0, h0, l1, h1], &s_lo_full, &s_hi_full, [&tbls[0], &tbls[1]]);
+                for k in 0..2 {
+                    let mut out = vec![0u8; min_len * 2];
+                    interleave_slice(&lo2[k][..min_len], &hi2[k][..min_len], &mut out);
+                    assert_eq!(out, expected[k], "2out[{k}] prefix min_len={min_len} caps={caps:?}");
+                    assert!(lo2[k][min_len..].iter().all(|&b| b == sentinel));
+                    assert!(hi2[k][min_len..].iter().all(|&b| b == sentinel));
+                }
+
+                // 4-out: `d3_lo` is shortest (`min_len`)
+                let mut lo4: [Vec<u8>; 4] =
+                    std::array::from_fn(|k| vec![sentinel; if k == 3 { min_len } else { full }]);
+                let mut hi4: [Vec<u8>; 4] = std::array::from_fn(|_| vec![sentinel; full]);
+                let [l0, l1, l2, l3] = &mut lo4;
+                let [h0, h1, h2, h3] = &mut hi4;
+                gf_mul_add_bytes_4out(
+                    [l0, h0, l1, h1, l2, h2, l3, h3],
+                    &s_lo_full,
+                    &s_hi_full,
+                    [&tbls[0], &tbls[1], &tbls[2], &tbls[3]],
+                );
+                for k in 0..4 {
+                    let mut out = vec![0u8; min_len * 2];
+                    interleave_slice(&lo4[k][..min_len], &hi4[k][..min_len], &mut out);
+                    assert_eq!(out, expected[k], "4out[{k}] prefix min_len={min_len} caps={caps:?}");
+                    assert!(lo4[k][min_len..].iter().all(|&b| b == sentinel));
+                    assert!(hi4[k][min_len..].iter().all(|&b| b == sentinel));
+                }
+            });
+        }
+    }
 }
