@@ -23,6 +23,102 @@ pub fn update_report_recovery_slices(set: &Par2Set, report: &mut Par2VerifyRepor
             || report.available_recovery_slices >= report.missing_or_damaged_slices);
 }
 
+/// Returns true if `filename`'s extension matches any entry in `ignore_exts`
+/// (case-insensitive, ignoring optional leading `.` and surrounding whitespace).
+pub fn is_quick_check_ignored_file(filename: &str, ignore_exts: &[String]) -> bool {
+    if ignore_exts.is_empty() {
+        return false;
+    }
+    let Some(ext) = Path::new(filename).extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    let ext = ext.trim();
+    if ext.is_empty() {
+        return false;
+    }
+    ignore_exts.iter().any(|pat| {
+        let p = pat.trim().trim_start_matches('.');
+        !p.is_empty() && ext.eq_ignore_ascii_case(p)
+    })
+}
+
+/// Outcome of applying `quick_check_ext_ignore` to a [`Par2VerifyReport`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuickCheckIgnoreResult {
+    /// Ignored companion filenames that were missing or damaged and skipped because every
+    /// non-ignored file in the PAR2 set verified intact.
+    pub skipped_files: Vec<String>,
+    /// True if one or more intact non-ignored files still require pure rename / byte-realignment
+    /// reconstruction (`needs_reconstruction == true`, 0 recovery blocks needed).
+    pub non_ignored_needs_reconstruction: bool,
+}
+
+/// Apply SABnzbd-compatible `quick_check_ext_ignore` filtering to `report`.
+///
+/// When a PAR2 set has no unsafe paths, contains at least one non-ignored file, every non-ignored
+/// file has all slices verified intact, and only companion files matching `ignore_exts` are
+/// missing or damaged, those ignored files are marked `ignored = true` and excluded from
+/// `missing_or_damaged_slices`. If no intact non-ignored file needs renaming/realignment,
+/// `report.needs_repair` becomes `false` so callers can skip fetching PAR2 recovery volumes and
+/// proceed directly to extraction.
+pub fn apply_quick_check_ext_ignore(
+    report: &mut Par2VerifyReport,
+    ignore_exts: &[String],
+) -> Option<QuickCheckIgnoreResult> {
+    if !report.needs_repair || ignore_exts.is_empty() {
+        return None;
+    }
+    if report.files.iter().any(|f| f.unsafe_path) {
+        return None;
+    }
+
+    let mut non_ignored_count = 0usize;
+    let mut skipped_indices = Vec::new();
+    for (idx, f) in report.files.iter().enumerate() {
+        if is_quick_check_ignored_file(&f.filename, ignore_exts) {
+            let missing_or_damaged =
+                !f.damaged_slices.is_empty() || (!f.present && f.matched_source_path.is_none());
+            if missing_or_damaged {
+                skipped_indices.push(idx);
+            }
+        } else {
+            non_ignored_count += 1;
+            let intact = if f.total_slices == 0 {
+                f.present || f.matched_source_path.is_some()
+            } else {
+                f.damaged_slices.is_empty() && f.valid_slices == f.total_slices
+            };
+            if !intact {
+                return None;
+            }
+        }
+    }
+
+    if non_ignored_count == 0 || skipped_indices.is_empty() {
+        return None;
+    }
+
+    let mut skipped_files = Vec::with_capacity(skipped_indices.len());
+    for idx in skipped_indices {
+        let f = &mut report.files[idx];
+        f.ignored = true;
+        skipped_files.push(f.filename.clone());
+    }
+
+    report.missing_or_damaged_slices = 0;
+    let non_ignored_needs_reconstruction = report
+        .files
+        .iter()
+        .any(|f| !f.ignored && f.needs_reconstruction);
+    report.needs_repair = non_ignored_needs_reconstruction;
+    report.repairable = true;
+
+    Some(QuickCheckIgnoreResult {
+        skipped_files,
+        non_ignored_needs_reconstruction,
+    })
+}
+
 pub fn refresh_recovery_slices(
     set: &mut Par2Set,
     report: &mut Par2VerifyReport,

@@ -26,10 +26,10 @@ use nzbrush_core::config::{Config, EncryptedArchivePolicy, PostProcessLevel, Unw
 use nzbrush_core::error::{NzbError, Result};
 use nzbrush_core::nzb::extract_braced_password;
 use nzbrush_core::par2::{
-    compute_file_prefix_16k_md5, load_par2_files, par2_report_owned_paths, refresh_recovery_slices,
-    repair_par2_set_cancellable, safe_par2_target_path,
-    verify_par2_set_phase1_with_threads_cancellable, verify_par2_set_phase2_cancellable,
-    verify_par2_set_with_exclusions_and_threads_cancellable,
+    apply_quick_check_ext_ignore, compute_file_prefix_16k_md5, load_par2_files,
+    par2_report_owned_paths, refresh_recovery_slices, repair_par2_set_cancellable,
+    safe_par2_target_path, verify_par2_set_phase1_with_threads_cancellable,
+    verify_par2_set_phase2_cancellable, verify_par2_set_with_exclusions_and_threads_cancellable,
     verify_par2_set_with_threads_cancellable, Par2RepairReport, Par2Set, Par2VerifyReport,
     StreamingPar2Verifier,
 };
@@ -196,16 +196,63 @@ pub enum PostProcResult {
     },
 }
 
+/// Summary of an on-demand PAR2 recovery volume fetch pass.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Par2RecoveryFetchReport {
+    /// Recovery volumes finalized completely (all segments verified and assembled).
+    pub complete_volumes: usize,
+    /// Recovery volumes only partially written to disk (missing/430 segments).
+    pub partial_volumes: usize,
+    /// Recovery volumes attempted that produced no usable bytes on disk.
+    pub failed_volumes: usize,
+    /// Total decoded bytes written across fetched recovery volumes.
+    pub bytes_downloaded: u64,
+}
+
+impl Par2RecoveryFetchReport {
+    /// Returns true if at least one complete or partial recovery volume file landed on disk.
+    pub fn has_disk_volumes(&self) -> bool {
+        self.complete_volumes > 0 || self.partial_volumes > 0
+    }
+
+    /// Returns total recovery volumes attempted in this pass.
+    pub fn attempted_volumes(&self) -> usize {
+        self.complete_volumes
+            .saturating_add(self.partial_volumes)
+            .saturating_add(self.failed_volumes)
+    }
+}
+
+pub(crate) fn format_par2_recovery_fetch_action(
+    report: &Par2RecoveryFetchReport,
+    added_recovery_blocks: usize,
+) -> String {
+    let mut parts = vec![format!("{} complete volume(s)", report.complete_volumes)];
+    if report.partial_volumes > 0 {
+        parts.push(format!(
+            "{} partial volume(s) on disk",
+            report.partial_volumes
+        ));
+    }
+    if report.failed_volumes > 0 {
+        parts.push(format!("{} failed volume(s)", report.failed_volumes));
+    }
+    format!(
+        "PAR2 recovery fetch: {} ({} usable recovery block(s) added)",
+        parts.join(", "),
+        added_recovery_blocks
+    )
+}
+
 /// Callback interface allowing post-processing to request extra PAR2 recovery volumes on demand.
 #[allow(async_fn_in_trait)]
 pub trait Par2VolumeFetcher {
     /// Fetch up to `needed_slices` worth of undownloaded PAR2 recovery volumes belonging to `target_set_id`.
-    /// Returns `(files_downloaded, bytes_downloaded)`.
     async fn fetch_recovery_volumes(
         &self,
         target_set_id: [u8; 16],
         needed_slices: usize,
-    ) -> Result<(usize, u64)>;
+    ) -> Result<Par2RecoveryFetchReport>;
 }
 
 /// Run the complete post-processing pipeline for a job.
@@ -357,6 +404,23 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                     vrep.disk_reread_bytes
                 ));
 
+                if let Some(ignored_res) =
+                    apply_quick_check_ext_ignore(&mut vrep, &cfg.quick_check_ext_ignore)
+                {
+                    let suffix = if ignored_res.non_ignored_needs_reconstruction {
+                        "renaming/realigning intact non-ignored files"
+                    } else {
+                        "all non-ignored files intact, skipping repair"
+                    };
+                    verify_actions.push(format!(
+                        "PAR2 set {}: skipped {} missing/damaged ignored file(s) ({}) via quick_check_ext_ignore; {}",
+                        &vrep.set_id[..8],
+                        ignored_res.skipped_files.len(),
+                        ignored_res.skipped_files.join(", "),
+                        suffix
+                    ));
+                }
+
                 if vrep.needs_repair {
                     let has_unsafe_entries = vrep.files.iter().any(|f| f.unsafe_path);
                     // If an earlier set in this multi-set job already fetched extra `.par2` volumes
@@ -381,27 +445,26 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                         let shortage = vrep
                             .missing_or_damaged_slices
                             .saturating_sub(vrep.available_recovery_slices);
-                        let (fetched, fetched_bytes) =
-                            fetcher.fetch_recovery_volumes(sid, shortage).await?;
-                        if fetched_bytes > 0 {
-                            job.bytes_downloaded =
-                                job.bytes_downloaded.saturating_add(fetched_bytes);
-                            script_ctx.bytes_tried =
-                                script_ctx.bytes_tried.saturating_add(fetched_bytes);
+                        let fetch_report = fetcher.fetch_recovery_volumes(sid, shortage).await?;
+                        if fetch_report.bytes_downloaded > 0 {
+                            job.bytes_downloaded = job
+                                .bytes_downloaded
+                                .saturating_add(fetch_report.bytes_downloaded);
+                            script_ctx.bytes_tried = script_ctx
+                                .bytes_tried
+                                .saturating_add(fetch_report.bytes_downloaded);
                         }
-                        if fetched > 0 {
+                        let mut added_recovery_blocks = 0usize;
+                        if fetch_report.has_disk_volumes() {
                             any_recovery_fetched = true;
-                            verify_actions.push(format!(
-                                "Fetched {fetched} additional PAR2 recovery volume(s) on demand"
-                            ));
                             // Merge newly fetched recovery slices directly into `set` & `vrep`
                             // without re-reading any data files from disk!
                             let work_dir_r = job.work_dir.clone();
-                            let (refreshed_set, refreshed_vrep) =
+                            let (refreshed_set, refreshed_vrep, added) =
                                 tokio::task::spawn_blocking(move || {
-                                    let _ =
+                                    let added =
                                         refresh_recovery_slices(&mut set, &mut vrep, &work_dir_r)?;
-                                    Ok::<_, NzbError>((set, vrep))
+                                    Ok::<_, NzbError>((set, vrep, added))
                                 })
                                 .await
                                 .map_err(|je| {
@@ -409,6 +472,13 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                                 })??;
                             set = refreshed_set;
                             vrep = refreshed_vrep;
+                            added_recovery_blocks = added;
+                        }
+                        if fetch_report.attempted_volumes() > 0 {
+                            verify_actions.push(format_par2_recovery_fetch_action(
+                                &fetch_report,
+                                added_recovery_blocks,
+                            ));
                         }
                     }
 
@@ -468,6 +538,23 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                                     vrep.valid_slices,
                                     vrep.total_slices
                                 ));
+                                if let Some(ignored_res) = apply_quick_check_ext_ignore(
+                                    &mut vrep,
+                                    &cfg.quick_check_ext_ignore,
+                                ) {
+                                    let suffix = if ignored_res.non_ignored_needs_reconstruction {
+                                        "renaming/realigning intact non-ignored files"
+                                    } else {
+                                        "all non-ignored files intact, skipping repair"
+                                    };
+                                    verify_actions.push(format!(
+                                        "PAR2 set {}: skipped {} missing/damaged ignored file(s) ({}) via quick_check_ext_ignore; {}",
+                                        &vrep.set_id[..8],
+                                        ignored_res.skipped_files.len(),
+                                        ignored_res.skipped_files.join(", "),
+                                        suffix
+                                    ));
+                                }
                             }
                         }
                     }

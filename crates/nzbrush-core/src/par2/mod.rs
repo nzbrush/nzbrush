@@ -12,9 +12,9 @@ mod verify_phase1;
 
 pub(crate) use gf16::gf_mul_add_slice;
 pub use packets::{
-    count_recovery_slices_for_set, load_par2_files, load_par2_metadata_files,
-    load_recovery_slices_from_files, parse_par2_bytes, Par2FileDesc, Par2RecoverySlice,
-    Par2RecoverySliceData, Par2Set, Par2SliceChecksum,
+    count_recovery_slices_for_set, count_verified_recovery_slices_for_set, load_par2_files,
+    load_par2_metadata_files, load_recovery_slices_from_files, parse_par2_bytes, Par2FileDesc,
+    Par2RecoverySlice, Par2RecoverySliceData, Par2Set, Par2SliceChecksum,
 };
 pub use repair::{
     create_par2_set, repair_par2_set, repair_par2_set_cancellable, repair_par2_set_with_limits,
@@ -25,13 +25,14 @@ pub use streaming::{
     StreamingPar2Snapshot, StreamingPar2Verifier,
 };
 pub use verify::{
-    par2_report_owned_paths, refresh_recovery_slices, update_report_recovery_slices,
-    verify_file_md5_streaming, verify_par2_set, verify_par2_set_cancellable,
-    verify_par2_set_phase1_cancellable, verify_par2_set_phase1_with_threads_cancellable,
-    verify_par2_set_phase2_cancellable, verify_par2_set_with_exclusions_and_threads_cancellable,
+    apply_quick_check_ext_ignore, is_quick_check_ignored_file, par2_report_owned_paths,
+    refresh_recovery_slices, update_report_recovery_slices, verify_file_md5_streaming,
+    verify_par2_set, verify_par2_set_cancellable, verify_par2_set_phase1_cancellable,
+    verify_par2_set_phase1_with_threads_cancellable, verify_par2_set_phase2_cancellable,
+    verify_par2_set_with_exclusions_and_threads_cancellable,
     verify_par2_set_with_exclusions_cancellable, verify_par2_set_with_mode,
     verify_par2_set_with_threads_cancellable, Par2FileVerifyStatus, Par2RepairReport,
-    Par2SliceLocation, Par2VerifyReport,
+    Par2SliceLocation, Par2VerifyReport, QuickCheckIgnoreResult,
 };
 
 /// Compute `(file_len, md5_of_first_16k)` for `path` (using all bytes when `file_len < 16384`),

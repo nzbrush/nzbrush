@@ -410,8 +410,8 @@ impl Par2VolumeFetcher for NoopPar2Fetcher {
         &self,
         _target_set_id: [u8; 16],
         _needed_slices: usize,
-    ) -> Result<(usize, u64)> {
-        Ok((0, 0))
+    ) -> Result<Par2RecoveryFetchReport> {
+        Ok(Par2RecoveryFetchReport::default())
     }
 }
 
@@ -703,6 +703,7 @@ fn sync_par2_renamed_job_files_checks_same_inode_and_skips_distinct_files() {
         relocated_slices: BTreeMap::new(),
         needs_reconstruction: false,
         unsafe_path: false,
+        ignored: false,
     };
     let vrep = Par2VerifyReport {
         set_id: "0123456789abcdef0123456789abcdef".into(),
@@ -1076,5 +1077,273 @@ async fn recursive_unpack_propagates_wrong_password_inner_multivolume_7z() {
             }
             other => panic!("{tag}: expected Failed for encrypted inner 7z, got {other:?}"),
         }
+    }
+}
+
+#[tokio::test]
+async fn quick_check_ext_ignore_skips_missing_nfo_and_extracts_without_fetching_par2() {
+    use nzbrush_core::archive::create_7z_volumes;
+    use nzbrush_core::par2::create_par2_set;
+    use std::sync::atomic::AtomicUsize;
+
+    struct CountingFetcher {
+        calls: AtomicUsize,
+    }
+    impl Par2VolumeFetcher for CountingFetcher {
+        async fn fetch_recovery_volumes(
+            &self,
+            _target_set_id: [u8; 16],
+            _needed_slices: usize,
+        ) -> Result<Par2RecoveryFetchReport> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Par2RecoveryFetchReport::default())
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let payload = b"synthetic-mp4-video-stream-payload-0123456789";
+
+    // (a) Default quick_check_ext_ignore = ["nfo", "sfv", "srr"]: missing 479B .nfo is skipped
+    //     BEFORE fetching extra PAR2 volumes, and the archive extracts cleanly.
+    {
+        let (cfg, store, mut job) = make_postproc_test_env(
+            &tmp.path().join("ignore_on"),
+            "missing_nfo_ok",
+            &["release.7z", "release.par2"],
+        );
+        assert!(cfg.quick_check_ext_ignore.iter().any(|e| e == "nfo"));
+        create_7z_volumes(
+            &[("video.mp4", payload.as_slice())],
+            &job.work_dir,
+            "release",
+            0,
+            None,
+            false,
+        )
+        .unwrap();
+        let archive_path = job.work_dir.join("release.7z");
+        let nfo_path = job.work_dir.join("release.nfo");
+        std::fs::write(&nfo_path, vec![b'N'; 479]).unwrap();
+        create_par2_set(
+            &[archive_path, nfo_path.clone()],
+            &job.work_dir,
+            "release",
+            1024,
+            &[],
+        )
+        .unwrap();
+        std::fs::remove_file(&nfo_path).unwrap();
+
+        let fetcher = CountingFetcher {
+            calls: AtomicUsize::new(0),
+        };
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            10,
+            4096,
+            None,
+            None,
+            None,
+            &fetcher,
+            &FaultInjector::new(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            fetcher.calls.load(Ordering::SeqCst),
+            0,
+            "must NOT fetch extra PAR2 volumes when only an ignored .nfo is missing"
+        );
+        match res {
+            PostProcResult::Completed { final_dir, .. } => {
+                assert_eq!(std::fs::read(final_dir.join("video.mp4")).unwrap(), payload);
+                let slog = serde_json::to_string(&job.stage_log).unwrap();
+                assert!(
+                    slog.contains("quick_check_ext_ignore") && slog.contains("release.nfo"),
+                    "stage log should document skipped .nfo: {slog}"
+                );
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+    }
+
+    // (b) When quick_check_ext_ignore is explicitly cleared, missing .nfo still triggers recovery
+    //     fetch and fails if no recovery blocks are available.
+    {
+        let (mut cfg, store, mut job) = make_postproc_test_env(
+            &tmp.path().join("ignore_off"),
+            "missing_nfo_fail",
+            &["release.7z", "release.par2"],
+        );
+        cfg.quick_check_ext_ignore.clear();
+        create_7z_volumes(
+            &[("video.mp4", payload.as_slice())],
+            &job.work_dir,
+            "release",
+            0,
+            None,
+            false,
+        )
+        .unwrap();
+        let archive_path = job.work_dir.join("release.7z");
+        let nfo_path = job.work_dir.join("release.nfo");
+        std::fs::write(&nfo_path, vec![b'N'; 479]).unwrap();
+        create_par2_set(
+            &[archive_path, nfo_path.clone()],
+            &job.work_dir,
+            "release",
+            1024,
+            &[],
+        )
+        .unwrap();
+        std::fs::remove_file(&nfo_path).unwrap();
+
+        let fetcher = CountingFetcher {
+            calls: AtomicUsize::new(0),
+        };
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            10,
+            4096,
+            None,
+            None,
+            None,
+            &fetcher,
+            &FaultInjector::new(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(fetcher.calls.load(Ordering::SeqCst), 1);
+        match res {
+            PostProcResult::Failed { reason, .. } => {
+                assert!(
+                    reason.contains("need 1 blocks, only 0 available"),
+                    "{reason}"
+                );
+            }
+            other => panic!("expected Failed when quick_check_ext_ignore is empty, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn par2_recovery_fetch_log_distinguishes_partial_volumes_and_usable_blocks() {
+    use nzbrush_core::par2::create_par2_set;
+
+    struct PartialOnlyFetcher {
+        work_dir: PathBuf,
+        partial_bytes: Vec<u8>,
+    }
+    impl Par2VolumeFetcher for PartialOnlyFetcher {
+        async fn fetch_recovery_volumes(
+            &self,
+            _target_set_id: [u8; 16],
+            _needed_slices: usize,
+        ) -> Result<Par2RecoveryFetchReport> {
+            for idx in 0..8 {
+                let p = self.work_dir.join(format!("damaged.vol{idx:02}+01.par2"));
+                std::fs::write(p, &self.partial_bytes).unwrap();
+            }
+            Ok(Par2RecoveryFetchReport {
+                complete_volumes: 0,
+                partial_volumes: 8,
+                failed_volumes: 0,
+                bytes_downloaded: (self.partial_bytes.len() * 8) as u64,
+            })
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, store, mut job) = make_postproc_test_env(
+        &tmp.path().join("partial_log"),
+        "partial_vols",
+        &["payload.bin", "damaged.par2"],
+    );
+    let data_path = job.work_dir.join("payload.bin");
+    let orig = vec![0x42u8; 8192];
+    std::fs::write(&data_path, &orig).unwrap();
+
+    // Generate index + 1 vol in a staging dir so we can grab a real truncated vol prefix (no
+    // complete recovery packet) and keep only the index in work_dir.
+    let stage = tmp.path().join("par2_stage");
+    std::fs::create_dir_all(&stage).unwrap();
+    let created = create_par2_set(
+        std::slice::from_ref(&data_path),
+        &stage,
+        "damaged",
+        2048,
+        &[(0, 1)],
+    )
+    .unwrap();
+    let index_src = created
+        .iter()
+        .find(|p| !p.file_name().unwrap().to_string_lossy().contains(".vol"))
+        .unwrap();
+    let vol_src = created
+        .iter()
+        .find(|p| p.file_name().unwrap().to_string_lossy().contains(".vol"))
+        .unwrap();
+    std::fs::copy(index_src, job.work_dir.join("damaged.par2")).unwrap();
+    let full_vol = std::fs::read(vol_src).unwrap();
+    let trunc_vol = full_vol[..512].to_vec();
+
+    // Corrupt 1 slice of payload.bin so repair requires 1 recovery block.
+    let mut bad = orig;
+    bad[100] ^= 0xFF;
+    std::fs::write(&data_path, &bad).unwrap();
+
+    let fetcher = PartialOnlyFetcher {
+        work_dir: job.work_dir.clone(),
+        partial_bytes: trunc_vol,
+    };
+    let res = run_post_processing(
+        &cfg,
+        &store,
+        &mut job,
+        "alt.binaries.test",
+        1,
+        10,
+        8192,
+        None,
+        None,
+        None,
+        &fetcher,
+        &FaultInjector::new(),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .await
+    .unwrap();
+
+    match res {
+        PostProcResult::Failed { reason, stages, .. } => {
+            assert!(
+                reason.contains("need 1 blocks, only 0 available"),
+                "{reason}"
+            );
+            let slog = serde_json::to_string(&stages).unwrap();
+            assert!(
+                slog.contains(
+                    "PAR2 recovery fetch: 0 complete volume(s), 8 partial volume(s) on disk (0 usable recovery block(s) added)"
+                ),
+                "Stage log must distinguish partial files on disk from usable blocks: {slog}"
+            );
+            assert!(
+                !slog.contains("Fetched 8 additional PAR2 recovery volume"),
+                "Stage log must not falsely claim 8 full volumes were fetched: {slog}"
+            );
+        }
+        other => panic!("expected Failed, got {other:?}"),
     }
 }

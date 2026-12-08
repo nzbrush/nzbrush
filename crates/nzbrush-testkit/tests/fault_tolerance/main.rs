@@ -12,7 +12,9 @@ use nzbrush_core::rar_recovery::{
 use nzbrush_core::state::{JobRecord, JobSource, JobStatus, StateStore};
 use nzbrush_engine::engine::{AddJobOptions, NzbEngine};
 use nzbrush_engine::fault::FaultInjector;
-use nzbrush_engine::postproc::{run_post_processing, Par2VolumeFetcher, PostProcResult};
+use nzbrush_engine::postproc::{
+    run_post_processing, Par2RecoveryFetchReport, Par2VolumeFetcher, PostProcResult,
+};
 use nzbrush_testkit::fixtures::{build_nzb_for_files, zip_entries};
 use nzbrush_testkit::mock_nntp::{MockNntpServer, MockNntpState};
 use std::io::Write;
@@ -28,8 +30,8 @@ impl Par2VolumeFetcher for NoopFetcher {
         &self,
         _target_set_id: [u8; 16],
         _needed_slices: usize,
-    ) -> Result<(usize, u64)> {
-        Ok((0, 0))
+    ) -> Result<Par2RecoveryFetchReport> {
+        Ok(Par2RecoveryFetchReport::default())
     }
 }
 

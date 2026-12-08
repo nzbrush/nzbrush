@@ -150,6 +150,9 @@ pub fn repair_par2_set_cancellable(
         std::collections::BTreeSet::new();
 
     for st in &verify.files {
+        if st.ignored {
+            continue;
+        }
         if let Some(ref p) = st.matched_source_path {
             if !canonical_paths.contains(p) {
                 consumed_extra_sources.insert(p.clone());
@@ -166,9 +169,12 @@ pub fn repair_par2_set_cancellable(
         let Some(desc) = set.files.get(fid) else {
             continue;
         };
+        let st_opt = status_map.get(desc.filename.as_str()).copied();
+        if st_opt.is_some_and(|st| st.ignored) {
+            continue;
+        }
         let canonical_path = safe_par2_target_path(work_dir, &desc.filename)?;
         let num_slices = desc.length.div_ceil(set.slice_size) as usize;
-        let st_opt = status_map.get(desc.filename.as_str()).copied();
         if st_opt.is_some_and(|st| st.needs_reconstruction || !st.present) {
             reconstruct_files.insert(desc.filename.clone());
         }
@@ -201,6 +207,12 @@ pub fn repair_par2_set_cancellable(
         .map(|(i, _)| i)
         .collect();
     let m = missing_indices.len();
+    if m > 0 && verify.files.iter().any(|f| f.ignored) {
+        return Err(NzbError::Par2(
+            "Cannot run Reed-Solomon repair while ignored files are omitted from the PAR2 set"
+                .into(),
+        ));
+    }
 
     // Count distinct target files referencing each slice source path.
     let mut source_path_owners: HashMap<&Path, HashSet<[u8; 16]>> = HashMap::new();

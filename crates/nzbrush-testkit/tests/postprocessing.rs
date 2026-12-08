@@ -1355,3 +1355,206 @@ async fn failing_script_without_script_can_fail_completes_and_keeps_exit_code() 
     assert!(slog.contains("exited with code 3"), "Stage log: {slog}");
     srv.shutdown();
 }
+
+/// End-to-end reproduction of missing `.nfo` omitted from NZB while protected by PAR2, AND
+/// end-to-end reproduction of partial `.vol` recovery volumes (segment 1 present, remaining
+/// segments 430) reporting partial volumes vs usable recovery blocks accurately.
+#[tokio::test]
+async fn par2_quick_check_ext_ignore_and_partial_recovery_volume_reporting_e2e() {
+    let dir = tempdir().unwrap();
+
+    // Case 1: Archive intact, 479-byte .nfo protected by PAR2 but omitted from NZB, and recovery
+    // volume segments 2..N return 430. Default `quick_check_ext_ignore` skips the missing .nfo
+    // with ZERO recovery volume fetches and extracts the archive cleanly.
+    {
+        let src_dir = dir.path().join("src_missing_nfo");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let video_bytes = b"synthetic-mp4-e2e-payload-content-9876543210";
+        let zip_bytes = zip_entries(&[("movie.mp4", video_bytes)]);
+        let zip_src = src_dir.join("release.zip");
+        let nfo_src = src_dir.join("release.nfo");
+        std::fs::write(&zip_src, &zip_bytes).unwrap();
+        std::fs::write(&nfo_src, vec![b'I'; 479]).unwrap();
+
+        let par2_paths =
+            create_par2_set(&[zip_src, nfo_src], &src_dir, "release", 1024, &[(0, 1)]).unwrap();
+
+        // Build NZB with release.zip + .par2 index + .vol00+01.par2 (NO release.nfo!).
+        let mut entries: Vec<(String, Vec<u8>)> = vec![("release.zip".into(), zip_bytes)];
+        for p in &par2_paths {
+            entries.push((
+                p.file_name().unwrap().to_string_lossy().into_owned(),
+                std::fs::read(p).unwrap(),
+            ));
+        }
+        let refs: Vec<(&str, &[u8])> = entries
+            .iter()
+            .map(|(n, b)| (n.as_str(), b.as_slice()))
+            .collect();
+        let (nzb_xml, articles) = build_nzb_for_files(
+            "missing-nfo-e2e",
+            &refs,
+            512,
+            NzbMeta::default(),
+            "alt.binaries.test",
+            1_700_000_000,
+        );
+        let doc = nzbrush_core::nzb::parse_nzb(nzb_xml.as_bytes(), false)
+            .unwrap()
+            .document;
+        let st = Arc::new(MockNntpState::default());
+        st.insert_articles(articles);
+        let mut vol_seg_ids = Vec::new();
+        for f in doc.files.iter().filter(|f| f.filename.contains(".vol")) {
+            for (idx, seg) in f.segments.iter().enumerate() {
+                vol_seg_ids.push(seg.message_id.clone());
+                if idx > 0 {
+                    st.articles.lock().remove(&seg.message_id);
+                }
+            }
+        }
+        let srv = MockNntpServer::start_plain(st.clone()).await;
+
+        let mut cfg = Config::with_base_dir(dir.path().join("run_missing_nfo"));
+        cfg.default_pp = PostProcessLevel::Delete;
+        cfg.servers.push(srv_cfg(srv.addr));
+        let engine = NzbEngine::new(cfg).unwrap();
+        let nzo_id = engine
+            .add_nzb_bytes(
+                "missing-nfo-e2e.nzb",
+                nzb_xml.as_bytes(),
+                AddJobOptions::default(),
+            )
+            .await
+            .unwrap()
+            .nzo_ids[0]
+            .clone();
+        engine.run_until_idle().await.unwrap();
+
+        let hist = engine.get_history_item(&nzo_id).unwrap().unwrap();
+        assert_eq!(hist.status, "Completed", "history: {hist:?}");
+        for mid in &vol_seg_ids {
+            assert_eq!(
+                st.requests_for(mid),
+                0,
+                "recovery segment {mid} must not be requested when only ignored .nfo is missing"
+            );
+        }
+        let storage = std::path::PathBuf::from(&hist.storage);
+        let published_video = if storage.is_file() {
+            storage
+        } else {
+            storage.join("movie.mp4")
+        };
+        assert_eq!(std::fs::read(&published_video).unwrap(), video_bytes);
+        let slog = serde_json::to_string(&hist.stage_log).unwrap();
+        assert!(
+            slog.contains("quick_check_ext_ignore") && slog.contains("release.nfo"),
+            "stage log should record ignored .nfo: {slog}"
+        );
+        srv.shutdown();
+    }
+
+    // Case 2: Real data file is damaged, and 2 multi-segment `.vol` recovery volumes have only
+    // segment 1 available while segments 2..N return 430. `EnginePar2Fetcher` must distinguish
+    // partial volumes on disk from complete volumes and report 0 usable recovery blocks added.
+    {
+        let src_dir = dir.path().join("src_partial_vol");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let data: Vec<u8> = (0..6144).map(|i| ((i * 31 + 7) % 256) as u8).collect();
+        let data_src = src_dir.join("archive.bin");
+        std::fs::write(&data_src, &data).unwrap();
+
+        // Slice size 2048 -> each recovery packet is >2048B, split across >=5 segments at 512B/seg.
+        let par2_paths = create_par2_set(
+            std::slice::from_ref(&data_src),
+            &src_dir,
+            "archive",
+            2048,
+            &[(0, 1), (1, 1)],
+        )
+        .unwrap();
+
+        let mut entries: Vec<(String, Vec<u8>)> = vec![("archive.bin".into(), data)];
+        for p in &par2_paths {
+            entries.push((
+                p.file_name().unwrap().to_string_lossy().into_owned(),
+                std::fs::read(p).unwrap(),
+            ));
+        }
+        let refs: Vec<(&str, &[u8])> = entries
+            .iter()
+            .map(|(n, b)| (n.as_str(), b.as_slice()))
+            .collect();
+        let (nzb_xml, articles) = build_nzb_for_files(
+            "partial-vol-e2e",
+            &refs,
+            512,
+            NzbMeta::default(),
+            "alt.binaries.test",
+            1_700_000_000,
+        );
+        let doc = nzbrush_core::nzb::parse_nzb(nzb_xml.as_bytes(), false)
+            .unwrap()
+            .document;
+        let st = Arc::new(MockNntpState::default());
+        st.insert_articles(articles);
+
+        // Remove 1 segment from archive.bin (requires 1 PAR2 recovery block).
+        let data_file = doc
+            .files
+            .iter()
+            .find(|f| f.filename == "archive.bin")
+            .unwrap();
+        st.articles.lock().remove(&data_file.segments[2].message_id);
+
+        // Keep ONLY segment 0 of each `.vol` recovery volume; remove segments 1..N (430).
+        let mut vol_count = 0usize;
+        for f in doc.files.iter().filter(|f| f.filename.contains(".vol")) {
+            vol_count += 1;
+            assert!(
+                f.segments.len() >= 3,
+                "expected multi-segment recovery volume, got {} segs",
+                f.segments.len()
+            );
+            for seg in f.segments.iter().skip(1) {
+                st.articles.lock().remove(&seg.message_id);
+            }
+        }
+        assert_eq!(vol_count, 2);
+
+        let srv = MockNntpServer::start_plain(st).await;
+        let mut cfg = Config::with_base_dir(dir.path().join("run_partial_vol"));
+        cfg.default_pp = PostProcessLevel::Repair;
+        cfg.servers.push(srv_cfg(srv.addr));
+        let engine = NzbEngine::new(cfg).unwrap();
+        let nzo_id = engine
+            .add_nzb_bytes(
+                "partial-vol-e2e.nzb",
+                nzb_xml.as_bytes(),
+                AddJobOptions::default(),
+            )
+            .await
+            .unwrap()
+            .nzo_ids[0]
+            .clone();
+        engine.run_until_idle().await.unwrap();
+
+        let hist = engine.get_history_item(&nzo_id).unwrap().unwrap();
+        assert_eq!(hist.status, "Failed", "history: {hist:?}");
+        assert!(
+            hist.fail_message
+                .contains("need 1 blocks, only 0 available"),
+            "fail_message: {}",
+            hist.fail_message
+        );
+        let slog = serde_json::to_string(&hist.stage_log).unwrap();
+        assert!(
+            slog.contains(
+                "PAR2 recovery fetch: 0 complete volume(s), 2 partial volume(s) on disk (0 usable recovery block(s) added)"
+            ),
+            "stage log must report 0 complete / 2 partial / 0 usable blocks: {slog}"
+        );
+        srv.shutdown();
+    }
+}

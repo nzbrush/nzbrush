@@ -37,6 +37,10 @@ pub struct Par2FileVerifyStatus {
     pub needs_reconstruction: bool,
     #[serde(default)]
     pub unsafe_path: bool,
+    /// True when this missing or damaged companion file was skipped via `quick_check_ext_ignore`
+    /// because all non-ignored files in the PAR2 set verified intact.
+    #[serde(default)]
+    pub ignored: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -278,6 +282,7 @@ pub(super) fn verify_par2_set_phase1_inner(
                 relocated_slices: BTreeMap::new(),
                 needs_reconstruction: false,
                 unsafe_path: true,
+                ignored: false,
             }));
             continue;
         };
@@ -295,6 +300,7 @@ pub(super) fn verify_par2_set_phase1_inner(
                 relocated_slices: BTreeMap::new(),
                 needs_reconstruction: false,
                 unsafe_path: false,
+                ignored: false,
             }));
             continue;
         }
@@ -327,6 +333,7 @@ pub(super) fn verify_par2_set_phase1_inner(
                         relocated_slices: BTreeMap::new(),
                         needs_reconstruction: false,
                         unsafe_path: false,
+                        ignored: false,
                     }));
                     continue;
                 }
@@ -613,6 +620,7 @@ pub(super) fn verify_par2_set_phase1_inner(
                 relocated_slices: BTreeMap::new(),
                 needs_reconstruction: false,
                 unsafe_path: false,
+                ignored: false,
             });
         }
     }

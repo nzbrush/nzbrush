@@ -11,9 +11,9 @@ use nzbrush_core::archive::{
 use nzbrush_core::config::{Config, PostProcessLevel};
 use nzbrush_core::error::{NzbError, Result};
 use nzbrush_core::par2::{
-    load_par2_files, par2_report_owned_paths, repair_par2_set_cancellable,
-    verify_par2_set_phase1_with_threads_cancellable, verify_par2_set_phase2_cancellable,
-    verify_par2_set_with_exclusions_and_threads_cancellable,
+    apply_quick_check_ext_ignore, load_par2_files, par2_report_owned_paths,
+    repair_par2_set_cancellable, verify_par2_set_phase1_with_threads_cancellable,
+    verify_par2_set_phase2_cancellable, verify_par2_set_with_exclusions_and_threads_cancellable,
     verify_par2_set_with_threads_cancellable, Par2RepairReport, Par2Set, Par2VerifyReport,
 };
 use nzbrush_core::rar_recovery::{attempt_rar_recovery, is_rar_rev_file, RarRecoveryReport};
@@ -237,6 +237,23 @@ pub(super) async fn run_nested_par2_verify_and_repair(
                 vrep.disk_reread_bytes
             ));
 
+            if let Some(ignored_res) =
+                apply_quick_check_ext_ignore(&mut vrep, &cfg.quick_check_ext_ignore)
+            {
+                let suffix = if ignored_res.non_ignored_needs_reconstruction {
+                    "renaming/realigning intact non-ignored files"
+                } else {
+                    "all non-ignored files intact, skipping repair"
+                };
+                nested_actions.push(format!(
+                    "Nested PAR2 set {}: skipped {} missing/damaged ignored file(s) ({}) via quick_check_ext_ignore; {}",
+                    &vrep.set_id[..8],
+                    ignored_res.skipped_files.len(),
+                    ignored_res.skipped_files.join(", "),
+                    suffix
+                ));
+            }
+
             if vrep.needs_repair {
                 // If nested PAR2 alone lacks blocks, try nested RAR RR / `.rev` if present.
                 if !vrep.repairable && !dir_rar_recovery_attempted {
@@ -276,6 +293,22 @@ pub(super) async fn run_nested_par2_verify_and_repair(
                             })??;
                             set = re_set;
                             vrep = re_vrep;
+                            if let Some(ignored_res) =
+                                apply_quick_check_ext_ignore(&mut vrep, &cfg.quick_check_ext_ignore)
+                            {
+                                let suffix = if ignored_res.non_ignored_needs_reconstruction {
+                                    "renaming/realigning intact non-ignored files"
+                                } else {
+                                    "all non-ignored files intact, skipping repair"
+                                };
+                                nested_actions.push(format!(
+                                    "Nested PAR2 set {}: skipped {} missing/damaged ignored file(s) ({}) via quick_check_ext_ignore; {}",
+                                    &vrep.set_id[..8],
+                                    ignored_res.skipped_files.len(),
+                                    ignored_res.skipped_files.join(", "),
+                                    suffix
+                                ));
+                            }
                         }
                     }
                 }

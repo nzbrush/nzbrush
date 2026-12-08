@@ -1249,7 +1249,7 @@ impl Par2VolumeFetcher for EnginePar2Fetcher {
         &self,
         target_set_id: [u8; 16],
         needed_slices: usize,
-    ) -> Result<(usize, u64)> {
+    ) -> Result<Par2RecoveryFetchReport> {
         let cfg = self.cfg.clone();
         let files = self.store.get_job_files(&self.nzo_id)?;
         // Expose the transfer to the Queue for as long as recovery articles are in flight.
@@ -1302,12 +1302,16 @@ impl Par2VolumeFetcher for EnginePar2Fetcher {
         matching_vols.sort_by_key(|f| f.declared_bytes);
         fallback_vols.sort_by_key(|f| f.declared_bytes);
 
-        let mut downloaded_files = 0usize;
+        let mut complete_volumes = 0usize;
+        let mut partial_volumes = 0usize;
+        let mut failed_volumes = 0usize;
         let mut total_fetched_bytes = 0u64;
         let mut fetched_slices_for_target = 0usize;
 
         while !matching_vols.is_empty() || !fallback_vols.is_empty() {
-            if fetched_slices_for_target >= needed_slices && downloaded_files > 0 {
+            if fetched_slices_for_target >= needed_slices
+                && (complete_volumes > 0 || partial_volumes > 0)
+            {
                 break;
             }
             if self.shutdown_requested.load(Ordering::Acquire) {
@@ -1719,7 +1723,8 @@ impl Par2VolumeFetcher for EnginePar2Fetcher {
                 let _ = stream_summary;
             }
 
-            let mut finalized_paths: Vec<PathBuf> = Vec::with_capacity(batch_vols.len());
+            let mut complete_paths: Vec<PathBuf> = Vec::with_capacity(batch_vols.len());
+            let mut partial_paths: Vec<PathBuf> = Vec::new();
             for (vol_idx, (vol, mut asm)) in batch_vols.into_iter().zip(assemblers).enumerate() {
                 let vbatch = &verified_batches[vol_idx];
                 let vbytes = vol_bytes[vol_idx];
@@ -1741,23 +1746,49 @@ impl Par2VolumeFetcher for EnginePar2Fetcher {
                         asm.declared_file_crc32(),
                         true,
                     );
-                    finalized_paths.push(vol_paths[vol_idx].clone());
-                    downloaded_files += 1;
+                    complete_paths.push(vol_paths[vol_idx].clone());
+                    complete_volumes += 1;
                 } else {
                     let _ = asm.flush_all();
                     asm.close_open_file();
-                    if vol_paths[vol_idx].is_file() {
-                        finalized_paths.push(vol_paths[vol_idx].clone());
-                        downloaded_files += 1;
+                    let has_bytes_on_disk = std::fs::metadata(&vol_paths[vol_idx])
+                        .map(|m| m.is_file() && m.len() > 0)
+                        .unwrap_or(false);
+                    if has_bytes_on_disk {
+                        if !vbatch.is_empty() {
+                            let _ = self.store.update_job_file_meta(
+                                &self.nzo_id,
+                                vol.file_index,
+                                asm.total_size(),
+                                asm.declared_file_crc32(),
+                                false,
+                            );
+                        }
+                        partial_paths.push(vol_paths[vol_idx].clone());
+                        partial_volumes += 1;
+                    } else {
+                        failed_volumes += 1;
                     }
                 }
             }
 
             // Count ONLY recovery slices belonging to `target_set_id` (multi-set PAR2 support)
-            // using a header-only scan off the Tokio async worker thread (avoids hashing payloads twice).
-            if !finalized_paths.is_empty() {
+            // off the Tokio async worker thread: finalized complete volumes use the fast
+            // header-only scanner, while partial volumes verify packet MD5s so truncated or
+            // sparse-holed files cannot falsely report usable recovery blocks.
+            if !complete_paths.is_empty() || !partial_paths.is_empty() {
                 let counted = tokio::task::spawn_blocking(move || {
-                    count_recovery_slices_for_set(&finalized_paths, target_set_id)
+                    let from_complete = if complete_paths.is_empty() {
+                        0
+                    } else {
+                        count_recovery_slices_for_set(&complete_paths, target_set_id)
+                    };
+                    let from_partial = if partial_paths.is_empty() {
+                        0
+                    } else {
+                        count_verified_recovery_slices_for_set(&partial_paths, target_set_id)
+                    };
+                    from_complete.saturating_add(from_partial)
                 })
                 .await
                 .unwrap_or(0);
@@ -1765,6 +1796,11 @@ impl Par2VolumeFetcher for EnginePar2Fetcher {
             }
         }
 
-        Ok((downloaded_files, total_fetched_bytes))
+        Ok(Par2RecoveryFetchReport {
+            complete_volumes,
+            partial_volumes,
+            failed_volumes,
+            bytes_downloaded: total_fetched_bytes,
+        })
     }
 }

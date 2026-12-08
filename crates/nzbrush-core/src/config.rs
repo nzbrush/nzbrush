@@ -806,6 +806,11 @@ pub struct Config {
     pub par2_threads: usize,
     #[serde(default = "default_par2_mem")]
     pub par2_memory_mb: usize,
+    /// File extensions (case-insensitive, with or without leading `.`) ignored during PAR2
+    /// quick-check verification when every non-ignored file in the PAR2 set is intact
+    /// (SABnzbd `quick_check_ext_ignore` parity; defaults to `["nfo", "sfv", "srr"]`).
+    #[serde(default = "default_quick_check_ext_ignore")]
+    pub quick_check_ext_ignore: Vec<String>,
     #[serde(default)]
     pub only_process_verified: bool,
     #[serde(default = "default_true")]
@@ -942,6 +947,7 @@ impl Config {
             par2_inplace: true,
             par2_threads: default_par2_threads(),
             par2_memory_mb: default_par2_mem(),
+            quick_check_ext_ignore: default_quick_check_ext_ignore(),
             only_process_verified: false,
             sfv_check: true,
             direct_unpack: true,
@@ -1114,6 +1120,9 @@ fn default_par2_threads() -> usize {
 }
 fn default_par2_mem() -> usize {
     256
+}
+fn default_quick_check_ext_ignore() -> Vec<String> {
+    vec!["nfo".into(), "sfv".into(), "srr".into()]
 }
 fn default_script_timeout() -> u64 {
     300

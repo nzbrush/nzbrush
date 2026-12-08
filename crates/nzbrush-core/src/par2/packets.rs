@@ -796,6 +796,16 @@ pub fn count_recovery_slices_for_set(paths: &[PathBuf], target_set_id: [u8; 16])
     exponents.len()
 }
 
+/// Count MD5-verified recovery slice packets belonging to `target_set_id` across `paths`.
+///
+/// Unlike [`count_recovery_slices_for_set`] (header-only fast scan intended for finalized complete
+/// volumes), this verifies every recovery packet MD5 so partial/sparse-holed `.vol` files cannot
+/// falsely report usable recovery blocks.
+pub fn count_verified_recovery_slices_for_set(paths: &[PathBuf], target_set_id: [u8; 16]) -> usize {
+    let mut tmp = Par2Set::new_empty(target_set_id);
+    load_recovery_slices_from_files(&mut tmp, paths).unwrap_or(0)
+}
+
 /// Parse PAR2 recovery packets for `set.set_id` from `paths` and merge any newly discovered
 /// recovery slices into `set` as file-backed descriptors, skipping already-loaded recovery exponents.
 /// Verifies packet MD5 checksums in parallel with bounded RAM when multiple new recovery packets

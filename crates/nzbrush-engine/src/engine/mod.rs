@@ -14,7 +14,8 @@ use crate::http_client::{explain_http_proxy_route, fetch_nzb_url};
 use crate::indexer::{search_indexers, test_indexer, IndexerSearchResponse};
 use crate::notify::{Notice, NotificationDeliveryRecord, Notifier};
 use crate::postproc::{
-    run_post_processing, sanitize_error_paths_for_config, Par2VolumeFetcher, PostProcResult,
+    run_post_processing, sanitize_error_paths_for_config, Par2RecoveryFetchReport,
+    Par2VolumeFetcher, PostProcResult,
 };
 use crate::rss::{
     evaluate_rss_rules, fetch_rss_feed_detailed, reevaluate_stored_feed_items, RssPollReport,
@@ -41,9 +42,9 @@ use nzbrush_core::nzb::{
     parse_nzb, strip_braced_password,
 };
 use nzbrush_core::par2::{
-    compute_par2_range_crc_fragments, count_recovery_slices_for_set, load_par2_metadata_files,
-    verify_par2_range_fast, Par2FileSpec, Par2SliceCrcFragment, StreamingPar2Snapshot,
-    StreamingPar2Verifier,
+    compute_par2_range_crc_fragments, count_recovery_slices_for_set,
+    count_verified_recovery_slices_for_set, load_par2_metadata_files, verify_par2_range_fast,
+    Par2FileSpec, Par2SliceCrcFragment, StreamingPar2Snapshot, StreamingPar2Verifier,
 };
 use nzbrush_core::schedule::{due_schedules_at, startup_effective_actions};
 use nzbrush_core::sorting::assert_within_allowed_roots;
