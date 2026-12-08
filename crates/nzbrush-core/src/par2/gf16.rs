@@ -509,19 +509,33 @@ pub(super) fn gf_mul_add_bytes_1out(
     src_hi: &[u8],
     tbl: &Gf16NibbleTable,
 ) {
-    let words = dst_lo.len();
+    let words = dst_lo
+        .len()
+        .min(dst_hi.len())
+        .min(src_lo.len())
+        .min(src_hi.len());
     #[cfg(target_arch = "x86_64")]
     let mut i = {
         let caps = crate::simd::caps();
+        let mut done = 0usize;
         if words >= 64 && caps.avx512() && caps.gfni() {
-            // SAFETY: AVX-512 + GFNI verified via the shared SIMD dispatch; slices have `words` bytes.
-            unsafe { x86_simd::gf_mul_add_bytes_1out_gfni512(dst_lo, dst_hi, src_lo, src_hi, tbl, words) }
-        } else if words >= 32 && caps.gfni() {
-            // SAFETY: AVX2 + GFNI verified via the shared SIMD dispatch; slices have `words` bytes.
-            unsafe { x86_simd::gf_mul_add_bytes_1out_gfni256(dst_lo, dst_hi, src_lo, src_hi, tbl, words) }
-        } else {
-            0
+            // SAFETY: AVX-512 + GFNI verified via the shared SIMD dispatch; all slices have >= `words` bytes.
+            done = unsafe { x86_simd::gf_mul_add_bytes_1out_gfni512(dst_lo, dst_hi, src_lo, src_hi, tbl, words) };
         }
+        if words - done >= 32 && caps.gfni() {
+            // SAFETY: AVX2 + GFNI verified via the shared SIMD dispatch; remaining slices have >= `words - done` bytes.
+            done += unsafe {
+                x86_simd::gf_mul_add_bytes_1out_gfni256(
+                    &mut dst_lo[done..],
+                    &mut dst_hi[done..],
+                    &src_lo[done..],
+                    &src_hi[done..],
+                    tbl,
+                    words - done,
+                )
+            };
+        }
+        done
     };
     #[cfg(not(target_arch = "x86_64"))]
     let mut i = 0usize;
@@ -548,14 +562,21 @@ pub(super) fn gf_mul_add_bytes_2out(
     src_hi: &[u8],
     tbls: [&Gf16NibbleTable; 2],
 ) {
-    let words = dsts[0].len();
     let [d0_lo, d0_hi, d1_lo, d1_hi] = dsts;
+    let words = d0_lo
+        .len()
+        .min(d0_hi.len())
+        .min(d1_lo.len())
+        .min(d1_hi.len())
+        .min(src_lo.len())
+        .min(src_hi.len());
     #[cfg(target_arch = "x86_64")]
     let mut i = {
         let caps = crate::simd::caps();
+        let mut done = 0usize;
         if words >= 64 && caps.avx512() && caps.gfni() {
-            // SAFETY: AVX-512 + GFNI verified via the shared SIMD dispatch; slices have `words` bytes.
-            unsafe {
+            // SAFETY: AVX-512 + GFNI verified via the shared SIMD dispatch; all slices have >= `words` bytes.
+            done = unsafe {
                 x86_simd::gf_mul_add_bytes_2out_gfni512(
                     [d0_lo, d0_hi, d1_lo, d1_hi],
                     src_lo,
@@ -563,21 +584,21 @@ pub(super) fn gf_mul_add_bytes_2out(
                     tbls,
                     words,
                 )
-            }
-        } else if words >= 32 && caps.gfni() {
-            // SAFETY: AVX2 + GFNI verified via the shared SIMD dispatch; slices have `words` bytes.
-            unsafe {
-                x86_simd::gf_mul_add_bytes_2out_gfni256(
-                    [d0_lo, d0_hi, d1_lo, d1_hi],
-                    src_lo,
-                    src_hi,
-                    tbls,
-                    words,
-                )
-            }
-        } else {
-            0
+            };
         }
+        if words - done >= 32 && caps.gfni() {
+            // SAFETY: AVX2 + GFNI verified via the shared SIMD dispatch; remaining slices have >= `words - done` bytes.
+            done += unsafe {
+                x86_simd::gf_mul_add_bytes_2out_gfni256(
+                    [&mut d0_lo[done..], &mut d0_hi[done..], &mut d1_lo[done..], &mut d1_hi[done..]],
+                    &src_lo[done..],
+                    &src_hi[done..],
+                    tbls,
+                    words - done,
+                )
+            };
+        }
+        done
     };
     #[cfg(not(target_arch = "x86_64"))]
     let mut i = 0usize;
@@ -608,14 +629,25 @@ pub(super) fn gf_mul_add_bytes_4out(
     src_hi: &[u8],
     tbls: [&Gf16NibbleTable; 4],
 ) {
-    let words = dsts[0].len();
     let [d0_lo, d0_hi, d1_lo, d1_hi, d2_lo, d2_hi, d3_lo, d3_hi] = dsts;
+    let words = d0_lo
+        .len()
+        .min(d0_hi.len())
+        .min(d1_lo.len())
+        .min(d1_hi.len())
+        .min(d2_lo.len())
+        .min(d2_hi.len())
+        .min(d3_lo.len())
+        .min(d3_hi.len())
+        .min(src_lo.len())
+        .min(src_hi.len());
     #[cfg(target_arch = "x86_64")]
     let mut i = {
         let caps = crate::simd::caps();
+        let mut done = 0usize;
         if words >= 64 && caps.avx512() && caps.gfni() {
-            // SAFETY: AVX-512 + GFNI verified via the shared SIMD dispatch; slices have `words` bytes.
-            unsafe {
+            // SAFETY: AVX-512 + GFNI verified via the shared SIMD dispatch; all slices have >= `words` bytes.
+            done = unsafe {
                 x86_simd::gf_mul_add_bytes_4out_gfni512(
                     [d0_lo, d0_hi, d1_lo, d1_hi, d2_lo, d2_hi, d3_lo, d3_hi],
                     src_lo,
@@ -623,29 +655,29 @@ pub(super) fn gf_mul_add_bytes_4out(
                     tbls,
                     words,
                 )
-            }
-        } else if words >= 32 && caps.gfni() {
-            // SAFETY: AVX2 + GFNI verified via the shared SIMD dispatch; slices have `words` bytes.
-            unsafe {
+            };
+        }
+        if words - done >= 32 && caps.gfni() {
+            // SAFETY: AVX2 + GFNI verified via the shared SIMD dispatch; remaining slices have >= `words - done` bytes.
+            done += unsafe {
                 let n = x86_simd::gf_mul_add_bytes_2out_gfni256(
-                    [d0_lo, d0_hi, d1_lo, d1_hi],
-                    src_lo,
-                    src_hi,
+                    [&mut d0_lo[done..], &mut d0_hi[done..], &mut d1_lo[done..], &mut d1_hi[done..]],
+                    &src_lo[done..],
+                    &src_hi[done..],
                     [tbls[0], tbls[1]],
-                    words,
+                    words - done,
                 );
                 x86_simd::gf_mul_add_bytes_2out_gfni256(
-                    [d2_lo, d2_hi, d3_lo, d3_hi],
-                    src_lo,
-                    src_hi,
+                    [&mut d2_lo[done..], &mut d2_hi[done..], &mut d3_lo[done..], &mut d3_hi[done..]],
+                    &src_lo[done..],
+                    &src_hi[done..],
                     [tbls[2], tbls[3]],
-                    words,
+                    words - done,
                 );
                 n
-            }
-        } else {
-            0
+            };
         }
+        done
     };
     #[cfg(not(target_arch = "x86_64"))]
     let mut i = 0usize;

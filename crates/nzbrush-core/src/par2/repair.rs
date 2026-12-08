@@ -908,16 +908,28 @@ pub fn repair_par2_set_cancellable(
                                                             [&tables[b], &tables[b + 1], &tables[b + 2], &tables[b + 3]],
                                                         );
                                                     } else {
-                                                        if coeffs[b] != 0 {
+                                                        if coeffs[b] != 0 && coeffs[b + 1] != 0 {
+                                                            gf_mul_add_bytes_2out(
+                                                                [d0_lo, d0_hi, d1_lo, d1_hi],
+                                                                s_lo,
+                                                                s_hi,
+                                                                [&tables[b], &tables[b + 1]],
+                                                            );
+                                                        } else if coeffs[b] != 0 {
                                                             gf_mul_add_bytes_1out(d0_lo, d0_hi, s_lo, s_hi, &tables[b]);
-                                                        }
-                                                        if coeffs[b + 1] != 0 {
+                                                        } else if coeffs[b + 1] != 0 {
                                                             gf_mul_add_bytes_1out(d1_lo, d1_hi, s_lo, s_hi, &tables[b + 1]);
                                                         }
-                                                        if coeffs[b + 2] != 0 {
+                                                        if coeffs[b + 2] != 0 && coeffs[b + 3] != 0 {
+                                                            gf_mul_add_bytes_2out(
+                                                                [d2_lo, d2_hi, d3_lo, d3_hi],
+                                                                s_lo,
+                                                                s_hi,
+                                                                [&tables[b + 2], &tables[b + 3]],
+                                                            );
+                                                        } else if coeffs[b + 2] != 0 {
                                                             gf_mul_add_bytes_1out(d2_lo, d2_hi, s_lo, s_hi, &tables[b + 2]);
-                                                        }
-                                                        if coeffs[b + 3] != 0 {
+                                                        } else if coeffs[b + 3] != 0 {
                                                             gf_mul_add_bytes_1out(d3_lo, d3_hi, s_lo, s_hi, &tables[b + 3]);
                                                         }
                                                     }
@@ -1150,16 +1162,28 @@ pub fn repair_par2_set_cancellable(
                                                     ],
                                                 );
                                             } else {
-                                                if inv_coeffs_ref[c][r] != 0 {
+                                                if inv_coeffs_ref[c][r] != 0 && inv_coeffs_ref[c + 1][r] != 0 {
+                                                    gf_mul_add_bytes_2out(
+                                                        [d0_lo, d0_hi, d1_lo, d1_hi],
+                                                        s_lo,
+                                                        s_hi,
+                                                        [&inv_tables_ref[c][r], &inv_tables_ref[c + 1][r]],
+                                                    );
+                                                } else if inv_coeffs_ref[c][r] != 0 {
                                                     gf_mul_add_bytes_1out(d0_lo, d0_hi, s_lo, s_hi, &inv_tables_ref[c][r]);
-                                                }
-                                                if inv_coeffs_ref[c + 1][r] != 0 {
+                                                } else if inv_coeffs_ref[c + 1][r] != 0 {
                                                     gf_mul_add_bytes_1out(d1_lo, d1_hi, s_lo, s_hi, &inv_tables_ref[c + 1][r]);
                                                 }
-                                                if inv_coeffs_ref[c + 2][r] != 0 {
+                                                if inv_coeffs_ref[c + 2][r] != 0 && inv_coeffs_ref[c + 3][r] != 0 {
+                                                    gf_mul_add_bytes_2out(
+                                                        [d2_lo, d2_hi, d3_lo, d3_hi],
+                                                        s_lo,
+                                                        s_hi,
+                                                        [&inv_tables_ref[c + 2][r], &inv_tables_ref[c + 3][r]],
+                                                    );
+                                                } else if inv_coeffs_ref[c + 2][r] != 0 {
                                                     gf_mul_add_bytes_1out(d2_lo, d2_hi, s_lo, s_hi, &inv_tables_ref[c + 2][r]);
-                                                }
-                                                if inv_coeffs_ref[c + 3][r] != 0 {
+                                                } else if inv_coeffs_ref[c + 3][r] != 0 {
                                                     gf_mul_add_bytes_1out(d3_lo, d3_hi, s_lo, s_hi, &inv_tables_ref[c + 3][r]);
                                                 }
                                             }

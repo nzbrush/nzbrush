@@ -227,3 +227,38 @@ fn test_x86_gfni_direct_byte_plane_1_2_4out_match_reference() {
         }
     }
 }
+
+#[test]
+fn test_x86_gfni_byte_plane_mismatched_slice_lengths_use_minimum() {
+    let tbls = [0x9E37u16, 0x1234, 0xABCD, 0xFFFF].map(build_nibble_table);
+    let src_lo = vec![0x5Au8; 96];
+    let src_hi = vec![0xC3u8; 40]; // shorter than dsts (min_len = 40)
+    let sentinel = 0xEEu8;
+
+    let mut d0_lo = vec![sentinel; 96];
+    let mut d0_hi = vec![sentinel; 80];
+    gf_mul_add_bytes_1out(&mut d0_lo, &mut d0_hi, &src_lo, &src_hi, &tbls[0]);
+    assert!(d0_lo[40..].iter().all(|&b| b == sentinel));
+    assert!(d0_hi[40..].iter().all(|&b| b == sentinel));
+
+    let mut lo2 = [vec![sentinel; 96], vec![sentinel; 35]]; // min_len = 35
+    let mut hi2 = [vec![sentinel; 96], vec![sentinel; 96]];
+    let [l0, l1] = &mut lo2;
+    let [h0, h1] = &mut hi2;
+    gf_mul_add_bytes_2out([l0, h0, l1, h1], &src_lo, &src_hi, [&tbls[0], &tbls[1]]);
+    assert!(lo2[0][35..].iter().all(|&b| b == sentinel));
+    assert!(hi2[1][35..].iter().all(|&b| b == sentinel));
+
+    let mut lo4: [Vec<u8>; 4] = std::array::from_fn(|k| vec![sentinel; if k == 3 { 33 } else { 96 }]);
+    let mut hi4: [Vec<u8>; 4] = std::array::from_fn(|_| vec![sentinel; 96]);
+    let [l0, l1, l2, l3] = &mut lo4;
+    let [h0, h1, h2, h3] = &mut hi4;
+    gf_mul_add_bytes_4out(
+        [l0, h0, l1, h1, l2, h2, l3, h3],
+        &src_lo,
+        &src_hi,
+        [&tbls[0], &tbls[1], &tbls[2], &tbls[3]],
+    );
+    assert!(lo4[0][33..].iter().all(|&b| b == sentinel));
+    assert!(hi4[3][33..].iter().all(|&b| b == sentinel));
+}
