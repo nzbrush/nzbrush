@@ -1841,3 +1841,101 @@ async fn test_post_api_flexible_content_types() {
 
     handle.abort();
 }
+
+#[tokio::test]
+async fn test_quick_check_ext_ignore_config_api_and_special_reset() {
+    use serde_json::json;
+
+    let (_tmp, engine, base, handle) = setup_test_api(false).await;
+    let client = reqwest::Client::new();
+
+    // 1. Default get_config exposes SABnzbd RC3 default ["nfo", "sfv", "srr"].
+    let cfg_body: Value = client
+        .get(format!("{base}?mode=get_config&apikey=test-api-key"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        cfg_body["config"]["misc"]["quick_check_ext_ignore"],
+        json!(["nfo", "sfv", "srr"])
+    );
+
+    // 2. set_config normalizes leading dots/casing and persists to live Config.
+    let set_body: Value = client
+        .post(format!(
+            "{base}?mode=set_config&section=misc&keyword=quick_check_ext_ignore&value=.NFO,%20sfv,%20.TXT&apikey=test-api-key"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(set_body["status"], true);
+    assert_eq!(
+        set_body["config"]["misc"]["quick_check_ext_ignore"],
+        json!(["nfo", "sfv", "txt"])
+    );
+    assert_eq!(
+        engine.config_snapshot().quick_check_ext_ignore,
+        vec!["nfo", "sfv", "txt"]
+    );
+
+    // 3. Clearing to empty CSV disables quick_check_ext_ignore.
+    let clear_body: Value = client
+        .post(format!(
+            "{base}?mode=set_config&section=misc&keyword=quick_check_ext_ignore&value=&apikey=test-api-key"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(clear_body["status"], true);
+    assert_eq!(
+        clear_body["config"]["misc"]["quick_check_ext_ignore"],
+        json!([])
+    );
+    assert!(engine.config_snapshot().quick_check_ext_ignore.is_empty());
+
+    // 4. special_meta lists quick_check_ext_ignore and reset_special restores defaults.
+    let sp_body: Value = client
+        .get(format!("{base}?mode=special_meta&apikey=test-api-key"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let item = sp_body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["key"] == "quick_check_ext_ignore")
+        .expect("quick_check_ext_ignore must be present in special_meta");
+    assert_eq!(item["default"], "nfo,sfv,srr");
+    assert_eq!(item["current"], "");
+    assert_eq!(item["is_default"], false);
+
+    let reset_body: Value = client
+        .post(format!(
+            "{base}?mode=reset_special&key=quick_check_ext_ignore&apikey=test-api-key"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reset_body["status"], true);
+    assert_eq!(
+        engine.config_snapshot().quick_check_ext_ignore,
+        vec!["nfo", "sfv", "srr"]
+    );
+
+    handle.abort();
+}

@@ -222,6 +222,10 @@ fn build_misc_config_map(cfg: &Config) -> Map<String, Value> {
     m.insert("par2_threads".into(), json!(cfg.par2_threads));
     m.insert("par2_memory_mb".into(), json!(cfg.par2_memory_mb));
     m.insert(
+        "quick_check_ext_ignore".into(),
+        json!(cfg.quick_check_ext_ignore),
+    );
+    m.insert(
         "only_process_verified".into(),
         json!(cfg.only_process_verified),
     );
@@ -1258,6 +1262,18 @@ pub(super) fn handle_set_config(
                     json!({ "status": true, "config": { "misc": { "par2_memory_mb": v.max(16) } } }),
                 );
             }
+        }
+        "quick_check_ext_ignore" => {
+            let list: Vec<String> = value
+                .split(',')
+                .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect();
+            engine.update_config(|c| c.quick_check_ext_ignore = list.clone());
+            return (
+                StatusCode::OK,
+                json!({ "status": true, "config": { "misc": { "quick_check_ext_ignore": list } } }),
+            );
         }
         "only_process_verified" => {
             let b = parse_bool_param(Some(&value.to_string()), false);

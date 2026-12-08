@@ -963,6 +963,7 @@
             </label>
             <label class="field"><span>Unwanted Extensions (CSV)</span><input id="sw-unwext" type="text" value="${esc((m.unwanted_extensions || []).join(", "))}" placeholder="exe, scr, vbs" /></label>
             <label class="field"><span>Cleanup List Extensions (CSV)</span><input id="sw-cleanup" type="text" value="${esc((m.cleanup_list || []).join(", "))}" placeholder="nfo, sfv, srr" /></label>
+            <label class="field"><span>PAR2 Quick Check Ignore Extensions (CSV)</span><input id="sw-qcignore" type="text" value="${esc((m.quick_check_ext_ignore || []).join(", "))}" placeholder="nfo, sfv, srr" /></label>
             <div class="grid-3">
               <label class="field"><span>Exact Dupes</span><select id="sw-nodup">${dupOptions(m.no_dupes)}</select></label>
               <label class="field"><span>Series Dupes</span><select id="sw-noserdup">${dupOptions(m.no_series_dupes)}</select></label>
@@ -1036,6 +1037,7 @@
         ["unwanted_extensions_mode", document.getElementById("sw-unwmode").value],
         ["unwanted_extensions", document.getElementById("sw-unwext").value],
         ["cleanup_list", document.getElementById("sw-cleanup").value],
+        ["quick_check_ext_ignore", document.getElementById("sw-qcignore").value],
         ["no_dupes", document.getElementById("sw-nodup").value],
         ["no_series_dupes", document.getElementById("sw-noserdup").value],
         ["no_smart_dupes", document.getElementById("sw-nosmartdup").value],
