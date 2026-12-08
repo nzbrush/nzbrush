@@ -355,7 +355,14 @@ fn test_rar5_output_callback_failure_is_sticky_until_next_file() {
     assert!(dec.finish().is_err());
     assert!(dec.decode_available().is_err());
 
-    // Starting a new non-solid file resets the sticky error and decodes cleanly.
+    // Continuing a solid chain after an output failure would inherit an incomplete dictionary,
+    // so `solid = true` must keep the sticky error until a non-solid file resets the dictionary.
+    dec.start_next_file(Some(payload.len()), true, false, super::RAR5_DICT_UNKNOWN);
+    dec.feed(&compressed);
+    assert!(dec.decode_available().is_err());
+    assert!(dec.finish().is_err());
+
+    // Starting a new non-solid file resets the dictionary and sticky error and decodes cleanly.
     dec.start_next_file(Some(payload.len()), false, false, super::RAR5_DICT_UNKNOWN);
     dec.feed(&compressed);
     let recovered = dec.finish().unwrap();

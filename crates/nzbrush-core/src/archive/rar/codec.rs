@@ -333,8 +333,8 @@ impl Rar5StreamDecoder {
         self.dict_retain = if solid { self.dict_retain.max(retain) } else { retain };
         self.filters.clear();
         self.finished = false;
-        self.output_failed = false;
         if !solid {
+            self.output_failed = false;
             self.window.clear();
             if let Some(sz) = unpacked_size {
                 let want = sz.min(self.dict_retain.saturating_mul(2)).min(8 * 1024 * 1024);
