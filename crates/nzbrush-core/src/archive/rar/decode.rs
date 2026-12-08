@@ -190,7 +190,22 @@ fn stream_decode_rar5<R: Read, W: Write>(
             break;
         }
         state.rar5.feed(&buf[..n]);
-        let chunk = state.rar5.decode_available_cancellable(cancel).map_err(|e| {
+        let mut write_err: Option<std::io::Error> = None;
+        let res = state.rar5.decode_available_with(cancel, |chunk| {
+            if let Err(e) = out.write_all(chunk) {
+                write_err = Some(e);
+                return Err(NzbError::Archive("RAR5 output write failed".into()));
+            }
+            Ok(())
+        });
+        if let Some(e) = write_err {
+            return Err(if is_cancelled(cancel) {
+                RarDecodeFailure::Cancelled
+            } else {
+                RarDecodeFailure::Corrupt(format!("Output write error: {e}"))
+            });
+        }
+        res.map_err(|e| {
             if matches!(e, NzbError::Cancelled) || is_cancelled(cancel) {
                 RarDecodeFailure::Cancelled
             } else if treat_err_as_wrong_pw {
@@ -199,17 +214,23 @@ fn stream_decode_rar5<R: Read, W: Write>(
                 RarDecodeFailure::Corrupt(e.to_string())
             }
         })?;
-        if !chunk.is_empty() {
-            out.write_all(&chunk).map_err(|e| {
-                if is_cancelled(cancel) {
-                    RarDecodeFailure::Cancelled
-                } else {
-                    RarDecodeFailure::Corrupt(format!("Output write error: {e}"))
-                }
-            })?;
-        }
     }
-    let tail = state.rar5.finish_cancellable(cancel).map_err(|e| {
+    let mut write_err: Option<std::io::Error> = None;
+    let res = state.rar5.finish_with(cancel, |chunk| {
+        if let Err(e) = out.write_all(chunk) {
+            write_err = Some(e);
+            return Err(NzbError::Archive("RAR5 output write failed".into()));
+        }
+        Ok(())
+    });
+    if let Some(e) = write_err {
+        return Err(if is_cancelled(cancel) {
+            RarDecodeFailure::Cancelled
+        } else {
+            RarDecodeFailure::Corrupt(format!("Output write error: {e}"))
+        });
+    }
+    res.map_err(|e| {
         if matches!(e, NzbError::Cancelled) || is_cancelled(cancel) {
             RarDecodeFailure::Cancelled
         } else if treat_err_as_wrong_pw {
@@ -218,15 +239,6 @@ fn stream_decode_rar5<R: Read, W: Write>(
             RarDecodeFailure::Corrupt(e.to_string())
         }
     })?;
-    if !tail.is_empty() {
-        out.write_all(&tail).map_err(|e| {
-            if is_cancelled(cancel) {
-                RarDecodeFailure::Cancelled
-            } else {
-                RarDecodeFailure::Corrupt(format!("Output write error: {e}"))
-            }
-        })?;
-    }
     Ok(())
 }
 

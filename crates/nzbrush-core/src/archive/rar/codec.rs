@@ -127,7 +127,18 @@ pub(super) fn undo_delta(bytes: &mut [u8]) {
     }
 }
 
+#[cfg(test)]
 pub(super) fn apply_rar5_filter(buf: &mut [u8], f: &Rar5Filter, file_offset: usize) {
+    let mut delta_scratch = Vec::new();
+    apply_rar5_filter_with_scratch(buf, f, file_offset, &mut delta_scratch);
+}
+
+fn apply_rar5_filter_with_scratch(
+    buf: &mut [u8],
+    f: &Rar5Filter,
+    file_offset: usize,
+    delta_scratch: &mut Vec<u8>,
+) {
     let data_size = buf.len();
     match f.filter_type {
         // FILTER_DELTA (0)
@@ -137,7 +148,9 @@ pub(super) fn apply_rar5_filter(buf: &mut [u8], f: &Rar5Filter, file_offset: usi
                 undo_delta(buf);
                 return;
             }
-            let mut dst = vec![0u8; data_size];
+            delta_scratch.clear();
+            delta_scratch.resize(data_size, 0);
+            let dst = &mut delta_scratch[..data_size];
             let mut rest = &mut *buf;
             for channel in 0..channels.min(data_size) {
                 let len = (data_size - channel).div_ceil(channels);
@@ -148,7 +161,7 @@ pub(super) fn apply_rar5_filter(buf: &mut [u8], f: &Rar5Filter, file_offset: usi
                 }
                 rest = next;
             }
-            buf.copy_from_slice(&dst);
+            buf.copy_from_slice(dst);
         }
         // FILTER_E8 (1) and FILTER_E8E9 (2)
         1 | 2 => {
@@ -265,6 +278,8 @@ pub struct Rar5StreamDecoder {
     old_dist: [usize; 4],
     last_length: usize,
     filters: Vec<Rar5Filter>,
+    filter_scratch: Vec<u8>,
+    delta_scratch: Vec<u8>,
     finished: bool,
 }
 
@@ -289,6 +304,8 @@ impl Rar5StreamDecoder {
             old_dist: [1usize; 4],
             last_length: 0,
             filters: Vec::new(),
+            filter_scratch: Vec::new(),
+            delta_scratch: Vec::new(),
             finished: false,
         }
     }
@@ -346,6 +363,67 @@ impl Rar5StreamDecoder {
 
     /// Decode all complete RAR5 blocks currently buffered with cooperative cancellation.
     pub fn decode_available_cancellable(&mut self, cancel: Option<&AtomicBool>) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        self.decode_available_with(cancel, |chunk| {
+            out.extend_from_slice(chunk);
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
+    /// Decode all complete RAR5 blocks currently buffered and emit ready plaintext directly to
+    /// `on_chunk` without copying out of the sliding window when no filter overlaps the slice.
+    pub fn decode_available_with<F>(
+        &mut self,
+        cancel: Option<&AtomicBool>,
+        mut on_chunk: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&[u8]) -> Result<()>,
+    {
+        self.decode_blocks_cancellable(cancel)?;
+        let produced_in_file =
+            self.window_discarded + self.window.len().saturating_sub(self.file_start);
+        let mut safe_limit = produced_in_file;
+        for f in &self.filters {
+            let f_end = f.block_start.saturating_add(f.block_length);
+            if f_end > produced_in_file {
+                safe_limit = safe_limit.min(f.block_start);
+            }
+        }
+        self.emit_range_with(safe_limit, false, &mut on_chunk)?;
+        self.trim_window_if_safe();
+        Ok(())
+    }
+
+    fn decode_blocks_cancellable(&mut self, cancel: Option<&AtomicBool>) -> Result<()> {
+        let mut in_buf = std::mem::take(&mut self.in_buf);
+        let start = self.in_byte_pos;
+        let res = self.decode_blocks_from_slice(&in_buf[start..], cancel);
+        match res {
+            Ok(consumed) => {
+                let new_pos = start + consumed;
+                if new_pos >= in_buf.len() {
+                    in_buf.clear();
+                } else if new_pos > 0 {
+                    in_buf.drain(..new_pos);
+                }
+                self.in_buf = in_buf;
+                self.in_byte_pos = 0;
+                Ok(())
+            }
+            Err(e) => {
+                self.in_buf = in_buf;
+                Err(e)
+            }
+        }
+    }
+
+    fn decode_blocks_from_slice(
+        &mut self,
+        input: &[u8],
+        cancel: Option<&AtomicBool>,
+    ) -> Result<usize> {
         const NC: usize = 306;
         const LDC: usize = 16;
         const RC: usize = 44;
@@ -355,16 +433,17 @@ impl Rar5StreamDecoder {
             .expected_unpacked
             .map(|sz| self.file_start + sz.saturating_sub(self.window_discarded))
             .unwrap_or(usize::MAX);
+        let mut pos = 0usize;
 
         while !self.finished && self.window.len() < target_win_len {
             if is_cancelled(cancel) {
                 return Err(NzbError::Cancelled);
             }
-            let avail = self.in_buf.len().saturating_sub(self.in_byte_pos);
+            let avail = input.len().saturating_sub(pos);
             if avail < 2 {
                 break;
             }
-            let block_flags = self.in_buf[self.in_byte_pos];
+            let block_flags = input[pos];
             let block_bit_size = ((block_flags & 7) + 1) as usize;
             let byte_count = (((block_flags >> 3) & 3) + 1) as usize;
             if byte_count == 4 {
@@ -376,12 +455,12 @@ impl Rar5StreamDecoder {
             }
             let is_last = (block_flags & 0x40) != 0;
             let table_present = (block_flags & 0x80) != 0;
-            let block_csum = self.in_buf[self.in_byte_pos + 1];
+            let block_csum = input[pos + 1];
 
             let mut block_size = 0usize;
             let mut calc_csum = 0x5Au8 ^ block_flags;
             for i in 0..byte_count {
-                let b = self.in_buf[self.in_byte_pos + 2 + i];
+                let b = input[pos + 2 + i];
                 calc_csum ^= b;
                 block_size |= (b as usize) << (i * 8);
             }
@@ -395,9 +474,9 @@ impl Rar5StreamDecoder {
                 break;
             }
 
-            let body_start = self.in_byte_pos + hdr_len;
+            let body_start = pos + hdr_len;
             let body_end = body_start + block_size;
-            let mut br = BitReader::new(&self.in_buf[body_start..body_end]);
+            let mut br = BitReader::new(&input[body_start..body_end]);
             let block_end_bit = if block_size == 0 {
                 0
             } else {
@@ -471,152 +550,229 @@ impl Rar5StreamDecoder {
                 self.rep_len_tbl = HuffTable::from_lengths(&table[NC + dc + LDC..total_syms])?;
             }
 
-            let mut sym_iters = 0u32;
             while br.bit_pos < block_end_bit && self.window.len() < target_win_len {
-                if (sym_iters & 0xFFFF) == 0 && is_cancelled(cancel) {
+                if is_cancelled(cancel) {
                     return Err(NzbError::Cancelled);
                 }
-                sym_iters = sym_iters.wrapping_add(1);
-                let sym = self.main_tbl.decode(&mut br)? as usize;
-                if sym < 256 {
-                    self.window.push(sym as u8);
-                } else if sym == 256 {
-                    // RAR5 executable / structured filter descriptor
-                    let rel_start = read_rar5_filter_vint(&mut br)?;
-                    let block_length = read_rar5_filter_vint(&mut br)?;
-                    let filter_type = br.read_bits(3)? as u8;
-                    let channels = if filter_type == 0 {
-                        (br.read_bits(5)? as usize) + 1
-                    } else {
-                        1
-                    };
-                    let cur_file_pos =
-                        self.window_discarded + self.window.len().saturating_sub(self.file_start);
-                    self.filters.push(Rar5Filter {
-                        block_start: cur_file_pos + rel_start,
-                        block_length,
-                        filter_type,
-                        channels,
-                    });
-                } else if sym == 257 {
-                    if self.last_length > 0 {
-                        copy_lz_match(
-                            &mut self.window,
-                            self.old_dist[0],
-                            self.last_length,
-                            target_win_len,
+                let mut batch_rem = 65536u32;
+                while batch_rem > 0 && br.bit_pos < block_end_bit && self.window.len() < target_win_len {
+                    batch_rem -= 1;
+                    let mut sym = self.main_tbl.decode(&mut br)? as usize;
+                    if sym < 256 {
+                        let cur_len = self.window.len();
+                        if self.window.capacity() - cur_len < 256 {
+                            let want = (target_win_len - cur_len).min(64 * 1024);
+                            self.window.reserve(want);
+                        }
+                        let max_run = (target_win_len - cur_len)
+                            .min(self.window.capacity() - cur_len)
+                            .min(batch_rem as usize + 1);
+                        let spare = self.window.spare_capacity_mut();
+                        spare[0].write(sym as u8);
+                        let (fast_n, mut next_sym) = self.main_tbl.decode_fast_literals(
+                            &mut br,
+                            &mut spare[1..max_run],
+                            block_end_bit,
                         )?;
-                    }
-                } else if (258..262).contains(&sym) {
-                    let idx = sym - 258;
-                    let dist = self.old_dist[idx];
-                    for j in (1..=idx).rev() {
-                        self.old_dist[j] = self.old_dist[j - 1];
-                    }
-                    self.old_dist[0] = dist;
-                    let len_slot = self.rep_len_tbl.decode(&mut br)? as usize;
-                    let length = slot_to_length(len_slot, &mut br)?;
-                    self.last_length = length;
-                    copy_lz_match(&mut self.window, dist, length, target_win_len)?;
-                } else {
-                    let len_slot = sym - 262;
-                    let mut length = slot_to_length(len_slot, &mut br)?;
-                    let dist_slot = self.dist_tbl.decode(&mut br)? as usize;
-                    let dist = if dist_slot < 4 {
-                        dist_slot + 1
-                    } else {
-                        let extra_bits = (dist_slot / 2) - 1;
-                        let base = (2 + (dist_slot & 1)) << extra_bits;
-                        let extra = if extra_bits >= 4 {
-                            let hi = if extra_bits > 4 {
-                                (br.read_bits(extra_bits - 4)? as usize) << 4
-                            } else {
-                                0
-                            };
-                            let lo = self.low_dist_tbl.decode(&mut br)? as usize;
-                            hi + lo
-                        } else {
-                            br.read_bits(extra_bits)? as usize
-                        };
-                        base + extra + 1
-                    };
-                    if dist > 0x100 {
-                        length += 1;
-                        if dist > 0x2000 {
-                            length += 1;
-                            if dist > 0x40000 {
-                                length += 1;
+                        let mut n = 1 + fast_n;
+                        if next_sym.is_none() {
+                            while n < max_run && br.bit_pos < block_end_bit {
+                                let s = self.main_tbl.decode(&mut br)? as usize;
+                                if s < 256 {
+                                    spare[n].write(s as u8);
+                                    n += 1;
+                                } else {
+                                    next_sym = Some(s);
+                                    break;
+                                }
                             }
                         }
+                        // SAFETY: `spare[0..n]` was initialized and `n <= max_run <= capacity - cur_len`.
+                        unsafe {
+                            self.window.set_len(cur_len + n);
+                        }
+                        batch_rem = batch_rem.saturating_sub((n - 1) as u32);
+                        if let Some(s) = next_sym {
+                            sym = s;
+                        } else {
+                            continue;
+                        }
                     }
-                    self.old_dist[3] = self.old_dist[2];
-                    self.old_dist[2] = self.old_dist[1];
-                    self.old_dist[1] = self.old_dist[0];
-                    self.old_dist[0] = dist;
-                    self.last_length = length;
-                    copy_lz_match(&mut self.window, dist, length, target_win_len)?;
+                    if sym == 256 {
+                        // RAR5 executable / structured filter descriptor
+                        let rel_start = read_rar5_filter_vint(&mut br)?;
+                        let block_length = read_rar5_filter_vint(&mut br)?;
+                        let filter_type = br.read_bits(3)? as u8;
+                        let channels = if filter_type == 0 {
+                            (br.read_bits(5)? as usize) + 1
+                        } else {
+                            1
+                        };
+                        let cur_file_pos =
+                            self.window_discarded + self.window.len().saturating_sub(self.file_start);
+                        self.filters.push(Rar5Filter {
+                            block_start: cur_file_pos + rel_start,
+                            block_length,
+                            filter_type,
+                            channels,
+                        });
+                    } else if sym == 257 {
+                        if self.last_length > 0 {
+                            copy_lz_match(
+                                &mut self.window,
+                                self.old_dist[0],
+                                self.last_length,
+                                target_win_len,
+                            )?;
+                        }
+                    } else if (258..262).contains(&sym) {
+                        let idx = sym - 258;
+                        let dist = self.old_dist[idx];
+                        for j in (1..=idx).rev() {
+                            self.old_dist[j] = self.old_dist[j - 1];
+                        }
+                        self.old_dist[0] = dist;
+                        let len_slot = self.rep_len_tbl.decode(&mut br)? as usize;
+                        let length = slot_to_length(len_slot, &mut br)?;
+                        self.last_length = length;
+                        copy_lz_match(&mut self.window, dist, length, target_win_len)?;
+                    } else {
+                        let len_slot = sym - 262;
+                        let mut length = slot_to_length(len_slot, &mut br)?;
+                        let dist_slot = self.dist_tbl.decode(&mut br)? as usize;
+                        let dist = if dist_slot < 4 {
+                            dist_slot + 1
+                        } else {
+                            let extra_bits = (dist_slot / 2) - 1;
+                            let base = (2 + (dist_slot & 1)) << extra_bits;
+                            let extra = if extra_bits >= 4 {
+                                let hi = if extra_bits > 4 {
+                                    (br.read_bits(extra_bits - 4)? as usize) << 4
+                                } else {
+                                    0
+                                };
+                                let lo = self.low_dist_tbl.decode(&mut br)? as usize;
+                                hi + lo
+                            } else {
+                                br.read_bits(extra_bits)? as usize
+                            };
+                            base + extra + 1
+                        };
+                        if dist > 0x100 {
+                            length += 1;
+                            if dist > 0x2000 {
+                                length += 1;
+                                if dist > 0x40000 {
+                                    length += 1;
+                                }
+                            }
+                        }
+                        self.old_dist[3] = self.old_dist[2];
+                        self.old_dist[2] = self.old_dist[1];
+                        self.old_dist[1] = self.old_dist[0];
+                        self.old_dist[0] = dist;
+                        self.last_length = length;
+                        copy_lz_match(&mut self.window, dist, length, target_win_len)?;
+                    }
                 }
             }
 
-            self.in_byte_pos = body_end;
+            pos = body_end;
             if is_last {
                 self.finished = true;
                 break;
             }
         }
+        Ok(pos)
+    }
 
-        // Compact already-consumed input buffer
-        if self.in_byte_pos > 0 {
-            if self.in_byte_pos >= self.in_buf.len() {
-                self.in_buf.clear();
-            } else {
-                self.in_buf.drain(..self.in_byte_pos);
-            }
-            self.in_byte_pos = 0;
-        }
-
-        // Emit safe decoded bytes and apply ready filters to the OUTPUT buffer only — NEVER
-        // mutate `self.window` in-place, because RAR5 LZ77 back-references always read the
-        // pre-filter dictionary bytes.
-        let produced_in_file =
-            self.window_discarded + self.window.len().saturating_sub(self.file_start);
-        let mut safe_limit = produced_in_file;
-        for f in &self.filters {
-            let f_end = f.block_start.saturating_add(f.block_length);
-            if f_end > produced_in_file {
-                safe_limit = safe_limit.min(f.block_start);
-            }
-        }
-
+    fn emit_range_with(
+        &mut self,
+        safe_limit: usize,
+        clip_remaining_filters: bool,
+        on_chunk: &mut impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
         let emit_base = self.emitted_in_file;
-        let mut out = if safe_limit > emit_base {
-            let rel_start = self.file_start + emit_base.saturating_sub(self.window_discarded);
-            let rel_end = self.file_start + safe_limit.saturating_sub(self.window_discarded);
-            self.window[rel_start..rel_end].to_vec()
-        } else {
-            Vec::new()
-        };
-
-        let mut idx = 0;
-        while idx < self.filters.len() {
-            let f_end = self.filters[idx]
-                .block_start
-                .saturating_add(self.filters[idx].block_length);
-            if f_end <= safe_limit {
-                let f = self.filters.remove(idx);
-                if f.block_start >= emit_base && f_end > f.block_start {
-                    let o_start = f.block_start - emit_base;
-                    let o_end = f_end - emit_base;
-                    apply_rar5_filter(&mut out[o_start..o_end], &f, f.block_start);
+        let has_bytes = safe_limit > emit_base;
+        let has_applicable_filter = has_bytes
+            && self.filters.iter().any(|f| {
+                if clip_remaining_filters {
+                    f.block_start >= emit_base && f.block_start < safe_limit
+                } else {
+                    let f_end = f.block_start.saturating_add(f.block_length);
+                    f_end <= safe_limit && f.block_start >= emit_base && f_end > f.block_start
                 }
+            });
+
+        if !has_applicable_filter {
+            if clip_remaining_filters {
+                self.filters.clear();
             } else {
-                idx += 1;
+                self.filters
+                    .retain(|f| f.block_start.saturating_add(f.block_length) > safe_limit);
+            }
+            if has_bytes {
+                let rel_start = self.file_start + emit_base.saturating_sub(self.window_discarded);
+                let rel_end = self.file_start + safe_limit.saturating_sub(self.window_discarded);
+                self.emitted_in_file = safe_limit;
+                on_chunk(&self.window[rel_start..rel_end])?;
+            }
+            return Ok(());
+        }
+
+        // Apply ready filters to the reusable scratch copy — NEVER mutate `self.window`
+        // in-place, because RAR5 LZ77 back-references always read pre-filter dictionary bytes.
+        let rel_start = self.file_start + emit_base.saturating_sub(self.window_discarded);
+        let rel_end = self.file_start + safe_limit.saturating_sub(self.window_discarded);
+        self.filter_scratch.clear();
+        self.filter_scratch
+            .extend_from_slice(&self.window[rel_start..rel_end]);
+
+        if clip_remaining_filters {
+            for f in self.filters.drain(..) {
+                if f.block_start >= emit_base && f.block_start < safe_limit {
+                    let o_start = f.block_start - emit_base;
+                    let o_end = f
+                        .block_start
+                        .saturating_add(f.block_length)
+                        .min(safe_limit)
+                        - emit_base;
+                    apply_rar5_filter_with_scratch(
+                        &mut self.filter_scratch[o_start..o_end],
+                        &f,
+                        f.block_start,
+                        &mut self.delta_scratch,
+                    );
+                }
+            }
+        } else {
+            let mut idx = 0;
+            while idx < self.filters.len() {
+                let f_end = self.filters[idx]
+                    .block_start
+                    .saturating_add(self.filters[idx].block_length);
+                if f_end <= safe_limit {
+                    let f = self.filters.remove(idx);
+                    if f.block_start >= emit_base && f_end > f.block_start {
+                        let o_start = f.block_start - emit_base;
+                        let o_end = f_end - emit_base;
+                        apply_rar5_filter_with_scratch(
+                            &mut self.filter_scratch[o_start..o_end],
+                            &f,
+                            f.block_start,
+                            &mut self.delta_scratch,
+                        );
+                    }
+                } else {
+                    idx += 1;
+                }
             }
         }
-        if safe_limit > self.emitted_in_file {
-            self.emitted_in_file = safe_limit;
-        }
+        self.emitted_in_file = safe_limit;
+        on_chunk(&self.filter_scratch)
+    }
 
+    fn trim_window_if_safe(&mut self) {
         // Bound peak memory for large streaming RAR5 files (including solid entries) by trimming
         // already-emitted bytes older than the declared dictionary (at least 4 MiB) when no filters
         // are pending. LZ matches may reach back a full dictionary, so nothing newer than that may
@@ -637,8 +793,6 @@ impl Rar5StreamDecoder {
                 }
             }
         }
-
-        Ok(out)
     }
 
     /// Finalize stream after final volume has been fed; returns remaining plaintext bytes.
@@ -648,31 +802,27 @@ impl Rar5StreamDecoder {
 
     /// Finalize stream with cooperative cancellation.
     pub fn finish_cancellable(&mut self, cancel: Option<&AtomicBool>) -> Result<Vec<u8>> {
-        let mut tail = self.decode_available_cancellable(cancel)?;
+        let mut tail = Vec::new();
+        self.finish_with(cancel, |chunk| {
+            tail.extend_from_slice(chunk);
+            Ok(())
+        })?;
+        Ok(tail)
+    }
+
+    /// Finalize stream with cooperative cancellation and emit remaining plaintext directly to `on_chunk`.
+    pub fn finish_with<F>(&mut self, cancel: Option<&AtomicBool>, mut on_chunk: F) -> Result<()>
+    where
+        F: FnMut(&[u8]) -> Result<()>,
+    {
+        self.decode_available_with(cancel, &mut on_chunk)?;
         if is_cancelled(cancel) {
             return Err(NzbError::Cancelled);
         }
         let produced_in_file =
             self.window_discarded + self.window.len().saturating_sub(self.file_start);
         if produced_in_file > self.emitted_in_file {
-            let emit_base = self.emitted_in_file;
-            let rel_start = self.file_start + emit_base.saturating_sub(self.window_discarded);
-            let rel_end = self.file_start + produced_in_file.saturating_sub(self.window_discarded);
-            let mut rem = self.window[rel_start..rel_end].to_vec();
-            // Apply any remaining filters clipped to EOF onto the emitted copy (never `self.window`)
-            for f in self.filters.drain(..) {
-                if f.block_start >= emit_base && f.block_start < produced_in_file {
-                    let o_start = f.block_start - emit_base;
-                    let o_end = f
-                        .block_start
-                        .saturating_add(f.block_length)
-                        .min(produced_in_file)
-                        - emit_base;
-                    apply_rar5_filter(&mut rem[o_start..o_end], &f, f.block_start);
-                }
-            }
-            tail.extend_from_slice(&rem);
-            self.emitted_in_file = produced_in_file;
+            self.emit_range_with(produced_in_file, true, &mut on_chunk)?;
         } else {
             self.filters.clear();
         }
@@ -683,15 +833,42 @@ impl Rar5StreamDecoder {
                 )));
             }
         }
-        Ok(tail)
+        Ok(())
+    }
+
+    fn decode_slice_into_vec(mut self, compressed: &[u8], unpacked_size: usize) -> Result<Vec<u8>> {
+        self.decode_blocks_from_slice(compressed, None)?;
+        let produced_in_file = self.window.len();
+        if produced_in_file != unpacked_size {
+            return Err(NzbError::Archive(format!(
+                "RAR5 decompressed length mismatch: expected {unpacked_size}, got {produced_in_file}"
+            )));
+        }
+        // Decoder is consumed so applying filters directly to `self.window` is safe and avoids copying.
+        for f in self.filters.drain(..) {
+            if f.block_start < produced_in_file {
+                let o_end = f
+                    .block_start
+                    .saturating_add(f.block_length)
+                    .min(produced_in_file);
+                if o_end > f.block_start {
+                    apply_rar5_filter_with_scratch(
+                        &mut self.window[f.block_start..o_end],
+                        &f,
+                        f.block_start,
+                        &mut self.delta_scratch,
+                    );
+                }
+            }
+        }
+        Ok(self.window)
     }
 }
 
 /// Decode a RAR5 compressed stream (methods 1..=5) per the RAR 5.0 block LZ77+Huffman+Filter format.
 pub fn decompress_rar5_stream(compressed: &[u8], unpacked_size: usize) -> Result<Vec<u8>> {
-    let mut dec = Rar5StreamDecoder::new(Some(unpacked_size), false, RAR5_DICT_UNKNOWN);
-    dec.feed(compressed);
-    dec.finish()
+    Rar5StreamDecoder::new(Some(unpacked_size), false, RAR5_DICT_UNKNOWN)
+        .decode_slice_into_vec(compressed, unpacked_size)
 }
 
 fn slot_to_length(slot: usize, br: &mut BitReader<'_>) -> Result<usize> {
@@ -717,6 +894,15 @@ fn copy_lz_match(out: &mut Vec<u8>, dist: usize, length: usize, limit: usize) ->
     let src = start - dist;
     if dist == 1 {
         out.resize(start + count, out[src]);
+    } else if dist >= count {
+        out.reserve(count);
+        // SAFETY: `out.reserve(count)` ensures `capacity >= start + count`;
+        // `dist >= count` guarantees `[src..src + count)` and `[start..start + count)` do not overlap.
+        unsafe {
+            let ptr = out.as_mut_ptr();
+            std::ptr::copy_nonoverlapping(ptr.add(src), ptr.add(start), count);
+            out.set_len(start + count);
+        }
     } else {
         // Seed one period; double the initialized run using the platform bulk copy.
         // This preserves byte-at-a-time LZ overlap even when distance < vector width.
@@ -959,7 +1145,7 @@ pub fn decompress_rar4_stream_to_writer<R: Read, W: Write>(
 
 /// Convenience one-shot RAR4 compressed decoder (defaults to RAR 2.9 / 3.x / 4.x `UnpVer == 29`).
 pub fn decompress_rar4_stream(compressed: &[u8], unpacked_size: usize) -> Result<Vec<u8>> {
-    let mut dec = Rar29Decoder::new();
+    let mut dec = Rar29Decoder::with_window_size(unpacked_size);
     dec.decode_file(compressed, unpacked_size, false)
 }
 

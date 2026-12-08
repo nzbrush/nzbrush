@@ -1274,24 +1274,28 @@ impl DirectUnpacker {
                             continue;
                         }
                         dec.feed(chunk_slice);
-                        match dec.decode_available() {
-                            Ok(plain_chunk) => {
-                                if !plain_chunk.is_empty() {
-                                    out_w.write_all(&plain_chunk)?;
-                                    entry.hasher.update(&plain_chunk);
-                                    if let Some(ref mut b2) = entry.blake2sp_hasher {
-                                        b2.update(&plain_chunk);
-                                    }
-                                    entry.written += plain_chunk.len() as u64;
-                                }
+                        let mut io_err: Option<std::io::Error> = None;
+                        let dec_res = dec.decode_available_with(None, |plain_chunk| {
+                            if let Err(e) = out_w.write_all(plain_chunk) {
+                                io_err = Some(e);
+                                return Err(NzbError::Archive("Direct Unpack write failed".into()));
                             }
-                            Err(e) => {
-                                decode_err = Some(format!(
-                                    "Direct Unpack RAR5 streaming decode failed on '{}': {e}",
-                                    ch.filename
-                                ));
-                                break;
+                            entry.hasher.update(plain_chunk);
+                            if let Some(ref mut b2) = entry.blake2sp_hasher {
+                                b2.update(plain_chunk);
                             }
+                            entry.written += plain_chunk.len() as u64;
+                            Ok(())
+                        });
+                        if let Some(e) = io_err {
+                            return Err(e.into());
+                        }
+                        if let Err(e) = dec_res {
+                            decode_err = Some(format!(
+                                "Direct Unpack RAR5 streaming decode failed on '{}': {e}",
+                                ch.filename
+                            ));
+                            break;
                         }
                     }
                     if decode_err.is_none() {
@@ -1349,17 +1353,28 @@ impl DirectUnpacker {
                         return Ok(false);
                     }
                 } else if let Some(ref mut dec) = fin.rar5_stream {
-                    match dec.finish() {
-                        Ok(tail) => {
-                            if let Some(mut w) = fin.out_file.take() {
-                                if !tail.is_empty() {
-                                    w.write_all(&tail)?;
-                                    fin.hasher.update(&tail);
-                                    if let Some(ref mut b2) = fin.blake2sp_hasher {
-                                        b2.update(&tail);
-                                    }
-                                    fin.written += tail.len() as u64;
-                                }
+                    let mut out_file = fin.out_file.take();
+                    let mut io_err: Option<std::io::Error> = None;
+                    let fin_res = dec.finish_with(None, |tail| {
+                        if let Some(ref mut w) = out_file {
+                            if let Err(e) = w.write_all(tail) {
+                                io_err = Some(e);
+                                return Err(NzbError::Archive("Direct Unpack write failed".into()));
+                            }
+                            fin.hasher.update(tail);
+                            if let Some(ref mut b2) = fin.blake2sp_hasher {
+                                b2.update(tail);
+                            }
+                            fin.written += tail.len() as u64;
+                        }
+                        Ok(())
+                    });
+                    if let Some(e) = io_err {
+                        return Err(e.into());
+                    }
+                    match fin_res {
+                        Ok(()) => {
+                            if let Some(mut w) = out_file {
                                 w.flush()?;
                             }
                             let raw_crc = fin.hasher.finalize();
