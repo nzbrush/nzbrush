@@ -150,6 +150,28 @@ impl NzbEngine {
         // (skipping `RecvSlic` bodies via `seek`) before inspecting or admitting data files.
         register_existing_par2_in_dir_async(job.work_dir.clone(), &mut streaming_par2).await;
 
+        // Safety net for resumed jobs whose files were already renamed on disk by PAR2 or
+        // captured in a post-processing checkpoint: when a persisted postproc checkpoint exists
+        // or a previously completed DB file is no longer at its original obfuscated filename,
+        // verify local files before inspecting DB filenames so we hand off directly to
+        // post-processing with zero NNTP article fetches (and a fresh StreamingPar2Verifier so
+        // postproc performs authoritative slice verification).
+        let has_pp_checkpoint = self.store.get_postproc_checkpoint(&job.nzo_id)?.is_some();
+        let any_completed_renamed = ordered_files
+            .iter()
+            .any(|f| f.completed && !job.work_dir.join(&f.filename).is_file());
+        if (has_pp_checkpoint || any_completed_renamed)
+            && self.can_resume_in_postproc_async(job).await?
+        {
+            self.clear_clean_resume_cache_for_job(&job.nzo_id);
+            let du_report = direct_unpacker.and_then(|du| du.finish());
+            return Ok(DownloadPhaseOutcome::ReadyForPostProc {
+                streaming_par2: Box::new(StreamingPar2Verifier::default()),
+                direct_unpack_report: du_report.map(Box::new),
+                bytes_tried: job.bytes_downloaded.max(job.bytes_total),
+            });
+        }
+
         // Completed data files whose names do not match a registered descriptor need their leading
         // 16 KiB read and hashed for `hash_16k` binding; do that disk I/O off the async worker.
         let mut disk_prefix_probes: HashMap<usize, DiskPrefixProbe> = HashMap::new();

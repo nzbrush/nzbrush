@@ -637,6 +637,7 @@ impl NzbEngine {
                 job.stage_log.extend(stages);
                 self.store.update_job(&job)?;
                 self.clear_clean_resume_cache_for_job(&job.nzo_id);
+                let _ = self.store.clear_postproc_checkpoint(&job.nzo_id);
                 self.record_history_entry(&job, download_time, pp_time)?;
                 self.completed_since_idle.fetch_add(1, Ordering::SeqCst);
                 self.processed_since_idle.fetch_add(1, Ordering::SeqCst);
@@ -672,6 +673,7 @@ impl NzbEngine {
                 job.stage_log.extend(stages);
                 self.store.update_job(&job)?;
                 self.clear_clean_resume_cache_for_job(&job.nzo_id);
+                let _ = self.store.clear_postproc_checkpoint(&job.nzo_id);
                 self.record_history_entry(&job, download_time, pp_time)?;
                 self.processed_since_idle.fetch_add(1, Ordering::SeqCst);
 

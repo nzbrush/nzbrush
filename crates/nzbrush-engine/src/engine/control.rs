@@ -700,10 +700,15 @@ impl NzbEngine {
         };
         job.paused = false;
         if job.status == JobStatus::Paused {
-            job.status = JobStatus::Queued;
+            job.status = if self.can_resume_in_postproc(&job)? {
+                JobStatus::Verifying
+            } else {
+                JobStatus::Queued
+            };
             job.fail_message.clear();
         }
         self.store.update_job(&job)?;
+        self.queue_was_active.store(true, Ordering::SeqCst);
         self.notify_queue();
         Ok(true)
     }

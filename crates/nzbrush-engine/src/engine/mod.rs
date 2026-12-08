@@ -794,6 +794,7 @@ impl NzbEngine {
         job.fail_message = clean_reason.clone();
         job.completed_at = Some(Timestamp::now().as_second());
         self.clear_clean_resume_cache_for_job(&job.nzo_id);
+        let _ = self.store.clear_postproc_checkpoint(&job.nzo_id);
         self.store.update_job(job)?;
         self.record_history_entry(job, download_time, postproc_time)?;
         self.processed_since_idle.fetch_add(1, Ordering::SeqCst);

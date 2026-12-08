@@ -45,6 +45,164 @@ pub(super) fn is_par2_file_on_disk(declared_is_par2: bool, path: &Path) -> bool 
     declared_is_par2 || crate::postproc::is_par2_file_path(path)
 }
 
+fn verify_postproc_checkpoint(
+    work_dir: &Path,
+    cp: &nzbrush_core::state::PostProcCheckpoint,
+) -> bool {
+    if cp.files.is_empty() || !work_dir.is_dir() {
+        return false;
+    }
+    for entry in &cp.files {
+        let Ok(target) =
+            nzbrush_core::archive::safe_join_extract_path(work_dir, &entry.relative_path, false)
+        else {
+            return false;
+        };
+        let Ok((len, digest)) = nzbrush_core::par2::compute_file_prefix_16k_md5(&target) else {
+            return false;
+        };
+        if len != entry.file_len || digest != entry.prefix_16k_md5 {
+            return false;
+        }
+    }
+    true
+}
+
+fn collect_par2_files_in_dir(work_dir: &Path) -> Vec<PathBuf> {
+    let mut par2_paths = Vec::new();
+    let mut stack = vec![work_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let p = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("__nzbrush_")
+                || name.starts_with("._nzbrush_")
+                || name.starts_with("_UNPACK_")
+                || name.starts_with("_PUBLISH_")
+            {
+                continue;
+            }
+            if ft.is_dir() {
+                if !name.starts_with('.') {
+                    stack.push(p);
+                }
+            } else if ft.is_file() && crate::postproc::is_par2_file_path(&p) {
+                par2_paths.push(p);
+            }
+        }
+    }
+    par2_paths.sort();
+    par2_paths
+}
+
+fn verify_legacy_par2_postproc_resumable(
+    work_dir: &Path,
+    job: &JobRecord,
+    job_files: &[JobFileRecord],
+) -> bool {
+    if job.published || !work_dir.is_dir() {
+        return false;
+    }
+    let has_postproc_stage = job.stage_log.iter().any(|s| {
+        matches!(
+            s.name.as_str(),
+            "Verify" | "Repair" | "Unpack" | "Cleanup" | "DirectUnpack"
+        )
+    });
+    let non_recovery_files: Vec<&JobFileRecord> = job_files
+        .iter()
+        .filter(|f| !f.deleted && !f.is_par2_recovery)
+        .collect();
+    let all_non_recovery_completed =
+        !non_recovery_files.is_empty() && non_recovery_files.iter().all(|f| f.completed);
+    if !has_postproc_stage && !all_non_recovery_completed {
+        return false;
+    }
+
+    let par2_paths = collect_par2_files_in_dir(work_dir);
+    if !par2_paths.is_empty() {
+        let Ok(sets) = load_par2_metadata_files(&par2_paths) else {
+            return false;
+        };
+        if sets.is_empty() {
+            return false;
+        }
+        let mut verified_par2_paths: HashSet<PathBuf> = HashSet::new();
+        let mut total_specs = 0usize;
+        for set in sets.values() {
+            for desc in set.files.values() {
+                total_specs += 1;
+                let Ok(target) =
+                    nzbrush_core::archive::safe_join_extract_path(work_dir, &desc.filename, false)
+                else {
+                    return false;
+                };
+                let Ok((len, digest)) = nzbrush_core::par2::compute_file_prefix_16k_md5(&target)
+                else {
+                    return false;
+                };
+                if len != desc.length || digest != desc.hash_16k {
+                    return false;
+                }
+                verified_par2_paths.insert(target);
+            }
+        }
+        if total_specs == 0 {
+            return false;
+        }
+        let data_job_files: Vec<&JobFileRecord> = non_recovery_files
+            .iter()
+            .copied()
+            .filter(|f| !f.is_par2)
+            .collect();
+        let mut extra_existing = 0usize;
+        for jf in &data_job_files {
+            let p = work_dir.join(&jf.filename);
+            if verified_par2_paths.contains(&p) {
+                continue;
+            }
+            let ok = std::fs::metadata(&p)
+                .map(|m| {
+                    m.is_file()
+                        && jf
+                            .actual_total_size
+                            .map(|sz| m.len() == sz)
+                            .unwrap_or(m.len() > 0)
+                })
+                .unwrap_or(false);
+            if ok {
+                extra_existing += 1;
+            }
+        }
+        return verified_par2_paths.len() + extra_existing >= data_job_files.len();
+    }
+
+    if !has_postproc_stage || non_recovery_files.is_empty() {
+        return false;
+    }
+    non_recovery_files.iter().all(|jf| {
+        let p = work_dir.join(&jf.filename);
+        std::fs::metadata(&p)
+            .map(|m| {
+                m.is_file()
+                    && jf
+                        .actual_total_size
+                        .map(|sz| m.len() == sz)
+                        .unwrap_or(m.len() > 0)
+            })
+            .unwrap_or(false)
+    })
+}
+
 pub(super) async fn register_existing_par2_in_dir_async(
     work_dir: PathBuf,
     streaming_par2: &mut StreamingPar2Verifier,
@@ -487,6 +645,60 @@ impl NzbEngine {
         };
         drop(dropped_du);
         let _ = self.store.clear_clean_restart_state(nzo_id);
+    }
+
+    /// Check whether a paused/resumed job already has its verified post-processing inputs
+    /// intact on disk (either via a persisted `PostProcCheckpoint` or, for legacy jobs paused
+    /// prior to checkpoints, via on-disk PAR2 metadata verification) so it can resume directly
+    /// at `JobStatus::Verifying` without re-downloading articles.
+    pub(super) fn can_resume_in_postproc(&self, job: &JobRecord) -> Result<bool> {
+        if job.published || !job.work_dir.is_dir() {
+            return Ok(false);
+        }
+        if let Some(cp) = self.store.get_postproc_checkpoint(&job.nzo_id)? {
+            if verify_postproc_checkpoint(&job.work_dir, &cp) {
+                return Ok(true);
+            }
+            // Local files drifted or were deleted since checkpointing; drop the stale
+            // checkpoint so the normal download/repair flow can recover missing files.
+            let _ = self.store.clear_postproc_checkpoint(&job.nzo_id);
+            return Ok(false);
+        }
+        let job_files = self.store.get_job_files(&job.nzo_id)?;
+        Ok(verify_legacy_par2_postproc_resumable(
+            &job.work_dir,
+            job,
+            &job_files,
+        ))
+    }
+
+    /// Async wrapper running on-disk post-processing checkpoint / PAR2 verification off the
+    /// Tokio worker thread (used by `download_job_files` as a zero-redownload safety net).
+    pub(super) async fn can_resume_in_postproc_async(&self, job: &JobRecord) -> Result<bool> {
+        if job.published || !job.work_dir.is_dir() {
+            return Ok(false);
+        }
+        if let Some(cp) = self.store.get_postproc_checkpoint(&job.nzo_id)? {
+            let work_dir = job.work_dir.clone();
+            let valid =
+                tokio::task::spawn_blocking(move || verify_postproc_checkpoint(&work_dir, &cp))
+                    .await
+                    .unwrap_or(false);
+            if valid {
+                return Ok(true);
+            }
+            let _ = self.store.clear_postproc_checkpoint(&job.nzo_id);
+            return Ok(false);
+        }
+        let job_files = self.store.get_job_files(&job.nzo_id)?;
+        let work_dir = job.work_dir.clone();
+        let job_snap = job.clone();
+        let valid = tokio::task::spawn_blocking(move || {
+            verify_legacy_par2_postproc_resumable(&work_dir, &job_snap, &job_files)
+        })
+        .await
+        .unwrap_or(false);
+        Ok(valid)
     }
 
     pub(super) fn save_paused_direct_unpack(

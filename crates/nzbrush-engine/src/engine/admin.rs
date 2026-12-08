@@ -1403,6 +1403,7 @@ impl NzbEngine {
         };
         self.pending_postproc.lock().remove(old_id);
         self.clear_clean_resume_cache_for_job(old_id);
+        let _ = self.store.clear_postproc_checkpoint(old_id);
         let new_id = format!("NZBrush_nzo_{}", uuid::Uuid::new_v4().simple());
         if !self.store.rekey_failed_job_for_retry(old_id, &new_id)? {
             return Ok(RetryOutcome::Refused("No such failed job".into()));
@@ -1450,11 +1451,31 @@ impl NzbEngine {
         self.pending_postproc.lock().remove(nzo_id);
         self.clear_clean_resume_cache_for_job(nzo_id);
         if let Some(raw) = supplemental_nzb {
+            let _ = self.store.clear_postproc_checkpoint(nzo_id);
             let allow_inc = self.config.lock().allow_incomplete_nzb;
             let parsed = parse_nzb(raw, allow_inc)?;
             self.store.merge_retry_nzb(nzo_id, &parsed.document)?;
             if let Some(pw) = new_password {
                 self.change_job_options(nzo_id, None, None, None, Some(pw))?;
+            }
+        } else if let Some(mut job) = self.store.get_job(nzo_id)? {
+            if job.status == JobStatus::Paused
+                && !job.published
+                && self.can_resume_in_postproc(&job)?
+            {
+                if let Some(pw) = new_password {
+                    job.password = Some(pw);
+                }
+                job.paused = false;
+                job.status = JobStatus::Verifying;
+                job.fail_message.clear();
+                job.completed_at = None;
+                job.retry_count = job.retry_count.saturating_add(1);
+                self.store.update_job(&job)?;
+                let _ = self.store.delete_history_item(nzo_id);
+            } else {
+                self.store
+                    .reset_missing_segments_for_retry(nzo_id, new_password)?;
             }
         } else {
             self.store
