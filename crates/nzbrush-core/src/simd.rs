@@ -359,6 +359,24 @@ fn detected_vbmi2() -> bool {
     false
 }
 
+/// ARMv8 AES cryptographic extensions (`vaeseq_u8` / `vaesdq_u8`), runtime-detected via
+/// `std::arch::is_aarch64_feature_detected!` across macOS, Linux, Windows, and BSD.
+/// Follows the `NZBRUSH_SIMD` cap (`scalar` disables it).
+#[inline]
+pub fn aarch64_aes() -> bool {
+    caps().neon() && detected_aarch64_aes()
+}
+
+fn detected_aarch64_aes() -> bool {
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    {
+        static AES: OnceLock<bool> = OnceLock::new();
+        *AES.get_or_init(|| std::arch::is_aarch64_feature_detected!("aes"))
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+    false
+}
+
 /// Every capability set at or below what this machine supports, for differential tests.
 pub fn all_supported() -> Vec<SimdCaps> {
     let det = detected();
@@ -445,10 +463,11 @@ mod tests {
     fn report_detected_caps() {
         let tested: Vec<String> = all_supported().iter().map(|c| c.describe()).collect();
         eprintln!(
-            "simd: detected={} effective={} vbmi2={} tested=[{}]",
+            "simd: detected={} effective={} vbmi2={} aarch64_aes={} tested=[{}]",
             detected().describe(),
             effective().describe(),
             detected_vbmi2(),
+            detected_aarch64_aes(),
             tested.join(", ")
         );
     }

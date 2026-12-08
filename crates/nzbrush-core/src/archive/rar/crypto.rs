@@ -31,7 +31,12 @@ impl<R: Read> Read for CancellableReader<'_, R> {
 
 // AES backends dispatch at runtime and support parallel decryption of independent
 // ciphertext blocks. CBC's XOR with the previous ciphertext follows decryption.
+// On little-endian aarch64, we use a native ARMv8 AES backend backed by
+// `std::arch::is_aarch64_feature_detected!("aes")` so Windows ARM64, BSD, macOS,
+// and Linux all get hardware AES without requiring `--cfg aes_armv8`.
 enum AesKeySchedule {
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    Armv8(armv8_aes::Armv8Aes),
     Aes128(aes::Aes128),
     Aes192(aes::Aes192),
     Aes256(aes::Aes256),
@@ -39,6 +44,11 @@ enum AesKeySchedule {
 
 impl AesKeySchedule {
     pub(super) fn new(key: &[u8]) -> Self {
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if crate::simd::aarch64_aes() {
+            // SAFETY: ARMv8 AES feature verified at runtime by `crate::simd::aarch64_aes()`.
+            return Self::Armv8(unsafe { armv8_aes::Armv8Aes::new(key) });
+        }
         match key.len() {
             16 => Self::Aes128(aes::Aes128::new_from_slice(key).unwrap()),
             24 => Self::Aes192(aes::Aes192::new_from_slice(key).unwrap()),
@@ -48,8 +58,15 @@ impl AesKeySchedule {
     }
 
     fn encrypt_block(&self, input: &[u8; 16]) -> [u8; 16] {
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if let Self::Armv8(hw) = self {
+            // SAFETY: `Self::Armv8` is only constructed after `crate::simd::aarch64_aes()`.
+            return unsafe { hw.encrypt_block(input) };
+        }
         let mut b = aes::cipher::Block::<aes::Aes128>::from(*input);
         match self {
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+            Self::Armv8(_) => unreachable!(),
             Self::Aes128(c) => c.encrypt_block(&mut b),
             Self::Aes192(c) => c.encrypt_block(&mut b),
             Self::Aes256(c) => c.encrypt_block(&mut b),
@@ -58,6 +75,12 @@ impl AesKeySchedule {
     }
 
     fn decrypt_cbc(&self, input: &[[u8; 16]], prev: &mut [u8; 16], out: &mut Vec<u8>) {
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if let Self::Armv8(hw) = self {
+            // SAFETY: `Self::Armv8` is only constructed after `crate::simd::aarch64_aes()`.
+            unsafe { hw.decrypt_cbc(input, prev, out) };
+            return;
+        }
         out.reserve(input.len() * 16);
         for group in input.chunks(8) {
             let mut scratch = [aes::cipher::Block::<aes::Aes128>::default(); 8];
@@ -66,6 +89,8 @@ impl AesKeySchedule {
                 *dst = (*src).into();
             }
             match self {
+                #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+                Self::Armv8(_) => unreachable!(),
                 Self::Aes128(c) => c.decrypt_blocks(blocks),
                 Self::Aes192(c) => c.decrypt_blocks(blocks),
                 Self::Aes256(c) => c.decrypt_blocks(blocks),
@@ -77,6 +102,191 @@ impl AesKeySchedule {
                 out.extend_from_slice(plain);
                 *prev = *encrypted;
             }
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+mod armv8_aes {
+    use super::zeroize_slice;
+    use std::arch::aarch64::*;
+
+    const SBOX: [u8; 256] = [
+        0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
+        0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
+        0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f, 0xf7, 0xcc, 0x34, 0xa5, 0xe5, 0xf1, 0x71, 0xd8, 0x31, 0x15,
+        0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a, 0x07, 0x12, 0x80, 0xe2, 0xeb, 0x27, 0xb2, 0x75,
+        0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e, 0x5a, 0xa0, 0x52, 0x3b, 0xd6, 0xb3, 0x29, 0xe3, 0x2f, 0x84,
+        0x53, 0xd1, 0x00, 0xed, 0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb, 0xbe, 0x39, 0x4a, 0x4c, 0x58, 0xcf,
+        0xd0, 0xef, 0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45, 0xf9, 0x02, 0x7f, 0x50, 0x3c, 0x9f, 0xa8,
+        0x51, 0xa3, 0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5, 0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff, 0xf3, 0xd2,
+        0xcd, 0x0c, 0x13, 0xec, 0x5f, 0x97, 0x44, 0x17, 0xc4, 0xa7, 0x7e, 0x3d, 0x64, 0x5d, 0x19, 0x73,
+        0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a, 0x90, 0x88, 0x46, 0xee, 0xb8, 0x14, 0xde, 0x5e, 0x0b, 0xdb,
+        0xe0, 0x32, 0x3a, 0x0a, 0x49, 0x06, 0x24, 0x5c, 0xc2, 0xd3, 0xac, 0x62, 0x91, 0x95, 0xe4, 0x79,
+        0xe7, 0xc8, 0x37, 0x6d, 0x8d, 0xd5, 0x4e, 0xa9, 0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a, 0xae, 0x08,
+        0xba, 0x78, 0x25, 0x2e, 0x1c, 0xa6, 0xb4, 0xc6, 0xe8, 0xdd, 0x74, 0x1f, 0x4b, 0xbd, 0x8b, 0x8a,
+        0x70, 0x3e, 0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e, 0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1, 0x1d, 0x9e,
+        0xe1, 0xf8, 0x98, 0x11, 0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf,
+        0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16,
+    ];
+
+    const RCON: [u8; 10] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36];
+
+    #[inline]
+    fn sub_word(w: [u8; 4]) -> [u8; 4] {
+        [SBOX[w[0] as usize], SBOX[w[1] as usize], SBOX[w[2] as usize], SBOX[w[3] as usize]]
+    }
+
+    #[inline]
+    fn xor4(a: [u8; 4], b: [u8; 4]) -> [u8; 4] {
+        [a[0] ^ b[0], a[1] ^ b[1], a[2] ^ b[2], a[3] ^ b[3]]
+    }
+
+    /// FIPS 197 key expansion for AES-128 (10 rounds), AES-192 (12), and AES-256 (14).
+    fn expand_enc_keys(key: &[u8]) -> ([[u8; 16]; 15], usize) {
+        let (nk, nr) = match key.len() {
+            16 => (4usize, 10usize),
+            24 => (6, 12),
+            32 => (8, 14),
+            _ => panic!("invalid AES key length"),
+        };
+        let total_words = 4 * (nr + 1);
+        let mut w = [[0u8; 4]; 60];
+        for i in 0..nk {
+            w[i].copy_from_slice(&key[4 * i..4 * i + 4]);
+        }
+        for i in nk..total_words {
+            let mut temp = w[i - 1];
+            if i % nk == 0 {
+                temp = sub_word([temp[1], temp[2], temp[3], temp[0]]);
+                temp[0] ^= RCON[i / nk - 1];
+            } else if nk > 6 && i % nk == 4 {
+                temp = sub_word(temp);
+            }
+            w[i] = xor4(w[i - nk], temp);
+        }
+        let mut rk = [[0u8; 16]; 15];
+        for r in 0..=nr {
+            for j in 0..4 {
+                rk[r][4 * j..4 * j + 4].copy_from_slice(&w[4 * r + j]);
+            }
+        }
+        for word in &mut w {
+            zeroize_slice(word);
+        }
+        (rk, nr)
+    }
+
+    pub(super) struct Armv8Aes {
+        enc_rk: [[u8; 16]; 15],
+        dec_rk: [[u8; 16]; 15],
+        rounds: usize,
+    }
+
+    impl Drop for Armv8Aes {
+        fn drop(&mut self) {
+            for rk in &mut self.enc_rk {
+                zeroize_slice(rk);
+            }
+            for rk in &mut self.dec_rk {
+                zeroize_slice(rk);
+            }
+        }
+    }
+
+    impl Armv8Aes {
+        #[target_feature(enable = "aes")]
+        pub(super) unsafe fn new(key: &[u8]) -> Self {
+            let (enc_rk, rounds) = expand_enc_keys(key);
+            let mut dec_rk = [[0u8; 16]; 15];
+            dec_rk[0] = enc_rk[rounds];
+            for r in 1..rounds {
+                let k = vld1q_u8(enc_rk[rounds - r].as_ptr());
+                vst1q_u8(dec_rk[r].as_mut_ptr(), vaesimcq_u8(k));
+            }
+            dec_rk[rounds] = enc_rk[0];
+            Self {
+                enc_rk,
+                dec_rk,
+                rounds,
+            }
+        }
+
+        #[target_feature(enable = "aes")]
+        pub(super) unsafe fn encrypt_block(&self, input: &[u8; 16]) -> [u8; 16] {
+            let mut s = vld1q_u8(input.as_ptr());
+            let nr = self.rounds;
+            for rk in &self.enc_rk[..nr - 1] {
+                s = vaesmcq_u8(vaeseq_u8(s, vld1q_u8(rk.as_ptr())));
+            }
+            s = vaeseq_u8(s, vld1q_u8(self.enc_rk[nr - 1].as_ptr()));
+            s = veorq_u8(s, vld1q_u8(self.enc_rk[nr].as_ptr()));
+            let mut out = [0u8; 16];
+            vst1q_u8(out.as_mut_ptr(), s);
+            out
+        }
+
+        #[target_feature(enable = "aes")]
+        pub(super) unsafe fn decrypt_cbc(
+            &self,
+            input: &[[u8; 16]],
+            prev: &mut [u8; 16],
+            out: &mut Vec<u8>,
+        ) {
+            if input.is_empty() {
+                return;
+            }
+            let nr = self.rounds;
+            let mut dk = [vdupq_n_u8(0); 15];
+            for r in 0..=nr {
+                dk[r] = vld1q_u8(self.dec_rk[r].as_ptr());
+            }
+            let start = out.len();
+            let add_bytes = input.len() * 16;
+            out.reserve(add_bytes);
+            let mut dst = out.as_mut_ptr().add(start);
+            let mut prev_v = vld1q_u8(prev.as_ptr());
+
+            let (chunks8, rem) = input.as_chunks::<8>();
+            for group in chunks8 {
+                let orig: [uint8x16_t; 8] =
+                    std::array::from_fn(|j| vld1q_u8(group[j].as_ptr()));
+                let mut b = orig;
+                for &rk in &dk[..nr - 1] {
+                    for s in &mut b {
+                        *s = vaesimcq_u8(vaesdq_u8(*s, rk));
+                    }
+                }
+                let rk_penult = dk[nr - 1];
+                let rk_last = dk[nr];
+                for s in &mut b {
+                    *s = vaesdq_u8(*s, rk_penult);
+                }
+                let mut iv = prev_v;
+                for j in 0..8 {
+                    let plain = veorq_u8(b[j], veorq_u8(rk_last, iv));
+                    vst1q_u8(dst.add(j * 16), plain);
+                    iv = orig[j];
+                }
+                prev_v = orig[7];
+                dst = dst.add(8 * 16);
+            }
+
+            for blk in rem {
+                let ct = vld1q_u8(blk.as_ptr());
+                let mut s = ct;
+                for &rk in &dk[..nr - 1] {
+                    s = vaesimcq_u8(vaesdq_u8(s, rk));
+                }
+                s = vaesdq_u8(s, dk[nr - 1]);
+                let plain = veorq_u8(s, veorq_u8(dk[nr], prev_v));
+                vst1q_u8(dst, plain);
+                prev_v = ct;
+                dst = dst.add(16);
+            }
+
+            vst1q_u8(prev.as_mut_ptr(), prev_v);
+            out.set_len(start + add_bytes);
         }
     }
 }
@@ -628,6 +838,92 @@ mod tests {
         assert_eq!(c_350, exp_350);
         assert_eq!(c_350_hit, exp_350);
         assert_eq!(c_raw, exp_raw);
+    }
+
+    #[test]
+    fn test_aes_cbc_nist_kat_and_simd_differential() {
+        // FIPS 197 Appendix C.1 / C.2 / C.3 single-block KAT vectors (IV = 0 => CBC == ECB).
+        let pt: [u8; 16] = [
+            0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
+            0xee, 0xff,
+        ];
+        let zero_iv = [0u8; 16];
+        let cases: &[(&[u8], [u8; 16])] = &[
+            (
+                &[
+                    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c,
+                    0x0d, 0x0e, 0x0f,
+                ],
+                [
+                    0x69, 0xc4, 0xe0, 0xd8, 0x6a, 0x7b, 0x04, 0x30, 0xd8, 0xcd, 0xb7, 0x80, 0x70,
+                    0xb4, 0xc5, 0x5a,
+                ],
+            ),
+            (
+                &[
+                    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c,
+                    0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+                ],
+                [
+                    0xdd, 0xa9, 0x7c, 0xa4, 0x86, 0x4c, 0xdf, 0xe0, 0x6e, 0xaf, 0x70, 0xa0, 0xec,
+                    0x0d, 0x71, 0x91,
+                ],
+            ),
+            (
+                &[
+                    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c,
+                    0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19,
+                    0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
+                ],
+                [
+                    0x8e, 0xa2, 0xb7, 0xca, 0x51, 0x67, 0x45, 0xbf, 0xea, 0xfc, 0x49, 0x90, 0x4b,
+                    0x49, 0x60, 0x89,
+                ],
+            ),
+        ];
+
+        for caps in crate::simd::all_supported() {
+            crate::simd::with_caps(caps, || {
+                for &(key, expected_ct) in cases {
+                    let ct = aes_cbc_encrypt(key, &zero_iv, &pt);
+                    assert_eq!(ct.as_slice(), &expected_ct, "key_len={} {}", key.len(), caps.describe());
+                    let dec = aes_cbc_decrypt(key, &zero_iv, &ct);
+                    assert_eq!(dec.as_slice(), &pt, "key_len={} {}", key.len(), caps.describe());
+                }
+            });
+        }
+
+        // Differential multi-block + unaligned streaming CBC test across all supported caps.
+        let iv = [0x37u8; 16];
+        let payload: Vec<u8> = (0..16 * 37)
+            .map(|i| ((i * 73 + 19) & 0xFF) as u8)
+            .collect();
+        for &(key, _) in cases {
+            let ref_ct = crate::simd::with_caps(crate::simd::SimdCaps::SCALAR, || {
+                aes_cbc_encrypt(key, &iv, &payload)
+            });
+            for caps in crate::simd::all_supported() {
+                crate::simd::with_caps(caps, || {
+                    let ct = aes_cbc_encrypt(key, &iv, &payload);
+                    assert_eq!(ct, ref_ct, "encrypt mismatch key_len={} {}", key.len(), caps.describe());
+
+                    // Feed arbitrary non-16-aligned chunk sizes covering both 8-block and tail paths.
+                    for chunk in [1usize, 7, 16, 127, 128, 129, 255] {
+                        let mut dec = AesCbcStreamDecryptor::new(key, &iv);
+                        let mut out = Vec::new();
+                        for part in ct.chunks(chunk) {
+                            dec.decrypt_into(part, &mut out);
+                        }
+                        assert_eq!(
+                            out, payload,
+                            "stream decrypt mismatch key_len={} chunk={chunk} {}",
+                            key.len(),
+                            caps.describe()
+                        );
+                    }
+                });
+            }
+        }
     }
 }
 
