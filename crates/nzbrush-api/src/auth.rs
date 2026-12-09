@@ -23,7 +23,8 @@ pub struct ClientAccess {
 }
 
 /// Determine effective client IP while enforcing `xff_trusted_hosts`.
-/// Untrusted peers CANNOT spoof `X-Forwarded-For` to appear local!
+/// Untrusted peers CANNOT spoof `X-Forwarded-For` to appear local, and external clients
+/// behind trusted reverse proxies cannot prepend fake local IPs to bypass `LocalOnly`.
 pub fn resolve_client_access(
     cfg: &Config,
     peer_addr: Option<SocketAddr>,
@@ -38,14 +39,9 @@ pub fn resolve_client_access(
     let mut via_trusted_proxy = false;
 
     if trusted_proxy {
-        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-            // Leftmost IP in X-Forwarded-For is the original client
-            if let Some(first) = xff.split(',').next() {
-                if let Ok(parsed) = first.trim().parse::<IpAddr>() {
-                    effective_ip = parsed;
-                    via_trusted_proxy = true;
-                }
-            }
+        if let Some(client_ip) = extract_xff_client_ip(headers, &cfg.xff_trusted_hosts) {
+            effective_ip = client_ip;
+            via_trusted_proxy = true;
         }
     }
 
@@ -57,6 +53,45 @@ pub fn resolve_client_access(
         peer_is_trusted_proxy: trusted_proxy,
         is_local,
     }
+}
+
+/// Extract the authentic client IP from `X-Forwarded-For` header(s) via standard
+/// rightmost-untrusted proxy-chain traversal.
+///
+/// - Walks all `X-Forwarded-For` header values from right to left (RFC 9110 combines multiple
+///   headers in order, so the rightmost entry of the last header is closest to us).
+/// - Skips trailing entries that are themselves explicitly configured trusted proxies.
+/// - Returns the first (rightmost) untrusted valid IP as the authentic client IP.
+/// - If all valid entries are trusted proxies (e.g., internal proxy-to-proxy local forwarding),
+///   returns the leftmost valid IP.
+/// - On any non-UTF-8 header or unparseable/malformed token before finding an untrusted IP,
+///   stops immediately (fail-closed: never trusts anything to the left of a malformed hop;
+///   returns the last valid trusted hop seen, or `None` to fall back to `peer_ip`).
+fn extract_xff_client_ip(headers: &HeaderMap, trusted_hosts: &[String]) -> Option<IpAddr> {
+    let values: Vec<_> = headers.get_all("x-forwarded-for").iter().collect();
+    if values.is_empty() {
+        return None;
+    }
+
+    let mut last_valid_trusted: Option<IpAddr> = None;
+
+    for val in values.into_iter().rev() {
+        let Ok(xff) = val.to_str() else {
+            return last_valid_trusted;
+        };
+        for raw_entry in xff.rsplit(',') {
+            let Ok(ip) = raw_entry.trim().parse::<IpAddr>() else {
+                return last_valid_trusted;
+            };
+            if is_trusted_proxy_hop(ip, trusted_hosts) {
+                last_valid_trusted = Some(ip);
+            } else {
+                return Some(ip);
+            }
+        }
+    }
+
+    last_valid_trusted
 }
 
 /// Compare two byte slices in constant time with respect to their contents.
@@ -489,24 +524,41 @@ pub fn is_local_ip(ip: IpAddr) -> bool {
 }
 
 fn is_trusted_proxy(peer: IpAddr, trusted: &[String]) -> bool {
-    let peer_s = peer.to_string();
+    matches_trusted_proxy(peer, trusted, true)
+}
+
+/// Match intermediate XFF hops only against explicit IPs/CIDRs (never wildcard `"*"`),
+/// so configuring `xff_trusted_hosts = ["*"]` trusts the immediate proxy without peeling
+/// attacker-spoofed entries further left in `X-Forwarded-For`.
+fn is_trusted_proxy_hop(ip: IpAddr, trusted: &[String]) -> bool {
+    matches_trusted_proxy(ip, trusted, false)
+}
+
+fn matches_trusted_proxy(ip: IpAddr, trusted: &[String], allow_wildcard: bool) -> bool {
+    let ip_s = ip.to_string();
     for entry in trusted {
         let e = entry.trim();
         if e.is_empty() {
             continue;
         }
-        if e == "*" || e == peer_s {
+        if e == "*" {
+            if allow_wildcard {
+                return true;
+            }
+            continue;
+        }
+        if e == ip_s {
             return true;
         }
-        if let Ok(ip) = e.parse::<IpAddr>() {
-            if ip == peer {
+        if let Ok(parsed) = e.parse::<IpAddr>() {
+            if parsed == ip {
                 return true;
             }
         }
         // Basic CIDR prefix support for IPv4 (e.g. 10.0.0.0/8, 127.0.0.0/8)
         if let Some((net_s, bits_s)) = e.split_once('/') {
             if let (Ok(IpAddr::V4(net)), Ok(bits), IpAddr::V4(p4)) =
-                (net_s.parse::<IpAddr>(), bits_s.parse::<u32>(), peer)
+                (net_s.parse::<IpAddr>(), bits_s.parse::<u32>(), ip)
             {
                 if bits <= 32 {
                     let mask = if bits == 0 {
@@ -618,5 +670,122 @@ mod tests {
             authorize_file_upload(&cfg, &retry_params, &good_headers, &local),
             Err((StatusCode::FORBIDDEN, "API Key Incorrect"))
         );
+    }
+
+    #[test]
+    fn test_resolve_client_access_xff_rightmost_untrusted() {
+        let mut cfg = Config::with_base_dir(std::env::temp_dir());
+        cfg.api_key = "full-key".to_string();
+        cfg.inet_exposure = InetExposure::LocalOnly;
+        cfg.xff_trusted_hosts = vec!["127.0.0.1".to_string()];
+
+        let local_peer = Some(SocketAddr::from(([127, 0, 0, 1], 45678)));
+
+        // 1. Single trusted proxy forwarding external IP
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", HeaderValue::from_static("198.51.100.7"));
+        let access = resolve_client_access(&cfg, local_peer, &headers);
+        assert_eq!(access.effective_ip, IpAddr::from([198, 51, 100, 7]));
+        assert!(access.via_trusted_proxy);
+        assert!(!access.is_local);
+
+        // 2. Spoofed leftmost local IP via trusted proxy must NOT bypass LocalOnly
+        let mut spoofed = HeaderMap::new();
+        spoofed.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("127.0.0.1, 198.51.100.7"),
+        );
+        let access = resolve_client_access(&cfg, local_peer, &spoofed);
+        assert_eq!(access.effective_ip, IpAddr::from([198, 51, 100, 7]));
+        assert!(access.via_trusted_proxy);
+        assert!(!access.is_local);
+        assert_eq!(
+            authorize_api_call(&cfg, "queue", KeyScope::ApiKey, &access),
+            Err("Access denied from external address")
+        );
+
+        // 2b. Spoofed leftmost local IP across multiple X-Forwarded-For header lines
+        let mut multi_hdr = HeaderMap::new();
+        multi_hdr.append("x-forwarded-for", HeaderValue::from_static("127.0.0.1"));
+        multi_hdr.append("x-forwarded-for", HeaderValue::from_static("198.51.100.7"));
+        let access = resolve_client_access(&cfg, local_peer, &multi_hdr);
+        assert_eq!(access.effective_ip, IpAddr::from([198, 51, 100, 7]));
+        assert!(access.via_trusted_proxy);
+        assert!(!access.is_local);
+
+        // 3. Multi-hop trusted proxy chain skips trailing trusted proxy, stops at rightmost untrusted IP
+        let mut multi_cfg = cfg.clone();
+        multi_cfg.xff_trusted_hosts = vec!["127.0.0.1".to_string(), "10.0.0.1".to_string()];
+        let mut chain = HeaderMap::new();
+        chain.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("127.0.0.1, 198.51.100.7, 10.0.0.1"),
+        );
+        let access = resolve_client_access(&multi_cfg, local_peer, &chain);
+        assert_eq!(access.effective_ip, IpAddr::from([198, 51, 100, 7]));
+        assert!(access.via_trusted_proxy);
+        assert!(!access.is_local);
+        assert_eq!(
+            authorize_api_call(&multi_cfg, "queue", KeyScope::ApiKey, &access),
+            Err("Access denied from external address")
+        );
+
+        // 4. Legitimate local client behind trusted proxy (all XFF entries trusted -> leftmost valid IP)
+        let mut local_xff = HeaderMap::new();
+        local_xff.insert("x-forwarded-for", HeaderValue::from_static("127.0.0.1"));
+        let access = resolve_client_access(&cfg, local_peer, &local_xff);
+        assert_eq!(access.effective_ip, IpAddr::from([127, 0, 0, 1]));
+        assert!(access.via_trusted_proxy);
+        assert!(access.is_local);
+        assert!(authorize_api_call(&cfg, "queue", KeyScope::ApiKey, &access).is_ok());
+
+        let mut all_trusted_chain = HeaderMap::new();
+        all_trusted_chain.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("10.0.0.1, 127.0.0.1"),
+        );
+        let access = resolve_client_access(&multi_cfg, local_peer, &all_trusted_chain);
+        assert_eq!(access.effective_ip, IpAddr::from([10, 0, 0, 1]));
+        assert!(access.via_trusted_proxy);
+        assert!(access.is_local);
+
+        // 5. Untrusted peer sending X-Forwarded-For: 127.0.0.1 -> header ignored
+        let untrusted_peer = Some(SocketAddr::from(([198, 51, 100, 9], 54321)));
+        let access = resolve_client_access(&cfg, untrusted_peer, &local_xff);
+        assert_eq!(access.effective_ip, IpAddr::from([198, 51, 100, 9]));
+        assert!(!access.via_trusted_proxy);
+        assert!(!access.peer_is_trusted_proxy);
+        assert!(!access.is_local);
+
+        // 6. Malformed rightmost entry stops safely and falls back to peer_ip
+        let mut malformed_right = HeaderMap::new();
+        malformed_right.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("127.0.0.1, not-an-ip"),
+        );
+        let access = resolve_client_access(&cfg, local_peer, &malformed_right);
+        assert_eq!(access.effective_ip, IpAddr::from([127, 0, 0, 1]));
+        assert!(!access.via_trusted_proxy);
+
+        // 6b. Malformed token left of an external trusted proxy must NOT trust 127.0.0.1 further left
+        let mut cdn_cfg = cfg.clone();
+        cdn_cfg.xff_trusted_hosts = vec!["127.0.0.1".to_string(), "203.0.113.10".to_string()];
+        let mut malformed_mid = HeaderMap::new();
+        malformed_mid.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("127.0.0.1, bogus, 203.0.113.10"),
+        );
+        let access = resolve_client_access(&cdn_cfg, local_peer, &malformed_mid);
+        assert_eq!(access.effective_ip, IpAddr::from([203, 0, 113, 10]));
+        assert!(access.via_trusted_proxy);
+        assert!(!access.is_local);
+
+        // 7. Wildcard xff_trusted_hosts = ["*"] still picks rightmost entry and refuses leftmost spoof
+        let mut wildcard_cfg = cfg.clone();
+        wildcard_cfg.xff_trusted_hosts = vec!["*".to_string()];
+        let access = resolve_client_access(&wildcard_cfg, local_peer, &spoofed);
+        assert_eq!(access.effective_ip, IpAddr::from([198, 51, 100, 7]));
+        assert!(access.via_trusted_proxy);
+        assert!(!access.is_local);
     }
 }

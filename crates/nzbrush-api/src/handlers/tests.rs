@@ -2671,3 +2671,154 @@ async fn test_auth_error_log_sanitizes_mode_and_throttles_per_client_ip() {
 
     handle.abort();
 }
+
+#[test]
+fn test_auth_log_throttle_global_and_per_ip_budgets() {
+    use super::{AuthLogDecision, AuthLogThrottle};
+    use std::time::{Duration, Instant};
+
+    let t0 = Instant::now();
+
+    // 1. Rotating through 60 distinct IPs within 60s:
+    //    50 EmitWarn + 1 EmitGlobalCapSummary + 9 Throttled.
+    let mut global_throttle = AuthLogThrottle::new(t0);
+    let mut emit_warns = 0usize;
+    let mut cap_summaries = 0usize;
+    let mut throttled = 0usize;
+    for i in 0..60 {
+        let ip = format!("198.51.100.{}", i + 1);
+        match global_throttle.check(&ip, t0) {
+            AuthLogDecision::EmitWarn { suppressed_prior } => {
+                assert_eq!(suppressed_prior, 0);
+                emit_warns += 1;
+            }
+            AuthLogDecision::EmitGlobalCapSummary {
+                global_cap,
+                window_secs,
+            } => {
+                assert_eq!(global_cap, 50);
+                assert_eq!(window_secs, 60);
+                cap_summaries += 1;
+            }
+            AuthLogDecision::Throttled { suppressed } => {
+                assert!(suppressed >= 2);
+                throttled += 1;
+            }
+        }
+    }
+    assert_eq!(emit_warns, 50);
+    assert_eq!(cap_summaries, 1);
+    assert_eq!(throttled, 9);
+
+    // 2. Advancing clock by 61s resets global window and reports exact prior suppressed count (10).
+    let t1 = t0 + Duration::from_secs(61);
+    assert_eq!(
+        global_throttle.check("198.51.100.200", t1),
+        AuthLogDecision::EmitWarn {
+            suppressed_prior: 10,
+        }
+    );
+    // Subsequent WARN in the same new window reports 0 prior suppressed.
+    assert_eq!(
+        global_throttle.check("198.51.100.201", t1),
+        AuthLogDecision::EmitWarn {
+            suppressed_prior: 0,
+        }
+    );
+
+    // 3. Single IP burst of 15 hits emits 5 EmitWarn + 10 Throttled, then carries 10 after 61s.
+    let mut per_ip_throttle = AuthLogThrottle::new(t0);
+    let mut ip_warns = 0usize;
+    let mut ip_throttled = 0usize;
+    for _ in 0..15 {
+        match per_ip_throttle.check("203.0.113.99", t0) {
+            AuthLogDecision::EmitWarn { suppressed_prior } => {
+                assert_eq!(suppressed_prior, 0);
+                ip_warns += 1;
+            }
+            AuthLogDecision::Throttled { suppressed } => {
+                ip_throttled += 1;
+                assert_eq!(suppressed, ip_throttled as u64);
+            }
+            AuthLogDecision::EmitGlobalCapSummary { .. } => {
+                panic!("single-IP burst of 15 hits must not trigger global cap");
+            }
+        }
+    }
+    assert_eq!(ip_warns, 5);
+    assert_eq!(ip_throttled, 10);
+    assert_eq!(
+        per_ip_throttle.check("203.0.113.99", t1),
+        AuthLogDecision::EmitWarn {
+            suppressed_prior: 10,
+        }
+    );
+}
+
+#[tokio::test]
+async fn test_xff_spoofed_local_ip_rejected_and_logged_with_real_client_ip() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::with_base_dir(dir.path());
+    cfg.api_key = "test-api-key".into();
+    cfg.inet_exposure = nzbrush_core::config::InetExposure::LocalOnly;
+    cfg.xff_trusted_hosts = vec!["127.0.0.1".into()];
+    cfg.logging.log_to_file = false;
+    cfg.logging.log_level = 2;
+    let engine = NzbEngine::new(cfg).unwrap();
+    let cfg_snap = engine.config_snapshot();
+    let rt = nzbrush_core::logging::init_global_logging(
+        &cfg_snap.logging,
+        cfg_snap.effective_log_dir(),
+        nzbrush_core::logging::ConsoleSink::None,
+        None,
+    );
+    engine.attach_logging_runtime(rt);
+    engine.update_config(|c| c.logging.log_to_file = false);
+    engine.apply_logging_config();
+
+    let (addr, handle) = spawn_http_server(engine.clone(), "127.0.0.1:0")
+        .await
+        .unwrap();
+    let base = format!("http://{addr}/api");
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // Attacker spoofs `127.0.0.1` leftmost while trusted proxy appends external `198.51.100.77`:
+    // `LocalOnly` MUST reject with 403 and log `client_ip=198.51.100.77` (not `127.0.0.1`).
+    let spoofed_resp = client
+        .get(format!("{base}?mode=queue&apikey=test-api-key"))
+        .header("x-forwarded-for", "127.0.0.1, 198.51.100.77")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(spoofed_resp.status(), 403);
+
+    // Legitimate local proxy-forwarded request (`127.0.0.1` only) still succeeds.
+    let local_resp = client
+        .get(format!("{base}?mode=queue&apikey=test-api-key"))
+        .header("x-forwarded-for", "127.0.0.1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(local_resp.status(), 200);
+
+    let logs: Value = client
+        .get(format!(
+            "{base}?mode=get_logs&component=api&level=0&limit=50&q=198.51.100.77&apikey=test-api-key"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let entries = logs["entries"].as_array().unwrap();
+    assert!(
+        entries.iter().any(|e| {
+            let msg = e["message"].as_str().unwrap_or("");
+            msg.contains("client_ip=198.51.100.77") && msg.contains("status=403")
+        }),
+        "expected 403 warning attributed to real client IP 198.51.100.77, got: {entries:?}"
+    );
+
+    handle.abort();
+}
