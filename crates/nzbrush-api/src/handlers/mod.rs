@@ -46,6 +46,7 @@ use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use nzbrush_core::config::{redact_url_secrets, redact_urls_in_text, Config};
+use nzbrush_engine::engine::LogQuery;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -109,11 +110,62 @@ pub async fn api_get_handler(
     .await
 }
 
+fn is_noisy_polling_mode(mode: &str) -> bool {
+    matches!(
+        mode,
+        "queue"
+            | "qstatus"
+            | "status"
+            | "fullstatus"
+            | "get_logs"
+            | "history"
+            | "warnings"
+            | "server_stats"
+            | "version"
+    )
+}
+
+fn emit_api_audit_log(enabled: bool, mode: &str, status: StatusCode, started: Instant) {
+    if !enabled {
+        return;
+    }
+    let duration_ms = started.elapsed().as_millis() as u64;
+    let status_code = status.as_u16();
+    if is_noisy_polling_mode(mode) {
+        tracing::trace!(
+            component = "api",
+            mode = %mode,
+            status = status_code,
+            duration_ms,
+            "API request"
+        );
+    } else {
+        tracing::debug!(
+            component = "api",
+            mode = %mode,
+            status = status_code,
+            duration_ms,
+            "API request"
+        );
+    }
+}
+
 fn auth_error_response(
     params: &HashMap<String, String>,
     code: StatusCode,
     err_msg: &str,
 ) -> Response {
+    let mode = params
+        .get("mode")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    tracing::warn!(
+        component = "api",
+        mode = %mode,
+        status = code.as_u16(),
+        reason = %err_msg,
+        "API authentication or authorization rejected"
+    );
     let output_fmt = params.get("output").map(|s| s.as_str()).unwrap_or("json");
     format_api_response(
         code,
@@ -515,6 +567,7 @@ async fn dispatch_api(
     uploaded: Option<(String, Vec<u8>)>,
     is_post: bool,
 ) -> Response {
+    let req_start = Instant::now();
     let engine = state.engine.clone();
     let output_fmt = params
         .get("output")
@@ -526,6 +579,7 @@ async fn dispatch_api(
         .unwrap_or_default();
 
     let cfg = engine.config_snapshot();
+    let api_logging = cfg.logging.api_logging;
     let client = resolve_client_access(&cfg, peer, &headers);
     let provided_key = extract_provided_key(&params, &headers);
     let key_scope = evaluate_key(&cfg, provided_key);
@@ -551,6 +605,12 @@ async fn dispatch_api(
 
     if mode == "login" {
         if !is_post {
+            emit_api_audit_log(
+                api_logging,
+                &mode,
+                StatusCode::METHOD_NOT_ALLOWED,
+                req_start,
+            );
             return auth_error_response(
                 &params,
                 StatusCode::METHOD_NOT_ALLOWED,
@@ -558,12 +618,19 @@ async fn dispatch_api(
             );
         }
         let (st, payload, cookie) = web_api::handle_login(&state, &params, &headers, &client);
+        emit_api_audit_log(api_logging, &mode, st, req_start);
         let resp = format_api_response(st, &output_fmt, payload);
         return web_api::attach_set_cookie(resp, cookie);
     }
     if mode == "logout" {
         if let Some(ref csrf_tok) = session_csrf {
             if !is_post {
+                emit_api_audit_log(
+                    api_logging,
+                    &mode,
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    req_start,
+                );
                 return auth_error_response(
                     &params,
                     StatusCode::METHOD_NOT_ALLOWED,
@@ -572,10 +639,12 @@ async fn dispatch_api(
             }
             if let Err(msg) = verify_session_csrf(&headers, csrf_tok, client.peer_is_trusted_proxy)
             {
+                emit_api_audit_log(api_logging, &mode, StatusCode::FORBIDDEN, req_start);
                 return auth_error_response(&params, StatusCode::FORBIDDEN, msg);
             }
         }
         let (st, payload, cookie) = web_api::handle_logout(&state, &headers, &client);
+        emit_api_audit_log(api_logging, &mode, st, req_start);
         let resp = format_api_response(st, &output_fmt, payload);
         return web_api::attach_set_cookie(resp, cookie);
     }
@@ -583,6 +652,12 @@ async fn dispatch_api(
     // Enforce method + CSRF protection for cookie-authenticated web sessions on all non-readonly modes.
     if auth_via == "session" && !is_session_readonly_mode(&mode, &params) {
         if !is_post {
+            emit_api_audit_log(
+                api_logging,
+                &mode,
+                StatusCode::METHOD_NOT_ALLOWED,
+                req_start,
+            );
             return auth_error_response(
                 &params,
                 StatusCode::METHOD_NOT_ALLOWED,
@@ -591,13 +666,16 @@ async fn dispatch_api(
         }
         let csrf_tok = session_csrf.as_deref().unwrap_or("");
         if let Err(msg) = verify_session_csrf(&headers, csrf_tok, client.peer_is_trusted_proxy) {
+            emit_api_audit_log(api_logging, &mode, StatusCode::FORBIDDEN, req_start);
             return auth_error_response(&params, StatusCode::FORBIDDEN, msg);
         }
     }
 
     let action_name = params.get("name").map(String::as_str);
     if let Err(err_msg) = authorize_api_action(&cfg, &mode, action_name, scope, &client) {
-        return auth_error_response(&params, auth_failure_status(scope), err_msg);
+        let code = auth_failure_status(scope);
+        emit_api_audit_log(api_logging, &mode, code, req_start);
+        return auth_error_response(&params, code, err_msg);
     }
 
     let caller = ApiCaller {
@@ -608,7 +686,11 @@ async fn dispatch_api(
         client,
         headers,
     };
+    let audit_mode = api_logging.then(|| mode.clone());
     let (status, payload) = route_api_mode(state, cfg, mode, params, uploaded, caller).await;
+    if let Some(ref logged_mode) = audit_mode {
+        emit_api_audit_log(true, logged_mode, status, req_start);
+    }
     format_api_response(status, &output_fmt, payload)
 }
 
@@ -900,29 +982,58 @@ pub(crate) async fn route_api_mode(
             let lvl = params
                 .get("level")
                 .or_else(|| params.get("value"))
-                .and_then(|s| s.trim().parse::<u8>().ok())
+                .and_then(|s| parse_log_level_param(s))
                 .unwrap_or(1)
-                .min(2);
+                .min(3);
             engine.set_log_level(lvl);
-            (StatusCode::OK, json!({ "status": true, "loglevel": lvl }))
+            (
+                StatusCode::OK,
+                json!({ "status": true, "loglevel": engine.log_level() }),
+            )
         }
         "get_logs" => {
             let lvl = params
                 .get("level")
-                .and_then(|s| s.trim().parse::<u8>().ok())
-                .unwrap_or_else(|| engine.log_level());
+                .or_else(|| params.get("loglevel"))
+                .and_then(|s| parse_log_level_param(s))
+                .unwrap_or_else(|| engine.log_level())
+                .min(3);
             let limit = params
                 .get("limit")
                 .and_then(|s| s.trim().parse::<usize>().ok())
-                .unwrap_or(100);
-            let logs = engine.recent_logs(lvl, limit);
+                .unwrap_or(100)
+                .clamp(1, 2000);
+            let nzo_id = params
+                .get("nzo_id")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let component = params
+                .get("component")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let search = params
+                .get("q")
+                .or_else(|| params.get("search"))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let logs = engine.query_logs(&LogQuery {
+                max_level: lvl,
+                limit,
+                component,
+                nzo_id,
+                search,
+            });
             (
                 StatusCode::OK,
                 json!({
                     "status": true,
                     "loglevel": engine.log_level(),
-                    "output_mode": "stderr + in-memory ring buffer",
-                    "logfile": cfg.admin_dir.join("nzbrush.log").to_string_lossy(),
+                    "output_mode": engine.log_output_mode(),
+                    "logfile": cfg.log_file_path().to_string_lossy(),
+                    "log_to_file": cfg.logging.log_to_file,
+                    "log_format": cfg.logging.log_format.as_str(),
+                    "max_log_size": cfg.logging.clamped_max_log_size(),
+                    "log_backups": cfg.logging.clamped_log_backups(),
                     "entries": logs,
                 }),
             )
@@ -1111,6 +1222,23 @@ fn parse_bool_param(val: Option<&String>, default: bool) -> bool {
         Some("1" | "true" | "yes" | "on") => true,
         Some("0" | "false" | "no" | "off") => false,
         _ => default,
+    }
+}
+
+pub(super) fn parse_log_level_param(raw: &str) -> Option<u8> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(n) = trimmed.parse::<u8>() {
+        return Some(n.min(3));
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "error" | "err" | "warn" | "warning" => Some(0),
+        "info" => Some(1),
+        "debug" => Some(2),
+        "trace" => Some(3),
+        _ => None,
     }
 }
 

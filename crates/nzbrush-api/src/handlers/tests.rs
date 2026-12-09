@@ -1939,3 +1939,625 @@ async fn test_quick_check_ext_ignore_config_api_and_special_reset() {
 
     handle.abort();
 }
+
+#[tokio::test]
+async fn test_logging_config_get_and_set_api() {
+    use nzbrush_core::config::{LogFormat, LoggingConfig};
+
+    let (tmp, engine, base, handle) = setup_test_api(false).await;
+    let client = reqwest::Client::new();
+    let expected_log_dir = engine.config_snapshot().admin_dir.join("logs");
+    let expected_log_file = expected_log_dir.join("nzbrush.log");
+
+    // 1. Default get_config returns real [logging] defaults and misc.api_logging.
+    let full_cfg: Value = client
+        .get(format!("{base}?mode=get_config&apikey=test-api-key"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let log_sec = &full_cfg["config"]["logging"];
+    assert_eq!(log_sec["log_level"], 1);
+    assert_eq!(log_sec["log_to_file"], true);
+    assert_eq!(log_sec["max_log_size"], 5_242_880);
+    assert_eq!(log_sec["log_backups"], 5);
+    assert_eq!(log_sec["log_format"], "text");
+    assert_eq!(log_sec["api_logging"], false);
+    assert_eq!(
+        log_sec["log_dir"],
+        expected_log_dir.to_string_lossy().as_ref()
+    );
+    assert_eq!(
+        log_sec["logfile"],
+        expected_log_file.to_string_lossy().as_ref()
+    );
+    assert_eq!(full_cfg["config"]["misc"]["api_logging"], false);
+
+    // Filtered section=logging&keyword=log_format
+    let kw_cfg: Value = client
+        .get(format!(
+            "{base}?mode=get_config&section=logging&keyword=log_format&apikey=test-api-key"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(kw_cfg["config"]["logging"].as_object().unwrap().len(), 1);
+    assert_eq!(kw_cfg["config"]["logging"]["log_format"], "text");
+
+    // fullstatus exposes real logfile and logging metadata.
+    let st_body: Value = client
+        .get(format!("{base}?mode=fullstatus&apikey=test-api-key"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let st = &st_body["status"];
+    assert_eq!(st["logfile"], expected_log_file.to_string_lossy().as_ref());
+    assert_eq!(st["log_to_file"], true);
+    assert_eq!(st["log_format"], "text");
+    assert_eq!(st["max_log_size"], 5_242_880);
+    assert_eq!(st["log_backups"], 5);
+    assert_eq!(st["loglevel"], "1");
+    assert!(st["log_output_mode"]
+        .as_str()
+        .unwrap()
+        .contains("rotating file"));
+
+    // 2. set_config logging.log_level (numeric, label, clamp, invalid rejection)
+    let r: Value = client
+        .post(format!(
+            "{base}?mode=set_config&section=logging&keyword=log_level&value=trace&apikey=test-api-key"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r["status"], true);
+    assert_eq!(r["config"]["logging"]["log_level"], 3);
+    assert_eq!(engine.log_level(), 3);
+    assert_eq!(engine.config_snapshot().logging.log_level, 3);
+
+    let r_clamp: Value = client
+        .post(format!(
+            "{base}?mode=set_config&section=logging&keyword=log_level&value=99&apikey=test-api-key"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r_clamp["status"], true);
+    assert_eq!(r_clamp["config"]["logging"]["log_level"], 3);
+
+    let bad_lvl = client
+        .post(format!(
+            "{base}?mode=set_config&section=logging&keyword=log_level&value=bogus&apikey=test-api-key"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_lvl.status(), 400);
+    let bad_lvl_body: Value = bad_lvl.json().await.unwrap();
+    assert_eq!(bad_lvl_body["status"], false);
+
+    // 3. set_config logging.max_log_size ("10M", min/max clamp, invalid rejection)
+    let r_10m: Value = client
+        .post(format!(
+            "{base}?mode=set_config&section=logging&keyword=max_log_size&value=10M&apikey=test-api-key"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r_10m["status"], true);
+    assert_eq!(r_10m["config"]["logging"]["max_log_size"], 10 * 1024 * 1024);
+    assert_eq!(
+        engine.config_snapshot().logging.max_log_size,
+        10 * 1024 * 1024
+    );
+
+    let r_min: Value = client
+        .post(format!(
+            "{base}?mode=set_config&section=logging&keyword=max_log_size&value=100&apikey=test-api-key"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r_min["status"], true);
+    assert_eq!(
+        r_min["config"]["logging"]["max_log_size"],
+        LoggingConfig::MIN_MAX_LOG_SIZE
+    );
+
+    let r_max: Value = client
+        .post(format!(
+            "{base}?mode=set_config&section=logging&keyword=max_log_size&value=2G&apikey=test-api-key"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r_max["status"], true);
+    assert_eq!(
+        r_max["config"]["logging"]["max_log_size"],
+        LoggingConfig::MAX_MAX_LOG_SIZE
+    );
+
+    let bad_size = client
+        .post(format!(
+            "{base}?mode=set_config&section=logging&keyword=max_log_size&value=50%25&apikey=test-api-key"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_size.status(), 400);
+    assert_eq!(bad_size.json::<Value>().await.unwrap()["status"], false);
+
+    // 4. set_config logging.log_backups (valid + clamp)
+    let r_bk: Value = client
+        .post(format!(
+            "{base}?mode=set_config&section=logging&keyword=log_backups&value=12&apikey=test-api-key"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r_bk["status"], true);
+    assert_eq!(r_bk["config"]["logging"]["log_backups"], 12);
+
+    let r_bk_max: Value = client
+        .post(format!(
+            "{base}?mode=set_config&section=logging&keyword=log_backups&value=999&apikey=test-api-key"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r_bk_max["status"], true);
+    assert_eq!(
+        r_bk_max["config"]["logging"]["log_backups"],
+        LoggingConfig::MAX_LOG_BACKUPS
+    );
+
+    // 5. set_config logging.log_to_file
+    let r_ltf: Value = client
+        .post(format!(
+            "{base}?mode=set_config&section=logging&keyword=log_to_file&value=false&apikey=test-api-key"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r_ltf["status"], true);
+    assert_eq!(r_ltf["config"]["logging"]["log_to_file"], false);
+    assert!(!engine.config_snapshot().logging.log_to_file);
+
+    let r_ltf_on: Value = client
+        .post(format!(
+            "{base}?mode=set_config&section=logging&keyword=log_to_file&value=1&apikey=test-api-key"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r_ltf_on["status"], true);
+    assert_eq!(r_ltf_on["config"]["logging"]["log_to_file"], true);
+
+    // 6. set_config logging.log_format ("json" and invalid value rejection)
+    let r_fmt: Value = client
+        .post(format!(
+            "{base}?mode=set_config&section=logging&keyword=log_format&value=json&apikey=test-api-key"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r_fmt["status"], true);
+    assert_eq!(r_fmt["config"]["logging"]["log_format"], "json");
+    assert_eq!(engine.config_snapshot().logging.log_format, LogFormat::Json);
+
+    let bad_fmt = client
+        .post(format!(
+            "{base}?mode=set_config&section=logging&keyword=log_format&value=xml&apikey=test-api-key"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_fmt.status(), 400);
+    let bad_fmt_body: Value = bad_fmt.json().await.unwrap();
+    assert_eq!(bad_fmt_body["status"], false);
+    assert!(bad_fmt_body["error"].as_str().is_some());
+    assert_eq!(engine.config_snapshot().logging.log_format, LogFormat::Json);
+
+    // 7. set_config logging.api_logging and SABnzbd-compatible misc.api_logging
+    let r_api_on: Value = client
+        .post(format!(
+            "{base}?mode=set_config&section=logging&keyword=api_logging&value=1&apikey=test-api-key"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r_api_on["status"], true);
+    assert_eq!(r_api_on["config"]["logging"]["api_logging"], true);
+    assert!(engine.config_snapshot().logging.api_logging);
+
+    let r_api_off: Value = client
+        .post(format!(
+            "{base}?mode=set_config&section=misc&keyword=api_logging&value=0&apikey=test-api-key"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r_api_off["status"], true);
+    assert_eq!(r_api_off["config"]["misc"]["api_logging"], false);
+    assert!(!engine.config_snapshot().logging.api_logging);
+
+    // 8. set_config logging.log_dir (custom dir + empty reset to default)
+    let custom_log_dir = tmp.path().join("custom_logs");
+    let custom_dir_str = custom_log_dir.to_string_lossy().into_owned();
+    let r_dir: Value = client
+        .post(format!("{base}?mode=set_config&apikey=test-api-key"))
+        .form(&[
+            ("section", "logging"),
+            ("keyword", "log_dir"),
+            ("value", custom_dir_str.as_str()),
+        ])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r_dir["status"], true);
+    assert_eq!(r_dir["config"]["logging"]["log_dir"], custom_dir_str);
+    assert!(
+        custom_log_dir.is_dir(),
+        "apply_logging_config should create custom log_dir"
+    );
+    assert_eq!(
+        engine.config_snapshot().log_file_path(),
+        custom_log_dir.join("nzbrush.log")
+    );
+
+    let r_dir_reset: Value = client
+        .post(format!(
+            "{base}?mode=set_config&section=logging&keyword=log_dir&value=&apikey=test-api-key"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r_dir_reset["status"], true);
+    assert_eq!(
+        r_dir_reset["config"]["logging"]["log_dir"],
+        expected_log_dir.to_string_lossy().as_ref()
+    );
+    assert!(engine.config_snapshot().logging.log_dir.is_none());
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn test_set_loglevel_and_get_logs_filtering() {
+    use nzbrush_core::config::LoggingConfig;
+
+    let (_tmp, engine, base, handle) = setup_test_api(false).await;
+    let client = reqwest::Client::new();
+
+    // Attach unified LoggingRuntime (stderr disabled, file disabled so temp dir drop is clean)
+    let cfg_snap = engine.config_snapshot();
+    let rt_cfg = LoggingConfig {
+        log_level: 3,
+        log_to_file: false,
+        ..Default::default()
+    };
+    let rt = nzbrush_core::logging::init_global_logging(
+        &rt_cfg,
+        cfg_snap.effective_log_dir(),
+        nzbrush_core::logging::ConsoleSink::None,
+        None,
+    );
+    engine.attach_logging_runtime(rt);
+    engine.update_config(|c| c.logging.log_to_file = false);
+    engine.apply_logging_config();
+
+    // 1. set_loglevel persists cfg.logging.log_level and supports level 3 (TRACE)
+    let lvl_resp: Value = client
+        .post(format!(
+            "{base}?mode=set_loglevel&level=3&apikey=test-api-key"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(lvl_resp["status"], true);
+    assert_eq!(lvl_resp["loglevel"], 3);
+    assert_eq!(engine.log_level(), 3);
+    assert_eq!(engine.config_snapshot().logging.log_level, 3);
+
+    // Clamping > 3 returns 3
+    let lvl_clamp: Value = client
+        .post(format!(
+            "{base}?mode=set_loglevel&value=7&apikey=test-api-key"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(lvl_clamp["status"], true);
+    assert_eq!(lvl_clamp["loglevel"], 3);
+
+    // 2. Emit structured tracing events across distinct nzo_id, component, and severity levels
+    tracing::info!(
+        component = "download",
+        nzo_id = "nzo-log-filter-a",
+        "phase1-alpha-download-event"
+    );
+    tracing::debug!(
+        component = "par2",
+        nzo_id = "nzo-log-filter-a",
+        "phase1-beta-par2-verify"
+    );
+    tracing::trace!(
+        component = "nntp",
+        nzo_id = "nzo-log-filter-b",
+        "phase1-gamma-nntp-frame"
+    );
+
+    // 3. Default get_logs preserves backwards-compatible payload fields plus new logging metadata
+    let default_logs: Value = client
+        .get(format!("{base}?mode=get_logs&apikey=test-api-key"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(default_logs["status"], true);
+    assert_eq!(default_logs["loglevel"], 3);
+    assert_eq!(
+        default_logs["logfile"],
+        engine
+            .config_snapshot()
+            .log_file_path()
+            .to_string_lossy()
+            .as_ref()
+    );
+    assert!(default_logs["output_mode"]
+        .as_str()
+        .unwrap()
+        .contains("in-memory ring buffer"));
+    assert_eq!(default_logs["log_to_file"], false);
+    assert_eq!(default_logs["log_format"], "text");
+    assert_eq!(default_logs["max_log_size"], 5_242_880);
+    assert_eq!(default_logs["log_backups"], 5);
+    assert!(default_logs["entries"].as_array().is_some());
+
+    // 4. Filter by nzo_id
+    let by_job: Value = client
+        .get(format!(
+            "{base}?mode=get_logs&nzo_id=nzo-log-filter-a&apikey=test-api-key"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let job_entries = by_job["entries"].as_array().unwrap();
+    assert_eq!(job_entries.len(), 2);
+    assert!(job_entries
+        .iter()
+        .all(|e| e["nzo_id"] == "nzo-log-filter-a"));
+
+    // 5. Filter by nzo_id + component
+    let by_comp: Value = client
+        .get(format!(
+            "{base}?mode=get_logs&nzo_id=nzo-log-filter-a&component=par2&apikey=test-api-key"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let comp_entries = by_comp["entries"].as_array().unwrap();
+    assert_eq!(comp_entries.len(), 1);
+    assert_eq!(comp_entries[0]["component"], "par2");
+    assert!(comp_entries[0]["message"]
+        .as_str()
+        .unwrap()
+        .contains("phase1-beta-par2-verify"));
+
+    // 6. Filter by nzo_id + max level
+    let by_level: Value = client
+        .get(format!(
+            "{base}?mode=get_logs&nzo_id=nzo-log-filter-a&loglevel=1&apikey=test-api-key"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let level_entries = by_level["entries"].as_array().unwrap();
+    assert_eq!(level_entries.len(), 1);
+    assert!(level_entries[0]["message"]
+        .as_str()
+        .unwrap()
+        .contains("phase1-alpha-download-event"));
+
+    // 7. Filter by q / search
+    let by_q: Value = client
+        .get(format!(
+            "{base}?mode=get_logs&q=phase1-gamma-nntp&apikey=test-api-key"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let q_entries = by_q["entries"].as_array().unwrap();
+    assert_eq!(q_entries.len(), 1);
+    assert_eq!(q_entries[0]["nzo_id"], "nzo-log-filter-b");
+    assert_eq!(q_entries[0]["level"], 3);
+
+    // 8. Verify api_logging audit trace (DEBUG for action, TRACE for polling) + auth rejection WARN without secret leak
+    let enable_audit: Value = client
+        .post(format!(
+            "{base}?mode=set_config&section=logging&keyword=api_logging&value=true&apikey=test-api-key"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(enable_audit["status"], true);
+
+    let bad_auth = client
+        .get(format!(
+            "{base}?mode=pause&apikey=super-secret-wrong-key-98765"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_auth.status(), 401);
+
+    let _ = client
+        .get(format!("{base}?mode=version&apikey=test-api-key"))
+        .send()
+        .await
+        .unwrap();
+    let _ = client
+        .get(format!("{base}?mode=pause&apikey=test-api-key"))
+        .send()
+        .await
+        .unwrap();
+
+    let api_logs: Value = client
+        .get(format!(
+            "{base}?mode=get_logs&component=api&level=3&limit=200&apikey=test-api-key"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let api_entries = api_logs["entries"].as_array().unwrap();
+    assert!(
+        api_entries.iter().any(|e| {
+            e["level_name"] == "WARNING"
+                && e["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("status=401") && m.contains("mode=pause"))
+        }),
+        "expected WARNING auth rejection log entry, got: {api_entries:?}"
+    );
+    assert!(
+        api_entries.iter().all(|e| {
+            !e["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("super-secret-wrong-key-98765")
+        }),
+        "invalid API key must never be logged"
+    );
+    assert!(
+        api_entries.iter().any(|e| {
+            e["level_name"] == "DEBUG"
+                && e["message"].as_str().is_some_and(|m| {
+                    m.contains("API request")
+                        && m.contains("mode=pause")
+                        && m.contains("status=200")
+                })
+        }),
+        "expected DEBUG API audit log for action mode=pause, got: {api_entries:?}"
+    );
+    assert!(
+        api_entries.iter().any(|e| {
+            e["level_name"] == "TRACE"
+                && e["message"].as_str().is_some_and(|m| {
+                    m.contains("API request")
+                        && m.contains("mode=version")
+                        && m.contains("status=200")
+                })
+        }),
+        "expected TRACE API audit log for polling mode=version, got: {api_entries:?}"
+    );
+
+    // 9. special_meta exposes api_logging and reset_special resets it to false
+    let sp_meta: Value = client
+        .get(format!("{base}?mode=special_meta&apikey=test-api-key"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let api_log_item = sp_meta["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|it| it["key"] == "api_logging")
+        .expect("special_meta must include api_logging");
+    assert_eq!(api_log_item["default"], false);
+    assert_eq!(api_log_item["current"], true);
+    assert_eq!(api_log_item["is_default"], false);
+
+    let reset_resp: Value = client
+        .post(format!(
+            "{base}?mode=reset_special&key=api_logging&apikey=test-api-key"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reset_resp["status"], true);
+    assert!(!engine.config_snapshot().logging.api_logging);
+
+    handle.abort();
+}

@@ -145,11 +145,18 @@ pub(super) fn handle_status(engine: &NzbEngine, full: bool) -> (StatusCode, Valu
     );
     obj.insert(
         "logfile".into(),
-        json!(cfg.admin_dir.join("nzbrush.log").to_string_lossy()),
+        json!(cfg.log_file_path().to_string_lossy()),
+    );
+    obj.insert("log_output_mode".into(), json!(engine.log_output_mode()));
+    obj.insert("log_to_file".into(), json!(cfg.logging.log_to_file));
+    obj.insert("log_format".into(), json!(cfg.logging.log_format.as_str()));
+    obj.insert(
+        "max_log_size".into(),
+        json!(cfg.logging.clamped_max_log_size()),
     );
     obj.insert(
-        "log_output_mode".into(),
-        json!("stderr + in-memory ring buffer"),
+        "log_backups".into(),
+        json!(cfg.logging.clamped_log_backups()),
     );
     obj.insert("weblogfile".into(), Value::Null);
     obj.insert("loglevel".into(), json!(engine.log_level().to_string()));

@@ -141,6 +141,14 @@ pub(crate) fn handle_login(
             let elapsed = now.saturating_sub(last_ts);
             if count >= LOGIN_MAX_FAILURES && elapsed < LOGIN_LOCKOUT_SECS {
                 let retry_after = LOGIN_LOCKOUT_SECS - elapsed;
+                tracing::warn!(
+                    component = "api",
+                    mode = "login",
+                    status = StatusCode::TOO_MANY_REQUESTS.as_u16(),
+                    client_ip = %client.effective_ip,
+                    retry_after_secs = retry_after,
+                    "Web login rate-limited"
+                );
                 return (
                     StatusCode::TOO_MANY_REQUESTS,
                     json!({
@@ -167,6 +175,13 @@ pub(crate) fn handle_login(
             entry.0 = entry.0.saturating_add(1);
         }
         entry.1 = now;
+        tracing::warn!(
+            component = "api",
+            mode = "login",
+            status = StatusCode::UNAUTHORIZED.as_u16(),
+            client_ip = %client.effective_ip,
+            "Web login rejected: invalid credentials"
+        );
         return (
             StatusCode::UNAUTHORIZED,
             json!({ "status": false, "error": "Invalid username or password" }),
@@ -656,6 +671,7 @@ fn handle_special_meta(cfg: &Config) -> (StatusCode, Value) {
         special_entry("sevenz_bin", "optional_path", json!(def.sevenz_bin), json!(cfg.sevenz_bin), "hot", "Optional external 7z binary path override (built-in native 7z used by default)", "supported"),
         special_entry("par2_bin", "optional_path", json!(def.par2_bin), json!(cfg.par2_bin), "hot", "Optional external par2 binary path override (built-in native PAR2 used by default)", "supported"),
         special_entry("allowed_root_dirs", "csv", json!(def.allowed_root_dirs.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>().join(",")), json!(cfg.allowed_root_dirs.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>().join(",")), "hot", "Explicit filesystem boundary roots permitted for writes and cleanup", "supported"),
+        special_entry("api_logging", "boolean", json!(def.logging.api_logging), json!(cfg.logging.api_logging), "hot", "Emit per-request HTTP API audit logs at DEBUG level (TRACE for noisy polling modes)", "supported"),
     ];
     (StatusCode::OK, json!({ "status": true, "items": items }))
 }
@@ -718,9 +734,13 @@ fn handle_reset_special(
         "sevenz_bin" => cfg.sevenz_bin = None,
         "par2_bin" => cfg.par2_bin = None,
         "allowed_root_dirs" => cfg.allowed_root_dirs = def.allowed_root_dirs,
+        "api_logging" => cfg.logging.api_logging = def.logging.api_logging,
         _ => ok = false,
     });
     if ok {
+        if key == "api_logging" {
+            engine.apply_logging_config();
+        }
         (StatusCode::OK, json!({ "status": true, "key": key }))
     } else {
         (
@@ -1005,6 +1025,7 @@ fn validate_backup_destination(
         norm(&cfg.admin_dir.join("nzbrush.toml")),
         norm(&cfg.admin_dir.join("ui_prefs.json")),
         norm(&cfg.admin_dir.join("nzbrush.log")),
+        norm(&cfg.log_file_path()),
     ];
     if let Some(cfg_path) = engine.config_path() {
         protected.push(norm(&cfg_path));
@@ -1075,6 +1096,7 @@ fn handle_restore_config(
                 || loaded.port != cfg.port
                 || loaded.url_base != cfg.url_base;
             engine.update_config(|c| *c = loaded);
+            engine.apply_logging_config();
             if web_creds_changed {
                 state.sessions.lock().clear();
             }

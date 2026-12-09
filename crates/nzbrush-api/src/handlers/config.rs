@@ -1,11 +1,13 @@
-use super::{format_bandwidth_max, parse_bool_param, parse_speed_limit_spec};
+use super::{
+    format_bandwidth_max, parse_bool_param, parse_log_level_param, parse_speed_limit_spec,
+};
 use crate::{web_api, ApiState};
 use axum::http::StatusCode;
 use nzbrush_core::config::{
     mask_secret, redact_url_secrets, CategoryConfig, Config, DupAction, EncryptedArchivePolicy,
-    IndexerConfig, InetExposure, IpVersion, NotificationChannel, NotificationChannelKind,
-    PostProcessLevel, Priority, QuotaPeriod, ServerConfig, TlsVerifyLevel, UnwantedExtAction,
-    SECRET_MASK,
+    IndexerConfig, InetExposure, IpVersion, LogFormat, LoggingConfig, NotificationChannel,
+    NotificationChannelKind, PostProcessLevel, Priority, QuotaPeriod, ServerConfig, TlsVerifyLevel,
+    UnwantedExtAction, SECRET_MASK,
 };
 use nzbrush_engine::engine::NzbEngine;
 use serde_json::{json, Map, Value};
@@ -269,6 +271,7 @@ fn build_misc_config_map(cfg: &Config) -> Map<String, Value> {
     );
     m.insert("script_timeout_secs".into(), json!(cfg.script_timeout_secs));
     m.insert("nscript_parameters".into(), json!(cfg.nscript_parameters));
+    m.insert("api_logging".into(), json!(cfg.logging.api_logging));
     m
 }
 
@@ -434,8 +437,33 @@ fn build_nscript_config(cfg: &Config) -> Value {
     }
 }
 
+fn build_logging_config_map(cfg: &Config) -> Map<String, Value> {
+    let mut m = Map::new();
+    m.insert("log_level".into(), json!(cfg.logging.clamped_log_level()));
+    m.insert(
+        "log_dir".into(),
+        json!(cfg.effective_log_dir().to_string_lossy()),
+    );
+    m.insert(
+        "max_log_size".into(),
+        json!(cfg.logging.clamped_max_log_size()),
+    );
+    m.insert(
+        "log_backups".into(),
+        json!(cfg.logging.clamped_log_backups()),
+    );
+    m.insert("log_to_file".into(), json!(cfg.logging.log_to_file));
+    m.insert("log_format".into(), json!(cfg.logging.log_format.as_str()));
+    m.insert("api_logging".into(), json!(cfg.logging.api_logging));
+    m.insert(
+        "logfile".into(),
+        json!(cfg.log_file_path().to_string_lossy()),
+    );
+    m
+}
+
 pub(super) fn handle_get_config(
-    engine: &NzbEngine,
+    _engine: &NzbEngine,
     cfg: &Config,
     params: &HashMap<String, String>,
 ) -> (StatusCode, Value) {
@@ -447,7 +475,6 @@ pub(super) fn handle_get_config(
         .get("keyword")
         .map(|s| s.trim())
         .filter(|s| !s.is_empty());
-    let log_lvl = engine.log_level();
 
     let mut root = Map::new();
     match section.as_deref() {
@@ -527,14 +554,17 @@ pub(super) fn handle_get_config(
             );
         }
         Some("logging") => {
-            root.insert(
-                "logging".into(),
-                json!({
-                    "log_level": log_lvl,
-                    "max_log_size": 5_242_880,
-                    "log_backups": 5,
-                }),
-            );
+            let mut logging = build_logging_config_map(cfg);
+            if let Some(kw) = keyword {
+                let mut filtered = Map::new();
+                let kl = kw.to_ascii_lowercase();
+                if let Some(v) = logging.remove(&kl) {
+                    filtered.insert(kl, v);
+                }
+                root.insert("logging".into(), Value::Object(filtered));
+            } else {
+                root.insert("logging".into(), Value::Object(logging));
+            }
         }
         Some("ncenter") => {
             let mut obj = build_ncenter_config(cfg);
@@ -613,11 +643,7 @@ pub(super) fn handle_get_config(
             );
             root.insert(
                 "logging".into(),
-                json!({
-                    "log_level": log_lvl,
-                    "max_log_size": 5_242_880,
-                    "log_backups": 5,
-                }),
+                Value::Object(build_logging_config_map(cfg)),
             );
             root.insert("ncenter".into(), build_ncenter_config(cfg));
             root.insert("nscript".into(), build_nscript_config(cfg));
@@ -650,6 +676,21 @@ pub(super) fn handle_set_config(
         .map(|s| s.trim().to_ascii_lowercase())
         .unwrap_or_default();
     let value = params.get("value").map(|s| s.as_str()).unwrap_or("");
+
+    if section == "logging"
+        || (section.is_empty()
+            && matches!(
+                keyword.as_str(),
+                "log_level"
+                    | "max_log_size"
+                    | "log_backups"
+                    | "log_to_file"
+                    | "log_format"
+                    | "log_dir"
+            ))
+    {
+        return handle_set_config_logging(engine, "logging", &keyword, value);
+    }
 
     match keyword.as_str() {
         "speedlimit" => {
@@ -1558,6 +1599,21 @@ pub(super) fn handle_set_config(
                 json!({ "status": true, "config": { "misc": { keyword: v } } }),
             );
         }
+        "api_logging" => {
+            let b = parse_bool_param(Some(&value.to_string()), false);
+            engine.update_config(|c| c.logging.api_logging = b);
+            engine.apply_logging_config();
+            tracing::info!(
+                component = "config",
+                section = "misc",
+                keyword = %keyword,
+                "Updated logging configuration"
+            );
+            return (
+                StatusCode::OK,
+                json!({ "status": true, "config": { "misc": { "api_logging": b } } }),
+            );
+        }
         _ => {
             return (
                 StatusCode::BAD_REQUEST,
@@ -1570,6 +1626,222 @@ pub(super) fn handle_set_config(
         StatusCode::BAD_REQUEST,
         json!({ "status": false, "error": "Invalid config value" }),
     )
+}
+
+fn parse_log_size_bytes(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if s.is_empty() || s.starts_with('-') || s.ends_with('%') {
+        return None;
+    }
+    if let Ok(bytes) = s.parse::<u64>() {
+        return Some(bytes);
+    }
+    let up = s.to_ascii_uppercase();
+    for (suffix, mult) in [
+        ("GIB", 1024u64 * 1024 * 1024),
+        ("GB", 1024u64 * 1024 * 1024),
+        ("G", 1024u64 * 1024 * 1024),
+        ("MIB", 1024u64 * 1024),
+        ("MB", 1024u64 * 1024),
+        ("M", 1024u64 * 1024),
+        ("KIB", 1024u64),
+        ("KB", 1024u64),
+        ("K", 1024u64),
+    ] {
+        if let Some(num) = up.strip_suffix(suffix) {
+            let v: f64 = num.trim().parse().ok()?;
+            if !v.is_finite() || v < 0.0 {
+                return None;
+            }
+            let scaled = (v * mult as f64).round();
+            if scaled >= u64::MAX as f64 {
+                return Some(u64::MAX);
+            }
+            return Some(scaled as u64);
+        }
+    }
+    if let Some(num) = up.strip_suffix('B') {
+        return num.trim().parse::<u64>().ok();
+    }
+    None
+}
+
+fn handle_set_config_logging(
+    engine: &NzbEngine,
+    section: &str,
+    keyword: &str,
+    value: &str,
+) -> (StatusCode, Value) {
+    match keyword {
+        "log_level" => {
+            let Some(lvl) = parse_log_level_param(value) else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    json!({
+                        "status": false,
+                        "error": format!(
+                            "Invalid log_level '{value}' (expected 0..=3 or warn/info/debug/trace)"
+                        ),
+                    }),
+                );
+            };
+            engine.update_config(|c| c.logging.log_level = lvl);
+            engine.apply_logging_config();
+            tracing::info!(
+                component = "config",
+                section = %section,
+                keyword = %keyword,
+                "Updated logging configuration"
+            );
+            (
+                StatusCode::OK,
+                json!({ "status": true, "config": { "logging": { "log_level": lvl } } }),
+            )
+        }
+        "max_log_size" => {
+            let Some(raw_bytes) = parse_log_size_bytes(value) else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    json!({
+                        "status": false,
+                        "error": format!("Invalid max_log_size '{value}'"),
+                    }),
+                );
+            };
+            let clamped = raw_bytes.clamp(
+                LoggingConfig::MIN_MAX_LOG_SIZE,
+                LoggingConfig::MAX_MAX_LOG_SIZE,
+            );
+            engine.update_config(|c| c.logging.max_log_size = clamped);
+            engine.apply_logging_config();
+            tracing::info!(
+                component = "config",
+                section = %section,
+                keyword = %keyword,
+                "Updated logging configuration"
+            );
+            (
+                StatusCode::OK,
+                json!({ "status": true, "config": { "logging": { "max_log_size": clamped } } }),
+            )
+        }
+        "log_backups" => {
+            let Ok(raw_backups) = value.trim().parse::<usize>() else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    json!({
+                        "status": false,
+                        "error": format!("Invalid log_backups '{value}'"),
+                    }),
+                );
+            };
+            let clamped = raw_backups.min(LoggingConfig::MAX_LOG_BACKUPS);
+            engine.update_config(|c| c.logging.log_backups = clamped);
+            engine.apply_logging_config();
+            tracing::info!(
+                component = "config",
+                section = %section,
+                keyword = %keyword,
+                "Updated logging configuration"
+            );
+            (
+                StatusCode::OK,
+                json!({ "status": true, "config": { "logging": { "log_backups": clamped } } }),
+            )
+        }
+        "log_to_file" => {
+            let b = parse_bool_param(Some(&value.to_string()), true);
+            engine.update_config(|c| c.logging.log_to_file = b);
+            engine.apply_logging_config();
+            tracing::info!(
+                component = "config",
+                section = %section,
+                keyword = %keyword,
+                "Updated logging configuration"
+            );
+            (
+                StatusCode::OK,
+                json!({ "status": true, "config": { "logging": { "log_to_file": b } } }),
+            )
+        }
+        "log_format" => {
+            let Some(fmt) = LogFormat::parse_str(value) else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    json!({
+                        "status": false,
+                        "error": format!("Invalid log_format '{value}' (expected 'text' or 'json')"),
+                    }),
+                );
+            };
+            engine.update_config(|c| c.logging.log_format = fmt);
+            engine.apply_logging_config();
+            tracing::info!(
+                component = "config",
+                section = %section,
+                keyword = %keyword,
+                "Updated logging configuration"
+            );
+            (
+                StatusCode::OK,
+                json!({ "status": true, "config": { "logging": { "log_format": fmt.as_str() } } }),
+            )
+        }
+        "log_dir" => {
+            let trimmed = value.trim();
+            engine.update_config(|c| {
+                c.logging.log_dir = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(PathBuf::from(trimmed))
+                };
+            });
+            engine.apply_logging_config();
+            let snap = engine.config_snapshot();
+            let effective_dir = snap.effective_log_dir().to_string_lossy().into_owned();
+            let logfile = snap.log_file_path().to_string_lossy().into_owned();
+            tracing::info!(
+                component = "config",
+                section = %section,
+                keyword = %keyword,
+                "Updated logging configuration"
+            );
+            (
+                StatusCode::OK,
+                json!({
+                    "status": true,
+                    "config": {
+                        "logging": {
+                            "log_dir": effective_dir,
+                            "logfile": logfile,
+                        }
+                    }
+                }),
+            )
+        }
+        "api_logging" => {
+            let b = parse_bool_param(Some(&value.to_string()), false);
+            engine.update_config(|c| c.logging.api_logging = b);
+            engine.apply_logging_config();
+            tracing::info!(
+                component = "config",
+                section = %section,
+                keyword = %keyword,
+                "Updated logging configuration"
+            );
+            (
+                StatusCode::OK,
+                json!({ "status": true, "config": { "logging": { "api_logging": b } } }),
+            )
+        }
+        _ => (
+            StatusCode::BAD_REQUEST,
+            json!({
+                "status": false,
+                "error": format!("Unknown logging config keyword '{keyword}'"),
+            }),
+        ),
+    }
 }
 
 fn handle_set_config_server(
