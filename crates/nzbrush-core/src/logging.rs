@@ -262,48 +262,88 @@ impl LogRing {
 /// Centrally scrub secrets from any log text before writing to stderr, file, or memory.
 ///
 /// Redacts:
-/// - URL embedded credentials and sensitive query params (via [`redact_urls_in_text`]),
-/// - SABnzbd/NZBrush braced passwords `{{password}}` -> `{{**********}}`,
+/// - URL embedded credentials, webhook/bot path tokens, and sensitive query params (via [`redact_urls_in_text`]),
+/// - SABnzbd/NZBrush braced passwords `{{password}}` -> `{{**********}}` while preserving leading
+///   filename category prefixes like `{{movies}}Release.2026.nzb`,
 /// - NNTP `AUTHINFO PASS <secret>` commands (case-insensitive),
-/// - HTTP `Authorization: Bearer <token>` and `Authorization: Basic <token>` headers,
-/// - secret key/value pairs (`=` or `:` with optional whitespace, JSON quotes, or Rust `Debug`
-///   `Some("...")` wrappers) for exact keys (`apikey`, `api_key`, `api-key`, `password`, `passwd`,
-///   `token`, `secret`) and prefixed snake/kebab variants (`*_password`, `*-api-key`, etc.), while
-///   preserving benign words (`pass=ok`, `bypass=true`, `compass=north`) and boolean/metadata
-///   fields (`has_password=true`, `password_source=explicit`, `password_candidates=2`).
+/// - HTTP `Authorization` / `Proxy-Authorization` (`Bearer`, `Basic`, `Token`, `Digest`, or raw)
+///   and `Cookie` / `Set-Cookie` headers,
+/// - CLI secret flags (`--password <val>`, `--apikey <val>`, `--api-key <val>`, `--token <val>`,
+///   `--secret <val>`),
+/// - secret key/value pairs (`=` or `:` with optional whitespace, JSON quotes, Rust Debug escaped
+///   JSON `\"key\":\"val\"`, or `Some("...")` wrappers) for exact keys (`apikey`, `api_key`,
+///   `api-key`, `nzbkey`, `nzb_key`, `password`, `passwd`, `pass` when non-benign, `pw`, `pwd`,
+///   `token`, `secret`, `cookie`, `set-cookie`, `authorization`, plus specific `*_key` secret
+///   suffixes) while preserving benign status/boolean/metadata fields (`pass=ok`, `no_password=true`,
+///   `has_password=true`, `active_split_key=...`, `password: invalid UTF-8 sequence`).
 pub fn redact_log_message(text: &str) -> String {
     let url_redacted = redact_urls_in_text(text);
     let braced_redacted = redact_braced_passwords(&url_redacted);
     let auth_redacted = redact_authinfo_pass(&braced_redacted);
-    let header_redacted = redact_authorization_headers(&auth_redacted);
-    redact_kv_secrets(&header_redacted)
+    redact_kv_secrets(&auth_redacted)
 }
 
-fn redact_braced_passwords(input: &str) -> String {
-    if !input.contains("{{") {
-        return input.to_string();
+/// Redact SABnzbd/NZBrush braced passwords `{{password}}` -> `{{**********}}`, while preserving
+/// leading SABnzbd filename category prefixes like `{{movies}}Release.2026.nzb` or
+/// `{{tv}}Show{{RealPass}}.nzb` -> `{{tv}}Show{{**********}}.nzb`.
+pub fn redact_braced_passwords(text: &str) -> String {
+    if !text.contains("{{") {
+        return text.to_string();
     }
-    let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
     let mut i = 0usize;
 
     while i < bytes.len() {
         if i + 1 < bytes.len() && bytes[i] == b'{' && bytes[i + 1] == b'{' {
             let content_start = i + 2;
             let mut j = content_start;
-            while j < bytes.len() && bytes[j] != b'}' && bytes[j] != b'\r' && bytes[j] != b'\n' {
+            while j < bytes.len() && bytes[j] != b'\r' && bytes[j] != b'\n' {
+                if j + 1 < bytes.len() && bytes[j] == b'}' && bytes[j + 1] == b'}' {
+                    break;
+                }
+                if j + 1 < bytes.len() && bytes[j] == b'{' && bytes[j + 1] == b'{' {
+                    break;
+                }
                 j += 1;
             }
             if j > content_start && j + 1 < bytes.len() && bytes[j] == b'}' && bytes[j + 1] == b'}'
             {
-                out.push_str("{{**********}}");
-                i = j + 2;
+                let after_close = j + 2;
+                let inner = &text[content_start..j];
+                let at_token_start = if i == 0 {
+                    true
+                } else {
+                    text[..i].chars().next_back().is_some_and(|prev| {
+                        prev.is_whitespace() || matches!(prev, '=' | '\'' | '"' | '/' | '\\' | ':')
+                    })
+                };
+                let followed_by_title_char = text[after_close..]
+                    .chars()
+                    .next()
+                    .is_some_and(|next| next.is_alphanumeric() || next == '_');
+                let valid_category_inner = {
+                    let count = inner.chars().count();
+                    (1..=32).contains(&count)
+                        && inner.chars().all(|c| {
+                            !c.is_whitespace()
+                                && !c.is_control()
+                                && !matches!(c, '"' | '\'' | '/' | '\\' | '{' | '}')
+                        })
+                };
+
+                if at_token_start && followed_by_title_char && valid_category_inner {
+                    out.push_str(&text[i..after_close]);
+                } else {
+                    out.push_str("{{**********}}");
+                }
+                i = after_close;
                 continue;
             }
             out.push_str("{{");
             i = content_start;
         } else {
-            let ch = input[i..].chars().next().unwrap();
+            let ch = text[i..].chars().next().unwrap();
             out.push(ch);
             i += ch.len_utf8();
         }
@@ -350,140 +390,271 @@ fn redact_authinfo_pass(input: &str) -> String {
     out
 }
 
-fn redact_authorization_headers(input: &str) -> String {
-    let lower = input.to_ascii_lowercase();
-    if !lower.contains("authorization") {
-        return input.to_string();
-    }
-    let bytes = input.as_bytes();
-    let lower_bytes = lower.as_bytes();
-    let kw = b"authorization";
-    let mut out = String::with_capacity(input.len());
-    let mut i = 0usize;
-
-    while i < bytes.len() {
-        if i + kw.len() <= bytes.len()
-            && &lower_bytes[i..i + kw.len()] == kw
-            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
-        {
-            let mut p = i + kw.len();
-            if p < bytes.len() && (bytes[p] == b'"' || bytes[p] == b'\'') {
-                p += 1;
-            }
-            while p < bytes.len() && (bytes[p] == b' ' || bytes[p] == b'\t') {
-                p += 1;
-            }
-            if p < bytes.len() && (bytes[p] == b':' || bytes[p] == b'=') {
-                p += 1;
-                while p < bytes.len() && (bytes[p] == b' ' || bytes[p] == b'\t') {
-                    p += 1;
-                }
-                if bytes[p..].starts_with(b"Some(") {
-                    p += 5;
-                    while p < bytes.len() && (bytes[p] == b' ' || bytes[p] == b'\t') {
-                        p += 1;
-                    }
-                }
-                let quote = if p < bytes.len() && (bytes[p] == b'"' || bytes[p] == b'\'') {
-                    let q = bytes[p];
-                    p += 1;
-                    Some(q)
-                } else {
-                    None
-                };
-                while p < bytes.len() && (bytes[p] == b' ' || bytes[p] == b'\t') {
-                    p += 1;
-                }
-                let scheme_len = if lower_bytes[p..].starts_with(b"bearer") {
-                    Some(6)
-                } else if lower_bytes[p..].starts_with(b"basic") {
-                    Some(5)
-                } else {
-                    None
-                };
-                if let Some(slen) = scheme_len {
-                    let after_scheme = p + slen;
-                    let mut v_start = after_scheme;
-                    while v_start < bytes.len()
-                        && (bytes[v_start] == b' ' || bytes[v_start] == b'\t')
-                    {
-                        v_start += 1;
-                    }
-                    if v_start > after_scheme && v_start < bytes.len() {
-                        let mut v_end = v_start;
-                        if let Some(q) = quote {
-                            while v_end < bytes.len()
-                                && bytes[v_end] != q
-                                && bytes[v_end] != b'\r'
-                                && bytes[v_end] != b'\n'
-                            {
-                                if bytes[v_end] == b'\\'
-                                    && v_end + 1 < bytes.len()
-                                    && bytes[v_end + 1] != b'\r'
-                                    && bytes[v_end + 1] != b'\n'
-                                {
-                                    v_end += 2;
-                                } else {
-                                    v_end += 1;
-                                }
-                            }
-                        } else {
-                            while v_end < bytes.len() && !is_kv_value_stop(bytes[v_end]) {
-                                v_end += 1;
-                            }
-                        }
-                        if v_end > v_start {
-                            out.push_str(&input[i..v_start]);
-                            out.push_str("**********");
-                            i = v_end;
-                            continue;
-                        }
-                    }
-                }
-            }
-        }
-        let ch = input[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SensitiveKeyKind {
+    None,
+    /// Bare `pass` key: redacted unless the value is a benign status/bool/number.
+    BarePass,
+    /// Secret key with a boolean-status prefix (`has_`, `no_`, `wrong_`, etc.):
+    /// exempt when the value is `true`/`false` (case-insensitive) or pure ASCII digits.
+    BooleanStatusPrefixed,
+    /// Unconditionally sensitive secret key (subject only to unquoted colon-prose exemption).
+    Secret,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ValueQuote {
+    None,
+    Single,
+    Double,
+    EscapedDouble,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SepKind {
+    Equals,
+    Colon,
+    CliSpace,
+}
+
+const ESCAPED_QUOTE: &[u8] = br#"\""#;
+const ESCAPED_INNER_QUOTE: &[u8] = br#"\\\""#;
+const ESCAPED_FOUR_BS: &[u8] = br"\\\\";
 
 fn is_key_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
 }
 
-fn is_sensitive_kv_key(key_lower: &str) -> bool {
+fn has_boolean_status_prefix(trimmed: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "has_",
+        "has-",
+        "no_",
+        "no-",
+        "wrong_",
+        "wrong-",
+        "missing_",
+        "missing-",
+        "is_",
+        "is-",
+        "needs_",
+        "needs-",
+        "requires_",
+        "requires-",
+        "use_",
+        "use-",
+        "with_",
+        "with-",
+        "allow_",
+        "allow-",
+    ];
+    PREFIXES.iter().any(|p| trimmed.starts_with(p))
+        || trimmed.split(['_', '-']).any(|seg| seg == "has")
+}
+
+fn is_auth_header_key(trimmed: &str) -> bool {
+    trimmed == "authorization"
+        || trimmed.ends_with("_authorization")
+        || trimmed.ends_with("-authorization")
+}
+
+fn is_cookie_header_key(trimmed: &str) -> bool {
+    matches!(trimmed, "cookie" | "set-cookie" | "set_cookie")
+        || trimmed.ends_with("_cookie")
+        || trimmed.ends_with("-cookie")
+}
+
+fn classify_sensitive_kv_key(key_lower: &str) -> SensitiveKeyKind {
     let trimmed = key_lower.trim_start_matches('-');
     if trimmed.is_empty() {
-        return false;
+        return SensitiveKeyKind::None;
     }
-    // Preserve boolean presence indicators (`has_password`, `has_header_password`,
-    // `has_new_password`, `server_has_password`, etc.) as readable metadata.
-    if trimmed.split(['_', '-']).any(|seg| seg == "has") {
-        return false;
+    if trimmed == "pass" {
+        return SensitiveKeyKind::BarePass;
     }
+
     const EXACT: &[&str] = &[
-        "apikey", "api_key", "api-key", "password", "passwd", "token", "secret",
+        "apikey",
+        "api_key",
+        "api-key",
+        "nzbkey",
+        "nzb_key",
+        "nzb-key",
+        "password",
+        "passwd",
+        "pw",
+        "pwd",
+        "token",
+        "secret",
+        "cookie",
+        "set-cookie",
+        "set_cookie",
+        "authorization",
+        "proxy-authorization",
+        "proxy_authorization",
+        "secret_key",
+        "secret-key",
+        "private_key",
+        "private-key",
+        "access_key",
+        "access-key",
+        "auth_key",
+        "auth-key",
+        "signing_key",
+        "signing-key",
+        "encryption_key",
+        "encryption-key",
     ];
-    if EXACT.contains(&trimmed) {
-        return true;
-    }
     const SUFFIXES: &[&str] = &[
         "_password",
-        "_passwd",
-        "_apikey",
-        "_api_key",
-        "_token",
-        "_secret",
         "-password",
+        "_passwd",
         "-passwd",
+        "_pw",
+        "-pw",
+        "_pwd",
+        "-pwd",
+        "_apikey",
         "-apikey",
+        "_api_key",
         "-api-key",
+        "_nzbkey",
+        "-nzbkey",
+        "_nzb_key",
+        "-nzb-key",
+        "_secret_key",
+        "-secret-key",
+        "_private_key",
+        "-private-key",
+        "_access_key",
+        "-access-key",
+        "_auth_key",
+        "-auth-key",
+        "_signing_key",
+        "-signing-key",
+        "_encryption_key",
+        "-encryption-key",
+        "_token",
         "-token",
+        "_secret",
         "-secret",
+        "_cookie",
+        "-cookie",
+        "_authorization",
+        "-authorization",
     ];
-    SUFFIXES.iter().any(|suf| trimmed.ends_with(suf))
+
+    let matches_secret =
+        EXACT.contains(&trimmed) || SUFFIXES.iter().any(|suf| trimmed.ends_with(suf));
+    if !matches_secret {
+        return SensitiveKeyKind::None;
+    }
+    if has_boolean_status_prefix(trimmed) {
+        SensitiveKeyKind::BooleanStatusPrefixed
+    } else {
+        SensitiveKeyKind::Secret
+    }
+}
+
+fn is_bool_or_digits(val: &str) -> bool {
+    !val.is_empty()
+        && (val.eq_ignore_ascii_case("true")
+            || val.eq_ignore_ascii_case("false")
+            || val.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_benign_pass_value(val: &str) -> bool {
+    if val.is_empty() || val.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    matches!(
+        val.to_ascii_lowercase().as_str(),
+        "ok" | "true" | "false" | "passed" | "pass" | "yes" | "no" | "none"
+    )
+}
+
+fn is_colon_prose(token: &str, trailing: &str) -> bool {
+    const PROSE_WORDS: &[&str] = &[
+        "invalid",
+        "missing",
+        "required",
+        "wrong",
+        "failed",
+        "empty",
+        "none",
+        "rejected",
+        "expired",
+        "unsupported",
+        "unknown",
+        "mismatch",
+        "denied",
+        "error",
+        "ok",
+        "true",
+        "false",
+        "not",
+        "no",
+        "unavailable",
+    ];
+    let lower = token.to_ascii_lowercase();
+    if !PROSE_WORDS.contains(&lower.as_str()) {
+        return false;
+    }
+    let bytes = trailing.as_bytes();
+    let mut p = 0usize;
+    while p < bytes.len() && (bytes[p] == b' ' || bytes[p] == b'\t') {
+        p += 1;
+    }
+    p > 0 && p < bytes.len() && bytes[p] != b'\r' && bytes[p] != b'\n'
+}
+
+fn match_auth_scheme(lower_rem: &[u8]) -> Option<(usize, bool)> {
+    let (slen, is_digest) = if lower_rem.starts_with(b"bearer") {
+        (6, false)
+    } else if lower_rem.starts_with(b"basic") || lower_rem.starts_with(b"token") {
+        (5, false)
+    } else if lower_rem.starts_with(b"digest") {
+        (6, true)
+    } else {
+        return None;
+    };
+    if slen < lower_rem.len() && (lower_rem[slen] == b' ' || lower_rem[slen] == b'\t') {
+        Some((slen, is_digest))
+    } else {
+        None
+    }
+}
+
+fn should_redact_structured_field(key_lower: &str, value: &str) -> bool {
+    if value.is_empty() {
+        return false;
+    }
+    match classify_sensitive_kv_key(key_lower) {
+        SensitiveKeyKind::None => false,
+        SensitiveKeyKind::BarePass => !is_benign_pass_value(value),
+        SensitiveKeyKind::BooleanStatusPrefixed => !is_bool_or_digits(value),
+        SensitiveKeyKind::Secret => true,
+    }
+}
+
+fn redact_structured_field_value(key_lower: &str, value: &str) -> String {
+    let trimmed = key_lower.trim_start_matches('-');
+    if is_auth_header_key(trimmed) {
+        let lower_val = value.to_ascii_lowercase();
+        if let Some((slen, _)) = match_auth_scheme(lower_val.as_bytes()) {
+            let bytes = value.as_bytes();
+            let mut cred_start = slen;
+            while cred_start < bytes.len()
+                && (bytes[cred_start] == b' ' || bytes[cred_start] == b'\t')
+            {
+                cred_start += 1;
+            }
+            if cred_start < bytes.len() {
+                return format!("{}**********", &value[..cred_start]);
+            }
+        }
+    }
+    "**********".to_string()
 }
 
 fn is_kv_value_stop(b: u8) -> bool {
@@ -494,51 +665,223 @@ fn is_kv_value_stop(b: u8) -> bool {
         )
 }
 
+fn is_cli_flag_non_value_start(b: u8) -> bool {
+    matches!(
+        b,
+        b'\r' | b'\n' | b',' | b';' | b')' | b']' | b'}' | b'>' | b'|' | b'&'
+    )
+}
+
+fn scan_quoted_value_end(bytes: &[u8], start: usize, quote: ValueQuote) -> usize {
+    let mut p = start;
+    match quote {
+        ValueQuote::Single | ValueQuote::Double => {
+            let q = if quote == ValueQuote::Double {
+                b'"'
+            } else {
+                b'\''
+            };
+            while p < bytes.len() && bytes[p] != q && bytes[p] != b'\r' && bytes[p] != b'\n' {
+                if bytes[p] == b'\\'
+                    && p + 1 < bytes.len()
+                    && bytes[p + 1] != b'\r'
+                    && bytes[p + 1] != b'\n'
+                {
+                    p += 2;
+                } else {
+                    p += 1;
+                }
+            }
+        }
+        ValueQuote::EscapedDouble => {
+            while p < bytes.len() && bytes[p] != b'\r' && bytes[p] != b'\n' {
+                if bytes[p..].starts_with(ESCAPED_FOUR_BS)
+                    || bytes[p..].starts_with(ESCAPED_INNER_QUOTE)
+                {
+                    p += 4;
+                } else if bytes[p..].starts_with(ESCAPED_QUOTE) {
+                    break;
+                } else {
+                    p += 1;
+                }
+            }
+        }
+        ValueQuote::None => {
+            while p < bytes.len() && !is_kv_value_stop(bytes[p]) {
+                p += 1;
+            }
+        }
+    }
+    p
+}
+
+fn scan_digest_param_end(bytes: &[u8], start: usize) -> (usize, bool) {
+    let mut p = start;
+    let mut saw_eq = false;
+    while p < bytes.len() {
+        let b = bytes[p];
+        if b == b'=' {
+            saw_eq = true;
+            p += 1;
+            if p < bytes.len() && (bytes[p] == b'"' || bytes[p] == b'\'') {
+                let q = if bytes[p] == b'"' {
+                    ValueQuote::Double
+                } else {
+                    ValueQuote::Single
+                };
+                p = scan_quoted_value_end(bytes, p + 1, q);
+                if p < bytes.len()
+                    && ((q == ValueQuote::Double && bytes[p] == b'"')
+                        || (q == ValueQuote::Single && bytes[p] == b'\''))
+                {
+                    p += 1;
+                }
+            }
+            continue;
+        }
+        if is_kv_value_stop(b) {
+            break;
+        }
+        p += 1;
+    }
+    (p, saw_eq)
+}
+
+fn scan_digest_unquoted_end(bytes: &[u8], start: usize) -> usize {
+    let (mut p, saw_eq) = scan_digest_param_end(bytes, start);
+    if !saw_eq {
+        return p;
+    }
+    while p < bytes.len() && bytes[p] == b',' {
+        let mut next = p + 1;
+        while next < bytes.len() && (bytes[next] == b' ' || bytes[next] == b'\t') {
+            next += 1;
+        }
+        let mut k = next;
+        while k < bytes.len() && is_key_byte(bytes[k]) {
+            k += 1;
+        }
+        if k > next && k < bytes.len() && bytes[k] == b'=' {
+            let (next_end, _) = scan_digest_param_end(bytes, next);
+            p = next_end;
+        } else {
+            break;
+        }
+    }
+    p
+}
+
+fn consume_closing_quote_and_some(
+    out: &mut String,
+    bytes: &[u8],
+    mut pos: usize,
+    quote: ValueQuote,
+    in_some: bool,
+) -> usize {
+    match quote {
+        ValueQuote::Double => {
+            if pos < bytes.len() && bytes[pos] == b'"' {
+                out.push('"');
+                pos += 1;
+            }
+        }
+        ValueQuote::Single => {
+            if pos < bytes.len() && bytes[pos] == b'\'' {
+                out.push('\'');
+                pos += 1;
+            }
+        }
+        ValueQuote::EscapedDouble => {
+            if bytes[pos..].starts_with(ESCAPED_QUOTE) {
+                out.push_str("\\\"");
+                pos += 2;
+            }
+        }
+        ValueQuote::None => {}
+    }
+    if in_some && pos < bytes.len() && bytes[pos] == b')' {
+        out.push(')');
+        pos += 1;
+    }
+    pos
+}
+
 fn redact_kv_secrets(input: &str) -> String {
-    if !input.contains('=') && !input.contains(':') {
+    if !input.contains('=') && !input.contains(':') && !input.contains("--") {
         return input.to_string();
     }
     let bytes = input.as_bytes();
     let lower = input.to_ascii_lowercase();
+    let lower_bytes = lower.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut i = 0usize;
 
     while i < bytes.len() {
-        let key_match: Option<(usize, usize, usize)> = if bytes[i] == b'"' || bytes[i] == b'\'' {
-            let q = bytes[i];
-            let k_start = i + 1;
-            let mut k_end = k_start;
-            while k_end < bytes.len() && is_key_byte(bytes[k_end]) {
-                k_end += 1;
-            }
-            if k_end > k_start && k_end < bytes.len() && bytes[k_end] == q {
-                Some((k_start, k_end, k_end + 1))
+        let key_match: Option<(usize, usize, usize, bool)> =
+            if bytes[i..].starts_with(ESCAPED_QUOTE) {
+                let k_start = i + 2;
+                let mut k_end = k_start;
+                while k_end < bytes.len() && is_key_byte(bytes[k_end]) {
+                    k_end += 1;
+                }
+                if k_end > k_start && bytes[k_end..].starts_with(ESCAPED_QUOTE) {
+                    Some((k_start, k_end, k_end + 2, true))
+                } else {
+                    None
+                }
+            } else if bytes[i] == b'"' || bytes[i] == b'\'' {
+                let q = bytes[i];
+                let k_start = i + 1;
+                let mut k_end = k_start;
+                while k_end < bytes.len() && is_key_byte(bytes[k_end]) {
+                    k_end += 1;
+                }
+                if k_end > k_start && k_end < bytes.len() && bytes[k_end] == q {
+                    Some((k_start, k_end, k_end + 1, true))
+                } else {
+                    None
+                }
+            } else if is_key_byte(bytes[i]) && (i == 0 || !is_key_byte(bytes[i - 1])) {
+                let k_start = i;
+                let mut k_end = k_start;
+                while k_end < bytes.len() && is_key_byte(bytes[k_end]) {
+                    k_end += 1;
+                }
+                Some((k_start, k_end, k_end, false))
             } else {
                 None
-            }
-        } else if is_key_byte(bytes[i]) && (i == 0 || !is_key_byte(bytes[i - 1])) {
-            let k_start = i;
-            let mut k_end = k_start;
-            while k_end < bytes.len() && is_key_byte(bytes[k_end]) {
-                k_end += 1;
-            }
-            Some((k_start, k_end, k_end))
-        } else {
-            None
-        };
+            };
 
-        if let Some((k_start, k_end, after_key)) = key_match {
-            if is_sensitive_kv_key(&lower[k_start..k_end]) {
+        if let Some((k_start, k_end, after_key, key_quoted)) = key_match {
+            let key_lower = &lower[k_start..k_end];
+            let kind = classify_sensitive_kv_key(key_lower);
+            if kind != SensitiveKeyKind::None {
                 let mut sep = after_key;
                 while sep < bytes.len() && (bytes[sep] == b' ' || bytes[sep] == b'\t') {
                     sep += 1;
                 }
-                let is_sep = sep < bytes.len()
-                    && (bytes[sep] == b'='
-                        || (bytes[sep] == b':'
-                            && !(sep + 1 < bytes.len() && bytes[sep + 1] == b':')));
-                if is_sep {
-                    let mut p = sep + 1;
+                let sep_match = if sep < bytes.len() && bytes[sep] == b'=' {
+                    Some((SepKind::Equals, sep + 1))
+                } else if sep < bytes.len()
+                    && bytes[sep] == b':'
+                    && !(sep + 1 < bytes.len() && bytes[sep + 1] == b':')
+                {
+                    Some((SepKind::Colon, sep + 1))
+                } else if !key_quoted
+                    && kind == SensitiveKeyKind::Secret
+                    && bytes[k_start..k_end].starts_with(b"--")
+                    && sep > after_key
+                    && sep < bytes.len()
+                    && !bytes[sep..].starts_with(b"--")
+                    && !is_cli_flag_non_value_start(bytes[sep])
+                {
+                    Some((SepKind::CliSpace, sep))
+                } else {
+                    None
+                };
+
+                if let Some((sep_kind, val_scan_start)) = sep_match {
+                    let mut p = val_scan_start;
                     while p < bytes.len() && (bytes[p] == b' ' || bytes[p] == b'\t') {
                         p += 1;
                     }
@@ -551,55 +894,105 @@ fn redact_kv_secrets(input: &str) -> String {
                     } else {
                         false
                     };
-                    let quote = if p < bytes.len() && (bytes[p] == b'"' || bytes[p] == b'\'') {
-                        let q = bytes[p];
+                    let val_quote = if bytes[p..].starts_with(ESCAPED_QUOTE) {
+                        p += 2;
+                        ValueQuote::EscapedDouble
+                    } else if p < bytes.len() && bytes[p] == b'"' {
                         p += 1;
-                        Some(q)
+                        ValueQuote::Double
+                    } else if p < bytes.len() && bytes[p] == b'\'' {
+                        p += 1;
+                        ValueQuote::Single
                     } else {
-                        None
+                        ValueQuote::None
                     };
-                    out.push_str(&input[i..p]);
-                    let v_start = p;
-                    let mut v_end = v_start;
-                    if let Some(q) = quote {
-                        while v_end < bytes.len()
-                            && bytes[v_end] != q
-                            && bytes[v_end] != b'\r'
-                            && bytes[v_end] != b'\n'
+
+                    let trimmed_key = key_lower.trim_start_matches('-');
+                    // Preserve HTTP `Authorization` / `Proxy-Authorization` auth scheme name
+                    // (`Bearer`, `Basic`, `Token`, `Digest`) while redacting the credential.
+                    if is_auth_header_key(trimmed_key) {
+                        let mut scheme_pos = p;
+                        while scheme_pos < bytes.len()
+                            && (bytes[scheme_pos] == b' ' || bytes[scheme_pos] == b'\t')
                         {
-                            if bytes[v_end] == b'\\'
-                                && v_end + 1 < bytes.len()
-                                && bytes[v_end + 1] != b'\r'
-                                && bytes[v_end + 1] != b'\n'
+                            scheme_pos += 1;
+                        }
+                        if let Some((slen, is_digest)) =
+                            match_auth_scheme(&lower_bytes[scheme_pos..])
+                        {
+                            let mut cred_start = scheme_pos + slen;
+                            while cred_start < bytes.len()
+                                && (bytes[cred_start] == b' ' || bytes[cred_start] == b'\t')
                             {
-                                v_end += 2;
+                                cred_start += 1;
+                            }
+                            let cred_end = if val_quote == ValueQuote::None && is_digest {
+                                scan_digest_unquoted_end(bytes, cred_start)
                             } else {
-                                v_end += 1;
+                                scan_quoted_value_end(bytes, cred_start, val_quote)
+                            };
+                            out.push_str(&input[i..cred_start]);
+                            if cred_end > cred_start {
+                                out.push_str("**********");
+                            }
+                            i = consume_closing_quote_and_some(
+                                &mut out, bytes, cred_end, val_quote, in_some,
+                            );
+                            continue;
+                        }
+                    }
+
+                    let v_start = p;
+                    let mut v_end = scan_quoted_value_end(bytes, v_start, val_quote);
+                    let initial_val = &input[v_start..v_end];
+
+                    let exempt = v_end == v_start
+                        || (kind == SensitiveKeyKind::BarePass
+                            && is_benign_pass_value(initial_val))
+                        || (kind == SensitiveKeyKind::BooleanStatusPrefixed
+                            && is_bool_or_digits(initial_val))
+                        || (!key_quoted
+                            && sep_kind == SepKind::Colon
+                            && !in_some
+                            && val_quote == ValueQuote::None
+                            && is_colon_prose(initial_val, &input[v_end..]));
+
+                    if exempt {
+                        out.push_str(&input[i..v_end]);
+                        i = consume_closing_quote_and_some(
+                            &mut out, bytes, v_end, val_quote, in_some,
+                        );
+                        continue;
+                    }
+
+                    // For unquoted HTTP `Cookie:` / `Set-Cookie:` headers, continue consuming
+                    // semicolon-delimited cookie pairs/attributes belonging to the same header.
+                    if val_quote == ValueQuote::None
+                        && sep_kind == SepKind::Colon
+                        && is_cookie_header_key(trimmed_key)
+                    {
+                        while v_end < bytes.len() && bytes[v_end] == b';' {
+                            let mut next = v_end + 1;
+                            while next < bytes.len()
+                                && (bytes[next] == b' ' || bytes[next] == b'\t')
+                            {
+                                next += 1;
+                            }
+                            if next < bytes.len() && !is_kv_value_stop(bytes[next]) {
+                                v_end = scan_quoted_value_end(bytes, next, ValueQuote::None);
+                            } else {
+                                break;
                             }
                         }
-                    } else {
-                        while v_end < bytes.len() && !is_kv_value_stop(bytes[v_end]) {
-                            v_end += 1;
-                        }
                     }
-                    if v_end > v_start {
-                        out.push_str("**********");
-                    }
-                    if let Some(q) = quote {
-                        if v_end < bytes.len() && bytes[v_end] == q {
-                            out.push(q as char);
-                            v_end += 1;
-                        }
-                    }
-                    if in_some && v_end < bytes.len() && bytes[v_end] == b')' {
-                        out.push(')');
-                        v_end += 1;
-                    }
-                    i = v_end;
+
+                    out.push_str(&input[i..v_start]);
+                    out.push_str("**********");
+                    i = consume_closing_quote_and_some(&mut out, bytes, v_end, val_quote, in_some);
                     continue;
                 }
             }
-            if bytes[i] != b'"' && bytes[i] != b'\'' {
+            if !key_quoted {
                 out.push_str(&input[i..k_end]);
                 i = k_end;
                 continue;
@@ -944,6 +1337,21 @@ fn format_utc_timestamp(ts: Timestamp) -> String {
     )
 }
 
+fn is_unicode_log_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0080}'..='\u{009F}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+    )
+}
+
+fn needs_text_log_escaping(c: char) -> bool {
+    (c as u32) < 0x20 || c == '\x7f' || is_unicode_log_control(c)
+}
+
 fn push_escaped_text_log_controls(out: &mut String, value: &str) {
     for ch in value.chars() {
         match ch {
@@ -953,13 +1361,16 @@ fn push_escaped_text_log_controls(out: &mut String, value: &str) {
             c if (c as u32) < 0x20 || c == '\x7f' => {
                 let _ = fmt::Write::write_fmt(out, format_args!("\\x{:02x}", c as u32));
             }
+            c if is_unicode_log_control(c) => {
+                let _ = fmt::Write::write_fmt(out, format_args!("\\u{{{:04X}}}", c as u32));
+            }
             c => out.push(c),
         }
     }
 }
 
 fn sanitize_log_metadata(value: String) -> String {
-    if !value.bytes().any(|b| b < 0x20 || b == 0x7f) {
+    if !value.chars().any(needs_text_log_escaping) {
         return value;
     }
     let mut out = String::with_capacity(value.len());
@@ -967,8 +1378,146 @@ fn sanitize_log_metadata(value: String) -> String {
     out
 }
 
+fn prev_char_boundary(s: &str, idx: usize) -> usize {
+    if idx == 0 {
+        return 0;
+    }
+    let mut i = idx.min(s.len()) - 1;
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+fn json_string_inner_len(s: &str) -> usize {
+    let mut len = 0usize;
+    for ch in s.chars() {
+        len += match ch {
+            '"' | '\\' | '\x08' | '\x0c' | '\n' | '\r' | '\t' => 2,
+            c if (c as u32) < 0x20 => 6,
+            c => c.len_utf8(),
+        };
+    }
+    len
+}
+
+fn truncate_str_for_json_budget(s: &str, max_encoded_bytes: usize) -> &str {
+    if max_encoded_bytes == 0 || s.is_empty() {
+        return "";
+    }
+    let initial = floor_char_boundary(s, max_encoded_bytes);
+    if json_string_inner_len(&s[..initial]) <= max_encoded_bytes {
+        return &s[..initial];
+    }
+    let mut used = 0usize;
+    let mut cut = 0usize;
+    for (idx, ch) in s[..initial].char_indices() {
+        let ch_len = match ch {
+            '"' | '\\' | '\x08' | '\x0c' | '\n' | '\r' | '\t' => 2,
+            c if (c as u32) < 0x20 => 6,
+            c => c.len_utf8(),
+        };
+        if used + ch_len > max_encoded_bytes {
+            break;
+        }
+        used += ch_len;
+        cut = idx + ch.len_utf8();
+    }
+    &s[..cut]
+}
+
+fn serialize_json_entry(
+    ts_str: Option<&str>,
+    level: &str,
+    component: Option<&str>,
+    nzo_id: Option<&str>,
+    server: Option<&str>,
+    message: &str,
+    truncated: bool,
+) -> String {
+    let mut map = serde_json::Map::new();
+    if let Some(ts) = ts_str {
+        map.insert("ts".into(), serde_json::Value::String(ts.to_string()));
+    }
+    map.insert("level".into(), serde_json::Value::String(level.to_string()));
+    if let Some(comp) = component {
+        map.insert(
+            "component".into(),
+            serde_json::Value::String(comp.to_string()),
+        );
+    }
+    if let Some(id) = nzo_id {
+        map.insert("nzo_id".into(), serde_json::Value::String(id.to_string()));
+    }
+    if let Some(srv) = server {
+        map.insert("server".into(), serde_json::Value::String(srv.to_string()));
+    }
+    map.insert(
+        "message".into(),
+        serde_json::Value::String(message.to_string()),
+    );
+    if truncated {
+        map.insert("truncated".into(), serde_json::Value::Bool(true));
+    }
+    serde_json::Value::Object(map).to_string()
+}
+
+fn format_json_entry_with_budget(
+    ts_str: Option<&str>,
+    level: &str,
+    component: Option<&str>,
+    nzo_id: Option<&str>,
+    server: Option<&str>,
+    message: &str,
+    max_json_bytes: usize,
+) -> Option<String> {
+    let skeleton = serialize_json_entry(ts_str, level, component, nzo_id, server, "", true);
+    if skeleton.len() > max_json_bytes {
+        return None;
+    }
+    let budget = max_json_bytes - skeleton.len();
+    let mut cut = truncate_str_for_json_budget(message, budget).len();
+    let mut candidate = serialize_json_entry(
+        ts_str,
+        level,
+        component,
+        nzo_id,
+        server,
+        &message[..cut],
+        true,
+    );
+    while candidate.len() > max_json_bytes && cut > 0 {
+        cut = prev_char_boundary(message, cut);
+        candidate = serialize_json_entry(
+            ts_str,
+            level,
+            component,
+            nzo_id,
+            server,
+            &message[..cut],
+            true,
+        );
+    }
+    if candidate.len() <= max_json_bytes {
+        Some(candidate)
+    } else {
+        Some(skeleton)
+    }
+}
+
 /// Format a [`RuntimeLogEntry`] in either compact human-readable text or structured JSON.
 pub fn format_log_entry(entry: &RuntimeLogEntry, format: LogFormat) -> String {
+    format_log_entry_bounded(entry, format, None)
+}
+
+/// Format a [`RuntimeLogEntry`] in compact text or structured JSON, optionally bounding the
+/// serialized JSON line (including its trailing `\n`) to `max_line_bytes` while keeping the output
+/// strictly valid JSON with `"truncated": true`.
+pub fn format_log_entry_bounded(
+    entry: &RuntimeLogEntry,
+    format: LogFormat,
+    max_line_bytes: Option<usize>,
+) -> String {
     let ts = Timestamp::from_millisecond(entry.time_ms)
         .unwrap_or_else(|_| Timestamp::from_second(entry.time).unwrap_or(Timestamp::UNIX_EPOCH));
     match format {
@@ -976,7 +1525,7 @@ pub fn format_log_entry(entry: &RuntimeLogEntry, format: LogFormat) -> String {
             let mut out = String::with_capacity(64 + entry.message.len());
             out.push_str(&format_utc_timestamp(ts));
             out.push(' ');
-            let level_clean = if entry.level_name.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            let level_clean = if entry.level_name.chars().any(needs_text_log_escaping) {
                 let mut s = String::with_capacity(entry.level_name.len());
                 push_escaped_text_log_controls(&mut s, &entry.level_name);
                 s
@@ -1002,27 +1551,77 @@ pub fn format_log_entry(entry: &RuntimeLogEntry, format: LogFormat) -> String {
             out
         }
         LogFormat::Json => {
-            let mut map = serde_json::Map::new();
-            map.insert("ts".into(), serde_json::Value::String(ts.to_string()));
-            map.insert(
-                "level".into(),
-                serde_json::Value::String(entry.level_name.clone()),
+            let ts_str = ts.to_string();
+            let full = serialize_json_entry(
+                Some(&ts_str),
+                &entry.level_name,
+                Some(&entry.component),
+                entry.nzo_id.as_deref(),
+                entry.server.as_deref(),
+                &entry.message,
+                false,
             );
-            map.insert(
-                "component".into(),
-                serde_json::Value::String(entry.component.clone()),
-            );
-            if let Some(ref id) = entry.nzo_id {
-                map.insert("nzo_id".into(), serde_json::Value::String(id.clone()));
+            let Some(cap) = max_line_bytes.filter(|&c| c >= 64) else {
+                return full;
+            };
+            let max_json_bytes = cap.saturating_sub(1);
+            if full.len() <= max_json_bytes {
+                return full;
             }
-            if let Some(ref srv) = entry.server {
-                map.insert("server".into(), serde_json::Value::String(srv.clone()));
+            if let Some(bounded) = format_json_entry_with_budget(
+                Some(&ts_str),
+                &entry.level_name,
+                Some(&entry.component),
+                entry.nzo_id.as_deref(),
+                entry.server.as_deref(),
+                &entry.message,
+                max_json_bytes,
+            ) {
+                return bounded;
             }
-            map.insert(
-                "message".into(),
-                serde_json::Value::String(entry.message.clone()),
-            );
-            serde_json::Value::Object(map).to_string()
+            if let Some(bounded) = format_json_entry_with_budget(
+                Some(&ts_str),
+                &entry.level_name,
+                Some(&entry.component),
+                entry.nzo_id.as_deref(),
+                None,
+                &entry.message,
+                max_json_bytes,
+            ) {
+                return bounded;
+            }
+            if let Some(bounded) = format_json_entry_with_budget(
+                Some(&ts_str),
+                &entry.level_name,
+                Some(&entry.component),
+                None,
+                None,
+                &entry.message,
+                max_json_bytes,
+            ) {
+                return bounded;
+            }
+            if let Some(bounded) = format_json_entry_with_budget(
+                Some(&ts_str),
+                &entry.level_name,
+                None,
+                None,
+                None,
+                &entry.message,
+                max_json_bytes,
+            ) {
+                return bounded;
+            }
+            format_json_entry_with_budget(
+                None,
+                &entry.level_name,
+                None,
+                None,
+                None,
+                &entry.message,
+                max_json_bytes,
+            )
+            .unwrap_or_else(|| serialize_json_entry(None, "INFO", None, None, None, "", true))
         }
     }
 }
@@ -1294,8 +1893,9 @@ where
                 }
                 raw_msg.push_str(&k);
                 raw_msg.push('=');
-                if !v.is_empty() && is_sensitive_kv_key(&k.to_ascii_lowercase()) {
-                    raw_msg.push_str("**********");
+                let k_lower = k.to_ascii_lowercase();
+                if should_redact_structured_field(&k_lower, &v) {
+                    raw_msg.push_str(&redact_structured_field_value(&k_lower, &v));
                 } else {
                     raw_msg.push_str(&v);
                 }
@@ -1343,13 +1943,23 @@ impl ConsoleSink {
     }
 }
 
+fn check_log_dir_writable(log_dir: &std::path::Path) -> io::Result<()> {
+    fs::create_dir_all(log_dir)?;
+    let active = log_dir.join(LOG_FILE_NAME);
+    let _ = OpenOptions::new().create(true).append(true).open(&active)?;
+    Ok(())
+}
+
 /// Process-wide unified logging runtime backing console, rotating file output, and in-memory rings.
 pub struct LoggingRuntime {
     level: AtomicU8,
     format: AtomicU8,
     console_sink: AtomicU8,
     file_enabled: AtomicBool,
+    file_writable: AtomicBool,
+    max_file_line_bytes: AtomicU64,
     log_file_path: Mutex<PathBuf>,
+    warned_unwritable_dir: Mutex<Option<PathBuf>>,
     ring: Mutex<LogRing>,
     file_sink: AsyncRotatingFileSink,
     reload_handle: Mutex<Option<reload::Handle<EnvFilter, Registry>>>,
@@ -1376,7 +1986,11 @@ impl LoggingRuntime {
 
     fn ingest_entry(&self, entry: RuntimeLogEntry) {
         let fmt = Self::decode_format(self.format.load(Ordering::Relaxed));
-        let formatted = format_log_entry(&entry, fmt);
+        let file_enabled = self.file_enabled.load(Ordering::Relaxed);
+        let max_line_bytes =
+            usize::try_from(self.max_file_line_bytes.load(Ordering::Relaxed)).unwrap_or(usize::MAX);
+        let formatted =
+            format_log_entry_bounded(&entry, fmt, file_enabled.then_some(max_line_bytes));
         self.ring.lock().push(entry);
         match ConsoleSink::decode(self.console_sink.load(Ordering::Relaxed)) {
             ConsoleSink::Stdout => {
@@ -1389,9 +2003,34 @@ impl LoggingRuntime {
             }
             ConsoleSink::None => {}
         }
-        if self.file_enabled.load(Ordering::Relaxed) {
+        if file_enabled && self.file_writable.load(Ordering::Relaxed) {
             self.file_sink.write_line(formatted);
         }
+    }
+
+    fn maybe_warn_unwritable_log_dir(&self, log_dir: &std::path::Path, err: &io::Error) {
+        {
+            let mut warned = self.warned_unwritable_dir.lock();
+            if warned.as_deref() == Some(log_dir) {
+                return;
+            }
+            *warned = Some(log_dir.to_path_buf());
+        }
+        let now = Timestamp::now();
+        let message = redact_log_message(&format!(
+            "File logging directory is not writable; continuing with console and in-memory ring logs only log_dir={} error={err}",
+            log_dir.display()
+        ));
+        self.ingest_entry(RuntimeLogEntry {
+            time: now.as_second(),
+            time_ms: now.as_millisecond(),
+            level: 0,
+            level_name: "WARNING".to_string(),
+            component: "logging".to_string(),
+            nzo_id: None,
+            server: None,
+            message,
+        });
     }
 
     pub fn level(&self) -> u8 {
@@ -1414,7 +2053,11 @@ impl LoggingRuntime {
             ConsoleSink::None => {}
         }
         if self.file_enabled.load(Ordering::Relaxed) {
-            parts.push("rotating file");
+            if self.file_writable.load(Ordering::Relaxed) {
+                parts.push("rotating file");
+            } else {
+                parts.push("rotating file (unavailable)");
+            }
         }
         parts.push("in-memory ring buffer");
         parts.join(" + ")
@@ -1441,7 +2084,28 @@ impl LoggingRuntime {
         self.file_enabled.store(cfg.log_to_file, Ordering::Relaxed);
 
         let sink_cfg = FileSinkSettings::from_config(cfg, log_dir);
+        self.max_file_line_bytes
+            .store(sink_cfg.max_log_size, Ordering::Relaxed);
         *self.log_file_path.lock() = sink_cfg.active_file_path();
+
+        let unwritable_err = if cfg.log_to_file {
+            match check_log_dir_writable(&sink_cfg.log_dir) {
+                Ok(()) => {
+                    self.file_writable.store(true, Ordering::Relaxed);
+                    *self.warned_unwritable_dir.lock() = None;
+                    None
+                }
+                Err(e) => {
+                    self.file_writable.store(false, Ordering::Relaxed);
+                    Some((sink_cfg.log_dir.clone(), e))
+                }
+            }
+        } else {
+            self.file_writable.store(true, Ordering::Relaxed);
+            *self.warned_unwritable_dir.lock() = None;
+            None
+        };
+
         self.file_sink.reconfigure(sink_cfg);
 
         if let Some(ref handle) = *self.reload_handle.lock() {
@@ -1454,6 +2118,10 @@ impl LoggingRuntime {
                 build_env_filter(clamped)
             };
             let _ = handle.reload(filter);
+        }
+
+        if let Some((bad_dir, err)) = unwritable_err {
+            self.maybe_warn_unwritable_log_dir(&bad_dir, &err);
         }
     }
 
@@ -1496,7 +2164,16 @@ pub fn init_global_logging(
         .unwrap_or_else(|| build_env_filter(clamped));
 
     let sink_cfg = FileSinkSettings::from_config(cfg, log_dir);
+    let max_file_line_bytes = sink_cfg.max_log_size;
     let active_path = sink_cfg.active_file_path();
+    let (file_writable, unwritable_err) = if cfg.log_to_file {
+        match check_log_dir_writable(&sink_cfg.log_dir) {
+            Ok(()) => (true, None),
+            Err(e) => (false, Some((sink_cfg.log_dir.clone(), e))),
+        }
+    } else {
+        (true, None)
+    };
     let file_sink = AsyncRotatingFileSink::spawn(sink_cfg);
 
     let runtime = Arc::new(LoggingRuntime {
@@ -1504,7 +2181,10 @@ pub fn init_global_logging(
         format: AtomicU8::new(LoggingRuntime::encode_format(cfg.log_format)),
         console_sink: AtomicU8::new(console.encode()),
         file_enabled: AtomicBool::new(cfg.log_to_file),
+        file_writable: AtomicBool::new(file_writable),
+        max_file_line_bytes: AtomicU64::new(max_file_line_bytes),
         log_file_path: Mutex::new(active_path),
+        warned_unwritable_dir: Mutex::new(None),
         ring: Mutex::new(LogRing::default()),
         file_sink,
         reload_handle: Mutex::new(None),
@@ -1523,6 +2203,9 @@ pub fn init_global_logging(
         .try_init();
 
     let stored = GLOBAL_LOGGING.get_or_init(|| Arc::clone(&runtime));
+    if let Some((bad_dir, err)) = unwritable_err {
+        stored.maybe_warn_unwritable_log_dir(&bad_dir, &err);
+    }
     Arc::clone(stored)
 }
 
@@ -1906,7 +2589,10 @@ mod tests {
             format: AtomicU8::new(LoggingRuntime::encode_format(LogFormat::Text)),
             console_sink: AtomicU8::new(ConsoleSink::None.encode()),
             file_enabled: AtomicBool::new(false),
+            file_writable: AtomicBool::new(true),
+            max_file_line_bytes: AtomicU64::new(cfg.clamped_max_log_size()),
             log_file_path: Mutex::new(dir.path().join(LOG_FILE_NAME)),
+            warned_unwritable_dir: Mutex::new(None),
             ring: Mutex::new(LogRing::default()),
             file_sink: AsyncRotatingFileSink::spawn(FileSinkSettings::from_config(
                 &cfg,
@@ -2087,5 +2773,500 @@ mod tests {
 
         cfg.ensure_dirs()
             .expect("unwritable custom log_dir must not abort ensure_dirs");
+    }
+
+    #[test]
+    fn redact_p3_3_and_p3_4_refined_keys_cli_escaped_json_and_false_positive_exemptions() {
+        // Bare `pass=` preserves benign status/bool/numbers while redacting real secrets.
+        let pass_sample =
+            "pass=ok pass=true pass=false pass=1 pass=passed pass=none pass=MySecret99";
+        let pass_clean = redact_log_message(pass_sample);
+        assert!(pass_clean.contains("pass=ok"), "{pass_clean}");
+        assert!(pass_clean.contains("pass=true"), "{pass_clean}");
+        assert!(pass_clean.contains("pass=false"), "{pass_clean}");
+        assert!(pass_clean.contains("pass=1"), "{pass_clean}");
+        assert!(pass_clean.contains("pass=passed"), "{pass_clean}");
+        assert!(pass_clean.contains("pass=none"), "{pass_clean}");
+        assert!(!pass_clean.contains("MySecret99"), "{pass_clean}");
+        assert!(pass_clean.contains("pass=**********"), "{pass_clean}");
+
+        // Boolean-status prefixes preserve bool/digit metadata while still redacting real secrets.
+        let bool_flags =
+            "no_password=true wrong_password=true missing_token=true has_password=true \
+                          is_secret=false needs_password=1 requires_token=0 use_password=false \
+                          with_token=true allow_password=true no_password=MyActualSecret";
+        let bool_clean = redact_log_message(bool_flags);
+        for kept in [
+            "no_password=true",
+            "wrong_password=true",
+            "missing_token=true",
+            "has_password=true",
+            "is_secret=false",
+            "needs_password=1",
+            "requires_token=0",
+            "use_password=false",
+            "with_token=true",
+            "allow_password=true",
+        ] {
+            assert!(
+                bool_clean.contains(kept),
+                "expected boolean flag `{kept}` preserved in: {bool_clean}"
+            );
+        }
+        assert!(!bool_clean.contains("MyActualSecret"), "{bool_clean}");
+        assert!(
+            bool_clean.contains("no_password=**********"),
+            "{bool_clean}"
+        );
+
+        // Unquoted colon diagnostic prose is preserved, while unquoted secrets and quoted strings are redacted.
+        assert_eq!(
+            redact_log_message("password: invalid UTF-8 sequence"),
+            "password: invalid UTF-8 sequence"
+        );
+        assert_eq!(
+            redact_log_message("token: expired at 2026-12-09"),
+            "token: expired at 2026-12-09"
+        );
+        assert_eq!(
+            redact_log_message("password: MySecret99"),
+            "password: **********"
+        );
+        assert_eq!(
+            redact_log_message(r#"password: "invalid""#),
+            r#"password: "**********""#
+        );
+        assert_eq!(
+            redact_log_message("password: invalid for apikey=InlineSecret77"),
+            "password: invalid for apikey=**********"
+        );
+
+        // Additional auth schemes, headers, secret keys, CLI flags, and Rust Debug escaped JSON.
+        let extended = concat!(
+            r#"Authorization: Token tok123 "#,
+            r#"Authorization: Digest resp "#,
+            r#"Authorization: Digest username="alice", realm="app", response="dig_secret" status=401 "#,
+            r#"authorization=rawtok "#,
+            r#"Cookie: session=sess_abc; csrf=csrf_xyz ok=1 "#,
+            r#"Set-Cookie: sid=set_cookie_secret; HttpOnly; Path=/ "#,
+            r#"nzbkey=abc nzb_key=nzk1 secret_key=xyz private_key=pk1 access_key=ak1 "#,
+            r#"auth_key=auk1 signing_key=sk1 encryption_key=ek1 pw=pw1 pwd=pwd1 "#,
+            r#"active_split_key=keep_split entry_key=keep_entry dedup_key=keep_dedup "#,
+            r#"--password mypw --apikey cli_ak --api-key cli_ak2 --token cli_tok --secret cli_sec "#,
+            r#"--password "cli spaced pw" --no-password release.nzb "#,
+            r#"\"password\":\"escaped\" \"api_key\": \"esc_key\" \"password\":\"a\\\"b\\\\c\""#,
+        );
+        let ext_clean = redact_log_message(extended);
+        for leaked in [
+            "tok123",
+            "resp",
+            "dig_secret",
+            "rawtok",
+            "sess_abc",
+            "csrf_xyz",
+            "set_cookie_secret",
+            "abc",
+            "nzk1",
+            "xyz",
+            "pk1",
+            "ak1",
+            "auk1",
+            "sk1",
+            "ek1",
+            "pw1",
+            "pwd1",
+            "mypw",
+            "cli_ak",
+            "cli_ak2",
+            "cli_tok",
+            "cli_sec",
+            "cli spaced pw",
+            "escaped",
+            "esc_key",
+            r#"a\\\"b\\\\c"#,
+        ] {
+            assert!(
+                !ext_clean.contains(leaked),
+                "secret `{leaked}` leaked in: {ext_clean}"
+            );
+        }
+        assert!(
+            ext_clean.contains("Authorization: Token **********"),
+            "{ext_clean}"
+        );
+        assert!(
+            ext_clean.contains("Authorization: Digest **********"),
+            "{ext_clean}"
+        );
+        assert!(ext_clean.contains("status=401"), "{ext_clean}");
+        assert!(
+            ext_clean.contains("authorization=**********"),
+            "{ext_clean}"
+        );
+        assert!(ext_clean.contains("Cookie: ********** ok=1"), "{ext_clean}");
+        assert!(ext_clean.contains("Set-Cookie: **********"), "{ext_clean}");
+        assert!(ext_clean.contains("nzbkey=**********"), "{ext_clean}");
+        assert!(ext_clean.contains("secret_key=**********"), "{ext_clean}");
+        assert!(
+            ext_clean.contains("active_split_key=keep_split"),
+            "{ext_clean}"
+        );
+        assert!(ext_clean.contains("entry_key=keep_entry"), "{ext_clean}");
+        assert!(ext_clean.contains("dedup_key=keep_dedup"), "{ext_clean}");
+        assert!(ext_clean.contains("--password **********"), "{ext_clean}");
+        assert!(ext_clean.contains("--apikey **********"), "{ext_clean}");
+        assert!(ext_clean.contains("--api-key **********"), "{ext_clean}");
+        assert!(ext_clean.contains("--token **********"), "{ext_clean}");
+        assert!(ext_clean.contains("--secret **********"), "{ext_clean}");
+        assert!(
+            ext_clean.contains("--password \"**********\""),
+            "{ext_clean}"
+        );
+        assert!(
+            ext_clean.contains("--no-password release.nzb"),
+            "{ext_clean}"
+        );
+        assert!(
+            ext_clean.contains(r#"\"password\":\"**********\""#),
+            "{ext_clean}"
+        );
+        assert!(
+            ext_clean.contains(r#"\"api_key\": \"**********\""#),
+            "{ext_clean}"
+        );
+
+        // Standalone CLI flag input (no `=` or `:`) must not be skipped by fast path.
+        assert_eq!(
+            redact_log_message("--password mypw"),
+            "--password **********"
+        );
+    }
+
+    #[test]
+    fn redact_braced_passwords_preserves_category_prefixes_and_redacts_passwords() {
+        assert_eq!(
+            redact_braced_passwords("{{movies}}Release.2026.nzb"),
+            "{{movies}}Release.2026.nzb"
+        );
+        assert_eq!(
+            redact_braced_passwords("{{movies}}Release{{TopSecret42}}.nzb"),
+            "{{movies}}Release{{**********}}.nzb"
+        );
+        assert_eq!(
+            redact_braced_passwords("{{tv}}Show{{RealPass}}.nzb"),
+            "{{tv}}Show{{**********}}.nzb"
+        );
+        assert_eq!(
+            redact_braced_passwords("{{OnlyPw}}.nzb"),
+            "{{**********}}.nzb"
+        );
+        assert_eq!(redact_braced_passwords("{{OnlyPass}}"), "{{**********}}");
+        assert_eq!(
+            redact_braced_passwords("Movie{{pw}}.nzb"),
+            "Movie{{**********}}.nzb"
+        );
+        assert_eq!(
+            redact_braced_passwords("file=/watch/{{movies}}Release{{pw}}.nzb"),
+            "file=/watch/{{movies}}Release{{**********}}.nzb"
+        );
+        // Invalid category contents (whitespace or >32 chars) must still be redacted.
+        assert_eq!(
+            redact_braced_passwords("{{has space}}Release.nzb"),
+            "{{**********}}Release.nzb"
+        );
+        assert_eq!(
+            redact_braced_passwords(
+                "{{this_category_name_is_way_longer_than_32_characters}}Release.nzb"
+            ),
+            "{{**********}}Release.nzb"
+        );
+    }
+
+    #[test]
+    fn format_log_entry_bounded_truncates_oversized_json_as_valid_json() {
+        let base_entry = RuntimeLogEntry {
+            time: 1_700_000_000,
+            time_ms: 1_700_000_000_456,
+            level: 1,
+            level_name: "INFO".into(),
+            component: "postproc".into(),
+            nzo_id: Some("NZBrush_nzo_json".into()),
+            server: Some("primary".into()),
+            message: format!(
+                "{}{}{}",
+                "A".repeat(300),
+                "🦀\"\\\n\x01".repeat(80),
+                "Z".repeat(300)
+            ),
+        };
+
+        for cap in [256usize, 180, 128, 64] {
+            let line = format_log_entry_bounded(&base_entry, LogFormat::Json, Some(cap));
+            assert!(
+                line.len() < cap,
+                "bounded JSON len {} + 1 exceeded cap {cap}: {line}",
+                line.len()
+            );
+            let parsed: serde_json::Value =
+                serde_json::from_str(&line).expect("bounded JSON must parse cleanly");
+            assert_eq!(
+                parsed["truncated"],
+                serde_json::Value::Bool(true),
+                "expected truncated=true for cap {cap}: {line}"
+            );
+            assert!(parsed["message"].is_string(), "{line}");
+        }
+
+        // Verify LoggingRuntime::ingest_entry writes valid truncated JSON to disk without breaking mid-JSON.
+        let dir = tempfile::tempdir().unwrap();
+        let file_cap = 512u64;
+        let runtime = LoggingRuntime {
+            level: AtomicU8::new(1),
+            format: AtomicU8::new(LoggingRuntime::encode_format(LogFormat::Json)),
+            console_sink: AtomicU8::new(ConsoleSink::None.encode()),
+            file_enabled: AtomicBool::new(true),
+            file_writable: AtomicBool::new(true),
+            max_file_line_bytes: AtomicU64::new(file_cap),
+            log_file_path: Mutex::new(dir.path().join(LOG_FILE_NAME)),
+            warned_unwritable_dir: Mutex::new(None),
+            ring: Mutex::new(LogRing::default()),
+            file_sink: AsyncRotatingFileSink::spawn(FileSinkSettings {
+                enabled: true,
+                log_dir: dir.path().to_path_buf(),
+                max_log_size: file_cap,
+                log_backups: 1,
+            }),
+            reload_handle: Mutex::new(None),
+            custom_env_filter: None,
+        };
+        runtime.ingest_entry(base_entry.clone());
+        runtime.flush();
+        let on_disk = fs::read_to_string(dir.path().join(LOG_FILE_NAME)).unwrap();
+        let disk_line = on_disk.lines().next().expect("expected json line on disk");
+        assert!(disk_line.len() < file_cap as usize, "{disk_line}");
+        let disk_json: serde_json::Value =
+            serde_json::from_str(disk_line).expect("on-disk truncated line must be valid JSON");
+        assert_eq!(disk_json["truncated"], serde_json::Value::Bool(true));
+
+        // Normal-sized JSON lines must not gain a `truncated` field.
+        let small = RuntimeLogEntry {
+            message: "short ok".into(),
+            ..base_entry
+        };
+        let small_line = format_log_entry_bounded(&small, LogFormat::Json, Some(512));
+        let parsed_small: serde_json::Value = serde_json::from_str(&small_line).unwrap();
+        assert!(parsed_small.get("truncated").is_none(), "{small_line}");
+        assert_eq!(parsed_small["message"], "short ok");
+    }
+
+    #[test]
+    fn format_log_entry_escapes_unicode_line_separators_c1_and_bidi_controls() {
+        let entry = RuntimeLogEntry {
+            time: 1_700_000_000,
+            time_ms: 1_700_000_000_456,
+            level: 1,
+            level_name: "INFO".into(),
+            component: "comp\u{0085}x".into(),
+            nzo_id: Some("nzo\u{2028}y".into()),
+            server: Some("srv\u{202E}z".into()),
+            message: "a\u{0085}b\u{009B}31mc\u{2028}d\u{2029}e\u{202E}f\u{2066}g🦀".into(),
+        };
+        let text = format_log_entry(&entry, LogFormat::Text);
+        for forbidden in [
+            '\u{0085}', '\u{009B}', '\u{2028}', '\u{2029}', '\u{202E}', '\u{2066}',
+        ] {
+            assert!(
+                !text.contains(forbidden),
+                "raw unicode control U+{:04X} leaked into text log: {text:?}",
+                forbidden as u32
+            );
+        }
+        assert!(text.contains("[comp\\u{0085}x]"), "{text}");
+        assert!(text.contains("nzo_id=nzo\\u{2028}y"), "{text}");
+        assert!(text.contains("server=srv\\u{202E}z"), "{text}");
+        assert!(
+            text.contains("a\\u{0085}b\\u{009B}31mc\\u{2028}d\\u{2029}e\\u{202E}f\\u{2066}g🦀"),
+            "{text}"
+        );
+        assert_eq!(
+            sanitize_log_metadata("bad\u{202E}name".into()),
+            "bad\\u{202E}name"
+        );
+    }
+
+    #[test]
+    fn unwritable_log_dir_emits_one_time_warning_and_updates_output_mode_label() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("blocker_file");
+        fs::write(&blocker, b"not a directory").unwrap();
+        let bad_dir = blocker.join("logs");
+
+        let cfg = LoggingConfig {
+            log_to_file: true,
+            ..LoggingConfig::default()
+        };
+        let runtime = LoggingRuntime {
+            level: AtomicU8::new(1),
+            format: AtomicU8::new(LoggingRuntime::encode_format(LogFormat::Text)),
+            console_sink: AtomicU8::new(ConsoleSink::None.encode()),
+            file_enabled: AtomicBool::new(false),
+            file_writable: AtomicBool::new(true),
+            max_file_line_bytes: AtomicU64::new(cfg.clamped_max_log_size()),
+            log_file_path: Mutex::new(dir.path().join(LOG_FILE_NAME)),
+            warned_unwritable_dir: Mutex::new(None),
+            ring: Mutex::new(LogRing::default()),
+            file_sink: AsyncRotatingFileSink::spawn(FileSinkSettings::from_config(
+                &LoggingConfig {
+                    log_to_file: false,
+                    ..LoggingConfig::default()
+                },
+                dir.path().to_path_buf(),
+            )),
+            reload_handle: Mutex::new(None),
+            custom_env_filter: None,
+        };
+
+        runtime.apply_config(&cfg, bad_dir.clone(), false);
+        assert!(
+            runtime
+                .output_mode_label()
+                .contains("rotating file (unavailable)"),
+            "expected unavailable label: {}",
+            runtime.output_mode_label()
+        );
+        // Re-applying config with the same unwritable dir must not spam duplicate warnings.
+        runtime.apply_config(&cfg, bad_dir, false);
+        let warns = runtime.query_logs(&LogQuery {
+            max_level: 1,
+            limit: 20,
+            component: Some("logging".into()),
+            ..Default::default()
+        });
+        assert_eq!(warns.len(), 1, "expected exactly one warning: {warns:?}");
+        assert_eq!(warns[0].level_name, "WARNING");
+        assert!(
+            warns[0]
+                .message
+                .contains("File logging directory is not writable"),
+            "{}",
+            warns[0].message
+        );
+
+        // Switching to a writable directory clears unavailable state.
+        let good_dir = dir.path().join("good_logs");
+        runtime.apply_config(&cfg, good_dir, false);
+        assert!(
+            runtime.output_mode_label().contains("rotating file")
+                && !runtime.output_mode_label().contains("(unavailable)"),
+            "expected healthy rotating file label: {}",
+            runtime.output_mode_label()
+        );
+    }
+
+    #[test]
+    fn redact_webhook_and_apprise_url_path_tokens() {
+        use crate::config::redact_url_secrets;
+
+        // Telegram Bot API
+        let tg =
+            "https://api.telegram.org/bot123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11/sendMessage";
+        assert_eq!(
+            redact_url_secrets(tg),
+            "https://api.telegram.org/bot**********/sendMessage"
+        );
+        assert_eq!(
+            redact_url_secrets("https://api.telegram.org/file/bot987654:SecretTok99/doc.bin"),
+            "https://api.telegram.org/file/bot**********/doc.bin"
+        );
+
+        // Discord webhooks (unversioned & versioned)
+        assert_eq!(
+            redact_url_secrets("https://discord.com/api/webhooks/123456789/SuperSecretDiscordTok"),
+            "https://discord.com/api/webhooks/123456789/**********"
+        );
+        assert_eq!(
+            redact_url_secrets(
+                "https://discord.com/api/v10/webhooks/123456789/SuperSecretDiscordTok/slack?wait=true"
+            ),
+            "https://discord.com/api/v10/webhooks/123456789/**********/slack?wait=true"
+        );
+
+        // Slack webhooks
+        assert_eq!(
+            redact_url_secrets(
+                "https://hooks.slack.com/services/T00000000/B00000000/XXXXXXXXXXXXXXXXXXXXXXXX"
+            ),
+            "https://hooks.slack.com/services/T00000000/B00000000/**********"
+        );
+
+        // Apprise schemes
+        assert_eq!(
+            redact_url_secrets("tgram://123456:AppriseSecret000/98765"),
+            "tgram://**********/98765"
+        );
+        assert_eq!(
+            redact_url_secrets("discord://123456789/AppriseDiscordSecret"),
+            "discord://123456789/**********"
+        );
+        assert_eq!(
+            redact_url_secrets("slack://T00000000/B00000000/AppriseSlackSecret"),
+            "slack://T00000000/B00000000/**********"
+        );
+        assert_eq!(
+            redact_url_secrets("gotify://push.example.com:8443/GotifyAppSecret"),
+            "gotify://push.example.com:8443/**********"
+        );
+
+        // Benign non-webhook URLs remain untouched
+        assert_eq!(
+            redact_url_secrets("https://example.com/services/billing/books/list"),
+            "https://example.com/services/billing/books/list"
+        );
+        assert_eq!(
+            redact_url_secrets("https://example.com/bot/status"),
+            "https://example.com/bot/status"
+        );
+
+        // Embedded webhook and Apprise URLs scrubbed by `redact_urls_in_text` and `redact_log_message`
+        let log_line = "notify failed: https://api.telegram.org/bot123456:TgSecret77/sendMessage, \
+                        https://discord.com/api/v10/webhooks/999/DiscSecret88, \
+                        https://hooks.slack.com/services/T11111111/B22222222/SlackSecret99, \
+                        tgram://777:AppriseTgSecret/42, discord://888/AppriseDiscSecret, \
+                        slack://T1/B2/AppriseSlackTok, gotify://gotify.local/GotifyTok";
+        let scrubbed = redact_urls_in_text(log_line);
+        for secret in [
+            "TgSecret77",
+            "DiscSecret88",
+            "SlackSecret99",
+            "AppriseTgSecret",
+            "AppriseDiscSecret",
+            "AppriseSlackTok",
+            "GotifyTok",
+        ] {
+            assert!(
+                !scrubbed.contains(secret),
+                "webhook/apprise secret `{secret}` leaked in: {scrubbed}"
+            );
+        }
+        assert!(
+            scrubbed.contains("https://api.telegram.org/bot**********/sendMessage,"),
+            "{scrubbed}"
+        );
+        assert!(
+            scrubbed.contains("https://discord.com/api/v10/webhooks/999/**********,"),
+            "{scrubbed}"
+        );
+        assert!(
+            scrubbed.contains("https://hooks.slack.com/services/T11111111/B22222222/**********,"),
+            "{scrubbed}"
+        );
+        assert!(scrubbed.contains("tgram://**********/42,"), "{scrubbed}");
+        assert!(scrubbed.contains("discord://888/**********,"), "{scrubbed}");
+        assert!(scrubbed.contains("slack://T1/B2/**********,"), "{scrubbed}");
+        assert!(
+            scrubbed.contains("gotify://gotify.local/**********"),
+            "{scrubbed}"
+        );
+        assert_eq!(redact_log_message(log_line), scrubbed);
     }
 }

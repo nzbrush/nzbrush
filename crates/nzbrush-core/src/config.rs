@@ -396,21 +396,7 @@ pub fn mask_secret(val: &str) -> &'static str {
     }
 }
 
-/// Mask userinfo credentials and sensitive query parameters in a URL for safe API display.
-pub fn redact_url_secrets(raw: &str) -> String {
-    if raw.is_empty() {
-        return String::new();
-    }
-    let Some(scheme_pos) = raw.find("://") else {
-        return SECRET_MASK.to_string();
-    };
-    let after_scheme = scheme_pos + 3;
-    let mut out = String::with_capacity(raw.len());
-    out.push_str(&raw[..after_scheme]);
-    let rest = &raw[after_scheme..];
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let authority = &rest[..authority_end];
-    let tail = &rest[authority_end..];
+fn push_redacted_authority(out: &mut String, authority: &str) {
     if let Some(at_pos) = authority.rfind('@') {
         let userinfo = &authority[..at_pos];
         if let Some(colon) = userinfo.find(':') {
@@ -424,14 +410,229 @@ pub fn redact_url_secrets(raw: &str) -> String {
     } else {
         out.push_str(authority);
     }
-    if let Some(q_pos) = tail.find('?') {
-        out.push_str(&tail[..q_pos + 1]);
-        let query_and_frag = &tail[q_pos + 1..];
-        let (query, frag) = match query_and_frag.find('#') {
-            Some(f) => (&query_and_frag[..f], &query_and_frag[f..]),
-            None => (query_and_frag, ""),
-        };
-        for (idx, pair) in query.split('&').enumerate() {
+}
+
+fn is_slack_id_segment(seg: &str, prefixes: &[u8]) -> bool {
+    let bytes = seg.as_bytes();
+    bytes.len() >= 2
+        && prefixes.contains(&bytes[0])
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+}
+
+fn is_telegram_bot_segment(seg: &str) -> bool {
+    if seg.len() <= 4 || !seg.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("bot")) {
+        return false;
+    }
+    let rest = &seg[3..];
+    match rest.split_once(':') {
+        Some((id, tok)) => {
+            !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) && !tok.is_empty()
+        }
+        None => false,
+    }
+}
+
+fn is_discord_api_version(seg: &str) -> bool {
+    let bytes = seg.as_bytes();
+    bytes.len() >= 2
+        && (bytes[0] == b'v' || bytes[0] == b'V')
+        && bytes[1..].iter().all(|b| b.is_ascii_digit())
+}
+
+fn redact_nth_non_empty_path_segment(path: &str, target_ordinal: usize) -> String {
+    if path.is_empty() {
+        return String::new();
+    }
+    let mut segs: Vec<&str> = path.split('/').collect();
+    let mut seen = 0usize;
+    let mut changed = false;
+    for seg in &mut segs {
+        if !seg.is_empty() {
+            if seen == target_ordinal {
+                *seg = SECRET_MASK;
+                changed = true;
+                break;
+            }
+            seen += 1;
+        }
+    }
+    if changed {
+        segs.join("/")
+    } else {
+        path.to_string()
+    }
+}
+
+fn redact_last_non_empty_path_segment(path: &str) -> String {
+    if path.is_empty() {
+        return String::new();
+    }
+    let mut segs: Vec<&str> = path.split('/').collect();
+    for seg in segs.iter_mut().rev() {
+        if !seg.is_empty() {
+            *seg = SECRET_MASK;
+            return segs.join("/");
+        }
+    }
+    path.to_string()
+}
+
+fn redact_webhook_path(path: &str, host_lower: &str) -> String {
+    if path.is_empty() || !path.contains('/') {
+        return path.to_string();
+    }
+    let mut segs: Vec<std::borrow::Cow<'_, str>> =
+        path.split('/').map(std::borrow::Cow::Borrowed).collect();
+    let mut changed = false;
+
+    // 1. Telegram Bot API: `.../bot<id>:<token>/...`
+    for seg in &mut segs {
+        if is_telegram_bot_segment(seg) {
+            let prefix = &seg[..3];
+            *seg = std::borrow::Cow::Owned(format!("{prefix}{SECRET_MASK}"));
+            changed = true;
+        }
+    }
+
+    // 2. Discord webhooks: `/api/webhooks/<id>/<token>` or `/api/v<N>/webhooks/<id>/<token>`
+    let len = segs.len();
+    for idx in 0..len {
+        if segs[idx].eq_ignore_ascii_case("api") {
+            if idx + 3 < len
+                && segs[idx + 1].eq_ignore_ascii_case("webhooks")
+                && !segs[idx + 2].is_empty()
+                && !segs[idx + 3].is_empty()
+            {
+                segs[idx + 3] = std::borrow::Cow::Borrowed(SECRET_MASK);
+                changed = true;
+            } else if idx + 4 < len
+                && is_discord_api_version(&segs[idx + 1])
+                && segs[idx + 2].eq_ignore_ascii_case("webhooks")
+                && !segs[idx + 3].is_empty()
+                && !segs[idx + 4].is_empty()
+            {
+                segs[idx + 4] = std::borrow::Cow::Borrowed(SECRET_MASK);
+                changed = true;
+            }
+        }
+    }
+
+    // 3. Slack webhooks: `/services/<T...>/<B...>/<TOKEN>`
+    let is_slack_host = host_lower.contains("slack");
+    for idx in 0..len {
+        if idx + 3 < len
+            && segs[idx].eq_ignore_ascii_case("services")
+            && !segs[idx + 1].is_empty()
+            && !segs[idx + 2].is_empty()
+            && !segs[idx + 3].is_empty()
+        {
+            let looks_like_slack = (is_slack_id_segment(&segs[idx + 1], b"TE")
+                && is_slack_id_segment(&segs[idx + 2], b"B"))
+                || is_slack_host;
+            if looks_like_slack {
+                segs[idx + 3] = std::borrow::Cow::Borrowed(SECRET_MASK);
+                changed = true;
+            }
+        }
+    }
+
+    if changed {
+        segs.join("/")
+    } else {
+        path.to_string()
+    }
+}
+
+/// Mask userinfo credentials, webhook/bot path tokens, and sensitive query parameters in a URL
+/// for safe API display and runtime logging.
+pub fn redact_url_secrets(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let Some(scheme_pos) = raw.find("://") else {
+        return SECRET_MASK.to_string();
+    };
+    let scheme_lower = raw[..scheme_pos].to_ascii_lowercase();
+    let after_scheme = scheme_pos + 3;
+    let mut out = String::with_capacity(raw.len());
+    out.push_str(&raw[..after_scheme]);
+    let rest = &raw[after_scheme..];
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let tail = &rest[authority_end..];
+    let (before_frag, frag) = match tail.find('#') {
+        Some(f) => (&tail[..f], &tail[f..]),
+        None => (tail, ""),
+    };
+    let (path, query) = match before_frag.find('?') {
+        Some(q) => (&before_frag[..q], Some(&before_frag[q + 1..])),
+        None => (before_frag, None),
+    };
+
+    match scheme_lower.as_str() {
+        "tgram" | "pbul" => {
+            if !authority.is_empty() {
+                out.push_str(SECRET_MASK);
+            }
+            out.push_str(path);
+        }
+        "pover" => {
+            if authority.contains('@') {
+                out.push_str(SECRET_MASK);
+                out.push('@');
+                out.push_str(SECRET_MASK);
+            } else if !authority.is_empty() {
+                out.push_str(SECRET_MASK);
+            }
+            out.push_str(path);
+        }
+        "discord" => {
+            push_redacted_authority(&mut out, authority);
+            out.push_str(&redact_nth_non_empty_path_segment(path, 0));
+        }
+        "slack" => {
+            let non_empty_count = path.split('/').filter(|s| !s.is_empty()).count();
+            if non_empty_count >= 2 {
+                push_redacted_authority(&mut out, authority);
+                out.push_str(&redact_nth_non_empty_path_segment(path, 1));
+            } else if non_empty_count == 1 {
+                push_redacted_authority(&mut out, authority);
+                out.push_str(&redact_nth_non_empty_path_segment(path, 0));
+            } else {
+                if !authority.is_empty() {
+                    out.push_str(SECRET_MASK);
+                }
+                out.push_str(path);
+            }
+        }
+        "gotify" | "gotifys" => {
+            push_redacted_authority(&mut out, authority);
+            out.push_str(&redact_last_non_empty_path_segment(path));
+        }
+        "bark" | "barks" => {
+            push_redacted_authority(&mut out, authority);
+            out.push_str(&redact_nth_non_empty_path_segment(path, 0));
+        }
+        _ => {
+            push_redacted_authority(&mut out, authority);
+            let host_port = authority
+                .rfind('@')
+                .map(|at| &authority[at + 1..])
+                .unwrap_or(authority);
+            let host_lower = host_port
+                .split(':')
+                .next()
+                .unwrap_or(host_port)
+                .to_ascii_lowercase();
+            out.push_str(&redact_webhook_path(path, &host_lower));
+        }
+    }
+
+    if let Some(query_str) = query {
+        out.push('?');
+        for (idx, pair) in query_str.split('&').enumerate() {
             if idx > 0 {
                 out.push('&');
             }
@@ -454,15 +655,14 @@ pub fn redact_url_secrets(raw: &str) -> String {
                 out.push_str(pair);
             }
         }
-        out.push_str(frag);
-    } else {
-        out.push_str(tail);
     }
+    out.push_str(frag);
     out
 }
 
-/// Redact credentials and sensitive query parameters from every URL embedded anywhere in `text`,
-/// including URLs wrapped in parentheses, quotes, or trailing punctuation (e.g. HTTP client errors).
+/// Redact credentials, webhook/bot path tokens, and sensitive query parameters from every URL
+/// embedded anywhere in `text`, including URLs wrapped in parentheses, quotes, or trailing
+/// punctuation (e.g. HTTP client errors and Apprise schemes).
 pub fn redact_urls_in_text(text: &str) -> String {
     if !text.contains("://") {
         return text.to_string();
@@ -483,7 +683,7 @@ pub fn redact_urls_in_text(text: &str) -> String {
         while url_end > 0
             && matches!(
                 url_and_after.as_bytes()[url_end - 1],
-                b'.' | b',' | b';' | b':' | b']'
+                b'.' | b',' | b';' | b':' | b']' | b'\\'
             )
         {
             url_end -= 1;
