@@ -2454,3 +2454,343 @@ fn test_7z_discover_and_extract_huge_gap_and_many_gaps_bounded() {
         many_msg.len()
     );
 }
+
+#[test]
+fn test_rar4_renamed_first_volume_split_continuation_extract_and_direct_unpack() {
+    use super::rar_extract::DirectUnpacker;
+
+    type Rar4TestEntry<'a> = (&'a str, &'a [u8], u32, u32, bool, bool);
+
+    fn build_rar4_volume_with_entries(is_first: bool, entries: &[Rar4TestEntry<'_>]) -> Vec<u8> {
+        const RAR4_SIG: &[u8] = b"Rar!\x1a\x07\x00";
+        let mut buf = Vec::new();
+        buf.extend_from_slice(RAR4_SIG);
+
+        // Main header: MHD_VOLUME (0x0001) | MHD_NEWNUMBERING (0x0010) | optional MHD_FIRSTVOLUME (0x0100)
+        let mut mflags: u16 = 0x0011;
+        if is_first {
+            mflags |= 0x0100;
+        }
+        let mut mhdr = vec![0u8, 0, 0x73];
+        mhdr.extend_from_slice(&mflags.to_le_bytes());
+        mhdr.extend_from_slice(&13u16.to_le_bytes());
+        mhdr.extend_from_slice(&[0u8; 6]);
+        let mcrc = (crc32fast::hash(&mhdr[2..]) & 0xFFFF) as u16;
+        mhdr[0..2].copy_from_slice(&mcrc.to_le_bytes());
+        buf.extend_from_slice(&mhdr);
+
+        for &(name, slice, unp_size, crc, split_before, split_after) in entries {
+            let nb = name.as_bytes();
+            let head_size = (32 + nb.len()) as u16;
+            let mut flags: u16 = 0x8000; // LHD_LONG_BLOCK
+            if split_before {
+                flags |= 0x0001;
+            }
+            if split_after {
+                flags |= 0x0002;
+            }
+            let mut fhdr = Vec::with_capacity(head_size as usize);
+            fhdr.extend_from_slice(&[0u8, 0, 0x74]);
+            fhdr.extend_from_slice(&flags.to_le_bytes());
+            fhdr.extend_from_slice(&head_size.to_le_bytes());
+            fhdr.extend_from_slice(&(slice.len() as u32).to_le_bytes());
+            fhdr.extend_from_slice(&unp_size.to_le_bytes());
+            fhdr.push(3); // host OS Unix
+            fhdr.extend_from_slice(&crc.to_le_bytes());
+            fhdr.extend_from_slice(&0x5d73_b993u32.to_le_bytes());
+            fhdr.push(20); // unp_ver
+            fhdr.push(0x30); // Stored
+            fhdr.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+            fhdr.extend_from_slice(&0o100644u32.to_le_bytes());
+            fhdr.extend_from_slice(nb);
+            let fcrc = (crc32fast::hash(&fhdr[2..]) & 0xFFFF) as u16;
+            fhdr[0..2].copy_from_slice(&fcrc.to_le_bytes());
+            buf.extend_from_slice(&fhdr);
+            buf.extend_from_slice(slice);
+        }
+
+        // End of archive header (0x7B)
+        let mut ehdr = vec![0u8, 0, 0x7B];
+        ehdr.extend_from_slice(&0x4000u16.to_le_bytes());
+        ehdr.extend_from_slice(&7u16.to_le_bytes());
+        let ecrc = (crc32fast::hash(&ehdr[2..]) & 0xFFFF) as u16;
+        ehdr[0..2].copy_from_slice(&ecrc.to_le_bytes());
+        buf.extend_from_slice(&ehdr);
+        buf
+    }
+
+    let dir = tempdir().unwrap();
+    let payload: Vec<u8> = (0..12_000usize)
+        .map(|i| ((i.wrapping_mul(37) ^ (i >> 3) ^ 0x5A) & 0xFF) as u8)
+        .collect();
+    let full_crc = crc32fast::hash(&payload);
+    let extra_notes = b"companion-trailing-file-in-final-volume";
+    let extra_crc = crc32fast::hash(extra_notes);
+
+    // 1. Part01 carries renamed filename; parts 02..04 retain original pre-rename filename,
+    //    and part04 also carries a trailing non-split file after the continuation.
+    let v1_name = "clip-release.1080p.mp4";
+    let old_name = "Original Release Title.mp4";
+    let vols_dir = dir.path().join("renamed_part01");
+    std::fs::create_dir_all(&vols_dir).unwrap();
+    let vol_specs: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "clip.part01.rar",
+            build_rar4_volume_with_entries(
+                true,
+                &[(
+                    v1_name,
+                    &payload[0..3000],
+                    payload.len() as u32,
+                    crc32fast::hash(&payload[0..3000]),
+                    false,
+                    true,
+                )],
+            ),
+        ),
+        (
+            "clip.part02.rar",
+            build_rar4_volume_with_entries(
+                false,
+                &[(
+                    old_name,
+                    &payload[3000..6000],
+                    payload.len() as u32,
+                    crc32fast::hash(&payload[3000..6000]),
+                    true,
+                    true,
+                )],
+            ),
+        ),
+        (
+            "clip.part03.rar",
+            build_rar4_volume_with_entries(
+                false,
+                &[(
+                    old_name,
+                    &payload[6000..9000],
+                    payload.len() as u32,
+                    crc32fast::hash(&payload[6000..9000]),
+                    true,
+                    true,
+                )],
+            ),
+        ),
+        (
+            "clip.part04.rar",
+            build_rar4_volume_with_entries(
+                false,
+                &[
+                    (
+                        old_name,
+                        &payload[9000..12000],
+                        payload.len() as u32,
+                        full_crc,
+                        true,
+                        false,
+                    ),
+                    (
+                        "notes.txt",
+                        extra_notes,
+                        extra_notes.len() as u32,
+                        extra_crc,
+                        false,
+                        false,
+                    ),
+                ],
+            ),
+        ),
+    ];
+    let mut vol_paths = Vec::new();
+    for (fname, bytes) in &vol_specs {
+        let p = vols_dir.join(fname);
+        std::fs::write(&p, bytes).unwrap();
+        vol_paths.push(p);
+    }
+
+    // (a) Post-processing `extract_archive_set` extracts under part01's filename + trailing file.
+    let out_pp = dir.path().join("out_pp");
+    match extract_archive_set(&vol_paths[0], &vol_paths, &out_pp, false, &[]).unwrap() {
+        ExtractOutcome::Success(rep) => {
+            assert_eq!(rep.extracted_files.len(), 2);
+            assert_eq!(std::fs::read(out_pp.join(v1_name)).unwrap(), payload);
+            assert_eq!(
+                std::fs::read(out_pp.join("notes.txt")).unwrap(),
+                extra_notes
+            );
+            assert!(!out_pp.join(old_name).exists());
+        }
+        other => panic!("expected Success for renamed part01 RAR4 set, got {other:?}"),
+    }
+
+    // (b) Streaming `DirectUnpacker` extracts identically under part01's filename.
+    let out_du = dir.path().join("out_du");
+    let mut du = DirectUnpacker::new(out_du.clone(), false);
+    for vp in &vol_paths {
+        assert!(
+            du.feed_volume(vp).unwrap(),
+            "DirectUnpacker aborted on {:?}: {:?}",
+            vp,
+            du.abort_reason()
+        );
+    }
+    let du_rep = du.finish().expect("DirectUnpacker must finish cleanly");
+    assert_eq!(du_rep.extracted_files.len(), 2);
+    assert_eq!(std::fs::read(out_du.join(v1_name)).unwrap(), payload);
+    assert_eq!(
+        std::fs::read(out_du.join("notes.txt")).unwrap(),
+        extra_notes
+    );
+    assert!(!out_du.join(old_name).exists());
+
+    // 2. Truly missing part01 (starting at part02 with split_before=true) MUST still fail.
+    match extract_archive_set(
+        &vol_paths[1],
+        &vol_paths[1..],
+        &dir.path().join("out_missing_v1"),
+        false,
+        &[],
+    )
+    .unwrap()
+    {
+        ExtractOutcome::Corrupt(msg) => {
+            assert!(
+                msg.contains("Missing first volume"),
+                "unexpected msg: {msg}"
+            );
+        }
+        other => panic!("expected Corrupt when part01 is missing, got {other:?}"),
+    }
+
+    // 3. Incompatible split continuation (different unpacked_size across volumes) MUST fail.
+    let bad_compat_dir = dir.path().join("bad_compat");
+    std::fs::create_dir_all(&bad_compat_dir).unwrap();
+    let bc1 = bad_compat_dir.join("bad.part01.rar");
+    let bc2 = bad_compat_dir.join("bad.part02.rar");
+    std::fs::write(
+        &bc1,
+        build_rar4_volume_with_entries(
+            true,
+            &[(
+                v1_name,
+                &payload[0..3000],
+                payload.len() as u32,
+                crc32fast::hash(&payload[0..3000]),
+                false,
+                true,
+            )],
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        &bc2,
+        build_rar4_volume_with_entries(
+            false,
+            &[(
+                "different_file.mp4",
+                &payload[3000..6000],
+                6000, // mismatched unpacked size!
+                crc32fast::hash(&payload[3000..6000]),
+                true,
+                false,
+            )],
+        ),
+    )
+    .unwrap();
+    let bc_vols = vec![bc1.clone(), bc2.clone()];
+    match extract_archive_set(&bc1, &bc_vols, &dir.path().join("out_bc"), false, &[]).unwrap() {
+        ExtractOutcome::Corrupt(msg) => {
+            assert!(
+                msg.contains("Missing first volume"),
+                "unexpected msg: {msg}"
+            );
+        }
+        other => panic!("expected Corrupt for incompatible continuation, got {other:?}"),
+    }
+    let mut du_bc = DirectUnpacker::new(dir.path().join("out_du_bc"), false);
+    assert!(du_bc.feed_volume(&bc1).unwrap());
+    assert!(!du_bc.feed_volume(&bc2).unwrap());
+    assert!(du_bc.is_aborted());
+
+    // 4. Dangling split_after followed by a brand-new split_before=false file MUST fail
+    //    (and under keep_broken retain the intact trailing file while marking partial error).
+    let dangling_dir = dir.path().join("dangling_split");
+    std::fs::create_dir_all(&dangling_dir).unwrap();
+    let dn1 = dangling_dir.join("dn.part01.rar");
+    let dn2 = dangling_dir.join("dn.part02.rar");
+    std::fs::write(
+        &dn1,
+        build_rar4_volume_with_entries(
+            true,
+            &[(
+                v1_name,
+                &payload[0..3000],
+                payload.len() as u32,
+                crc32fast::hash(&payload[0..3000]),
+                false,
+                true,
+            )],
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        &dn2,
+        build_rar4_volume_with_entries(
+            false,
+            &[(
+                "notes.txt",
+                extra_notes,
+                extra_notes.len() as u32,
+                extra_crc,
+                false,
+                false,
+            )],
+        ),
+    )
+    .unwrap();
+    let dn_vols = vec![dn1.clone(), dn2.clone()];
+    match extract_archive_set(&dn1, &dn_vols, &dir.path().join("out_dn"), false, &[]).unwrap() {
+        ExtractOutcome::Corrupt(msg) => {
+            assert!(
+                msg.contains("missing continuation"),
+                "unexpected msg: {msg}"
+            );
+        }
+        other => panic!("expected Corrupt for dangling split continuation, got {other:?}"),
+    }
+    let out_dn_kb = dir.path().join("out_dn_kb");
+    match extract_archive_set_with_options(
+        &dn1,
+        &dn_vols,
+        &out_dn_kb,
+        ExtractOptions {
+            flat: false,
+            keep_broken: true,
+        },
+        &[],
+        None,
+    )
+    .unwrap()
+    {
+        ExtractOutcome::PartialCorrupt { report, reason } => {
+            assert!(reason.contains("missing continuation"), "{reason}");
+            assert_eq!(
+                std::fs::read(out_dn_kb.join("notes.txt")).unwrap(),
+                extra_notes
+            );
+            assert!(
+                report
+                    .corrupt_files
+                    .iter()
+                    .any(|p| p.file_name().unwrap().to_string_lossy() == v1_name),
+                "truncated part01 file must be marked corrupt: {:?}",
+                report.corrupt_files
+            );
+        }
+        other => panic!("expected PartialCorrupt under keep_broken, got {other:?}"),
+    }
+    let mut du_dn = DirectUnpacker::new(dir.path().join("out_du_dn"), false);
+    assert!(du_dn.feed_volume(&dn1).unwrap());
+    assert!(!du_dn.feed_volume(&dn2).unwrap());
+    assert!(du_dn.is_aborted());
+}

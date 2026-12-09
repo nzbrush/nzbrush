@@ -9,8 +9,8 @@ use super::rar::{
     parse_rar_volume_headers_from_file_cached, parse_rar_volume_headers_from_file_cancellable,
     rar4_derive_aes128_key_iv_cached, rar5_derive_keys_cached, rar5_mac_blake2, rar5_mac_crc32,
     AesCbcStreamDecryptor, Blake2spHasher, Rar5EncryptionInfo, Rar5StreamDecoder,
-    RarArchiveDecoderState, RarChunkDiskSlice, RarDecodeFailure, RarFileStreamSpec, RarKeyCache,
-    RarVolumeHeaderInfo,
+    RarArchiveDecoderState, RarChunkDiskSlice, RarChunkHeaderRef, RarDecodeFailure,
+    RarFileStreamSpec, RarKeyCache, RarVolumeHeaderInfo,
 };
 use crate::error::{NzbError, Result};
 use std::fs::File;
@@ -18,6 +18,49 @@ use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+
+/// Returns true when a `split_before` continuation chunk whose header filename differs from the
+/// active in-flight split entry (for example, when a release tool renames the entry only in
+/// `part01.rar` while `part02..partN` retain the pre-rename name) is structurally compatible with
+/// the active entry and can safely continue streaming under `part01.rar`'s filename (matching
+/// official UnRAR behavior).
+#[allow(clippy::too_many_arguments)]
+fn is_compatible_renamed_split_continuation(
+    entry_is_rar5: bool,
+    entry_method: u8,
+    entry_encrypted: bool,
+    entry_is_solid: bool,
+    entry_unpacked_size: u64,
+    entry_unp_unknown: bool,
+    entry_rar4_salt: Option<[u8; 8]>,
+    entry_rar5_crypt: Option<&Rar5EncryptionInfo>,
+    ch: &RarChunkHeaderRef,
+) -> bool {
+    if entry_is_rar5 != ch.is_rar5
+        || entry_method != ch.method
+        || entry_encrypted != ch.encrypted
+        || entry_is_solid != ch.is_solid
+    {
+        return false;
+    }
+    if !entry_unp_unknown
+        && !ch.unp_unknown
+        && entry_unpacked_size > 0
+        && ch.unpacked_size > 0
+        && entry_unpacked_size != ch.unpacked_size
+    {
+        return false;
+    }
+    if entry_rar4_salt != ch.rar4_salt {
+        return false;
+    }
+    if let (Some(a), Some(b)) = (entry_rar5_crypt, ch.rar5_crypt.as_ref()) {
+        if a.salt != b.salt || a.iv != b.iv || a.lg2_count != b.lg2_count {
+            return false;
+        }
+    }
+    true
+}
 
 /// Read entries from a single RAR4 or RAR5 archive in memory (stored or compressed, used by NZB container import).
 pub fn read_rar_stored_entries(data: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
@@ -503,45 +546,80 @@ pub(super) fn extract_rar_volumes(
     let mut file_order: Vec<String> = Vec::new();
     let mut file_entries: std::collections::HashMap<String, StreamableRarFile> =
         std::collections::HashMap::new();
-    let mut expected_continuation = false;
+    let mut active_split_key: Option<String> = None;
 
     for info in &parsed_vols {
         check_cancelled(cancel)?;
         for ch in &info.chunks {
             check_cancelled(cancel)?;
-            if !file_entries.contains_key(&ch.filename) {
-                if ch.split_before {
-                    let msg = format!("Missing first volume for '{}'", ch.filename);
+            let entry_key = if ch.split_before {
+                let matched_active = active_split_key.as_ref().and_then(|active_key| {
+                    let active = file_entries.get(active_key)?;
+                    let compatible = ch.filename == *active_key
+                        || is_compatible_renamed_split_continuation(
+                            active.is_rar5,
+                            active.method,
+                            active.encrypted,
+                            active.is_solid,
+                            active.unpacked_size,
+                            active.unp_unknown,
+                            active.rar4_salt,
+                            active.rar5_crypt.as_ref(),
+                            ch,
+                        );
+                    compatible.then(|| active_key.clone())
+                });
+                match matched_active {
+                    Some(key) => key,
+                    None => {
+                        active_split_key = None;
+                        let msg = format!("Missing first volume for '{}'", ch.filename);
+                        if options.keep_broken {
+                            initial_error.get_or_insert(msg);
+                            continue;
+                        }
+                        return Ok(ExtractOutcome::Corrupt(msg));
+                    }
+                }
+            } else {
+                if let Some(prev_key) = active_split_key.take() {
+                    let msg = format!(
+                        "Incomplete multi-volume RAR set: missing continuation for '{prev_key}'"
+                    );
                     if options.keep_broken {
                         initial_error.get_or_insert(msg);
-                        continue;
+                    } else {
+                        return Ok(ExtractOutcome::Corrupt(msg));
                     }
-                    return Ok(ExtractOutcome::Corrupt(msg));
                 }
-                file_order.push(ch.filename.clone());
-                file_entries.insert(
-                    ch.filename.clone(),
-                    StreamableRarFile {
-                        is_rar5: ch.is_rar5,
-                        slices: Vec::new(),
-                        unpacked_size: ch.unpacked_size,
-                        unp_unknown: ch.unp_unknown,
-                        file_crc32: ch.file_crc32,
-                        has_crc32: ch.has_crc32,
-                        blake2sp: ch.blake2sp,
-                        method: ch.method,
-                        unp_ver: ch.unp_ver,
-                        is_solid: ch.is_solid,
-                        use_large_dc: ch.use_large_dc,
-                        dict_size: ch.dict_size,
-                        encrypted: ch.encrypted,
-                        rar4_salt: ch.rar4_salt,
-                        rar5_crypt: ch.rar5_crypt.clone(),
-                        trailing_incomplete: false,
-                    },
-                );
-            }
-            let entry = file_entries.get_mut(&ch.filename).unwrap();
+                if !file_entries.contains_key(&ch.filename) {
+                    file_order.push(ch.filename.clone());
+                    file_entries.insert(
+                        ch.filename.clone(),
+                        StreamableRarFile {
+                            is_rar5: ch.is_rar5,
+                            slices: Vec::new(),
+                            unpacked_size: ch.unpacked_size,
+                            unp_unknown: ch.unp_unknown,
+                            file_crc32: ch.file_crc32,
+                            has_crc32: ch.has_crc32,
+                            blake2sp: ch.blake2sp,
+                            method: ch.method,
+                            unp_ver: ch.unp_ver,
+                            is_solid: ch.is_solid,
+                            use_large_dc: ch.use_large_dc,
+                            dict_size: ch.dict_size,
+                            encrypted: ch.encrypted,
+                            rar4_salt: ch.rar4_salt,
+                            rar5_crypt: ch.rar5_crypt.clone(),
+                            trailing_incomplete: false,
+                        },
+                    );
+                }
+                ch.filename.clone()
+            };
+
+            let entry = file_entries.get_mut(&entry_key).unwrap();
             entry.slices.push(RarChunkDiskSlice {
                 volume_path: ch.volume_path.clone(),
                 data_offset: ch.data_offset,
@@ -564,11 +642,15 @@ pub(super) fn extract_rar_volumes(
                 entry.unp_unknown = false;
             }
             entry.trailing_incomplete = ch.split_after;
-            expected_continuation = ch.split_after;
+            active_split_key = if ch.split_after {
+                Some(entry_key)
+            } else {
+                None
+            };
         }
     }
 
-    if expected_continuation {
+    if active_split_key.is_some() {
         let msg = "Incomplete multi-volume RAR set: missing trailing volume".to_string();
         if options.keep_broken {
             initial_error.get_or_insert(msg);
@@ -784,6 +866,7 @@ pub struct DirectUnpacker {
     /// aborted or finished.
     progress: Arc<AtomicUsize>,
     active_files: std::collections::HashMap<String, DirectUnpackActiveFile>,
+    active_split_key: Option<String>,
     finished_files: Vec<PathBuf>,
     collision_renames: usize,
     expecting_more_volumes: bool,
@@ -816,6 +899,7 @@ impl DirectUnpacker {
             consumed_volumes: Vec::new(),
             progress: Arc::new(AtomicUsize::new(0)),
             active_files: std::collections::HashMap::new(),
+            active_split_key: None,
             finished_files: Vec::new(),
             collision_renames: 0,
             expecting_more_volumes: false,
@@ -899,6 +983,7 @@ impl DirectUnpacker {
             return;
         }
         self.active_files.clear();
+        self.active_split_key = None;
         if !self.unpack_dir.exists() {
             return;
         }
@@ -1011,29 +1096,55 @@ impl DirectUnpacker {
             self.started = true;
         }
 
-        self.expecting_more_volumes = false;
         let mut read_buf = vec![0u8; 64 * 1024];
         let mut plain_buf = Vec::with_capacity(64 * 1024 + 16);
 
         for ch in info.chunks {
-            let target = match safe_join_extract_path(&self.unpack_dir, &ch.filename, self.flat) {
-                Ok(t) => t,
-                Err(e) => {
-                    self.abort(&e.to_string());
-                    return Ok(false);
-                }
-            };
-
             let is_stored = (ch.is_rar5 && ch.method == 0) || (!ch.is_rar5 && ch.method == 0x30);
             if ch.encrypted {
                 self.any_encrypted = true;
             }
 
-            if !self.active_files.contains_key(&ch.filename) {
-                if ch.split_before {
-                    self.abort("Missing preceding volume in Direct Unpack stream");
+            let entry_key = if ch.split_before {
+                let matched_active = self.active_split_key.as_ref().and_then(|active_key| {
+                    let active = self.active_files.get(active_key)?;
+                    let compatible = ch.filename == *active_key
+                        || is_compatible_renamed_split_continuation(
+                            active.is_rar5,
+                            active.method,
+                            active.encrypted,
+                            active.is_solid,
+                            active.unpacked_size,
+                            active.unp_unknown,
+                            active.rar4_salt,
+                            active.rar5_crypt.as_ref(),
+                            &ch,
+                        );
+                    compatible.then(|| active_key.clone())
+                });
+                match matched_active {
+                    Some(key) => key,
+                    None => {
+                        self.abort("Missing preceding volume in Direct Unpack stream");
+                        return Ok(false);
+                    }
+                }
+            } else {
+                if self.active_split_key.is_some() {
+                    self.abort("Incomplete multi-volume RAR stream: missing continuation chunk");
                     return Ok(false);
                 }
+                ch.filename.clone()
+            };
+
+            if !self.active_files.contains_key(&entry_key) {
+                let target = match safe_join_extract_path(&self.unpack_dir, &entry_key, self.flat) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        self.abort(&e.to_string());
+                        return Ok(false);
+                    }
+                };
                 if ch.is_solid {
                     // Solid archives share dictionary across files; defer to full post-processing
                     self.abort("Solid RAR archive deferred to post-processing unpack");
@@ -1148,7 +1259,7 @@ impl DirectUnpacker {
                     None
                 };
                 self.active_files.insert(
-                    ch.filename.clone(),
+                    entry_key.clone(),
                     DirectUnpackActiveFile {
                         is_rar5: ch.is_rar5,
                         target: target.clone(),
@@ -1181,7 +1292,7 @@ impl DirectUnpacker {
                 );
             }
 
-            let entry = self.active_files.get_mut(&ch.filename).unwrap();
+            let entry = self.active_files.get_mut(&entry_key).unwrap();
             // Update authoritative CRC32, BLAKE2sp, MAC flag & size from final/continuation chunk header
             if ch.has_crc32 || ch.blake2sp.is_some() || !ch.split_after {
                 entry.expected_crc32 = ch.file_crc32;
@@ -1310,9 +1421,12 @@ impl DirectUnpacker {
             }
 
             if ch.split_after {
+                self.active_split_key = Some(entry_key);
                 self.expecting_more_volumes = true;
             } else {
-                let mut fin = self.active_files.remove(&ch.filename).unwrap();
+                self.active_split_key = None;
+                self.expecting_more_volumes = false;
+                let mut fin = self.active_files.remove(&entry_key).unwrap();
                 if is_stored {
                     if let Some(mut w) = fin.out_file.take() {
                         w.flush()?;
@@ -1453,6 +1567,7 @@ impl DirectUnpacker {
             }
         }
 
+        self.expecting_more_volumes = self.active_split_key.is_some();
         self.consumed_volumes.push(volume_path.to_path_buf());
         self.progress
             .store(self.consumed_volumes.len(), Ordering::Relaxed);
@@ -1464,6 +1579,7 @@ impl DirectUnpacker {
         self.progress.store(0, Ordering::Relaxed);
         self.abort_reason = Some(reason.to_string());
         self.active_files.clear();
+        self.active_split_key = None;
         self.finished_files.clear();
         let _ = std::fs::remove_dir_all(&self.unpack_dir);
     }
