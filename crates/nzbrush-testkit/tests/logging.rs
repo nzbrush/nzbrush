@@ -1,3 +1,5 @@
+use jiff::tz::Offset;
+use jiff::{SignedDuration, Timestamp};
 use nzbrush_core::archive::create_rar4_volumes;
 use nzbrush_core::config::{
     CategoryConfig, Config, LogFormat, LoggingConfig, PostProcessLevel, ServerConfig,
@@ -7,7 +9,7 @@ use nzbrush_core::nzb::NzbMeta;
 use nzbrush_core::par2::create_par2_set;
 use nzbrush_core::state::JobStatus;
 use nzbrush_engine::engine::{AddJobOptions, NzbEngine};
-use nzbrush_testkit::fixtures::build_nzb_for_files;
+use nzbrush_testkit::fixtures::{build_nzb_for_files, zip_entries};
 use nzbrush_testkit::mock_nntp::{MockNntpServer, MockNntpState};
 use std::sync::Arc;
 use tempfile::tempdir;
@@ -354,4 +356,88 @@ async fn test_e2e_unified_logging_diagnosis_rotation_and_hot_reload() {
     assert_eq!(parsed_json["level"], "DEBUG");
     assert_eq!(parsed_json["component"], "test");
     assert_eq!(parsed_json["message"], "json-format-live-switch");
+
+    // ── Scenario D: Audit regressions (P1-1 braced password leaks & P1-2 expiry poll spam) ──
+    engine.update_config(|c| {
+        c.logging.log_format = LogFormat::Text;
+        c.logging.log_level = 2;
+    });
+    engine.apply_logging_config();
+
+    // P1-1: Invalid NZB with `{{password}}` in filename + ZIP container holding `{{password}}` NZB
+    let _ = engine
+        .add_nzb_bytes(
+            "Movie.2026{{TopSecretPw42}}.nzb",
+            b"<not-valid-nzb",
+            AddJobOptions {
+                source_kind: "upload".into(),
+                source_origin: "Movie.2026{{TopSecretPw42}}.nzb".into(),
+                ..Default::default()
+            },
+        )
+        .await;
+    let bad_zip = zip_entries(&[("Show{{ZipInnerPw77}}.nzb", b"<invalid-zip-nzb")]);
+    let _ = engine
+        .add_nzb_bytes(
+            "bundle{{BundlePw99}}.zip",
+            &bad_zip,
+            AddJobOptions {
+                source_kind: "upload".into(),
+                source_origin: "bundle{{BundlePw99}}.zip".into(),
+                ..Default::default()
+            },
+        )
+        .await;
+
+    logging_rt.flush();
+    let all_ring_entries = engine.query_logs(&LogQuery {
+        max_level: 3,
+        limit: 500,
+        ..Default::default()
+    });
+    for secret in ["TopSecretPw42", "ZipInnerPw77", "BundlePw99"] {
+        assert!(
+            all_ring_entries.iter().all(|e| !e.message.contains(secret)),
+            "braced password '{secret}' leaked into LogRing!"
+        );
+    }
+    let disk_after_d = std::fs::read_to_string(&log_file).unwrap();
+    for secret in ["TopSecretPw42", "ZipInnerPw77", "BundlePw99"] {
+        assert!(
+            !disk_after_d.contains(secret),
+            "braced password '{secret}' leaked into nzbrush.log!"
+        );
+    }
+
+    // P1-2: Expiring server must NOT emit WARN spam on repeated `diagnostics()` / queue polling
+    let tomorrow_dt = Offset::UTC.to_datetime(Timestamp::now() + SignedDuration::from_hours(24));
+    let tomorrow_str = format!(
+        "{:04}-{:02}-{:02}",
+        tomorrow_dt.year(),
+        tomorrow_dt.month(),
+        tomorrow_dt.day()
+    );
+    let mut expiring_srv = local_server("expiring_srv", nntp.addr);
+    expiring_srv.expire_date = Some(tomorrow_str);
+    engine.upsert_server(expiring_srv);
+
+    for _ in 0..10 {
+        let diag = engine.diagnostics();
+        assert!(
+            diag.expiry_warnings
+                .iter()
+                .any(|w| w.contains("expiring_srv")),
+            "diagnostics() must still surface expiry_warnings in its return value"
+        );
+    }
+    let expiry_log_warns = engine.query_logs(&LogQuery {
+        max_level: 0,
+        limit: 200,
+        search: Some("expiring_srv".into()),
+        ..Default::default()
+    });
+    assert!(
+        expiry_log_warns.is_empty(),
+        "repeated diagnostics() polling must NOT spam WARN logs for expiring servers: {expiry_log_warns:?}"
+    );
 }

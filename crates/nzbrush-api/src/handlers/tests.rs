@@ -2561,3 +2561,113 @@ async fn test_set_loglevel_and_get_logs_filtering() {
 
     handle.abort();
 }
+
+#[tokio::test]
+async fn test_auth_error_log_sanitizes_mode_and_throttles_per_client_ip() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::with_base_dir(dir.path());
+    cfg.api_key = "test-api-key".into();
+    cfg.xff_trusted_hosts = vec!["127.0.0.1".into()];
+    cfg.logging.log_to_file = false;
+    cfg.logging.log_level = 2;
+    let engine = NzbEngine::new(cfg).unwrap();
+    let cfg_snap = engine.config_snapshot();
+    let rt = nzbrush_core::logging::init_global_logging(
+        &cfg_snap.logging,
+        cfg_snap.effective_log_dir(),
+        nzbrush_core::logging::ConsoleSink::None,
+        None,
+    );
+    engine.attach_logging_runtime(rt);
+    engine.update_config(|c| c.logging.log_to_file = false);
+    engine.apply_logging_config();
+
+    let (addr, handle) = spawn_http_server(engine.clone(), "127.0.0.1:0")
+        .await
+        .unwrap();
+    let base = format!("http://{addr}/api");
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. Newline injection & oversized mode from dedicated RFC 5737 test IP 203.0.113.42
+    let injected_mode = "queue\n2026-12-10T00:00:00.000Z INFO [ingest] forged-line";
+    let resp_inject = client
+        .get(&base)
+        .header("x-forwarded-for", "203.0.113.42")
+        .query(&[("mode", injected_mode), ("apikey", "bad-secret-key-111")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_inject.status(), 401);
+
+    let huge_mode = "x".repeat(200);
+    let resp_huge = client
+        .get(&base)
+        .header("x-forwarded-for", "203.0.113.42")
+        .query(&[
+            ("mode", huge_mode.as_str()),
+            ("apikey", "bad-secret-key-222"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_huge.status(), 401);
+
+    let inject_logs: Value = client
+        .get(format!(
+            "{base}?mode=get_logs&component=api&level=0&limit=50&q=203.0.113.42&apikey=test-api-key"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let inject_entries = inject_logs["entries"].as_array().unwrap();
+    assert_eq!(inject_entries.len(), 2, "got: {inject_entries:?}");
+    for e in inject_entries {
+        let msg = e["message"].as_str().unwrap();
+        assert!(
+            !msg.contains('\n') && !msg.contains('\r'),
+            "raw newline leaked into auth warning: {msg:?}"
+        );
+        assert!(msg.contains("client_ip=203.0.113.42"), "{msg}");
+        assert!(!msg.contains("bad-secret-key-"), "{msg}");
+    }
+    assert!(
+        inject_entries.iter().any(|e| {
+            let msg = e["message"].as_str().unwrap();
+            msg.contains("mode=xxxxxxxx") && msg.contains("...") && !msg.contains(&huge_mode)
+        }),
+        "oversized mode should be truncated: {inject_entries:?}"
+    );
+
+    // 2. Burst of 15 bad auth requests from 203.0.113.43 must be throttled to <= 5 WARNs
+    for i in 0..15 {
+        let r = client
+            .get(&base)
+            .header("x-forwarded-for", "203.0.113.43")
+            .query(&[("mode", "pause"), ("apikey", &format!("bad-burst-key-{i}"))])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 401);
+    }
+
+    let burst_warns: Value = client
+        .get(format!(
+            "{base}?mode=get_logs&component=api&level=0&limit=50&q=203.0.113.43&apikey=test-api-key"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let warn_count = burst_warns["entries"].as_array().unwrap().len();
+    assert_eq!(
+        warn_count, 5,
+        "15 burst auth failures from same IP must be capped at 5 WARNs per 60s window"
+    );
+
+    handle.abort();
+}

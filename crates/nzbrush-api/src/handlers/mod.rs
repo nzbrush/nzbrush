@@ -51,11 +51,101 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::OnceLock;
-use std::time::Instant;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 static PROCESS_START: OnceLock<Instant> = OnceLock::new();
+
+const AUTH_LOG_MAX_MODE_CHARS: usize = 64;
+const AUTH_LOG_WINDOW: Duration = Duration::from_secs(60);
+const AUTH_LOG_MAX_WARNS_PER_WINDOW: u32 = 5;
+const AUTH_LOG_MAX_TRACKED_IPS: usize = 1024;
+
+struct AuthLogBucket {
+    window_start: Instant,
+    emitted: u32,
+    suppressed: u64,
+}
+
+static AUTH_LOG_THROTTLE: OnceLock<Mutex<HashMap<String, AuthLogBucket>>> = OnceLock::new();
+
+/// Sanitize and bound untrusted `mode` parameter values before logging so unauthenticated callers
+/// cannot inject newlines, whitespace-delimited fields, or oversized strings into logs.
+fn sanitize_api_log_mode(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let mut out = String::with_capacity(trimmed.len().min(AUTH_LOG_MAX_MODE_CHARS + 3));
+    let mut truncated = false;
+    for (count, ch) in trimmed.chars().enumerate() {
+        if count >= AUTH_LOG_MAX_MODE_CHARS {
+            truncated = true;
+            break;
+        }
+        if ch.is_control() || ch.is_whitespace() {
+            out.push('_');
+        } else {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+        }
+    }
+    if truncated {
+        out.push_str("...");
+    }
+    out
+}
+
+/// Bounded per-IP throttle for unauthenticated API auth failure WARN logs.
+/// Returns `(should_emit_warn, suppressed_count)` where `suppressed_count` is the count of
+/// previously suppressed warnings when starting a new window, or current suppressed count when
+/// throttled.
+fn check_auth_log_throttle(client_ip: &str, now: Instant) -> (bool, u64) {
+    let map_lock = AUTH_LOG_THROTTLE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = map_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+    if !map.contains_key(client_ip) && map.len() >= AUTH_LOG_MAX_TRACKED_IPS {
+        map.retain(|_, b| now.duration_since(b.window_start) < AUTH_LOG_WINDOW);
+        if map.len() >= AUTH_LOG_MAX_TRACKED_IPS {
+            if let Some(oldest_key) = map
+                .iter()
+                .min_by_key(|(_, b)| b.window_start)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_key);
+            }
+        }
+    }
+
+    match map.get_mut(client_ip) {
+        Some(bucket) if now.duration_since(bucket.window_start) < AUTH_LOG_WINDOW => {
+            if bucket.emitted < AUTH_LOG_MAX_WARNS_PER_WINDOW {
+                bucket.emitted += 1;
+                (true, 0)
+            } else {
+                bucket.suppressed = bucket.suppressed.saturating_add(1);
+                (false, bucket.suppressed)
+            }
+        }
+        Some(bucket) => {
+            let prior_suppressed = bucket.suppressed;
+            bucket.window_start = now;
+            bucket.emitted = 1;
+            bucket.suppressed = 0;
+            (true, prior_suppressed)
+        }
+        None => {
+            map.insert(
+                client_ip.to_string(),
+                AuthLogBucket {
+                    window_start: now,
+                    emitted: 1,
+                    suppressed: 0,
+                },
+            );
+            (true, 0)
+        }
+    }
+}
 
 pub const API_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -131,10 +221,11 @@ fn emit_api_audit_log(enabled: bool, mode: &str, status: StatusCode, started: In
     }
     let duration_ms = started.elapsed().as_millis() as u64;
     let status_code = status.as_u16();
-    if is_noisy_polling_mode(mode) {
+    let safe_mode = sanitize_api_log_mode(mode);
+    if is_noisy_polling_mode(safe_mode.as_str()) {
         tracing::trace!(
             component = "api",
-            mode = %mode,
+            mode = %safe_mode,
             status = status_code,
             duration_ms,
             "API request"
@@ -142,7 +233,7 @@ fn emit_api_audit_log(enabled: bool, mode: &str, status: StatusCode, started: In
     } else {
         tracing::debug!(
             component = "api",
-            mode = %mode,
+            mode = %safe_mode,
             status = status_code,
             duration_ms,
             "API request"
@@ -152,20 +243,48 @@ fn emit_api_audit_log(enabled: bool, mode: &str, status: StatusCode, started: In
 
 fn auth_error_response(
     params: &HashMap<String, String>,
+    client: &ClientAccess,
     code: StatusCode,
     err_msg: &str,
 ) -> Response {
     let mode = params
         .get("mode")
-        .map(|s| s.trim().to_ascii_lowercase())
+        .map(|s| sanitize_api_log_mode(s))
         .unwrap_or_default();
-    tracing::warn!(
-        component = "api",
-        mode = %mode,
-        status = code.as_u16(),
-        reason = %err_msg,
-        "API authentication or authorization rejected"
-    );
+    let client_ip = client.effective_ip.to_string();
+    let (emit_warn, suppressed) = check_auth_log_throttle(&client_ip, Instant::now());
+    if emit_warn {
+        if suppressed > 0 {
+            tracing::warn!(
+                component = "api",
+                client_ip = %client_ip,
+                mode = %mode,
+                status = code.as_u16(),
+                suppressed_prior = suppressed,
+                reason = %err_msg,
+                "API authentication or authorization rejected"
+            );
+        } else {
+            tracing::warn!(
+                component = "api",
+                client_ip = %client_ip,
+                mode = %mode,
+                status = code.as_u16(),
+                reason = %err_msg,
+                "API authentication or authorization rejected"
+            );
+        }
+    } else {
+        tracing::debug!(
+            component = "api",
+            client_ip = %client_ip,
+            mode = %mode,
+            status = code.as_u16(),
+            suppressed,
+            reason = %err_msg,
+            "API authentication or authorization rejected (throttled)"
+        );
+    }
     let output_fmt = params.get("output").map(|s| s.as_str()).unwrap_or("json");
     format_api_response(
         code,
@@ -230,7 +349,7 @@ pub async fn api_post_handler(
         if let Some((_, ref csrf_tok)) = session_info {
             if let Err(msg) = verify_session_csrf(&headers, csrf_tok, client.peer_is_trusted_proxy)
             {
-                return auth_error_response(&params, StatusCode::FORBIDDEN, msg);
+                return auth_error_response(&params, &client, StatusCode::FORBIDDEN, msg);
             }
         }
         let mut authenticated = if session_authed {
@@ -238,7 +357,7 @@ pub async fn api_post_handler(
         } else {
             match validate_early_request_auth(&cfg, &params, &headers, &client) {
                 Ok(is_authed) => is_authed,
-                Err((code, msg)) => return auth_error_response(&params, code, msg),
+                Err((code, msg)) => return auth_error_response(&params, &client, code, msg),
             }
         };
 
@@ -303,13 +422,20 @@ pub async fn api_post_handler(
                     match authorize_api_call(&cfg, eff_mode, KeyScope::ApiKey, &client) {
                         Ok(()) => KeyScope::ApiKey,
                         Err(msg) => {
-                            return auth_error_response(&params, StatusCode::FORBIDDEN, msg)
+                            return auth_error_response(
+                                &params,
+                                &client,
+                                StatusCode::FORBIDDEN,
+                                msg,
+                            )
                         }
                     }
                 } else {
                     match authorize_file_upload(&cfg, &params, &headers, &client) {
                         Ok(scope) => scope,
-                        Err((code, msg)) => return auth_error_response(&params, code, msg),
+                        Err((code, msg)) => {
+                            return auth_error_response(&params, &client, code, msg)
+                        }
                     }
                 };
                 authenticated = true;
@@ -488,7 +614,7 @@ pub async fn api_post_handler(
         let cfg = engine.config_snapshot();
         let client = resolve_client_access(&cfg, peer, &headers);
         if let Err((code, msg)) = validate_early_request_auth(&cfg, &params, &headers, &client) {
-            return auth_error_response(&params, code, msg);
+            return auth_error_response(&params, &client, code, msg);
         }
 
         let query_has_apikey = has_nonempty_apikey(&params);
@@ -613,6 +739,7 @@ async fn dispatch_api(
             );
             return auth_error_response(
                 &params,
+                &client,
                 StatusCode::METHOD_NOT_ALLOWED,
                 "Web login requires HTTP POST",
             );
@@ -633,6 +760,7 @@ async fn dispatch_api(
                 );
                 return auth_error_response(
                     &params,
+                    &client,
                     StatusCode::METHOD_NOT_ALLOWED,
                     "Session logout requires HTTP POST",
                 );
@@ -640,7 +768,7 @@ async fn dispatch_api(
             if let Err(msg) = verify_session_csrf(&headers, csrf_tok, client.peer_is_trusted_proxy)
             {
                 emit_api_audit_log(api_logging, &mode, StatusCode::FORBIDDEN, req_start);
-                return auth_error_response(&params, StatusCode::FORBIDDEN, msg);
+                return auth_error_response(&params, &client, StatusCode::FORBIDDEN, msg);
             }
         }
         let (st, payload, cookie) = web_api::handle_logout(&state, &headers, &client);
@@ -660,6 +788,7 @@ async fn dispatch_api(
             );
             return auth_error_response(
                 &params,
+                &client,
                 StatusCode::METHOD_NOT_ALLOWED,
                 "Session-authenticated state-changing requests require HTTP POST",
             );
@@ -667,7 +796,7 @@ async fn dispatch_api(
         let csrf_tok = session_csrf.as_deref().unwrap_or("");
         if let Err(msg) = verify_session_csrf(&headers, csrf_tok, client.peer_is_trusted_proxy) {
             emit_api_audit_log(api_logging, &mode, StatusCode::FORBIDDEN, req_start);
-            return auth_error_response(&params, StatusCode::FORBIDDEN, msg);
+            return auth_error_response(&params, &client, StatusCode::FORBIDDEN, msg);
         }
     }
 
@@ -675,7 +804,7 @@ async fn dispatch_api(
     if let Err(err_msg) = authorize_api_action(&cfg, &mode, action_name, scope, &client) {
         let code = auth_failure_status(scope);
         emit_api_audit_log(api_logging, &mode, code, req_start);
-        return auth_error_response(&params, code, err_msg);
+        return auth_error_response(&params, &client, code, err_msg);
     }
 
     let caller = ApiCaller {
