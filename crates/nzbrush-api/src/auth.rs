@@ -22,9 +22,22 @@ pub struct ClientAccess {
     pub is_local: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum XffResolution {
+    None,
+    Resolved(IpAddr),
+    Malformed,
+}
+
 /// Determine effective client IP while enforcing `xff_trusted_hosts`.
+///
 /// Untrusted peers CANNOT spoof `X-Forwarded-For` to appear local, and external clients
-/// behind trusted reverse proxies cannot prepend fake local IPs to bypass `LocalOnly`.
+/// behind trusted reverse proxies cannot prepend fake local IPs or non-UTF-8/malformed
+/// tokens to bypass `LocalOnly`.
+///
+/// Wildcard `"*"` in `xff_trusted_hosts` trusts only the immediate peer proxy hop
+/// (so its rightmost appended client IP is honored) and never peels intermediate
+/// spoofed entries further left in `X-Forwarded-For`.
 pub fn resolve_client_access(
     cfg: &Config,
     peer_addr: Option<SocketAddr>,
@@ -35,17 +48,20 @@ pub fn resolve_client_access(
         .unwrap_or_else(|| IpAddr::from([127, 0, 0, 1]));
 
     let trusted_proxy = is_trusted_proxy(peer_ip, &cfg.xff_trusted_hosts);
-    let mut effective_ip = peer_ip;
-    let mut via_trusted_proxy = false;
+    let resolution = if trusted_proxy {
+        resolve_xff_client_ip(headers, &cfg.xff_trusted_hosts)
+    } else {
+        XffResolution::None
+    };
 
-    if trusted_proxy {
-        if let Some(client_ip) = extract_xff_client_ip(headers, &cfg.xff_trusted_hosts) {
-            effective_ip = client_ip;
-            via_trusted_proxy = true;
-        }
-    }
+    let (effective_ip, via_trusted_proxy, is_local) = match resolution {
+        XffResolution::None => (peer_ip, false, is_local_ip(peer_ip)),
+        XffResolution::Resolved(ip) => (ip, true, is_local_ip(ip)),
+        // Strict fail-closed: an unparseable, empty, or corrupt XFF from a trusted
+        // proxy MUST NEVER inherit the local proxy's `is_local = true`.
+        XffResolution::Malformed => (peer_ip, true, false),
+    };
 
-    let is_local = is_local_ip(effective_ip);
     ClientAccess {
         peer_ip,
         effective_ip,
@@ -55,43 +71,81 @@ pub fn resolve_client_access(
     }
 }
 
-/// Extract the authentic client IP from `X-Forwarded-For` header(s) via standard
+/// Parse a single raw byte token from `X-Forwarded-For` after trimming HTTP OWS (`' '`, `'\t'`).
+///
+/// Accepts bare IPv4/IPv6 (`198.51.100.7`, `2001:db8::1`), bracketed IPv6 (`[2001:db8::1]`),
+/// and `ip:port` / `[v6]:port` forms (`198.51.100.7:5555`, `[2001:db8::1]:443`).
+fn parse_xff_ip_token(raw: &[u8]) -> Option<IpAddr> {
+    let mut trimmed = raw;
+    while let Some(&b) = trimmed.first() {
+        if b == b' ' || b == b'\t' {
+            trimmed = &trimmed[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&b) = trimmed.last() {
+        if b == b' ' || b == b'\t' {
+            trimmed = &trimmed[..trimmed.len() - 1];
+        } else {
+            break;
+        }
+    }
+    if trimmed.is_empty() {
+        return None;
+    }
+    let s = std::str::from_utf8(trimmed).ok()?;
+    if let Ok(ip) = s.parse::<IpAddr>() {
+        return Some(ip);
+    }
+    if s.starts_with('[') && s.ends_with(']') {
+        if let Ok(v6) = s[1..s.len() - 1].parse::<std::net::Ipv6Addr>() {
+            return Some(IpAddr::V6(v6));
+        }
+    }
+    s.parse::<SocketAddr>().ok().map(|sa| sa.ip())
+}
+
+/// Extract the authentic client IP from `X-Forwarded-For` header(s) via byte-level
 /// rightmost-untrusted proxy-chain traversal.
 ///
-/// - Walks all `X-Forwarded-For` header values from right to left (RFC 9110 combines multiple
-///   headers in order, so the rightmost entry of the last header is closest to us).
-/// - Skips trailing entries that are themselves explicitly configured trusted proxies.
-/// - Returns the first (rightmost) untrusted valid IP as the authentic client IP.
-/// - If all valid entries are trusted proxies (e.g., internal proxy-to-proxy local forwarding),
-///   returns the leftmost valid IP.
-/// - On any non-UTF-8 header or unparseable/malformed token before finding an untrusted IP,
-///   stops immediately (fail-closed: never trusts anything to the left of a malformed hop;
-///   returns the last valid trusted hop seen, or `None` to fall back to `peer_ip`).
-fn extract_xff_client_ip(headers: &HeaderMap, trusted_hosts: &[String]) -> Option<IpAddr> {
+/// - Walks all `X-Forwarded-For` header values in reverse (RFC 9110 combines multiple
+///   headers in order, so the rightmost entry of the last header is closest to us) and
+///   splits raw bytes on `b','` BEFORE UTF-8 validation so spoofed non-UTF-8 bytes on the
+///   left never prevent parsing a valid rightmost proxy-appended client IP.
+/// - Skips trailing entries that are explicitly configured trusted proxy hops (never wildcard
+///   `"*"`).
+/// - Returns `XffResolution::Resolved(ip)` on the first (rightmost) untrusted valid IP.
+/// - If every token across all present headers is a valid trusted proxy hop (e.g., internal
+///   proxy-to-proxy local forwarding), returns `XffResolution::Resolved(last_valid_trusted)`.
+/// - On any empty, malformed, `unknown`, or non-UTF-8 token encountered before an untrusted IP,
+///   stops immediately and returns `XffResolution::Malformed` (fail-closed: never trusts
+///   anything to the left and never falls back to `peer_ip` as local).
+fn resolve_xff_client_ip(headers: &HeaderMap, trusted_hosts: &[String]) -> XffResolution {
     let values: Vec<_> = headers.get_all("x-forwarded-for").iter().collect();
     if values.is_empty() {
-        return None;
+        return XffResolution::None;
     }
 
     let mut last_valid_trusted: Option<IpAddr> = None;
 
     for val in values.into_iter().rev() {
-        let Ok(xff) = val.to_str() else {
-            return last_valid_trusted;
-        };
-        for raw_entry in xff.rsplit(',') {
-            let Ok(ip) = raw_entry.trim().parse::<IpAddr>() else {
-                return last_valid_trusted;
+        for raw_entry in val.as_bytes().rsplit(|&b| b == b',') {
+            let Some(ip) = parse_xff_ip_token(raw_entry) else {
+                return XffResolution::Malformed;
             };
             if is_trusted_proxy_hop(ip, trusted_hosts) {
                 last_valid_trusted = Some(ip);
             } else {
-                return Some(ip);
+                return XffResolution::Resolved(ip);
             }
         }
     }
 
-    last_valid_trusted
+    match last_valid_trusted {
+        Some(ip) => XffResolution::Resolved(ip),
+        None => XffResolution::Malformed,
+    }
 }
 
 /// Compare two byte slices in constant time with respect to their contents.
@@ -528,10 +582,38 @@ fn is_trusted_proxy(peer: IpAddr, trusted: &[String]) -> bool {
 }
 
 /// Match intermediate XFF hops only against explicit IPs/CIDRs (never wildcard `"*"`),
-/// so configuring `xff_trusted_hosts = ["*"]` trusts the immediate proxy without peeling
-/// attacker-spoofed entries further left in `X-Forwarded-For`.
+/// so configuring `xff_trusted_hosts = ["*"]` trusts only the immediate peer proxy hop
+/// without peeling attacker-spoofed entries further left in `X-Forwarded-For`.
 fn is_trusted_proxy_hop(ip: IpAddr, trusted: &[String]) -> bool {
     matches_trusted_proxy(ip, trusted, false)
+}
+
+fn cidr_matches(ip: IpAddr, entry: &str) -> bool {
+    let Some((net_s, bits_s)) = entry.split_once('/') else {
+        return false;
+    };
+    let (Ok(net), Ok(prefix)) = (net_s.parse::<IpAddr>(), bits_s.parse::<u32>()) else {
+        return false;
+    };
+    match (net, ip) {
+        (IpAddr::V4(net4), IpAddr::V4(ip4)) if prefix <= 32 => {
+            let mask = if prefix == 0 {
+                0u32
+            } else {
+                !0u32 << (32 - prefix)
+            };
+            (u32::from(net4) & mask) == (u32::from(ip4) & mask)
+        }
+        (IpAddr::V6(net6), IpAddr::V6(ip6)) if prefix <= 128 => {
+            let mask = if prefix == 0 {
+                0u128
+            } else {
+                !0u128 << (128 - prefix)
+            };
+            (u128::from(net6) & mask) == (u128::from(ip6) & mask)
+        }
+        _ => false,
+    }
 }
 
 fn matches_trusted_proxy(ip: IpAddr, trusted: &[String], allow_wildcard: bool) -> bool {
@@ -555,22 +637,9 @@ fn matches_trusted_proxy(ip: IpAddr, trusted: &[String], allow_wildcard: bool) -
                 return true;
             }
         }
-        // Basic CIDR prefix support for IPv4 (e.g. 10.0.0.0/8, 127.0.0.0/8)
-        if let Some((net_s, bits_s)) = e.split_once('/') {
-            if let (Ok(IpAddr::V4(net)), Ok(bits), IpAddr::V4(p4)) =
-                (net_s.parse::<IpAddr>(), bits_s.parse::<u32>(), ip)
-            {
-                if bits <= 32 {
-                    let mask = if bits == 0 {
-                        0u32
-                    } else {
-                        !0u32 << (32 - bits)
-                    };
-                    if (u32::from(net) & mask) == (u32::from(p4) & mask) {
-                        return true;
-                    }
-                }
-            }
+        // CIDR prefix support for IPv4 (0..=32) and IPv6 (0..=128)
+        if cidr_matches(ip, e) {
+            return true;
         }
     }
     false
@@ -757,7 +826,7 @@ mod tests {
         assert!(!access.peer_is_trusted_proxy);
         assert!(!access.is_local);
 
-        // 6. Malformed rightmost entry stops safely and falls back to peer_ip
+        // 6. Malformed rightmost entry fails closed (NEVER inherits peer_ip's is_local = true)
         let mut malformed_right = HeaderMap::new();
         malformed_right.insert(
             "x-forwarded-for",
@@ -765,9 +834,15 @@ mod tests {
         );
         let access = resolve_client_access(&cfg, local_peer, &malformed_right);
         assert_eq!(access.effective_ip, IpAddr::from([127, 0, 0, 1]));
-        assert!(!access.via_trusted_proxy);
+        assert!(access.via_trusted_proxy);
+        assert!(!access.is_local);
+        assert_eq!(
+            authorize_api_call(&cfg, "queue", KeyScope::ApiKey, &access),
+            Err("Access denied from external address")
+        );
 
-        // 6b. Malformed token left of an external trusted proxy must NOT trust 127.0.0.1 further left
+        // 6b. Malformed token left of a trusted proxy fails closed (never trusts 127.0.0.1
+        //     further left, and never treats a local trusted hop as is_local = true)
         let mut cdn_cfg = cfg.clone();
         cdn_cfg.xff_trusted_hosts = vec!["127.0.0.1".to_string(), "203.0.113.10".to_string()];
         let mut malformed_mid = HeaderMap::new();
@@ -776,9 +851,27 @@ mod tests {
             HeaderValue::from_static("127.0.0.1, bogus, 203.0.113.10"),
         );
         let access = resolve_client_access(&cdn_cfg, local_peer, &malformed_mid);
-        assert_eq!(access.effective_ip, IpAddr::from([203, 0, 113, 10]));
+        assert_eq!(access.effective_ip, IpAddr::from([127, 0, 0, 1]));
         assert!(access.via_trusted_proxy);
         assert!(!access.is_local);
+        assert_eq!(
+            authorize_api_call(&cdn_cfg, "queue", KeyScope::ApiKey, &access),
+            Err("Access denied from external address")
+        );
+
+        let mut malformed_left_of_local_proxy = HeaderMap::new();
+        malformed_left_of_local_proxy.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("127.0.0.1, unknown, 10.0.0.1"),
+        );
+        let access = resolve_client_access(&multi_cfg, local_peer, &malformed_left_of_local_proxy);
+        assert_eq!(access.effective_ip, IpAddr::from([127, 0, 0, 1]));
+        assert!(access.via_trusted_proxy);
+        assert!(!access.is_local);
+        assert_eq!(
+            authorize_api_call(&multi_cfg, "queue", KeyScope::ApiKey, &access),
+            Err("Access denied from external address")
+        );
 
         // 7. Wildcard xff_trusted_hosts = ["*"] still picks rightmost entry and refuses leftmost spoof
         let mut wildcard_cfg = cfg.clone();
@@ -787,5 +880,116 @@ mod tests {
         assert_eq!(access.effective_ip, IpAddr::from([198, 51, 100, 7]));
         assert!(access.via_trusted_proxy);
         assert!(!access.is_local);
+    }
+
+    #[test]
+    fn test_resolve_client_access_xff_byte_level_ports_fail_closed_and_ipv6_cidr() {
+        let mut cfg = Config::with_base_dir(std::env::temp_dir());
+        cfg.api_key = "full-key".to_string();
+        cfg.inet_exposure = InetExposure::LocalOnly;
+        cfg.xff_trusted_hosts = vec!["127.0.0.1".to_string()];
+
+        let local_peer = Some(SocketAddr::from(([127, 0, 0, 1], 45678)));
+
+        // 1. Raw non-UTF-8 prefix `\xff, 198.51.100.7` still parses valid rightmost external IP
+        let mut non_utf8_ff = HeaderMap::new();
+        non_utf8_ff.insert(
+            "x-forwarded-for",
+            HeaderValue::from_bytes(b"\xff, 198.51.100.7").unwrap(),
+        );
+        let access = resolve_client_access(&cfg, local_peer, &non_utf8_ff);
+        assert_eq!(access.effective_ip, IpAddr::from([198, 51, 100, 7]));
+        assert!(access.via_trusted_proxy);
+        assert!(!access.is_local);
+        assert_eq!(
+            authorize_api_call(&cfg, "queue", KeyScope::ApiKey, &access),
+            Err("Access denied from external address")
+        );
+
+        // 2. Latin-1 `0xe9` and UTF-8 `"é"` prefixes before valid rightmost external IP
+        for raw in [
+            b"\xe9, 198.51.100.7".as_slice(),
+            "é, 198.51.100.7".as_bytes(),
+        ] {
+            let mut hdr = HeaderMap::new();
+            hdr.insert("x-forwarded-for", HeaderValue::from_bytes(raw).unwrap());
+            let access = resolve_client_access(&cfg, local_peer, &hdr);
+            assert_eq!(access.effective_ip, IpAddr::from([198, 51, 100, 7]));
+            assert!(access.via_trusted_proxy);
+            assert!(!access.is_local);
+        }
+
+        // 3. `ip:port`, `[v6]:port`, and `[v6]` tokens are parsed cleanly
+        let port_cases: [(&str, IpAddr); 3] = [
+            ("198.51.100.7:5555", IpAddr::from([198, 51, 100, 7])),
+            ("[2001:db8::1]:443", "2001:db8::1".parse().unwrap()),
+            ("[2001:db8::1]", "2001:db8::1".parse().unwrap()),
+        ];
+        for (raw, expected_ip) in port_cases {
+            let mut hdr = HeaderMap::new();
+            hdr.insert("x-forwarded-for", HeaderValue::from_static(raw));
+            let access = resolve_client_access(&cfg, local_peer, &hdr);
+            assert_eq!(access.effective_ip, expected_ip, "case: {raw}");
+            assert!(access.via_trusted_proxy, "case: {raw}");
+            assert!(!access.is_local, "case: {raw}");
+            assert_eq!(
+                authorize_api_call(&cfg, "queue", KeyScope::ApiKey, &access),
+                Err("Access denied from external address")
+            );
+        }
+
+        // 4. Fail-closed on `unknown`, empty, trailing empty, and malformed rightmost bytes
+        for raw in [
+            b"unknown".as_slice(),
+            b"".as_slice(),
+            b"198.51.100.7, ".as_slice(),
+            b"\xff".as_slice(),
+        ] {
+            let mut hdr = HeaderMap::new();
+            hdr.insert("x-forwarded-for", HeaderValue::from_bytes(raw).unwrap());
+            let access = resolve_client_access(&cfg, local_peer, &hdr);
+            assert_eq!(access.effective_ip, IpAddr::from([127, 0, 0, 1]));
+            assert!(access.via_trusted_proxy);
+            assert!(!access.is_local, "must fail closed for {raw:?}");
+            assert_eq!(
+                authorize_api_call(&cfg, "queue", KeyScope::ApiKey, &access),
+                Err("Access denied from external address")
+            );
+        }
+
+        // 5. IPv6 CIDR matching (0..=128) and multi-hop IPv6 proxy chain
+        assert!(cidr_matches("fd12:3456::1".parse().unwrap(), "fd00::/8"));
+        assert!(!cidr_matches("fc00::1".parse().unwrap(), "fd00::/8"));
+        assert!(cidr_matches("fe80::1234".parse().unwrap(), "fe80::/10"));
+        assert!(!cidr_matches("fec0::1".parse().unwrap(), "fe80::/10"));
+        assert!(cidr_matches(
+            "2001:db8:abcd::1".parse().unwrap(),
+            "2001:db8::/32"
+        ));
+        assert!(!cidr_matches(
+            "2001:db9::1".parse().unwrap(),
+            "2001:db8::/32"
+        ));
+        assert!(cidr_matches("::1".parse().unwrap(), "::1/128"));
+        assert!(!cidr_matches("::2".parse().unwrap(), "::1/128"));
+        assert!(cidr_matches("2001:db8::1".parse().unwrap(), "::/0"));
+        assert!(!cidr_matches("::1".parse().unwrap(), "::1/129"));
+        assert!(!cidr_matches("127.0.0.1".parse().unwrap(), "fd00::/8"));
+
+        let mut v6_cfg = cfg.clone();
+        v6_cfg.xff_trusted_hosts = vec!["127.0.0.1".to_string(), "fd00::/8".to_string()];
+        let mut v6_chain = HeaderMap::new();
+        v6_chain.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("127.0.0.1, 198.51.100.7, fd12:3456::1"),
+        );
+        let access = resolve_client_access(&v6_cfg, local_peer, &v6_chain);
+        assert_eq!(access.effective_ip, IpAddr::from([198, 51, 100, 7]));
+        assert!(access.via_trusted_proxy);
+        assert!(!access.is_local);
+        assert_eq!(
+            authorize_api_call(&v6_cfg, "queue", KeyScope::ApiKey, &access),
+            Err("Access denied from external address")
+        );
     }
 }

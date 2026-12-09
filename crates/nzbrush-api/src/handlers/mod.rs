@@ -65,9 +65,17 @@ const AUTH_LOG_MAX_TRACKED_IPS: usize = 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AuthLogDecision {
-    EmitWarn { suppressed_prior: u64 },
-    EmitGlobalCapSummary { global_cap: u32, window_secs: u64 },
-    Throttled { suppressed: u64 },
+    EmitWarn {
+        per_ip_suppressed_prior: u64,
+        global_suppressed_prior: u64,
+    },
+    EmitGlobalCapSummary {
+        global_cap: u32,
+        window_secs: u64,
+    },
+    Throttled {
+        suppressed: u64,
+    },
 }
 
 struct AuthLogBucket {
@@ -183,7 +191,8 @@ impl AuthLogThrottle {
         self.global_emitted += 1;
         let prior_global = std::mem::take(&mut self.pending_global_suppressed);
         AuthLogDecision::EmitWarn {
-            suppressed_prior: per_ip_prior.saturating_add(prior_global),
+            per_ip_suppressed_prior: per_ip_prior,
+            global_suppressed_prior: prior_global,
         }
     }
 }
@@ -328,14 +337,25 @@ fn auth_error_response(
         .unwrap_or_default();
     let client_ip = client.effective_ip.to_string();
     match check_auth_log_throttle(&client_ip, Instant::now()) {
-        AuthLogDecision::EmitWarn { suppressed_prior } => {
-            if suppressed_prior > 0 {
+        AuthLogDecision::EmitWarn {
+            per_ip_suppressed_prior,
+            global_suppressed_prior,
+        } => {
+            if global_suppressed_prior > 0 {
+                tracing::warn!(
+                    component = "api",
+                    global_suppressed_prior,
+                    window_secs = AUTH_LOG_WINDOW.as_secs(),
+                    "Global API auth-failure WARN window reset after suppressing prior warnings"
+                );
+            }
+            if per_ip_suppressed_prior > 0 {
                 tracing::warn!(
                     component = "api",
                     client_ip = %client_ip,
                     mode = %mode,
                     status = code.as_u16(),
-                    suppressed_prior,
+                    suppressed_prior = per_ip_suppressed_prior,
                     reason = %err_msg,
                     "API authentication or authorization rejected"
                 );

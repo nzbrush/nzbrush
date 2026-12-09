@@ -647,9 +647,12 @@ async fn test_e2e_unified_logging_diagnosis_rotation_and_hot_reload() {
     );
 
     let disk_after_e = std::fs::read_to_string(&log_file).unwrap();
+    let ep_nzo_needle = format!("nzo_id={ep_id}");
     assert!(
-        disk_after_e.contains(&format!("nzo_id={ep_id}")) && disk_after_e.contains("{{tv}}"),
-        "expected {{{{tv}}}} category prefix to be preserved for {ep_id} in nzbrush.log"
+        disk_after_e
+            .lines()
+            .any(|line| line.contains(&ep_nzo_needle) && line.contains("{{tv}}")),
+        "expected a single nzbrush.log line containing both {ep_nzo_needle} and {{{{tv}}}}"
     );
     assert!(
         !disk_after_e.contains("RealPass123"),

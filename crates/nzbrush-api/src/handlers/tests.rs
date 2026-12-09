@@ -2688,8 +2688,12 @@ fn test_auth_log_throttle_global_and_per_ip_budgets() {
     for i in 0..60 {
         let ip = format!("198.51.100.{}", i + 1);
         match global_throttle.check(&ip, t0) {
-            AuthLogDecision::EmitWarn { suppressed_prior } => {
-                assert_eq!(suppressed_prior, 0);
+            AuthLogDecision::EmitWarn {
+                per_ip_suppressed_prior,
+                global_suppressed_prior,
+            } => {
+                assert_eq!(per_ip_suppressed_prior, 0);
+                assert_eq!(global_suppressed_prior, 0);
                 emit_warns += 1;
             }
             AuthLogDecision::EmitGlobalCapSummary {
@@ -2710,30 +2714,37 @@ fn test_auth_log_throttle_global_and_per_ip_budgets() {
     assert_eq!(cap_summaries, 1);
     assert_eq!(throttled, 9);
 
-    // 2. Advancing clock by 61s resets global window and reports exact prior suppressed count (10).
+    // 2. Advancing clock by 61s resets global window and reports exact prior global suppressed
+    //    count (10) separately from the fresh IP's per-IP count (0).
     let t1 = t0 + Duration::from_secs(61);
     assert_eq!(
         global_throttle.check("198.51.100.200", t1),
         AuthLogDecision::EmitWarn {
-            suppressed_prior: 10,
+            per_ip_suppressed_prior: 0,
+            global_suppressed_prior: 10,
         }
     );
-    // Subsequent WARN in the same new window reports 0 prior suppressed.
+    // Subsequent WARN in the same new window reports 0 prior suppressed for both counters.
     assert_eq!(
         global_throttle.check("198.51.100.201", t1),
         AuthLogDecision::EmitWarn {
-            suppressed_prior: 0,
+            per_ip_suppressed_prior: 0,
+            global_suppressed_prior: 0,
         }
     );
 
-    // 3. Single IP burst of 15 hits emits 5 EmitWarn + 10 Throttled, then carries 10 after 61s.
+    // 3. Single IP burst of 15 hits emits 5 EmitWarn + 10 Throttled, then carries per-IP 10 after 61s.
     let mut per_ip_throttle = AuthLogThrottle::new(t0);
     let mut ip_warns = 0usize;
     let mut ip_throttled = 0usize;
     for _ in 0..15 {
         match per_ip_throttle.check("203.0.113.99", t0) {
-            AuthLogDecision::EmitWarn { suppressed_prior } => {
-                assert_eq!(suppressed_prior, 0);
+            AuthLogDecision::EmitWarn {
+                per_ip_suppressed_prior,
+                global_suppressed_prior,
+            } => {
+                assert_eq!(per_ip_suppressed_prior, 0);
+                assert_eq!(global_suppressed_prior, 0);
                 ip_warns += 1;
             }
             AuthLogDecision::Throttled { suppressed } => {
@@ -2750,7 +2761,8 @@ fn test_auth_log_throttle_global_and_per_ip_budgets() {
     assert_eq!(
         per_ip_throttle.check("203.0.113.99", t1),
         AuthLogDecision::EmitWarn {
-            suppressed_prior: 10,
+            per_ip_suppressed_prior: 10,
+            global_suppressed_prior: 0,
         }
     );
 }
@@ -2818,6 +2830,75 @@ async fn test_xff_spoofed_local_ip_rejected_and_logged_with_real_client_ip() {
             msg.contains("client_ip=198.51.100.77") && msg.contains("status=403")
         }),
         "expected 403 warning attributed to real client IP 198.51.100.77, got: {entries:?}"
+    );
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn test_xff_non_utf8_and_malformed_rejected_under_local_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::with_base_dir(dir.path());
+    cfg.api_key = "test-api-key".into();
+    cfg.inet_exposure = nzbrush_core::config::InetExposure::LocalOnly;
+    cfg.xff_trusted_hosts = vec!["127.0.0.1".into()];
+    cfg.logging.log_to_file = false;
+    cfg.logging.log_level = 2;
+    let engine = NzbEngine::new(cfg).unwrap();
+    let cfg_snap = engine.config_snapshot();
+    let rt = nzbrush_core::logging::init_global_logging(
+        &cfg_snap.logging,
+        cfg_snap.effective_log_dir(),
+        nzbrush_core::logging::ConsoleSink::None,
+        None,
+    );
+    engine.attach_logging_runtime(rt);
+    engine.update_config(|c| c.logging.log_to_file = false);
+    engine.apply_logging_config();
+
+    let (addr, handle) = spawn_http_server(engine.clone(), "127.0.0.1:0")
+        .await
+        .unwrap();
+    let base = format!("http://{addr}/api");
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. Raw non-UTF-8 prefix `\xff, 198.51.100.7` MUST parse the rightmost valid IP and return 403
+    let raw_non_utf8 = reqwest::header::HeaderValue::from_bytes(b"\xff, 198.51.100.7").unwrap();
+    let non_utf8_resp = client
+        .get(format!("{base}?mode=queue&apikey=test-api-key"))
+        .header("x-forwarded-for", raw_non_utf8)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(non_utf8_resp.status(), 403);
+
+    // 2. Malformed `X-Forwarded-For: unknown` MUST fail closed with 403 under LocalOnly
+    let unknown_resp = client
+        .get(format!("{base}?mode=queue&apikey=test-api-key"))
+        .header("x-forwarded-for", "unknown")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown_resp.status(), 403);
+
+    // Verify the non-UTF-8 spoof rejection logged the real external client IP 198.51.100.7
+    let logs: Value = client
+        .get(format!(
+            "{base}?mode=get_logs&component=api&level=0&limit=50&q=198.51.100.7&apikey=test-api-key"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let entries = logs["entries"].as_array().unwrap();
+    assert!(
+        entries.iter().any(|e| {
+            let msg = e["message"].as_str().unwrap_or("");
+            msg.contains("client_ip=198.51.100.7") && msg.contains("status=403")
+        }),
+        "expected 403 warning attributed to real client IP 198.51.100.7, got: {entries:?}"
     );
 
     handle.abort();
