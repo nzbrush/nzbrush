@@ -440,4 +440,219 @@ async fn test_e2e_unified_logging_diagnosis_rotation_and_hot_reload() {
         expiry_log_warns.is_empty(),
         "repeated diagnostics() polling must NOT spam WARN logs for expiring servers: {expiry_log_warns:?}"
     );
+
+    // ── Scenario E: P3-1 (log_level=0 nzo_id inheritance), P3-5 (bounded JSON truncation),
+    //    and Bug #1 (`{{cat}}Title{{pw}}.nzb` parsing & log redaction) ──
+
+    // E(a): P3-1 — At log_level=0 (WARN), `nzo_id`-scoped WARN entries from
+    // `download`, `par2`, and `pipeline` must still be captured for a failing job.
+    let (lvl0_xml, mut lvl0_articles) = build_nzb_for_files(
+        "broken_lvl0_release",
+        &fail_refs,
+        1024,
+        NzbMeta::default(),
+        "alt.binaries.movies",
+        1_700_000_001,
+    );
+    let parsed_lvl0 = nzbrush_core::nzb::parse_nzb(lvl0_xml.as_bytes(), false).unwrap();
+    let mut dropped_lvl0_seg = false;
+    for f in &parsed_lvl0.document.files {
+        let lower = f.filename.to_ascii_lowercase();
+        if lower == "broken.part02.rar" && !dropped_lvl0_seg {
+            if let Some(seg) = f.segments.first() {
+                lvl0_articles.remove(&seg.message_id);
+                dropped_lvl0_seg = true;
+            }
+        } else if lower.contains(".vol") && lower.ends_with(".par2") {
+            for seg in f.segments.iter().skip(1) {
+                lvl0_articles.remove(&seg.message_id);
+            }
+        }
+    }
+    assert!(dropped_lvl0_seg);
+    nntp_state.insert_articles(lvl0_articles);
+
+    engine.set_log_level(0);
+    let add_lvl0 = engine
+        .add_nzb_bytes(
+            "broken_lvl0_release.nzb",
+            lvl0_xml.as_bytes(),
+            AddJobOptions {
+                name: Some("Broken.Lvl0.Movie".into()),
+                pp: Some(PostProcessLevel::Delete),
+                source_kind: "upload".into(),
+                source_origin: "broken_lvl0_release.nzb".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(add_lvl0.accepted);
+    let lvl0_job_id = add_lvl0.nzo_ids[0].clone();
+    engine.run_until_idle().await.unwrap();
+    assert_eq!(
+        engine.get_job(&lvl0_job_id).unwrap().unwrap().status,
+        JobStatus::Failed
+    );
+
+    let lvl0_job_logs = engine.query_logs(&LogQuery {
+        max_level: 0,
+        limit: 100,
+        nzo_id: Some(lvl0_job_id.clone()),
+        ..Default::default()
+    });
+    let lvl0_joined: String = lvl0_job_logs
+        .iter()
+        .map(|e| format!("[{}:{}] {}", e.level_name, e.component, e.message))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        lvl0_job_logs
+            .iter()
+            .all(|e| e.level == 0 && e.nzo_id.as_deref() == Some(lvl0_job_id.as_str())),
+        "expected only level-0 nzo_id-scoped entries:\n{lvl0_joined}"
+    );
+    assert!(
+        lvl0_job_logs
+            .iter()
+            .any(|e| e.component == "download" && e.level_name == "WARNING"),
+        "missing nzo_id-scoped download WARN at log_level=0:\n{lvl0_joined}"
+    );
+    assert!(
+        lvl0_job_logs
+            .iter()
+            .any(|e| e.component == "par2" && e.level_name == "WARNING"),
+        "missing nzo_id-scoped par2 WARN at log_level=0:\n{lvl0_joined}"
+    );
+    assert!(
+        lvl0_job_logs.iter().any(|e| e.component == "pipeline"
+            && e.level_name == "WARNING"
+            && e.message.contains("outcome=Failed")),
+        "missing nzo_id-scoped pipeline WARN at log_level=0:\n{lvl0_joined}"
+    );
+
+    // E(b): P3-5 — Oversized JSON log line must remain valid JSON with `"truncated": true`
+    // and strictly fit within `max_log_size` on disk.
+    engine.update_config(|c| {
+        c.logging.log_level = 1;
+        c.logging.log_format = LogFormat::Json;
+        c.logging.max_log_size = LoggingConfig::MIN_MAX_LOG_SIZE;
+    });
+    engine.apply_logging_config();
+    let trunc_marker = "json-bounded-truncation-70kib:";
+    let huge_msg = format!("{trunc_marker}{}", "A".repeat(70 * 1024));
+    engine.record_log(1, "test", &huge_msg);
+    logging_rt.flush();
+
+    let json_disk = std::fs::read_to_string(&log_file).unwrap();
+    let trunc_line = json_disk
+        .lines()
+        .rev()
+        .find(|l| l.contains(trunc_marker))
+        .expect("expected truncated JSON line in nzbrush.log");
+    let trunc_json: serde_json::Value =
+        serde_json::from_str(trunc_line).expect("truncated JSON log line must remain valid JSON");
+    assert_eq!(
+        trunc_json["truncated"],
+        serde_json::Value::Bool(true),
+        "expected truncated=true in oversized JSON log line"
+    );
+    assert_eq!(trunc_json["component"], "test");
+    assert!(
+        trunc_line.len() < LoggingConfig::MIN_MAX_LOG_SIZE as usize,
+        "truncated JSON line (+ newline) exceeded max_log_size {}: got {} bytes",
+        LoggingConfig::MIN_MAX_LOG_SIZE,
+        trunc_line.len() + 1
+    );
+
+    // E(c): Bug #1 — `{{tv}}Episode.S01E01{{RealPass123}}.nzb` must resolve category=`tv`,
+    // password=`RealPass123`, clean job name without either brace tag, and preserve `{{tv}}`
+    // while redacting `RealPass123` in both `LogRing` and `nzbrush.log`.
+    engine.update_config(|c| {
+        c.logging.log_level = 2;
+        c.logging.log_format = LogFormat::Text;
+    });
+    engine.apply_logging_config();
+
+    let ep_payload = b"episode-s01e01-payload-bytes";
+    let (ep_raw_xml, _ep_articles) = build_nzb_for_files(
+        "unused_title",
+        &[("episode.bin", ep_payload.as_slice())],
+        1024,
+        NzbMeta::default(),
+        "alt.binaries.tv",
+        1_700_000_002,
+    );
+    let mut ep_doc = nzbrush_core::nzb::parse_nzb(ep_raw_xml.as_bytes(), false)
+        .unwrap()
+        .document;
+    ep_doc.meta = NzbMeta::default();
+    let ep_xml = ep_doc.to_xml();
+
+    let ep_filename = "{{tv}}Episode.S01E01{{RealPass123}}.nzb";
+    let add_ep = engine
+        .add_nzb_bytes(
+            ep_filename,
+            ep_xml.as_bytes(),
+            AddJobOptions {
+                source_kind: "upload".into(),
+                source_origin: ep_filename.into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(add_ep.accepted);
+    let ep_id = add_ep.nzo_ids[0].clone();
+
+    let ep_job = engine.get_job(&ep_id).unwrap().unwrap();
+    assert_eq!(ep_job.category, "tv");
+    assert_eq!(ep_job.password.as_deref(), Some("RealPass123"));
+    assert_eq!(ep_job.name, "Episode.S01E01");
+    assert!(!ep_job.name.contains("{{tv}}"));
+    assert!(!ep_job.name.contains("RealPass123"));
+
+    logging_rt.flush();
+    let ep_logs = engine.query_logs(&LogQuery {
+        max_level: 3,
+        limit: 100,
+        nzo_id: Some(ep_id.clone()),
+        ..Default::default()
+    });
+    let ep_joined: String = ep_logs
+        .iter()
+        .map(|e| format!("[{}:{}] {}", e.level_name, e.component, e.message))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        ep_logs
+            .iter()
+            .any(|e| e.component == "ingest" && e.message.contains("{{tv}}")),
+        "expected leading {{{{tv}}}} category prefix to be preserved in LogRing:\n{ep_joined}"
+    );
+    assert!(
+        ep_logs.iter().all(|e| !e.message.contains("RealPass123")),
+        "password 'RealPass123' leaked into job LogRing:\n{ep_joined}"
+    );
+    let all_ring_after_e = engine.query_logs(&LogQuery {
+        max_level: 3,
+        limit: 500,
+        ..Default::default()
+    });
+    assert!(
+        all_ring_after_e
+            .iter()
+            .all(|e| !e.message.contains("RealPass123")),
+        "password 'RealPass123' leaked into global LogRing!"
+    );
+
+    let disk_after_e = std::fs::read_to_string(&log_file).unwrap();
+    assert!(
+        disk_after_e.contains(&format!("nzo_id={ep_id}")) && disk_after_e.contains("{{tv}}"),
+        "expected {{{{tv}}}} category prefix to be preserved for {ep_id} in nzbrush.log"
+    );
+    assert!(
+        !disk_after_e.contains("RealPass123"),
+        "password 'RealPass123' leaked into nzbrush.log!"
+    );
 }
