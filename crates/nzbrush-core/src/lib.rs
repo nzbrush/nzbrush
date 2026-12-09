@@ -2,6 +2,7 @@ pub mod archive;
 pub mod checksum;
 pub mod config;
 pub mod error;
+pub mod logging;
 pub mod migrate;
 pub mod nzb;
 pub mod par2;

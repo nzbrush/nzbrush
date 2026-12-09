@@ -668,6 +668,94 @@ pub struct ProxyConfig {
     pub nntp_over_http_connect: bool,
 }
 
+/// Output format for runtime logs written to stderr and rotating log files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogFormat {
+    #[default]
+    Text,
+    Json,
+}
+
+impl LogFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Json => "json",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "text" | "plain" | "compact" => Some(Self::Text),
+            "json" | "jsonl" | "ndjson" => Some(Self::Json),
+            _ => None,
+        }
+    }
+}
+
+/// Persistent logging and log-rotation settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoggingConfig {
+    /// SABnzbd-compatible verbosity level: `0` = WARN/ERROR, `1` = INFO, `2` = DEBUG, `3` = TRACE.
+    #[serde(default = "default_log_level")]
+    pub log_level: u8,
+    /// Write rotated logs to `<log_dir>/nzbrush.log` (enabled by default).
+    #[serde(default = "default_true")]
+    pub log_to_file: bool,
+    /// Optional custom log directory (defaults to `<admin_dir>/logs`).
+    #[serde(default)]
+    pub log_dir: Option<PathBuf>,
+    /// Maximum size in bytes of the active `nzbrush.log` before rotation (default 5 MiB).
+    #[serde(default = "default_max_log_size")]
+    pub max_log_size: u64,
+    /// Maximum number of rotated backup files `nzbrush.log.1..N` to retain (default 5).
+    #[serde(default = "default_log_backups")]
+    pub log_backups: usize,
+    /// Output format for stderr and file logs (`"text"` or `"json"`).
+    #[serde(default)]
+    pub log_format: LogFormat,
+    /// Emit per-request HTTP API audit logs at `DEBUG` level.
+    #[serde(default)]
+    pub api_logging: bool,
+}
+
+impl LoggingConfig {
+    pub const DEFAULT_LOG_LEVEL: u8 = 1;
+    pub const DEFAULT_MAX_LOG_SIZE: u64 = 5 * 1024 * 1024; // 5 MiB
+    pub const MIN_MAX_LOG_SIZE: u64 = 64 * 1024; // 64 KiB
+    pub const MAX_MAX_LOG_SIZE: u64 = 512 * 1024 * 1024; // 512 MiB
+    pub const DEFAULT_LOG_BACKUPS: usize = 5;
+    pub const MAX_LOG_BACKUPS: usize = 50;
+
+    pub fn clamped_log_level(&self) -> u8 {
+        self.log_level.min(3)
+    }
+
+    pub fn clamped_max_log_size(&self) -> u64 {
+        self.max_log_size
+            .clamp(Self::MIN_MAX_LOG_SIZE, Self::MAX_MAX_LOG_SIZE)
+    }
+
+    pub fn clamped_log_backups(&self) -> usize {
+        self.log_backups.min(Self::MAX_LOG_BACKUPS)
+    }
+}
+
+impl Default for LoggingConfig {
+    fn default() -> Self {
+        Self {
+            log_level: Self::DEFAULT_LOG_LEVEL,
+            log_to_file: true,
+            log_dir: None,
+            max_log_size: Self::DEFAULT_MAX_LOG_SIZE,
+            log_backups: Self::DEFAULT_LOG_BACKUPS,
+            log_format: LogFormat::Text,
+            api_logging: false,
+        }
+    }
+}
+
 /// Main NZBrush configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
@@ -730,6 +818,10 @@ pub struct Config {
     // Proxy
     #[serde(default)]
     pub proxy: ProxyConfig,
+
+    // Logging
+    #[serde(default)]
+    pub logging: LoggingConfig,
 
     // NNTP servers
     #[serde(default)]
@@ -915,6 +1007,7 @@ impl Config {
             inet_exposure: InetExposure::FullWeb,
             xff_trusted_hosts: Vec::new(),
             proxy: ProxyConfig::default(),
+            logging: LoggingConfig::default(),
             servers: Vec::new(),
             allow_incomplete_nzb: false,
             new_nzb_on_failure: false,
@@ -1042,7 +1135,29 @@ impl Config {
         if let Some(ref d) = self.script_dir {
             std::fs::create_dir_all(d)?;
         }
+        if self.logging.log_to_file {
+            std::fs::create_dir_all(self.effective_log_dir())?;
+        }
         Ok(())
+    }
+
+    /// Resolve the active log directory (`logging.log_dir` if configured, otherwise `<admin_dir>/logs`).
+    pub fn effective_log_dir(&self) -> PathBuf {
+        match self.logging.log_dir.as_ref() {
+            Some(dir) if !dir.as_os_str().is_empty() => {
+                if dir.is_absolute() {
+                    dir.clone()
+                } else {
+                    self.admin_dir.join(dir)
+                }
+            }
+            _ => self.admin_dir.join("logs"),
+        }
+    }
+
+    /// Resolve the active rotating log file path (`<effective_log_dir>/nzbrush.log`).
+    pub fn log_file_path(&self) -> PathBuf {
+        self.effective_log_dir().join(crate::logging::LOG_FILE_NAME)
     }
 
     /// Returns all effective allowed root directories for filesystem safety checks.
@@ -1138,4 +1253,13 @@ fn default_ui_refresh_secs() -> u64 {
 }
 fn default_history_retention() -> String {
     "all".to_string()
+}
+fn default_log_level() -> u8 {
+    LoggingConfig::DEFAULT_LOG_LEVEL
+}
+fn default_max_log_size() -> u64 {
+    LoggingConfig::DEFAULT_MAX_LOG_SIZE
+}
+fn default_log_backups() -> usize {
+    LoggingConfig::DEFAULT_LOG_BACKUPS
 }
