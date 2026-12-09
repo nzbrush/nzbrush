@@ -1046,10 +1046,13 @@ pub(super) fn reconcile_legacy_par2_renamed_files(
 }
 
 pub(super) async fn register_existing_par2_in_dir_async(
+    nzo_id: &str,
     work_dir: PathBuf,
     streaming_par2: &mut StreamingPar2Verifier,
 ) {
+    let span = tracing::info_span!("checkpoint", nzo_id = %nzo_id);
     let loaded = tokio::task::spawn_blocking(move || {
+        let _enter = span.enter();
         let Ok(entries) = std::fs::read_dir(&work_dir) else {
             return None;
         };
@@ -1080,6 +1083,7 @@ pub(super) async fn register_existing_par2_in_dir_async(
         if !sets.is_empty() {
             tracing::debug!(
                 component = "checkpoint",
+                nzo_id = %nzo_id,
                 par2_files,
                 par2_sets = sets.len(),
                 "Registered existing on-disk PAR2 metadata sets"
@@ -1216,7 +1220,9 @@ pub(super) fn resolve_par2_spec_with_gen_cache(
     streaming_par2.try_bind_by_prefix(filename, &prefix, exact_len_if_short)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn backfill_par2_for_assembler_async(
+    nzo_id: &str,
     assembler: &FileAssembler,
     fpath: &Path,
     spec: &Arc<Par2FileSpec>,
@@ -1233,8 +1239,10 @@ pub(super) async fn backfill_par2_for_assembler_async(
     let path_owned = fpath.to_path_buf();
     let spec_owned = Arc::clone(spec);
     let metrics_owned = Arc::clone(metrics);
+    let span = tracing::info_span!("checkpoint", nzo_id = %nzo_id);
     type Par2BackfillScan = (Vec<(usize, bool)>, Vec<Par2SliceCrcFragment>);
     let (hits, frags) = tokio::task::spawn_blocking(move || -> Result<Par2BackfillScan> {
+        let _enter = span.enter();
         use std::io::{Read, Seek, SeekFrom};
         let mut out_hits = Vec::new();
         let mut out_frags = Vec::new();
@@ -1367,6 +1375,7 @@ pub(super) async fn apply_par2_spec_to_active_file(
 
     if cfg.par2_streaming_verify && (!already_auth || !rep.evicted_segments.is_empty()) {
         backfill_par2_for_assembler_async(
+            &job.nzo_id,
             &af.assembler,
             &af.fpath,
             spec,
@@ -1627,7 +1636,9 @@ impl NzbEngine {
         }
         if let Some(cp) = self.store.get_postproc_checkpoint(&job.nzo_id)? {
             let work_dir = job.work_dir.clone();
+            let span = tracing::info_span!("checkpoint", nzo_id = %job.nzo_id);
             let rep = tokio::task::spawn_blocking(move || {
+                let _enter = span.enter();
                 verify_postproc_checkpoint_detailed(&work_dir, &cp)
             })
             .await
@@ -1676,7 +1687,9 @@ impl NzbEngine {
         let store = Arc::clone(&self.store);
         let work_dir = job.work_dir.clone();
         let job_snap = job.clone();
+        let span = tracing::info_span!("checkpoint", nzo_id = %job.nzo_id);
         let valid = tokio::task::spawn_blocking(move || {
+            let _enter = span.enter();
             verify_legacy_par2_postproc_resumable(&store, &work_dir, &job_snap, &job_files)
         })
         .await
@@ -2552,6 +2565,7 @@ pub(super) async fn reconcile_newly_registered_par2(
         }
         if cfg.par2_streaming_verify {
             backfill_par2_for_assembler_async(
+                &job.nzo_id,
                 &df.assembler,
                 &df.fpath,
                 &spec,
@@ -2671,10 +2685,14 @@ pub(super) async fn finalize_or_defer_active_file(
     // `RecvSlic` bodies via `seek`), reusing `loaded_par2_sets` for both conflict resolution and registration.
     let loaded_par2_sets = if is_par2_on_disk && af.fpath.is_file() {
         let p = af.fpath.clone();
-        tokio::task::spawn_blocking(move || load_par2_metadata_files(std::slice::from_ref(&p)).ok())
-            .await
-            .ok()
-            .flatten()
+        let span = tracing::info_span!("checkpoint", nzo_id = %job.nzo_id);
+        tokio::task::spawn_blocking(move || {
+            let _enter = span.enter();
+            load_par2_metadata_files(std::slice::from_ref(&p)).ok()
+        })
+        .await
+        .ok()
+        .flatten()
     } else {
         None
     };

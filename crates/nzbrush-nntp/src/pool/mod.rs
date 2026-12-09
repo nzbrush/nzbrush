@@ -852,6 +852,9 @@ impl ProviderPool {
     }
 
     /// Check all enabled servers for expired or soon-expiring `expire_date` (YYYY-MM-DD, within 7 days).
+    ///
+    /// Pure query (polled by diagnostics/status endpoints); callers are responsible for startup
+    /// logging and warning notifications.
     pub fn check_expiry_alerts(&self) -> Vec<(String, String)> {
         let today = nzbrush_core::schedule::local_timezone()
             .to_datetime(Timestamp::now())
@@ -866,25 +869,11 @@ impl ProviderPool {
                 if let Ok(exp_date) = exp_str.trim().parse::<Date>() {
                     let days_left = today.until(exp_date).map(|s| s.get_days()).unwrap_or(0);
                     if days_left < 0 {
-                        tracing::warn!(
-                            component = "nntp",
-                            server = %cfg.name,
-                            expire_date = %exp_str,
-                            days_left,
-                            "Server account expired"
-                        );
                         alerts.push((
                             cfg.name.clone(),
                             format!("Server '{}' expired on {exp_str}", cfg.name),
                         ));
                     } else if days_left <= 7 {
-                        tracing::warn!(
-                            component = "nntp",
-                            server = %cfg.name,
-                            expire_date = %exp_str,
-                            days_left,
-                            "Server account expiring soon"
-                        );
                         alerts.push((
                             cfg.name.clone(),
                             format!(

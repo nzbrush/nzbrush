@@ -1,3 +1,4 @@
+use super::ingest::{redact_braced_passwords, sanitize_log_filename};
 use super::*;
 
 /// Releases `NzbEngine::retry_gate` however an async retry ends, including a dropped request.
@@ -255,7 +256,7 @@ impl NzbEngine {
         tracing::info!(
             component = "admin",
             nzo_id = %nzo_id,
-            name = %job.name,
+            name = %sanitize_log_filename(&job.name),
             pp = job.pp_level.as_i32(),
             script = if job.script.is_empty() { "-" } else { job.script.as_str() },
             password_updated,
@@ -284,7 +285,7 @@ impl NzbEngine {
             tracing::warn!(
                 component = "admin",
                 nzo_id = %nzo_id,
-                name = %name,
+                name = %sanitize_log_filename(&name),
                 del_files,
                 reason = "Post-processing is running; cancel it before deleting",
                 "Refused to delete job while post-processing is active"
@@ -355,23 +356,25 @@ impl NzbEngine {
             }
         }
 
+        let safe_job_name = sanitize_log_filename(&job.name);
         if let Some(ref err) = file_error {
+            let safe_err = sanitize_log_filename(err);
             if self.logging_runtime.lock().is_some() {
                 tracing::warn!(
                     component = "queue",
                     nzo_id = %nzo_id,
-                    name = %job.name,
+                    name = %safe_job_name,
                     del_files,
-                    "{err}"
+                    "{safe_err}"
                 );
             } else {
-                self.record_log(0, "queue", err);
+                self.record_log(0, "queue", &safe_err);
             }
         } else if self.logging_runtime.lock().is_some() {
             tracing::info!(
                 component = "queue",
                 nzo_id = %nzo_id,
-                name = %job.name,
+                name = %safe_job_name,
                 del_files,
                 files_deleted,
                 "Deleted job from queue"
@@ -380,7 +383,7 @@ impl NzbEngine {
             self.record_log(
                 1,
                 "queue",
-                &format!("Deleted job '{}' (del_files={del_files})", job.name),
+                &format!("Deleted job '{safe_job_name}' (del_files={del_files})"),
             );
         }
 
@@ -492,16 +495,17 @@ impl NzbEngine {
         }
 
         if let Some(ref err) = file_error {
+            let safe_err = sanitize_log_filename(err);
             if self.logging_runtime.lock().is_some() {
                 tracing::warn!(
                     component = "history",
                     nzo_id = %nzo_id,
-                    name = %rec.name,
+                    name = %sanitize_log_filename(&rec.name),
                     del_files,
-                    "{err}"
+                    "{safe_err}"
                 );
             } else {
-                self.record_log(0, "history", err);
+                self.record_log(0, "history", &safe_err);
             }
         }
 
@@ -771,10 +775,15 @@ impl NzbEngine {
         }
         assert_within_allowed_roots(&target, &cfg.effective_root_dirs())?;
 
+        let safe_cleaned = sanitize_log_filename(cleaned);
         match action {
             "delete" => {
                 std::fs::remove_dir_all(&target)?;
-                self.record_log(1, "orphans", &format!("Deleted orphan folder '{cleaned}'"));
+                self.record_log(
+                    1,
+                    "orphans",
+                    &format!("Deleted orphan folder '{safe_cleaned}'"),
+                );
                 Ok(OrphanActionResult {
                     folder: cleaned.to_string(),
                     action: "delete".into(),
@@ -848,7 +857,7 @@ impl NzbEngine {
                     self.record_log(
                         1,
                         "orphans",
-                        &format!("Re-added orphan folder '{cleaned}' as {:?}", first_id),
+                        &format!("Re-added orphan folder '{safe_cleaned}' as {:?}", first_id),
                     );
                     Ok(OrphanActionResult {
                         folder: cleaned.to_string(),
@@ -1550,7 +1559,7 @@ impl NzbEngine {
                 nzo_id = %nzo_id,
                 mode = "url_replay",
                 new_nzo_id = %new_id,
-                url = %safe_url,
+                url = %redact_braced_passwords(&safe_url),
                 has_supplemental_nzb = false,
                 has_new_password,
                 "Retry accepted"
@@ -1894,6 +1903,7 @@ impl NzbEngine {
             ..Default::default()
         };
         let added = self.add_nzb_bytes(filename, raw, opts).await?;
+        let safe_filename = sanitize_log_filename(filename);
         match added.nzo_ids.first() {
             Some(id) if added.accepted => {
                 // A published failure keeps its job row until it is replaced.
@@ -1906,7 +1916,7 @@ impl NzbEngine {
                     nzo_id = %nzo_id,
                     mode = "replacement_nzb",
                     new_nzo_id = %id,
-                    filename = %filename,
+                    filename = %safe_filename,
                     has_supplemental_nzb = true,
                     has_new_password,
                     "Retry accepted"
@@ -1921,8 +1931,8 @@ impl NzbEngine {
                     component = "admin",
                     nzo_id = %nzo_id,
                     mode = "replacement_nzb",
-                    filename = %filename,
-                    reason = %reason,
+                    filename = %safe_filename,
+                    reason = %sanitize_log_filename(&reason),
                     "Retry refused"
                 );
                 Ok(RetryOutcome::Refused(reason))
@@ -1977,7 +1987,17 @@ impl NzbEngine {
             let unrecoverable_orphans: Vec<String> = report
                 .unrecoverable_orphans
                 .iter()
-                .map(|p| p.display().to_string())
+                .map(|p| sanitize_log_filename(&p.display().to_string()))
+                .collect();
+            let recovered_orphans: Vec<String> = report
+                .recovered_orphans
+                .iter()
+                .map(|s| sanitize_log_filename(s))
+                .collect();
+            let pruned_duplicate_orphans: Vec<String> = report
+                .pruned_duplicate_orphans
+                .iter()
+                .map(|s| sanitize_log_filename(s))
                 .collect();
             tracing::info!(
                 component = "admin",
@@ -1985,8 +2005,8 @@ impl NzbEngine {
                 finalized_published_jobs = report.finalized_published_jobs,
                 finalized_published_ids = ?report.finalized_published_ids,
                 resumed_postproc_ids = ?report.resumed_postproc_ids,
-                recovered_orphans = ?report.recovered_orphans,
-                pruned_duplicate_orphans = ?report.pruned_duplicate_orphans,
+                recovered_orphans = ?recovered_orphans,
+                pruned_duplicate_orphans = ?pruned_duplicate_orphans,
                 unrecoverable_orphans = ?unrecoverable_orphans,
                 script_result_unknown_ids = ?report.script_result_unknown_ids,
                 "Queue repair reconciled queue and orphan state"

@@ -8,6 +8,7 @@ use super::checkpoint::{
     ActiveFileState, DeferredTentativeFile, DiskPrefixProbe, DownloadPhaseOutcome,
     StreamingPar2Work,
 };
+use super::ingest::sanitize_log_filename;
 use super::*;
 
 impl NzbEngine {
@@ -45,7 +46,7 @@ impl NzbEngine {
             tracing::warn!(
                 component = "download",
                 nzo_id = %job.nzo_id,
-                name = %job.name,
+                name = %sanitize_log_filename(&job.name),
                 outcome = "failed",
                 reason = "Job contains no downloadable files (missing or empty NZB)",
                 "Download failed before start: empty job"
@@ -131,6 +132,12 @@ impl NzbEngine {
                             &format!("Failed to clear stale Direct Unpack staging directory: {e}"),
                             &cfg,
                         );
+                        tracing::warn!(
+                            component = "download",
+                            nzo_id = %job.nzo_id,
+                            error = %sanitize_log_filename(&warn_msg),
+                            "Failed to clear stale Direct Unpack staging directory"
+                        );
                         let _ = self.store.record_warning("WARNING", &warn_msg);
                     }
                 }
@@ -166,7 +173,7 @@ impl NzbEngine {
             tracing::debug!(
                 component = "download",
                 nzo_id = %job.nzo_id,
-                first_vol = %first_vol,
+                first_vol = %sanitize_log_filename(first_vol),
                 total_vols = du_tracker.total_vols,
                 resumed_from_pause = true,
                 "Direct Unpack started (resumed from paused session)"
@@ -185,7 +192,8 @@ impl NzbEngine {
 
         // Always register any `.par2` metadata packets already present in `work_dir` once off-thread
         // (skipping `RecvSlic` bodies via `seek`) before inspecting or admitting data files.
-        register_existing_par2_in_dir_async(job.work_dir.clone(), &mut streaming_par2).await;
+        register_existing_par2_in_dir_async(&job.nzo_id, job.work_dir.clone(), &mut streaming_par2)
+            .await;
 
         // Safety net for resumed jobs whose files were already renamed on disk by PAR2 or
         // captured in a post-processing checkpoint: when a persisted postproc checkpoint exists
@@ -224,7 +232,7 @@ impl NzbEngine {
             tracing::info!(
                 component = "download",
                 nzo_id = %job.nzo_id,
-                name = %job.name,
+                name = %sanitize_log_filename(&job.name),
                 elapsed_ms = dl_start.elapsed().as_millis() as u64,
                 bytes_downloaded = job.bytes_downloaded,
                 avg_mb_s = 0.0_f64,
@@ -433,7 +441,7 @@ impl NzbEngine {
         tracing::info!(
             component = "download",
             nzo_id = %job.nzo_id,
-            name = %job.name,
+            name = %sanitize_log_filename(&job.name),
             category = %job.category,
             files_total,
             files_pending,
@@ -889,6 +897,7 @@ impl NzbEngine {
                             };
                             if cfg.par2_streaming_verify && need_backfill {
                                 backfill_par2_for_assembler_async(
+                                    &job.nzo_id,
                                     &assembler,
                                     &fpath,
                                     spec,
@@ -924,7 +933,7 @@ impl NzbEngine {
                         tracing::debug!(
                             component = "download",
                             nzo_id = %job.nzo_id,
-                            file = %file.filename,
+                            file = %sanitize_log_filename(&file.filename),
                             file_index = file.file_index,
                             resume_mode,
                             persisted_verified = persisted_verified_len,
@@ -1555,7 +1564,7 @@ impl NzbEngine {
                     Err(first_err) => {
                         let failover_fname = active_files
                             .get(&meta.file_index)
-                            .map(|af| af.file.filename.clone())
+                            .map(|af| sanitize_log_filename(&af.file.filename))
                             .unwrap_or_else(|| "unknown".to_string());
                         tracing::debug!(
                             component = "download",
@@ -2889,7 +2898,7 @@ impl NzbEngine {
                 segments_missing,
                 segments_total,
                 incomplete_file_count = incomplete_files.len().max(files_incomplete),
-                incomplete_files = %inc_summary,
+                incomplete_files = %sanitize_log_filename(&inc_summary),
                 "Download completed with missing/failed segments"
             );
         }
@@ -2926,7 +2935,7 @@ impl NzbEngine {
         tracing::info!(
             component = "download",
             nzo_id = %job.nzo_id,
-            name = %job.name,
+            name = %sanitize_log_filename(&job.name),
             elapsed_ms,
             bytes_downloaded = job.bytes_downloaded,
             avg_mb_s,
@@ -3011,12 +3020,13 @@ impl DirectUnpackTracker {
         let Some(du) = direct_unpacker.as_ref() else {
             return;
         };
+        let safe_trigger = sanitize_log_filename(trigger_filename);
         if !self.logged_started && du.is_started() {
             self.logged_started = true;
             tracing::debug!(
                 component = "download",
                 nzo_id = %nzo_id,
-                first_vol = %trigger_filename,
+                first_vol = %safe_trigger,
                 total_vols = self.total_vols,
                 resumed_from_pause = false,
                 "Direct Unpack started"
@@ -3033,13 +3043,14 @@ impl DirectUnpackTracker {
                 || reason.contains("encrypted");
             if relevant {
                 let vol_index = du.consumed_volume_count();
-                self.aborted_on = Some((vol_index, trigger_filename.to_string(), reason.clone()));
+                let safe_reason = sanitize_log_filename(&reason);
+                self.aborted_on = Some((vol_index, safe_trigger.clone(), safe_reason.clone()));
                 tracing::warn!(
                     component = "download",
                     nzo_id = %nzo_id,
                     vol_index,
-                    filename = %trigger_filename,
-                    reason = %reason,
+                    filename = %safe_trigger,
+                    reason = %safe_reason,
                     "Direct Unpack aborted mid-download; falling back to post-processing unpack"
                 );
             }
@@ -3080,7 +3091,7 @@ fn log_file_completed(
     tracing::debug!(
         component = "download",
         nzo_id = %nzo_id,
-        file = %filename,
+        file = %sanitize_log_filename(filename),
         file_index,
         is_par2,
         size_bytes = size_bytes.unwrap_or(0),

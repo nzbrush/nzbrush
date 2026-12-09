@@ -12,19 +12,22 @@ impl NzbEngine {
         let entries = extract_nzbs_from_container(filename, raw).inspect_err(|e| {
             tracing::warn!(
                 component = "ingest",
-                filename = %filename,
+                filename = %sanitize_log_filename(filename),
                 raw_bytes = raw_len,
                 source_kind = if opts.source_kind.is_empty() { "upload" } else { opts.source_kind.as_str() },
-                error = %e,
+                error = %sanitize_log_filename(&e.to_string()),
                 "Failed extracting NZB from input/container"
             );
         })?;
         if entries.len() != 1 || entries.first().is_some_and(|e| e.name != filename) {
-            let extracted_names: Vec<&str> =
-                entries.iter().take(20).map(|e| e.name.as_str()).collect();
+            let extracted_names: Vec<String> = entries
+                .iter()
+                .take(20)
+                .map(|e| sanitize_log_filename(&e.name))
+                .collect();
             tracing::debug!(
                 component = "ingest",
-                container = %filename,
+                container = %sanitize_log_filename(filename),
                 raw_bytes = raw_len,
                 extracted_count = entries.len(),
                 extracted_names = ?extracted_names,
@@ -45,19 +48,22 @@ impl NzbEngine {
         let entries = extract_nzbs_from_container_owned(filename, raw).inspect_err(|e| {
             tracing::warn!(
                 component = "ingest",
-                filename = %filename,
+                filename = %sanitize_log_filename(filename),
                 raw_bytes = raw_len,
                 source_kind = if opts.source_kind.is_empty() { "upload" } else { opts.source_kind.as_str() },
-                error = %e,
+                error = %sanitize_log_filename(&e.to_string()),
                 "Failed extracting NZB from input/container"
             );
         })?;
         if entries.len() != 1 || entries.first().is_some_and(|e| e.name != filename) {
-            let extracted_names: Vec<&str> =
-                entries.iter().take(20).map(|e| e.name.as_str()).collect();
+            let extracted_names: Vec<String> = entries
+                .iter()
+                .take(20)
+                .map(|e| sanitize_log_filename(&e.name))
+                .collect();
             tracing::debug!(
                 component = "ingest",
-                container = %filename,
+                container = %sanitize_log_filename(filename),
                 raw_bytes = raw_len,
                 extracted_count = entries.len(),
                 extracted_names = ?extracted_names,
@@ -96,13 +102,15 @@ impl NzbEngine {
                     if entries_count_is_one(&all_ids, &all_warnings) {
                         return Err(e);
                     }
+                    let safe_entry = sanitize_log_filename(&entry.name);
+                    let safe_err = sanitize_log_filename(&e.to_string());
                     tracing::warn!(
                         component = "ingest",
-                        entry = %entry.name,
-                        error = %e,
+                        entry = %safe_entry,
+                        error = %safe_err,
                         "Skipped invalid NZB entry from container"
                     );
-                    all_warnings.push(format!("Skipped '{}': {e}", entry.name));
+                    all_warnings.push(format!("Skipped '{safe_entry}': {safe_err}"));
                 }
             }
         }
@@ -167,12 +175,17 @@ impl NzbEngine {
         opts.source_origin = url.to_string();
         opts.original_filename = Some(fname.clone());
 
+        let log_dnzb_name = fetched
+            .dnzb_name
+            .as_deref()
+            .map(sanitize_log_filename)
+            .unwrap_or_else(|| "-".to_string());
         tracing::debug!(
             component = "ingest",
-            url = %redact_url_secrets(url),
+            url = %redact_braced_passwords(&redact_url_secrets(url)),
             source_kind = %opts.source_kind,
-            filename = %fname,
-            dnzb_name = fetched.dnzb_name.as_deref().unwrap_or("-"),
+            filename = %sanitize_log_filename(&fname),
+            dnzb_name = %log_dnzb_name,
             header_cats = ?opts.indexer_header_cats,
             has_header_password = fetched.dnzb_password.is_some(),
             has_failure_url = fetched.dnzb_failure_url.is_some(),
@@ -277,8 +290,8 @@ impl NzbEngine {
             component = "ingest",
             nzo_id = %nzo_id,
             source_kind = %placeholder.source.kind,
-            url = %safe_url,
-            name = %placeholder.name,
+            url = %redact_braced_passwords(&safe_url),
+            name = %sanitize_log_filename(&placeholder.name),
             explicit_cat = opts.category.as_deref().unwrap_or("-"),
             category = %placeholder.category,
             category_source = %resolved.matched_source,
@@ -327,7 +340,7 @@ impl NzbEngine {
                 tracing::info!(
                     component = "ingest",
                     nzo_id = %job.nzo_id,
-                    url = %redact_url_secrets(&pf.raw_url),
+                    url = %redact_braced_passwords(&redact_url_secrets(&pf.raw_url)),
                     "Resuming pending async URL fetch after restart"
                 );
                 self.spawn_url_fetch_task(job.nzo_id, pf.raw_url, opts);
@@ -338,7 +351,7 @@ impl NzbEngine {
                 tracing::warn!(
                     component = "ingest",
                     nzo_id = %nzo_id,
-                    url = %safe_url,
+                    url = %sanitize_log_filename(&safe_url),
                     "Failing orphaned URL fetch placeholder without stored URL after restart"
                 );
                 tokio::spawn(async move {
@@ -363,6 +376,7 @@ impl NzbEngine {
     ) {
         let eng = Arc::clone(self);
         let safe_url = redact_url_secrets(&url);
+        let log_url = redact_braced_passwords(&safe_url);
         tokio::spawn(async move {
             let proxy = eng.config.lock().proxy.clone();
             let fetch_res = {
@@ -382,7 +396,7 @@ impl NzbEngine {
                 tracing::debug!(
                     component = "ingest",
                     nzo_id = %bg_nzo_id,
-                    url = %safe_url,
+                    url = %log_url,
                     "Async URL fetch aborted (shutdown or job cancelled)"
                 );
                 return;
@@ -394,7 +408,7 @@ impl NzbEngine {
                     tracing::debug!(
                         component = "ingest",
                         nzo_id = %bg_nzo_id,
-                        url = %safe_url,
+                        url = %log_url,
                         "Async URL fetch discarded because placeholder no longer exists or is not Fetching"
                     );
                     return;
@@ -407,7 +421,7 @@ impl NzbEngine {
                         .filename
                         .clone()
                         .unwrap_or_else(|| "download.nzb".into());
-                    let safe_fname = redact_urls_in_text(&fname.replace(&url, &safe_url));
+                    let safe_fname = sanitize_log_filename(&fname.replace(&url, &safe_url));
                     if bg_opts.name.is_none() {
                         bg_opts.name = fetched.dnzb_name.clone();
                     }
@@ -426,12 +440,17 @@ impl NzbEngine {
                     bg_opts.source_origin = safe_url.clone();
                     bg_opts.original_filename = Some(fname.clone());
 
+                    let log_dnzb_name = fetched
+                        .dnzb_name
+                        .as_deref()
+                        .map(sanitize_log_filename)
+                        .unwrap_or_else(|| "-".to_string());
                     tracing::debug!(
                         component = "ingest",
                         nzo_id = %bg_nzo_id,
-                        url = %safe_url,
+                        url = %log_url,
                         filename = %safe_fname,
-                        dnzb_name = fetched.dnzb_name.as_deref().unwrap_or("-"),
+                        dnzb_name = %log_dnzb_name,
                         header_cats = ?bg_opts.indexer_header_cats,
                         has_header_password = fetched.dnzb_password.is_some(),
                         has_failure_url = fetched.dnzb_failure_url.is_some(),
@@ -469,8 +488,11 @@ impl NzbEngine {
 
                     let entries_count = entries.len();
                     if entries_count != 1 || entries.first().is_some_and(|e| e.name != fname) {
-                        let extracted_names: Vec<&str> =
-                            entries.iter().take(20).map(|e| e.name.as_str()).collect();
+                        let extracted_names: Vec<String> = entries
+                            .iter()
+                            .take(20)
+                            .map(|e| sanitize_log_filename(&e.name))
+                            .collect();
                         tracing::debug!(
                             component = "ingest",
                             nzo_id = %bg_nzo_id,
@@ -525,7 +547,7 @@ impl NzbEngine {
                         tracing::info!(
                             component = "ingest",
                             nzo_id = %bg_nzo_id,
-                            url = %safe_url,
+                            url = %log_url,
                             filename = %safe_fname,
                             extracted_entries = entries_count,
                             extra_jobs = extra_nzo_ids.len(),
@@ -535,11 +557,11 @@ impl NzbEngine {
                         );
                     } else if let Some(rej) = last_rejection.filter(|_| last_parse_err.is_none()) {
                         if let Ok(Some(_)) = eng.store.take_fetching_placeholder_job(&bg_nzo_id) {
-                            let safe_rej = redact_urls_in_text(&rej.replace(&url, &safe_url));
+                            let safe_rej = sanitize_log_filename(&rej.replace(&url, &safe_url));
                             tracing::warn!(
                                 component = "ingest",
                                 nzo_id = %bg_nzo_id,
-                                url = %safe_url,
+                                url = %log_url,
                                 reason = %safe_rej,
                                 "Async URL fetch placeholder removed after rejection"
                             );
@@ -581,14 +603,14 @@ impl NzbEngine {
             return;
         };
         let cfg = self.config_snapshot();
-        let clean_suffix = redact_urls_in_text(&reason_suffix.replace(raw_url, safe_url));
+        let clean_suffix = sanitize_log_filename(&reason_suffix.replace(raw_url, safe_url));
         let fail_msg =
             sanitize_error_paths_for_config(&format!("URL Fetching failed; {clean_suffix}"), &cfg);
         let mut actions = vec![fail_msg.clone()];
         let mut clean_extra_detail: Option<String> = None;
         if let Some(detail) = extra_detail {
             let clean_detail = sanitize_error_paths_for_config(
-                &redact_urls_in_text(&detail.replace(raw_url, safe_url)),
+                &sanitize_log_filename(&detail.replace(raw_url, safe_url)),
                 &cfg,
             );
             if !clean_detail.is_empty() && clean_detail != fail_msg {
@@ -599,8 +621,8 @@ impl NzbEngine {
         tracing::warn!(
             component = "ingest",
             nzo_id = %placeholder.nzo_id,
-            url = %safe_url,
-            name = %placeholder.name,
+            url = %redact_braced_passwords(safe_url),
+            name = %sanitize_log_filename(&placeholder.name),
             category = %placeholder.category,
             reason = %fail_msg,
             detail = clean_extra_detail.as_deref().unwrap_or("-"),
@@ -654,10 +676,10 @@ impl NzbEngine {
             tracing::warn!(
                 component = "ingest",
                 nzo_id = ph_nzo_id,
-                entry_name = %entry_name,
+                entry_name = %sanitize_log_filename(entry_name),
                 raw_bytes = raw.len(),
                 allow_incomplete = cfg.allow_incomplete_nzb,
-                error = %e,
+                error = %sanitize_log_filename(&e.to_string()),
                 "Rejected NZB: parse error"
             );
         })?;
@@ -766,9 +788,9 @@ impl NzbEngine {
                     tracing::warn!(
                         component = "ingest",
                         nzo_id = ph_nzo_id,
-                        name = %job_name,
+                        name = %sanitize_log_filename(&job_name),
                         script = %pre_script,
-                        error = %e,
+                        error = %sanitize_log_filename(&e.to_string()),
                         "Pre-queue script execution failed"
                     );
                 })?;
@@ -778,7 +800,7 @@ impl NzbEngine {
                         tracing::warn!(
                             component = "ingest",
                             nzo_id = ph_nzo_id,
-                            name = %job_name,
+                            name = %sanitize_log_filename(&job_name),
                             script = %pre_script,
                             decision = "reject",
                             exit_code = pre_res.exit_code,
@@ -932,11 +954,12 @@ impl NzbEngine {
                 } => match action {
                     DupAction::Off => {}
                     DupAction::Ignore => {
+                        let safe_name = sanitize_log_filename(&job_name);
                         if let Some(ref pa) = pre_script_audit {
                             tracing::info!(
                                 component = "ingest",
                                 nzo_id = ph_nzo_id,
-                                name = %job_name,
+                                name = %safe_name,
                                 script = %pa.script,
                                 decision = pa.decision,
                                 exit_code = pa.exit_code,
@@ -950,11 +973,11 @@ impl NzbEngine {
                         tracing::warn!(
                             component = "ingest",
                             nzo_id = ph_nzo_id,
-                            name = %job_name,
+                            name = %safe_name,
                             dup_type = classify_dup_type(&reason),
                             action = "ignore",
                             matched_existing = %matched_nzo_id,
-                            reason = %reason,
+                            reason = %sanitize_log_filename(&reason),
                             "Duplicate NZB ignored"
                         );
                         return Ok(AddJobOutcome {
@@ -1074,13 +1097,14 @@ impl NzbEngine {
             stage_log: Vec::new(),
         };
 
+        let safe_job_name = sanitize_log_filename(&job.name);
         if placeholder.is_some() {
             let replaced = self.store.replace_placeholder_job_with_nzb(&job, &nzb)?;
             if !replaced {
                 tracing::warn!(
                     component = "ingest",
                     nzo_id = %nzo_id,
-                    name = %job.name,
+                    name = %safe_job_name,
                     reason = "Placeholder job was removed before fetch finished",
                     "Discarded fetched NZB because placeholder was removed"
                 );
@@ -1117,7 +1141,7 @@ impl NzbEngine {
                 tracing::warn!(
                     component = "ingest",
                     nzo_id = %nzo_id,
-                    name = %job.name,
+                    name = %safe_job_name,
                     script = %pa.script,
                     decision = pa.decision,
                     exit_code = pa.exit_code,
@@ -1136,7 +1160,7 @@ impl NzbEngine {
                 tracing::info!(
                     component = "ingest",
                     nzo_id = %nzo_id,
-                    name = %job.name,
+                    name = %safe_job_name,
                     script = %pa.script,
                     decision = pa.decision,
                     exit_code = pa.exit_code,
@@ -1157,37 +1181,43 @@ impl NzbEngine {
         if let Some((action, matched_existing, reason)) = dup_audit {
             let dup_type = classify_dup_type(&reason);
             let action_label = dup_action_label(action);
+            let safe_reason = sanitize_log_filename(&reason);
             if action == DupAction::Fail {
                 tracing::warn!(
                     component = "ingest",
                     nzo_id = %nzo_id,
-                    name = %job.name,
+                    name = %safe_job_name,
                     dup_type,
                     action = action_label,
                     matched_existing = %matched_existing,
-                    reason = %reason,
+                    reason = %safe_reason,
                     "Duplicate NZB rejected as failed"
                 );
             } else {
                 tracing::info!(
                     component = "ingest",
                     nzo_id = %nzo_id,
-                    name = %job.name,
+                    name = %safe_job_name,
                     dup_type,
                     action = action_label,
                     matched_existing = %matched_existing,
-                    reason = %reason,
+                    reason = %safe_reason,
                     "Duplicate NZB handled"
                 );
             }
         }
 
         if !report.warnings.is_empty() {
+            let safe_warnings: Vec<String> = report
+                .warnings
+                .iter()
+                .map(|w| sanitize_log_filename(w))
+                .collect();
             tracing::warn!(
                 component = "ingest",
                 nzo_id = %nzo_id,
-                warnings_count = report.warnings.len(),
-                warnings = ?report.warnings,
+                warnings_count = safe_warnings.len(),
+                warnings = ?safe_warnings,
                 "NZB parsed with warnings"
             );
         }
@@ -1219,12 +1249,18 @@ impl NzbEngine {
             })
             .count();
 
+        let safe_original_filename = job
+            .source
+            .original_filename
+            .as_deref()
+            .map(sanitize_log_filename)
+            .unwrap_or_else(|| "-".to_string());
         tracing::info!(
             component = "ingest",
             nzo_id = %nzo_id,
-            name = %job.name,
+            name = %safe_job_name,
             source_kind = %job.source.kind,
-            original_filename = job.source.original_filename.as_deref().unwrap_or("-"),
+            original_filename = %safe_original_filename,
             status = %job.status.as_str(),
             category = %job.category,
             category_source = %category_source,
@@ -1296,7 +1332,7 @@ impl NzbEngine {
                     component = "ingest",
                     nzo_id = %nzo_id,
                     idx,
-                    filename = %f.filename,
+                    filename = %sanitize_log_filename(&f.filename),
                     segments = f.segments.len(),
                     bytes = f.declared_bytes(),
                     role,
@@ -1319,9 +1355,9 @@ impl NzbEngine {
             tracing::warn!(
                 component = "ingest",
                 nzo_id = %nzo_id,
-                name = %job_name,
+                name = %safe_job_name,
                 category = %category,
-                reason = %fail_reason,
+                reason = %sanitize_log_filename(&fail_reason),
                 "Job finalized immediately as Failed during ingest"
             );
             self.record_history_entry(&job, 0, 0)?;
@@ -1387,13 +1423,14 @@ impl NzbEngine {
         }
 
         for cand in candidates {
+            let safe_cand_filename = sanitize_log_filename(&cand.filename);
             let raw = match std::fs::read(&cand.path) {
                 Ok(b) => b,
                 Err(e) => {
                     tracing::warn!(
                         component = "watch",
-                        file = %cand.filename,
-                        error = %e,
+                        file = %safe_cand_filename,
+                        error = %sanitize_log_filename(&e.to_string()),
                         "Failed reading watch folder file"
                     );
                     report.failed_files.push((cand.path, e.to_string()));
@@ -1418,7 +1455,7 @@ impl NzbEngine {
                     tracing::info!(
                         component = "watch",
                         nzo_id = single_nzo_id,
-                        file = %cand.filename,
+                        file = %safe_cand_filename,
                         subdir_cat = cand.subdir_category.as_deref().unwrap_or("-"),
                         enqueued = out.nzo_ids.len(),
                         nzo_ids = ?out.nzo_ids,
@@ -1434,9 +1471,9 @@ impl NzbEngine {
                     let reason = out.rejected_reason.unwrap_or_else(|| "Rejected".into());
                     tracing::warn!(
                         component = "watch",
-                        file = %cand.filename,
+                        file = %safe_cand_filename,
                         subdir_cat = cand.subdir_category.as_deref().unwrap_or("-"),
-                        reason = %reason,
+                        reason = %sanitize_log_filename(&reason),
                         "Watch folder NZB rejected"
                     );
                     report.failed_files.push((cand.path, reason));
@@ -1444,8 +1481,8 @@ impl NzbEngine {
                 Err(e) => {
                     tracing::warn!(
                         component = "watch",
-                        file = %cand.filename,
-                        error = %e,
+                        file = %safe_cand_filename,
+                        error = %sanitize_log_filename(&e.to_string()),
                         "Failed ingesting watch folder file"
                     );
                     report.failed_files.push((cand.path, e.to_string()));
@@ -1482,8 +1519,8 @@ impl NzbEngine {
             report.feeds_polled += 1;
             let (entries, url_errors) = fetch_rss_feed_detailed(cfg, feed).await;
             for (bad_url, err_msg) in &url_errors {
-                let safe_bad_url = redact_url_secrets(bad_url);
-                let safe_err = redact_urls_in_text(err_msg);
+                let safe_bad_url = redact_braced_passwords(&redact_url_secrets(bad_url));
+                let safe_err = sanitize_log_filename(err_msg);
                 tracing::warn!(
                     component = "rss",
                     feed = %feed.name,
@@ -1564,7 +1601,7 @@ impl NzbEngine {
                     tracing::debug!(
                         component = "rss",
                         feed = %feed.name,
-                        title = %entry.title,
+                        title = %sanitize_log_filename(&entry.title),
                         matched_rule = ?eval.matched_rule_index,
                         "RSS item rejected by filter rules"
                     );
@@ -1605,7 +1642,7 @@ impl NzbEngine {
                             component = "rss",
                             nzo_id = first_id.as_deref().unwrap_or(""),
                             feed = %feed.name,
-                            title = %entry.title,
+                            title = %sanitize_log_filename(&entry.title),
                             matched_rule = ?eval.matched_rule_index,
                             rule_cat = eval.category.as_deref().unwrap_or("-"),
                             is_cart = feed.is_cart,
@@ -1639,18 +1676,20 @@ impl NzbEngine {
                         tracing::warn!(
                             component = "rss",
                             feed = %feed.name,
-                            title = %entry.title,
-                            reason = add_out.rejected_reason.as_deref().unwrap_or("rejected"),
+                            title = %sanitize_log_filename(&entry.title),
+                            reason = %sanitize_log_filename(
+                                add_out.rejected_reason.as_deref().unwrap_or("rejected")
+                            ),
                             "RSS item rejected during NZB ingest"
                         );
                     }
                     Err(e) => {
-                        let safe_err = redact_urls_in_text(&e.to_string());
+                        let safe_err = sanitize_log_filename(&e.to_string());
                         tracing::warn!(
                             component = "rss",
                             feed = %feed.name,
-                            title = %entry.title,
-                            url = %redact_url_secrets(&entry.url),
+                            title = %sanitize_log_filename(&entry.title),
+                            url = %redact_braced_passwords(&redact_url_secrets(&entry.url)),
                             error = %safe_err,
                             "RSS item NZB fetch failed"
                         );
@@ -1853,5 +1892,75 @@ fn dup_action_label(action: DupAction) -> &'static str {
         DupAction::Pause => "pause",
         DupAction::Fail => "fail",
         DupAction::Tag => "tag",
+    }
+}
+
+/// Redact URL secrets and any `{{password}}` tokens inside raw filenames, entry names,
+/// or log strings so braced NZB passwords never leave logging callsites in plaintext.
+pub(super) fn sanitize_log_filename(name: &str) -> String {
+    let url_safe = redact_urls_in_text(name);
+    redact_braced_passwords(&url_safe)
+}
+
+/// Replace non-empty `{{...}}` braced password segments with `{{***}}`.
+pub(super) fn redact_braced_passwords(input: &str) -> String {
+    if !input.contains("{{") {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(open) = rest.find("{{") {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 2..];
+        if let Some(close) = after_open.find("}}") {
+            if close == 0 {
+                out.push_str("{{}}");
+            } else {
+                out.push_str("{{***}}");
+            }
+            rest = &after_open[close + 2..];
+        } else {
+            out.push_str("{{");
+            rest = after_open;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_log_filename;
+
+    #[test]
+    fn sanitize_log_filename_redacts_braced_passwords_and_urls() {
+        assert_eq!(
+            sanitize_log_filename("Movie.2026{{TopSecretPw42}}.nzb"),
+            "Movie.2026{{***}}.nzb"
+        );
+        assert_eq!(
+            sanitize_log_filename("{{movies}}Release{{Pw1}}Part{{Pw2}}.rar"),
+            "{{***}}Release{{***}}Part{{***}}.rar"
+        );
+        assert_eq!(
+            sanitize_log_filename("Movie.2026.1080p.nzb"),
+            "Movie.2026.1080p.nzb"
+        );
+        assert_eq!(sanitize_log_filename("Empty{{}}.nzb"), "Empty{{}}.nzb");
+        let combined = sanitize_log_filename(
+            "https://indexer.example/get?apikey=SUPERKEY99&name=Movie{{TopSecretPw42}}.nzb",
+        );
+        assert!(
+            !combined.contains("SUPERKEY99"),
+            "apikey leaked: {combined}"
+        );
+        assert!(
+            !combined.contains("TopSecretPw42"),
+            "braced password leaked: {combined}"
+        );
+        assert!(
+            combined.contains("{{***}}"),
+            "expected masked braces: {combined}"
+        );
     }
 }
