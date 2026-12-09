@@ -2,6 +2,10 @@ use super::fs_ops::{
     collect_damaged_par2_paths, is_par2_file_path, list_non_meta_files,
     sanitize_error_paths_for_config,
 };
+use super::{
+    format_capped_list, log_par2_set_verification, log_quick_check_ext_ignore_not_applied,
+    map_par2_index_files,
+};
 use crate::scripts::PostProcScriptContext;
 use nzbrush_core::archive::{
     detect_archive_format, extract_archive_set_with_options, is_first_rar_volume,
@@ -23,6 +27,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
 pub(super) fn record_extract_password_meta(
     rep: &ExtractReport,
@@ -89,21 +94,49 @@ pub(super) async fn run_nested_par2_verify_and_repair(
         return Ok(NestedPar2Outcome::Ok);
     }
 
+    let total_nested_par2_files: usize = par2_by_dir.values().map(Vec::len).sum();
+    tracing::info!(
+        component = "par2",
+        nzo_id = %job.nzo_id,
+        dirs = par2_by_dir.len(),
+        par2_files = total_nested_par2_files,
+        "Nested PAR2 files discovered inside unpack staging"
+    );
+
     let mut nested_actions: Vec<String> = Vec::new();
     for (dir, mut par2_paths) in par2_by_dir {
         if cancel.load(Ordering::Relaxed) {
             return Err(NzbError::Cancelled);
         }
         par2_paths.sort();
+        let dir_rel = dir
+            .strip_prefix(unpack_staging)
+            .ok()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| ".".to_string());
+        let index_file_map = map_par2_index_files(&par2_paths);
         let par2_paths_load = par2_paths.clone();
-        let load_res = tokio::task::spawn_blocking(move || load_par2_files(&par2_paths_load))
-            .await
-            .map_err(|je| NzbError::Par2(format!("Nested PAR2 loader worker panicked: {je}")))?;
+        let span = tracing::Span::current();
+        let load_res = tokio::task::spawn_blocking(move || {
+            let _enter = span.enter();
+            load_par2_files(&par2_paths_load)
+        })
+        .await
+        .map_err(|je| NzbError::Par2(format!("Nested PAR2 loader worker panicked: {je}")))?;
         let mut sets = match load_res {
             Ok(s) => s,
             Err(e) => {
                 let msg =
                     sanitize_error_paths_for_config(&format!("Nested PAR2 load failed: {e}"), cfg);
+                tracing::warn!(
+                    component = "par2",
+                    nzo_id = %job.nzo_id,
+                    dir = %dir_rel,
+                    error = %msg,
+                    keep_broken_archives = cfg.keep_broken_archives,
+                    "Nested PAR2 load failed"
+                );
                 if cfg.keep_broken_archives {
                     let warn_msg = format!("{msg}; continuing due to keep_broken_archives");
                     nested_actions.push(warn_msg.clone());
@@ -136,7 +169,7 @@ pub(super) async fn run_nested_par2_verify_and_repair(
         let full_md5 = cfg.par2_full_md5_verify;
         let par2_verify_threads = cfg.par2_threads;
         let multi_set = set_ids.len() > 1;
-        let mut prepared_inner: Vec<([u8; 16], Par2Set, Par2VerifyReport)> =
+        let mut prepared_inner: Vec<([u8; 16], Par2Set, Par2VerifyReport, u64)> =
             Vec::with_capacity(set_ids.len());
         let mut owned_by_set: HashMap<[u8; 16], Vec<PathBuf>> = HashMap::new();
 
@@ -149,7 +182,10 @@ pub(super) async fn run_nested_par2_verify_and_repair(
                 let set = sets.remove(&sid).unwrap();
                 let dir_v = dir.clone();
                 let cancel_v = Arc::clone(cancel);
+                let verify_start = Instant::now();
+                let span = tracing::Span::current();
                 let (set, vrep) = tokio::task::spawn_blocking(move || {
+                    let _enter = span.enter();
                     let vrep = verify_par2_set_phase1_with_threads_cancellable(
                         &set,
                         &dir_v,
@@ -164,11 +200,12 @@ pub(super) async fn run_nested_par2_verify_and_repair(
                 .map_err(|je| {
                     NzbError::Par2(format!("Nested PAR2 verify worker panicked: {je}"))
                 })??;
+                let phase1_ms = verify_start.elapsed().as_millis() as u64;
                 let owned = par2_report_owned_paths(&dir, &vrep);
                 if !owned.is_empty() {
                     owned_by_set.insert(sid, owned);
                 }
-                prepared_inner.push((sid, set, vrep));
+                prepared_inner.push((sid, set, vrep, phase1_ms));
             }
         } else {
             for &sid in &set_ids {
@@ -179,7 +216,10 @@ pub(super) async fn run_nested_par2_verify_and_repair(
                 let set = sets.remove(&sid).unwrap();
                 let dir_v = dir.clone();
                 let cancel_v = Arc::clone(cancel);
+                let verify_start = Instant::now();
+                let span = tracing::Span::current();
                 let (set, vrep) = tokio::task::spawn_blocking(move || {
+                    let _enter = span.enter();
                     let vrep = verify_par2_set_with_threads_cancellable(
                         &set,
                         &dir_v,
@@ -194,14 +234,19 @@ pub(super) async fn run_nested_par2_verify_and_repair(
                 .map_err(|je| {
                     NzbError::Par2(format!("Nested PAR2 verify worker panicked: {je}"))
                 })??;
-                prepared_inner.push((sid, set, vrep));
+                let elapsed_ms = verify_start.elapsed().as_millis() as u64;
+                prepared_inner.push((sid, set, vrep, elapsed_ms));
             }
         }
 
-        for (sid, mut set, mut vrep) in prepared_inner {
+        for (sid, mut set, mut vrep, mut verify_elapsed_ms) in prepared_inner {
             if cancel.load(Ordering::Relaxed) {
                 return Err(NzbError::Cancelled);
             }
+            let index_file = index_file_map
+                .get(&sid)
+                .cloned()
+                .unwrap_or_else(|| format!("{}.par2", &vrep.set_id[..8]));
             if multi_set && vrep.needs_repair {
                 let mut exclude_extra: HashSet<PathBuf> = HashSet::new();
                 for (other_sid, paths) in &owned_by_set {
@@ -211,7 +256,10 @@ pub(super) async fn run_nested_par2_verify_and_repair(
                 }
                 let dir_v = dir.clone();
                 let cancel_v = Arc::clone(cancel);
+                let phase2_start = Instant::now();
+                let span = tracing::Span::current();
                 let (s2, v2) = tokio::task::spawn_blocking(move || {
+                    let _enter = span.enter();
                     verify_par2_set_phase2_cancellable(
                         &set,
                         &dir_v,
@@ -225,6 +273,8 @@ pub(super) async fn run_nested_par2_verify_and_repair(
                 .map_err(|je| {
                     NzbError::Par2(format!("Nested PAR2 Phase 2 worker panicked: {je}"))
                 })??;
+                verify_elapsed_ms =
+                    verify_elapsed_ms.saturating_add(phase2_start.elapsed().as_millis() as u64);
                 set = s2;
                 vrep = v2;
             }
@@ -240,6 +290,22 @@ pub(super) async fn run_nested_par2_verify_and_repair(
             if let Some(ignored_res) =
                 apply_quick_check_ext_ignore(&mut vrep, &cfg.quick_check_ext_ignore)
             {
+                let decision = if ignored_res.non_ignored_needs_reconstruction {
+                    "realign_only"
+                } else {
+                    "skip_repair"
+                };
+                tracing::info!(
+                    component = "par2",
+                    nzo_id = %job.nzo_id,
+                    scope = "nested",
+                    dir = %dir_rel,
+                    set_id = %&vrep.set_id[..8],
+                    index_file = %index_file,
+                    skipped_files = %format_capped_list(&ignored_res.skipped_files, 15),
+                    decision,
+                    "Nested PAR2 quick_check_ext_ignore applied"
+                );
                 let suffix = if ignored_res.non_ignored_needs_reconstruction {
                     "renaming/realigning intact non-ignored files"
                 } else {
@@ -252,7 +318,25 @@ pub(super) async fn run_nested_par2_verify_and_repair(
                     ignored_res.skipped_files.join(", "),
                     suffix
                 ));
+            } else {
+                log_quick_check_ext_ignore_not_applied(
+                    &job.nzo_id,
+                    "nested",
+                    &vrep,
+                    &cfg.quick_check_ext_ignore,
+                );
             }
+
+            log_par2_set_verification(
+                &job.nzo_id,
+                "nested",
+                &index_file,
+                &set,
+                &vrep,
+                &dir,
+                &cfg.quick_check_ext_ignore,
+                verify_elapsed_ms,
+            );
 
             if vrep.needs_repair {
                 // If nested PAR2 alone lacks blocks, try nested RAR RR / `.rev` if present.
@@ -262,6 +346,16 @@ pub(super) async fn run_nested_par2_verify_and_repair(
                     let has_rev = dir_files.iter().any(|p| is_rar_rev_file(p));
                     if has_rev || !rar_cands.is_empty() {
                         dir_rar_recovery_attempted = true;
+                        tracing::info!(
+                            component = "unpack",
+                            nzo_id = %job.nzo_id,
+                            trigger = "nested_par2_shortfall",
+                            dir = %dir_rel,
+                            set_id = %&vrep.set_id[..8],
+                            has_rev,
+                            rar_candidates = rar_cands.len(),
+                            "Attempting nested RAR .rev/RR recovery before declaring nested PAR2 unrepairable"
+                        );
                         let rrep = run_rar_recovery_in_dir(&dir, rar_cands, cancel).await?;
                         if rrep.did_repair() {
                             for act in &rrep.actions {
@@ -275,7 +369,10 @@ pub(super) async fn run_nested_par2_verify_and_repair(
                             }
                             let dir_v2 = dir.clone();
                             let cancel_v2 = Arc::clone(cancel);
+                            let reverify_start = Instant::now();
+                            let span = tracing::Span::current();
                             let (re_set, re_vrep) = tokio::task::spawn_blocking(move || {
+                                let _enter = span.enter();
                                 let rv = verify_par2_set_with_exclusions_and_threads_cancellable(
                                     &set,
                                     &dir_v2,
@@ -309,11 +406,53 @@ pub(super) async fn run_nested_par2_verify_and_repair(
                                     suffix
                                 ));
                             }
+                            log_par2_set_verification(
+                                &job.nzo_id,
+                                "nested_after_rar_recovery",
+                                &index_file,
+                                &set,
+                                &vrep,
+                                &dir,
+                                &cfg.quick_check_ext_ignore,
+                                reverify_start.elapsed().as_millis() as u64,
+                            );
                         }
                     }
                 }
 
                 if vrep.needs_repair && !vrep.repairable {
+                    let shortfall_slices = vrep
+                        .missing_or_damaged_slices
+                        .saturating_sub(vrep.available_recovery_slices);
+                    if cfg.keep_broken_archives {
+                        tracing::warn!(
+                            component = "par2",
+                            nzo_id = %job.nzo_id,
+                            scope = "nested",
+                            dir = %dir_rel,
+                            set_id = %&vrep.set_id[..8],
+                            index_file = %index_file,
+                            needed_slices = vrep.missing_or_damaged_slices,
+                            available_slices = vrep.available_recovery_slices,
+                            shortfall_slices,
+                            keep_broken_archives = cfg.keep_broken_archives,
+                            "Nested PAR2 set unrepairable; continuing due to keep_broken_archives"
+                        );
+                    } else {
+                        tracing::error!(
+                            component = "par2",
+                            nzo_id = %job.nzo_id,
+                            scope = "nested",
+                            dir = %dir_rel,
+                            set_id = %&vrep.set_id[..8],
+                            index_file = %index_file,
+                            needed_slices = vrep.missing_or_damaged_slices,
+                            available_slices = vrep.available_recovery_slices,
+                            shortfall_slices,
+                            keep_broken_archives = cfg.keep_broken_archives,
+                            "Nested PAR2 set unrepairable"
+                        );
+                    }
                     let msg = format!(
                         "Nested PAR2 repair failed for set {}: need {} blocks, only {} available",
                         &vrep.set_id[..8],
@@ -350,7 +489,23 @@ pub(super) async fn run_nested_par2_verify_and_repair(
                     let par2_threads = cfg.par2_threads;
                     let par2_memory_mb = cfg.par2_memory_mb;
                     let cancel_rep = Arc::clone(cancel);
+                    let repair_start = Instant::now();
+                    tracing::info!(
+                        component = "par2",
+                        nzo_id = %job.nzo_id,
+                        scope = "nested",
+                        dir = %dir_rel,
+                        set_id = %&vrep.set_id[..8],
+                        index_file = %index_file,
+                        needed_slices = vrep.missing_or_damaged_slices,
+                        available_slices = vrep.available_recovery_slices,
+                        threads = par2_threads,
+                        in_place = par2_inplace,
+                        "Nested PAR2 repair started"
+                    );
+                    let span = tracing::Span::current();
                     let (repaired_vrep, rrep) = tokio::task::spawn_blocking(move || {
+                        let _enter = span.enter();
                         let rrep = repair_par2_set_cancellable(
                             &set,
                             &dir_rep,
@@ -366,11 +521,26 @@ pub(super) async fn run_nested_par2_verify_and_repair(
                     .map_err(|je| {
                         NzbError::Par2(format!("Nested PAR2 repair worker panicked: {je}"))
                     })??;
+                    let repair_elapsed_ms = repair_start.elapsed().as_millis() as u64;
                     if job.status != JobStatus::Unpacking {
                         job.status = JobStatus::Unpacking;
                         let _ = store.update_job(job);
                     }
                     vrep = repaired_vrep;
+                    tracing::info!(
+                        component = "par2",
+                        nzo_id = %job.nzo_id,
+                        scope = "nested",
+                        dir = %dir_rel,
+                        set_id = %&vrep.set_id[..8],
+                        repaired_slices = rrep.repaired_slices,
+                        repaired_files = %format_capped_list(&rrep.repaired_files, 15),
+                        in_place = rrep.in_place,
+                        verified_after_repair = rrep.verified_after_repair,
+                        disk_read_bytes = rrep.disk_read_bytes,
+                        elapsed_ms = repair_elapsed_ms,
+                        "Nested PAR2 repair finished"
+                    );
                     let total_read_bytes =
                         vrep.disk_reread_bytes.saturating_add(rrep.disk_read_bytes);
                     if rrep.repaired_slices == 0 && !rrep.repaired_files.is_empty() {
@@ -423,12 +593,31 @@ pub(super) async fn run_extract_in_blocking(
     passwords: &[PasswordCandidate],
     cancel: &Arc<AtomicBool>,
 ) -> Result<ExtractOutcome> {
+    let arch_name = arch
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| arch.display().to_string());
+    let dest_name = dest_dir
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| dest_dir.display().to_string());
+    tracing::debug!(
+        component = "unpack",
+        archive = %arch_name,
+        dest = %dest_name,
+        flat = extract_opts.flat,
+        keep_broken = extract_opts.keep_broken,
+        password_candidates = passwords.len(),
+        "Starting archive extraction in blocking worker"
+    );
     let arch_c = arch.to_path_buf();
     let files_c = all_files.to_vec();
     let dest_c = dest_dir.to_path_buf();
     let passwords_c = passwords.to_vec();
     let cancel_c = Arc::clone(cancel);
+    let span = tracing::Span::current();
     tokio::task::spawn_blocking(move || {
+        let _enter = span.enter();
         extract_archive_set_with_options(
             &arch_c,
             &files_c,
@@ -450,13 +639,63 @@ pub(super) async fn run_rar_recovery_in_dir(
     if cancel.load(Ordering::Relaxed) {
         return Err(NzbError::Cancelled);
     }
+    let dir_name = dir
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| dir.display().to_string());
+    let candidate_count = candidate_files.len();
+    tracing::info!(
+        component = "unpack",
+        dir = %dir_name,
+        rar_candidates = candidate_count,
+        "Running RAR .rev / recovery record repair"
+    );
+    let start = Instant::now();
     let dir_c = dir.to_path_buf();
     let cancel_c = Arc::clone(cancel);
-    tokio::task::spawn_blocking(move || {
+    let span = tracing::Span::current();
+    let res = tokio::task::spawn_blocking(move || {
+        let _enter = span.enter();
         attempt_rar_recovery(&dir_c, &candidate_files, Some(&cancel_c))
     })
     .await
-    .map_err(|je| NzbError::Archive(format!("RAR recovery worker panicked: {je}")))?
+    .map_err(|je| NzbError::Archive(format!("RAR recovery worker panicked: {je}")))?;
+    let elapsed_ms = start.elapsed().as_millis() as u64;
+    match &res {
+        Ok(rep) if rep.did_repair() => {
+            tracing::info!(
+                component = "unpack",
+                dir = %dir_name,
+                repaired_volumes = rep.repaired_volumes.len(),
+                reconstructed_volumes = rep.reconstructed_volumes.len(),
+                repaired_sectors = rep.repaired_sectors,
+                elapsed_ms,
+                "RAR .rev / recovery record repair succeeded"
+            );
+        }
+        Ok(rep) => {
+            tracing::warn!(
+                component = "unpack",
+                dir = %dir_name,
+                repaired_volumes = 0usize,
+                reconstructed_volumes = 0usize,
+                repaired_sectors = rep.repaired_sectors,
+                elapsed_ms,
+                "RAR .rev / recovery record repair did not repair any volume"
+            );
+        }
+        Err(NzbError::Cancelled) => {}
+        Err(e) => {
+            tracing::warn!(
+                component = "unpack",
+                dir = %dir_name,
+                error = %e,
+                elapsed_ms,
+                "RAR .rev / recovery record repair failed"
+            );
+        }
+    }
+    res
 }
 
 fn is_rar_candidate_file(path: &Path) -> bool {

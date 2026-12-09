@@ -196,6 +196,7 @@ impl NzbEngine {
         let Some(mut job) = self.store.get_job(nzo_id)? else {
             return Ok(false);
         };
+        let old_category = job.category.clone();
         let cfg = self.config_snapshot();
         let resolved = resolve_category(
             &cfg,
@@ -212,6 +213,16 @@ impl NzbEngine {
         job.priority = resolved.priority;
         job.script = resolved.script;
         self.store.update_job(&job)?;
+        tracing::info!(
+            component = "admin",
+            nzo_id = %nzo_id,
+            old_category = %old_category,
+            new_category = %job.category,
+            pp = job.pp_level.as_i32(),
+            priority = %job.priority.label(),
+            script = if job.script.is_empty() { "-" } else { job.script.as_str() },
+            "Changed job category"
+        );
         self.notify_queue();
         Ok(true)
     }
@@ -227,6 +238,7 @@ impl NzbEngine {
         let Some(mut job) = self.store.get_job(nzo_id)? else {
             return Ok(false);
         };
+        let password_updated = password.is_some();
         if let Some(n) = name {
             job.name = n;
         }
@@ -240,6 +252,15 @@ impl NzbEngine {
             job.password = Some(pw);
         }
         self.store.update_job(&job)?;
+        tracing::info!(
+            component = "admin",
+            nzo_id = %nzo_id,
+            name = %job.name,
+            pp = job.pp_level.as_i32(),
+            script = if job.script.is_empty() { "-" } else { job.script.as_str() },
+            password_updated,
+            "Updated job options"
+        );
         Ok(true)
     }
 
@@ -260,6 +281,14 @@ impl NzbEngine {
                 .get_job(nzo_id)?
                 .map(|j| j.name)
                 .unwrap_or_default();
+            tracing::warn!(
+                component = "admin",
+                nzo_id = %nzo_id,
+                name = %name,
+                del_files,
+                reason = "Post-processing is running; cancel it before deleting",
+                "Refused to delete job while post-processing is active"
+            );
             return Ok(DeleteItemReport {
                 nzo_id: nzo_id.to_string(),
                 name,
@@ -327,7 +356,26 @@ impl NzbEngine {
         }
 
         if let Some(ref err) = file_error {
-            self.record_log(0, "queue", err);
+            if self.logging_runtime.lock().is_some() {
+                tracing::warn!(
+                    component = "queue",
+                    nzo_id = %nzo_id,
+                    name = %job.name,
+                    del_files,
+                    "{err}"
+                );
+            } else {
+                self.record_log(0, "queue", err);
+            }
+        } else if self.logging_runtime.lock().is_some() {
+            tracing::info!(
+                component = "queue",
+                nzo_id = %nzo_id,
+                name = %job.name,
+                del_files,
+                files_deleted,
+                "Deleted job from queue"
+            );
         } else {
             self.record_log(
                 1,
@@ -444,7 +492,17 @@ impl NzbEngine {
         }
 
         if let Some(ref err) = file_error {
-            self.record_log(0, "history", err);
+            if self.logging_runtime.lock().is_some() {
+                tracing::warn!(
+                    component = "history",
+                    nzo_id = %nzo_id,
+                    name = %rec.name,
+                    del_files,
+                    "{err}"
+                );
+            } else {
+                self.record_log(0, "history", err);
+            }
         }
 
         Ok(DeleteItemReport {
@@ -596,12 +654,22 @@ impl NzbEngine {
     }
 
     pub fn log_level(&self) -> u8 {
-        self.log_level.load(Ordering::Relaxed)
+        if let Some(rt) = self.logging_runtime.lock().as_ref() {
+            rt.level()
+        } else {
+            self.log_level.load(Ordering::Relaxed)
+        }
     }
 
     pub fn set_log_level(&self, level: u8) {
-        let clamped = level.min(2);
+        let clamped = level.min(3);
         self.log_level.store(clamped, Ordering::Relaxed);
+        self.update_config(|c| {
+            c.logging.log_level = clamped;
+        });
+        if let Some(rt) = self.logging_runtime.lock().clone() {
+            rt.set_level(clamped);
+        }
         self.record_log(
             1,
             "logging",
@@ -609,15 +677,20 @@ impl NzbEngine {
         );
     }
 
+    pub fn query_logs(&self, query: &LogQuery) -> Vec<RuntimeLogEntry> {
+        if let Some(rt) = self.logging_runtime.lock().clone() {
+            rt.query_logs(query)
+        } else {
+            self.local_logs.lock().query(query)
+        }
+    }
+
     pub fn recent_logs(&self, min_level: u8, limit: usize) -> Vec<RuntimeLogEntry> {
-        let logs = self.recent_logs.lock();
-        let max_items = limit.clamp(1, 500);
-        logs.iter()
-            .rev()
-            .filter(|e| e.level <= min_level)
-            .take(max_items)
-            .cloned()
-            .collect()
+        self.query_logs(&LogQuery {
+            max_level: min_level,
+            limit: limit.clamp(1, 500),
+            ..Default::default()
+        })
     }
 
     /// List orphan folders inside `download_dir` not owned by any active or retryable `Failed` job.
@@ -1377,9 +1450,14 @@ impl NzbEngine {
     ) -> Result<RetryOutcome> {
         let gate = self.retry_gate.lock();
         if gate.contains(nzo_id) {
-            return Ok(RetryOutcome::Refused(
-                "A retry of this job is already starting".into(),
-            ));
+            let reason = "A retry of this job is already starting";
+            tracing::warn!(
+                component = "admin",
+                nzo_id = %nzo_id,
+                reason,
+                "Retry refused"
+            );
+            return Ok(RetryOutcome::Refused(reason.into()));
         }
         if let Some(job) = self.store.get_job(nzo_id)? {
             return match job.status {
@@ -1387,10 +1465,17 @@ impl NzbEngine {
                 JobStatus::Queued | JobStatus::Paused => {
                     self.retry_in_place(nzo_id, supplemental_nzb, new_password)
                 }
-                _ => Ok(RetryOutcome::Refused(format!(
-                    "Job is {}, not a failed attempt",
-                    job.status.as_str()
-                ))),
+                _ => {
+                    let reason = format!("Job is {}, not a failed attempt", job.status.as_str());
+                    tracing::warn!(
+                        component = "admin",
+                        nzo_id = %nzo_id,
+                        status = %job.status.as_str(),
+                        reason = %reason,
+                        "Retry refused"
+                    );
+                    Ok(RetryOutcome::Refused(reason))
+                }
             };
         }
         self.retry_missing_job_fallback(nzo_id, new_password)
@@ -1408,9 +1493,14 @@ impl NzbEngine {
         let _gate = {
             let mut gate = self.retry_gate.lock();
             if !gate.insert(nzo_id.to_string()) {
-                return Ok(RetryOutcome::Refused(
-                    "A retry of this job is already starting".into(),
-                ));
+                let reason = "A retry of this job is already starting";
+                tracing::warn!(
+                    component = "admin",
+                    nzo_id = %nzo_id,
+                    reason,
+                    "Retry refused"
+                );
+                return Ok(RetryOutcome::Refused(reason.into()));
             }
             RetryGateGuard {
                 gate: &self.retry_gate,
@@ -1424,10 +1514,17 @@ impl NzbEngine {
                     self.retry_in_place_async(nzo_id, supplemental_nzb, new_password)
                         .await
                 }
-                _ => Ok(RetryOutcome::Refused(format!(
-                    "Job is {}, not a failed attempt",
-                    job.status.as_str()
-                ))),
+                _ => {
+                    let reason = format!("Job is {}, not a failed attempt", job.status.as_str());
+                    tracing::warn!(
+                        component = "admin",
+                        nzo_id = %nzo_id,
+                        status = %job.status.as_str(),
+                        reason = %reason,
+                        "Retry refused"
+                    );
+                    Ok(RetryOutcome::Refused(reason))
+                }
             };
         }
         self.retry_missing_job_fallback(nzo_id, new_password)
@@ -1439,6 +1536,8 @@ impl NzbEngine {
         new_password: Option<String>,
     ) -> Result<RetryOutcome> {
         if let Some(source) = self.store.retry_source(nzo_id)? {
+            let has_new_password = new_password.is_some();
+            let safe_url = redact_url_secrets(&source.raw_url);
             let mut opts: AddJobOptions =
                 serde_json::from_str(&source.opts_json).unwrap_or_default();
             if new_password.is_some() {
@@ -1446,16 +1545,30 @@ impl NzbEngine {
             }
             let new_id = self.enqueue_add_url_async(source.raw_url, opts)?;
             let _ = self.store.delete_history_item(nzo_id);
+            tracing::info!(
+                component = "admin",
+                nzo_id = %nzo_id,
+                mode = "url_replay",
+                new_nzo_id = %new_id,
+                url = %safe_url,
+                has_supplemental_nzb = false,
+                has_new_password,
+                "Retry accepted"
+            );
             return Ok(RetryOutcome::Started(new_id));
         }
-        Ok(RetryOutcome::Refused(
-            match self.store.get_history_item(nzo_id)? {
-                None => "No such failed job",
-                Some(h) if h.status != "Failed" => "Only failed jobs can be retried",
-                Some(_) => "Nothing left to retry from: the job data and source request are gone",
-            }
-            .to_string(),
-        ))
+        let reason = match self.store.get_history_item(nzo_id)? {
+            None => "No such failed job",
+            Some(h) if h.status != "Failed" => "Only failed jobs can be retried",
+            Some(_) => "Nothing left to retry from: the job data and source request are gone",
+        };
+        tracing::warn!(
+            component = "admin",
+            nzo_id = %nzo_id,
+            reason,
+            "Retry refused"
+        );
+        Ok(RetryOutcome::Refused(reason.to_string()))
     }
 
     fn retry_failed_job(
@@ -1465,23 +1578,42 @@ impl NzbEngine {
         new_password: Option<String>,
     ) -> Result<RetryOutcome> {
         let old_id = job.nzo_id.as_str();
+        let has_supplemental_nzb = supplemental_nzb.is_some();
+        let has_new_password = new_password.is_some();
         if self.active_download_ids.lock().contains(old_id)
             || self.active_postproc_ids.lock().contains(old_id)
         {
-            return Ok(RetryOutcome::Refused(
-                "The failed attempt is still shutting down".into(),
-            ));
+            let reason = "The failed attempt is still shutting down";
+            tracing::warn!(
+                component = "admin",
+                nzo_id = %old_id,
+                reason,
+                "Retry refused"
+            );
+            return Ok(RetryOutcome::Refused(reason.into()));
         }
         if job.published {
-            return Ok(RetryOutcome::Refused(
-                "Files were already published; retry with a replacement NZB".into(),
-            ));
+            let reason = "Files were already published; retry with a replacement NZB";
+            tracing::warn!(
+                component = "admin",
+                nzo_id = %old_id,
+                reason,
+                "Retry refused"
+            );
+            return Ok(RetryOutcome::Refused(reason.into()));
         }
         // Validate a supplemental NZB before anything changes.
         let parsed = match supplemental_nzb {
             Some(raw) => {
                 let allow_inc = self.config.lock().allow_incomplete_nzb;
-                Some(parse_nzb(raw, allow_inc)?)
+                Some(parse_nzb(raw, allow_inc).inspect_err(|e| {
+                    tracing::warn!(
+                        component = "admin",
+                        nzo_id = %old_id,
+                        error = %e,
+                        "Retry failed: invalid supplemental NZB"
+                    );
+                })?)
             }
             None => None,
         };
@@ -1490,7 +1622,14 @@ impl NzbEngine {
         let _ = self.store.clear_postproc_checkpoint(old_id);
         let new_id = format!("NZBrush_nzo_{}", uuid::Uuid::new_v4().simple());
         if !self.store.rekey_failed_job_for_retry(old_id, &new_id)? {
-            return Ok(RetryOutcome::Refused("No such failed job".into()));
+            let reason = "No such failed job";
+            tracing::warn!(
+                component = "admin",
+                nzo_id = %old_id,
+                reason,
+                "Retry refused"
+            );
+            return Ok(RetryOutcome::Refused(reason.into()));
         }
         // Runtime state keyed by the old attempt.
         self.cancelled_jobs.lock().remove(old_id);
@@ -1520,6 +1659,16 @@ impl NzbEngine {
                     .reset_missing_segments_for_retry(&new_id, new_password)?;
             }
         }
+        tracing::info!(
+            component = "admin",
+            nzo_id = %old_id,
+            mode = "failed_rekey",
+            new_nzo_id = %new_id,
+            has_supplemental_nzb,
+            has_new_password,
+            retry_count = job.retry_count + 1,
+            "Retry accepted"
+        );
         self.queue_was_active.store(true, Ordering::SeqCst);
         self.notify_queue();
         Ok(RetryOutcome::Started(new_id))
@@ -1578,24 +1727,46 @@ impl NzbEngine {
         new_password: Option<String>,
         resume_in_postproc: bool,
     ) -> Result<RetryOutcome> {
+        let has_supplemental_nzb = supplemental_nzb.is_some();
+        let has_new_password = new_password.is_some();
         if self.active_download_ids.lock().contains(nzo_id)
             || self.active_postproc_ids.lock().contains(nzo_id)
         {
-            return Ok(RetryOutcome::Refused(
-                "Job is currently active and cannot be retried in place".into(),
-            ));
+            let reason = "Job is currently active and cannot be retried in place";
+            tracing::warn!(
+                component = "admin",
+                nzo_id = %nzo_id,
+                reason,
+                "Retry refused"
+            );
+            return Ok(RetryOutcome::Refused(reason.into()));
         }
 
         if let Some(raw) = supplemental_nzb {
             let allow_inc = self.config.lock().allow_incomplete_nzb;
-            let parsed = parse_nzb(raw, allow_inc)?;
+            let parsed = parse_nzb(raw, allow_inc).inspect_err(|e| {
+                tracing::warn!(
+                    component = "admin",
+                    nzo_id = %nzo_id,
+                    error = %e,
+                    "In-place retry failed: invalid supplemental NZB"
+                );
+            })?;
             match self.store.merge_retry_nzb_in_place_tx(
                 nzo_id,
                 &parsed.document,
                 new_password.as_deref(),
             )? {
                 Ok(_) => {}
-                Err(reason) => return Ok(RetryOutcome::Refused(reason)),
+                Err(reason) => {
+                    tracing::warn!(
+                        component = "admin",
+                        nzo_id = %nzo_id,
+                        reason = %reason,
+                        "Retry refused"
+                    );
+                    return Ok(RetryOutcome::Refused(reason));
+                }
             }
         } else {
             match self
@@ -1603,10 +1774,32 @@ impl NzbEngine {
                 .retry_in_place_tx(nzo_id, new_password, resume_in_postproc)?
             {
                 Ok(()) => {}
-                Err(reason) => return Ok(RetryOutcome::Refused(reason)),
+                Err(reason) => {
+                    tracing::warn!(
+                        component = "admin",
+                        nzo_id = %nzo_id,
+                        reason = %reason,
+                        "Retry refused"
+                    );
+                    return Ok(RetryOutcome::Refused(reason));
+                }
             }
         }
 
+        let mode = if resume_in_postproc {
+            "in_place_postproc"
+        } else {
+            "in_place_download"
+        };
+        tracing::info!(
+            component = "admin",
+            nzo_id = %nzo_id,
+            mode,
+            new_nzo_id = %nzo_id,
+            has_supplemental_nzb,
+            has_new_password,
+            "Retry accepted"
+        );
         self.pending_postproc.lock().remove(nzo_id);
         self.clear_clean_resume_cache_for_job(nzo_id);
         self.queue_was_active.store(true, Ordering::SeqCst);
@@ -1624,18 +1817,35 @@ impl NzbEngine {
         raw: &[u8],
         password: Option<String>,
     ) -> Result<RetryOutcome> {
+        let has_new_password = password.is_some();
         let (hist, old_job, source, _gate) = {
             let mut gate = self.retry_gate.lock();
             let hist = match self.store.get_history_item(nzo_id)? {
                 Some(h) if h.status == "Failed" => h,
-                _ => return Ok(RetryOutcome::Refused("No such failed job".into())),
+                _ => {
+                    let reason = "No such failed job";
+                    tracing::warn!(
+                        component = "admin",
+                        nzo_id = %nzo_id,
+                        mode = "replacement_nzb",
+                        reason,
+                        "Retry refused"
+                    );
+                    return Ok(RetryOutcome::Refused(reason.into()));
+                }
             };
             if self.active_download_ids.lock().contains(nzo_id)
                 || self.active_postproc_ids.lock().contains(nzo_id)
             {
-                return Ok(RetryOutcome::Refused(
-                    "The failed attempt is still shutting down".into(),
-                ));
+                let reason = "The failed attempt is still shutting down";
+                tracing::warn!(
+                    component = "admin",
+                    nzo_id = %nzo_id,
+                    mode = "replacement_nzb",
+                    reason,
+                    "Retry refused"
+                );
+                return Ok(RetryOutcome::Refused(reason.into()));
             }
             let old_job = self.store.get_job(nzo_id)?;
             let source: Option<AddJobOptions> = self
@@ -1643,9 +1853,15 @@ impl NzbEngine {
                 .retry_source(nzo_id)?
                 .and_then(|s| serde_json::from_str(&s.opts_json).ok());
             if !gate.insert(nzo_id.to_string()) {
-                return Ok(RetryOutcome::Refused(
-                    "A retry of this job is already starting".into(),
-                ));
+                let reason = "A retry of this job is already starting";
+                tracing::warn!(
+                    component = "admin",
+                    nzo_id = %nzo_id,
+                    mode = "replacement_nzb",
+                    reason,
+                    "Retry refused"
+                );
+                return Ok(RetryOutcome::Refused(reason.into()));
             }
             // Created last: dropping it locks the gate, which is still held here.
             let guard = RetryGateGuard {
@@ -1685,11 +1901,32 @@ impl NzbEngine {
                     let _ = self.store.delete_job(nzo_id);
                 }
                 let _ = self.store.delete_history_item(nzo_id);
+                tracing::info!(
+                    component = "admin",
+                    nzo_id = %nzo_id,
+                    mode = "replacement_nzb",
+                    new_nzo_id = %id,
+                    filename = %filename,
+                    has_supplemental_nzb = true,
+                    has_new_password,
+                    "Retry accepted"
+                );
                 Ok(RetryOutcome::Started(id.clone()))
             }
-            _ => Ok(RetryOutcome::Refused(added.rejected_reason.unwrap_or_else(
-                || "The replacement NZB was not accepted".into(),
-            ))),
+            _ => {
+                let reason = added
+                    .rejected_reason
+                    .unwrap_or_else(|| "The replacement NZB was not accepted".into());
+                tracing::warn!(
+                    component = "admin",
+                    nzo_id = %nzo_id,
+                    mode = "replacement_nzb",
+                    filename = %filename,
+                    reason = %reason,
+                    "Retry refused"
+                );
+                Ok(RetryOutcome::Refused(reason))
+            }
         }
     }
 
@@ -1727,6 +1964,39 @@ impl NzbEngine {
             if let Ok(Some(job)) = self.store.get_job(nzo_id) {
                 let _ = self.record_history_entry(&job, 0, 0);
             }
+        }
+        let repaired_anything = report.reset_jobs > 0
+            || report.finalized_published_jobs > 0
+            || !report.finalized_published_ids.is_empty()
+            || !report.recovered_orphans.is_empty()
+            || !report.unrecoverable_orphans.is_empty()
+            || !report.pruned_duplicate_orphans.is_empty()
+            || !report.resumed_postproc_ids.is_empty()
+            || !report.script_result_unknown_ids.is_empty();
+        if repaired_anything {
+            let unrecoverable_orphans: Vec<String> = report
+                .unrecoverable_orphans
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect();
+            tracing::info!(
+                component = "admin",
+                reset_jobs = report.reset_jobs,
+                finalized_published_jobs = report.finalized_published_jobs,
+                finalized_published_ids = ?report.finalized_published_ids,
+                resumed_postproc_ids = ?report.resumed_postproc_ids,
+                recovered_orphans = ?report.recovered_orphans,
+                pruned_duplicate_orphans = ?report.pruned_duplicate_orphans,
+                unrecoverable_orphans = ?unrecoverable_orphans,
+                script_result_unknown_ids = ?report.script_result_unknown_ids,
+                "Queue repair reconciled queue and orphan state"
+            );
+        } else {
+            tracing::debug!(
+                component = "admin",
+                busy_jobs = busy.len(),
+                "Queue repair found no discrepancies"
+            );
         }
         self.notify_queue();
         Ok(report)

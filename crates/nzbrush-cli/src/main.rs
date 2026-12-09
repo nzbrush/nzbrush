@@ -1,6 +1,7 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use nzbrush_core::config::Config;
+use nzbrush_core::config::{Config, LoggingConfig};
+use nzbrush_core::logging::{init_global_logging, ConsoleSink};
 use nzbrush_core::migrate::{
     import_legacy_history_json, import_legacy_ini_with_context, import_legacy_queue_json_detailed,
 };
@@ -8,7 +9,6 @@ use nzbrush_core::state::StateStore;
 use nzbrush_engine::engine::NzbEngine;
 use nzbrush_host::{load_or_default_config, serve, ServeOptions};
 use std::path::PathBuf;
-use tracing_subscriber::EnvFilter;
 
 #[cfg(all(target_os = "linux", target_env = "musl"))]
 #[global_allocator]
@@ -80,12 +80,6 @@ enum Commands {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
-
     let cli = Cli::parse();
 
     match cli.command.unwrap_or(Commands::Serve {
@@ -110,6 +104,16 @@ async fn main() -> Result<()> {
             queue,
             legacy_download_dir,
         } => {
+            let cli_log_cfg = LoggingConfig {
+                log_to_file: false,
+                ..LoggingConfig::default()
+            };
+            let _ = init_global_logging(
+                &cli_log_cfg,
+                cli.data_dir.join("admin").join("logs"),
+                ConsoleSink::Stderr,
+                None,
+            );
             let raw = std::fs::read_to_string(&ini)?;
             let (cfg, report) = import_legacy_ini_with_context(
                 &raw,
@@ -153,6 +157,16 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Commands::Diagnose => {
+            let cli_log_cfg = LoggingConfig {
+                log_to_file: false,
+                ..LoggingConfig::default()
+            };
+            let _ = init_global_logging(
+                &cli_log_cfg,
+                cli.data_dir.join("admin").join("logs"),
+                ConsoleSink::Stderr,
+                None,
+            );
             let cfg = load_or_default_config(cli.config.as_deref(), &cli.data_dir)?;
             let engine = NzbEngine::new(cfg.clone())?;
             let diag = engine.diagnostics();

@@ -45,30 +45,139 @@ pub(super) fn is_par2_file_on_disk(declared_is_par2: bool, path: &Path) -> bool 
     declared_is_par2 || crate::postproc::is_par2_file_path(path)
 }
 
+const MAX_LOGGED_MISMATCHES: usize = 10;
+
+fn fmt_hex16(bytes: &[u8; 16]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(32);
+    for b in bytes {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+pub(super) struct PostProcCheckpointVerification {
+    pub(super) valid: bool,
+    pub(super) stage: String,
+    pub(super) reason: &'static str,
+    pub(super) files_total: usize,
+    pub(super) intact_count: usize,
+    pub(super) failed_count: usize,
+    pub(super) mismatches: Vec<String>,
+}
+
+pub(super) fn verify_postproc_checkpoint_detailed(
+    work_dir: &Path,
+    cp: &nzbrush_core::state::PostProcCheckpoint,
+) -> PostProcCheckpointVerification {
+    if !matches!(cp.stage.as_str(), "unpack" | "cleanup" | "unwanted_ext") {
+        return PostProcCheckpointVerification {
+            valid: false,
+            stage: cp.stage.clone(),
+            reason: "unsupported_stage",
+            files_total: cp.files.len(),
+            intact_count: 0,
+            failed_count: cp.files.len(),
+            mismatches: Vec::new(),
+        };
+    }
+    if cp.files.is_empty() {
+        return PostProcCheckpointVerification {
+            valid: false,
+            stage: cp.stage.clone(),
+            reason: "empty_file_list",
+            files_total: 0,
+            intact_count: 0,
+            failed_count: 0,
+            mismatches: Vec::new(),
+        };
+    }
+    if !work_dir.is_dir() {
+        return PostProcCheckpointVerification {
+            valid: false,
+            stage: cp.stage.clone(),
+            reason: "missing_work_dir",
+            files_total: cp.files.len(),
+            intact_count: 0,
+            failed_count: cp.files.len(),
+            mismatches: Vec::new(),
+        };
+    }
+
+    let mut intact_count = 0usize;
+    let mut failed_count = 0usize;
+    let mut mismatches = Vec::new();
+
+    for entry in &cp.files {
+        let target = match nzbrush_core::archive::safe_join_extract_path(
+            work_dir,
+            &entry.relative_path,
+            false,
+        ) {
+            Ok(p) => p,
+            Err(_) => {
+                failed_count += 1;
+                if mismatches.len() < MAX_LOGGED_MISMATCHES {
+                    mismatches.push(format!("{}: unsafe_path", entry.relative_path));
+                }
+                continue;
+            }
+        };
+        match nzbrush_core::par2::compute_file_prefix_16k_md5(&target) {
+            Ok((len, digest)) => {
+                if len != entry.file_len {
+                    failed_count += 1;
+                    if mismatches.len() < MAX_LOGGED_MISMATCHES {
+                        mismatches.push(format!(
+                            "{}: len_mismatch(expected={},actual={})",
+                            entry.relative_path, entry.file_len, len
+                        ));
+                    }
+                } else if digest != entry.prefix_16k_md5 {
+                    failed_count += 1;
+                    if mismatches.len() < MAX_LOGGED_MISMATCHES {
+                        mismatches.push(format!(
+                            "{}: prefix_16k_md5_mismatch(len={},expected={},actual={})",
+                            entry.relative_path,
+                            len,
+                            fmt_hex16(&entry.prefix_16k_md5),
+                            fmt_hex16(&digest)
+                        ));
+                    }
+                } else {
+                    intact_count += 1;
+                }
+            }
+            Err(e) => {
+                failed_count += 1;
+                if mismatches.len() < MAX_LOGGED_MISMATCHES {
+                    mismatches.push(format!("{}: unreadable({})", entry.relative_path, e));
+                }
+            }
+        }
+    }
+
+    PostProcCheckpointVerification {
+        valid: failed_count == 0,
+        stage: cp.stage.clone(),
+        reason: if failed_count == 0 {
+            "ok"
+        } else {
+            "file_mismatch"
+        },
+        files_total: cp.files.len(),
+        intact_count,
+        failed_count,
+        mismatches,
+    }
+}
+
+#[cfg(test)]
 pub(super) fn verify_postproc_checkpoint(
     work_dir: &Path,
     cp: &nzbrush_core::state::PostProcCheckpoint,
 ) -> bool {
-    if !matches!(cp.stage.as_str(), "unpack" | "cleanup" | "unwanted_ext")
-        || cp.files.is_empty()
-        || !work_dir.is_dir()
-    {
-        return false;
-    }
-    for entry in &cp.files {
-        let Ok(target) =
-            nzbrush_core::archive::safe_join_extract_path(work_dir, &entry.relative_path, false)
-        else {
-            return false;
-        };
-        let Ok((len, digest)) = nzbrush_core::par2::compute_file_prefix_16k_md5(&target) else {
-            return false;
-        };
-        if len != entry.file_len || digest != entry.prefix_16k_md5 {
-            return false;
-        }
-    }
-    true
+    verify_postproc_checkpoint_detailed(work_dir, cp).valid
 }
 
 fn path_rel_forward_slash(root: &Path, path: &Path) -> Option<String> {
@@ -235,6 +344,14 @@ fn verify_legacy_par2_postproc_resumable(
     job_files: &[JobFileRecord],
 ) -> bool {
     if job.published || !work_dir.is_dir() {
+        tracing::debug!(
+            component = "checkpoint",
+            nzo_id = %job.nzo_id,
+            decision = "redownload",
+            source = "legacy_par2",
+            reason = if job.published { "already_published" } else { "missing_work_dir" },
+            "Legacy postproc resume check skipped"
+        );
         return false;
     }
     let has_postproc_stage = job
@@ -245,9 +362,20 @@ fn verify_legacy_par2_postproc_resumable(
         .iter()
         .filter(|f| !f.deleted && !f.is_par2_recovery)
         .collect();
+    let completed_non_recovery = non_recovery_files.iter().filter(|f| f.completed).count();
     let all_non_recovery_completed =
-        !non_recovery_files.is_empty() && non_recovery_files.iter().all(|f| f.completed);
+        !non_recovery_files.is_empty() && completed_non_recovery == non_recovery_files.len();
     if !all_non_recovery_completed {
+        tracing::debug!(
+            component = "checkpoint",
+            nzo_id = %job.nzo_id,
+            decision = "redownload",
+            source = "legacy_par2",
+            reason = "non_recovery_files_incomplete",
+            completed_files = completed_non_recovery,
+            non_recovery_total = non_recovery_files.len(),
+            "Cannot resume directly in postproc: non-recovery files not all completed"
+        );
         return false;
     }
 
@@ -259,16 +387,53 @@ fn verify_legacy_par2_postproc_resumable(
     let par2_paths = collect_par2_files_in_dir(work_dir);
 
     if !required_par2_files.is_empty() && par2_paths.is_empty() {
+        let missing_par2: Vec<&str> = required_par2_files
+            .iter()
+            .take(MAX_LOGGED_MISMATCHES)
+            .map(|f| f.filename.as_str())
+            .collect();
+        tracing::info!(
+            component = "checkpoint",
+            nzo_id = %job.nzo_id,
+            decision = "redownload",
+            source = "legacy_par2",
+            reason = "missing_par2_files_on_disk",
+            required_par2_count = required_par2_files.len(),
+            required_par2_files = ?missing_par2,
+            "Falling back to download: required PAR2 index files missing on disk"
+        );
         return false;
     }
 
     if !par2_paths.is_empty() {
-        let Ok(sets) = load_par2_metadata_files(&par2_paths) else {
-            return false;
+        let sets = match load_par2_metadata_files(&par2_paths) {
+            Ok(s) if !s.is_empty() => s,
+            Ok(_) => {
+                tracing::info!(
+                    component = "checkpoint",
+                    nzo_id = %job.nzo_id,
+                    decision = "redownload",
+                    source = "legacy_par2",
+                    reason = "empty_par2_metadata",
+                    par2_files_found = par2_paths.len(),
+                    "Falling back to download: on-disk PAR2 files yielded no valid sets"
+                );
+                return false;
+            }
+            Err(e) => {
+                tracing::info!(
+                    component = "checkpoint",
+                    nzo_id = %job.nzo_id,
+                    decision = "redownload",
+                    source = "legacy_par2",
+                    reason = "par2_metadata_load_failed",
+                    par2_files_found = par2_paths.len(),
+                    error = %e,
+                    "Falling back to download: failed loading on-disk PAR2 metadata"
+                );
+                return false;
+            }
         };
-        if sets.is_empty() {
-            return false;
-        }
 
         struct DiskPar2Index {
             path: PathBuf,
@@ -294,29 +459,59 @@ fn verify_legacy_par2_postproc_resumable(
             let expected_path = work_dir.join(&pf.filename);
             let expected_crc = expected_job_file_len_and_crc32(store, &job.nzo_id, pf);
             let mut present_ok = false;
+            let mut failure_detail = String::from("missing_on_disk");
 
             if let Ok(meta) = std::fs::metadata(&expected_path) {
-                if meta.is_file() {
+                if !meta.is_file() {
+                    failure_detail = "not_regular_file".into();
+                } else {
                     let bytes_ok = if let Some((exp_len, exp_crc)) = expected_crc {
-                        compute_file_len_and_crc32(&expected_path)
-                            .is_ok_and(|(l, c)| l == exp_len && c == exp_crc)
+                        match compute_file_len_and_crc32(&expected_path) {
+                            Ok((act_len, act_crc)) if act_len == exp_len && act_crc == exp_crc => {
+                                true
+                            }
+                            Ok((act_len, act_crc)) => {
+                                failure_detail = format!(
+                                    "crc_or_len_mismatch(expected_len={exp_len},actual_len={act_len},expected_crc={exp_crc:#010x},actual_crc={act_crc:#010x})"
+                                );
+                                false
+                            }
+                            Err(e) => {
+                                failure_detail = format!("unreadable({e})");
+                                false
+                            }
+                        }
+                    } else if let Some(sz) = pf.actual_total_size {
+                        if meta.len() == sz {
+                            true
+                        } else {
+                            failure_detail =
+                                format!("len_mismatch(expected={sz},actual={})", meta.len());
+                            false
+                        }
+                    } else if meta.len() > 0 {
+                        true
                     } else {
-                        pf.actual_total_size
-                            .map(|sz| meta.len() == sz)
-                            .unwrap_or(meta.len() > 0)
+                        failure_detail = "empty_file".into();
+                        false
                     };
                     if bytes_ok {
-                        let parsed_ok = per_file_par2
-                            .iter()
-                            .find(|item| item.path == expected_path)
-                            .is_some_and(|item| {
-                                !item.set_ids.is_empty()
-                                    && item.set_ids.iter().all(|sid| {
-                                        sets.get(sid).is_some_and(par2_set_has_complete_metadata)
-                                    })
-                            });
+                        let parsed_item =
+                            per_file_par2.iter().find(|item| item.path == expected_path);
+                        let parsed_ok = parsed_item.is_some_and(|item| {
+                            !item.set_ids.is_empty()
+                                && item.set_ids.iter().all(|sid| {
+                                    sets.get(sid).is_some_and(par2_set_has_complete_metadata)
+                                })
+                        });
                         if parsed_ok {
                             present_ok = true;
+                        } else {
+                            let set_ids_str: Vec<String> = parsed_item
+                                .map(|item| item.set_ids.iter().map(fmt_hex16).collect())
+                                .unwrap_or_default();
+                            failure_detail =
+                                format!("incomplete_par2_index_metadata(set_ids={set_ids_str:?})");
                         }
                     }
                 }
@@ -328,7 +523,7 @@ fn verify_legacy_par2_postproc_resumable(
                 // PAR2 base stem in the same directory and supplies complete metadata for its set.
                 let req_stem = nzbrush_core::nzb::par2_base_stem(&pf.filename);
                 let req_parent = expected_path.parent();
-                let mut substituted = false;
+                let mut substituted_by: Option<String> = None;
                 for alt in &mut per_file_par2 {
                     if alt.path == expected_path {
                         continue;
@@ -346,7 +541,10 @@ fn verify_legacy_par2_postproc_resumable(
                             .cached_crc
                             .get_or_insert_with(|| compute_file_len_and_crc32(&alt.path).ok());
                         if actual == Some((exp_len, exp_crc)) {
-                            substituted = true;
+                            substituted_by = alt
+                                .path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned());
                             break;
                         }
                     }
@@ -357,11 +555,34 @@ fn verify_legacy_par2_postproc_resumable(
                         .and_then(nzbrush_core::nzb::par2_base_stem);
                     if req_stem.is_some() && alt_stem == req_stem && alt.path.parent() == req_parent
                     {
-                        substituted = true;
+                        substituted_by = alt
+                            .path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned());
                         break;
                     }
                 }
-                if !substituted {
+                if let Some(sub) = substituted_by {
+                    tracing::debug!(
+                        component = "checkpoint",
+                        nzo_id = %job.nzo_id,
+                        par2_filename = %pf.filename,
+                        substituted_by = %sub,
+                        prior_detail = %failure_detail,
+                        "Required PAR2 index file satisfied by sibling/renamed PAR2 file"
+                    );
+                } else {
+                    tracing::info!(
+                        component = "checkpoint",
+                        nzo_id = %job.nzo_id,
+                        decision = "redownload",
+                        source = "legacy_par2",
+                        reason = "missing_or_corrupt_required_par2_index",
+                        par2_filename = %pf.filename,
+                        detail = %failure_detail,
+                        par2_files_checked = per_file_par2.len(),
+                        "Falling back to download: required PAR2 index file missing or corrupt"
+                    );
                     return false;
                 }
             }
@@ -369,30 +590,88 @@ fn verify_legacy_par2_postproc_resumable(
 
         let mut verified_par2_files: Vec<VerifiedPar2DiskFile> = Vec::new();
         let mut total_specs = 0usize;
-        for set in sets.values() {
+        let mut intact_specs = 0usize;
+        let mut bad_specs = 0usize;
+        let mut spec_mismatches: Vec<String> = Vec::new();
+        for (set_id, set) in &sets {
             if !par2_set_has_complete_metadata(set) {
+                tracing::info!(
+                    component = "checkpoint",
+                    nzo_id = %job.nzo_id,
+                    decision = "redownload",
+                    source = "legacy_par2",
+                    reason = "incomplete_par2_set_metadata",
+                    set_id = %fmt_hex16(set_id),
+                    recovery_files = set.recovery_file_ids.len(),
+                    described_files = set.files.len(),
+                    checksum_files = set.checksums.len(),
+                    "Falling back to download: PAR2 set metadata is incomplete"
+                );
                 return false;
             }
             for fid in &set.recovery_file_ids {
                 let Some(desc) = set.files.get(fid) else {
-                    return false;
+                    bad_specs += 1;
+                    if spec_mismatches.len() < MAX_LOGGED_MISMATCHES {
+                        spec_mismatches.push(format!(
+                            "set={}: missing_file_desc({})",
+                            fmt_hex16(set_id),
+                            fmt_hex16(fid)
+                        ));
+                    }
+                    continue;
                 };
                 total_specs += 1;
                 let Ok(target) =
                     nzbrush_core::par2::safe_par2_target_path(work_dir, &desc.filename)
                 else {
-                    return false;
+                    bad_specs += 1;
+                    if spec_mismatches.len() < MAX_LOGGED_MISMATCHES {
+                        spec_mismatches.push(format!("{}: unsafe_par2_path", desc.filename));
+                    }
+                    continue;
                 };
-                let Ok((len, digest)) = nzbrush_core::par2::compute_file_prefix_16k_md5(&target)
-                else {
-                    return false;
+                let (len, digest) = match nzbrush_core::par2::compute_file_prefix_16k_md5(&target) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        bad_specs += 1;
+                        if spec_mismatches.len() < MAX_LOGGED_MISMATCHES {
+                            spec_mismatches.push(format!("{}: unreadable({})", desc.filename, e));
+                        }
+                        continue;
+                    }
                 };
-                if len != desc.length || digest != desc.hash_16k {
-                    return false;
+                if len != desc.length {
+                    bad_specs += 1;
+                    if spec_mismatches.len() < MAX_LOGGED_MISMATCHES {
+                        spec_mismatches.push(format!(
+                            "{}: len_mismatch(expected={},actual={})",
+                            desc.filename, desc.length, len
+                        ));
+                    }
+                    continue;
+                }
+                if digest != desc.hash_16k {
+                    bad_specs += 1;
+                    if spec_mismatches.len() < MAX_LOGGED_MISMATCHES {
+                        spec_mismatches.push(format!(
+                            "{}: hash_16k_mismatch(len={},expected={},actual={})",
+                            desc.filename,
+                            len,
+                            fmt_hex16(&desc.hash_16k),
+                            fmt_hex16(&digest)
+                        ));
+                    }
+                    continue;
                 }
                 let Some(canonical_rel) = path_rel_forward_slash(work_dir, &target) else {
-                    return false;
+                    bad_specs += 1;
+                    if spec_mismatches.len() < MAX_LOGGED_MISMATCHES {
+                        spec_mismatches.push(format!("{}: non_relative_path", desc.filename));
+                    }
+                    continue;
                 };
+                intact_specs += 1;
                 let dev_ino = std::fs::metadata(&target)
                     .ok()
                     .and_then(|m| file_dev_ino(&m));
@@ -411,7 +690,32 @@ fn verify_legacy_par2_postproc_resumable(
                 }
             }
         }
+        if bad_specs > 0 {
+            tracing::info!(
+                component = "checkpoint",
+                nzo_id = %job.nzo_id,
+                decision = "redownload",
+                source = "legacy_par2",
+                reason = "par2_target_mismatch",
+                par2_sets = sets.len(),
+                intact_files = intact_specs,
+                bad_files = bad_specs,
+                total_specs,
+                mismatches = ?spec_mismatches,
+                "Falling back to download: PAR2-listed files missing or mismatched on disk"
+            );
+            return false;
+        }
         if total_specs == 0 {
+            tracing::info!(
+                component = "checkpoint",
+                nzo_id = %job.nzo_id,
+                decision = "redownload",
+                source = "legacy_par2",
+                reason = "zero_par2_file_specs",
+                par2_sets = sets.len(),
+                "Falling back to download: PAR2 sets declared zero files"
+            );
             return false;
         }
 
@@ -440,35 +744,57 @@ fn verify_legacy_par2_postproc_resumable(
 
         // Pass 1: account for every data file still present at its DB path and claim any matching
         // verified PAR2 disk file 1-to-1 so it cannot also cover a different missing DB file.
-        let mut unaccounted: Vec<&JobFileRecord> = Vec::new();
+        let mut unaccounted: Vec<(&JobFileRecord, String)> = Vec::new();
         for jf in &data_job_files {
             let p = work_dir.join(&jf.filename);
-            if let Ok(meta) = std::fs::metadata(&p) {
-                let len_ok = meta.is_file()
-                    && jf
+            match std::fs::metadata(&p) {
+                Ok(meta) if meta.is_file() => {
+                    let len_ok = jf
                         .actual_total_size
                         .map(|sz| meta.len() == sz)
                         .unwrap_or(meta.len() > 0);
-                if len_ok {
-                    let p_dev_ino = file_dev_ino(&meta);
-                    for entry in &mut verified_par2_files {
-                        if entry.matches_path(&p, p_dev_ino) {
-                            entry.claimed = true;
+                    if len_ok {
+                        let p_dev_ino = file_dev_ino(&meta);
+                        for entry in &mut verified_par2_files {
+                            if entry.matches_path(&p, p_dev_ino) {
+                                entry.claimed = true;
+                            }
                         }
+                        continue;
                     }
-                    continue;
+                    let exp_sz = jf.actual_total_size.unwrap_or(0);
+                    unaccounted.push((
+                        jf,
+                        format!("len_mismatch(expected={exp_sz},actual={})", meta.len()),
+                    ));
+                }
+                Ok(_) => {
+                    unaccounted.push((jf, "not_regular_file".into()));
+                }
+                Err(_) => {
+                    unaccounted.push((jf, "missing_at_db_path".into()));
                 }
             }
-            unaccounted.push(jf);
         }
+        let intact_db_files = data_job_files.len().saturating_sub(unaccounted.len());
 
         // Pass 2: every missing DB data file must match a distinct unclaimed verified PAR2 disk
         // file by exact `(len, full_crc32)` — never guess by counts or lengths alone.
-        for jf in unaccounted {
+        let mut matched_renamed = 0usize;
+        let mut unmatched_count = 0usize;
+        let mut unmatched_details: Vec<String> = Vec::new();
+        for (jf, disk_note) in unaccounted {
             let Some((expected_len, expected_crc32)) =
                 expected_job_file_len_and_crc32(store, &job.nzo_id, jf)
             else {
-                return false;
+                unmatched_count += 1;
+                if unmatched_details.len() < MAX_LOGGED_MISMATCHES {
+                    unmatched_details.push(format!(
+                        "{}: {disk_note},no_expected_crc32_in_db",
+                        jf.filename
+                    ));
+                }
+                continue;
             };
             let mut matched = false;
             for entry in &mut verified_par2_files {
@@ -478,31 +804,124 @@ fn verify_legacy_par2_postproc_resumable(
                 if entry.lazy_crc32() == Some(expected_crc32) {
                     entry.claimed = true;
                     matched = true;
+                    matched_renamed += 1;
                     break;
                 }
             }
             if !matched {
-                return false;
+                unmatched_count += 1;
+                if unmatched_details.len() < MAX_LOGGED_MISMATCHES {
+                    unmatched_details.push(format!(
+                        "{}: {disk_note},unmatched_crc32(expected_len={expected_len},expected_crc={expected_crc32:#010x})",
+                        jf.filename
+                    ));
+                }
             }
         }
+        if unmatched_count > 0 {
+            tracing::info!(
+                component = "checkpoint",
+                nzo_id = %job.nzo_id,
+                decision = "redownload",
+                source = "legacy_par2",
+                reason = "unaccounted_data_files",
+                intact_db_files,
+                matched_renamed,
+                unmatched_files = unmatched_count,
+                mismatches = ?unmatched_details,
+                "Falling back to download: missing/changed DB data files did not match verified PAR2 disk files"
+            );
+            return false;
+        }
+        tracing::info!(
+            component = "checkpoint",
+            nzo_id = %job.nzo_id,
+            decision = "resume_in_postproc",
+            source = "legacy_par2",
+            par2_sets = sets.len(),
+            verified_par2_files = verified_par2_files.len(),
+            intact_db_files,
+            matched_renamed,
+            "Verified legacy PAR2 files on disk; resuming directly into post-processing"
+        );
         return true;
     }
 
     if !has_postproc_stage {
+        tracing::debug!(
+            component = "checkpoint",
+            nzo_id = %job.nzo_id,
+            decision = "redownload",
+            source = "legacy_no_par2",
+            reason = "no_prior_postproc_stage",
+            non_recovery_files = non_recovery_files.len(),
+            "Skipping direct postproc resume: no PAR2 and no prior postproc stage"
+        );
         return false;
     }
-    non_recovery_files.iter().all(|jf| {
+    let mut intact_count = 0usize;
+    let mut bad_count = 0usize;
+    let mut bad_details = Vec::new();
+    for jf in &non_recovery_files {
         let p = work_dir.join(&jf.filename);
-        std::fs::metadata(&p)
-            .map(|m| {
-                m.is_file()
-                    && jf
-                        .actual_total_size
-                        .map(|sz| m.len() == sz)
-                        .unwrap_or(m.len() > 0)
-            })
-            .unwrap_or(false)
-    })
+        match std::fs::metadata(&p) {
+            Ok(m) if m.is_file() => {
+                let len_ok = jf
+                    .actual_total_size
+                    .map(|sz| m.len() == sz)
+                    .unwrap_or(m.len() > 0);
+                if len_ok {
+                    intact_count += 1;
+                } else {
+                    bad_count += 1;
+                    if bad_details.len() < MAX_LOGGED_MISMATCHES {
+                        bad_details.push(format!(
+                            "{}: len_mismatch(expected={},actual={})",
+                            jf.filename,
+                            jf.actual_total_size.unwrap_or(0),
+                            m.len()
+                        ));
+                    }
+                }
+            }
+            Ok(_) => {
+                bad_count += 1;
+                if bad_details.len() < MAX_LOGGED_MISMATCHES {
+                    bad_details.push(format!("{}: not_regular_file", jf.filename));
+                }
+            }
+            Err(_) => {
+                bad_count += 1;
+                if bad_details.len() < MAX_LOGGED_MISMATCHES {
+                    bad_details.push(format!("{}: missing", jf.filename));
+                }
+            }
+        }
+    }
+    if bad_count == 0 {
+        tracing::info!(
+            component = "checkpoint",
+            nzo_id = %job.nzo_id,
+            decision = "resume_in_postproc",
+            source = "legacy_no_par2",
+            intact_files = intact_count,
+            "Verified non-PAR2 postproc files on disk; resuming directly into post-processing"
+        );
+        true
+    } else {
+        tracing::info!(
+            component = "checkpoint",
+            nzo_id = %job.nzo_id,
+            decision = "redownload",
+            source = "legacy_no_par2",
+            reason = "file_missing_or_len_mismatch",
+            intact_files = intact_count,
+            bad_files = bad_count,
+            mismatches = ?bad_details,
+            "Falling back to download: non-PAR2 files missing or size-mismatched on disk"
+        );
+        false
+    }
 }
 
 /// Blocking pre-download reconciliation for legacy jobs paused after PAR2 renamed obfuscated files
@@ -609,6 +1028,20 @@ pub(super) fn reconcile_legacy_par2_renamed_files(
             }
         }
     }
+    if !renames.is_empty() {
+        let sample: Vec<String> = renames
+            .iter()
+            .take(MAX_LOGGED_MISMATCHES)
+            .map(|(_, old, new)| format!("{old}->{new}"))
+            .collect();
+        tracing::info!(
+            component = "checkpoint",
+            nzo_id = %nzo_id,
+            reconciled_count = renames.len(),
+            renames = ?sample,
+            "Reconciled legacy PAR2-renamed files on disk"
+        );
+    }
     renames
 }
 
@@ -630,16 +1063,27 @@ pub(super) async fn register_existing_par2_in_dir_async(
         if par2_paths.is_empty() {
             return None;
         }
+        let par2_files = par2_paths.len();
         par2_paths.sort();
-        load_par2_metadata_files(&par2_paths).ok()
+        load_par2_metadata_files(&par2_paths)
+            .ok()
+            .map(|sets| (par2_files, sets))
     })
     .await
     .ok()
     .flatten();
 
-    if let Some(sets) = loaded {
+    if let Some((par2_files, sets)) = loaded {
         for set in sets.values() {
             streaming_par2.register_set(set);
+        }
+        if !sets.is_empty() {
+            tracing::debug!(
+                component = "checkpoint",
+                par2_files,
+                par2_sets = sets.len(),
+                "Registered existing on-disk PAR2 metadata sets"
+            );
         }
     }
 }
@@ -1003,6 +1447,13 @@ fn capture_disk_file_signature(path: &Path) -> Option<DiskFileSignature> {
 
 pub(super) fn disk_signature_matches(path: &Path, rec: &CleanRestartFileRecord) -> bool {
     let Some(sig) = capture_disk_file_signature(path) else {
+        tracing::debug!(
+            component = "checkpoint",
+            file = %rec.filename,
+            expected_len = rec.file_len,
+            reason = "missing_on_disk",
+            "Clean-restart checkpoint file signature mismatch"
+        );
         return false;
     };
     let ctime_ok = match (rec.ctime_sec, rec.ctime_nsec) {
@@ -1010,33 +1461,79 @@ pub(super) fn disk_signature_matches(path: &Path, rec: &CleanRestartFileRecord) 
         (Some(cs), None) => sig.ctime_sec == Some(cs),
         (None, _) => true,
     };
-    sig.file_len == rec.file_len
-        && sig.mtime_sec == rec.mtime_sec
-        && sig.mtime_nsec == rec.mtime_nsec
-        && ctime_ok
-        && sig.dev == rec.dev
-        && sig.ino == rec.ino
+    let len_ok = sig.file_len == rec.file_len;
+    let mtime_ok = sig.mtime_sec == rec.mtime_sec && sig.mtime_nsec == rec.mtime_nsec;
+    let dev_ino_ok = sig.dev == rec.dev && sig.ino == rec.ino;
+    if len_ok && mtime_ok && ctime_ok && dev_ino_ok {
+        return true;
+    }
+    let reason = if !len_ok {
+        "len_mismatch"
+    } else if !dev_ino_ok {
+        "dev_ino_mismatch"
+    } else if !mtime_ok {
+        "mtime_mismatch"
+    } else {
+        "ctime_mismatch"
+    };
+    tracing::debug!(
+        component = "checkpoint",
+        file = %rec.filename,
+        expected_len = rec.file_len,
+        actual_len = sig.file_len,
+        reason,
+        "Clean-restart checkpoint file signature mismatch"
+    );
+    false
 }
 
 pub(super) fn cached_resume_matches_disk(path: &Path, cached: &CleanFileResumeState) -> bool {
-    std::fs::metadata(path)
-        .map(|meta| {
-            let base_ok = meta.len() == cached.file_len && meta.modified().ok() == cached.modified;
-            #[cfg(unix)]
-            let unix_ok = {
-                use std::os::unix::fs::MetadataExt;
-                let ino_ok = cached.dev_ino == Some((meta.dev(), meta.ino()));
-                let ctime_ok = u32::try_from(meta.ctime_nsec())
-                    .ok()
-                    .map(|ns| cached.ctime == Some((meta.ctime(), ns)))
-                    .unwrap_or(false);
-                ino_ok && ctime_ok
-            };
-            #[cfg(not(unix))]
-            let unix_ok = true;
-            base_ok && unix_ok
-        })
-        .unwrap_or(false)
+    let Ok(meta) = std::fs::metadata(path) else {
+        tracing::debug!(
+            component = "checkpoint",
+            file = %cached.filename,
+            expected_len = cached.file_len,
+            reason = "missing_on_disk",
+            "In-memory clean-resume file signature mismatch"
+        );
+        return false;
+    };
+    let len_ok = meta.len() == cached.file_len;
+    let mtime_ok = meta.modified().ok() == cached.modified;
+    #[cfg(unix)]
+    let (ino_ok, ctime_ok) = {
+        use std::os::unix::fs::MetadataExt;
+        let ino_ok = cached.dev_ino == Some((meta.dev(), meta.ino()));
+        let ctime_ok = u32::try_from(meta.ctime_nsec())
+            .ok()
+            .map(|ns| cached.ctime == Some((meta.ctime(), ns)))
+            .unwrap_or(false);
+        (ino_ok, ctime_ok)
+    };
+    #[cfg(not(unix))]
+    let (ino_ok, ctime_ok) = (true, true);
+
+    if len_ok && mtime_ok && ino_ok && ctime_ok {
+        return true;
+    }
+    let reason = if !len_ok {
+        "len_mismatch"
+    } else if !ino_ok {
+        "dev_ino_mismatch"
+    } else if !mtime_ok {
+        "mtime_mismatch"
+    } else {
+        "ctime_mismatch"
+    };
+    tracing::debug!(
+        component = "checkpoint",
+        file = %cached.filename,
+        expected_len = cached.file_len,
+        actual_len = meta.len(),
+        reason,
+        "In-memory clean-resume file signature mismatch"
+    );
+    false
 }
 
 impl NzbEngine {
@@ -1062,12 +1559,44 @@ impl NzbEngine {
     /// at `JobStatus::Verifying` without re-downloading articles.
     pub(super) fn can_resume_in_postproc(&self, job: &JobRecord) -> Result<bool> {
         if job.published || !job.work_dir.is_dir() {
+            tracing::debug!(
+                component = "checkpoint",
+                nzo_id = %job.nzo_id,
+                decision = "redownload",
+                published = job.published,
+                work_dir_exists = job.work_dir.is_dir(),
+                "Skipping postproc resume check"
+            );
             return Ok(false);
         }
         if let Some(cp) = self.store.get_postproc_checkpoint(&job.nzo_id)? {
-            if verify_postproc_checkpoint(&job.work_dir, &cp) {
+            let rep = verify_postproc_checkpoint_detailed(&job.work_dir, &cp);
+            if rep.valid {
+                tracing::info!(
+                    component = "checkpoint",
+                    nzo_id = %job.nzo_id,
+                    decision = "resume_in_postproc",
+                    source = "postproc_checkpoint",
+                    stage = %rep.stage,
+                    intact_files = rep.intact_count,
+                    files_total = rep.files_total,
+                    "Post-processing checkpoint verified; resuming directly into post-processing"
+                );
                 return Ok(true);
             }
+            tracing::info!(
+                component = "checkpoint",
+                nzo_id = %job.nzo_id,
+                decision = "redownload",
+                source = "postproc_checkpoint",
+                stage = %rep.stage,
+                reason = rep.reason,
+                intact_files = rep.intact_count,
+                failed_files = rep.failed_count,
+                files_total = rep.files_total,
+                mismatches = ?rep.mismatches,
+                "Post-processing checkpoint invalid; clearing stale checkpoint and falling back to download"
+            );
             // Local files drifted or were deleted since checkpointing; drop the stale
             // checkpoint so the normal download/repair flow can recover missing files.
             let _ = self.store.clear_postproc_checkpoint(&job.nzo_id);
@@ -1086,16 +1615,59 @@ impl NzbEngine {
     /// Tokio worker thread (used by `download_job_files`, `resume_job_async`, and `retry_job_async`).
     pub(super) async fn can_resume_in_postproc_async(&self, job: &JobRecord) -> Result<bool> {
         if job.published || !job.work_dir.is_dir() {
+            tracing::debug!(
+                component = "checkpoint",
+                nzo_id = %job.nzo_id,
+                decision = "redownload",
+                published = job.published,
+                work_dir_exists = job.work_dir.is_dir(),
+                "Skipping postproc resume check"
+            );
             return Ok(false);
         }
         if let Some(cp) = self.store.get_postproc_checkpoint(&job.nzo_id)? {
             let work_dir = job.work_dir.clone();
-            let valid =
-                tokio::task::spawn_blocking(move || verify_postproc_checkpoint(&work_dir, &cp))
-                    .await
-                    .unwrap_or(false);
-            if valid {
-                return Ok(true);
+            let rep = tokio::task::spawn_blocking(move || {
+                verify_postproc_checkpoint_detailed(&work_dir, &cp)
+            })
+            .await
+            .ok();
+            if let Some(rep) = rep {
+                if rep.valid {
+                    tracing::info!(
+                        component = "checkpoint",
+                        nzo_id = %job.nzo_id,
+                        decision = "resume_in_postproc",
+                        source = "postproc_checkpoint",
+                        stage = %rep.stage,
+                        intact_files = rep.intact_count,
+                        files_total = rep.files_total,
+                        "Post-processing checkpoint verified; resuming directly into post-processing"
+                    );
+                    return Ok(true);
+                }
+                tracing::info!(
+                    component = "checkpoint",
+                    nzo_id = %job.nzo_id,
+                    decision = "redownload",
+                    source = "postproc_checkpoint",
+                    stage = %rep.stage,
+                    reason = rep.reason,
+                    intact_files = rep.intact_count,
+                    failed_files = rep.failed_count,
+                    files_total = rep.files_total,
+                    mismatches = ?rep.mismatches,
+                    "Post-processing checkpoint invalid; clearing stale checkpoint and falling back to download"
+                );
+            } else {
+                tracing::warn!(
+                    component = "checkpoint",
+                    nzo_id = %job.nzo_id,
+                    decision = "redownload",
+                    source = "postproc_checkpoint",
+                    reason = "verify_task_failed",
+                    "Post-processing checkpoint verification task failed; falling back to download"
+                );
             }
             let _ = self.store.clear_postproc_checkpoint(&job.nzo_id);
             return Ok(false);
@@ -1178,12 +1750,21 @@ impl NzbEngine {
 
         // 1. Flush and close every active partial file, capturing exact post-flush disk signatures.
         let keys: Vec<usize> = active_files.keys().copied().collect();
+        let mut flush_failures = 0usize;
         for file_idx in keys {
             if let Some(mut af) = active_files.remove(&file_idx) {
                 leftover_clean_files.remove(&file_idx);
                 let flush_ok = af.assembler.flush_all().is_ok() && af.assembler.cached_bytes() == 0;
                 af.assembler.close_open_file();
                 if !flush_ok {
+                    flush_failures += 1;
+                    tracing::warn!(
+                        component = "checkpoint",
+                        nzo_id = %nzo_id,
+                        file = %af.file.filename,
+                        file_index = file_idx,
+                        "Failed flushing active file while saving clean-restart checkpoint"
+                    );
                     streaming_par2.clear_file_state(&af.file.filename);
                     continue;
                 }
@@ -1194,6 +1775,14 @@ impl NzbEngine {
                     continue;
                 };
                 let Some(sig) = capture_disk_file_signature(&af.fpath) else {
+                    flush_failures += 1;
+                    tracing::warn!(
+                        component = "checkpoint",
+                        nzo_id = %nzo_id,
+                        file = %af.file.filename,
+                        file_index = file_idx,
+                        "Failed capturing disk signature while saving clean-restart checkpoint"
+                    );
                     streaming_par2.clear_file_state(&af.file.filename);
                     continue;
                 };
@@ -1227,6 +1816,16 @@ impl NzbEngine {
             let flush_ok = df.assembler.flush_all().is_ok() && df.assembler.cached_bytes() == 0;
             df.assembler.close_open_file();
             if !flush_ok || df.verified_segment_count == 0 {
+                if !flush_ok {
+                    flush_failures += 1;
+                    tracing::warn!(
+                        component = "checkpoint",
+                        nzo_id = %nzo_id,
+                        file = %df.file.filename,
+                        file_index = file_idx,
+                        "Failed flushing deferred file while saving clean-restart checkpoint"
+                    );
+                }
                 streaming_par2.clear_file_state(&df.file.filename);
                 continue;
             }
@@ -1234,6 +1833,14 @@ impl NzbEngine {
                 continue;
             };
             let Some(sig) = capture_disk_file_signature(&df.fpath) else {
+                flush_failures += 1;
+                tracing::warn!(
+                    component = "checkpoint",
+                    nzo_id = %nzo_id,
+                    file = %df.file.filename,
+                    file_index = file_idx,
+                    "Failed capturing disk signature for deferred file in clean-restart checkpoint"
+                );
                 streaming_par2.clear_file_state(&df.file.filename);
                 continue;
             };
@@ -1315,9 +1922,35 @@ impl NzbEngine {
         };
 
         if !records.is_empty() || snap_json.is_some() {
-            let _ = self
+            let partial_files = records.iter().filter(|r| !r.completed).count();
+            let completed_files = records.len().saturating_sub(partial_files);
+            match self
                 .store
-                .save_clean_restart_state(nzo_id, &records, snap_json.as_deref());
+                .save_clean_restart_state(nzo_id, &records, snap_json.as_deref())
+            {
+                Ok(()) => {
+                    tracing::debug!(
+                        component = "checkpoint",
+                        nzo_id = %nzo_id,
+                        file_records = records.len(),
+                        partial_files,
+                        completed_files,
+                        flush_failures,
+                        has_par2_snapshot = snap_json.is_some(),
+                        "Saved clean-restart checkpoint"
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        component = "checkpoint",
+                        nzo_id = %nzo_id,
+                        file_records = records.len(),
+                        has_par2_snapshot = snap_json.is_some(),
+                        error = %e,
+                        "Failed saving clean-restart checkpoint"
+                    );
+                }
+            }
         }
     }
 
@@ -1331,6 +1964,13 @@ impl NzbEngine {
     ) {
         const MAX_CACHED_ASSEMBLERS: usize = 16;
         if af.assembler.flush_all().is_err() || af.assembler.cached_bytes() != 0 {
+            tracing::warn!(
+                component = "checkpoint",
+                nzo_id = %nzo_id,
+                file = %af.file.filename,
+                file_index = file_idx,
+                "Failed flushing active file for in-memory clean-resume cache"
+            );
             return;
         }
         if af.verified_segment_count == 0 {
@@ -1388,6 +2028,13 @@ impl NzbEngine {
         cache_limit_bytes: usize,
     ) {
         if df.assembler.flush_all().is_err() || df.assembler.cached_bytes() != 0 {
+            tracing::warn!(
+                component = "checkpoint",
+                nzo_id = %nzo_id,
+                file = %df.file.filename,
+                file_index = df.file.file_index,
+                "Failed flushing deferred file for in-memory clean-resume cache"
+            );
             return;
         }
         df.assembler.close_open_file();
@@ -1441,6 +2088,8 @@ impl NzbEngine {
         cache_limit_bytes: usize,
     ) {
         let keys: Vec<usize> = active_files.keys().copied().collect();
+        let active_count = keys.len();
+        let deferred_count = deferred_tentative.len();
         for file_idx in keys {
             if let Some(af) = active_files.remove(&file_idx) {
                 self.save_clean_resume_state_for_file(
@@ -1458,6 +2107,13 @@ impl NzbEngine {
         self.clean_par2_cache
             .lock()
             .insert(nzo_id.to_string(), streaming_par2);
+        tracing::debug!(
+            component = "checkpoint",
+            nzo_id = %nzo_id,
+            active_files = active_count,
+            deferred_files = deferred_count,
+            "Saved in-memory clean-resume state for paused job"
+        );
     }
 
     /// Persist in-memory clean-resume caches and pending/in-flight pre-publish post-processing
@@ -1521,10 +2177,23 @@ impl NzbEngine {
                 let fpath = job.work_dir.join(&st.filename);
                 // Verify file was not modified on disk while paused before trusting cached state.
                 if !cached_resume_matches_disk(&fpath, &st) {
+                    tracing::warn!(
+                        component = "checkpoint",
+                        nzo_id = %nzo_id,
+                        file = %st.filename,
+                        expected_len = st.file_len,
+                        "Discarding in-memory clean-resume entry: file changed on disk while paused"
+                    );
                     cleared_files.insert(st.filename);
                     continue;
                 }
                 let Some(sig) = capture_disk_file_signature(&fpath) else {
+                    tracing::warn!(
+                        component = "checkpoint",
+                        nzo_id = %nzo_id,
+                        file = %st.filename,
+                        "Discarding in-memory clean-resume entry: failed reading file metadata"
+                    );
                     cleared_files.insert(st.filename);
                     continue;
                 };
@@ -1601,9 +2270,31 @@ impl NzbEngine {
                 None
             };
             if !records.is_empty() || snap_json.is_some() {
-                let _ =
-                    self.store
-                        .save_clean_restart_state(&nzo_id, &records, snap_json.as_deref());
+                match self
+                    .store
+                    .save_clean_restart_state(&nzo_id, &records, snap_json.as_deref())
+                {
+                    Ok(()) => {
+                        tracing::debug!(
+                            component = "checkpoint",
+                            nzo_id = %nzo_id,
+                            file_records = records.len(),
+                            cleared_files = cleared_files.len(),
+                            has_par2_snapshot = snap_json.is_some(),
+                            "Persisted in-memory clean-resume caches for shutdown"
+                        );
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            component = "checkpoint",
+                            nzo_id = %nzo_id,
+                            file_records = records.len(),
+                            has_par2_snapshot = snap_json.is_some(),
+                            error = %e,
+                            "Failed persisting in-memory clean-resume caches for shutdown"
+                        );
+                    }
+                }
             }
         }
     }

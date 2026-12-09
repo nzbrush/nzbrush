@@ -19,15 +19,16 @@ use fs_ops::{
 use crate::fault::FaultInjector;
 use crate::scripts::{run_post_proc_script, PostProcScriptContext};
 use nzbrush_core::archive::{
-    detect_archive_format, resolve_password_candidates, ArchiveFormat, ExtractOptions,
-    ExtractOutcome, ExtractReport,
+    detect_archive_format, parse_7z_volume_path, parse_rar_volume_name,
+    resolve_password_candidates, ArchiveFormat, ExtractOptions, ExtractOutcome, ExtractReport,
+    PasswordCandidate,
 };
 use nzbrush_core::config::{Config, EncryptedArchivePolicy, PostProcessLevel, UnwantedExtAction};
 use nzbrush_core::error::{NzbError, Result};
 use nzbrush_core::nzb::extract_braced_password;
 use nzbrush_core::par2::{
-    apply_quick_check_ext_ignore, compute_file_prefix_16k_md5, load_par2_files,
-    par2_report_owned_paths, refresh_recovery_slices, repair_par2_set_cancellable,
+    apply_quick_check_ext_ignore, compute_file_prefix_16k_md5, is_quick_check_ignored_file,
+    load_par2_files, par2_report_owned_paths, refresh_recovery_slices, repair_par2_set_cancellable,
     safe_par2_target_path, verify_par2_set_phase1_with_threads_cancellable,
     verify_par2_set_phase2_cancellable, verify_par2_set_with_exclusions_and_threads_cancellable,
     verify_par2_set_with_threads_cancellable, Par2RepairReport, Par2Set, Par2VerifyReport,
@@ -47,6 +48,404 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
+use tracing::Instrument;
+
+pub(super) fn format_capped_list<S: AsRef<str>>(items: &[S], limit: usize) -> String {
+    if items.is_empty() {
+        return "[]".to_string();
+    }
+    let mut parts: Vec<String> = items
+        .iter()
+        .take(limit)
+        .map(|s| s.as_ref().to_string())
+        .collect();
+    if items.len() > limit {
+        parts.push(format!("(+{} more)", items.len() - limit));
+    }
+    format!("[{}]", parts.join(", "))
+}
+
+pub(super) fn map_par2_index_files(par2_paths: &[PathBuf]) -> HashMap<[u8; 16], String> {
+    use std::io::Read;
+    let mut map: HashMap<[u8; 16], String> = HashMap::new();
+    for p in par2_paths {
+        let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Ok(mut f) = std::fs::File::open(p) else {
+            continue;
+        };
+        let mut hdr = [0u8; 48];
+        if f.read_exact(&mut hdr).is_ok() && &hdr[0..8] == b"PAR2\0PKT" {
+            let mut sid = [0u8; 16];
+            sid.copy_from_slice(&hdr[32..48]);
+            let is_vol = fname.to_ascii_lowercase().contains(".vol");
+            match map.get(&sid) {
+                None => {
+                    map.insert(sid, fname.to_string());
+                }
+                Some(prev) => {
+                    let prev_is_vol = prev.to_ascii_lowercase().contains(".vol");
+                    if (prev_is_vol && !is_vol)
+                        || (prev_is_vol == is_vol && fname.len() < prev.len())
+                    {
+                        map.insert(sid, fname.to_string());
+                    }
+                }
+            }
+        }
+    }
+    map
+}
+
+pub(super) struct Par2SetVerifySummary {
+    pub protected_files: usize,
+    pub intact_files: usize,
+    pub renamed_files: usize,
+    pub damaged_files: usize,
+    pub missing_files: usize,
+    pub quick_check_ignored_files: usize,
+    pub streaming_hit_files: usize,
+    pub abnormal_details: Vec<String>,
+    pub has_unignored_damage_or_missing: bool,
+}
+
+pub(super) fn summarize_par2_verify(
+    set: &Par2Set,
+    vrep: &Par2VerifyReport,
+    base_dir: &Path,
+    ignore_exts: &[String],
+) -> Par2SetVerifySummary {
+    let expected_len_by_name: HashMap<&str, u64> = set
+        .files
+        .values()
+        .map(|d| (d.filename.as_str(), d.length))
+        .collect();
+    let mut summary = Par2SetVerifySummary {
+        protected_files: vrep.files.len(),
+        intact_files: 0,
+        renamed_files: 0,
+        damaged_files: 0,
+        missing_files: 0,
+        quick_check_ignored_files: 0,
+        streaming_hit_files: 0,
+        abnormal_details: Vec::new(),
+        has_unignored_damage_or_missing: false,
+    };
+    for f in &vrep.files {
+        if f.ignored {
+            summary.quick_check_ignored_files += 1;
+        }
+        if f.verified_without_reread {
+            summary.streaming_hit_files += 1;
+        }
+        let expected_bytes = expected_len_by_name
+            .get(f.filename.as_str())
+            .copied()
+            .unwrap_or(0);
+        let canonical_path = safe_par2_target_path(base_dir, &f.filename).ok();
+        let actual_path = f
+            .matched_source_path
+            .as_deref()
+            .or(canonical_path.as_deref());
+        let actual_bytes = actual_path
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let is_missing = !f.present && f.matched_source_path.is_none();
+        let dmg_slices = if is_missing {
+            f.total_slices
+        } else {
+            f.damaged_slices
+                .len()
+                .max(f.total_slices.saturating_sub(f.valid_slices))
+        };
+        let is_damaged = !is_missing && (dmg_slices > 0 || f.unsafe_path);
+        let is_renamed = !is_missing
+            && !is_damaged
+            && (f.needs_reconstruction
+                || f.matched_source_path
+                    .as_ref()
+                    .is_some_and(|src| canonical_path.as_ref().is_some_and(|c| src != c)));
+        let ext_ignored = f.ignored || is_quick_check_ignored_file(&f.filename, ignore_exts);
+
+        if is_missing {
+            summary.missing_files += 1;
+            if !f.ignored {
+                summary.has_unignored_damage_or_missing = true;
+            }
+            summary.abnormal_details.push(format!(
+                "{}(status=missing,actual_bytes=0,expected_bytes={},damaged_slices={}/{},ext_ignored={})",
+                f.filename, expected_bytes, dmg_slices, f.total_slices, ext_ignored
+            ));
+        } else if is_damaged {
+            summary.damaged_files += 1;
+            if !f.ignored {
+                summary.has_unignored_damage_or_missing = true;
+            }
+            summary.abnormal_details.push(format!(
+                "{}(status=damaged,actual_bytes={},expected_bytes={},damaged_slices={}/{},ext_ignored={})",
+                f.filename, actual_bytes, expected_bytes, dmg_slices, f.total_slices, ext_ignored
+            ));
+        } else if is_renamed {
+            summary.renamed_files += 1;
+            let from_name = f
+                .matched_source_path
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "?".to_string());
+            summary.abnormal_details.push(format!(
+                "{}(status=renamed,from={},actual_bytes={},expected_bytes={},damaged_slices=0/{},ext_ignored={})",
+                f.filename, from_name, actual_bytes, expected_bytes, f.total_slices, ext_ignored
+            ));
+        } else {
+            summary.intact_files += 1;
+        }
+    }
+    summary
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn log_par2_set_verification(
+    nzo_id: &str,
+    scope: &str,
+    index_file: &str,
+    set: &Par2Set,
+    vrep: &Par2VerifyReport,
+    base_dir: &Path,
+    ignore_exts: &[String],
+    elapsed_ms: u64,
+) {
+    let summary = summarize_par2_verify(set, vrep, base_dir, ignore_exts);
+    let set_short = &vrep.set_id[..vrep.set_id.len().min(8)];
+    tracing::info!(
+        component = "par2",
+        nzo_id = %nzo_id,
+        scope,
+        set_id = %set_short,
+        index_file = %index_file,
+        protected_files = summary.protected_files,
+        intact_files = summary.intact_files,
+        renamed_files = summary.renamed_files,
+        damaged_files = summary.damaged_files,
+        missing_files = summary.missing_files,
+        needed_slices = vrep.missing_or_damaged_slices,
+        available_slices = vrep.available_recovery_slices,
+        quick_check_ignored_files = summary.quick_check_ignored_files,
+        streaming_hit_files = summary.streaming_hit_files,
+        disk_reread_bytes = vrep.disk_reread_bytes,
+        needs_repair = vrep.needs_repair,
+        repairable = vrep.repairable,
+        elapsed_ms,
+        "PAR2 set verified"
+    );
+    if !summary.abnormal_details.is_empty() {
+        let files_fmt = format_capped_list(&summary.abnormal_details, 15);
+        if summary.has_unignored_damage_or_missing {
+            tracing::warn!(
+                component = "par2",
+                nzo_id = %nzo_id,
+                scope,
+                set_id = %set_short,
+                index_file = %index_file,
+                files = %files_fmt,
+                "PAR2 set has missing or damaged files"
+            );
+        } else {
+            tracing::info!(
+                component = "par2",
+                nzo_id = %nzo_id,
+                scope,
+                set_id = %set_short,
+                index_file = %index_file,
+                files = %files_fmt,
+                "PAR2 set has renamed or ignored companion files"
+            );
+        }
+    }
+}
+
+pub(super) fn log_quick_check_ext_ignore_not_applied(
+    nzo_id: &str,
+    scope: &str,
+    vrep: &Par2VerifyReport,
+    ignore_exts: &[String],
+) {
+    if !vrep.needs_repair || ignore_exts.is_empty() {
+        return;
+    }
+    let mut ignored_cands = Vec::new();
+    let mut blocking_files = Vec::new();
+    for f in &vrep.files {
+        let missing_or_damaged =
+            !f.damaged_slices.is_empty() || (!f.present && f.matched_source_path.is_none());
+        if !missing_or_damaged {
+            continue;
+        }
+        if is_quick_check_ignored_file(&f.filename, ignore_exts) {
+            ignored_cands.push(f.filename.clone());
+        } else {
+            blocking_files.push(f.filename.clone());
+        }
+    }
+    if !ignored_cands.is_empty() {
+        let set_short = &vrep.set_id[..vrep.set_id.len().min(8)];
+        tracing::debug!(
+            component = "par2",
+            nzo_id = %nzo_id,
+            scope,
+            set_id = %set_short,
+            ignored_candidates = %format_capped_list(&ignored_cands, 15),
+            blocking_files = %format_capped_list(&blocking_files, 15),
+            "PAR2 quick_check_ext_ignore not skipped because non-ignored files are also missing or damaged"
+        );
+    }
+}
+
+/// Summarize password candidate sources WITHOUT ever logging plaintext passwords.
+fn summarize_password_sources(passwords: &[PasswordCandidate]) -> String {
+    if passwords.is_empty() {
+        return "none".to_string();
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut pw_file_count = 0usize;
+    for cand in passwords {
+        if cand.source.starts_with("password_file:") {
+            pw_file_count += 1;
+        } else if !out.iter().any(|s| s == &cand.source) {
+            out.push(cand.source.clone());
+        }
+    }
+    if pw_file_count > 0 {
+        out.push(format!("password_file({pw_file_count})"));
+    }
+    out.join(",")
+}
+
+fn archive_format_label(fmt: Option<ArchiveFormat>) -> &'static str {
+    match fmt {
+        Some(ArchiveFormat::Rar4) => "RAR4",
+        Some(ArchiveFormat::Rar5) => "RAR5",
+        Some(ArchiveFormat::SevenZ) => "7Z",
+        Some(ArchiveFormat::Zip) => "ZIP",
+        Some(ArchiveFormat::Tar) => "TAR",
+        Some(ArchiveFormat::TarGz) => "TAR.GZ",
+        Some(ArchiveFormat::TarBz2) => "TAR.BZ2",
+        None => "UNKNOWN",
+    }
+}
+
+fn summarize_archive_sets(entrypoints: &[PathBuf], all_files: &[PathBuf]) -> String {
+    const LIMIT: usize = 15;
+    let mut parts: Vec<String> = Vec::with_capacity(entrypoints.len().min(LIMIT) + 1);
+    for ep in entrypoints.iter().take(LIMIT) {
+        let fmt = detect_archive_format(ep);
+        let fmt_label = archive_format_label(fmt);
+        let fname = ep
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| ep.display().to_string());
+        let (vols, bytes) = match fmt {
+            Some(ArchiveFormat::Rar4 | ArchiveFormat::Rar5) => {
+                if let Some(first) = parse_rar_volume_name(&fname) {
+                    let parent = ep.parent();
+                    let mut count = 0usize;
+                    let mut total_b = 0u64;
+                    for f in all_files {
+                        if f.parent() != parent {
+                            continue;
+                        }
+                        let cname = f
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        if let Some(cand) = parse_rar_volume_name(&cname) {
+                            if cand.scheme == first.scheme
+                                && cand.stem.eq_ignore_ascii_case(first.stem)
+                            {
+                                count += 1;
+                                total_b = total_b.saturating_add(
+                                    std::fs::metadata(f).map(|m| m.len()).unwrap_or(0),
+                                );
+                            }
+                        }
+                    }
+                    if count > 0 {
+                        (count, total_b)
+                    } else {
+                        (1, std::fs::metadata(ep).map(|m| m.len()).unwrap_or(0))
+                    }
+                } else {
+                    (1, std::fs::metadata(ep).map(|m| m.len()).unwrap_or(0))
+                }
+            }
+            Some(ArchiveFormat::SevenZ) => {
+                if let Some(first) = parse_7z_volume_path(ep) {
+                    let parent = ep.parent();
+                    let mut count = 0usize;
+                    let mut total_b = 0u64;
+                    for f in all_files {
+                        if f.parent() != parent {
+                            continue;
+                        }
+                        if let Some(cand) = parse_7z_volume_path(f) {
+                            if cand.stem.eq_ignore_ascii_case(first.stem) {
+                                count += 1;
+                                total_b = total_b.saturating_add(
+                                    std::fs::metadata(f).map(|m| m.len()).unwrap_or(0),
+                                );
+                            }
+                        }
+                    }
+                    if count > 0 {
+                        (count, total_b)
+                    } else {
+                        (1, std::fs::metadata(ep).map(|m| m.len()).unwrap_or(0))
+                    }
+                } else {
+                    (1, std::fs::metadata(ep).map(|m| m.len()).unwrap_or(0))
+                }
+            }
+            _ => (1, std::fs::metadata(ep).map(|m| m.len()).unwrap_or(0)),
+        };
+        parts.push(format!("{fmt_label}:{fname}(vols={vols},bytes={bytes})"));
+    }
+    if entrypoints.len() > LIMIT {
+        parts.push(format!("(+{} more)", entrypoints.len() - LIMIT));
+    }
+    format!("[{}]", parts.join(", "))
+}
+
+fn is_sample_like_path(path: &Path) -> bool {
+    let lower = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let in_sample_dir = path.components().any(|c| {
+        c.as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case("sample")
+    });
+    in_sample_dir
+        || lower.contains("sample.")
+        || lower.ends_with("-sample.mkv")
+        || lower.ends_with(".sample")
+}
+
+fn first_non_empty_line_capped(text: &str, max_chars: usize) -> String {
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    let mut out: String = line.chars().take(max_chars).collect();
+    if line.chars().count() > max_chars {
+        out.push_str("...");
+    }
+    out
+}
 
 fn path_rel_forward_slash(root: &Path, path: &Path) -> Option<String> {
     let rel = path.strip_prefix(root).ok()?;
@@ -80,6 +479,7 @@ fn sync_par2_renamed_job_files(
     work_dir: &Path,
     vrep: &Par2VerifyReport,
 ) {
+    let mut synced_renames: Vec<String> = Vec::new();
     for f in &vrep.files {
         if f.unsafe_path {
             continue;
@@ -105,7 +505,18 @@ fn sync_par2_renamed_job_files(
         if src_path.exists() && !paths_refer_to_same_file(src_path, &target_path) {
             continue;
         }
-        let _ = store.rename_job_file(nzo_id, &old_rel, &new_rel);
+        if store.rename_job_file(nzo_id, &old_rel, &new_rel).is_ok() {
+            synced_renames.push(format!("{old_rel}->{new_rel}"));
+        }
+    }
+    if !synced_renames.is_empty() {
+        tracing::debug!(
+            component = "postproc",
+            nzo_id = %nzo_id,
+            count = synced_renames.len(),
+            renames = %format_capped_list(&synced_renames, 15),
+            "Synced PAR2 renamed job files"
+        );
     }
 }
 
@@ -122,7 +533,9 @@ async fn persist_postproc_checkpoint(
     let work_dir_owned = work_dir.to_path_buf();
     let files_owned = work_files.to_vec();
     let stage_owned = stage.to_string();
+    let span = tracing::Span::current();
     let built = tokio::task::spawn_blocking(move || {
+        let _enter = span.enter();
         let mut entries = Vec::with_capacity(files_owned.len());
         for path in files_owned {
             let Ok(rel) = path.strip_prefix(&work_dir_owned) else {
@@ -155,7 +568,16 @@ async fn persist_postproc_checkpoint(
     .flatten();
 
     if let Some(cp) = built {
-        let _ = store.save_postproc_checkpoint(nzo_id, &cp);
+        if store.save_postproc_checkpoint(nzo_id, &cp).is_ok() {
+            tracing::debug!(
+                component = "postproc",
+                nzo_id = %nzo_id,
+                stage = %cp.stage,
+                verified_ok = cp.verified_ok,
+                files = cp.files.len(),
+                "Saved post-processing checkpoint"
+            );
+        }
     }
 }
 
@@ -272,6 +694,42 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
     faults: &FaultInjector,
     cancel: Arc<AtomicBool>,
 ) -> Result<PostProcResult> {
+    let pp_span = tracing::info_span!("postproc", nzo_id = %job.nzo_id);
+    run_post_processing_inner(
+        cfg,
+        store,
+        job,
+        primary_group,
+        download_time,
+        download_duration_ms,
+        bytes_tried,
+        streaming_par2,
+        direct_unpack_report,
+        indexer_header_pw,
+        fetcher,
+        faults,
+        cancel,
+    )
+    .instrument(pp_span)
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_post_processing_inner<F: Par2VolumeFetcher>(
+    cfg: &Config,
+    store: &Arc<StateStore>,
+    job: &mut JobRecord,
+    primary_group: &str,
+    download_time: u64,
+    download_duration_ms: u64,
+    bytes_tried: u64,
+    streaming_par2: Option<Arc<StreamingPar2Verifier>>,
+    direct_unpack_report: Option<ExtractReport>,
+    indexer_header_pw: Option<&str>,
+    fetcher: &F,
+    faults: &FaultInjector,
+    cancel: Arc<AtomicBool>,
+) -> Result<PostProcResult> {
     let mut stages: Vec<StageLogEntry> = Vec::new();
     let mut par2_verify_reports = Vec::new();
     let mut par2_repair_reports = Vec::new();
@@ -294,18 +752,49 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
         let par2_paths = find_par2_files(&job.work_dir)?;
 
         if !par2_paths.is_empty() {
-            let mut sets = tokio::task::spawn_blocking(move || load_par2_files(&par2_paths))
-                .await
-                .map_err(|je| NzbError::Par2(format!("PAR2 loader worker panicked: {je}")))??;
+            let par2_file_count = par2_paths.len();
+            let index_file_map = map_par2_index_files(&par2_paths);
+            let span = tracing::Span::current();
+            let mut sets = tokio::task::spawn_blocking(move || {
+                let _enter = span.enter();
+                load_par2_files(&par2_paths)
+            })
+            .await
+            .map_err(|je| NzbError::Par2(format!("PAR2 loader worker panicked: {je}")))??;
             let mut set_ids: Vec<[u8; 16]> = sets.keys().copied().collect();
             set_ids.sort();
+            let index_filenames: Vec<String> = set_ids
+                .iter()
+                .map(|sid| {
+                    index_file_map.get(sid).cloned().unwrap_or_else(|| {
+                        format!(
+                            "{:02x}{:02x}{:02x}{:02x}.par2",
+                            sid[0], sid[1], sid[2], sid[3]
+                        )
+                    })
+                })
+                .collect();
+            let streaming_hits = streaming_par2
+                .as_ref()
+                .map(|sv| sv.streaming_verified_slices)
+                .unwrap_or(0);
+            tracing::info!(
+                component = "par2",
+                nzo_id = %job.nzo_id,
+                sets = set_ids.len(),
+                par2_files = par2_file_count,
+                index_files = %format_capped_list(&index_filenames, 15),
+                streaming_hits,
+                full_md5 = cfg.par2_full_md5_verify,
+                "PAR2 sets discovered"
+            );
 
             let full_md5 = cfg.par2_full_md5_verify;
             let multi_set = set_ids.len() > 1;
 
             // For multi-set jobs, run Phase 1 across ALL sets first so we know which canonical
             // files are already owned by other sets and never scan them during Phase 2.
-            let mut prepared_sets: Vec<([u8; 16], Par2Set, Par2VerifyReport)> =
+            let mut prepared_sets: Vec<([u8; 16], Par2Set, Par2VerifyReport, u64)> =
                 Vec::with_capacity(set_ids.len());
             let mut owned_by_set: HashMap<[u8; 16], Vec<PathBuf>> = HashMap::new();
 
@@ -319,7 +808,10 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                     let work_dir_v = job.work_dir.clone();
                     let sv_v = streaming_par2.clone();
                     let cancel_v = Arc::clone(&cancel);
+                    let verify_start = Instant::now();
+                    let span = tracing::Span::current();
                     let (set, vrep) = tokio::task::spawn_blocking(move || {
+                        let _enter = span.enter();
                         let vrep = verify_par2_set_phase1_with_threads_cancellable(
                             &set,
                             &work_dir_v,
@@ -332,11 +824,12 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                     })
                     .await
                     .map_err(|je| NzbError::Par2(format!("PAR2 verify worker panicked: {je}")))??;
+                    let phase1_ms = verify_start.elapsed().as_millis() as u64;
                     let owned = par2_report_owned_paths(&job.work_dir, &vrep);
                     if !owned.is_empty() {
                         owned_by_set.insert(sid, owned);
                     }
-                    prepared_sets.push((sid, set, vrep));
+                    prepared_sets.push((sid, set, vrep, phase1_ms));
                 }
             } else {
                 for &sid in &set_ids {
@@ -347,7 +840,10 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                     let work_dir_v = job.work_dir.clone();
                     let sv_v = streaming_par2.clone();
                     let cancel_v = Arc::clone(&cancel);
+                    let verify_start = Instant::now();
+                    let span = tracing::Span::current();
                     let (set, vrep) = tokio::task::spawn_blocking(move || {
+                        let _enter = span.enter();
                         let vrep = verify_par2_set_with_threads_cancellable(
                             &set,
                             &work_dir_v,
@@ -360,16 +856,21 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                     })
                     .await
                     .map_err(|je| NzbError::Par2(format!("PAR2 verify worker panicked: {je}")))??;
-                    prepared_sets.push((sid, set, vrep));
+                    let elapsed_ms = verify_start.elapsed().as_millis() as u64;
+                    prepared_sets.push((sid, set, vrep, elapsed_ms));
                 }
             }
 
             let mut all_sets_ok = true;
             let mut any_recovery_fetched = false;
-            for (sid, mut set, mut vrep) in prepared_sets {
+            for (sid, mut set, mut vrep, mut verify_elapsed_ms) in prepared_sets {
                 if cancel.load(Ordering::Relaxed) {
                     return Err(NzbError::Cancelled);
                 }
+                let index_file = index_file_map
+                    .get(&sid)
+                    .cloned()
+                    .unwrap_or_else(|| format!("{}.par2", &vrep.set_id[..8]));
                 if multi_set && vrep.needs_repair {
                     let mut exclude_extra: HashSet<PathBuf> = HashSet::new();
                     for (other_sid, paths) in &owned_by_set {
@@ -379,7 +880,10 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                     }
                     let work_dir_v = job.work_dir.clone();
                     let cancel_v = Arc::clone(&cancel);
+                    let phase2_start = Instant::now();
+                    let span = tracing::Span::current();
                     let (s2, v2) = tokio::task::spawn_blocking(move || {
+                        let _enter = span.enter();
                         verify_par2_set_phase2_cancellable(
                             &set,
                             &work_dir_v,
@@ -393,6 +897,8 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                     .map_err(|je| {
                         NzbError::Par2(format!("PAR2 Phase 2 worker panicked: {je}"))
                     })??;
+                    verify_elapsed_ms =
+                        verify_elapsed_ms.saturating_add(phase2_start.elapsed().as_millis() as u64);
                     set = s2;
                     vrep = v2;
                 }
@@ -407,6 +913,20 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                 if let Some(ignored_res) =
                     apply_quick_check_ext_ignore(&mut vrep, &cfg.quick_check_ext_ignore)
                 {
+                    let decision = if ignored_res.non_ignored_needs_reconstruction {
+                        "realign_only"
+                    } else {
+                        "skip_repair"
+                    };
+                    tracing::info!(
+                        component = "par2",
+                        nzo_id = %job.nzo_id,
+                        set_id = %&vrep.set_id[..8],
+                        index_file = %index_file,
+                        skipped_files = %format_capped_list(&ignored_res.skipped_files, 15),
+                        decision,
+                        "PAR2 quick_check_ext_ignore skipped missing/damaged ignored extensions because all non-ignored files are intact"
+                    );
                     let suffix = if ignored_res.non_ignored_needs_reconstruction {
                         "renaming/realigning intact non-ignored files"
                     } else {
@@ -419,7 +939,25 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                         ignored_res.skipped_files.join(", "),
                         suffix
                     ));
+                } else {
+                    log_quick_check_ext_ignore_not_applied(
+                        &job.nzo_id,
+                        "outer",
+                        &vrep,
+                        &cfg.quick_check_ext_ignore,
+                    );
                 }
+
+                log_par2_set_verification(
+                    &job.nzo_id,
+                    "outer",
+                    &index_file,
+                    &set,
+                    &vrep,
+                    &job.work_dir,
+                    &cfg.quick_check_ext_ignore,
+                    verify_elapsed_ms,
+                );
 
                 if vrep.needs_repair {
                     let has_unsafe_entries = vrep.files.iter().any(|f| f.unsafe_path);
@@ -427,8 +965,10 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                     // into `work_dir`, merge any recovery slices for `sid` on disk BEFORE fetching more.
                     if !vrep.repairable && !has_unsafe_entries && any_recovery_fetched {
                         let work_dir_r = job.work_dir.clone();
+                        let span = tracing::Span::current();
                         let (refreshed_set, refreshed_vrep) =
                             tokio::task::spawn_blocking(move || {
+                                let _enter = span.enter();
                                 let _ = refresh_recovery_slices(&mut set, &mut vrep, &work_dir_r)?;
                                 Ok::<_, NzbError>((set, vrep))
                             })
@@ -460,8 +1000,10 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                             // Merge newly fetched recovery slices directly into `set` & `vrep`
                             // without re-reading any data files from disk!
                             let work_dir_r = job.work_dir.clone();
+                            let span = tracing::Span::current();
                             let (refreshed_set, refreshed_vrep, added) =
                                 tokio::task::spawn_blocking(move || {
+                                    let _enter = span.enter();
                                     let added =
                                         refresh_recovery_slices(&mut set, &mut vrep, &work_dir_r)?;
                                     Ok::<_, NzbError>((set, vrep, added))
@@ -473,6 +1015,16 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                             set = refreshed_set;
                             vrep = refreshed_vrep;
                             added_recovery_blocks = added;
+                            tracing::info!(
+                                component = "par2",
+                                nzo_id = %job.nzo_id,
+                                set_id = %&vrep.set_id[..8],
+                                added_recovery_slices = added,
+                                needed_slices = vrep.missing_or_damaged_slices,
+                                available_slices = vrep.available_recovery_slices,
+                                repairable = vrep.repairable,
+                                "Merged fetched PAR2 recovery slices"
+                            );
                         }
                         if fetch_report.attempted_volumes() > 0 {
                             verify_actions.push(format_par2_recovery_fetch_action(
@@ -494,6 +1046,15 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                         let has_rev = work_files_rr.iter().any(|p| is_rar_rev_file(p));
                         if has_rev || !rar_cands.is_empty() {
                             outer_rar_recovery_attempted = true;
+                            tracing::info!(
+                                component = "unpack",
+                                nzo_id = %job.nzo_id,
+                                trigger = "par2_shortfall",
+                                set_id = %&vrep.set_id[..8],
+                                has_rev,
+                                rar_candidates = rar_cands.len(),
+                                "Attempting RAR .rev/RR recovery before declaring PAR2 unrepairable"
+                            );
                             if job.status != JobStatus::Repairing {
                                 job.status = JobStatus::Repairing;
                                 let _ = store.update_job(job);
@@ -513,7 +1074,10 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                                 }
                                 let work_dir_v2 = job.work_dir.clone();
                                 let cancel_v2 = Arc::clone(&cancel);
+                                let reverify_start = Instant::now();
+                                let span = tracing::Span::current();
                                 let (re_set, re_vrep) = tokio::task::spawn_blocking(move || {
+                                    let _enter = span.enter();
                                     let rv =
                                         verify_par2_set_with_exclusions_and_threads_cancellable(
                                             &set,
@@ -542,6 +1106,20 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                                     &mut vrep,
                                     &cfg.quick_check_ext_ignore,
                                 ) {
+                                    let decision = if ignored_res.non_ignored_needs_reconstruction {
+                                        "realign_only"
+                                    } else {
+                                        "skip_repair"
+                                    };
+                                    tracing::info!(
+                                        component = "par2",
+                                        nzo_id = %job.nzo_id,
+                                        set_id = %&vrep.set_id[..8],
+                                        index_file = %index_file,
+                                        skipped_files = %format_capped_list(&ignored_res.skipped_files, 15),
+                                        decision,
+                                        "PAR2 quick_check_ext_ignore applied after RAR recovery"
+                                    );
                                     let suffix = if ignored_res.non_ignored_needs_reconstruction {
                                         "renaming/realigning intact non-ignored files"
                                     } else {
@@ -555,6 +1133,16 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                                         suffix
                                     ));
                                 }
+                                log_par2_set_verification(
+                                    &job.nzo_id,
+                                    "outer_after_rar_recovery",
+                                    &index_file,
+                                    &set,
+                                    &vrep,
+                                    &job.work_dir,
+                                    &cfg.quick_check_ext_ignore,
+                                    reverify_start.elapsed().as_millis() as u64,
+                                );
                             }
                         }
                     }
@@ -572,6 +1160,36 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                             .filter(|f| f.unsafe_path)
                             .map(|f| f.filename.as_str())
                             .collect();
+                        let shortfall_slices = vrep
+                            .missing_or_damaged_slices
+                            .saturating_sub(vrep.available_recovery_slices);
+                        if cfg.keep_broken_archives {
+                            tracing::warn!(
+                                component = "par2",
+                                nzo_id = %job.nzo_id,
+                                set_id = %&vrep.set_id[..8],
+                                index_file = %index_file,
+                                needed_slices = vrep.missing_or_damaged_slices,
+                                available_slices = vrep.available_recovery_slices,
+                                shortfall_slices,
+                                unsafe_paths = !unsafe_names.is_empty(),
+                                keep_broken_archives = cfg.keep_broken_archives,
+                                "PAR2 set unrepairable; continuing due to keep_broken_archives"
+                            );
+                        } else {
+                            tracing::error!(
+                                component = "par2",
+                                nzo_id = %job.nzo_id,
+                                set_id = %&vrep.set_id[..8],
+                                index_file = %index_file,
+                                needed_slices = vrep.missing_or_damaged_slices,
+                                available_slices = vrep.available_recovery_slices,
+                                shortfall_slices,
+                                unsafe_paths = !unsafe_names.is_empty(),
+                                keep_broken_archives = cfg.keep_broken_archives,
+                                "PAR2 set unrepairable"
+                            );
+                        }
                         let msg = if !unsafe_names.is_empty() {
                             format!(
                                 "PAR2 verification failed for set {}: unrepresentable filename(s): {:?}",
@@ -636,7 +1254,21 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                     let par2_threads = cfg.par2_threads;
                     let par2_memory_mb = cfg.par2_memory_mb;
                     let cancel_rep = Arc::clone(&cancel);
+                    let repair_start = Instant::now();
+                    tracing::info!(
+                        component = "par2",
+                        nzo_id = %job.nzo_id,
+                        set_id = %&vrep.set_id[..8],
+                        index_file = %index_file,
+                        needed_slices = vrep.missing_or_damaged_slices,
+                        available_slices = vrep.available_recovery_slices,
+                        threads = par2_threads,
+                        in_place = par2_inplace,
+                        "PAR2 repair started"
+                    );
+                    let span = tracing::Span::current();
                     let (repaired_vrep, rrep) = tokio::task::spawn_blocking(move || {
+                        let _enter = span.enter();
                         let rrep = repair_par2_set_cancellable(
                             &set,
                             &work_dir_rep,
@@ -650,7 +1282,20 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                     })
                     .await
                     .map_err(|je| NzbError::Par2(format!("PAR2 repair worker panicked: {je}")))??;
+                    let repair_elapsed_ms = repair_start.elapsed().as_millis() as u64;
                     vrep = repaired_vrep;
+                    tracing::info!(
+                        component = "par2",
+                        nzo_id = %job.nzo_id,
+                        set_id = %&vrep.set_id[..8],
+                        repaired_slices = rrep.repaired_slices,
+                        repaired_files = %format_capped_list(&rrep.repaired_files, 15),
+                        in_place = rrep.in_place,
+                        verified_after_repair = rrep.verified_after_repair,
+                        disk_read_bytes = rrep.disk_read_bytes,
+                        elapsed_ms = repair_elapsed_ms,
+                        "PAR2 repair finished"
+                    );
                     if rrep.verified_after_repair {
                         sync_par2_renamed_job_files(store, &job.nzo_id, &job.work_dir, &vrep);
                     }
@@ -688,15 +1333,31 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
             // SFV fallback when no PAR2 files are present
             let sfv_files = find_sfv_files(&job.work_dir)?;
             if !sfv_files.is_empty() {
+                let sfv_names: Vec<String> = sfv_files
+                    .iter()
+                    .filter_map(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
+                    .collect();
                 let work_dir_sfv = job.work_dir.clone();
+                let sfv_start = Instant::now();
+                let span = tracing::Span::current();
                 let sfv_res = tokio::task::spawn_blocking(move || {
+                    let _enter = span.enter();
                     verify_sfv_files(&work_dir_sfv, &sfv_files)
                 })
                 .await
                 .map_err(|je| NzbError::Par2(format!("SFV worker panicked: {je}")))?;
+                let sfv_elapsed_ms = sfv_start.elapsed().as_millis() as u64;
                 match sfv_res {
                     Ok(count) => {
                         verified_ok = true;
+                        tracing::info!(
+                            component = "postproc",
+                            nzo_id = %job.nzo_id,
+                            sfv_files = %format_capped_list(&sfv_names, 10),
+                            checked_files = count,
+                            elapsed_ms = sfv_elapsed_ms,
+                            "SFV verification passed"
+                        );
                         verify_actions.push(format!("SFV verified {count} file(s)"));
                         stages.push(StageLogEntry {
                             name: "Verify".into(),
@@ -707,6 +1368,14 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                         let reason = sanitize_error_paths_for_config(
                             &format!("SFV verification failed: {e}"),
                             cfg,
+                        );
+                        tracing::warn!(
+                            component = "postproc",
+                            nzo_id = %job.nzo_id,
+                            sfv_files = %format_capped_list(&sfv_names, 10),
+                            reason = %reason,
+                            elapsed_ms = sfv_elapsed_ms,
+                            "SFV verification failed"
                         );
                         verify_actions.push(reason.clone());
                         stages.push(StageLogEntry {
@@ -741,6 +1410,15 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
     let skip_unpack = cfg.only_process_verified
         && !verified_ok
         && job.pp_level.as_i32() >= PostProcessLevel::Unpack.as_i32();
+    if skip_unpack {
+        tracing::info!(
+            component = "unpack",
+            nzo_id = %job.nzo_id,
+            only_process_verified = cfg.only_process_verified,
+            verified_ok,
+            "Skipping unpack because only_process_verified is enabled and job was not verified"
+        );
+    }
 
     // Step 2: Unpack (Level >= 2)
     let unpack_staging = job.work_dir.join(format!("_UNPACK_{}", job.nzo_id));
@@ -783,6 +1461,26 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                 for src in &du_rep.source_volumes {
                     archive_source_files.insert(src.clone());
                 }
+                let du_extracted_bytes: u64 = du_rep
+                    .extracted_files
+                    .iter()
+                    .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
+                    .sum();
+                let du_nested_archives = find_archive_entrypoints(&du_rep.extracted_files).len();
+                tracing::info!(
+                    component = "unpack",
+                    nzo_id = %job.nzo_id,
+                    direct_unpack = "reused",
+                    format = archive_format_label(Some(du_rep.format)),
+                    volumes = du_rep.source_volumes.len(),
+                    extracted_files = du_rep.extracted_files.len(),
+                    extracted_bytes = du_extracted_bytes,
+                    nested_archives = du_nested_archives,
+                    collision_renames = du_rep.collision_renames,
+                    encrypted = du_rep.encrypted,
+                    password_source = %du_rep.used_password_source.as_deref().unwrap_or("none"),
+                    "Reused Direct Unpack output"
+                );
                 unpack_actions.push(format!(
                     "Direct Unpack completed ({} file(s) extracted)",
                     du_rep.extracted_files.len()
@@ -795,6 +1493,13 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                 }
             }
         } else if direct_unpack_report.is_some() {
+            tracing::info!(
+                component = "unpack",
+                nzo_id = %job.nzo_id,
+                direct_unpack = "fallback",
+                reason = "par2_or_rar_repair_occurred",
+                "Falling back from Direct Unpack to full extraction after repair"
+            );
             // Clean up any stale _UNPACK_ from pre-repair Direct Unpack
             if unpack_staging.exists() {
                 if let Err(e) = std::fs::remove_dir_all(&unpack_staging) {
@@ -832,6 +1537,13 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
             {
                 outer_rar_recovery_attempted = true;
                 let rar_cands = collect_rar_candidates(&work_files);
+                tracing::info!(
+                    component = "unpack",
+                    nzo_id = %job.nzo_id,
+                    trigger = "pre_unpack_missing_or_corrupt_header",
+                    rar_candidates = rar_cands.len(),
+                    "Attempting pre-unpack RAR .rev/RR recovery"
+                );
                 if job.status != JobStatus::Repairing {
                     job.status = JobStatus::Repairing;
                     let _ = store.update_job(job);
@@ -873,20 +1585,37 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
             }
 
             if !first_archives.is_empty() {
+                let pw_sources = summarize_password_sources(&passwords);
+                tracing::info!(
+                    component = "unpack",
+                    nzo_id = %job.nzo_id,
+                    sets = first_archives.len(),
+                    archives = %summarize_archive_sets(&first_archives, &work_files),
+                    password_candidates = passwords.len(),
+                    password_sources = %pw_sources,
+                    flat = cfg.flat_unpack,
+                    keep_broken_archives = cfg.keep_broken_archives,
+                    "Archive sets discovered for unpack"
+                );
                 std::fs::create_dir_all(&unpack_staging)?;
                 for arch in first_archives {
                     if cancel.load(Ordering::Relaxed) {
                         let _ = std::fs::remove_dir_all(&unpack_staging);
                         return Err(NzbError::Cancelled);
                     }
-                    let is_rar = matches!(
-                        detect_archive_format(&arch),
-                        Some(ArchiveFormat::Rar4 | ArchiveFormat::Rar5)
-                    );
+                    let arch_fmt = detect_archive_format(&arch);
+                    let arch_fmt_label = archive_format_label(arch_fmt);
+                    let arch_name = arch
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| arch.display().to_string());
+                    let is_rar =
+                        matches!(arch_fmt, Some(ArchiveFormat::Rar4 | ArchiveFormat::Rar5));
                     let extract_opts = ExtractOptions {
                         flat: cfg.flat_unpack,
                         keep_broken: cfg.keep_broken_archives,
                     };
+                    let extract_start = Instant::now();
                     let mut outcome = match run_extract_in_blocking(
                         &arch,
                         &work_files,
@@ -916,6 +1645,14 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                     {
                         outer_rar_recovery_attempted = true;
                         let rar_cands = collect_rar_candidates(&work_files);
+                        tracing::info!(
+                            component = "unpack",
+                            nzo_id = %job.nzo_id,
+                            trigger = "corrupt_extract_retry",
+                            archive = %arch_name,
+                            rar_candidates = rar_cands.len(),
+                            "Attempting RAR .rev/RR recovery after corrupt extraction"
+                        );
                         if job.status != JobStatus::Repairing {
                             job.status = JobStatus::Repairing;
                             let _ = store.update_job(job);
@@ -971,6 +1708,7 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                         }
                     }
 
+                    let extract_elapsed_ms = extract_start.elapsed().as_millis() as u64;
                     match outcome {
                         ExtractOutcome::Success(rep) => {
                             extracted_any = true;
@@ -983,6 +1721,28 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                             for src in &rep.source_volumes {
                                 archive_source_files.insert(src.clone());
                             }
+                            let extracted_bytes: u64 = rep
+                                .extracted_files
+                                .iter()
+                                .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
+                                .sum();
+                            let nested_archives =
+                                find_archive_entrypoints(&rep.extracted_files).len();
+                            tracing::info!(
+                                component = "unpack",
+                                nzo_id = %job.nzo_id,
+                                format = archive_format_label(Some(rep.format)),
+                                archive = %arch_name,
+                                volumes = rep.source_volumes.len(),
+                                extracted_files = rep.extracted_files.len(),
+                                extracted_bytes,
+                                nested_archives,
+                                collision_renames = rep.collision_renames,
+                                encrypted = rep.encrypted,
+                                password_source = %rep.used_password_source.as_deref().unwrap_or("none"),
+                                elapsed_ms = extract_elapsed_ms,
+                                "Archive extracted"
+                            );
                             unpack_actions.push(format!(
                                 "Unpacked {:?}: {} file(s) (pw_source={:?})",
                                 rep.format,
@@ -1011,6 +1771,19 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                                 broken_output_files.insert(cf.clone());
                             }
                             let clean_reason = sanitize_error_paths_for_config(&reason, cfg);
+                            tracing::warn!(
+                                component = "unpack",
+                                nzo_id = %job.nzo_id,
+                                format = archive_format_label(Some(report.format)),
+                                archive = %arch_name,
+                                error = %clean_reason,
+                                encrypted_policy = ?cfg.pause_on_pwrar,
+                                keep_broken_archives = cfg.keep_broken_archives,
+                                retained_files = report.extracted_files.len(),
+                                broken_files = report.corrupt_files.len(),
+                                elapsed_ms = extract_elapsed_ms,
+                                "Archive extraction partially failed (keep_broken_archives)"
+                            );
                             let warn_msg = format!(
                                 "Unpack partial (keep_broken): {clean_reason}; retained {} file(s) ({} marked broken)",
                                 report.extracted_files.len(),
@@ -1030,6 +1803,21 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                         ExtractOutcome::WrongPassword { .. } => {
                             let _ = std::fs::remove_dir_all(&unpack_staging);
                             script_ctx.encrypted = true;
+                            tracing::warn!(
+                                component = "unpack",
+                                nzo_id = %job.nzo_id,
+                                format = arch_fmt_label,
+                                archive = %arch_name,
+                                error = "wrong_or_missing_password",
+                                candidates_tried = passwords.len(),
+                                password_sources = %pw_sources,
+                                encrypted_policy = ?cfg.pause_on_pwrar,
+                                keep_broken_archives = cfg.keep_broken_archives,
+                                retained_files = 0usize,
+                                broken_files = 0usize,
+                                elapsed_ms = extract_elapsed_ms,
+                                "Archive extraction failed: password required or rejected"
+                            );
                             let msg = if passwords.is_empty() {
                                 "Unpacking failed, archive requires a password".to_string()
                             } else {
@@ -1077,6 +1865,19 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                             let msg = sanitize_error_paths_for_config(
                                 &format!("Unpack failed: {err}"),
                                 cfg,
+                            );
+                            tracing::error!(
+                                component = "unpack",
+                                nzo_id = %job.nzo_id,
+                                format = arch_fmt_label,
+                                archive = %arch_name,
+                                error = %msg,
+                                encrypted_policy = ?cfg.pause_on_pwrar,
+                                keep_broken_archives = cfg.keep_broken_archives,
+                                retained_files = 0usize,
+                                broken_files = 0usize,
+                                elapsed_ms = extract_elapsed_ms,
+                                "Archive extraction failed"
                             );
                             unpack_actions.push(msg.clone());
                             stages.push(StageLogEntry {
@@ -1225,6 +2026,17 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                 if nested.is_empty() {
                     break;
                 }
+                let pw_sources = summarize_password_sources(&passwords);
+                tracing::info!(
+                    component = "unpack",
+                    nzo_id = %job.nzo_id,
+                    depth = depth + 1,
+                    sets = nested.len(),
+                    archives = %summarize_archive_sets(&nested, &inner_files),
+                    password_candidates = passwords.len(),
+                    password_sources = %pw_sources,
+                    "Nested archive sets discovered for recursive unpack"
+                );
                 let mut unpacked_round = false;
                 for arch in nested {
                     if cancel.load(Ordering::Relaxed) {
@@ -1232,14 +2044,19 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                         return Err(NzbError::Cancelled);
                     }
                     let parent = arch.parent().unwrap_or(&unpack_staging).to_path_buf();
-                    let is_rar = matches!(
-                        detect_archive_format(&arch),
-                        Some(ArchiveFormat::Rar4 | ArchiveFormat::Rar5)
-                    );
+                    let arch_fmt = detect_archive_format(&arch);
+                    let arch_fmt_label = archive_format_label(arch_fmt);
+                    let arch_name = arch
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| arch.display().to_string());
+                    let is_rar =
+                        matches!(arch_fmt, Some(ArchiveFormat::Rar4 | ArchiveFormat::Rar5));
                     let extract_opts = ExtractOptions {
                         flat: cfg.flat_unpack,
                         keep_broken: cfg.keep_broken_archives,
                     };
+                    let extract_start = Instant::now();
                     let mut outcome = match run_extract_in_blocking(
                         &arch,
                         &inner_files,
@@ -1272,6 +2089,15 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                             .cloned()
                             .collect();
                         let rar_cands = collect_rar_candidates(&dir_files);
+                        tracing::info!(
+                            component = "unpack",
+                            nzo_id = %job.nzo_id,
+                            trigger = "nested_corrupt_extract_retry",
+                            depth = depth + 1,
+                            archive = %arch_name,
+                            rar_candidates = rar_cands.len(),
+                            "Attempting nested RAR .rev/RR recovery after corrupt extraction"
+                        );
                         let rrep = match run_rar_recovery_in_dir(&parent, rar_cands, &cancel).await
                         {
                             Ok(r) => r,
@@ -1318,12 +2144,36 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                         }
                     }
 
+                    let extract_elapsed_ms = extract_start.elapsed().as_millis() as u64;
                     match outcome {
                         ExtractOutcome::Success(rep) => {
                             unpacked_round = true;
                             for src in &rep.source_volumes {
                                 let _ = std::fs::remove_file(src);
                             }
+                            let extracted_bytes: u64 = rep
+                                .extracted_files
+                                .iter()
+                                .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
+                                .sum();
+                            let nested_archives =
+                                find_archive_entrypoints(&rep.extracted_files).len();
+                            tracing::info!(
+                                component = "unpack",
+                                nzo_id = %job.nzo_id,
+                                depth = depth + 1,
+                                format = archive_format_label(Some(rep.format)),
+                                archive = %arch_name,
+                                volumes = rep.source_volumes.len(),
+                                extracted_files = rep.extracted_files.len(),
+                                extracted_bytes,
+                                nested_archives,
+                                collision_renames = rep.collision_renames,
+                                encrypted = rep.encrypted,
+                                password_source = %rep.used_password_source.as_deref().unwrap_or("none"),
+                                elapsed_ms = extract_elapsed_ms,
+                                "Nested archive extracted"
+                            );
                             unpack_actions.push(format!(
                                 "Recursive unpack depth {}: {} file(s)",
                                 depth + 1,
@@ -1345,6 +2195,20 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                                 broken_output_files.insert(cf.clone());
                             }
                             let clean_reason = sanitize_error_paths_for_config(&reason, cfg);
+                            tracing::warn!(
+                                component = "unpack",
+                                nzo_id = %job.nzo_id,
+                                depth = depth + 1,
+                                format = archive_format_label(Some(report.format)),
+                                archive = %arch_name,
+                                error = %clean_reason,
+                                encrypted_policy = ?cfg.pause_on_pwrar,
+                                keep_broken_archives = cfg.keep_broken_archives,
+                                retained_files = report.extracted_files.len(),
+                                broken_files = report.corrupt_files.len(),
+                                elapsed_ms = extract_elapsed_ms,
+                                "Nested archive extraction partially failed (keep_broken_archives)"
+                            );
                             let warn_msg = format!(
                                 "Recursive unpack depth {} partial (keep_broken): {clean_reason}; retained {} file(s) ({} marked broken)",
                                 depth + 1,
@@ -1364,6 +2228,20 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                         }
                         ExtractOutcome::Corrupt(err) if cfg.keep_broken_archives => {
                             let clean_err = sanitize_error_paths_for_config(&err, cfg);
+                            tracing::warn!(
+                                component = "unpack",
+                                nzo_id = %job.nzo_id,
+                                depth = depth + 1,
+                                format = arch_fmt_label,
+                                archive = %arch_name,
+                                error = %clean_err,
+                                encrypted_policy = ?cfg.pause_on_pwrar,
+                                keep_broken_archives = cfg.keep_broken_archives,
+                                retained_files = 0usize,
+                                broken_files = 1usize,
+                                elapsed_ms = extract_elapsed_ms,
+                                "Nested archive corrupt; continuing due to keep_broken_archives"
+                            );
                             let warn_msg = format!(
                                 "Recursive unpack depth {} corrupt (keep_broken): {clean_err}",
                                 depth + 1
@@ -1377,6 +2255,22 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                         ExtractOutcome::WrongPassword { .. } => {
                             let _ = std::fs::remove_dir_all(&unpack_staging);
                             script_ctx.encrypted = true;
+                            tracing::warn!(
+                                component = "unpack",
+                                nzo_id = %job.nzo_id,
+                                depth = depth + 1,
+                                format = arch_fmt_label,
+                                archive = %arch_name,
+                                error = "wrong_or_missing_password",
+                                candidates_tried = passwords.len(),
+                                password_sources = %pw_sources,
+                                encrypted_policy = ?cfg.pause_on_pwrar,
+                                keep_broken_archives = cfg.keep_broken_archives,
+                                retained_files = 0usize,
+                                broken_files = 0usize,
+                                elapsed_ms = extract_elapsed_ms,
+                                "Nested archive extraction failed: password required or rejected"
+                            );
                             let msg = if passwords.is_empty() {
                                 format!(
                                     "Recursive unpack depth {} failed, archive requires a password",
@@ -1443,6 +2337,20 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
                         ExtractOutcome::Corrupt(err) => {
                             let _ = std::fs::remove_dir_all(&unpack_staging);
                             let clean_err = sanitize_error_paths_for_config(&err, cfg);
+                            tracing::error!(
+                                component = "unpack",
+                                nzo_id = %job.nzo_id,
+                                depth = depth + 1,
+                                format = arch_fmt_label,
+                                archive = %arch_name,
+                                error = %clean_err,
+                                encrypted_policy = ?cfg.pause_on_pwrar,
+                                keep_broken_archives = cfg.keep_broken_archives,
+                                retained_files = 0usize,
+                                broken_files = 0usize,
+                                elapsed_ms = extract_elapsed_ms,
+                                "Nested archive extraction failed"
+                            );
                             let reason =
                                 format!("Recursive unpack depth {} failed: {clean_err}", depth + 1);
                             unpack_actions.push(reason.clone());
@@ -1592,6 +2500,7 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
 
     // Apply Sorting, Deobfuscation & Magic-byte extension recovery
     let mut staged_files = Vec::new();
+    let mut deobf_renames: Vec<String> = Vec::new();
     for (root_dir, src) in candidate_files {
         if !src.is_file() {
             continue;
@@ -1608,6 +2517,19 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
             Some(allow_deobf),
             cfg,
         );
+        if plan.deobfuscated || plan.recovered_extension.is_some() || plan.matched_rule.is_some() {
+            let old_name = src
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| src.display().to_string());
+            let new_rel = plan.relative_output_path.to_string_lossy();
+            deobf_renames.push(format!(
+                "{old_name}->{new_rel}(deobf={},ext_rec={},rule={})",
+                plan.deobfuscated,
+                plan.recovered_extension.as_deref().unwrap_or("none"),
+                plan.matched_rule.as_deref().unwrap_or("none")
+            ));
+        }
         let rel_out = if broken_output_files.contains(&src) {
             append_broken_suffix(&plan.relative_output_path)
         } else {
@@ -1620,10 +2542,41 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
         stage_file_hardlink_or_copy(&src, &dest)?;
         staged_files.push(dest);
     }
+    if !deobf_renames.is_empty() {
+        tracing::info!(
+            component = "postproc",
+            nzo_id = %job.nzo_id,
+            count = deobf_renames.len(),
+            renames = %format_capped_list(&deobf_renames, 15),
+            "Applied deobfuscation/sorting renames"
+        );
+    }
 
     // Step 4: Cleanup & Unwanted Extensions Check on Final Files
     let cleanup = run_cleanup_and_checks(&publish_staging, cfg)?;
+    let samples_removed = cleanup
+        .removed_files
+        .iter()
+        .filter(|p| is_sample_like_path(p))
+        .count();
     if !cleanup.removed_files.is_empty() || !cleanup.errors.is_empty() {
+        tracing::info!(
+            component = "postproc",
+            nzo_id = %job.nzo_id,
+            deleted = cleanup.removed_files.len(),
+            samples_removed,
+            retained = cleanup.retained_files.len(),
+            errors = cleanup.errors.len(),
+            "Cleanup and sample filtering completed"
+        );
+        if !cleanup.errors.is_empty() {
+            tracing::warn!(
+                component = "postproc",
+                nzo_id = %job.nzo_id,
+                errors = %format_capped_list(&cleanup.errors, 10),
+                "Cleanup reported errors"
+            );
+        }
         stages.push(StageLogEntry {
             name: "Cleanup".into(),
             actions: vec![format!(
@@ -1641,6 +2594,19 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
             .iter()
             .filter_map(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
             .collect();
+        let action = match cfg.unwanted_extensions_mode {
+            UnwantedExtAction::Pause => "pause",
+            UnwantedExtAction::Fail => "fail",
+            UnwantedExtAction::Off => "off",
+        };
+        tracing::warn!(
+            component = "postproc",
+            nzo_id = %job.nzo_id,
+            action,
+            count = names.len(),
+            files = %format_capped_list(&names, 15),
+            "Unwanted extensions detected in staged files"
+        );
         let msg = format!(
             "Unwanted extension detected in final files: {}",
             names.join(", ")
@@ -1766,8 +2732,11 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
         job_snap.warnings.push(reason.clone());
     }
     let pre_publish_stages = std::mem::take(&mut stages);
+    let publish_start = Instant::now();
+    let span = tracing::Span::current();
 
     let publish_res = tokio::task::spawn_blocking(move || {
+        let _enter = span.enter();
         let published_files_opt: Result<Option<Vec<PathBuf>>> = if omit_subdir {
             let r = move_dir_contents(
                 &staging_c,
@@ -1840,6 +2809,20 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
         ));
     }
     *job = updated_job;
+    tracing::info!(
+        component = "postproc",
+        nzo_id = %job.nzo_id,
+        storage = %final_dir.display(),
+        category = %job.category,
+        category_dir = %target_base.display(),
+        flat_unpack = cfg.flat_unpack,
+        single_file = final_files.len() == 1,
+        files = final_files.len(),
+        omit_subdir,
+        partial = partial_reason.is_some(),
+        elapsed_ms = publish_start.elapsed().as_millis() as u64,
+        "Published job output"
+    );
 
     // Step 6: Post-Processing Script via `NZBRUSH_*` env vars
     let is_partial = partial_reason.is_some();
@@ -1932,6 +2915,7 @@ async fn maybe_run_pp_script(
     if let Some(ref cpw) = ctx.correct_password {
         secrets.push(cpw.as_str());
     }
+    let script_start = Instant::now();
     match run_post_proc_script(
         cfg,
         sname,
@@ -1946,16 +2930,57 @@ async fn maybe_run_pp_script(
     )
     .await
     {
-        Ok(res) => Some(res.log_record),
-        Err(e) => Some(ScriptLogRecord {
-            id: 0,
-            nzo_id: job.nzo_id.clone(),
-            script_name: sname.to_string(),
-            stage: "postproc".into(),
-            exit_code: -1,
-            output: format!("Failed to run script: {e}"),
-            started_at: jiff::Timestamp::now().as_second(),
-            finished_at: jiff::Timestamp::now().as_second(),
-        }),
+        Ok(res) => {
+            let elapsed_ms = script_start.elapsed().as_millis() as u64;
+            if res.log_record.exit_code == 0 {
+                tracing::info!(
+                    component = "postproc",
+                    nzo_id = %job.nzo_id,
+                    script = %sname,
+                    exit_code = res.log_record.exit_code,
+                    elapsed_ms,
+                    script_can_fail = cfg.script_can_fail,
+                    "Post-processing script completed"
+                );
+            } else {
+                let first_line = first_non_empty_line_capped(&res.log_record.output, 200);
+                tracing::warn!(
+                    component = "postproc",
+                    nzo_id = %job.nzo_id,
+                    script = %sname,
+                    exit_code = res.log_record.exit_code,
+                    elapsed_ms,
+                    script_can_fail = cfg.script_can_fail,
+                    first_error_line = %first_line,
+                    "Post-processing script exited with non-zero status"
+                );
+            }
+            Some(res.log_record)
+        }
+        Err(e) => {
+            let elapsed_ms = script_start.elapsed().as_millis() as u64;
+            let err_str = format!("Failed to run script: {e}");
+            let first_line = first_non_empty_line_capped(&err_str, 200);
+            tracing::warn!(
+                component = "postproc",
+                nzo_id = %job.nzo_id,
+                script = %sname,
+                exit_code = -1i32,
+                elapsed_ms,
+                script_can_fail = cfg.script_can_fail,
+                first_error_line = %first_line,
+                "Post-processing script execution failed"
+            );
+            Some(ScriptLogRecord {
+                id: 0,
+                nzo_id: job.nzo_id.clone(),
+                script_name: sname.to_string(),
+                stage: "postproc".into(),
+                exit_code: -1,
+                output: err_str,
+                started_at: jiff::Timestamp::now().as_second(),
+                finished_at: jiff::Timestamp::now().as_second(),
+            })
+        }
     }
 }

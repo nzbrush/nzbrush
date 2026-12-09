@@ -1,4 +1,4 @@
-use nzbrush_core::config::{redact_url_secrets, ProxyConfig};
+use nzbrush_core::config::{redact_url_secrets, redact_urls_in_text, ProxyConfig};
 use nzbrush_core::error::{NzbError, Result};
 use nzbrush_nntp::proxy::is_no_proxy;
 use std::time::Duration;
@@ -408,7 +408,16 @@ async fn fetch_nzb_url_with_limit(
     max_bytes: usize,
 ) -> Result<FetchedNzb> {
     let safe_url = redact_url_secrets(url);
-    let client = build_http_client(proxy, url, 30)?;
+    let route = explain_http_proxy_route(proxy, url);
+    let client = build_http_client(proxy, url, 30).inspect_err(|e| {
+        tracing::warn!(
+            component = "http",
+            url = %safe_url,
+            proxy_mode = %route.mode,
+            error = %e,
+            "Failed creating HTTP client for NZB URL fetch"
+        );
+    })?;
     let max_attempts = max_attempts.max(1);
     let mut last_err = String::new();
 
@@ -416,16 +425,26 @@ async fn fetch_nzb_url_with_limit(
         match client.get(url).send().await {
             Ok(mut resp) => {
                 let status = resp.status();
+                let headers = resp.headers().clone();
+                let dnzb_rcode = header_str(&headers, "x-dnzb-rcode");
+                let dnzb_rtext =
+                    header_str(&headers, "x-dnzb-rtext").map(|s| redact_urls_in_text(&s));
+
                 if status.is_success() {
-                    if resp
-                        .content_length()
-                        .is_some_and(|cl| cl > max_bytes as u64)
-                    {
+                    if let Some(cl) = resp.content_length().filter(|&cl| cl > max_bytes as u64) {
+                        tracing::warn!(
+                            component = "http",
+                            url = %safe_url,
+                            status = status.as_u16(),
+                            attempt,
+                            content_length = cl,
+                            max_bytes,
+                            "URL fetch rejected: Content-Length exceeds limit"
+                        );
                         return Err(NzbError::Parse(format!(
                             "URL response from {safe_url} exceeds maximum allowed size ({max_bytes} bytes)"
                         )));
                     }
-                    let headers = resp.headers().clone();
                     let dnzb_name = header_str(&headers, "x-dnzb-name");
                     let dnzb_category = header_str(&headers, "x-dnzb-category");
                     let category_id = header_str(&headers, "category_id");
@@ -438,6 +457,17 @@ async fn fetch_nzb_url_with_limit(
                             .and_then(|u| u.path_segments()?.next_back().map(String::from))
                             .filter(|s| !s.is_empty())
                     });
+                    if dnzb_rcode.as_deref().is_some_and(|c| c != "200") || dnzb_rtext.is_some() {
+                        tracing::warn!(
+                            component = "http",
+                            url = %safe_url,
+                            status = status.as_u16(),
+                            attempt,
+                            dnzb_rcode = dnzb_rcode.as_deref().unwrap_or("-"),
+                            dnzb_rtext = dnzb_rtext.as_deref().unwrap_or("-"),
+                            "URL fetch response included indexer X-DNZB error header"
+                        );
+                    }
                     let initial_cap = resp
                         .content_length()
                         .map(|cl| (cl as usize).min(max_bytes).min(1024 * 1024))
@@ -445,17 +475,53 @@ async fn fetch_nzb_url_with_limit(
                     let mut bytes = Vec::with_capacity(initial_cap);
                     while let Some(chunk) = resp.chunk().await.map_err(|e| {
                         let clean = sanitize_reqwest_error(e, url, &safe_url);
+                        tracing::warn!(
+                            component = "http",
+                            url = %safe_url,
+                            status = status.as_u16(),
+                            attempt,
+                            bytes_read = bytes.len(),
+                            error = %clean,
+                            "Failed reading NZB response body"
+                        );
                         NzbError::Storage(format!(
                             "Failed reading NZB body from {safe_url}: {clean}"
                         ))
                     })? {
                         if bytes.len().saturating_add(chunk.len()) > max_bytes {
+                            tracing::warn!(
+                                component = "http",
+                                url = %safe_url,
+                                status = status.as_u16(),
+                                attempt,
+                                bytes_read = bytes.len(),
+                                chunk_len = chunk.len(),
+                                max_bytes,
+                                "URL fetch aborted: streaming response body exceeds limit"
+                            );
                             return Err(NzbError::Parse(format!(
                                 "URL response from {safe_url} exceeds maximum allowed size ({max_bytes} bytes)"
                             )));
                         }
                         bytes.extend_from_slice(&chunk);
                     }
+                    tracing::debug!(
+                        component = "http",
+                        url = %safe_url,
+                        status = status.as_u16(),
+                        attempt,
+                        proxy_mode = %route.mode,
+                        proxy_bypassed = route.bypassed,
+                        filename = filename.as_deref().unwrap_or("-"),
+                        dnzb_name = dnzb_name.as_deref().unwrap_or("-"),
+                        category_headers = ?category_headers,
+                        dnzb_category = dnzb_category.as_deref().unwrap_or("-"),
+                        category_id = category_id.as_deref().unwrap_or("-"),
+                        has_header_password = dnzb_password.is_some(),
+                        has_failure_url = dnzb_failure_url.is_some(),
+                        content_len = bytes.len(),
+                        "Fetched NZB URL"
+                    );
                     return Ok(FetchedNzb {
                         bytes,
                         filename,
@@ -468,8 +534,29 @@ async fn fetch_nzb_url_with_limit(
                         attempts: attempt,
                     });
                 } else if status.is_server_error() || status.as_u16() == 429 {
+                    tracing::warn!(
+                        component = "http",
+                        url = %safe_url,
+                        status = status.as_u16(),
+                        attempt,
+                        max_attempts,
+                        proxy_mode = %route.mode,
+                        dnzb_rcode = dnzb_rcode.as_deref().unwrap_or("-"),
+                        dnzb_rtext = dnzb_rtext.as_deref().unwrap_or("-"),
+                        "Retryable HTTP status fetching NZB URL"
+                    );
                     last_err = format!("HTTP {status} from {safe_url}");
                 } else {
+                    tracing::warn!(
+                        component = "http",
+                        url = %safe_url,
+                        status = status.as_u16(),
+                        attempt,
+                        proxy_mode = %route.mode,
+                        dnzb_rcode = dnzb_rcode.as_deref().unwrap_or("-"),
+                        dnzb_rtext = dnzb_rtext.as_deref().unwrap_or("-"),
+                        "Non-retryable HTTP status fetching NZB URL"
+                    );
                     return Err(NzbError::Storage(format!(
                         "URL fetch rejected with HTTP {status} from {safe_url}"
                     )));
@@ -477,16 +564,42 @@ async fn fetch_nzb_url_with_limit(
             }
             Err(e) => {
                 let clean = sanitize_reqwest_error(e, url, &safe_url);
+                tracing::warn!(
+                    component = "http",
+                    url = %safe_url,
+                    attempt,
+                    max_attempts,
+                    proxy_mode = %route.mode,
+                    error = %clean,
+                    "HTTP request error fetching NZB URL"
+                );
                 last_err = format!("HTTP request failed for {safe_url}: {clean}");
             }
         }
 
         if attempt < max_attempts {
-            let delay = Duration::from_millis(base_backoff_ms * (attempt as u64));
-            tokio::time::sleep(delay).await;
+            let backoff_ms = base_backoff_ms * (attempt as u64);
+            tracing::warn!(
+                component = "http",
+                url = %safe_url,
+                attempt,
+                next_attempt = attempt + 1,
+                max_attempts,
+                backoff_ms,
+                reason = %last_err,
+                "Retrying NZB URL fetch after backoff"
+            );
+            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
         }
     }
 
+    tracing::warn!(
+        component = "http",
+        url = %safe_url,
+        max_attempts,
+        reason = %last_err,
+        "URL fetch failed after exhausting retries"
+    );
     Err(NzbError::Storage(format!(
         "URL fetch failed after {max_attempts} attempts: {last_err}"
     )))

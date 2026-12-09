@@ -8,7 +8,29 @@ impl NzbEngine {
         raw: &[u8],
         opts: AddJobOptions,
     ) -> Result<AddJobOutcome> {
-        let entries = extract_nzbs_from_container(filename, raw)?;
+        let raw_len = raw.len();
+        let entries = extract_nzbs_from_container(filename, raw).inspect_err(|e| {
+            tracing::warn!(
+                component = "ingest",
+                filename = %filename,
+                raw_bytes = raw_len,
+                source_kind = if opts.source_kind.is_empty() { "upload" } else { opts.source_kind.as_str() },
+                error = %e,
+                "Failed extracting NZB from input/container"
+            );
+        })?;
+        if entries.len() != 1 || entries.first().is_some_and(|e| e.name != filename) {
+            let extracted_names: Vec<&str> =
+                entries.iter().take(20).map(|e| e.name.as_str()).collect();
+            tracing::debug!(
+                component = "ingest",
+                container = %filename,
+                raw_bytes = raw_len,
+                extracted_count = entries.len(),
+                extracted_names = ?extracted_names,
+                "Extracted NZB entries from container"
+            );
+        }
         self.ingest_extracted_nzb_entries(entries, opts).await
     }
 
@@ -19,7 +41,29 @@ impl NzbEngine {
         raw: Vec<u8>,
         opts: AddJobOptions,
     ) -> Result<AddJobOutcome> {
-        let entries = extract_nzbs_from_container_owned(filename, raw)?;
+        let raw_len = raw.len();
+        let entries = extract_nzbs_from_container_owned(filename, raw).inspect_err(|e| {
+            tracing::warn!(
+                component = "ingest",
+                filename = %filename,
+                raw_bytes = raw_len,
+                source_kind = if opts.source_kind.is_empty() { "upload" } else { opts.source_kind.as_str() },
+                error = %e,
+                "Failed extracting NZB from input/container"
+            );
+        })?;
+        if entries.len() != 1 || entries.first().is_some_and(|e| e.name != filename) {
+            let extracted_names: Vec<&str> =
+                entries.iter().take(20).map(|e| e.name.as_str()).collect();
+            tracing::debug!(
+                component = "ingest",
+                container = %filename,
+                raw_bytes = raw_len,
+                extracted_count = entries.len(),
+                extracted_names = ?extracted_names,
+                "Extracted NZB entries from container"
+            );
+        }
         self.ingest_extracted_nzb_entries(entries, opts).await
     }
 
@@ -52,6 +96,12 @@ impl NzbEngine {
                     if entries_count_is_one(&all_ids, &all_warnings) {
                         return Err(e);
                     }
+                    tracing::warn!(
+                        component = "ingest",
+                        entry = %entry.name,
+                        error = %e,
+                        "Skipped invalid NZB entry from container"
+                    );
                     all_warnings.push(format!("Skipped '{}': {e}", entry.name));
                 }
             }
@@ -116,6 +166,20 @@ impl NzbEngine {
         }
         opts.source_origin = url.to_string();
         opts.original_filename = Some(fname.clone());
+
+        tracing::debug!(
+            component = "ingest",
+            url = %redact_url_secrets(url),
+            source_kind = %opts.source_kind,
+            filename = %fname,
+            dnzb_name = fetched.dnzb_name.as_deref().unwrap_or("-"),
+            header_cats = ?opts.indexer_header_cats,
+            has_header_password = fetched.dnzb_password.is_some(),
+            has_failure_url = fetched.dnzb_failure_url.is_some(),
+            bytes = fetched.bytes.len(),
+            attempts = fetched.attempts,
+            "Fetched NZB URL for ingestion"
+        );
 
         self.add_nzb_bytes(&fname, &fetched.bytes, opts).await
     }
@@ -209,6 +273,21 @@ impl NzbEngine {
         self.store
             .insert_placeholder_job_with_fetch(&placeholder, &url, &opts_json)?;
 
+        tracing::info!(
+            component = "ingest",
+            nzo_id = %nzo_id,
+            source_kind = %placeholder.source.kind,
+            url = %safe_url,
+            name = %placeholder.name,
+            explicit_cat = opts.category.as_deref().unwrap_or("-"),
+            category = %placeholder.category,
+            category_source = %resolved.matched_source,
+            priority = %placeholder.priority.label(),
+            pp = placeholder.pp_level.as_i32(),
+            has_password = opts.password.is_some(),
+            "Queued async URL fetch placeholder"
+        );
+
         self.spawn_url_fetch_task(nzo_id.clone(), url, opts);
 
         Ok(nzo_id)
@@ -245,11 +324,23 @@ impl NzbEngine {
                 if opts.failure_url.is_none() && job.failure_url.is_some() {
                     opts.failure_url = job.failure_url.clone();
                 }
+                tracing::info!(
+                    component = "ingest",
+                    nzo_id = %job.nzo_id,
+                    url = %redact_url_secrets(&pf.raw_url),
+                    "Resuming pending async URL fetch after restart"
+                );
                 self.spawn_url_fetch_task(job.nzo_id, pf.raw_url, opts);
             } else {
                 let eng = Arc::clone(self);
                 let nzo_id = job.nzo_id;
                 let safe_url = job.source.origin;
+                tracing::warn!(
+                    component = "ingest",
+                    nzo_id = %nzo_id,
+                    url = %safe_url,
+                    "Failing orphaned URL fetch placeholder without stored URL after restart"
+                );
                 tokio::spawn(async move {
                     eng.fail_url_placeholder(
                         &nzo_id,
@@ -288,12 +379,26 @@ impl NzbEngine {
             };
 
             if eng.is_shutdown_requested() || eng.cancelled_jobs.lock().contains(&bg_nzo_id) {
+                tracing::debug!(
+                    component = "ingest",
+                    nzo_id = %bg_nzo_id,
+                    url = %safe_url,
+                    "Async URL fetch aborted (shutdown or job cancelled)"
+                );
                 return;
             }
 
             let current_placeholder = match eng.store.get_job(&bg_nzo_id) {
                 Ok(Some(j)) if j.status == JobStatus::Fetching => j,
-                _ => return,
+                _ => {
+                    tracing::debug!(
+                        component = "ingest",
+                        nzo_id = %bg_nzo_id,
+                        url = %safe_url,
+                        "Async URL fetch discarded because placeholder no longer exists or is not Fetching"
+                    );
+                    return;
+                }
             };
 
             match fetch_res {
@@ -320,6 +425,20 @@ impl NzbEngine {
                     }
                     bg_opts.source_origin = safe_url.clone();
                     bg_opts.original_filename = Some(fname.clone());
+
+                    tracing::debug!(
+                        component = "ingest",
+                        nzo_id = %bg_nzo_id,
+                        url = %safe_url,
+                        filename = %safe_fname,
+                        dnzb_name = fetched.dnzb_name.as_deref().unwrap_or("-"),
+                        header_cats = ?bg_opts.indexer_header_cats,
+                        has_header_password = fetched.dnzb_password.is_some(),
+                        has_failure_url = fetched.dnzb_failure_url.is_some(),
+                        bytes = fetched.bytes.len(),
+                        attempts = fetched.attempts,
+                        "Async URL fetch received payload and headers"
+                    );
 
                     let entries = match extract_nzbs_from_container(&fname, &fetched.bytes) {
                         Ok(e) if !e.is_empty() => e,
@@ -348,7 +467,22 @@ impl NzbEngine {
                         }
                     };
 
+                    let entries_count = entries.len();
+                    if entries_count != 1 || entries.first().is_some_and(|e| e.name != fname) {
+                        let extracted_names: Vec<&str> =
+                            entries.iter().take(20).map(|e| e.name.as_str()).collect();
+                        tracing::debug!(
+                            component = "ingest",
+                            nzo_id = %bg_nzo_id,
+                            container = %safe_fname,
+                            extracted_count = entries_count,
+                            extracted_names = ?extracted_names,
+                            "Extracted NZB entries from fetched URL container"
+                        );
+                    }
+
                     let mut replaced_placeholder = false;
+                    let mut extra_nzo_ids = Vec::new();
                     let mut last_parse_err: Option<String> = None;
                     let mut last_rejection: Option<String> = None;
 
@@ -379,35 +513,47 @@ impl NzbEngine {
                                     last_parse_err = Some(e.to_string());
                                 }
                             }
-                        } else {
-                            let _ = eng
-                                .ingest_single_nzb_inner(
-                                    &entry.name,
-                                    &entry.bytes,
-                                    single_opts,
-                                    None,
-                                )
-                                .await;
+                        } else if let Ok(out) = eng
+                            .ingest_single_nzb_inner(&entry.name, &entry.bytes, single_opts, None)
+                            .await
+                        {
+                            extra_nzo_ids.extend(out.nzo_ids);
                         }
                     }
 
-                    if !replaced_placeholder {
-                        if let Some(rej) = last_rejection.filter(|_| last_parse_err.is_none()) {
-                            if let Ok(Some(_)) = eng.store.take_fetching_placeholder_job(&bg_nzo_id)
-                            {
-                                let safe_rej = redact_urls_in_text(&rej.replace(&url, &safe_url));
-                                let _ = eng.store.record_warning("WARNING", &safe_rej);
-                            }
-                        } else {
-                            eng.fail_url_placeholder(
-                                &bg_nzo_id,
-                                &url,
-                                &safe_url,
-                                &format!("Empty NZB file {safe_fname}"),
-                                last_parse_err.as_deref(),
-                            )
-                            .await;
+                    if replaced_placeholder {
+                        tracing::info!(
+                            component = "ingest",
+                            nzo_id = %bg_nzo_id,
+                            url = %safe_url,
+                            filename = %safe_fname,
+                            extracted_entries = entries_count,
+                            extra_jobs = extra_nzo_ids.len(),
+                            attempts = fetched.attempts,
+                            bytes = fetched.bytes.len(),
+                            "Async URL fetch completed and replaced placeholder"
+                        );
+                    } else if let Some(rej) = last_rejection.filter(|_| last_parse_err.is_none()) {
+                        if let Ok(Some(_)) = eng.store.take_fetching_placeholder_job(&bg_nzo_id) {
+                            let safe_rej = redact_urls_in_text(&rej.replace(&url, &safe_url));
+                            tracing::warn!(
+                                component = "ingest",
+                                nzo_id = %bg_nzo_id,
+                                url = %safe_url,
+                                reason = %safe_rej,
+                                "Async URL fetch placeholder removed after rejection"
+                            );
+                            let _ = eng.store.record_warning("WARNING", &safe_rej);
                         }
+                    } else {
+                        eng.fail_url_placeholder(
+                            &bg_nzo_id,
+                            &url,
+                            &safe_url,
+                            &format!("Empty NZB file {safe_fname}"),
+                            last_parse_err.as_deref(),
+                        )
+                        .await;
                     }
                 }
                 Err(e) => {
@@ -439,15 +585,27 @@ impl NzbEngine {
         let fail_msg =
             sanitize_error_paths_for_config(&format!("URL Fetching failed; {clean_suffix}"), &cfg);
         let mut actions = vec![fail_msg.clone()];
+        let mut clean_extra_detail: Option<String> = None;
         if let Some(detail) = extra_detail {
             let clean_detail = sanitize_error_paths_for_config(
                 &redact_urls_in_text(&detail.replace(raw_url, safe_url)),
                 &cfg,
             );
             if !clean_detail.is_empty() && clean_detail != fail_msg {
+                clean_extra_detail = Some(clean_detail.clone());
                 actions.push(clean_detail);
             }
         }
+        tracing::warn!(
+            component = "ingest",
+            nzo_id = %placeholder.nzo_id,
+            url = %safe_url,
+            name = %placeholder.name,
+            category = %placeholder.category,
+            reason = %fail_msg,
+            detail = clean_extra_detail.as_deref().unwrap_or("-"),
+            "Async URL fetch failed"
+        );
         placeholder.status = JobStatus::Failed;
         placeholder.fail_message = fail_msg.clone();
         placeholder.completed_at = Some(Timestamp::now().as_second());
@@ -491,7 +649,18 @@ impl NzbEngine {
         placeholder: Option<&JobRecord>,
     ) -> Result<AddJobOutcome> {
         let cfg = self.config_snapshot();
-        let report = parse_nzb(raw, cfg.allow_incomplete_nzb)?;
+        let ph_nzo_id = placeholder.map(|p| p.nzo_id.as_str()).unwrap_or("");
+        let report = parse_nzb(raw, cfg.allow_incomplete_nzb).inspect_err(|e| {
+            tracing::warn!(
+                component = "ingest",
+                nzo_id = ph_nzo_id,
+                entry_name = %entry_name,
+                raw_bytes = raw.len(),
+                allow_incomplete = cfg.allow_incomplete_nzb,
+                error = %e,
+                "Rejected NZB: parse error"
+            );
+        })?;
         let nzb = report.document;
 
         // Derive base display name (stripping `.nzb` and `{{cat}}` prefix / `{{pw}}`)
@@ -507,6 +676,7 @@ impl NzbEngine {
                     .to_string()
             });
 
+        let filename_prefix_cat = extract_filename_category_prefix(entry_name).map(|(c, _)| c);
         let (pref_stripped_name, filename_pw) = {
             let without_cat = extract_filename_category_prefix(&raw_base_name)
                 .map(|(_, rest)| {
@@ -548,10 +718,27 @@ impl NzbEngine {
         );
 
         let mut category = resolved.category;
+        let mut category_source = resolved.matched_source;
         let mut pp_level = resolved.pp_level;
         let mut priority = resolved.priority;
         let mut script = resolved.script;
         let mut fail_immediately: Option<String> = None;
+
+        struct PreScriptAudit {
+            script: String,
+            decision: &'static str,
+            exit_code: i32,
+            category: String,
+            priority: &'static str,
+            pp: i32,
+            override_script: String,
+            overrode_name: bool,
+            overrode_category: bool,
+            overrode_pp: bool,
+            overrode_priority: bool,
+            overrode_script: bool,
+        }
+        let mut pre_script_audit: Option<PreScriptAudit> = None;
 
         // Pre-Queue Script hook via `NZBRUSH_*` env vars
         if let Some(ref pre_script) = cfg.pre_script {
@@ -574,10 +761,31 @@ impl NzbEngine {
                     &opts.source_origin,
                     &[&cfg.api_key, &cfg.nzb_key],
                 )
-                .await?;
+                .await
+                .inspect_err(|e| {
+                    tracing::warn!(
+                        component = "ingest",
+                        nzo_id = ph_nzo_id,
+                        name = %job_name,
+                        script = %pre_script,
+                        error = %e,
+                        "Pre-queue script execution failed"
+                    );
+                })?;
 
                 match pre_res.accept_code {
                     0 => {
+                        tracing::warn!(
+                            component = "ingest",
+                            nzo_id = ph_nzo_id,
+                            name = %job_name,
+                            script = %pre_script,
+                            decision = "reject",
+                            exit_code = pre_res.exit_code,
+                            category = %category,
+                            category_source = %category_source,
+                            "Pre-queue script rejected NZB"
+                        );
                         return Ok(AddJobOutcome {
                             accepted: false,
                             nzo_ids: Vec::new(),
@@ -593,6 +801,12 @@ impl NzbEngine {
                     }
                     _ => {}
                 }
+
+                let overrode_name = pre_res.override_name.is_some();
+                let overrode_category = pre_res.override_category.is_some();
+                let overrode_pp = pre_res.override_pp.is_some();
+                let overrode_priority = pre_res.override_priority.is_some();
+                let overrode_script = pre_res.override_script.is_some();
 
                 if let Some(n) = pre_res.override_name {
                     job_name = n;
@@ -610,6 +824,7 @@ impl NzbEngine {
                         pre_res.override_script.as_deref(),
                     );
                     category = re.category;
+                    category_source = format!("pre_script:{pre_script}({})", re.matched_source);
                     pp_level = pre_res.override_pp.unwrap_or(re.pp_level);
                     priority = pre_res.override_priority.unwrap_or(re.priority);
                     script = pre_res.override_script.unwrap_or(re.script);
@@ -624,6 +839,28 @@ impl NzbEngine {
                         priority = pr;
                     }
                 }
+
+                let decision = if pre_res.accept_code == 2 {
+                    "fail"
+                } else if priority == Priority::Paused {
+                    "pause"
+                } else {
+                    "accept"
+                };
+                pre_script_audit = Some(PreScriptAudit {
+                    script: pre_script.clone(),
+                    decision,
+                    exit_code: pre_res.exit_code,
+                    category: category.clone(),
+                    priority: priority.label(),
+                    pp: pp_level.as_i32(),
+                    override_script: script.clone(),
+                    overrode_name,
+                    overrode_category,
+                    overrode_pp,
+                    overrode_priority,
+                    overrode_script,
+                });
             }
         }
 
@@ -632,6 +869,7 @@ impl NzbEngine {
             || priority == Priority::Paused
             || placeholder.map(|ph| ph.paused).unwrap_or(false);
         let mut duplicate_of: Option<String> = None;
+        let mut dup_audit: Option<(DupAction, String, String)> = None;
         if fail_immediately.is_none() {
             let mut dup_decision =
                 check_duplicate(&self.store, &cfg, &job_name, &nzb.content_hash)?;
@@ -694,6 +932,31 @@ impl NzbEngine {
                 } => match action {
                     DupAction::Off => {}
                     DupAction::Ignore => {
+                        if let Some(ref pa) = pre_script_audit {
+                            tracing::info!(
+                                component = "ingest",
+                                nzo_id = ph_nzo_id,
+                                name = %job_name,
+                                script = %pa.script,
+                                decision = pa.decision,
+                                exit_code = pa.exit_code,
+                                category = %pa.category,
+                                priority = pa.priority,
+                                pp = pa.pp,
+                                script_override = if pa.override_script.is_empty() { "-" } else { pa.override_script.as_str() },
+                                "Pre-queue script decision"
+                            );
+                        }
+                        tracing::warn!(
+                            component = "ingest",
+                            nzo_id = ph_nzo_id,
+                            name = %job_name,
+                            dup_type = classify_dup_type(&reason),
+                            action = "ignore",
+                            matched_existing = %matched_nzo_id,
+                            reason = %reason,
+                            "Duplicate NZB ignored"
+                        );
                         return Ok(AddJobOutcome {
                             accepted: false,
                             nzo_ids: Vec::new(),
@@ -704,14 +967,17 @@ impl NzbEngine {
                     DupAction::Pause => {
                         paused = true;
                         priority = Priority::Duplicate;
+                        dup_audit = Some((action, matched_nzo_id.clone(), reason));
                         duplicate_of = Some(matched_nzo_id);
                     }
                     DupAction::Fail => {
                         fail_immediately = Some(format!("Duplicate rejected: {reason}"));
+                        dup_audit = Some((action, matched_nzo_id.clone(), reason));
                         duplicate_of = Some(matched_nzo_id);
                     }
                     DupAction::Tag => {
                         job_name = format!("DUPLICATE {job_name}");
+                        dup_audit = Some((action, matched_nzo_id.clone(), reason));
                         duplicate_of = Some(matched_nzo_id);
                     }
                 },
@@ -719,12 +985,24 @@ impl NzbEngine {
         }
 
         // Resolve initial password (manual > filename > nzb meta > indexer header)
-        let effective_pw = opts
-            .password
-            .clone()
-            .or(filename_pw)
-            .or_else(|| nzb.meta.password.clone())
-            .or_else(|| opts.indexer_header_pw.clone());
+        let (effective_pw, password_source) = if let Some(pw) = opts.password.clone() {
+            (Some(pw), "manual")
+        } else if let Some(pw) = filename_pw {
+            (Some(pw), "filename")
+        } else if let Some(pw) = nzb.meta.password.clone() {
+            (Some(pw), "nzb_meta")
+        } else if let Some(pw) = opts.indexer_header_pw.clone() {
+            (Some(pw), "indexer_header")
+        } else {
+            (None, "none")
+        };
+
+        let explicit_cat_log = opts.category.clone();
+        let indexer_header_cats_log = opts.indexer_header_cats.clone();
+        let rss_rule_cat_log = opts.rss_rule_cat.clone();
+        let rss_feed_cat_log = opts.rss_feed_cat.clone();
+        let rss_entry_cat_log = opts.rss_entry_cat.clone();
+        let watch_subdir_cat_log = opts.watch_subdir_cat.clone();
 
         let (nzo_id, work_dir, order, created_at) = match placeholder {
             Some(ph) => (
@@ -799,6 +1077,13 @@ impl NzbEngine {
         if placeholder.is_some() {
             let replaced = self.store.replace_placeholder_job_with_nzb(&job, &nzb)?;
             if !replaced {
+                tracing::warn!(
+                    component = "ingest",
+                    nzo_id = %nzo_id,
+                    name = %job.name,
+                    reason = "Placeholder job was removed before fetch finished",
+                    "Discarded fetched NZB because placeholder was removed"
+                );
                 return Ok(AddJobOutcome {
                     accepted: false,
                     nzo_ids: Vec::new(),
@@ -827,7 +1112,218 @@ impl NzbEngine {
             self.store.insert_job(&job, &nzb)?;
         }
 
+        if let Some(ref pa) = pre_script_audit {
+            if pa.decision == "fail" {
+                tracing::warn!(
+                    component = "ingest",
+                    nzo_id = %nzo_id,
+                    name = %job.name,
+                    script = %pa.script,
+                    decision = pa.decision,
+                    exit_code = pa.exit_code,
+                    category = %pa.category,
+                    priority = pa.priority,
+                    pp = pa.pp,
+                    script_override = if pa.override_script.is_empty() { "-" } else { pa.override_script.as_str() },
+                    overrode_name = pa.overrode_name,
+                    overrode_category = pa.overrode_category,
+                    overrode_pp = pa.overrode_pp,
+                    overrode_priority = pa.overrode_priority,
+                    overrode_script = pa.overrode_script,
+                    "Pre-queue script marked job as failed"
+                );
+            } else {
+                tracing::info!(
+                    component = "ingest",
+                    nzo_id = %nzo_id,
+                    name = %job.name,
+                    script = %pa.script,
+                    decision = pa.decision,
+                    exit_code = pa.exit_code,
+                    category = %pa.category,
+                    priority = pa.priority,
+                    pp = pa.pp,
+                    script_override = if pa.override_script.is_empty() { "-" } else { pa.override_script.as_str() },
+                    overrode_name = pa.overrode_name,
+                    overrode_category = pa.overrode_category,
+                    overrode_pp = pa.overrode_pp,
+                    overrode_priority = pa.overrode_priority,
+                    overrode_script = pa.overrode_script,
+                    "Pre-queue script decision"
+                );
+            }
+        }
+
+        if let Some((action, matched_existing, reason)) = dup_audit {
+            let dup_type = classify_dup_type(&reason);
+            let action_label = dup_action_label(action);
+            if action == DupAction::Fail {
+                tracing::warn!(
+                    component = "ingest",
+                    nzo_id = %nzo_id,
+                    name = %job.name,
+                    dup_type,
+                    action = action_label,
+                    matched_existing = %matched_existing,
+                    reason = %reason,
+                    "Duplicate NZB rejected as failed"
+                );
+            } else {
+                tracing::info!(
+                    component = "ingest",
+                    nzo_id = %nzo_id,
+                    name = %job.name,
+                    dup_type,
+                    action = action_label,
+                    matched_existing = %matched_existing,
+                    reason = %reason,
+                    "Duplicate NZB handled"
+                );
+            }
+        }
+
+        if !report.warnings.is_empty() {
+            tracing::warn!(
+                component = "ingest",
+                nzo_id = %nzo_id,
+                warnings_count = report.warnings.len(),
+                warnings = ?report.warnings,
+                "NZB parsed with warnings"
+            );
+        }
+
+        let files_total = nzb.files.len();
+        let mut data_files = 0usize;
+        let mut par2_index_files = 0usize;
+        let mut par2_vol_files = 0usize;
+        let mut par2_vol_slices = 0usize;
+        for f in &nzb.files {
+            if f.is_par2_recovery_volume() {
+                par2_vol_files += 1;
+                par2_vol_slices = par2_vol_slices.saturating_add(
+                    nzbrush_core::nzb::par2_volume_slice_count(&f.filename).unwrap_or(0),
+                );
+            } else if f.is_par2() {
+                par2_index_files += 1;
+            } else {
+                data_files += 1;
+            }
+        }
+        let total_segments = nzb.total_segments();
+        let incomplete_files_dropped = report
+            .warnings
+            .iter()
+            .filter(|w| {
+                let l = w.to_ascii_lowercase();
+                l.contains("dropped") || l.contains("empty") || l.contains("skipped")
+            })
+            .count();
+
+        tracing::info!(
+            component = "ingest",
+            nzo_id = %nzo_id,
+            name = %job.name,
+            source_kind = %job.source.kind,
+            original_filename = job.source.original_filename.as_deref().unwrap_or("-"),
+            status = %job.status.as_str(),
+            category = %job.category,
+            category_source = %category_source,
+            effective_pp = job.pp_level.as_i32(),
+            priority = %job.priority.label(),
+            script = if job.script.is_empty() { "-" } else { job.script.as_str() },
+            has_password = job.password.is_some(),
+            password_source,
+            files_total,
+            data_files,
+            par2_index_files,
+            par2_vol_files,
+            par2_vol_slices,
+            total_segments,
+            bytes_total = job.bytes_total,
+            incomplete_nzb = report.incomplete,
+            recovered_incomplete = report.recovered_incomplete,
+            incomplete_files_dropped,
+            replaced_placeholder = placeholder.is_some(),
+            "Accepted NZB job"
+        );
+
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            let nzb_meta_cat = nzb.meta.all_categories();
+            let mut nzb_groups: Vec<&str> = Vec::new();
+            for f in &nzb.files {
+                for g in &f.groups {
+                    let g_str = g.as_str();
+                    if !nzb_groups.contains(&g_str) {
+                        nzb_groups.push(g_str);
+                        if nzb_groups.len() >= 20 {
+                            break;
+                        }
+                    }
+                }
+                if nzb_groups.len() >= 20 {
+                    break;
+                }
+            }
+            tracing::debug!(
+                component = "ingest",
+                nzo_id = %nzo_id,
+                resolved_cat = %job.category,
+                category_source = %category_source,
+                explicit_cat = explicit_cat_log.as_deref().unwrap_or("-"),
+                indexer_header_cats = ?indexer_header_cats_log,
+                filename_prefix_cat = filename_prefix_cat.as_deref().unwrap_or("-"),
+                rss_rule_cat = rss_rule_cat_log.as_deref().unwrap_or("-"),
+                rss_feed_cat = rss_feed_cat_log.as_deref().unwrap_or("-"),
+                rss_entry_cat = rss_entry_cat_log.as_deref().unwrap_or("-"),
+                watch_subdir_cat = watch_subdir_cat_log.as_deref().unwrap_or("-"),
+                nzb_meta_cat = ?nzb_meta_cat,
+                nzb_groups = ?nzb_groups,
+                "Category resolution inputs"
+            );
+
+            const MAX_MANIFEST_FILES: usize = 100;
+            for (idx, f) in nzb.files.iter().take(MAX_MANIFEST_FILES).enumerate() {
+                let role = if f.is_par2_recovery_volume() {
+                    "par2_vol"
+                } else if f.is_par2() {
+                    "par2_index"
+                } else {
+                    "data"
+                };
+                let par2_slices =
+                    nzbrush_core::nzb::par2_volume_slice_count(&f.filename).unwrap_or(0);
+                tracing::debug!(
+                    component = "ingest",
+                    nzo_id = %nzo_id,
+                    idx,
+                    filename = %f.filename,
+                    segments = f.segments.len(),
+                    bytes = f.declared_bytes(),
+                    role,
+                    par2_slices,
+                    "NZB manifest file"
+                );
+            }
+            if nzb.files.len() > MAX_MANIFEST_FILES {
+                tracing::debug!(
+                    component = "ingest",
+                    nzo_id = %nzo_id,
+                    omitted_files = nzb.files.len() - MAX_MANIFEST_FILES,
+                    files_total = nzb.files.len(),
+                    "NZB manifest truncated"
+                );
+            }
+        }
+
         if let Some(fail_reason) = fail_immediately {
+            tracing::warn!(
+                component = "ingest",
+                nzo_id = %nzo_id,
+                name = %job_name,
+                category = %category,
+                reason = %fail_reason,
+                "Job finalized immediately as Failed during ingest"
+            );
             self.record_history_entry(&job, 0, 0)?;
             self.notifier
                 .dispatch(
@@ -879,11 +1375,27 @@ impl NzbEngine {
             .watch_scanner
             .discover_candidates(&watch_dir, require_two_pass_stability)?;
         report.skipped_in_progress = skipped;
+        if candidates.is_empty() {
+            if !report.skipped_in_progress.is_empty() {
+                tracing::debug!(
+                    component = "watch",
+                    skipped_in_progress = report.skipped_in_progress.len(),
+                    "Watch scan deferred in-progress files"
+                );
+            }
+            return Ok(report);
+        }
 
         for cand in candidates {
             let raw = match std::fs::read(&cand.path) {
                 Ok(b) => b,
                 Err(e) => {
+                    tracing::warn!(
+                        component = "watch",
+                        file = %cand.filename,
+                        error = %e,
+                        "Failed reading watch folder file"
+                    );
                     report.failed_files.push((cand.path, e.to_string()));
                     continue;
                 }
@@ -897,18 +1409,45 @@ impl NzbEngine {
             };
             match self.add_nzb_bytes(&cand.filename, &raw, opts).await {
                 Ok(out) if out.accepted => {
+                    let single_nzo_id = if out.nzo_ids.len() == 1 {
+                        out.nzo_ids[0].as_str()
+                    } else {
+                        ""
+                    };
+                    let removed = std::fs::remove_file(&cand.path).is_ok();
+                    tracing::info!(
+                        component = "watch",
+                        nzo_id = single_nzo_id,
+                        file = %cand.filename,
+                        subdir_cat = cand.subdir_category.as_deref().unwrap_or("-"),
+                        enqueued = out.nzo_ids.len(),
+                        nzo_ids = ?out.nzo_ids,
+                        removed,
+                        "Ingested NZB from watch folder"
+                    );
                     report.enqueued_jobs.extend(out.nzo_ids);
-                    if std::fs::remove_file(&cand.path).is_ok() {
+                    if removed {
                         report.removed_files.push(cand.path);
                     }
                 }
                 Ok(out) => {
-                    report.failed_files.push((
-                        cand.path,
-                        out.rejected_reason.unwrap_or_else(|| "Rejected".into()),
-                    ));
+                    let reason = out.rejected_reason.unwrap_or_else(|| "Rejected".into());
+                    tracing::warn!(
+                        component = "watch",
+                        file = %cand.filename,
+                        subdir_cat = cand.subdir_category.as_deref().unwrap_or("-"),
+                        reason = %reason,
+                        "Watch folder NZB rejected"
+                    );
+                    report.failed_files.push((cand.path, reason));
                 }
                 Err(e) => {
+                    tracing::warn!(
+                        component = "watch",
+                        file = %cand.filename,
+                        error = %e,
+                        "Failed ingesting watch folder file"
+                    );
                     report.failed_files.push((cand.path, e.to_string()));
                 }
             }
@@ -943,6 +1482,15 @@ impl NzbEngine {
             report.feeds_polled += 1;
             let (entries, url_errors) = fetch_rss_feed_detailed(cfg, feed).await;
             for (bad_url, err_msg) in &url_errors {
+                let safe_bad_url = redact_url_secrets(bad_url);
+                let safe_err = redact_urls_in_text(err_msg);
+                tracing::warn!(
+                    component = "rss",
+                    feed = %feed.name,
+                    url = %safe_bad_url,
+                    error = %safe_err,
+                    "RSS feed URL fetch failed"
+                );
                 report.warnings.push(format!(
                     "RSS feed '{}' URL '{}' failed: {err_msg}",
                     feed.name, bad_url
@@ -962,6 +1510,10 @@ impl NzbEngine {
             let is_first_poll = existing.is_empty();
             let existing_guids: HashSet<String> = existing.iter().map(|i| i.guid.clone()).collect();
             let existing_urls: HashSet<String> = existing.iter().map(|i| i.url.clone()).collect();
+            let total_entries = entries.len();
+            let mut seeded_count = 0usize;
+            let mut feed_enqueued = 0usize;
+            let mut feed_rejected = 0usize;
 
             for entry in entries {
                 report.items_seen += 1;
@@ -987,6 +1539,7 @@ impl NzbEngine {
                         nzo_id: None,
                     };
                     self.store.upsert_rss_item(&rec)?;
+                    seeded_count += 1;
                     continue;
                 }
 
@@ -1007,6 +1560,14 @@ impl NzbEngine {
 
                 if !eval.accepted {
                     report.items_rejected += 1;
+                    feed_rejected += 1;
+                    tracing::debug!(
+                        component = "rss",
+                        feed = %feed.name,
+                        title = %entry.title,
+                        matched_rule = ?eval.matched_rule_index,
+                        "RSS item rejected by filter rules"
+                    );
                     let rec = RssItemRecord {
                         feed_name: feed.name.clone(),
                         guid: entry.guid.clone(),
@@ -1038,7 +1599,18 @@ impl NzbEngine {
 
                 match self.add_nzb_url(&entry.url, opts).await {
                     Ok(add_out) if add_out.accepted => {
+                        feed_enqueued += 1;
                         let first_id = add_out.nzo_ids.first().cloned();
+                        tracing::info!(
+                            component = "rss",
+                            nzo_id = first_id.as_deref().unwrap_or(""),
+                            feed = %feed.name,
+                            title = %entry.title,
+                            matched_rule = ?eval.matched_rule_index,
+                            rule_cat = eval.category.as_deref().unwrap_or("-"),
+                            is_cart = feed.is_cart,
+                            "Enqueued RSS item"
+                        );
                         if let Some(ref id) = first_id {
                             report.items_enqueued.push((
                                 feed.name.clone(),
@@ -1061,15 +1633,49 @@ impl NzbEngine {
                             self.store.upsert_rss_item(&rec)?;
                         }
                     }
-                    Ok(_) => {
+                    Ok(add_out) => {
                         report.items_rejected += 1;
+                        feed_rejected += 1;
+                        tracing::warn!(
+                            component = "rss",
+                            feed = %feed.name,
+                            title = %entry.title,
+                            reason = add_out.rejected_reason.as_deref().unwrap_or("rejected"),
+                            "RSS item rejected during NZB ingest"
+                        );
                     }
                     Err(e) => {
+                        let safe_err = redact_urls_in_text(&e.to_string());
+                        tracing::warn!(
+                            component = "rss",
+                            feed = %feed.name,
+                            title = %entry.title,
+                            url = %redact_url_secrets(&entry.url),
+                            error = %safe_err,
+                            "RSS item NZB fetch failed"
+                        );
                         report
                             .warnings
                             .push(format!("RSS item '{}' fetch failed: {e}", entry.title));
                     }
                 }
+            }
+
+            if seeded_count > 0 {
+                tracing::info!(
+                    component = "rss",
+                    feed = %feed.name,
+                    seeded = seeded_count,
+                    "Seeded initial RSS feed items as seen"
+                );
+            } else if feed_enqueued == 0 && url_errors.is_empty() {
+                tracing::trace!(
+                    component = "rss",
+                    feed = %feed.name,
+                    entries = total_entries,
+                    rejected = feed_rejected,
+                    "RSS feed poll completed with no new downloads"
+                );
             }
 
             if feed.is_cart {
@@ -1110,6 +1716,21 @@ impl NzbEngine {
                 }
             }
         }
+        if !added.is_empty() {
+            tracing::info!(
+                component = "rss",
+                feed = %feed_name,
+                enqueued = added.len(),
+                nzo_ids = ?added,
+                "Re-evaluated stored RSS feed items and enqueued matches"
+            );
+        } else {
+            tracing::debug!(
+                component = "rss",
+                feed = %feed_name,
+                "Re-evaluated stored RSS feed items with no new downloads"
+            );
+        }
         Ok(added)
     }
 
@@ -1131,6 +1752,12 @@ impl NzbEngine {
         let due = due_schedules_at(&items, now);
         let count = due.len();
         for item in due {
+            tracing::info!(
+                component = "schedule",
+                schedule_id = %item.id,
+                action = ?item.action,
+                "Executing due schedule action"
+            );
             match &item.action {
                 ScheduleAction::PauseDownload => {
                     self.pause_global(Some(format!("Schedule {}", item.id)))
@@ -1138,10 +1765,24 @@ impl NzbEngine {
                 }
                 ScheduleAction::ResumeDownload => self.resume_global().await,
                 ScheduleAction::ScanWatchDir => {
-                    let _ = self.scan_watch_dir(false).await;
+                    if let Err(e) = self.scan_watch_dir(false).await {
+                        tracing::warn!(
+                            component = "schedule",
+                            schedule_id = %item.id,
+                            error = %e,
+                            "Scheduled watch directory scan failed"
+                        );
+                    }
                 }
                 ScheduleAction::ReadRss => {
-                    let _ = self.poll_rss(false).await;
+                    if let Err(e) = self.poll_rss(false).await {
+                        tracing::warn!(
+                            component = "schedule",
+                            schedule_id = %item.id,
+                            error = %e,
+                            "Scheduled RSS poll failed"
+                        );
+                    }
                 }
                 ScheduleAction::Backup => {
                     let bpath = self
@@ -1149,10 +1790,35 @@ impl NzbEngine {
                         .lock()
                         .admin_dir
                         .join(format!("backup_{}.db", now.as_second()));
-                    let _ = self.store.backup_to(&bpath);
+                    match self.store.backup_to(&bpath) {
+                        Ok(()) => {
+                            tracing::info!(
+                                component = "schedule",
+                                schedule_id = %item.id,
+                                backup_path = %bpath.display(),
+                                "Scheduled state backup completed"
+                            );
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                component = "schedule",
+                                schedule_id = %item.id,
+                                backup_path = %bpath.display(),
+                                error = %e,
+                                "Scheduled state backup failed"
+                            );
+                        }
+                    }
                 }
                 ScheduleAction::PurgeHistory => {
-                    let _ = self.store.purge_history();
+                    if let Err(e) = self.store.purge_history() {
+                        tracing::warn!(
+                            component = "schedule",
+                            schedule_id = %item.id,
+                            error = %e,
+                            "Scheduled history purge failed"
+                        );
+                    }
                 }
                 ScheduleAction::ResetQuota => {
                     self.reset_quota();
@@ -1170,4 +1836,22 @@ impl NzbEngine {
 
 fn entries_count_is_one(ids: &[String], warnings: &[String]) -> bool {
     ids.is_empty() && warnings.is_empty()
+}
+
+fn classify_dup_type(reason: &str) -> &'static str {
+    if reason.starts_with("Smart") || reason.contains("Smart duplicate") {
+        "smart"
+    } else {
+        "exact"
+    }
+}
+
+fn dup_action_label(action: DupAction) -> &'static str {
+    match action {
+        DupAction::Off => "off",
+        DupAction::Ignore => "ignore",
+        DupAction::Pause => "pause",
+        DupAction::Fail => "fail",
+        DupAction::Tag => "tag",
+    }
 }

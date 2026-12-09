@@ -35,10 +35,21 @@ impl NzbEngine {
 
     pub(super) fn abort_active_streams_for_job(&self, nzo_id: &str) {
         let streams = self.active_streams.lock();
+        let mut aborted = 0usize;
         for entry in streams.iter() {
             if entry.nzo_id == nzo_id {
                 entry.control.request_abort();
+                aborted += 1;
             }
+        }
+        if aborted > 0 {
+            tracing::debug!(
+                component = "queue",
+                nzo_id = %nzo_id,
+                scope = "job",
+                aborted_streams = aborted,
+                "Aborted active NNTP streams for job"
+            );
         }
     }
 
@@ -57,10 +68,15 @@ impl NzbEngine {
     }
 
     pub async fn pause_global(&self, reason: Option<String>) {
-        self.pause_global_inner(reason, true).await;
+        self.pause_global_inner(reason, true, true).await;
     }
 
-    async fn pause_global_inner(&self, reason: Option<String>, emit_notification: bool) {
+    async fn pause_global_inner(
+        &self,
+        reason: Option<String>,
+        emit_notification: bool,
+        emit_log: bool,
+    ) {
         {
             let mut timer = self.pause_until.lock();
             *timer = None;
@@ -68,11 +84,24 @@ impl NzbEngine {
             *self.last_pause_reason.lock() = reason.clone();
         }
         self.stop_active_streams_global();
-        self.record_log(
-            1,
-            "queue",
-            reason.as_deref().unwrap_or("Global download queue paused"),
-        );
+        if emit_log {
+            let eff_reason = reason.as_deref().unwrap_or("Global download queue paused");
+            let scope = if self.quota_paused.load(Ordering::SeqCst) {
+                "quota"
+            } else {
+                "global"
+            };
+            if self.logging_runtime.lock().is_some() {
+                tracing::info!(
+                    component = "queue",
+                    scope,
+                    reason = %eff_reason,
+                    "Global download queue paused"
+                );
+            } else {
+                self.record_log(1, "queue", eff_reason);
+            }
+        }
         self.pool.disconnect_idle().await;
         if emit_notification {
             let cfg = self.config_snapshot();
@@ -91,7 +120,7 @@ impl NzbEngine {
 
     /// Pause global downloads for `duration_secs` seconds, automatically resuming when expired.
     pub async fn pause_global_for(&self, duration_secs: u64, reason: Option<String>) {
-        self.pause_global_for_inner(duration_secs, reason, true, false)
+        self.pause_global_for_inner(duration_secs, reason, true, false, true)
             .await;
     }
 
@@ -101,6 +130,7 @@ impl NzbEngine {
         reason: Option<String>,
         emit_notification: bool,
         respect_existing_longer: bool,
+        emit_log: bool,
     ) {
         if duration_secs == 0 {
             self.resume_global().await;
@@ -125,7 +155,20 @@ impl NzbEngine {
             preserve
         };
         self.stop_active_streams_global();
-        self.record_log(1, "queue", &eff_reason);
+        if emit_log {
+            if self.logging_runtime.lock().is_some() {
+                tracing::info!(
+                    component = "queue",
+                    scope = "global_timed",
+                    backoff_secs = duration_secs,
+                    preserved_existing,
+                    reason = %eff_reason,
+                    "Global download queue paused with timer"
+                );
+            } else {
+                self.record_log(1, "queue", &eff_reason);
+            }
+        }
         self.pool.disconnect_idle().await;
         if emit_notification && !preserved_existing {
             let cfg = self.config_snapshot();
@@ -154,7 +197,11 @@ impl NzbEngine {
             if !job.warnings.iter().any(|existing| existing == w) {
                 job.warnings.push(w.clone());
                 let _ = self.store.record_warning("WARNING", w);
-                self.record_log(0, "nntp", w);
+                if self.logging_runtime.lock().is_some() {
+                    tracing::warn!(component = "nntp", nzo_id = %job.nzo_id, "{w}");
+                } else {
+                    self.record_log(0, "nntp", w);
+                }
                 self.recorded_provider_warnings.lock().insert(w.clone());
             }
         }
@@ -194,15 +241,30 @@ impl NzbEngine {
     /// Immediately wake any deferred jobs whose waited-on provider has since succeeded on a
     /// connection or article fetch (`provider_success_epoch` advanced).
     pub(super) fn wake_deferred_jobs_for_recovered_providers(&self) -> bool {
-        let woke_any = {
+        let woken: Vec<(String, String)> = {
             let mut deferred = self.deferred_jobs.lock();
-            let before = deferred.len();
-            deferred.retain(|_, wait| {
-                self.pool.provider_success_epoch(&wait.server_name) <= wait.server_success_epoch
+            let mut out = Vec::new();
+            deferred.retain(|nzo_id, wait| {
+                let keep = self.pool.provider_success_epoch(&wait.server_name)
+                    <= wait.server_success_epoch;
+                if !keep {
+                    out.push((nzo_id.clone(), wait.server_name.clone()));
+                }
+                keep
             });
-            deferred.len() < before
+            out
         };
-        if woke_any {
+        if !woken.is_empty() {
+            for (nzo_id, server_name) in &woken {
+                tracing::info!(
+                    component = "queue",
+                    nzo_id = %nzo_id,
+                    server = %server_name,
+                    scope = "job_only",
+                    reason = "provider_recovered",
+                    "Woke deferred job after provider recovered"
+                );
+            }
             self.notify_queue();
             true
         } else {
@@ -303,6 +365,17 @@ impl NzbEngine {
                 self.deferred_job_rounds.lock().remove(&job.nzo_id);
                 self.pending_postproc.lock().remove(&job.nzo_id);
                 self.clear_clean_resume_cache_for_job(&job.nzo_id);
+                tracing::warn!(
+                    component = "queue",
+                    nzo_id = %job.nzo_id,
+                    server = %tu.server_name,
+                    scope = "job_only",
+                    rounds = job_rounds,
+                    max_rounds = ProviderPool::MAX_AUTO_RETRY_ROUNDS,
+                    pending_segments = current_pending,
+                    reason = %tu.reason,
+                    "Failing job after exhausting per-job provider auto-retry rounds"
+                );
                 let fail_msg = format!(
                     "Download failed - Provider '{}' temporarily unavailable after repeated retries: {}",
                     tu.server_name, tu.reason
@@ -329,6 +402,10 @@ impl NzbEngine {
                 .pool
                 .provider_backoff_until(&tu.server_name)
                 .unwrap_or_else(|| Instant::now() + Duration::from_secs(retry_secs));
+            let backoff_secs = until
+                .saturating_duration_since(Instant::now())
+                .as_secs()
+                .max(1);
             let server_name = tu.server_name;
             let server_success_epoch = tu.success_epoch_at_failure;
             self.deferred_jobs.lock().insert(
@@ -339,8 +416,34 @@ impl NzbEngine {
                     server_success_epoch,
                 },
             );
-            if self.pool.provider_success_epoch(&server_name) > server_success_epoch {
+            let recovered_immediately =
+                self.pool.provider_success_epoch(&server_name) > server_success_epoch;
+            if recovered_immediately {
                 self.deferred_jobs.lock().remove(&job.nzo_id);
+                tracing::info!(
+                    component = "queue",
+                    nzo_id = %job.nzo_id,
+                    server = %server_name,
+                    scope = "job_only",
+                    backoff_secs = 0u64,
+                    round = job_rounds,
+                    pending_segments = current_pending,
+                    reason = %tu.reason,
+                    "Provider recovered during deferral; immediately re-queuing job"
+                );
+            } else {
+                tracing::warn!(
+                    component = "queue",
+                    nzo_id = %job.nzo_id,
+                    server = %server_name,
+                    scope = "job_only",
+                    backoff_secs,
+                    round = job_rounds,
+                    max_rounds = ProviderPool::MAX_AUTO_RETRY_ROUNDS,
+                    pending_segments = current_pending,
+                    reason = %tu.reason,
+                    "Deferred job for provider backoff"
+                );
             }
             self.notify_queue();
             return Ok(false);
@@ -386,13 +489,66 @@ impl NzbEngine {
             let _ = self.store.record_warning("WARNING", &msg);
         }
         if tu.manual_resume_required {
+            if is_new_event {
+                if self.logging_runtime.lock().is_some() {
+                    tracing::warn!(
+                        component = "queue",
+                        nzo_id = %job.nzo_id,
+                        server = %tu.server_name,
+                        scope = "global_manual",
+                        backoff_secs = 0u64,
+                        restore_status = %restore_status.as_str(),
+                        reason = %tu.reason,
+                        "Paused global queue after repeated provider limits (manual resume required)"
+                    );
+                } else {
+                    self.record_log(0, "queue", &msg);
+                }
+            } else {
+                tracing::debug!(
+                    component = "queue",
+                    nzo_id = %job.nzo_id,
+                    server = %tu.server_name,
+                    scope = "global_manual",
+                    reason = %tu.reason,
+                    "Deduplicated repeated provider manual-pause event"
+                );
+            }
             *self.provider_limit_backoff_until.lock() = None;
             self.provider_auth_paused.store(true, Ordering::SeqCst);
-            self.pause_global_inner(Some(msg), is_new_event).await;
+            self.pause_global_inner(Some(msg), is_new_event, false)
+                .await;
         } else {
+            if is_new_event {
+                if self.logging_runtime.lock().is_some() {
+                    tracing::warn!(
+                        component = "queue",
+                        nzo_id = %job.nzo_id,
+                        server = %tu.server_name,
+                        scope = "global_backoff",
+                        backoff_secs = retry_secs,
+                        single_retry_only = tu.single_retry_only,
+                        restore_status = %restore_status.as_str(),
+                        reason = %tu.reason,
+                        "Temporarily paused global queue for provider backoff"
+                    );
+                } else {
+                    self.record_log(0, "queue", &msg);
+                }
+            } else {
+                tracing::debug!(
+                    component = "queue",
+                    nzo_id = %job.nzo_id,
+                    server = %tu.server_name,
+                    scope = "global_backoff",
+                    backoff_secs = retry_secs,
+                    reason = %tu.reason,
+                    "Deduplicated repeated provider backoff pause event"
+                );
+            }
             *self.provider_limit_backoff_until.lock() =
                 Some(Timestamp::now() + jiff::SignedDuration::from_secs(retry_secs as i64));
-            self.pause_global_for_inner(retry_secs, Some(msg), is_new_event, true)
+            self.pause_global_for_inner(retry_secs, Some(msg), is_new_event, true, false)
                 .await;
         }
         Ok(false)
@@ -428,8 +584,34 @@ impl NzbEngine {
         if is_new_event && self.recorded_provider_warnings.lock().insert(msg.clone()) {
             let _ = self.store.record_warning("WARNING", &msg);
         }
+        if is_new_event {
+            if self.logging_runtime.lock().is_some() {
+                tracing::warn!(
+                    component = "queue",
+                    nzo_id = %job.nzo_id,
+                    server = %af.server_name,
+                    scope = "global_auth",
+                    backoff_secs = 0u64,
+                    restore_status = %restore_status.as_str(),
+                    reason = %af.reason,
+                    "Paused global queue due to provider authentication failure"
+                );
+            } else {
+                self.record_log(0, "queue", &msg);
+            }
+        } else {
+            tracing::debug!(
+                component = "queue",
+                nzo_id = %job.nzo_id,
+                server = %af.server_name,
+                scope = "global_auth",
+                reason = %af.reason,
+                "Deduplicated repeated provider auth pause event"
+            );
+        }
         self.provider_auth_paused.store(true, Ordering::SeqCst);
-        self.pause_global_inner(Some(msg), is_new_event).await;
+        self.pause_global_inner(Some(msg), is_new_event, false)
+            .await;
         Ok(())
     }
 
@@ -458,6 +640,15 @@ impl NzbEngine {
         };
         if resumed {
             self.notify_queue_resumed().await;
+        } else if self.global_paused.load(Ordering::SeqCst) {
+            tracing::debug!(
+                component = "queue",
+                scope = "global",
+                quota_paused = self.quota_paused.load(Ordering::SeqCst),
+                auth_paused = self.provider_auth_paused.load(Ordering::SeqCst),
+                provider_backoff = self.provider_backoff_active(),
+                "Cleared user pause, but queue remains held by active system hold"
+            );
         }
     }
 
@@ -482,6 +673,12 @@ impl NzbEngine {
         *self.pause_until.lock() = None;
         if self.global_paused.load(Ordering::SeqCst) {
             *self.last_pause_reason.lock() = Some("Manual pause (timer cancelled)".into());
+            tracing::info!(
+                component = "queue",
+                scope = "global",
+                reason = "timer_cancelled",
+                "Cancelled timed pause timer; queue remains manually paused"
+            );
         }
     }
 
@@ -505,15 +702,35 @@ impl NzbEngine {
             (resumed, provider_expired)
         };
         if resumed {
-            self.record_log(1, "queue", "Timed pause expired; global download resumed");
+            if self.logging_runtime.lock().is_some() {
+                tracing::info!(
+                    component = "queue",
+                    scope = "global_timed",
+                    provider_expired,
+                    reason = "timed_pause_expired",
+                    "Timed pause expired; global download resumed"
+                );
+            } else {
+                self.record_log(1, "queue", "Timed pause expired; global download resumed");
+            }
+        } else if provider_expired {
+            tracing::debug!(
+                component = "queue",
+                scope = "global_backoff",
+                global_paused = self.global_paused.load(Ordering::SeqCst),
+                auth_paused = self.provider_auth_paused.load(Ordering::SeqCst),
+                "Global provider backoff timer expired"
+            );
         }
 
-        let expired_servers: Vec<String> = {
+        let (expired_entries, expired_servers): (Vec<(String, String)>, Vec<String>) = {
             let now = Instant::now();
             let mut deferred = self.deferred_jobs.lock();
+            let mut entries = Vec::new();
             let mut srvs = Vec::new();
-            deferred.retain(|_, wait| {
+            deferred.retain(|nzo_id, wait| {
                 if now >= wait.until {
+                    entries.push((nzo_id.clone(), wait.server_name.clone()));
                     if !srvs.contains(&wait.server_name) {
                         srvs.push(wait.server_name.clone());
                     }
@@ -522,21 +739,34 @@ impl NzbEngine {
                     true
                 }
             });
-            srvs
+            (entries, srvs)
         };
         let deferred_expired = !expired_servers.is_empty();
         if deferred_expired {
             for srv in &expired_servers {
                 self.pool.clear_provider_backoff_for_server(srv);
             }
-            self.record_log(
-                1,
-                "queue",
-                &format!(
-                    "Deferred provider wait expired for {}; retrying queued job(s)",
-                    expired_servers.join(", ")
-                ),
-            );
+            if self.logging_runtime.lock().is_some() {
+                for (nzo_id, srv) in &expired_entries {
+                    tracing::info!(
+                        component = "queue",
+                        nzo_id = %nzo_id,
+                        server = %srv,
+                        scope = "job_only",
+                        reason = "backoff_expired",
+                        "Deferred provider wait expired; retrying job"
+                    );
+                }
+            } else {
+                self.record_log(
+                    1,
+                    "queue",
+                    &format!(
+                        "Deferred provider wait expired for {}; retrying queued job(s)",
+                        expired_servers.join(", ")
+                    ),
+                );
+            }
         }
 
         let recovered_woken = self.wake_deferred_jobs_for_recovered_providers();
@@ -549,26 +779,53 @@ impl NzbEngine {
     }
 
     pub async fn resume_global(&self) {
-        {
+        let (cleared_quota, cleared_auth) = {
             let mut timer = self.pause_until.lock();
             *timer = None;
             self.global_paused.store(false, Ordering::SeqCst);
-            self.quota_paused.store(false, Ordering::SeqCst);
-            self.provider_auth_paused.store(false, Ordering::SeqCst);
+            let q = self.quota_paused.swap(false, Ordering::SeqCst);
+            let a = self.provider_auth_paused.swap(false, Ordering::SeqCst);
             *self.provider_limit_backoff_until.lock() = None;
             *self.last_pause_reason.lock() = None;
-        }
+            (q, a)
+        };
         *self.last_provider_pause_key.lock() = None;
         self.recorded_provider_warnings.lock().clear();
         self.pp_provider_paused_jobs.lock().clear();
-        self.deferred_jobs.lock().clear();
+        let cleared_deferred = {
+            let mut deferred = self.deferred_jobs.lock();
+            let n = deferred.len();
+            deferred.clear();
+            n
+        };
         self.deferred_job_rounds.lock().clear();
         self.pool.reset_provider_failures_on_manual_resume();
-        self.notify_queue_resumed().await;
+        self.notify_queue_resumed_inner(cleared_quota, cleared_auth, cleared_deferred)
+            .await;
     }
 
     async fn notify_queue_resumed(&self) {
-        self.record_log(1, "queue", "Global download queue resumed");
+        self.notify_queue_resumed_inner(false, false, 0).await;
+    }
+
+    async fn notify_queue_resumed_inner(
+        &self,
+        cleared_quota: bool,
+        cleared_auth: bool,
+        cleared_deferred: usize,
+    ) {
+        if self.logging_runtime.lock().is_some() {
+            tracing::info!(
+                component = "queue",
+                scope = "global",
+                cleared_quota,
+                cleared_auth,
+                cleared_deferred,
+                "Global download queue resumed"
+            );
+        } else {
+            self.record_log(1, "queue", "Global download queue resumed");
+        }
         self.notify_queue();
         let cfg = self.config_snapshot();
         self.notifier
@@ -589,10 +846,20 @@ impl NzbEngine {
 
     pub fn pause_pp(&self) {
         self.pp_paused.store(true, Ordering::SeqCst);
+        tracing::info!(
+            component = "queue",
+            scope = "postproc",
+            "Post-processing queue paused"
+        );
     }
 
     pub fn resume_pp(&self) {
         self.pp_paused.store(false, Ordering::SeqCst);
+        tracing::info!(
+            component = "queue",
+            scope = "postproc",
+            "Post-processing queue resumed"
+        );
         self.notify_queue();
     }
 
@@ -605,12 +872,24 @@ impl NzbEngine {
             .lock()
             .insert(cat.to_ascii_lowercase());
         self.stop_active_streams_for_category(cat);
+        tracing::info!(
+            component = "queue",
+            scope = "category",
+            category = %cat,
+            "Paused category downloads"
+        );
     }
 
     pub fn resume_category(&self, cat: &str) {
         self.paused_categories
             .lock()
             .remove(&cat.to_ascii_lowercase());
+        tracing::info!(
+            component = "queue",
+            scope = "category",
+            category = %cat,
+            "Resumed category downloads"
+        );
         self.notify_queue();
     }
 
@@ -660,49 +939,89 @@ impl NzbEngine {
     }
 
     pub fn reset_quota(&self) {
-        self.quota_bytes_used.store(0, Ordering::SeqCst);
+        let prev_bytes_used = self.quota_bytes_used.swap(0, Ordering::SeqCst);
         self.pool.reset_quotas();
         let auto_resume = self.config.lock().quota_resume;
-        if self.quota_paused.swap(false, Ordering::SeqCst) && auto_resume {
+        let was_quota_paused = self.quota_paused.swap(false, Ordering::SeqCst);
+        let auto_resumed = was_quota_paused && auto_resume;
+        if auto_resumed {
             self.global_paused.store(false, Ordering::SeqCst);
             self.notify_queue();
         }
+        tracing::info!(
+            component = "queue",
+            scope = "quota",
+            prev_bytes_used,
+            was_quota_paused,
+            auto_resumed,
+            "Quota counters reset"
+        );
     }
 
     pub fn pause_job(&self, nzo_id: &str) -> Result<bool> {
         // A job in post-processing (including one fetching PAR2 volumes) has nothing left
         // to pause; flagging it would only leave a stale pause on the finished job.
-        if matches!(self.store.get_job(nzo_id)?, Some(ref j) if j.status.is_postproc()) {
-            return Ok(false);
+        if let Some(ref j) = self.store.get_job(nzo_id)? {
+            if j.status.is_postproc() {
+                tracing::warn!(
+                    component = "queue",
+                    nzo_id = %nzo_id,
+                    scope = "job",
+                    status = %j.status.as_str(),
+                    reason = "postproc_active",
+                    "Ignored pause request for job already in post-processing"
+                );
+                return Ok(false);
+            }
         }
         self.paused_jobs.lock().insert(nzo_id.to_string());
         self.stop_active_streams_for_job(nzo_id);
         let Some(mut job) = self.store.get_job(nzo_id)? else {
             return Ok(false);
         };
+        let prev_status = job.status;
         job.paused = true;
         if job.status == JobStatus::Queued || job.status == JobStatus::Downloading {
             job.status = JobStatus::Paused;
         }
         self.store.update_job(&job)?;
+        tracing::info!(
+            component = "queue",
+            nzo_id = %nzo_id,
+            scope = "job",
+            name = %job.name,
+            prev_status = %prev_status.as_str(),
+            new_status = %job.status.as_str(),
+            "Paused job"
+        );
         Ok(true)
     }
 
-    fn clear_resume_pause_state(&self, nzo_id: &str) {
+    fn clear_resume_pause_state(&self, nzo_id: &str) -> Option<String> {
         self.paused_jobs.lock().remove(nzo_id);
         self.deferred_job_rounds.lock().remove(nzo_id);
         if let Some(wait) = self.deferred_jobs.lock().remove(nzo_id) {
             self.pool
                 .clear_provider_backoff_for_server(&wait.server_name);
+            return Some(wait.server_name);
         }
+        None
     }
 
     fn apply_resume_job(&self, nzo_id: &str, resume_in_postproc: bool) -> Result<bool> {
         let resumed = self.store.resume_job_tx(nzo_id, resume_in_postproc)?;
-        self.clear_resume_pause_state(nzo_id);
+        let cleared_server = self.clear_resume_pause_state(nzo_id);
         if !resumed {
             return Ok(false);
         }
+        tracing::info!(
+            component = "queue",
+            nzo_id = %nzo_id,
+            server = cleared_server.as_deref().unwrap_or(""),
+            scope = "job",
+            resume_in_postproc,
+            "Resumed job"
+        );
         self.queue_was_active.store(true, Ordering::SeqCst);
         self.notify_queue();
         Ok(true)
@@ -756,6 +1075,7 @@ impl NzbEngine {
     }
 
     pub fn request_restart(&self) {
+        tracing::info!(component = "engine", scope = "restart", "Restart requested");
         self.restart_requested.store(true, Ordering::SeqCst);
         self.request_shutdown();
         self.restart_notify.notify_waiters();
@@ -782,6 +1102,13 @@ impl NzbEngine {
     /// Signal all active download and post-processing workers to stop starting new work,
     /// flush their in-memory article cache to disk, commit pending SQLite updates, and exit cleanly.
     pub fn request_shutdown(&self) {
+        tracing::info!(
+            component = "engine",
+            scope = "shutdown",
+            active_downloads = self.active_download_workers.load(Ordering::SeqCst),
+            active_postproc = self.active_postproc_workers.load(Ordering::SeqCst),
+            "Graceful shutdown requested"
+        );
         self.shutdown_requested.store(true, Ordering::SeqCst);
         for c in self.postproc_cancel.lock().values() {
             c.stop.store(true, Ordering::SeqCst);
@@ -825,6 +1152,13 @@ impl NzbEngine {
                 && now.duration_since(start) >= abort_after
             {
                 escalated_abort = true;
+                tracing::warn!(
+                    component = "engine",
+                    scope = "shutdown",
+                    active_downloads = self.active_download_workers.load(Ordering::SeqCst),
+                    elapsed_ms = now.duration_since(start).as_millis() as u64,
+                    "Escalating shutdown flush: aborting remaining active NNTP streams"
+                );
                 self.abort_all_active_streams();
             }
             let remaining = deadline.saturating_duration_since(now);
@@ -833,6 +1167,16 @@ impl NzbEngine {
                 break;
             }
             let _ = tokio::time::timeout(remaining.min(Duration::from_millis(50)), notified).await;
+        }
+        if self.has_active_workers() {
+            tracing::warn!(
+                component = "engine",
+                scope = "shutdown",
+                active_downloads = self.active_download_workers.load(Ordering::SeqCst),
+                active_postproc = self.active_postproc_workers.load(Ordering::SeqCst),
+                elapsed_ms = start.elapsed().as_millis() as u64,
+                "Shutdown flush timed out with active workers still running"
+            );
         }
         // Persist any jobs that finished downloading into `pending_postproc` while shutting down.
         self.persist_in_memory_clean_caches();
@@ -921,6 +1265,7 @@ impl NzbEngine {
         ));
 
         let open_handles_sem = Arc::new(Semaphore::new(cfg.max_open_file_handles.max(4)));
+        let initial_log_level = cfg.logging.clamped_log_level();
 
         let engine = Arc::new(Self {
             config: Mutex::new(cfg),
@@ -958,8 +1303,9 @@ impl NzbEngine {
             pp_provider_paused_jobs: Mutex::new(HashSet::new()),
             deferred_jobs: Mutex::new(HashMap::new()),
             deferred_job_rounds: Mutex::new(HashMap::new()),
-            log_level: AtomicU8::new(1),
-            recent_logs: Mutex::new(VecDeque::with_capacity(512)),
+            log_level: AtomicU8::new(initial_log_level),
+            local_logs: Mutex::new(nzbrush_core::logging::LogRing::default()),
+            logging_runtime: Mutex::new(None),
             download_dir_bench: Mutex::new(None),
             complete_dir_bench: Mutex::new(None),
             indexer_passwords: Mutex::new(HashMap::new()),
@@ -1052,10 +1398,22 @@ impl NzbEngine {
                 self.pp_provider_paused_jobs.lock().clear();
                 self.deferred_jobs.lock().clear();
                 self.deferred_job_rounds.lock().clear();
+                tracing::info!(
+                    component = "schedule",
+                    server = %server,
+                    scope = "server",
+                    "Enabled NNTP server via schedule"
+                );
                 self.notify_queue();
             }
             ScheduleAction::DisableServer { server } => {
                 self.pool.set_server_enabled(server, false);
+                tracing::info!(
+                    component = "schedule",
+                    server = %server,
+                    scope = "server",
+                    "Disabled NNTP server via schedule"
+                );
             }
             ScheduleAction::PauseCategory { category } => self.pause_category(category),
             ScheduleAction::ResumeCategory { category } => self.resume_category(category),

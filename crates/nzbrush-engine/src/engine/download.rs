@@ -21,6 +21,8 @@ impl NzbEngine {
         const DIRECT_WRITE_FLUSH_THRESHOLD: usize = 4 * 1024 * 1024; // 4 MiB sequential flush
         const DIRECT_WRITE_SPILL_THRESHOLD: usize = 24 * 1024 * 1024; // 24 MiB out-of-order spill
 
+        let dl_start = Instant::now();
+        let bytes_downloaded_at_start = job.bytes_downloaded;
         let cfg = self.config_snapshot();
         std::fs::create_dir_all(&job.work_dir)?;
         self.pool.allow_backup_auth_probe_for_new_job();
@@ -30,6 +32,7 @@ impl NzbEngine {
             .store
             .reconcile_par2_recovery_flags(Some(&job.nzo_id))?;
         let all_files = self.store.get_job_files(&job.nzo_id)?;
+        let available_par2_slices_est = estimate_available_par2_slices(&all_files);
         // Order: base .par2 index files FIRST (so StreamingPar2Verifier can verify data files in memory
         // without re-reading disk!), then regular files in order; hold back.volXX+YY.par2 recovery volumes
         // for on-demand fetch during repair!
@@ -39,6 +42,14 @@ impl NzbEngine {
             .cloned()
             .collect();
         if ordered_files.is_empty() {
+            tracing::warn!(
+                component = "download",
+                nzo_id = %job.nzo_id,
+                name = %job.name,
+                outcome = "failed",
+                reason = "Job contains no downloadable files (missing or empty NZB)",
+                "Download failed before start: empty job"
+            );
             self.clear_clean_resume_cache_for_job(&job.nzo_id);
             return Ok(DownloadPhaseOutcome::Failed(
                 "Job contains no downloadable files (missing or empty NZB)".into(),
@@ -70,6 +81,7 @@ impl NzbEngine {
         let cached_du = self.paused_direct_unpack_cache.lock().remove(&job.nzo_id);
         let mut next_du_order: usize = 0;
         let mut completed_for_du: BTreeMap<usize, Option<PathBuf>> = BTreeMap::new();
+        let mut du_resumed_from_pause = false;
         let mut direct_unpacker: Option<DirectUnpacker> = if cfg.direct_unpack
             && job.pp_level.as_i32() >= PostProcessLevel::Unpack.as_i32()
         {
@@ -110,6 +122,7 @@ impl NzbEngine {
             if let Some(st) = reusable_du {
                 next_du_order = st.next_du_order;
                 completed_for_du = st.completed_for_du;
+                du_resumed_from_pause = st.unpacker.is_started();
                 Some(st.unpacker)
             } else {
                 if du_unpack_dir.exists() {
@@ -131,16 +144,39 @@ impl NzbEngine {
             drop(cached_du);
             None
         };
-        let _du_progress = direct_unpacker.as_ref().map(|du| {
-            let total = single_rar_set_volume_count(
-                all_files
-                    .iter()
-                    .filter(|f| !f.deleted && !f.is_par2 && !f.is_par2_recovery)
-                    .map(|f| f.filename.as_str()),
+        let du_total_vols = single_rar_set_volume_count(
+            all_files
+                .iter()
+                .filter(|f| !f.deleted && !f.is_par2 && !f.is_par2_recovery)
+                .map(|f| f.filename.as_str()),
+        );
+        let mut du_tracker = DirectUnpackTracker {
+            enabled: direct_unpacker.is_some(),
+            total_vols: du_total_vols.unwrap_or(0),
+            logged_started: false,
+            logged_aborted: false,
+            aborted_on: None,
+        };
+        if du_resumed_from_pause {
+            let first_vol = ordered_files
+                .iter()
+                .find(|f| !f.is_par2)
+                .map(|f| f.filename.as_str())
+                .unwrap_or("unknown");
+            tracing::debug!(
+                component = "download",
+                nzo_id = %job.nzo_id,
+                first_vol = %first_vol,
+                total_vols = du_tracker.total_vols,
+                resumed_from_pause = true,
+                "Direct Unpack started (resumed from paused session)"
             );
+            du_tracker.logged_started = true;
+        }
+        let _du_progress = direct_unpacker.as_ref().map(|du| {
             self.direct_unpack_progress
                 .lock()
-                .insert(job.nzo_id.clone(), (du.progress_handle(), total));
+                .insert(job.nzo_id.clone(), (du.progress_handle(), du_total_vols));
             DirectUnpackProgressGuard {
                 map: &self.direct_unpack_progress,
                 nzo_id: job.nzo_id.clone(),
@@ -164,8 +200,45 @@ impl NzbEngine {
         if (has_pp_checkpoint || any_completed_renamed)
             && self.can_resume_in_postproc_async(job).await?
         {
+            tracing::debug!(
+                component = "download",
+                nzo_id = %job.nzo_id,
+                has_pp_checkpoint,
+                any_completed_renamed,
+                "Resuming directly in post-processing from verified disk state"
+            );
             self.clear_clean_resume_cache_for_job(&job.nzo_id);
+            let du_was_started = direct_unpacker.as_ref().is_some_and(|du| du.is_started());
+            let du_was_aborted = direct_unpacker.as_ref().is_some_and(|du| du.is_aborted());
+            let du_abort_reason = direct_unpacker
+                .as_ref()
+                .and_then(|du| du.abort_reason().map(str::to_string));
             let du_report = direct_unpacker.and_then(|du| du.finish());
+            let (du_log_summary, _) = format_direct_unpack_summary(
+                &du_tracker,
+                du_was_started,
+                du_was_aborted,
+                du_abort_reason.as_deref(),
+                du_report.as_ref(),
+            );
+            tracing::info!(
+                component = "download",
+                nzo_id = %job.nzo_id,
+                name = %job.name,
+                elapsed_ms = dl_start.elapsed().as_millis() as u64,
+                bytes_downloaded = job.bytes_downloaded,
+                avg_mb_s = 0.0_f64,
+                files_ok = ordered_files.len(),
+                files_incomplete = 0usize,
+                segments_ok = 0u64,
+                segments_missing = 0u64,
+                segments_total = 0u64,
+                per_server = "none",
+                direct_unpack = %du_log_summary,
+                streaming_par2_sets = 0usize,
+                resumed_directly_to_postproc = true,
+                "Download phase skipped (verified files already on disk)"
+            );
             return Ok(DownloadPhaseOutcome::ReadyForPostProc {
                 streaming_par2: Box::new(StreamingPar2Verifier::default()),
                 direct_unpack_report: du_report.map(Box::new),
@@ -245,6 +318,16 @@ impl NzbEngine {
         }
 
         // Pre-filter already completed on-disk files (fast-path for resumed/migrated jobs)
+        let files_total = ordered_files.len();
+        let mut files_resumed = 0usize;
+        let mut segments_total: u64 = 0;
+        let mut segments_pending: u64 = 0;
+        let mut segments_ok: u64 = 0;
+        let mut segments_missing: u64 = 0;
+        let mut file_total_segs: HashMap<usize, (String, u64)> =
+            HashMap::with_capacity(files_total);
+        let mut file_missing_segs: BTreeMap<usize, (String, u64, u64)> = BTreeMap::new();
+        let mut per_server: BTreeMap<String, ServerDownloadStats> = BTreeMap::new();
         let mut pending_files: VecDeque<(usize, JobFileRecord)> = VecDeque::new();
         for (order_idx, mut file) in ordered_files.into_iter().enumerate() {
             let fpath = job.work_dir.join(&file.filename);
@@ -288,7 +371,18 @@ impl NzbEngine {
                             streaming_par2.clear_file_state(&file.filename);
                         }
                     }
+                    let file_seg_count = self
+                        .store
+                        .get_file_segments(&job.nzo_id, file.file_index)
+                        .map(|s| s.len() as u64)
+                        .unwrap_or(0);
+                    segments_total = segments_total.saturating_add(file_seg_count);
+                    segments_ok = segments_ok.saturating_add(file_seg_count);
+                    file_total_segs
+                        .insert(file.file_index, (file.filename.clone(), file_seg_count));
+                    files_resumed += 1;
                     if order_idx >= next_du_order {
+                        let du_fname = file.filename.clone();
                         completed_for_du.insert(order_idx, Some(fpath));
                         drain_direct_unpack_ordered(
                             &mut direct_unpacker,
@@ -303,6 +397,7 @@ impl NzbEngine {
                                 du.feed_volume(path)
                             },
                         );
+                        du_tracker.observe(&job.nzo_id, &direct_unpacker, &du_fname);
                     }
                     continue;
                 } else {
@@ -320,12 +415,67 @@ impl NzbEngine {
                     )?;
                 }
             }
+            if let Ok(segs) = self.store.get_file_segments(&job.nzo_id, file.file_index) {
+                let total = segs.len() as u64;
+                let verified = segs
+                    .iter()
+                    .filter(|s| s.state == SegmentState::Verified)
+                    .count() as u64;
+                segments_total = segments_total.saturating_add(total);
+                segments_ok = segments_ok.saturating_add(verified);
+                segments_pending = segments_pending.saturating_add(total.saturating_sub(verified));
+                file_total_segs.insert(file.file_index, (file.filename.clone(), total));
+            }
             pending_files.push_back((order_idx, file));
         }
 
+        let files_pending = pending_files.len();
+        tracing::info!(
+            component = "download",
+            nzo_id = %job.nzo_id,
+            name = %job.name,
+            category = %job.category,
+            files_total,
+            files_pending,
+            files_resumed,
+            segments_pending,
+            segments_total,
+            bytes_total = job.bytes_total,
+            bytes_left = job.bytes_total.saturating_sub(job.bytes_downloaded),
+            direct_unpack = direct_unpacker.is_some(),
+            streaming_par2 = cfg.par2_streaming_verify,
+            "Download phase started"
+        );
+
         if pending_files.is_empty() {
             self.clear_clean_resume_cache_for_job(&job.nzo_id);
+            let du_was_started = direct_unpacker.as_ref().is_some_and(|du| du.is_started());
+            let du_was_aborted = direct_unpacker.as_ref().is_some_and(|du| du.is_aborted());
+            let du_abort_reason = direct_unpacker
+                .as_ref()
+                .and_then(|du| du.abort_reason().map(str::to_string));
             let du_report = direct_unpacker.and_then(|du| du.finish());
+            self.finalize_download_summary_and_stage(
+                job,
+                &cfg,
+                dl_start,
+                bytes_downloaded_at_start,
+                segments_ok,
+                segments_missing,
+                segments_total,
+                available_par2_slices_est,
+                &per_server,
+                &file_missing_segs,
+                &streaming_par2,
+                &du_tracker,
+                du_was_started,
+                du_was_aborted,
+                du_abort_reason.as_deref(),
+                du_report.as_ref(),
+                None,
+                true,
+            );
+            self.store.update_job(job)?;
             return Ok(DownloadPhaseOutcome::ReadyForPostProc {
                 streaming_par2: Box::new(streaming_par2),
                 direct_unpack_report: du_report.map(Box::new),
@@ -351,11 +501,31 @@ impl NzbEngine {
 
         // Race-free check after registering `ActiveStreamEntry`
         if self.cancelled_jobs.lock().contains(&job.nzo_id) {
+            tracing::warn!(
+                component = "download",
+                nzo_id = %job.nzo_id,
+                outcome = "cancelled",
+                server = "none",
+                reason = "job cancelled before stream start",
+                completed_segs = segments_ok,
+                remaining_segs = segments_total.saturating_sub(segments_ok).saturating_sub(segments_missing),
+                "Download stopped before stream start"
+            );
             control.request_abort();
             self.clear_clean_resume_cache_for_job(&job.nzo_id);
             return Ok(DownloadPhaseOutcome::Cancelled);
         }
         if self.is_shutdown_requested() {
+            tracing::warn!(
+                component = "download",
+                nzo_id = %job.nzo_id,
+                outcome = "paused_by_shutdown",
+                server = "none",
+                reason = "shutdown requested before stream start",
+                completed_segs = segments_ok,
+                remaining_segs = segments_total.saturating_sub(segments_ok).saturating_sub(segments_missing),
+                "Download paused due to shutdown"
+            );
             control.request_stop_sending();
             let mut empty_active = HashMap::new();
             let mut empty_deferred = Vec::new();
@@ -371,6 +541,16 @@ impl NzbEngine {
             return Ok(DownloadPhaseOutcome::PausedByShutdown);
         }
         if self.should_pause_download(job) {
+            tracing::warn!(
+                component = "download",
+                nzo_id = %job.nzo_id,
+                outcome = "paused_by_user",
+                server = "none",
+                reason = "paused by user/queue/category before stream start",
+                completed_segs = segments_ok,
+                remaining_segs = segments_total.saturating_sub(segments_ok).saturating_sub(segments_missing),
+                "Download paused before stream start"
+            );
             control.request_stop_sending();
             self.clean_par2_cache
                 .lock()
@@ -530,6 +710,7 @@ impl NzbEngine {
                         })
                         .collect();
                     if !untracked_verified.is_empty() {
+                        segments_ok = segments_ok.saturating_sub(untracked_verified.len() as u64);
                         self.store.mark_segments_state_batch(
                             &job.nzo_id,
                             file.file_index,
@@ -553,7 +734,8 @@ impl NzbEngine {
                     let persisted_verified = self
                         .store
                         .get_verified_segments_for_file(&job.nzo_id, file.file_index)?;
-                    let mut verified_segment_count = persisted_verified.len();
+                    let persisted_verified_len = persisted_verified.len();
+                    let mut verified_segment_count = persisted_verified_len;
                     let cached_resume = self
                         .clean_resume_cache
                         .lock()
@@ -561,6 +743,7 @@ impl NzbEngine {
                     let persisted_clean = persisted_clean_files.remove(&file.file_index);
                     if !persisted_verified.is_empty() {
                         let mut restored_clean = false;
+                        let mut resume_mode = "disk_reconcile";
                         let mut invalidated_segs: Vec<u32> = Vec::new();
                         let mut invalidated_bytes: u64 = 0;
 
@@ -576,6 +759,7 @@ impl NzbEngine {
                                         if let Some(cached_asm) = cached.assembler.take() {
                                             assembler = cached_asm;
                                             restored_clean = true;
+                                            resume_mode = "clean_memory_cache";
                                         }
                                     }
                                     if !restored_clean {
@@ -590,6 +774,7 @@ impl NzbEngine {
                                                 cached.declared_crc32.or(file.declared_crc32),
                                             );
                                             restored_clean = true;
+                                            resume_mode = "clean_memory_cache";
                                         } else {
                                             assembler = FileAssembler::new(
                                                 fpath.clone(),
@@ -616,6 +801,7 @@ impl NzbEngine {
                                             rec.declared_crc32.or(file.declared_crc32),
                                         );
                                         restored_clean = true;
+                                        resume_mode = "clean_restart_checkpoint";
                                     } else {
                                         assembler = FileAssembler::new(
                                             fpath.clone(),
@@ -718,8 +904,10 @@ impl NzbEngine {
                         if !invalidated_segs.is_empty() {
                             invalidated_segs.sort_unstable();
                             invalidated_segs.dedup();
+                            segments_ok = segments_ok.saturating_sub(invalidated_segs.len() as u64);
                             let reset_batch: Vec<(u32, SegmentState, u32)> = invalidated_segs
-                                .into_iter()
+                                .iter()
+                                .copied()
                                 .map(|bad_seg| (bad_seg, SegmentState::Pending, 0))
                                 .collect();
                             self.store.mark_segments_state_batch(
@@ -733,6 +921,18 @@ impl NzbEngine {
                                 job.bytes_downloaded.saturating_sub(invalidated_bytes);
                             self.store.update_job(job)?;
                         }
+                        tracing::debug!(
+                            component = "download",
+                            nzo_id = %job.nzo_id,
+                            file = %file.filename,
+                            file_index = file.file_index,
+                            resume_mode,
+                            persisted_verified = persisted_verified_len,
+                            kept_segs = verified_segment_count,
+                            invalidated_segs = invalidated_segs.len(),
+                            invalidated_bytes,
+                            "Resumed partial file state"
+                        );
                     }
 
                     if let Some(ref spec) = matched_par2_spec {
@@ -784,7 +984,17 @@ impl NzbEngine {
                         if af.file.is_par2 {
                             par2_pending_files = par2_pending_files.saturating_sub(1);
                         }
-                        if let Some(fail_out) = finalize_or_defer_active_file(
+                        let af_idx = af.file.file_index;
+                        let af_name = af.file.filename.clone();
+                        let af_is_par2 = af.file.is_par2;
+                        let af_verified = af.verified_segment_count;
+                        let af_size = af.assembler.total_size().or(af.last_total_size);
+                        let af_crc = af
+                            .assembler
+                            .declared_file_crc32()
+                            .or(af.last_declared_crc32);
+                        let missing_before = missing_data_segments;
+                        let fin_res = finalize_or_defer_active_file(
                             &self.store,
                             job,
                             &cfg,
@@ -800,8 +1010,34 @@ impl NzbEngine {
                             has_par2_recovery,
                             has_more_files,
                         )
-                        .await?
-                        {
+                        .await?;
+                        let missing_delta =
+                            missing_data_segments.saturating_sub(missing_before) as u64;
+                        if missing_delta > 0 {
+                            segments_missing = segments_missing.saturating_add(missing_delta);
+                            record_file_missing(
+                                &mut file_missing_segs,
+                                &file_total_segs,
+                                af_idx,
+                                &af_name,
+                                missing_delta,
+                            );
+                        }
+                        du_tracker.observe(&job.nzo_id, &direct_unpacker, &af_name);
+                        log_file_completed(
+                            &job.nzo_id,
+                            af_idx,
+                            &af_name,
+                            af_is_par2,
+                            af_size,
+                            af_crc,
+                            af_verified,
+                            file_missing_segs
+                                .get(&af_idx)
+                                .map(|(_, m, _)| *m)
+                                .unwrap_or(0),
+                        );
+                        if let Some(fail_out) = fin_res {
                             control.request_abort();
                             early_outcome = Some(fail_out);
                             break;
@@ -993,8 +1229,20 @@ impl NzbEngine {
                     let meta = &dispatch_meta[work_res.id];
                     total_bytes_tried = total_bytes_tried
                         .saturating_add(work_res.wire_bytes.max(meta.declared_bytes));
+                    let srv_stat_key = if work_res.provider_id.is_empty() {
+                        "pool".to_string()
+                    } else {
+                        work_res.provider_id.clone()
+                    };
                     match work_res.outcome {
                         Ok(raw_body) => {
+                            {
+                                let entry = per_server.entry(srv_stat_key).or_default();
+                                entry.ok = entry.ok.saturating_add(1);
+                                entry.bytes = entry
+                                    .bytes
+                                    .saturating_add(work_res.wire_bytes.max(raw_body.len() as u64));
+                            }
                             let id = work_res.id;
                             let provider_id = work_res.provider_id;
                             let pre_decoded = work_res.decoded;
@@ -1040,6 +1288,12 @@ impl NzbEngine {
                             in_flight_budget_bytes =
                                 in_flight_budget_bytes.saturating_sub(meta.budget_bytes);
                             in_flight_segments = in_flight_segments.saturating_sub(1);
+
+                            if matches!(err, NntpError::ArticleNotFound) {
+                                per_server.entry(srv_stat_key).or_default().missing += 1;
+                            } else {
+                                per_server.entry(srv_stat_key).or_default().err += 1;
+                            }
 
                             if err.is_temporary_provider_backoff() {
                                 // Temporary concurrent IP/connection limit or temporary auth
@@ -1135,12 +1389,20 @@ impl NzbEngine {
                             }
 
                             missing_data_segments += 1;
+                            segments_missing = segments_missing.saturating_add(1);
 
                             let file_idx = meta.file_index;
                             let seg_number = meta.seg_number;
                             let attempts = meta.attempts + 1;
                             let mut finished_file = false;
                             if let Some(af) = active_files.get_mut(&file_idx) {
+                                record_file_missing(
+                                    &mut file_missing_segs,
+                                    &file_total_segs,
+                                    file_idx,
+                                    &af.file.filename,
+                                    1,
+                                );
                                 match err {
                                     NntpError::ArticleNotFound => {
                                         af.pending_db_states.push((
@@ -1197,7 +1459,18 @@ impl NzbEngine {
                                         }
                                         let has_more_files =
                                             !pending_files.is_empty() || !active_files.is_empty();
-                                        if let Some(fail_out) = finalize_or_defer_active_file(
+                                        let af_idx = af.file.file_index;
+                                        let af_name = af.file.filename.clone();
+                                        let af_is_par2 = af.file.is_par2;
+                                        let af_verified = af.verified_segment_count;
+                                        let af_size =
+                                            af.assembler.total_size().or(af.last_total_size);
+                                        let af_crc = af
+                                            .assembler
+                                            .declared_file_crc32()
+                                            .or(af.last_declared_crc32);
+                                        let missing_before = missing_data_segments;
+                                        let fin_res = finalize_or_defer_active_file(
                                             &self.store,
                                             job,
                                             &cfg,
@@ -1213,8 +1486,36 @@ impl NzbEngine {
                                             has_par2_recovery,
                                             has_more_files,
                                         )
-                                        .await?
-                                        {
+                                        .await?;
+                                        let missing_delta = missing_data_segments
+                                            .saturating_sub(missing_before)
+                                            as u64;
+                                        if missing_delta > 0 {
+                                            segments_missing =
+                                                segments_missing.saturating_add(missing_delta);
+                                            record_file_missing(
+                                                &mut file_missing_segs,
+                                                &file_total_segs,
+                                                af_idx,
+                                                &af_name,
+                                                missing_delta,
+                                            );
+                                        }
+                                        du_tracker.observe(&job.nzo_id, &direct_unpacker, &af_name);
+                                        log_file_completed(
+                                            &job.nzo_id,
+                                            af_idx,
+                                            &af_name,
+                                            af_is_par2,
+                                            af_size,
+                                            af_crc,
+                                            af_verified,
+                                            file_missing_segs
+                                                .get(&af_idx)
+                                                .map(|(_, m, _)| *m)
+                                                .unwrap_or(0),
+                                        );
+                                        if let Some(fail_out) = fin_res {
                                             control.request_abort();
                                             early_outcome = Some(fail_out);
                                             break;
@@ -1252,9 +1553,28 @@ impl NzbEngine {
                 let final_decoded = match checked_decoded {
                     Ok(frame) => Ok(frame),
                     Err(first_err) => {
+                        let failover_fname = active_files
+                            .get(&meta.file_index)
+                            .map(|af| af.file.filename.clone())
+                            .unwrap_or_else(|| "unknown".to_string());
+                        tracing::debug!(
+                            component = "download",
+                            nzo_id = %job.nzo_id,
+                            server = %first_srv,
+                            file = %failover_fname,
+                            segment = meta.seg_number,
+                            reason = %first_err,
+                            "yEnc decode/CRC/boundary check failed; failing over segment to backup provider"
+                        );
+                        if !first_srv.is_empty() {
+                            let entry = per_server.entry(first_srv.clone()).or_default();
+                            entry.ok = entry.ok.saturating_sub(1);
+                            entry.err = entry.err.saturating_add(1);
+                        }
                         let failover_spec = current_spec.clone();
                         let compute_par2_in_failover = cfg.par2_streaming_verify;
                         let mut excluded_srvs = HashSet::new();
+                        let first_srv_name = first_srv.clone();
                         if !first_srv.is_empty() {
                             excluded_srvs.insert(first_srv);
                         }
@@ -1295,6 +1615,7 @@ impl NzbEngine {
                             }
                             match fb.results.into_iter().next() {
                                 Some(Ok((backup_srv, backup_raw))) => {
+                                    let backup_raw_len = backup_raw.len() as u64;
                                     let spec_clone = failover_spec.clone();
                                     let full_md5 = cfg.par2_full_md5_verify;
                                     let (dec, work) = tokio::task::spawn_blocking(move || {
@@ -1322,11 +1643,40 @@ impl NzbEngine {
                                     })?;
                                     match dec {
                                         Ok(frame) => {
+                                            {
+                                                let e = per_server
+                                                    .entry(backup_srv.clone())
+                                                    .or_default();
+                                                e.ok = e.ok.saturating_add(1);
+                                                e.bytes = e.bytes.saturating_add(backup_raw_len);
+                                            }
+                                            tracing::debug!(
+                                                component = "download",
+                                                nzo_id = %job.nzo_id,
+                                                server = %backup_srv,
+                                                failed_server = %first_srv_name,
+                                                file = %failover_fname,
+                                                segment = meta.seg_number,
+                                                "Recovered segment via backup provider failover"
+                                            );
                                             par2_work = work;
                                             recovered = Some(frame);
                                             break;
                                         }
                                         Err(e2) => {
+                                            per_server
+                                                .entry(backup_srv.clone())
+                                                .or_default()
+                                                .err += 1;
+                                            tracing::debug!(
+                                                component = "download",
+                                                nzo_id = %job.nzo_id,
+                                                server = %backup_srv,
+                                                file = %failover_fname,
+                                                segment = meta.seg_number,
+                                                reason = %e2,
+                                                "Backup provider segment also failed yEnc/CRC validation"
+                                            );
                                             last_err = e2;
                                             if !excluded_srvs.insert(backup_srv) {
                                                 break;
@@ -1477,6 +1827,7 @@ impl NzbEngine {
                                     let mut quota_exceeded = false;
                                     if accepted_new {
                                         af.verified_segment_count += 1;
+                                        segments_ok = segments_ok.saturating_add(1);
                                         job.bytes_downloaded += decoded_len;
                                         af.pending_delta_bytes += decoded_len;
                                         let used = self
@@ -1504,6 +1855,7 @@ impl NzbEngine {
                                             &mut af.last_bind_attempt_gen,
                                             &mut af.detected_par2_payload,
                                         ) {
+                                            let missing_before = missing_data_segments;
                                             apply_par2_spec_to_active_file(
                                                 &self.store,
                                                 job,
@@ -1515,6 +1867,21 @@ impl NzbEngine {
                                                 &self.limiter.metrics,
                                             )
                                             .await?;
+                                            let evicted = missing_data_segments
+                                                .saturating_sub(missing_before)
+                                                as u64;
+                                            if evicted > 0 {
+                                                segments_ok = segments_ok.saturating_sub(evicted);
+                                                segments_missing =
+                                                    segments_missing.saturating_add(evicted);
+                                                record_file_missing(
+                                                    &mut file_missing_segs,
+                                                    &file_total_segs,
+                                                    af.file.file_index,
+                                                    &af.file.filename,
+                                                    evicted,
+                                                );
+                                            }
                                         }
                                     }
 
@@ -1579,6 +1946,14 @@ impl NzbEngine {
                                         af.overlap_reject_count += 1;
                                     } else {
                                         missing_data_segments += 1;
+                                        segments_missing = segments_missing.saturating_add(1);
+                                        record_file_missing(
+                                            &mut file_missing_segs,
+                                            &file_total_segs,
+                                            af.file.file_index,
+                                            &af.file.filename,
+                                            1,
+                                        );
                                     }
                                 }
                                 Err(NzbError::DiskFull(msg)) => {
@@ -1607,6 +1982,14 @@ impl NzbEngine {
                                 meta.seg_number, af.file.filename
                             ));
                             missing_data_segments += 1;
+                            segments_missing = segments_missing.saturating_add(1);
+                            record_file_missing(
+                                &mut file_missing_segs,
+                                &file_total_segs,
+                                af.file.file_index,
+                                &af.file.filename,
+                                1,
+                            );
                         }
                     }
 
@@ -1649,7 +2032,17 @@ impl NzbEngine {
                             }
                             let has_more_files =
                                 !pending_files.is_empty() || !active_files.is_empty();
-                            if let Some(fail_out) = finalize_or_defer_active_file(
+                            let af_idx = af.file.file_index;
+                            let af_name = af.file.filename.clone();
+                            let af_is_par2 = af.file.is_par2;
+                            let af_verified = af.verified_segment_count;
+                            let af_size = af.assembler.total_size().or(af.last_total_size);
+                            let af_crc = af
+                                .assembler
+                                .declared_file_crc32()
+                                .or(af.last_declared_crc32);
+                            let missing_before = missing_data_segments;
+                            let fin_res = finalize_or_defer_active_file(
                                 &self.store,
                                 job,
                                 &cfg,
@@ -1665,8 +2058,34 @@ impl NzbEngine {
                                 has_par2_recovery,
                                 has_more_files,
                             )
-                            .await?
-                            {
+                            .await?;
+                            let missing_delta =
+                                missing_data_segments.saturating_sub(missing_before) as u64;
+                            if missing_delta > 0 {
+                                segments_missing = segments_missing.saturating_add(missing_delta);
+                                record_file_missing(
+                                    &mut file_missing_segs,
+                                    &file_total_segs,
+                                    af_idx,
+                                    &af_name,
+                                    missing_delta,
+                                );
+                            }
+                            du_tracker.observe(&job.nzo_id, &direct_unpacker, &af_name);
+                            log_file_completed(
+                                &job.nzo_id,
+                                af_idx,
+                                &af_name,
+                                af_is_par2,
+                                af_size,
+                                af_crc,
+                                af_verified,
+                                file_missing_segs
+                                    .get(&af_idx)
+                                    .map(|(_, m, _)| *m)
+                                    .unwrap_or(0),
+                            );
+                            if let Some(fail_out) = fin_res {
                                 control.request_abort();
                                 early_outcome = Some(fail_out);
                                 break;
@@ -1748,6 +2167,128 @@ impl NzbEngine {
         }
 
         if let Some(outcome) = early_outcome {
+            let remaining_segs = segments_total
+                .saturating_sub(segments_ok)
+                .saturating_sub(segments_missing);
+            match &outcome {
+                DownloadPhaseOutcome::PausedByRequiredServer(rf) => {
+                    tracing::warn!(
+                        component = "download",
+                        nzo_id = %job.nzo_id,
+                        outcome = "paused_by_required_server",
+                        server = %rf.server_name,
+                        reason = %rf.reason,
+                        completed_segs = segments_ok,
+                        remaining_segs,
+                        "Download paused due to required server failure"
+                    );
+                }
+                DownloadPhaseOutcome::PausedByTemporaryProviderLimit(tu) => {
+                    tracing::warn!(
+                        component = "download",
+                        nzo_id = %job.nzo_id,
+                        outcome = "paused_by_temporary_provider_limit",
+                        server = %tu.server_name,
+                        scope = ?tu.scope,
+                        retry_after_secs = tu.retry_after_secs,
+                        manual_resume_required = tu.manual_resume_required,
+                        reason = %tu.reason,
+                        completed_segs = segments_ok,
+                        remaining_segs,
+                        "Download paused/deferred due to temporary provider limit"
+                    );
+                }
+                DownloadPhaseOutcome::PausedByProviderAuth(af) => {
+                    tracing::warn!(
+                        component = "download",
+                        nzo_id = %job.nzo_id,
+                        outcome = "paused_by_provider_auth",
+                        server = %af.server_name,
+                        reason = %af.reason,
+                        completed_segs = segments_ok,
+                        remaining_segs,
+                        "Download paused due to provider authentication failure"
+                    );
+                }
+                DownloadPhaseOutcome::PausedByQuota(reason) => {
+                    tracing::warn!(
+                        component = "download",
+                        nzo_id = %job.nzo_id,
+                        outcome = "paused_by_quota",
+                        server = "global",
+                        reason = %reason,
+                        completed_segs = segments_ok,
+                        remaining_segs,
+                        "Download paused due to global quota limit"
+                    );
+                }
+                DownloadPhaseOutcome::PausedByDiskFull(msg) => {
+                    tracing::warn!(
+                        component = "download",
+                        nzo_id = %job.nzo_id,
+                        outcome = "paused_by_disk_full",
+                        server = "local_disk",
+                        reason = %msg,
+                        completed_segs = segments_ok,
+                        remaining_segs,
+                        "Download paused due to disk full"
+                    );
+                }
+                DownloadPhaseOutcome::InterruptedForRecovery(msg) => {
+                    tracing::warn!(
+                        component = "download",
+                        nzo_id = %job.nzo_id,
+                        outcome = "interrupted_for_recovery",
+                        server = "local_disk",
+                        reason = %msg,
+                        completed_segs = segments_ok,
+                        remaining_segs,
+                        "Download interrupted for storage recovery"
+                    );
+                }
+                DownloadPhaseOutcome::Cancelled => {
+                    tracing::warn!(
+                        component = "download",
+                        nzo_id = %job.nzo_id,
+                        outcome = "cancelled",
+                        server = "none",
+                        reason = "job cancelled during download",
+                        completed_segs = segments_ok,
+                        remaining_segs,
+                        "Download cancelled"
+                    );
+                }
+                DownloadPhaseOutcome::Failed(reason) => {
+                    let du_was_started = direct_unpacker.as_ref().is_some_and(|du| du.is_started());
+                    let du_was_aborted = direct_unpacker.as_ref().is_some_and(|du| du.is_aborted());
+                    let du_abort_reason = direct_unpacker
+                        .as_ref()
+                        .and_then(|du| du.abort_reason().map(str::to_string));
+                    self.finalize_download_summary_and_stage(
+                        job,
+                        &cfg,
+                        dl_start,
+                        bytes_downloaded_at_start,
+                        segments_ok,
+                        segments_missing,
+                        segments_total,
+                        available_par2_slices_est,
+                        &per_server,
+                        &file_missing_segs,
+                        &streaming_par2,
+                        &du_tracker,
+                        du_was_started,
+                        du_was_aborted,
+                        du_abort_reason.as_deref(),
+                        None,
+                        Some(reason.as_str()),
+                        false,
+                    );
+                }
+                DownloadPhaseOutcome::PausedByUser
+                | DownloadPhaseOutcome::PausedByShutdown
+                | DownloadPhaseOutcome::ReadyForPostProc { .. } => {}
+            }
             match &outcome {
                 DownloadPhaseOutcome::PausedByRequiredServer(_)
                 | DownloadPhaseOutcome::PausedByTemporaryProviderLimit(_)
@@ -1783,7 +2324,21 @@ impl NzbEngine {
             return Ok(outcome);
         }
 
+        let remaining_segs = segments_total
+            .saturating_sub(segments_ok)
+            .saturating_sub(segments_missing);
+
         if let Some(req_fail) = summary.required_failure {
+            tracing::warn!(
+                component = "download",
+                nzo_id = %job.nzo_id,
+                outcome = "paused_by_required_server",
+                server = %req_fail.server_name,
+                reason = %req_fail.reason,
+                completed_segs = segments_ok,
+                remaining_segs,
+                "Download paused due to required server failure"
+            );
             self.save_clean_resume_state(
                 &job.nzo_id,
                 &mut active_files,
@@ -1825,6 +2380,19 @@ impl NzbEngine {
                 })
             });
         if let Some(temp_unavail) = final_temp_unavail {
+            tracing::warn!(
+                component = "download",
+                nzo_id = %job.nzo_id,
+                outcome = "paused_by_temporary_provider_limit",
+                server = %temp_unavail.server_name,
+                scope = ?temp_unavail.scope,
+                retry_after_secs = temp_unavail.retry_after_secs,
+                manual_resume_required = temp_unavail.manual_resume_required,
+                reason = %temp_unavail.reason,
+                completed_segs = segments_ok,
+                remaining_segs,
+                "Download paused/deferred due to temporary provider unavailability"
+            );
             self.save_clean_resume_state(
                 &job.nzo_id,
                 &mut active_files,
@@ -1847,6 +2415,16 @@ impl NzbEngine {
         }
 
         if let Some(auth_fail) = summary.auth_failure {
+            tracing::warn!(
+                component = "download",
+                nzo_id = %job.nzo_id,
+                outcome = "paused_by_provider_auth",
+                server = %auth_fail.server_name,
+                reason = %auth_fail.reason,
+                completed_segs = segments_ok,
+                remaining_segs,
+                "Download paused due to provider authentication failure"
+            );
             self.save_clean_resume_state(
                 &job.nzo_id,
                 &mut active_files,
@@ -1867,6 +2445,16 @@ impl NzbEngine {
         }
 
         if self.cancelled_jobs.lock().contains(&job.nzo_id) {
+            tracing::warn!(
+                component = "download",
+                nzo_id = %job.nzo_id,
+                outcome = "cancelled",
+                server = "none",
+                reason = "job cancelled",
+                completed_segs = segments_ok,
+                remaining_segs,
+                "Download cancelled"
+            );
             for af in active_files.values_mut() {
                 let _ = af.assembler.flush_available();
             }
@@ -1878,6 +2466,16 @@ impl NzbEngine {
         }
 
         if self.is_shutdown_requested() {
+            tracing::warn!(
+                component = "download",
+                nzo_id = %job.nzo_id,
+                outcome = "paused_by_shutdown",
+                server = "none",
+                reason = "shutdown requested",
+                completed_segs = segments_ok,
+                remaining_segs,
+                "Download paused due to shutdown"
+            );
             self.persist_clean_restart_checkpoint(
                 job,
                 &cfg,
@@ -1895,6 +2493,16 @@ impl NzbEngine {
             || !active_files.is_empty()
             || !ready_to_send.is_empty();
         if (control.is_stop_sending() || self.should_pause_download(job)) && has_unfinished_work {
+            tracing::warn!(
+                component = "download",
+                nzo_id = %job.nzo_id,
+                outcome = "paused_by_user",
+                server = "none",
+                reason = "paused by user/queue/category",
+                completed_segs = segments_ok,
+                remaining_segs,
+                "Download paused"
+            );
             self.save_clean_resume_state(
                 &job.nzo_id,
                 &mut active_files,
@@ -1921,6 +2529,16 @@ impl NzbEngine {
             let msg = format!(
                 "Download stream left {} segment(s) unfinished; retrying",
                 summary.cancelled_items.len()
+            );
+            tracing::warn!(
+                component = "download",
+                nzo_id = %job.nzo_id,
+                outcome = "paused_by_unfinished_stream",
+                server = "NNTP pool",
+                reason = %msg,
+                completed_segs = segments_ok,
+                remaining_segs = summary.cancelled_items.len(),
+                "Download stream ended with unfinished segments; scheduling retry"
             );
             if !job.warnings.iter().any(|w| w == &msg) {
                 job.warnings.push(msg.clone());
@@ -1961,7 +2579,17 @@ impl NzbEngine {
         for (idx, file_idx) in remaining_keys.iter().copied().enumerate() {
             if let Some(af) = active_files.remove(&file_idx) {
                 let has_more_files = idx + 1 < remaining_keys.len();
-                if let Some(fail_out) = finalize_or_defer_active_file(
+                let af_idx = af.file.file_index;
+                let af_name = af.file.filename.clone();
+                let af_is_par2 = af.file.is_par2;
+                let af_verified = af.verified_segment_count;
+                let af_size = af.assembler.total_size().or(af.last_total_size);
+                let af_crc = af
+                    .assembler
+                    .declared_file_crc32()
+                    .or(af.last_declared_crc32);
+                let missing_before = missing_data_segments;
+                let fin_res = finalize_or_defer_active_file(
                     &self.store,
                     job,
                     &cfg,
@@ -1977,8 +2605,62 @@ impl NzbEngine {
                     has_par2_recovery,
                     has_more_files,
                 )
-                .await?
-                {
+                .await?;
+                let missing_delta = missing_data_segments.saturating_sub(missing_before) as u64;
+                if missing_delta > 0 {
+                    segments_missing = segments_missing.saturating_add(missing_delta);
+                    record_file_missing(
+                        &mut file_missing_segs,
+                        &file_total_segs,
+                        af_idx,
+                        &af_name,
+                        missing_delta,
+                    );
+                }
+                du_tracker.observe(&job.nzo_id, &direct_unpacker, &af_name);
+                log_file_completed(
+                    &job.nzo_id,
+                    af_idx,
+                    &af_name,
+                    af_is_par2,
+                    af_size,
+                    af_crc,
+                    af_verified,
+                    file_missing_segs
+                        .get(&af_idx)
+                        .map(|(_, m, _)| *m)
+                        .unwrap_or(0),
+                );
+                if let Some(fail_out) = fin_res {
+                    if let DownloadPhaseOutcome::Failed(ref reason) = fail_out {
+                        let du_was_started =
+                            direct_unpacker.as_ref().is_some_and(|du| du.is_started());
+                        let du_was_aborted =
+                            direct_unpacker.as_ref().is_some_and(|du| du.is_aborted());
+                        let du_abort_reason = direct_unpacker
+                            .as_ref()
+                            .and_then(|du| du.abort_reason().map(str::to_string));
+                        self.finalize_download_summary_and_stage(
+                            job,
+                            &cfg,
+                            dl_start,
+                            bytes_downloaded_at_start,
+                            segments_ok,
+                            segments_missing,
+                            segments_total,
+                            available_par2_slices_est,
+                            &per_server,
+                            &file_missing_segs,
+                            &streaming_par2,
+                            &du_tracker,
+                            du_was_started,
+                            du_was_aborted,
+                            du_abort_reason.as_deref(),
+                            None,
+                            Some(reason.as_str()),
+                            false,
+                        );
+                    }
                     self.clear_clean_resume_cache_for_job(&job.nzo_id);
                     self.store.update_job(job)?;
                     return Ok(fail_out);
@@ -1988,6 +2670,11 @@ impl NzbEngine {
 
         // Any file still in `deferred_tentative` after every `.par2` file in the job has been
         // downloaded has contradictory yEnc size/overlap assembly and NO matching PAR2 descriptor.
+        let deferred_first_name = deferred_tentative
+            .first()
+            .map(|df| df.file.filename.clone())
+            .unwrap_or_else(|| "deferred_file".to_string());
+        let missing_before_deferred = missing_data_segments;
         if let Some(fail_out) = finalize_unmatched_deferred_files(
             job,
             &mut deferred_tentative,
@@ -1998,26 +2685,543 @@ impl NzbEngine {
             &mut missing_data_segments,
             has_par2_recovery,
         ) {
+            let missing_delta =
+                missing_data_segments.saturating_sub(missing_before_deferred) as u64;
+            if missing_delta > 0 {
+                segments_missing = segments_missing.saturating_add(missing_delta);
+            }
+            du_tracker.observe(&job.nzo_id, &direct_unpacker, &deferred_first_name);
+            if let DownloadPhaseOutcome::Failed(ref reason) = fail_out {
+                let du_was_started = direct_unpacker.as_ref().is_some_and(|du| du.is_started());
+                let du_was_aborted = direct_unpacker.as_ref().is_some_and(|du| du.is_aborted());
+                let du_abort_reason = direct_unpacker
+                    .as_ref()
+                    .and_then(|du| du.abort_reason().map(str::to_string));
+                self.finalize_download_summary_and_stage(
+                    job,
+                    &cfg,
+                    dl_start,
+                    bytes_downloaded_at_start,
+                    segments_ok,
+                    segments_missing,
+                    segments_total,
+                    available_par2_slices_est,
+                    &per_server,
+                    &file_missing_segs,
+                    &streaming_par2,
+                    &du_tracker,
+                    du_was_started,
+                    du_was_aborted,
+                    du_abort_reason.as_deref(),
+                    None,
+                    Some(reason.as_str()),
+                    false,
+                );
+            }
             self.clear_clean_resume_cache_for_job(&job.nzo_id);
             self.store.update_job(job)?;
             return Ok(fail_out);
         }
+        let missing_delta_deferred =
+            missing_data_segments.saturating_sub(missing_before_deferred) as u64;
+        if missing_delta_deferred > 0 {
+            segments_missing = segments_missing.saturating_add(missing_delta_deferred);
+        }
+        du_tracker.observe(&job.nzo_id, &direct_unpacker, &deferred_first_name);
 
         self.clear_clean_resume_cache_for_job(&job.nzo_id);
-        self.store.update_job(job)?;
 
         if missing_data_segments > 0 && !has_par2_recovery {
-            return Ok(DownloadPhaseOutcome::Failed(
-                "Download failed - Not on your server(s)".to_string(),
-            ));
+            let fail_reason = "Download failed - Not on your server(s)".to_string();
+            let du_was_started = direct_unpacker.as_ref().is_some_and(|du| du.is_started());
+            let du_was_aborted = direct_unpacker.as_ref().is_some_and(|du| du.is_aborted());
+            let du_abort_reason = direct_unpacker
+                .as_ref()
+                .and_then(|du| du.abort_reason().map(str::to_string));
+            self.finalize_download_summary_and_stage(
+                job,
+                &cfg,
+                dl_start,
+                bytes_downloaded_at_start,
+                segments_ok,
+                segments_missing,
+                segments_total,
+                available_par2_slices_est,
+                &per_server,
+                &file_missing_segs,
+                &streaming_par2,
+                &du_tracker,
+                du_was_started,
+                du_was_aborted,
+                du_abort_reason.as_deref(),
+                None,
+                Some(&fail_reason),
+                false,
+            );
+            self.store.update_job(job)?;
+            return Ok(DownloadPhaseOutcome::Failed(fail_reason));
         }
 
+        let du_was_started = direct_unpacker.as_ref().is_some_and(|du| du.is_started());
+        let du_was_aborted = direct_unpacker.as_ref().is_some_and(|du| du.is_aborted());
+        let du_abort_reason = direct_unpacker
+            .as_ref()
+            .and_then(|du| du.abort_reason().map(str::to_string));
         let du_report = direct_unpacker.and_then(|du| du.finish());
+        self.finalize_download_summary_and_stage(
+            job,
+            &cfg,
+            dl_start,
+            bytes_downloaded_at_start,
+            segments_ok,
+            segments_missing,
+            segments_total,
+            available_par2_slices_est,
+            &per_server,
+            &file_missing_segs,
+            &streaming_par2,
+            &du_tracker,
+            du_was_started,
+            du_was_aborted,
+            du_abort_reason.as_deref(),
+            du_report.as_ref(),
+            None,
+            false,
+        );
+        self.store.update_job(job)?;
+
         Ok(DownloadPhaseOutcome::ReadyForPostProc {
             streaming_par2: Box::new(streaming_par2),
             direct_unpack_report: du_report.map(Box::new),
             bytes_tried: total_bytes_tried.max(job.bytes_downloaded),
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finalize_download_summary_and_stage(
+        &self,
+        job: &mut JobRecord,
+        cfg: &Config,
+        dl_start: Instant,
+        bytes_downloaded_at_start: u64,
+        segments_ok: u64,
+        segments_missing: u64,
+        segments_total: u64,
+        available_par2_slices: usize,
+        per_server: &BTreeMap<String, ServerDownloadStats>,
+        file_missing_segs: &BTreeMap<usize, (String, u64, u64)>,
+        streaming_par2: &StreamingPar2Verifier,
+        du_tracker: &DirectUnpackTracker,
+        du_was_started: bool,
+        du_was_aborted: bool,
+        du_abort_reason: Option<&str>,
+        du_report: Option<&ExtractReport>,
+        failed_reason: Option<&str>,
+        preserve_existing_stage_if_present: bool,
+    ) {
+        let elapsed = dl_start.elapsed();
+        let elapsed_ms = elapsed.as_millis() as u64;
+        let elapsed_secs = elapsed.as_secs_f64();
+        let bytes_session = job
+            .bytes_downloaded
+            .saturating_sub(bytes_downloaded_at_start);
+        let avg_mb_s = if elapsed_secs > 0.0 && bytes_session > 0 {
+            (bytes_session as f64 / (1024.0 * 1024.0)) / elapsed_secs
+        } else {
+            0.0
+        };
+
+        let final_files = self.store.get_job_files(&job.nzo_id).unwrap_or_default();
+        let mut files_ok = 0usize;
+        let mut files_incomplete = 0usize;
+        let mut par2_set_ids: HashSet<[u8; 16]> = HashSet::new();
+        let mut incomplete_files: Vec<(String, u64, u64)> = file_missing_segs
+            .values()
+            .filter(|(_, missing, _)| *missing > 0)
+            .cloned()
+            .collect();
+        let seen_incomplete_names: HashSet<String> = incomplete_files
+            .iter()
+            .map(|(name, _, _)| name.clone())
+            .collect();
+
+        for f in &final_files {
+            if let Some(spec) = streaming_par2.file_spec(&f.filename) {
+                par2_set_ids.insert(spec.set_id);
+            }
+            if f.deleted || f.is_par2_recovery {
+                continue;
+            }
+            if f.completed {
+                files_ok += 1;
+            } else {
+                files_incomplete += 1;
+                if !seen_incomplete_names.contains(&f.filename) {
+                    if let Ok(segs) = self.store.get_file_segments(&job.nzo_id, f.file_index) {
+                        let total = segs.len() as u64;
+                        let missing = segs
+                            .iter()
+                            .filter(|s| s.state != SegmentState::Verified)
+                            .count() as u64;
+                        if missing > 0 {
+                            incomplete_files.push((f.filename.clone(), missing, total));
+                        }
+                    }
+                }
+            }
+        }
+        let streaming_par2_sets =
+            if par2_set_ids.is_empty() && streaming_par2.has_registered_specs() {
+                1
+            } else {
+                par2_set_ids.len()
+            };
+
+        if segments_missing > 0 {
+            let inc_summary = if incomplete_files.is_empty() {
+                "none".to_string()
+            } else {
+                format_incomplete_files(&incomplete_files, 10)
+            };
+            tracing::warn!(
+                component = "download",
+                nzo_id = %job.nzo_id,
+                segments_missing,
+                segments_total,
+                incomplete_file_count = incomplete_files.len().max(files_incomplete),
+                incomplete_files = %inc_summary,
+                "Download completed with missing/failed segments"
+            );
+        }
+
+        if let Some(reason) = failed_reason {
+            let missing_pct = if segments_total > 0 {
+                (segments_missing as f64 / segments_total as f64) * 100.0
+            } else {
+                0.0
+            };
+            tracing::warn!(
+                component = "download",
+                nzo_id = %job.nzo_id,
+                missing_segs = segments_missing,
+                total_segs = segments_total,
+                missing_pct,
+                available_par2_slices,
+                needed_slices_est = segments_missing,
+                fail_hopeless_jobs = cfg.fail_hopeless_jobs,
+                reason = %reason,
+                "Download failed hopeless/unrepairable check"
+            );
+        }
+
+        let (du_log_summary, du_stage_line) = format_direct_unpack_summary(
+            du_tracker,
+            du_was_started,
+            du_was_aborted,
+            du_abort_reason,
+            du_report,
+        );
+        let per_server_log = format_per_server_log(per_server);
+
+        tracing::info!(
+            component = "download",
+            nzo_id = %job.nzo_id,
+            name = %job.name,
+            elapsed_ms,
+            bytes_downloaded = job.bytes_downloaded,
+            avg_mb_s,
+            files_ok,
+            files_incomplete,
+            segments_ok,
+            segments_missing,
+            segments_total,
+            per_server = %per_server_log,
+            direct_unpack = %du_log_summary,
+            streaming_par2_sets,
+            "Download phase completed"
+        );
+
+        if preserve_existing_stage_if_present && job.stage_log.iter().any(|s| s.name == "Download")
+        {
+            return;
+        }
+
+        let mut actions = Vec::with_capacity(4);
+        let seg_summary = if segments_missing > 0 {
+            format!(
+                "{segments_ok}/{segments_total} segments ok, {segments_missing} missing across {} file(s)",
+                incomplete_files.len().max(files_incomplete)
+            )
+        } else {
+            format!("{segments_ok}/{segments_total} segments ok")
+        };
+        actions.push(format!(
+            "Downloaded {} in {:.1}s ({:.1} MB/s) — {}",
+            format_bytes_human(job.bytes_downloaded),
+            elapsed_secs,
+            avg_mb_s,
+            seg_summary
+        ));
+        if !per_server.is_empty() {
+            actions.push(format!("Servers: {}", format_per_server_stage(per_server)));
+        }
+        if segments_missing > 0 && !incomplete_files.is_empty() {
+            actions.push(format!(
+                "Incomplete files: {}",
+                format_incomplete_files(&incomplete_files, 5)
+            ));
+        }
+        if let Some(du_line) = du_stage_line {
+            actions.push(du_line);
+        }
+
+        upsert_download_stage_log(
+            job,
+            StageLogEntry {
+                name: "Download".to_string(),
+                actions,
+            },
+        );
+    }
+}
+
+#[derive(Default)]
+struct ServerDownloadStats {
+    ok: u64,
+    missing: u64,
+    err: u64,
+    bytes: u64,
+}
+
+struct DirectUnpackTracker {
+    enabled: bool,
+    total_vols: usize,
+    logged_started: bool,
+    logged_aborted: bool,
+    aborted_on: Option<(usize, String, String)>,
+}
+
+impl DirectUnpackTracker {
+    fn observe(
+        &mut self,
+        nzo_id: &str,
+        direct_unpacker: &Option<DirectUnpacker>,
+        trigger_filename: &str,
+    ) {
+        let Some(du) = direct_unpacker.as_ref() else {
+            return;
+        };
+        if !self.logged_started && du.is_started() {
+            self.logged_started = true;
+            tracing::debug!(
+                component = "download",
+                nzo_id = %nzo_id,
+                first_vol = %trigger_filename,
+                total_vols = self.total_vols,
+                resumed_from_pause = false,
+                "Direct Unpack started"
+            );
+        }
+        if !self.logged_aborted && du.is_aborted() {
+            self.logged_aborted = true;
+            let reason = du.abort_reason().unwrap_or("unknown").to_string();
+            let relevant = self.logged_started
+                || self.total_vols > 0
+                || reason.contains("Direct Unpack")
+                || reason.contains("RAR")
+                || reason.contains("password")
+                || reason.contains("encrypted");
+            if relevant {
+                let vol_index = du.consumed_volume_count();
+                self.aborted_on = Some((vol_index, trigger_filename.to_string(), reason.clone()));
+                tracing::warn!(
+                    component = "download",
+                    nzo_id = %nzo_id,
+                    vol_index,
+                    filename = %trigger_filename,
+                    reason = %reason,
+                    "Direct Unpack aborted mid-download; falling back to post-processing unpack"
+                );
+            }
+        }
+    }
+}
+
+fn record_file_missing(
+    file_missing_segs: &mut BTreeMap<usize, (String, u64, u64)>,
+    file_total_segs: &HashMap<usize, (String, u64)>,
+    file_index: usize,
+    fallback_name: &str,
+    delta: u64,
+) {
+    let entry = file_missing_segs.entry(file_index).or_insert_with(|| {
+        file_total_segs
+            .get(&file_index)
+            .map(|(n, t)| (n.clone(), 0, *t))
+            .unwrap_or_else(|| (fallback_name.to_string(), 0, 0))
+    });
+    entry.1 = entry.1.saturating_add(delta);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn log_file_completed(
+    nzo_id: &str,
+    file_index: usize,
+    filename: &str,
+    is_par2: bool,
+    size_bytes: Option<u64>,
+    declared_crc32: Option<u32>,
+    verified_segs: usize,
+    missing_segs: u64,
+) {
+    let crc_str = declared_crc32
+        .map(|c| format!("0x{c:08x}"))
+        .unwrap_or_else(|| "none".to_string());
+    tracing::debug!(
+        component = "download",
+        nzo_id = %nzo_id,
+        file = %filename,
+        file_index,
+        is_par2,
+        size_bytes = size_bytes.unwrap_or(0),
+        declared_crc32 = %crc_str,
+        verified_segs,
+        missing_segs,
+        "File download completed"
+    );
+}
+
+fn format_bytes_human(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.2} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_per_server_log(per_server: &BTreeMap<String, ServerDownloadStats>) -> String {
+    if per_server.is_empty() {
+        return "none".to_string();
+    }
+    per_server
+        .iter()
+        .map(|(srv, s)| {
+            format!(
+                "{srv}:ok={}/missing={}/err={}/bytes={}",
+                s.ok,
+                s.missing,
+                s.err,
+                format_bytes_human(s.bytes)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn format_per_server_stage(per_server: &BTreeMap<String, ServerDownloadStats>) -> String {
+    per_server
+        .iter()
+        .map(|(srv, s)| format!("{srv} ({} ok, {} missing, {} err)", s.ok, s.missing, s.err))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn format_incomplete_files(files: &[(String, u64, u64)], cap: usize) -> String {
+    let mut parts: Vec<String> = files
+        .iter()
+        .take(cap)
+        .map(|(name, missing, total)| format!("{name} ({missing}/{total} missing)"))
+        .collect();
+    if files.len() > cap {
+        parts.push(format!("(+{} more)", files.len() - cap));
+    }
+    parts.join(", ")
+}
+
+fn format_direct_unpack_summary(
+    du_tracker: &DirectUnpackTracker,
+    du_was_started: bool,
+    du_was_aborted: bool,
+    du_abort_reason: Option<&str>,
+    du_report: Option<&ExtractReport>,
+) -> (String, Option<String>) {
+    if !du_tracker.enabled {
+        return ("disabled".to_string(), None);
+    }
+    if let Some(rep) = du_report {
+        let n = rep.extracted_files.len();
+        let noun = if n == 1 { "file" } else { "files" };
+        return (
+            format!("completed(extracted={n})"),
+            Some(format!("Direct Unpack: completed ({n} {noun})")),
+        );
+    }
+    if let Some((_, ref fname, ref reason)) = du_tracker.aborted_on {
+        return (
+            format!("aborted(reason={reason})"),
+            Some(format!(
+                "Direct Unpack: aborted on {fname} ({reason}), falling back to post-processing"
+            )),
+        );
+    }
+    if du_was_aborted && (du_was_started || du_tracker.total_vols > 0) {
+        let reason = du_abort_reason.unwrap_or("unknown");
+        return (
+            format!("aborted(reason={reason})"),
+            Some(format!(
+                "Direct Unpack: aborted ({reason}), falling back to post-processing"
+            )),
+        );
+    }
+    if du_was_started {
+        return (
+            "aborted(reason=incomplete archive volumes)".to_string(),
+            Some(
+                "Direct Unpack: aborted (incomplete archive volumes), falling back to post-processing"
+                    .to_string(),
+            ),
+        );
+    }
+    ("not_applicable".to_string(), None)
+}
+
+fn estimate_available_par2_slices(all_files: &[JobFileRecord]) -> usize {
+    let mut total = 0usize;
+    for f in all_files {
+        if f.deleted || !f.is_par2_recovery {
+            continue;
+        }
+        let lower = f.filename.to_ascii_lowercase();
+        if let Some(vol_pos) = lower.rfind(".vol") {
+            let tail = &lower[vol_pos + 4..];
+            if let Some(plus_pos) = tail.find('+') {
+                let after_plus = &tail[plus_pos + 1..];
+                let digits: String = after_plus
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect();
+                if let Ok(count) = digits.parse::<usize>() {
+                    total = total.saturating_add(count);
+                }
+            }
+        }
+    }
+    total
+}
+
+fn upsert_download_stage_log(job: &mut JobRecord, entry: StageLogEntry) {
+    if let Some(existing) = job.stage_log.iter_mut().find(|s| s.name == "Download") {
+        *existing = entry;
+    } else {
+        job.stage_log.push(entry);
     }
 }
 

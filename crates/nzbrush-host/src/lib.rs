@@ -67,8 +67,27 @@ pub async fn serve(
         if let Some(p) = opts.port {
             cfg.port = p;
         }
+        let logging_rt = nzbrush_core::logging::init_global_logging(
+            &cfg.logging,
+            cfg.effective_log_dir(),
+            nzbrush_core::logging::ConsoleSink::Stdout,
+            None,
+        );
         let bind_addr = bind_address(&cfg);
+        let log_file_display = logging_rt.log_file_path();
+        let log_to_file = cfg.logging.log_to_file;
+        let log_level_label =
+            nzbrush_core::logging::log_level_name(cfg.logging.clamped_log_level());
         let engine = NzbEngine::with_config_path(cfg, opts.config_path.clone())?;
+        engine.attach_logging_runtime(logging_rt.clone());
+        tracing::info!(
+            component = "host",
+            config = %opts.config_path.display(),
+            log_file = %log_file_display.display(),
+            log_to_file,
+            log_level = log_level_label,
+            "NZBrush engine started"
+        );
         let _ = engine.queue_repair();
 
         let api = ApiState::new(engine.clone());
@@ -138,6 +157,7 @@ pub async fn serve(
             }
         }
         engine.disconnect_idle_connections().await;
+        logging_rt.flush();
 
         if !should_restart {
             return Ok(());

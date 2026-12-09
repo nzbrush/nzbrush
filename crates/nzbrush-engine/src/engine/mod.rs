@@ -37,6 +37,7 @@ use nzbrush_core::config::{
 };
 use nzbrush_core::dedup::{check_duplicate, smart_dedup_key, DupDecision};
 use nzbrush_core::error::{NzbError, Result};
+pub use nzbrush_core::logging::{log_level_name, LogQuery, LoggingRuntime, RuntimeLogEntry};
 use nzbrush_core::nzb::{
     extract_braced_password, extract_nzbs_from_container, extract_nzbs_from_container_owned,
     parse_nzb, strip_braced_password,
@@ -197,15 +198,6 @@ pub struct OrphanActionResult {
     pub action: String,
     pub ok: bool,
     pub nzo_id: Option<String>,
-    pub message: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RuntimeLogEntry {
-    pub time: i64,
-    pub level: u8,
-    pub level_name: String,
-    pub component: String,
     pub message: String,
 }
 
@@ -371,9 +363,12 @@ pub struct NzbEngine {
     /// never dilute each other's retry budget and recovery wakes do not refill budget unless
     /// the job completed at least one segment.
     deferred_job_rounds: Mutex<HashMap<String, (usize, u64, usize)>>,
-    /// Runtime log level (0=Error/Warn, 1=Info, 2=Debug)
+    /// Runtime log level (0=Error/Warn, 1=Info, 2=Debug, 3=Trace)
     log_level: AtomicU8,
-    recent_logs: Mutex<VecDeque<RuntimeLogEntry>>,
+    /// Per-engine in-memory log ring used when no shared `LoggingRuntime` is attached (e.g. unit tests).
+    local_logs: Mutex<nzbrush_core::logging::LogRing>,
+    /// Optional shared process-wide logging runtime wired by `nzbrush-host`.
+    logging_runtime: Mutex<Option<Arc<LoggingRuntime>>>,
     download_dir_bench: Mutex<Option<DirBenchmarkResult>>,
     complete_dir_bench: Mutex<Option<DirBenchmarkResult>>,
     /// Maps nzo_id -> indexer header password (not persisted in plain logs)
@@ -568,7 +563,13 @@ impl NzbEngine {
     }
 
     pub fn record_warning(&self, kind: &str, text: &str) -> Result<()> {
-        self.store.record_warning(kind, text)
+        self.store.record_warning(kind, text)?;
+        if kind.eq_ignore_ascii_case("ERROR") {
+            tracing::error!(component = "warnings", "{text}");
+        } else {
+            tracing::warn!(component = "warnings", "{text}");
+        }
+        Ok(())
     }
 
     pub fn list_warnings(&self) -> Result<Vec<WarningEntry>> {
@@ -716,20 +717,63 @@ impl NzbEngine {
         self.notifier.subscribe()
     }
 
+    /// Attach the shared process-wide [`LoggingRuntime`] (used by `nzbrush-host::serve`).
+    pub fn attach_logging_runtime(&self, runtime: Arc<LoggingRuntime>) {
+        self.log_level.store(runtime.level(), Ordering::Relaxed);
+        *self.logging_runtime.lock() = Some(runtime);
+    }
+
+    /// Re-apply `[logging]` settings from the current config live (filter level, format, file rotation).
+    pub fn apply_logging_config(&self) {
+        let cfg = self.config_snapshot();
+        let clamped = cfg.logging.clamped_log_level();
+        self.log_level.store(clamped, Ordering::Relaxed);
+        let log_dir = cfg.effective_log_dir();
+        if cfg.logging.log_to_file {
+            let _ = std::fs::create_dir_all(&log_dir);
+        }
+        if let Some(rt) = self.logging_runtime.lock().clone() {
+            rt.apply_config(&cfg.logging, log_dir, false);
+        }
+    }
+
+    /// Human-readable description of active log sinks for API status/get_logs.
+    pub fn log_output_mode(&self) -> String {
+        if let Some(rt) = self.logging_runtime.lock().as_ref() {
+            rt.output_mode_label()
+        } else {
+            let cfg = self.config_snapshot();
+            if cfg.logging.log_to_file {
+                "rotating file + in-memory ring buffer".to_string()
+            } else {
+                "in-memory ring buffer".to_string()
+            }
+        }
+    }
+
     pub fn record_log(&self, level: u8, component: &str, message: &str) {
+        if self.logging_runtime.lock().is_some() {
+            match level {
+                0 => tracing::warn!(component = %component, "{message}"),
+                1 => tracing::info!(component = %component, "{message}"),
+                2 => tracing::debug!(component = %component, "{message}"),
+                _ => tracing::trace!(component = %component, "{message}"),
+            }
+            return;
+        }
         if level > self.log_level.load(Ordering::Relaxed) {
             return;
         }
-        let mut logs = self.recent_logs.lock();
-        if logs.len() >= 500 {
-            logs.pop_front();
-        }
-        logs.push_back(RuntimeLogEntry {
-            time: Timestamp::now().as_second(),
+        let now = Timestamp::now();
+        self.local_logs.lock().push(RuntimeLogEntry {
+            time: now.as_second(),
+            time_ms: now.as_millisecond(),
             level,
             level_name: log_level_name(level).to_string(),
             component: component.to_string(),
-            message: redact_url_secrets_in_log(message),
+            nzo_id: None,
+            server: None,
+            message: nzbrush_core::logging::redact_log_message(message),
         });
     }
 
@@ -1104,18 +1148,6 @@ impl<'a> Drop for ActiveStreamGuard<'a> {
     fn drop(&mut self) {
         self.streams.lock().retain(|e| e.id != self.id);
     }
-}
-
-fn log_level_name(level: u8) -> &'static str {
-    match level {
-        0 => "WARNING",
-        1 => "INFO",
-        _ => "DEBUG",
-    }
-}
-
-fn redact_url_secrets_in_log(text: &str) -> String {
-    nzbrush_core::config::redact_urls_in_text(text)
 }
 
 fn format_timed_pause_reason(secs: u64) -> String {

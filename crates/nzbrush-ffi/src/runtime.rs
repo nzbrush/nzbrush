@@ -87,14 +87,23 @@ impl Runtime {
     pub(crate) fn create(config_json: &str) -> Result<Self, FfiError> {
         let cfg: EmbeddedConfig = serde_json::from_str(config_json)
             .map_err(|e| FfiError::new("config.invalid", format!("invalid configuration: {e}")))?;
-        if let Some(filter) = cfg.log_filter.as_deref() {
-            let filter = tracing_subscriber::EnvFilter::try_new(filter)
+        let console_sink = if let Some(filter) = cfg.log_filter.as_deref() {
+            let _ = tracing_subscriber::EnvFilter::try_new(filter)
                 .map_err(|e| FfiError::new("config.invalid", format!("invalid log_filter: {e}")))?;
-            let _ = tracing_subscriber::fmt()
-                .with_env_filter(filter)
-                .with_writer(std::io::stderr)
-                .try_init();
-        }
+            nzbrush_core::logging::ConsoleSink::Stderr
+        } else {
+            nzbrush_core::logging::ConsoleSink::None
+        };
+        let log_cfg = nzbrush_core::config::LoggingConfig {
+            log_to_file: false,
+            ..nzbrush_core::config::LoggingConfig::default()
+        };
+        let _ = nzbrush_core::logging::init_global_logging(
+            &log_cfg,
+            cfg.data_dir.join("admin").join("logs"),
+            console_sink,
+            cfg.log_filter.as_deref(),
+        );
         let opts = ServeOptions {
             config_path: cfg
                 .config_path
