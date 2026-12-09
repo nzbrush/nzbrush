@@ -54,6 +54,15 @@ impl ProviderPool {
                 None,
                 true,
             ) {
+                tracing::warn!(
+                    component = "nntp",
+                    server = %tu.server_name,
+                    backoff_secs = tu.retry_after_secs,
+                    scope = ?tu.scope,
+                    manual_resume_required = tu.manual_resume_required,
+                    reason = %tu.reason,
+                    "Dynamic stream deferred: all eligible providers in active backoff"
+                );
                 summary.temporary_unavailable = Some(tu);
                 while let Ok(w) = work_rx.try_recv() {
                     summary.cancelled_items.push(w.item);
@@ -65,12 +74,22 @@ impl ProviderPool {
                 &options.excluded_servers,
                 None,
             ) {
+                tracing::warn!(
+                    component = "nntp",
+                    server = %af.server_name,
+                    reason = %af.reason,
+                    "Dynamic stream blocked: all eligible providers auth-locked"
+                );
                 summary.auth_failure = Some(af);
                 while let Ok(w) = work_rx.try_recv() {
                     summary.cancelled_items.push(w.item);
                 }
                 return summary;
             }
+            tracing::warn!(
+                component = "nntp",
+                "Dynamic stream failed: no enabled/available NNTP servers"
+            );
             let err = NntpError::ConnectFailed("No enabled/available NNTP servers".into());
             while let Some(w) = work_rx.recv().await {
                 if control.is_stop_sending() {
@@ -197,6 +216,30 @@ impl ProviderPool {
                         }
                     }
                     if let Some(w) = pending {
+                        tracing::debug!(
+                            component = "nntp",
+                            has_limit_backoff = carried_limit.is_some(),
+                            has_auth_failure = carried_auth.is_some(),
+                            "Dynamic stream exhausted all alive providers across priority tiers"
+                        );
+                        if let Some(ref tu) = carried_limit {
+                            tracing::warn!(
+                                component = "nntp",
+                                server = %tu.server_name,
+                                backoff_secs = tu.retry_after_secs,
+                                scope = ?tu.scope,
+                                manual_resume_required = tu.manual_resume_required,
+                                reason = %tu.reason,
+                                "Dynamic stream stopped: all providers exhausted with active limit backoff"
+                            );
+                        } else if let Some(ref af) = carried_auth {
+                            tracing::warn!(
+                                component = "nntp",
+                                server = %af.server_name,
+                                reason = %af.reason,
+                                "Dynamic stream stopped: all providers exhausted with auth failure"
+                            );
+                        }
                         let mut st = all_states[0].lock();
                         if st.temporary_unavailable.is_none() {
                             if let Some(tu) = carried_limit {
@@ -270,6 +313,11 @@ impl ProviderPool {
             let max_connections = options.max_connections;
             let decode_yenc_inline = options.decode_yenc;
             let high_priority = options.high_priority;
+            let tier_servers: String = prio_group
+                .iter()
+                .map(|p| p.name())
+                .collect::<Vec<_>>()
+                .join(",");
 
             group_handles.push(tokio::spawn(async move {
                 // For fill groups (g_idx > 0), wait lazily until at least one item actually
@@ -282,6 +330,13 @@ impl ProviderPool {
                         {
                             let st = shared.lock();
                             if !st.queue.is_empty() {
+                                tracing::debug!(
+                                    component = "nntp",
+                                    tier = g_idx,
+                                    servers = %tier_servers,
+                                    queued_articles = st.queue.len(),
+                                    "Activating backup priority tier for failover articles"
+                                );
                                 break;
                             }
                             if (st.input_closed && feeder_done.load(Ordering::Acquire))
@@ -762,7 +817,11 @@ pub(super) fn route_dynamic_after_provider_done(
         internal_stop.store(true, Ordering::SeqCst);
         control.notify.notify_waiters();
     } else if item.saw_healthy_430 {
-        terminal_errors.push((item.item, Some((String::new(), NntpError::ArticleNotFound))));
+        let last_430_srv = item
+            .last_error
+            .and_then(|(s, e)| matches!(e, NntpError::ArticleNotFound).then_some(s))
+            .unwrap_or_default();
+        terminal_errors.push((item.item, Some((last_430_srv, NntpError::ArticleNotFound))));
     } else {
         terminal_errors.push((item.item, item.last_error));
     }

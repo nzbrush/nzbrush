@@ -16,7 +16,7 @@ use crate::protocol::{NntpError, NntpResult};
 use crate::throttle::BandwidthLimiter;
 use jiff::civil::Date;
 use jiff::Timestamp;
-use nzbrush_core::config::{ProxyConfig, ServerConfig};
+use nzbrush_core::config::{redact_urls_in_text, ProxyConfig, ServerConfig};
 use nzbrush_core::state::ServerStatsRecord;
 use parking_lot::Mutex;
 use stats::SpeedMeter;
@@ -25,6 +25,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
+
+/// Format an `NntpError` with any embedded proxy URL credentials redacted.
+pub(super) fn safe_nntp_err(err: &NntpError) -> String {
+    redact_urls_in_text(&err.to_string())
+}
 
 /// Brief backoff before reconnecting after a transient server error (e.g., 503 or transient 502).
 pub(super) const TRANSIENT_RETRY_BACKOFF: Duration = Duration::from_millis(50);
@@ -483,14 +488,28 @@ impl ProviderPool {
         err: &NntpError,
     ) -> String {
         let srv_name = provider.name();
+        let safe_reason = safe_nntp_err(err);
         if matches!(err, NntpError::TemporaryAuthUnavailable(_)) {
             self.record_auth_failure(provider, err, true);
+            tracing::warn!(
+                component = "nntp",
+                server = %srv_name,
+                reason = %safe_reason,
+                "Optional provider temporarily skipped due to auth service outage"
+            );
             format!(
                 "Optional provider '{}' authentication service temporarily unavailable: {}",
                 srv_name, err
             )
         } else {
-            let _ = self.apply_connection_limit_backoff(provider, err);
+            let cooldown = self.apply_connection_limit_backoff(provider, err);
+            tracing::warn!(
+                component = "nntp",
+                server = %srv_name,
+                backoff_secs = cooldown.as_secs(),
+                reason = %safe_reason,
+                "Optional provider temporarily skipped due to connection/rate limit"
+            );
             format!(
                 "Optional provider '{}' temporarily skipped: {}",
                 srv_name, err
@@ -531,7 +550,19 @@ impl ProviderPool {
         let guard = self.providers.lock();
         for p in guard.iter() {
             if p.matches_name(server_name) {
+                let was_blocked = p.remaining_backoff().is_some()
+                    || p.is_auth_locked()
+                    || p.needs_serialized_probe();
                 p.clear_backoff_for_server();
+                if was_blocked {
+                    tracing::debug!(
+                        component = "nntp",
+                        server = %server_name,
+                        success_epoch = p.success_epoch(),
+                        trigger = "per_server_retry",
+                        "Provider backoff cleared"
+                    );
+                }
                 break;
             }
         }
@@ -542,7 +573,17 @@ impl ProviderPool {
     pub fn clear_provider_backoffs_for_auto_retry(&self) {
         let guard = self.providers.lock();
         for p in guard.iter() {
+            let was_blocked = p.remaining_backoff().is_some() || p.needs_serialized_probe();
             p.clear_backoff_for_auto_retry();
+            if was_blocked {
+                tracing::debug!(
+                    component = "nntp",
+                    server = %p.name(),
+                    success_epoch = p.success_epoch(),
+                    trigger = "auto_retry",
+                    "Provider backoff cleared for automatic retry"
+                );
+            }
         }
     }
 
@@ -551,7 +592,18 @@ impl ProviderPool {
     pub fn reset_provider_failures_on_manual_resume(&self) {
         let guard = self.providers.lock();
         for p in guard.iter() {
+            let was_blocked =
+                p.remaining_backoff().is_some() || p.is_auth_locked() || p.needs_serialized_probe();
             p.reset_all_failures();
+            if was_blocked {
+                tracing::debug!(
+                    component = "nntp",
+                    server = %p.name(),
+                    success_epoch = p.success_epoch(),
+                    trigger = "manual_resume",
+                    "Provider failure and backoff state reset"
+                );
+            }
         }
     }
 
@@ -585,8 +637,25 @@ impl ProviderPool {
         cooldown: Duration,
         scope: ProviderWaitScope,
     ) -> (u64, bool, u64) {
+        let srv_name = provider.name();
         let base = *self.connection_limit_backoff_base.lock();
-        provider.escalate_limit_pause(cooldown, base, scope, |d| self.pause_secs_for_cooldown(d))
+        let (secs, manual, wave_id) = provider
+            .escalate_limit_pause(cooldown, base, scope, |d| self.pause_secs_for_cooldown(d));
+        let reason = provider
+            .active_limit_backoff_snapshot(Instant::now())
+            .map(|s| redact_urls_in_text(&s.reason))
+            .unwrap_or_default();
+        tracing::warn!(
+            component = "nntp",
+            server = %srv_name,
+            backoff_secs = secs,
+            scope = ?scope,
+            manual_resume_required = manual,
+            wave_id,
+            reason = %reason,
+            "Provider temporary limit backoff escalated"
+        );
+        (secs, manual, wave_id)
     }
 
     /// Peek or compute the next escalated pause parameters for a named provider (used as
@@ -620,9 +689,26 @@ impl ProviderPool {
         provider: &ProviderRuntime,
         err: &NntpError,
     ) -> Duration {
-        provider.on_connection_limit(err.to_string(), |fails| {
+        let srv_name = provider.name();
+        let already_active = provider.remaining_backoff().is_some();
+        let cooldown = provider.on_connection_limit(err.to_string(), |fails| {
             self.compute_connection_limit_backoff(fails)
-        })
+        });
+        if !already_active {
+            let is_required = provider.config_snapshot().required;
+            let scope = self.wait_scope_for_provider(provider, is_required);
+            tracing::warn!(
+                component = "nntp",
+                server = %srv_name,
+                backoff_secs = cooldown.as_secs(),
+                backoff_ms = cooldown.as_millis() as u64,
+                scope = ?scope,
+                manual_resume_required = false,
+                reason = %safe_nntp_err(err),
+                "Provider connection/rate limit backoff activated"
+            );
+        }
+        cooldown
     }
 
     pub(super) fn temporary_unavailable_from_backoff(
@@ -780,11 +866,25 @@ impl ProviderPool {
                 if let Ok(exp_date) = exp_str.trim().parse::<Date>() {
                     let days_left = today.until(exp_date).map(|s| s.get_days()).unwrap_or(0);
                     if days_left < 0 {
+                        tracing::warn!(
+                            component = "nntp",
+                            server = %cfg.name,
+                            expire_date = %exp_str,
+                            days_left,
+                            "Server account expired"
+                        );
                         alerts.push((
                             cfg.name.clone(),
                             format!("Server '{}' expired on {exp_str}", cfg.name),
                         ));
                     } else if days_left <= 7 {
+                        tracing::warn!(
+                            component = "nntp",
+                            server = %cfg.name,
+                            expire_date = %exp_str,
+                            days_left,
+                            "Server account expiring soon"
+                        );
                         alerts.push((
                             cfg.name.clone(),
                             format!(
@@ -821,6 +921,19 @@ impl ProviderPool {
         let guard = self.providers.lock();
         for p in guard.iter() {
             if p.set_enabled_if_name(name, enabled) {
+                if !enabled {
+                    tracing::warn!(
+                        component = "nntp",
+                        server = %name,
+                        "Server disabled in pool"
+                    );
+                } else {
+                    tracing::debug!(
+                        component = "nntp",
+                        server = %name,
+                        "Server enabled in pool"
+                    );
+                }
                 return true;
             }
         }
@@ -920,6 +1033,8 @@ impl ProviderPool {
     ) -> NntpResult<NntpConnection> {
         let srv_cfg = provider.config_snapshot();
         let proxy_cfg = self.proxy.lock().clone();
+        let had_backoff =
+            provider.needs_serialized_probe() || provider.remaining_backoff().is_some();
         let connect_guard = provider.begin_connect();
         match NntpConnection::connect(&srv_cfg, &proxy_cfg).await {
             Ok(conn) => {
@@ -927,6 +1042,14 @@ impl ProviderPool {
                 // `has_active_or_connecting()` never observes a transient zero gap.
                 provider.on_connect_success();
                 drop(connect_guard);
+                if had_backoff {
+                    tracing::debug!(
+                        component = "nntp",
+                        server = %srv_cfg.name,
+                        success_epoch = provider.success_epoch(),
+                        "Provider backoff cleared on recovery"
+                    );
+                }
                 Ok(conn)
             }
             Err(e) => {
@@ -961,6 +1084,12 @@ impl ProviderPool {
                     return Err(NntpError::AuthFailed(reason));
                 }
                 if let Some(rem) = provider.remaining_backoff() {
+                    tracing::debug!(
+                        component = "nntp",
+                        server = %provider.name(),
+                        wait_ms = rem.as_millis() as u64,
+                        "Waiting for provider backoff window before reconnect probe"
+                    );
                     tokio::time::sleep(rem).await;
                     continue;
                 }
@@ -996,8 +1125,18 @@ impl ProviderPool {
         err: &NntpError,
         is_non_pausing_backup: bool,
     ) {
+        let srv_name = provider.name();
         let base = *self.auth_retry_backoff_base.lock();
         provider.on_auth_failure(err.to_string(), is_non_pausing_backup, base);
+        tracing::warn!(
+            component = "nntp",
+            server = %srv_name,
+            backup_or_optional = is_non_pausing_backup,
+            auth_fail_rounds = provider.auth_fail_rounds(),
+            auth_locked = provider.is_auth_locked(),
+            reason = %safe_nntp_err(err),
+            "Provider authentication failure recorded"
+        );
     }
 
     pub(super) fn record_provider_error(
@@ -1017,12 +1156,31 @@ impl ProviderPool {
         if matches!(err, NntpError::QuotaExceeded(_)) {
             provider.on_quota_exceeded(err.to_string());
             let name = provider.name();
+            tracing::warn!(
+                component = "nntp",
+                server = %name,
+                reason = %safe_nntp_err(err),
+                "Provider quota exceeded"
+            );
             if !quota_alerts.contains(&name) {
                 quota_alerts.push(name);
             }
             return;
         }
 
+        let had_backoff = provider.remaining_backoff().is_some();
         provider.on_general_error(err.to_string(), is_optional);
+        if !had_backoff {
+            if let Some(rem) = provider.remaining_backoff() {
+                tracing::warn!(
+                    component = "nntp",
+                    server = %provider.name(),
+                    backoff_secs = rem.as_secs(),
+                    optional = is_optional,
+                    reason = %safe_nntp_err(err),
+                    "Provider circuit-breaker backoff activated after repeated errors"
+                );
+            }
+        }
     }
 }

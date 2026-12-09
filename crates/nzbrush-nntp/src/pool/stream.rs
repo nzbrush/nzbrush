@@ -1,7 +1,8 @@
 use super::{
-    ArticleProviderContext, FetchStreamOptions, FetchStreamSummary, FetchWorkItem, FetchWorkResult,
-    ProviderAuthFailure, ProviderPool, ProviderRuntime, ProviderWaitScope, RequiredServerFailure,
-    TemporaryProviderDecision, TemporaryProviderUnavailable, TRANSIENT_RETRY_BACKOFF,
+    safe_nntp_err, ArticleProviderContext, FetchStreamOptions, FetchStreamSummary, FetchWorkItem,
+    FetchWorkResult, ProviderAuthFailure, ProviderPool, ProviderRuntime, ProviderWaitScope,
+    RequiredServerFailure, TemporaryProviderDecision, TemporaryProviderUnavailable,
+    TRANSIENT_RETRY_BACKOFF,
 };
 use crate::client::NntpConnection;
 use crate::protocol::NntpError;
@@ -63,6 +64,15 @@ impl ProviderPool {
                 None,
                 true,
             ) {
+                tracing::warn!(
+                    component = "nntp",
+                    server = %tu.server_name,
+                    backoff_secs = tu.retry_after_secs,
+                    scope = ?tu.scope,
+                    manual_resume_required = tu.manual_resume_required,
+                    reason = %tu.reason,
+                    "Stream fetch deferred: all eligible providers in active backoff"
+                );
                 summary.temporary_unavailable = Some(tu);
                 summary.cancelled_items = items;
                 return summary;
@@ -72,6 +82,12 @@ impl ProviderPool {
                 &options.excluded_servers,
                 None,
             ) {
+                tracing::warn!(
+                    component = "nntp",
+                    server = %af.server_name,
+                    reason = %af.reason,
+                    "Stream fetch blocked: all eligible providers auth-locked"
+                );
                 summary.auth_failure = Some(af.clone());
                 let err = NntpError::AuthFailed(af.reason);
                 for item in items {
@@ -88,6 +104,11 @@ impl ProviderPool {
                 }
                 return summary;
             }
+            tracing::warn!(
+                component = "nntp",
+                articles = items.len(),
+                "Stream fetch failed: no enabled/available NNTP servers"
+            );
             let err = NntpError::ConnectFailed("No enabled/available NNTP servers".into());
             for item in items {
                 let _ = result_tx
@@ -171,6 +192,16 @@ impl ProviderPool {
             let has_next_group = g_idx + 1 < num_groups;
             if remaining.is_empty() || is_stopped(&cancel, &internal_stop) {
                 break;
+            }
+            if g_idx > 0 {
+                let tier_servers: Vec<String> = prio_group.iter().map(|p| p.name()).collect();
+                tracing::debug!(
+                    component = "nntp",
+                    tier = g_idx,
+                    servers = %tier_servers.join(","),
+                    articles = remaining.len(),
+                    "Stream failing over remaining articles to backup priority tier"
+                );
             }
 
             let num_providers = prio_group.len();
@@ -341,7 +372,11 @@ impl ProviderPool {
             let (provider_id, err) = if let Some(af) = pending.primary_auth_hit {
                 (af.server_name, NntpError::AuthFailed(af.reason))
             } else if pending.saw_healthy_430 {
-                (String::new(), NntpError::ArticleNotFound)
+                let last_430_srv = pending
+                    .last_error
+                    .and_then(|(s, e)| matches!(e, NntpError::ArticleNotFound).then_some(s))
+                    .unwrap_or_default();
+                (last_430_srv, NntpError::ArticleNotFound)
             } else {
                 pending
                     .last_error
@@ -443,6 +478,14 @@ impl ProviderPool {
                             q.attempts_by_provider[p_idx] += 1;
                             if q.attempts_by_provider[p_idx] > 1 {
                                 self.total_retries.fetch_add(1, Ordering::Relaxed);
+                                tracing::trace!(
+                                    component = "nntp",
+                                    server = %srv_name,
+                                    message_id = %q.item.message_id,
+                                    attempt = q.attempts_by_provider[p_idx],
+                                    max_tries,
+                                    "Retrying article in stream"
+                                );
                             }
                             to_send.push(q);
                         }
@@ -454,6 +497,14 @@ impl ProviderPool {
                             q.attempts_by_provider[p_idx] += 1;
                             if q.attempts_by_provider[p_idx] > 1 {
                                 self.total_retries.fetch_add(1, Ordering::Relaxed);
+                                tracing::trace!(
+                                    component = "nntp",
+                                    server = %srv_name,
+                                    message_id = %q.item.message_id,
+                                    attempt = q.attempts_by_provider[p_idx],
+                                    max_tries,
+                                    "Retrying article in stream"
+                                );
                             }
                             to_send.push(q);
                         }
@@ -698,6 +749,12 @@ impl ProviderPool {
                 }
                 Err(NntpError::ArticleNotFound) => {
                     provider.on_article_not_found();
+                    tracing::trace!(
+                        component = "nntp",
+                        server = %srv_name,
+                        message_id = %current.item.message_id,
+                        "Article not found (430)"
+                    );
                     let mut st = shared.lock();
                     current.done_providers[p_idx] = true;
                     current.saw_healthy_430 = true;
@@ -709,6 +766,13 @@ impl ProviderPool {
                 Err(e) if healthy => {
                     // Non-fatal protocol error (e.g., 451): keep connection alive, do not retry on this provider.
                     provider.on_article_failed();
+                    tracing::trace!(
+                        component = "nntp",
+                        server = %srv_name,
+                        message_id = %current.item.message_id,
+                        reason = %safe_nntp_err(&e),
+                        "Non-fatal article error"
+                    );
                     let mut st = shared.lock();
                     current.done_providers[p_idx] = true;
                     current.last_error = Some((srv_name.clone(), e));
@@ -832,6 +896,13 @@ impl ProviderPool {
             {
                 st.live_workers_by_provider[p_idx] =
                     st.live_workers_by_provider[p_idx].saturating_sub(1);
+                tracing::debug!(
+                    component = "nntp",
+                    server = %srv_name,
+                    live_workers = st.live_workers_by_provider[p_idx],
+                    reason = %safe_nntp_err(&err),
+                    "Dropping excess stream worker after connection limit"
+                );
                 for mut item in collateral.into_iter().rev() {
                     item.attempts_by_provider[p_idx] =
                         item.attempts_by_provider[p_idx].saturating_sub(1);
@@ -877,12 +948,25 @@ impl ProviderPool {
                     return true;
                 }
                 TemporaryProviderDecision::FailoverCarryingLimit { scope } => {
+                    let was_alive = st.alive_providers[p_idx];
                     let success_epoch_at_failure = provider.success_epoch();
                     let cooldown = self.apply_connection_limit_backoff(provider, &err);
+                    let retry_after_secs = self.pause_secs_for_cooldown(cooldown);
+                    if was_alive {
+                        tracing::warn!(
+                            component = "nntp",
+                            server = %srv_name,
+                            backoff_secs = retry_after_secs,
+                            scope = ?scope,
+                            manual_resume_required = false,
+                            reason = %safe_nntp_err(&err),
+                            "Stream provider hit temporary limit; failing over to backup"
+                        );
+                    }
                     let fail_tu = TemporaryProviderUnavailable {
                         server_name: srv_name.to_string(),
                         reason: err.to_string(),
-                        retry_after_secs: self.pause_secs_for_cooldown(cooldown),
+                        retry_after_secs,
                         manual_resume_required: false,
                         scope,
                         wave_id: 0,
@@ -977,6 +1061,7 @@ impl ProviderPool {
         if err.is_transient_reconnectable() {
             // Restore attempt counters on innocent collateral pipeline items and push them
             // right behind `head` at the front of the queue so they are retried promptly.
+            let collateral_len = collateral.len();
             for mut item in collateral.into_iter().rev() {
                 item.attempts_by_provider[p_idx] =
                     item.attempts_by_provider[p_idx].saturating_sub(1);
@@ -984,6 +1069,7 @@ impl ProviderPool {
             }
 
             let mut should_exit = false;
+            let mut requeued_head = false;
             if let Some(mut h) = head {
                 if h.attempts_by_provider[p_idx] >= max_tries {
                     h.done_providers[p_idx] = true;
@@ -997,6 +1083,13 @@ impl ProviderPool {
                         &mut st.quota_alerts,
                     );
                     if is_required {
+                        tracing::warn!(
+                            component = "nntp",
+                            server = %srv_name,
+                            max_tries,
+                            reason = %safe_nntp_err(&err),
+                            "Required server exhausted transient retries in stream"
+                        );
                         st.required_failure = Some(RequiredServerFailure {
                             server_name: srv_name.to_string(),
                             reason: err.to_string(),
@@ -1006,9 +1099,19 @@ impl ProviderPool {
                         should_exit = true;
                     }
                 } else {
-                    h.last_error = Some((srv_name.to_string(), err));
+                    requeued_head = true;
+                    h.last_error = Some((srv_name.to_string(), err.clone()));
                     st.queue.push_front(h);
                 }
+            }
+            if !should_exit {
+                tracing::debug!(
+                    component = "nntp",
+                    server = %srv_name,
+                    requeued = collateral_len + usize::from(requeued_head),
+                    reason = %safe_nntp_err(&err),
+                    "Stream connection error; reconnecting"
+                );
             }
             work_notify.notify_waiters();
             return should_exit;
@@ -1017,6 +1120,12 @@ impl ProviderPool {
         // Fatal provider-level error (AuthFailed, QuotaExceeded, Tls, ConnectFailed, Proxy):
         self.record_provider_error(provider, &err, is_optional, g_idx, &mut st.quota_alerts);
         if is_required {
+            tracing::warn!(
+                component = "nntp",
+                server = %srv_name,
+                reason = %safe_nntp_err(&err),
+                "Required server failed in stream"
+            );
             st.required_failure = Some(RequiredServerFailure {
                 server_name: srv_name.to_string(),
                 reason: err.to_string(),
@@ -1051,7 +1160,18 @@ impl ProviderPool {
             None
         };
 
+        let was_alive = st.alive_providers[p_idx];
         st.alive_providers[p_idx] = false;
+        if was_alive {
+            tracing::warn!(
+                component = "nntp",
+                server = %srv_name,
+                tier = g_idx,
+                optional = is_optional,
+                reason = %safe_nntp_err(&err),
+                "Stream provider deactivated after error; failing over"
+            );
+        }
         let apply_err = |mut item: QueuedItem| -> QueuedItem {
             item.done_providers[p_idx] = true;
             if is_auth_err {

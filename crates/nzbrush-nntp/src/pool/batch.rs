@@ -1,6 +1,6 @@
 use super::{
-    ArticleProviderContext, BatchFetchOutcome, ProviderAuthFailure, ProviderPool, ProviderRuntime,
-    ProviderWaitScope, RequiredServerFailure, TemporaryProviderDecision,
+    safe_nntp_err, ArticleProviderContext, BatchFetchOutcome, ProviderAuthFailure, ProviderPool,
+    ProviderRuntime, ProviderWaitScope, RequiredServerFailure, TemporaryProviderDecision,
     TemporaryProviderUnavailable, TRANSIENT_RETRY_BACKOFF,
 };
 use crate::protocol::{NntpError, NntpResult};
@@ -22,11 +22,26 @@ impl ProviderPool {
             if let Some(tu) =
                 self.temporary_unavailable_from_backoff(post_date, &HashSet::new(), None, true)
             {
+                tracing::warn!(
+                    component = "nntp",
+                    server = %tu.server_name,
+                    backoff_secs = tu.retry_after_secs,
+                    scope = ?tu.scope,
+                    manual_resume_required = tu.manual_resume_required,
+                    reason = %tu.reason,
+                    "STAT pre-check blocked: all eligible providers in active backoff"
+                );
                 return Err(NntpError::ConnectionLimit(tu.reason));
             }
             if let Some(af) =
                 self.auth_failure_from_disabled_providers(post_date, &HashSet::new(), None)
             {
+                tracing::warn!(
+                    component = "nntp",
+                    server = %af.server_name,
+                    reason = %af.reason,
+                    "STAT pre-check blocked: all eligible providers auth-locked"
+                );
                 return Err(NntpError::AuthFailed(af.reason));
             }
             return Ok(false);
@@ -159,6 +174,15 @@ impl ProviderPool {
             if let Some(tu) =
                 self.temporary_unavailable_from_backoff(post_date, excluded_servers, None, true)
             {
+                tracing::warn!(
+                    component = "nntp",
+                    server = %tu.server_name,
+                    backoff_secs = tu.retry_after_secs,
+                    scope = ?tu.scope,
+                    manual_resume_required = tu.manual_resume_required,
+                    reason = %tu.reason,
+                    "Batch fetch deferred: all eligible providers in active backoff"
+                );
                 return BatchFetchOutcome {
                     results: (0..n)
                         .map(|_| Err(NntpError::ConnectionLimit(tu.reason.clone())))
@@ -173,6 +197,12 @@ impl ProviderPool {
             if let Some(af) =
                 self.auth_failure_from_disabled_providers(post_date, excluded_servers, None)
             {
+                tracing::warn!(
+                    component = "nntp",
+                    server = %af.server_name,
+                    reason = %af.reason,
+                    "Batch fetch blocked: all eligible providers auth-locked"
+                );
                 return BatchFetchOutcome {
                     results: (0..n)
                         .map(|_| Err(NntpError::AuthFailed(af.reason.clone())))
@@ -184,6 +214,11 @@ impl ProviderPool {
                     quota_alerts,
                 };
             }
+            tracing::warn!(
+                component = "nntp",
+                articles = n,
+                "Batch fetch failed: no enabled/available NNTP servers"
+            );
             return BatchFetchOutcome {
                 results: (0..n)
                     .map(|_| {
@@ -238,6 +273,15 @@ impl ProviderPool {
                     let c = provider.config_snapshot();
                     (c.name.clone(), c.required, c.optional, c.send_group)
                 };
+                if g_idx > 0 || seen_providers > 1 {
+                    tracing::debug!(
+                        component = "nntp",
+                        server = %srv_name,
+                        tier = g_idx,
+                        pending_articles = pending_indices.len(),
+                        "Batch fetch failing over to backup/next provider"
+                    );
+                }
 
                 let depth = self.pipeline_depth_for(&provider);
                 let mut cursor = 0usize;
@@ -288,11 +332,21 @@ impl ProviderPool {
                                             let success_epoch_at_failure = provider.success_epoch();
                                             let cooldown =
                                                 self.apply_connection_limit_backoff(&provider, &e);
+                                            let retry_after_secs =
+                                                self.pause_secs_for_cooldown(cooldown);
+                                            tracing::warn!(
+                                                component = "nntp",
+                                                server = %srv_name,
+                                                backoff_secs = retry_after_secs,
+                                                scope = ?scope,
+                                                manual_resume_required = false,
+                                                reason = %safe_nntp_err(&e),
+                                                "Batch provider hit temporary limit; failing over to backup"
+                                            );
                                             let fail_tu = TemporaryProviderUnavailable {
                                                 server_name: srv_name.clone(),
                                                 reason: e.to_string(),
-                                                retry_after_secs: self
-                                                    .pause_secs_for_cooldown(cooldown),
+                                                retry_after_secs,
                                                 manual_resume_required: false,
                                                 scope,
                                                 wave_id: 0,
@@ -344,6 +398,14 @@ impl ProviderPool {
                                     }
                                 }
                                 if e.is_transient_reconnectable() && attempt < max_tries {
+                                    tracing::debug!(
+                                        component = "nntp",
+                                        server = %srv_name,
+                                        attempt,
+                                        max_tries,
+                                        reason = %safe_nntp_err(&e),
+                                        "Batch connect transient error; reconnecting"
+                                    );
                                     tokio::time::sleep(TRANSIENT_RETRY_BACKOFF).await;
                                     continue;
                                 }
@@ -355,6 +417,12 @@ impl ProviderPool {
                                     &mut quota_alerts,
                                 );
                                 if is_required {
+                                    tracing::warn!(
+                                        component = "nntp",
+                                        server = %srv_name,
+                                        reason = %safe_nntp_err(&e),
+                                        "Required server failed during batch checkout"
+                                    );
                                     required_failure = Some(RequiredServerFailure {
                                         server_name: srv_name.clone(),
                                         reason: e.to_string(),
@@ -438,9 +506,24 @@ impl ProviderPool {
                                     // 430: definite miss on this server, do NOT retry on same server
                                     provider.on_article_not_found();
                                     saw_healthy_430[slot_idx] = true;
+                                    tracing::trace!(
+                                        component = "nntp",
+                                        server = %srv_name,
+                                        message_id = %bracketed_ids[slot_idx],
+                                        "Article not found (430) in batch"
+                                    );
                                     results[slot_idx] = Some(Err(NntpError::ArticleNotFound));
                                 }
                                 Err(e) => {
+                                    tracing::trace!(
+                                        component = "nntp",
+                                        server = %srv_name,
+                                        message_id = %bracketed_ids[slot_idx],
+                                        attempt,
+                                        max_tries,
+                                        reason = %safe_nntp_err(&e),
+                                        "Article fetch error in batch"
+                                    );
                                     if e.is_temporary_provider_backoff() {
                                         results[slot_idx] = Some(Err(e.clone()));
                                         next_retry_indices.push(slot_idx);
@@ -492,11 +575,21 @@ impl ProviderPool {
                                         let success_epoch_at_failure = provider.success_epoch();
                                         let cooldown =
                                             self.apply_connection_limit_backoff(&provider, ferr);
+                                        let retry_after_secs =
+                                            self.pause_secs_for_cooldown(cooldown);
+                                        tracing::warn!(
+                                            component = "nntp",
+                                            server = %srv_name,
+                                            backoff_secs = retry_after_secs,
+                                            scope = ?scope,
+                                            manual_resume_required = false,
+                                            reason = %safe_nntp_err(ferr),
+                                            "Batch fetch hit temporary limit; failing over to backup"
+                                        );
                                         let fail_tu = TemporaryProviderUnavailable {
                                             server_name: srv_name.clone(),
                                             reason: ferr.to_string(),
-                                            retry_after_secs: self
-                                                .pause_secs_for_cooldown(cooldown),
+                                            retry_after_secs,
                                             manual_resume_required: false,
                                             scope,
                                             wave_id: 0,
@@ -560,6 +653,12 @@ impl ProviderPool {
                                     &mut quota_alerts,
                                 );
                                 if is_required {
+                                    tracing::warn!(
+                                        component = "nntp",
+                                        server = %srv_name,
+                                        reason = %safe_nntp_err(ferr),
+                                        "Required server failed during batch fetch"
+                                    );
                                     required_failure = Some(RequiredServerFailure {
                                         server_name: srv_name.clone(),
                                         reason: ferr.to_string(),
@@ -601,16 +700,33 @@ impl ProviderPool {
                                     &mut quota_alerts,
                                 );
                                 if is_required {
+                                    tracing::warn!(
+                                        component = "nntp",
+                                        server = %srv_name,
+                                        attempt,
+                                        max_tries,
+                                        reason = %safe_nntp_err(ferr),
+                                        "Required server exhausted retries during batch fetch"
+                                    );
                                     required_failure = Some(RequiredServerFailure {
                                         server_name: srv_name.clone(),
                                         reason: ferr.to_string(),
                                     });
                                     break 'group_loop;
                                 }
-                            } else if !next_retry_indices.is_empty()
-                                && matches!(ferr, NntpError::ServiceUnavailable(_))
-                            {
-                                tokio::time::sleep(TRANSIENT_RETRY_BACKOFF).await;
+                            } else if !next_retry_indices.is_empty() {
+                                tracing::debug!(
+                                    component = "nntp",
+                                    server = %srv_name,
+                                    attempt,
+                                    max_tries,
+                                    retry_articles = next_retry_indices.len(),
+                                    reason = %safe_nntp_err(ferr),
+                                    "Batch connection dropped; reconnecting for retry"
+                                );
+                                if matches!(ferr, NntpError::ServiceUnavailable(_)) {
+                                    tokio::time::sleep(TRANSIENT_RETRY_BACKOFF).await;
+                                }
                             }
                         }
 

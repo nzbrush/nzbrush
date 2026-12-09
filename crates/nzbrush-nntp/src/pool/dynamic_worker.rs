@@ -5,9 +5,9 @@ use super::dynamic_stream::{
     DynamicPermitAcquire, DynamicQueuedItem, NextDynamicGroup, TerminalErrorEntry,
 };
 use super::{
-    ArticleProviderContext, FetchWorkResult, ProviderAuthFailure, ProviderPool, ProviderRuntime,
-    ProviderWaitScope, RequiredServerFailure, StreamControl, TemporaryProviderDecision,
-    TemporaryProviderUnavailable, TRANSIENT_RETRY_BACKOFF,
+    safe_nntp_err, ArticleProviderContext, FetchWorkResult, ProviderAuthFailure, ProviderPool,
+    ProviderRuntime, ProviderWaitScope, RequiredServerFailure, StreamControl,
+    TemporaryProviderDecision, TemporaryProviderUnavailable, TRANSIENT_RETRY_BACKOFF,
 };
 use crate::client::NntpConnection;
 use crate::protocol::NntpError;
@@ -137,6 +137,14 @@ impl ProviderPool {
                                 q.attempts_by_provider[p_idx] += 1;
                                 if q.attempts_by_provider[p_idx] > 1 {
                                     self.total_retries.fetch_add(1, Ordering::Relaxed);
+                                    tracing::trace!(
+                                        component = "nntp",
+                                        server = %srv_name,
+                                        message_id = %q.item.message_id,
+                                        attempt = q.attempts_by_provider[p_idx],
+                                        max_tries,
+                                        "Retrying article in dynamic stream"
+                                    );
                                 }
                                 to_send.push(q);
                             }
@@ -155,6 +163,14 @@ impl ProviderPool {
                                 q.attempts_by_provider[p_idx] += 1;
                                 if q.attempts_by_provider[p_idx] > 1 {
                                     self.total_retries.fetch_add(1, Ordering::Relaxed);
+                                    tracing::trace!(
+                                        component = "nntp",
+                                        server = %srv_name,
+                                        message_id = %q.item.message_id,
+                                        attempt = q.attempts_by_provider[p_idx],
+                                        max_tries,
+                                        "Retrying article in dynamic stream"
+                                    );
                                 }
                                 to_send.push(q);
                             }
@@ -390,6 +406,11 @@ impl ProviderPool {
                                             }
                                         }
                                         if woke_for_ramp {
+                                            tracing::debug!(
+                                                component = "nntp",
+                                                server = %srv_name,
+                                                "Waking parked dynamic worker for connection ramp probe"
+                                            );
                                             was_ramp_probe = true;
                                             continue;
                                         }
@@ -677,6 +698,14 @@ impl ProviderPool {
                                     next_q.attempts_by_provider[p_idx] += 1;
                                     if next_q.attempts_by_provider[p_idx] > 1 {
                                         self.total_retries.fetch_add(1, Ordering::Relaxed);
+                                        tracing::trace!(
+                                            component = "nntp",
+                                            server = %srv_name,
+                                            message_id = %next_q.item.message_id,
+                                            attempt = next_q.attempts_by_provider[p_idx],
+                                            max_tries,
+                                            "Retrying article in dynamic stream pipeline top-up"
+                                        );
                                     }
                                     if let Some(ref mut c) = conn {
                                         c.clear_queued_commands();
@@ -794,6 +823,12 @@ impl ProviderPool {
                 }
                 Err(NntpError::ArticleNotFound) => {
                     provider.on_article_not_found();
+                    tracing::trace!(
+                        component = "nntp",
+                        server = %srv_name,
+                        message_id = %current.item.message_id,
+                        "Article not found (430)"
+                    );
                     {
                         let mut st = shared.lock();
                         st.in_flight_total = st.in_flight_total.saturating_sub(1);
@@ -829,6 +864,13 @@ impl ProviderPool {
                 }
                 Err(e) if healthy => {
                     provider.on_article_failed();
+                    tracing::trace!(
+                        component = "nntp",
+                        server = %srv_name,
+                        message_id = %current.item.message_id,
+                        reason = %safe_nntp_err(&e),
+                        "Non-fatal article error"
+                    );
                     {
                         let mut st = shared.lock();
                         st.in_flight_total = st.in_flight_total.saturating_sub(1);
@@ -1003,6 +1045,14 @@ impl ProviderPool {
                 st.live_workers_by_provider[p_idx] =
                     st.live_workers_by_provider[p_idx].saturating_sub(1);
                 st.excess_parked_by_provider[p_idx] += 1;
+                tracing::debug!(
+                    component = "nntp",
+                    server = %srv_name,
+                    live_workers = st.live_workers_by_provider[p_idx],
+                    excess_parked = st.excess_parked_by_provider[p_idx],
+                    reason = %safe_nntp_err(&err),
+                    "Parking excess dynamic worker on connection limit"
+                );
                 for mut item in collateral.into_iter().rev() {
                     item.attempts_by_provider[p_idx] =
                         item.attempts_by_provider[p_idx].saturating_sub(1);
@@ -1067,12 +1117,25 @@ impl ProviderPool {
                     return true;
                 }
                 TemporaryProviderDecision::FailoverCarryingLimit { scope } => {
+                    let was_alive = st.alive_providers[p_idx];
                     let success_epoch_at_failure = provider.success_epoch();
                     let cooldown = self.apply_connection_limit_backoff(provider, &err);
+                    let retry_after_secs = self.pause_secs_for_cooldown(cooldown);
+                    if was_alive {
+                        tracing::warn!(
+                            component = "nntp",
+                            server = %srv_name,
+                            backoff_secs = retry_after_secs,
+                            scope = ?scope,
+                            manual_resume_required = false,
+                            reason = %safe_nntp_err(&err),
+                            "Dynamic stream provider hit temporary limit; failing over to backup"
+                        );
+                    }
                     let fail_tu = TemporaryProviderUnavailable {
                         server_name: srv_name.to_string(),
                         reason: err.to_string(),
-                        retry_after_secs: self.pause_secs_for_cooldown(cooldown),
+                        retry_after_secs,
                         manual_resume_required: false,
                         scope,
                         wave_id: 0,
@@ -1183,6 +1246,18 @@ impl ProviderPool {
                             }
                         };
                         st.alive_providers[p_idx] = false;
+                        if !already_dead {
+                            tracing::warn!(
+                                component = "nntp",
+                                server = %srv_name,
+                                backoff_secs = escalated_tu.retry_after_secs,
+                                scope = ?scope,
+                                manual_resume_required = escalated_tu.manual_resume_required,
+                                wave_id = escalated_tu.wave_id,
+                                reason = %safe_nntp_err(&err),
+                                "Deferring job-only segments for temporarily unavailable backup provider"
+                            );
+                        }
                         if st.temporary_unavailable.is_none() {
                             st.temporary_unavailable = Some(escalated_tu.clone());
                         }
@@ -1297,6 +1372,7 @@ impl ProviderPool {
         }
 
         if err.is_transient_reconnectable() {
+            let collateral_len = collateral.len();
             for mut item in collateral.into_iter().rev() {
                 item.attempts_by_provider[p_idx] =
                     item.attempts_by_provider[p_idx].saturating_sub(1);
@@ -1304,6 +1380,7 @@ impl ProviderPool {
             }
 
             let mut should_exit = false;
+            let mut requeued_head = false;
             if let Some(mut h) = head {
                 if h.attempts_by_provider[p_idx] >= max_tries {
                     h.done_providers[p_idx] = true;
@@ -1316,6 +1393,13 @@ impl ProviderPool {
                         &mut st.quota_alerts,
                     );
                     if is_required {
+                        tracing::warn!(
+                            component = "nntp",
+                            server = %srv_name,
+                            max_tries,
+                            reason = %safe_nntp_err(&err),
+                            "Required server exhausted transient retries in dynamic stream"
+                        );
                         st.required_failure = Some(RequiredServerFailure {
                             server_name: srv_name.to_string(),
                             reason: err.to_string(),
@@ -1335,9 +1419,19 @@ impl ProviderPool {
                         );
                     }
                 } else {
-                    h.last_error = Some((srv_name.to_string(), err));
+                    requeued_head = true;
+                    h.last_error = Some((srv_name.to_string(), err.clone()));
                     st.queue.push_front(h);
                 }
+            }
+            if !should_exit {
+                tracing::debug!(
+                    component = "nntp",
+                    server = %srv_name,
+                    requeued = collateral_len + usize::from(requeued_head),
+                    reason = %safe_nntp_err(&err),
+                    "Dynamic stream connection error; reconnecting"
+                );
             }
             work_notify.notify_waiters();
             return should_exit;
@@ -1345,6 +1439,12 @@ impl ProviderPool {
 
         self.record_provider_error(provider, &err, is_optional, g_idx, &mut st.quota_alerts);
         if is_required {
+            tracing::warn!(
+                component = "nntp",
+                server = %srv_name,
+                reason = %safe_nntp_err(&err),
+                "Required server failed in dynamic stream"
+            );
             st.required_failure = Some(RequiredServerFailure {
                 server_name: srv_name.to_string(),
                 reason: err.to_string(),
@@ -1407,7 +1507,30 @@ impl ProviderPool {
             None
         };
 
+        let was_alive = st.alive_providers[p_idx];
         st.alive_providers[p_idx] = false;
+        if was_alive {
+            if let Some(ref tu) = transient_sole_backup_tu {
+                tracing::warn!(
+                    component = "nntp",
+                    server = %srv_name,
+                    backoff_secs = tu.retry_after_secs,
+                    scope = ?tu.scope,
+                    single_retry_only = true,
+                    reason = %safe_nntp_err(&err),
+                    "Sole backup provider auth rejected; scheduling bounded single retry"
+                );
+            } else {
+                tracing::warn!(
+                    component = "nntp",
+                    server = %srv_name,
+                    tier = g_idx,
+                    optional = is_optional,
+                    reason = %safe_nntp_err(&err),
+                    "Dynamic stream provider deactivated after error; failing over"
+                );
+            }
+        }
         let mut attach_and_route = |st: &mut DynamicGroupState, mut item: DynamicQueuedItem| {
             item.done_providers[p_idx] = true;
             if is_auth_err {

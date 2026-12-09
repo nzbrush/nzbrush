@@ -1,13 +1,13 @@
 use crate::protocol::{map_io_error, NntpError, NntpResult, NntpStreamReader};
-use crate::proxy::connect_tcp_with_proxy;
-use nzbrush_core::config::{ProxyConfig, ServerConfig, TlsVerifyLevel};
+use crate::proxy::{connect_tcp_with_proxy, is_no_proxy, is_socks_proxy_url};
+use nzbrush_core::config::{redact_urls_in_text, ProxyConfig, ServerConfig, TlsVerifyLevel};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream;
@@ -75,22 +75,102 @@ pub struct NntpConnection {
 
 impl NntpConnection {
     pub async fn connect(server: &ServerConfig, proxy: &ProxyConfig) -> NntpResult<Self> {
+        let connect_start = Instant::now();
         let timeout = Duration::from_secs(server.timeout_secs.max(1));
-        let tcp =
-            connect_tcp_with_proxy(&server.host, server.port, server.ip_version, proxy, timeout)
-                .await?;
+        let proxy_mode = proxy_mode_for(&server.host, proxy);
+        let tcp = match connect_tcp_with_proxy(
+            &server.host,
+            server.port,
+            server.ip_version,
+            proxy,
+            timeout,
+        )
+        .await
+        {
+            Ok(s) => s,
+            Err(e) => {
+                let safe_reason = redact_urls_in_text(&e.to_string());
+                tracing::warn!(
+                    component = "nntp",
+                    server = %server.name,
+                    host = %server.host,
+                    port = server.port,
+                    ssl = server.ssl,
+                    proxy_mode,
+                    latency_ms = connect_start.elapsed().as_millis() as u64,
+                    reason = %safe_reason,
+                    "NNTP TCP/proxy connect failed"
+                );
+                return Err(e);
+            }
+        };
         let _ = tcp.set_nodelay(true);
 
         let transport = if server.ssl {
-            let tls_cfg = build_tls_config(server)?;
+            let tls_cfg = match build_tls_config(server) {
+                Ok(cfg) => cfg,
+                Err(e) => {
+                    tracing::warn!(
+                        component = "nntp",
+                        server = %server.name,
+                        host = %server.host,
+                        port = server.port,
+                        proxy_mode,
+                        reason = %e,
+                        "NNTP TLS configuration failed"
+                    );
+                    return Err(e);
+                }
+            };
             let connector = TlsConnector::from(Arc::new(tls_cfg));
-            let sni = ServerName::try_from(server.host.clone())
-                .map_err(|_| NntpError::Tls(format!("Invalid TLS server name: {}", server.host)))?;
+            let sni = match ServerName::try_from(server.host.clone()) {
+                Ok(sni) => sni,
+                Err(_) => {
+                    let err = NntpError::Tls(format!("Invalid TLS server name: {}", server.host));
+                    tracing::warn!(
+                        component = "nntp",
+                        server = %server.name,
+                        host = %server.host,
+                        port = server.port,
+                        proxy_mode,
+                        reason = %err,
+                        "NNTP TLS server name invalid"
+                    );
+                    return Err(err);
+                }
+            };
             let buffered_tcp = BufReader::with_capacity(TLS_TCP_READ_BUF_CAPACITY, tcp);
-            let tls_stream = tokio::time::timeout(timeout, connector.connect(sni, buffered_tcp))
-                .await
-                .map_err(|_| NntpError::Timeout)?
-                .map_err(|e| NntpError::Tls(format!("TLS handshake failed: {e}")))?;
+            let tls_stream =
+                match tokio::time::timeout(timeout, connector.connect(sni, buffered_tcp)).await {
+                    Ok(Ok(stream)) => stream,
+                    Ok(Err(e)) => {
+                        let err = NntpError::Tls(format!("TLS handshake failed: {e}"));
+                        tracing::warn!(
+                            component = "nntp",
+                            server = %server.name,
+                            host = %server.host,
+                            port = server.port,
+                            proxy_mode,
+                            latency_ms = connect_start.elapsed().as_millis() as u64,
+                            reason = %err,
+                            "NNTP TLS handshake failed"
+                        );
+                        return Err(err);
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            component = "nntp",
+                            server = %server.name,
+                            host = %server.host,
+                            port = server.port,
+                            proxy_mode,
+                            latency_ms = connect_start.elapsed().as_millis() as u64,
+                            reason = "TLS handshake timeout",
+                            "NNTP TLS handshake timed out"
+                        );
+                        return Err(NntpError::Timeout);
+                    }
+                };
             NntpTransport::Tls(Box::new(tls_stream))
         } else {
             NntpTransport::Plain(tcp)
@@ -106,9 +186,38 @@ impl NntpConnection {
         };
 
         // Read NNTP greeting (200 or 201)
-        let greeting = conn.read_status_timeout().await?;
+        let greeting = match conn.read_status_timeout().await {
+            Ok(st) => st,
+            Err(e) => {
+                tracing::warn!(
+                    component = "nntp",
+                    server = %server.name,
+                    host = %server.host,
+                    port = server.port,
+                    ssl = server.ssl,
+                    proxy_mode,
+                    latency_ms = connect_start.elapsed().as_millis() as u64,
+                    reason = %e,
+                    "NNTP greeting read failed"
+                );
+                return Err(e);
+            }
+        };
         if greeting.code != 200 && greeting.code != 201 {
-            return Err(greeting.classify_error());
+            let err = greeting.classify_error();
+            tracing::warn!(
+                component = "nntp",
+                server = %server.name,
+                host = %server.host,
+                port = server.port,
+                ssl = server.ssl,
+                proxy_mode,
+                code = greeting.code,
+                reason = %greeting.message,
+                classified = %err,
+                "NNTP unexpected greeting banner"
+            );
+            return Err(err);
         }
 
         // Authenticate if username is configured
@@ -116,6 +225,18 @@ impl NntpConnection {
             conn.authenticate(&server.username, &server.password)
                 .await?;
         }
+
+        tracing::debug!(
+            component = "nntp",
+            server = %server.name,
+            host = %server.host,
+            port = server.port,
+            ssl = server.ssl,
+            proxy_mode,
+            authenticated = !server.username.is_empty(),
+            latency_ms = connect_start.elapsed().as_millis() as u64,
+            "NNTP connection established"
+        );
 
         Ok(conn)
     }
@@ -126,20 +247,86 @@ impl NntpConnection {
 
     async fn authenticate(&mut self, user: &str, pass: &str) -> NntpResult<()> {
         let cmd = format!("AUTHINFO USER {user}\r\n");
-        self.write_all_timeout(cmd.as_bytes()).await?;
-        let st = self.read_status_timeout().await?;
+        if let Err(e) = self.write_all_timeout(cmd.as_bytes()).await {
+            tracing::warn!(
+                component = "nntp",
+                server = %self.server_name,
+                stage = "user_write",
+                reason = %e,
+                "NNTP authentication I/O failed"
+            );
+            return Err(e);
+        }
+        let st = match self.read_status_timeout().await {
+            Ok(st) => st,
+            Err(e) => {
+                tracing::warn!(
+                    component = "nntp",
+                    server = %self.server_name,
+                    stage = "user_read",
+                    reason = %e,
+                    "NNTP authentication I/O failed"
+                );
+                return Err(e);
+            }
+        };
         match st.code {
             281 => return Ok(()),
             381 => {}
-            _ => return Err(st.classify_auth_error()),
+            _ => {
+                let err = st.classify_auth_error();
+                tracing::warn!(
+                    component = "nntp",
+                    server = %self.server_name,
+                    stage = "user",
+                    code = st.code,
+                    reason = %st.message,
+                    classified = %err,
+                    "NNTP authentication failed"
+                );
+                return Err(err);
+            }
         }
 
         let cmd_pass = format!("AUTHINFO PASS {pass}\r\n");
-        self.write_all_timeout(cmd_pass.as_bytes()).await?;
-        let st2 = self.read_status_timeout().await?;
+        if let Err(e) = self.write_all_timeout(cmd_pass.as_bytes()).await {
+            tracing::warn!(
+                component = "nntp",
+                server = %self.server_name,
+                stage = "pass_write",
+                reason = %e,
+                "NNTP authentication I/O failed"
+            );
+            return Err(e);
+        }
+        let st2 = match self.read_status_timeout().await {
+            Ok(st) => st,
+            Err(e) => {
+                tracing::warn!(
+                    component = "nntp",
+                    server = %self.server_name,
+                    stage = "pass_read",
+                    reason = %e,
+                    "NNTP authentication I/O failed"
+                );
+                return Err(e);
+            }
+        };
         match st2.code {
             281 => Ok(()),
-            _ => Err(st2.classify_auth_error()),
+            _ => {
+                let err = st2.classify_auth_error();
+                tracing::warn!(
+                    component = "nntp",
+                    server = %self.server_name,
+                    stage = "pass",
+                    code = st2.code,
+                    reason = %st2.message,
+                    classified = %err,
+                    "NNTP authentication failed"
+                );
+                Err(err)
+            }
         }
     }
 
@@ -154,7 +341,16 @@ impl NntpConnection {
             self.current_group = Some(group.to_string());
             Ok(())
         } else {
-            Err(st.classify_error())
+            let err = st.classify_error();
+            tracing::trace!(
+                component = "nntp",
+                server = %self.server_name,
+                group = %group,
+                code = st.code,
+                reason = %st.message,
+                "NNTP GROUP command rejected"
+            );
+            Err(err)
         }
     }
 
@@ -395,6 +591,31 @@ impl NntpConnection {
         .await
         .map_err(|_| NntpError::Timeout)?
     }
+}
+
+fn proxy_mode_for(target_host: &str, proxy: &ProxyConfig) -> &'static str {
+    if !is_no_proxy(target_host, &proxy.no_proxy) {
+        if let Some(ref socks_url) = proxy.socks5_url {
+            let trimmed = socks_url.trim();
+            if !trimmed.is_empty() && is_socks_proxy_url(trimmed) {
+                return "socks5";
+            }
+        }
+        if proxy.nntp_over_http_connect {
+            let has_http = proxy
+                .https_proxy
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+                || proxy
+                    .http_proxy
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty());
+            if has_http {
+                return "http_connect";
+            }
+        }
+    }
+    "direct"
 }
 
 fn normalize_cipher_token(s: &str) -> String {
