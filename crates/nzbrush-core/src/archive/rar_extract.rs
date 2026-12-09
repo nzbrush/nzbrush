@@ -19,6 +19,20 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
+fn rar_format_label(fmt: ArchiveFormat) -> &'static str {
+    match fmt {
+        ArchiveFormat::Rar5 => "RAR5",
+        ArchiveFormat::Rar4 => "RAR4",
+        _ => "RAR",
+    }
+}
+
+fn path_basename(path: &Path) -> std::borrow::Cow<'_, str> {
+    path.file_name()
+        .map(|s| s.to_string_lossy())
+        .unwrap_or_else(|| path.to_string_lossy())
+}
+
 /// Returns true when a `split_before` continuation chunk whose header filename differs from the
 /// active in-flight split entry (for example, when a release tool renames the entry only in
 /// `part01.rar` while `part02..partN` retain the pre-rename name) is structurally compatible with
@@ -391,8 +405,30 @@ pub(super) fn extract_rar_volumes(
 ) -> Result<ExtractOutcome> {
     check_cancelled(cancel)?;
     if volumes.is_empty() {
+        tracing::warn!(
+            component = "unpack",
+            volume = "<none>",
+            vol_index = 0usize,
+            member_name = "<archive>",
+            method = 0u8,
+            written_bytes = 0u64,
+            expected_bytes = 0u64,
+            reason = "No RAR volumes provided",
+            "RAR extraction failed"
+        );
         return Ok(ExtractOutcome::Corrupt("No RAR volumes provided".into()));
     }
+
+    tracing::debug!(
+        component = "unpack",
+        format = rar_format_label(fmt),
+        volumes = volumes.len(),
+        first_volume = %path_basename(&volumes[0]),
+        flat = options.flat,
+        keep_broken = options.keep_broken,
+        password_candidates = passwords.len(),
+        "Starting RAR volume extraction"
+    );
 
     // Probe volume 0 headers only from disk (never loads payloads into RAM)
     let mut key_cache = RarKeyCache::default();
@@ -404,7 +440,21 @@ pub(super) fn extract_rar_volumes(
     ) {
         Ok(i) => i,
         Err(NzbError::Cancelled) => return Err(NzbError::Cancelled),
-        Err(e) => return Ok(ExtractOutcome::Corrupt(e.to_string())),
+        Err(e) => {
+            let reason = e.to_string();
+            tracing::warn!(
+                component = "unpack",
+                volume = %path_basename(&volumes[0]),
+                vol_index = 0usize,
+                member_name = "<header>",
+                method = 0u8,
+                written_bytes = 0u64,
+                expected_bytes = 0u64,
+                reason = %reason,
+                "RAR volume header parse failed"
+            );
+            return Ok(ExtractOutcome::Corrupt(reason));
+        }
     };
 
     let mut parsed_vols: Vec<RarVolumeHeaderInfo> = Vec::with_capacity(volumes.len());
@@ -415,6 +465,18 @@ pub(super) fn extract_rar_volumes(
 
     if probe.header_encrypted {
         if passwords.is_empty() {
+            tracing::warn!(
+                component = "unpack",
+                volume = %path_basename(&volumes[0]),
+                vol_index = 0usize,
+                member_name = "<header>",
+                method = 0u8,
+                written_bytes = 0u64,
+                expected_bytes = 0u64,
+                candidates_tried = 0usize,
+                reason = "encrypted_header_requires_password",
+                "RAR extraction failed: encrypted header requires password"
+            );
             return Ok(ExtractOutcome::WrongPassword { encrypted: true });
         }
         struct RarHeaderFallback {
@@ -425,7 +487,7 @@ pub(super) fn extract_rar_volumes(
         }
         let mut unlocked = false;
         let mut partial_fallback: Option<RarHeaderFallback> = None;
-        let mut corrupt_after_hp_unlock: Option<String> = None;
+        let mut corrupt_after_hp_unlock: Option<(usize, String, String)> = None;
         for cand in passwords {
             check_cancelled(cancel)?;
             let first_info = match parse_rar_volume_headers_from_file_cached(
@@ -449,7 +511,8 @@ pub(super) fn extract_rar_volumes(
             attempt_vols.push(first_info);
             let mut ok = true;
             let mut cand_error: Option<String> = None;
-            for v in &volumes[1..] {
+            for (idx, v) in volumes[1..].iter().enumerate() {
+                let vol_index = idx + 1;
                 check_cancelled(cancel)?;
                 match parse_rar_volume_headers_from_file_cached(
                     v,
@@ -466,13 +529,27 @@ pub(super) fn extract_rar_volumes(
                     }
                     Err(NzbError::Cancelled) => return Err(NzbError::Cancelled),
                     Err(e) if options.keep_broken => {
-                        cand_error.get_or_insert_with(|| e.to_string());
+                        let err_str = e.to_string();
+                        tracing::warn!(
+                            component = "unpack",
+                            volume = %path_basename(v),
+                            vol_index,
+                            member_name = "<header>",
+                            method = 0u8,
+                            written_bytes = 0u64,
+                            expected_bytes = 0u64,
+                            reason = %err_str,
+                            "RAR encrypted continuation volume header parse failed (keep_broken)"
+                        );
+                        cand_error.get_or_insert(err_str);
                         break;
                     }
                     Err(e) => {
                         // Volume 1 already decrypted cleanly with this password, so a subsequent
                         // volume parse error indicates volume corruption, not a wrong password.
-                        corrupt_after_hp_unlock.get_or_insert_with(|| e.to_string());
+                        corrupt_after_hp_unlock.get_or_insert_with(|| {
+                            (vol_index, path_basename(v).into_owned(), e.to_string())
+                        });
                         ok = false;
                         break;
                     }
@@ -511,9 +588,32 @@ pub(super) fn extract_rar_volumes(
             }
         }
         if !unlocked {
-            if let Some(err) = corrupt_after_hp_unlock {
+            if let Some((vol_index, vol_name, err)) = corrupt_after_hp_unlock {
+                tracing::warn!(
+                    component = "unpack",
+                    volume = %vol_name,
+                    vol_index,
+                    member_name = "<header>",
+                    method = 0u8,
+                    written_bytes = 0u64,
+                    expected_bytes = 0u64,
+                    reason = %err,
+                    "RAR encrypted continuation volume corrupt"
+                );
                 return Ok(ExtractOutcome::Corrupt(err));
             }
+            tracing::warn!(
+                component = "unpack",
+                volume = %path_basename(&volumes[0]),
+                vol_index = 0usize,
+                member_name = "<header>",
+                method = 0u8,
+                written_bytes = 0u64,
+                expected_bytes = 0u64,
+                candidates_tried = passwords.len(),
+                reason = "wrong_password",
+                "RAR encrypted header could not be unlocked with candidate passwords"
+            );
             return Ok(ExtractOutcome::WrongPassword { encrypted: true });
         }
     } else {
@@ -521,11 +621,23 @@ pub(super) fn extract_rar_volumes(
             any_encrypted = true;
         }
         parsed_vols.push(probe);
-        for v in &volumes[1..] {
+        for (idx, v) in volumes[1..].iter().enumerate() {
+            let vol_index = idx + 1;
             check_cancelled(cancel)?;
             match parse_rar_volume_headers_from_file_cancellable(v, None, cancel) {
                 Ok(info) => {
                     if info.header_encrypted {
+                        tracing::warn!(
+                            component = "unpack",
+                            volume = %path_basename(v),
+                            vol_index,
+                            member_name = "<header>",
+                            method = 0u8,
+                            written_bytes = 0u64,
+                            expected_bytes = 0u64,
+                            reason = "unexpected_encrypted_continuation_header",
+                            "RAR continuation volume has encrypted header"
+                        );
                         return Ok(ExtractOutcome::WrongPassword { encrypted: true });
                     }
                     if info.chunks.iter().any(|c| c.encrypted) {
@@ -535,10 +647,36 @@ pub(super) fn extract_rar_volumes(
                 }
                 Err(NzbError::Cancelled) => return Err(NzbError::Cancelled),
                 Err(e) if options.keep_broken => {
-                    initial_error.get_or_insert_with(|| e.to_string());
+                    let err_str = e.to_string();
+                    tracing::warn!(
+                        component = "unpack",
+                        volume = %path_basename(v),
+                        vol_index,
+                        member_name = "<header>",
+                        method = 0u8,
+                        written_bytes = 0u64,
+                        expected_bytes = 0u64,
+                        reason = %err_str,
+                        "RAR continuation volume header parse failed (keep_broken)"
+                    );
+                    initial_error.get_or_insert(err_str);
                     break;
                 }
-                Err(e) => return Ok(ExtractOutcome::Corrupt(e.to_string())),
+                Err(e) => {
+                    let err_str = e.to_string();
+                    tracing::warn!(
+                        component = "unpack",
+                        volume = %path_basename(v),
+                        vol_index,
+                        member_name = "<header>",
+                        method = 0u8,
+                        written_bytes = 0u64,
+                        expected_bytes = 0u64,
+                        reason = %err_str,
+                        "RAR continuation volume header parse failed"
+                    );
+                    return Ok(ExtractOutcome::Corrupt(err_str));
+                }
             }
         }
     }
@@ -546,17 +684,23 @@ pub(super) fn extract_rar_volumes(
     let mut file_order: Vec<String> = Vec::new();
     let mut file_entries: std::collections::HashMap<String, StreamableRarFile> =
         std::collections::HashMap::new();
-    let mut active_split_key: Option<String> = None;
+    // Open split entries (`(entry_key, last_vol_index)`). Tracking per-volume allows both standard
+    // sequential RAR sets and interleaved multi-file test volumes while still catching dangling
+    // splits that fail to continue in the very next volume.
+    let mut open_splits: Vec<(String, usize)> = Vec::new();
 
-    for info in &parsed_vols {
+    for (vol_index, info) in parsed_vols.iter().enumerate() {
         check_cancelled(cancel)?;
+        let vol_path_for_log = volumes.get(vol_index).unwrap_or(&volumes[0]);
         for ch in &info.chunks {
             check_cancelled(cancel)?;
             let entry_key = if ch.split_before {
-                let matched_active = active_split_key.as_ref().and_then(|active_key| {
-                    let active = file_entries.get(active_key)?;
-                    let compatible = ch.filename == *active_key
-                        || is_compatible_renamed_split_continuation(
+                let matched_active = if open_splits.iter().any(|(k, _)| k == &ch.filename) {
+                    Some((ch.filename.clone(), false, 0u64))
+                } else if open_splits.len() == 1 {
+                    let active_key = &open_splits[0].0;
+                    file_entries.get(active_key).and_then(|active| {
+                        if is_compatible_renamed_split_continuation(
                             active.is_rar5,
                             active.method,
                             active.encrypted,
@@ -566,14 +710,46 @@ pub(super) fn extract_rar_volumes(
                             active.rar4_salt,
                             active.rar5_crypt.as_ref(),
                             ch,
-                        );
-                    compatible.then(|| active_key.clone())
-                });
+                        ) {
+                            let bytes_so_far: u64 = active.slices.iter().map(|s| s.pack_size).sum();
+                            Some((active_key.clone(), true, bytes_so_far))
+                        } else {
+                            None
+                        }
+                    })
+                } else {
+                    None
+                };
                 match matched_active {
-                    Some(key) => key,
+                    Some((key, renamed_continuation, bytes_so_far)) => {
+                        if renamed_continuation {
+                            tracing::debug!(
+                                component = "unpack",
+                                vol_index,
+                                volume = %path_basename(&ch.volume_path),
+                                prev_member = %key,
+                                header_filename = %ch.filename,
+                                split_before = ch.split_before,
+                                split_after = ch.split_after,
+                                bytes_so_far,
+                                "RAR renamed split continuation matched active member"
+                            );
+                        }
+                        key
+                    }
                     None => {
-                        active_split_key = None;
                         let msg = format!("Missing first volume for '{}'", ch.filename);
+                        tracing::warn!(
+                            component = "unpack",
+                            volume = %path_basename(&ch.volume_path),
+                            vol_index,
+                            member_name = %ch.filename,
+                            method = ch.method,
+                            written_bytes = 0u64,
+                            expected_bytes = ch.unpacked_size,
+                            reason = %msg,
+                            "RAR split continuation missing preceding volume"
+                        );
                         if options.keep_broken {
                             initial_error.get_or_insert(msg);
                             continue;
@@ -582,9 +758,32 @@ pub(super) fn extract_rar_volumes(
                     }
                 }
             } else {
-                if let Some(prev_key) = active_split_key.take() {
+                if open_splits.iter().any(|(k, _)| k == &ch.filename) {
+                    open_splits.retain(|(k, _)| k != &ch.filename);
+                    let (prev_method, prev_expected, prev_packed) = file_entries
+                        .get(&ch.filename)
+                        .map(|e| {
+                            (
+                                e.method,
+                                e.unpacked_size,
+                                e.slices.iter().map(|s| s.pack_size).sum::<u64>(),
+                            )
+                        })
+                        .unwrap_or((0, 0, 0));
                     let msg = format!(
-                        "Incomplete multi-volume RAR set: missing continuation for '{prev_key}'"
+                        "Incomplete multi-volume RAR set: missing continuation for '{}'",
+                        ch.filename
+                    );
+                    tracing::warn!(
+                        component = "unpack",
+                        volume = %path_basename(&ch.volume_path),
+                        vol_index,
+                        member_name = %ch.filename,
+                        method = prev_method,
+                        written_bytes = prev_packed,
+                        expected_bytes = prev_expected,
+                        reason = %msg,
+                        "RAR incomplete multi-volume continuation"
                     );
                     if options.keep_broken {
                         initial_error.get_or_insert(msg);
@@ -642,16 +841,79 @@ pub(super) fn extract_rar_volumes(
                 entry.unp_unknown = false;
             }
             entry.trailing_incomplete = ch.split_after;
-            active_split_key = if ch.split_after {
-                Some(entry_key)
+            open_splits.retain(|(k, _)| k != &entry_key);
+            if ch.split_after {
+                open_splits.push((entry_key, vol_index));
+            }
+        }
+
+        // Every split entry opened in an earlier volume must have received a continuation chunk in
+        // this volume; otherwise the multi-volume chain is broken.
+        let mut dangling = Vec::new();
+        open_splits.retain(|(k, last_vol)| {
+            if *last_vol < vol_index {
+                dangling.push(k.clone());
+                false
             } else {
-                None
-            };
+                true
+            }
+        });
+        for prev_key in dangling {
+            let (prev_method, prev_expected, prev_packed) = file_entries
+                .get(&prev_key)
+                .map(|e| {
+                    (
+                        e.method,
+                        e.unpacked_size,
+                        e.slices.iter().map(|s| s.pack_size).sum::<u64>(),
+                    )
+                })
+                .unwrap_or((0, 0, 0));
+            let msg =
+                format!("Incomplete multi-volume RAR set: missing continuation for '{prev_key}'");
+            tracing::warn!(
+                component = "unpack",
+                volume = %path_basename(vol_path_for_log),
+                vol_index,
+                member_name = %prev_key,
+                method = prev_method,
+                written_bytes = prev_packed,
+                expected_bytes = prev_expected,
+                reason = %msg,
+                "RAR incomplete multi-volume continuation"
+            );
+            if options.keep_broken {
+                initial_error.get_or_insert(msg);
+            } else {
+                return Ok(ExtractOutcome::Corrupt(msg));
+            }
         }
     }
 
-    if active_split_key.is_some() {
+    if let Some((trailing_key, _)) = open_splits.first() {
+        let (method, expected_bytes, packed_bytes) = file_entries
+            .get(trailing_key)
+            .map(|e| {
+                (
+                    e.method,
+                    e.unpacked_size,
+                    e.slices.iter().map(|s| s.pack_size).sum::<u64>(),
+                )
+            })
+            .unwrap_or((0, 0, 0));
+        let last_vol = volumes.last().unwrap_or(&volumes[0]);
         let msg = "Incomplete multi-volume RAR set: missing trailing volume".to_string();
+        tracing::warn!(
+            component = "unpack",
+            volume = %path_basename(last_vol),
+            vol_index = volumes.len().saturating_sub(1),
+            member_name = %trailing_key,
+            method,
+            written_bytes = packed_bytes,
+            expected_bytes,
+            reason = %msg,
+            "RAR set missing trailing volume"
+        );
         if options.keep_broken {
             initial_error.get_or_insert(msg);
         } else {
@@ -669,10 +931,23 @@ pub(super) fn extract_rar_volumes(
             try_pws.push(Some(p));
         }
         if try_pws.is_empty() {
+            tracing::warn!(
+                component = "unpack",
+                volume = %path_basename(&volumes[0]),
+                vol_index = 0usize,
+                member_name = %file_order.first().map(|s| s.as_str()).unwrap_or("<archive>"),
+                method = 0u8,
+                written_bytes = 0u64,
+                expected_bytes = 0u64,
+                candidates_tried = 0usize,
+                reason = "encrypted_entry_requires_password",
+                "RAR extraction failed: encrypted member requires password"
+            );
             return Ok(ExtractOutcome::WrongPassword { encrypted: true });
         }
     }
 
+    let total_pw_candidates = try_pws.len();
     for pw_opt in try_pws {
         check_cancelled(cancel)?;
         let mut all_ok = true;
@@ -696,6 +971,12 @@ pub(super) fn extract_rar_volumes(
             if solid_chain_broken && entry.is_solid {
                 continue;
             }
+            let last_vol = entry
+                .slices
+                .last()
+                .map(|s| s.volume_path.as_path())
+                .unwrap_or(&volumes[0]);
+            let vol_index = volumes.iter().position(|v| v == last_vol).unwrap_or(0);
             let desired_target = safe_join_extract_path(dest_dir, fname, options.flat)?;
             // Atomically reserve a unique output path via `create_new(true)` so we never
             // overwrite an existing file from an earlier archive or flat_unpack collision.
@@ -751,6 +1032,16 @@ pub(super) fn extract_rar_volumes(
                     return Err(NzbError::Cancelled);
                 }
                 Err(RarDecodeFailure::WrongPassword) => {
+                    tracing::debug!(
+                        component = "unpack",
+                        volume = %path_basename(last_vol),
+                        vol_index,
+                        member_name = %fname,
+                        method = entry.method,
+                        password_source = %pw_opt.map(|p| p.source.as_str()).unwrap_or("none"),
+                        reason = "wrong_password",
+                        "RAR member password candidate rejected"
+                    );
                     let _ = std::fs::remove_file(&target);
                     for p in extracted.drain(..) {
                         let _ = std::fs::remove_file(p);
@@ -759,6 +1050,18 @@ pub(super) fn extract_rar_volumes(
                     break;
                 }
                 Err(RarDecodeFailure::PartialCorrupt(msg)) => {
+                    let written_bytes = std::fs::metadata(&target).map(|m| m.len()).unwrap_or(0);
+                    tracing::warn!(
+                        component = "unpack",
+                        volume = %path_basename(last_vol),
+                        vol_index,
+                        member_name = %fname,
+                        method = entry.method,
+                        written_bytes,
+                        expected_bytes = entry.unpacked_size,
+                        reason = %msg,
+                        "RAR member partially extracted with corruption"
+                    );
                     if was_renamed {
                         collision_renames += 1;
                     }
@@ -768,6 +1071,18 @@ pub(super) fn extract_rar_volumes(
                     solid_chain_broken = true;
                 }
                 Err(RarDecodeFailure::Corrupt(msg)) => {
+                    let written_bytes = std::fs::metadata(&target).map(|m| m.len()).unwrap_or(0);
+                    tracing::warn!(
+                        component = "unpack",
+                        volume = %path_basename(last_vol),
+                        vol_index,
+                        member_name = %fname,
+                        method = entry.method,
+                        written_bytes,
+                        expected_bytes = entry.unpacked_size,
+                        reason = %msg,
+                        "RAR member extraction failed"
+                    );
                     let _ = std::fs::remove_file(&target);
                     if options.keep_broken {
                         first_error.get_or_insert(msg);
@@ -813,6 +1128,18 @@ pub(super) fn extract_rar_volumes(
         }
     }
 
+    tracing::warn!(
+        component = "unpack",
+        volume = %path_basename(&volumes[0]),
+        vol_index = 0usize,
+        member_name = %file_order.first().map(|s| s.as_str()).unwrap_or("<archive>"),
+        method = 0u8,
+        written_bytes = 0u64,
+        expected_bytes = 0u64,
+        candidates_tried = total_pw_candidates,
+        reason = "wrong_password",
+        "RAR archive extraction failed: all candidate passwords rejected"
+    );
     Ok(ExtractOutcome::WrongPassword { encrypted: true })
 }
 
@@ -866,7 +1193,7 @@ pub struct DirectUnpacker {
     /// aborted or finished.
     progress: Arc<AtomicUsize>,
     active_files: std::collections::HashMap<String, DirectUnpackActiveFile>,
-    active_split_key: Option<String>,
+    open_splits: Vec<(String, usize)>,
     finished_files: Vec<PathBuf>,
     collision_renames: usize,
     expecting_more_volumes: bool,
@@ -899,7 +1226,7 @@ impl DirectUnpacker {
             consumed_volumes: Vec::new(),
             progress: Arc::new(AtomicUsize::new(0)),
             active_files: std::collections::HashMap::new(),
-            active_split_key: None,
+            open_splits: Vec::new(),
             finished_files: Vec::new(),
             collision_renames: 0,
             expecting_more_volumes: false,
@@ -983,7 +1310,7 @@ impl DirectUnpacker {
             return;
         }
         self.active_files.clear();
-        self.active_split_key = None;
+        self.open_splits.clear();
         if !self.unpack_dir.exists() {
             return;
         }
@@ -995,7 +1322,58 @@ impl DirectUnpacker {
         }
     }
 
+    fn active_member_snapshot(&self) -> (Option<String>, u64, u64) {
+        if let Some((key, _)) = self.open_splits.last() {
+            if let Some(active) = self.active_files.get(key) {
+                return (Some(key.clone()), active.written, active.unpacked_size);
+            }
+            return (Some(key.clone()), 0, 0);
+        }
+        if let Some((key, active)) = self.active_files.iter().next() {
+            return (Some(key.clone()), active.written, active.unpacked_size);
+        }
+        (None, 0, 0)
+    }
+
+    fn abort_inner(&mut self, reason: &str) {
+        self.aborted = true;
+        self.progress.store(0, Ordering::Relaxed);
+        self.abort_reason = Some(reason.to_string());
+        self.active_files.clear();
+        self.open_splits.clear();
+        self.finished_files.clear();
+        let _ = std::fs::remove_dir_all(&self.unpack_dir);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn abort_with_context(
+        &mut self,
+        vol_index: usize,
+        filename: &str,
+        active_member: Option<&str>,
+        written_bytes: u64,
+        expected_bytes: u64,
+        reason: &str,
+        detail: Option<&str>,
+    ) {
+        let log_reason = detail.unwrap_or(reason);
+        tracing::warn!(
+            component = "unpack",
+            vol_index,
+            filename = %filename,
+            active_member = %active_member.unwrap_or("<none>"),
+            written_bytes,
+            expected_bytes,
+            reason = %log_reason,
+            "DirectUnpack aborted"
+        );
+        self.abort_inner(reason);
+    }
+
     fn scan_volume_headers(&mut self, volume_path: &Path) -> Option<RarVolumeHeaderInfo> {
+        let vol_index = self.consumed_volumes.len();
+        let vol_name = path_basename(volume_path).into_owned();
+        let (active_member, written_bytes, expected_bytes) = self.active_member_snapshot();
         if let Some(ref cached) = self.used_password {
             match parse_rar_volume_headers_from_file_cached(
                 volume_path,
@@ -1006,7 +1384,15 @@ impl DirectUnpacker {
                 Ok(info) => {
                     if info.header_encrypted && !info.header_decrypted_ok && info.chunks.is_empty()
                     {
-                        self.abort("Encrypted RAR volume header failed with cached password");
+                        self.abort_with_context(
+                            vol_index,
+                            &vol_name,
+                            active_member.as_deref(),
+                            written_bytes,
+                            expected_bytes,
+                            "Encrypted RAR volume header failed with cached password",
+                            None,
+                        );
                         return None;
                     }
                     if info.header_encrypted {
@@ -1018,7 +1404,16 @@ impl DirectUnpacker {
                     return Some(info);
                 }
                 Err(e) => {
-                    self.abort(&format!("Corrupt volume header: {e}"));
+                    let msg = format!("Corrupt volume header: {e}");
+                    self.abort_with_context(
+                        vol_index,
+                        &vol_name,
+                        active_member.as_deref(),
+                        written_bytes,
+                        expected_bytes,
+                        &msg,
+                        None,
+                    );
                     return None;
                 }
             }
@@ -1032,7 +1427,16 @@ impl DirectUnpacker {
         ) {
             Ok(i) => i,
             Err(e) => {
-                self.abort(&format!("Corrupt volume header: {e}"));
+                let msg = format!("Corrupt volume header: {e}");
+                self.abort_with_context(
+                    vol_index,
+                    &vol_name,
+                    active_member.as_deref(),
+                    written_bytes,
+                    expected_bytes,
+                    &msg,
+                    None,
+                );
                 return None;
             }
         };
@@ -1043,7 +1447,15 @@ impl DirectUnpacker {
 
         self.any_encrypted = true;
         if self.passwords.is_empty() {
-            self.abort("Encrypted RAR archive requires password resolution");
+            self.abort_with_context(
+                vol_index,
+                &vol_name,
+                active_member.as_deref(),
+                written_bytes,
+                expected_bytes,
+                "Encrypted RAR archive requires password resolution",
+                None,
+            );
             return None;
         }
 
@@ -1063,7 +1475,15 @@ impl DirectUnpacker {
             }
         }
 
-        self.abort("Encrypted RAR header could not be decrypted with candidate passwords");
+        self.abort_with_context(
+            vol_index,
+            &vol_name,
+            active_member.as_deref(),
+            written_bytes,
+            expected_bytes,
+            "Encrypted RAR header could not be decrypted with candidate passwords",
+            None,
+        );
         None
     }
 
@@ -1073,6 +1493,9 @@ impl DirectUnpacker {
             return Ok(false);
         }
 
+        let vol_index = self.consumed_volumes.len();
+        let vol_name = path_basename(volume_path).into_owned();
+
         let Some(info) = self.scan_volume_headers(volume_path) else {
             return Ok(false);
         };
@@ -1080,7 +1503,17 @@ impl DirectUnpacker {
         if !self.started {
             if !info.is_first_volume && info.chunks.first().map(|c| c.split_before).unwrap_or(true)
             {
-                self.abort("First volume arrived out of order or obfuscated");
+                let first_member = info.chunks.first().map(|c| c.filename.as_str());
+                let first_expected = info.chunks.first().map(|c| c.unpacked_size).unwrap_or(0);
+                self.abort_with_context(
+                    vol_index,
+                    &vol_name,
+                    first_member,
+                    0,
+                    first_expected,
+                    "First volume arrived out of order or obfuscated",
+                    None,
+                );
                 return Ok(false);
             }
             // Remove any stale partial staging directory left behind by a prior crashed run.
@@ -1096,6 +1529,15 @@ impl DirectUnpacker {
             self.started = true;
         }
 
+        tracing::debug!(
+            component = "unpack",
+            vol_index,
+            filename = %vol_name,
+            format = rar_format_label(self.format),
+            chunks = info.chunks.len(),
+            "DirectUnpack feeding RAR volume"
+        );
+
         let mut read_buf = vec![0u8; 64 * 1024];
         let mut plain_buf = Vec::with_capacity(64 * 1024 + 16);
 
@@ -1106,10 +1548,14 @@ impl DirectUnpacker {
             }
 
             let entry_key = if ch.split_before {
-                let matched_active = self.active_split_key.as_ref().and_then(|active_key| {
-                    let active = self.active_files.get(active_key)?;
-                    let compatible = ch.filename == *active_key
-                        || is_compatible_renamed_split_continuation(
+                let matched_active = if self.open_splits.iter().any(|(k, _)| k == &ch.filename) {
+                    self.active_files
+                        .get(&ch.filename)
+                        .map(|active| (ch.filename.clone(), false, active.written))
+                } else if self.open_splits.len() == 1 {
+                    let active_key = &self.open_splits[0].0;
+                    self.active_files.get(active_key).and_then(|active| {
+                        if is_compatible_renamed_split_continuation(
                             active.is_rar5,
                             active.method,
                             active.encrypted,
@@ -1119,19 +1565,58 @@ impl DirectUnpacker {
                             active.rar4_salt,
                             active.rar5_crypt.as_ref(),
                             &ch,
-                        );
-                    compatible.then(|| active_key.clone())
-                });
+                        ) {
+                            Some((active_key.clone(), true, active.written))
+                        } else {
+                            None
+                        }
+                    })
+                } else {
+                    None
+                };
                 match matched_active {
-                    Some(key) => key,
+                    Some((key, renamed_continuation, bytes_so_far)) => {
+                        if renamed_continuation {
+                            tracing::debug!(
+                                component = "unpack",
+                                vol_index,
+                                filename = %vol_name,
+                                prev_member = %key,
+                                header_filename = %ch.filename,
+                                split_before = ch.split_before,
+                                split_after = ch.split_after,
+                                bytes_so_far,
+                                "DirectUnpack attached renamed split continuation"
+                            );
+                        }
+                        key
+                    }
                     None => {
-                        self.abort("Missing preceding volume in Direct Unpack stream");
+                        self.abort_with_context(
+                            vol_index,
+                            &vol_name,
+                            Some(&ch.filename),
+                            0,
+                            ch.unpacked_size,
+                            "Missing preceding volume in Direct Unpack stream",
+                            None,
+                        );
                         return Ok(false);
                     }
                 }
             } else {
-                if self.active_split_key.is_some() {
-                    self.abort("Incomplete multi-volume RAR stream: missing continuation chunk");
+                if self.open_splits.iter().any(|(k, _)| k == &ch.filename) {
+                    let (active_member, written_bytes, expected_bytes) =
+                        self.active_member_snapshot();
+                    self.abort_with_context(
+                        vol_index,
+                        &vol_name,
+                        active_member.as_deref(),
+                        written_bytes,
+                        expected_bytes,
+                        "Incomplete multi-volume RAR stream: missing continuation chunk",
+                        None,
+                    );
                     return Ok(false);
                 }
                 ch.filename.clone()
@@ -1141,13 +1626,30 @@ impl DirectUnpacker {
                 let target = match safe_join_extract_path(&self.unpack_dir, &entry_key, self.flat) {
                     Ok(t) => t,
                     Err(e) => {
-                        self.abort(&e.to_string());
+                        let msg = e.to_string();
+                        self.abort_with_context(
+                            vol_index,
+                            &vol_name,
+                            Some(&entry_key),
+                            0,
+                            ch.unpacked_size,
+                            &msg,
+                            None,
+                        );
                         return Ok(false);
                     }
                 };
                 if ch.is_solid {
                     // Solid archives share dictionary across files; defer to full post-processing
-                    self.abort("Solid RAR archive deferred to post-processing unpack");
+                    self.abort_with_context(
+                        vol_index,
+                        &vol_name,
+                        Some(&entry_key),
+                        0,
+                        ch.unpacked_size,
+                        "Solid RAR archive deferred to post-processing unpack",
+                        None,
+                    );
                     return Ok(false);
                 }
 
@@ -1157,7 +1659,15 @@ impl DirectUnpacker {
                 if ch.encrypted {
                     if ch.is_rar5 {
                         let Some(ci) = ch.rar5_crypt.as_ref() else {
-                            self.abort("Encrypted RAR5 entry missing crypto extra record");
+                            self.abort_with_context(
+                                vol_index,
+                                &vol_name,
+                                Some(&entry_key),
+                                0,
+                                ch.unpacked_size,
+                                "Encrypted RAR5 entry missing crypto extra record",
+                                None,
+                            );
                             return Ok(false);
                         };
                         let resolved = if let Some(ref cached) = self.used_password {
@@ -1200,8 +1710,14 @@ impl DirectUnpacker {
                             found
                         };
                         let Some((pw_cand, aes_key, hash_key)) = resolved else {
-                            self.abort(
+                            self.abort_with_context(
+                                vol_index,
+                                &vol_name,
+                                Some(&entry_key),
+                                0,
+                                ch.unpacked_size,
                                 "Encrypted RAR5 entry could not be unlocked with candidate passwords",
+                                None,
                             );
                             return Ok(false);
                         };
@@ -1215,7 +1731,15 @@ impl DirectUnpacker {
                             self.used_password = Some(first.clone());
                             first.clone()
                         } else {
-                            self.abort("Encrypted RAR4 archive requires password resolution");
+                            self.abort_with_context(
+                                vol_index,
+                                &vol_name,
+                                Some(&entry_key),
+                                0,
+                                ch.unpacked_size,
+                                "Encrypted RAR4 archive requires password resolution",
+                                None,
+                            );
                             return Ok(false);
                         };
                         let mode = self.confirmed_rar350_mode.unwrap_or(true);
@@ -1235,7 +1759,16 @@ impl DirectUnpacker {
                 {
                     Ok(pair) => pair,
                     Err(e) => {
-                        self.abort(&format!("Direct Unpack failed to create output file: {e}"));
+                        let msg = format!("Direct Unpack failed to create output file: {e}");
+                        self.abort_with_context(
+                            vol_index,
+                            &vol_name,
+                            Some(&entry_key),
+                            0,
+                            ch.unpacked_size,
+                            &msg,
+                            None,
+                        );
                         return Err(e.into());
                     }
                 };
@@ -1318,7 +1851,18 @@ impl DirectUnpacker {
                     let to_read = (read_buf.len() as u64).min(remaining) as usize;
                     let n = vf.read(&mut read_buf[..to_read])?;
                     if n == 0 {
-                        self.abort(&format!("Truncated RAR volume chunk on '{}'", ch.filename));
+                        let written = entry.written;
+                        let expected = entry.unpacked_size;
+                        let msg = format!("Truncated RAR volume chunk on '{}'", ch.filename);
+                        self.abort_with_context(
+                            vol_index,
+                            &vol_name,
+                            Some(&entry_key),
+                            written,
+                            expected,
+                            &msg,
+                            None,
+                        );
                         return Ok(false);
                     }
                     remaining -= n as u64;
@@ -1354,6 +1898,8 @@ impl DirectUnpacker {
                 vf.seek(SeekFrom::Start(ch.data_offset))?;
                 let mut remaining = ch.pack_size;
                 let mut decode_err: Option<String> = None;
+                let written_at_err;
+                let expected_at_err;
                 {
                     let dec = entry.rar5_stream.as_mut().unwrap();
                     let out_w = entry.out_file.as_mut().unwrap();
@@ -1407,9 +1953,19 @@ impl DirectUnpacker {
                     if decode_err.is_none() {
                         out_w.flush()?;
                     }
+                    written_at_err = entry.written;
+                    expected_at_err = entry.unpacked_size;
                 }
                 if let Some(msg) = decode_err {
-                    self.abort(&msg);
+                    self.abort_with_context(
+                        vol_index,
+                        &vol_name,
+                        Some(&entry_key),
+                        written_at_err,
+                        expected_at_err,
+                        &msg,
+                        None,
+                    );
                     return Ok(false);
                 }
             } else {
@@ -1420,13 +1976,14 @@ impl DirectUnpacker {
                 });
             }
 
+            self.open_splits.retain(|(k, _)| k != &entry_key);
             if ch.split_after {
-                self.active_split_key = Some(entry_key);
+                self.open_splits.push((entry_key, vol_index));
                 self.expecting_more_volumes = true;
             } else {
-                self.active_split_key = None;
-                self.expecting_more_volumes = false;
+                self.expecting_more_volumes = !self.open_splits.is_empty();
                 let mut fin = self.active_files.remove(&entry_key).unwrap();
+                let completed_bytes;
                 if is_stored {
                     if let Some(mut w) = fin.out_file.take() {
                         w.flush()?;
@@ -1451,16 +2008,27 @@ impl DirectUnpacker {
                     } else {
                         true
                     };
-                    if (!fin.unp_unknown && fin.written != fin.unpacked_size)
-                        || (fin.has_crc32 && check_crc != fin.expected_crc32)
-                        || !blake2_ok
-                    {
-                        self.abort(&format!(
-                            "Direct Unpack CRC/hash/size mismatch on '{}'",
-                            ch.filename
-                        ));
+                    let size_mismatch = !fin.unp_unknown && fin.written != fin.unpacked_size;
+                    let crc_mismatch = fin.has_crc32 && check_crc != fin.expected_crc32;
+                    if size_mismatch || crc_mismatch || !blake2_ok {
+                        let msg =
+                            format!("Direct Unpack CRC/hash/size mismatch on '{}'", ch.filename);
+                        let detail = format!(
+                            "{msg} (size_mismatch={size_mismatch}, crc_mismatch={crc_mismatch}, blake2_mismatch={})",
+                            !blake2_ok
+                        );
+                        self.abort_with_context(
+                            vol_index,
+                            &vol_name,
+                            Some(&entry_key),
+                            fin.written,
+                            fin.unpacked_size,
+                            &msg,
+                            Some(&detail),
+                        );
                         return Ok(false);
                     }
+                    completed_bytes = fin.written;
                 } else if let Some(ref mut dec) = fin.rar5_stream {
                     let mut out_file = fin.out_file.take();
                     let mut io_err: Option<std::io::Error> = None;
@@ -1507,22 +2075,45 @@ impl DirectUnpacker {
                             } else {
                                 true
                             };
-                            if (!fin.unp_unknown && fin.written != fin.unpacked_size)
-                                || (fin.has_crc32 && check_crc != fin.expected_crc32)
-                                || !blake2_ok
-                            {
-                                self.abort(&format!(
+                            let size_mismatch =
+                                !fin.unp_unknown && fin.written != fin.unpacked_size;
+                            let crc_mismatch = fin.has_crc32 && check_crc != fin.expected_crc32;
+                            if size_mismatch || crc_mismatch || !blake2_ok {
+                                let msg = format!(
                                     "Direct Unpack RAR5 final CRC/hash/size mismatch on '{}'",
                                     ch.filename
-                                ));
+                                );
+                                let detail = format!(
+                                    "{msg} (size_mismatch={size_mismatch}, crc_mismatch={crc_mismatch}, blake2_mismatch={})",
+                                    !blake2_ok
+                                );
+                                self.abort_with_context(
+                                    vol_index,
+                                    &vol_name,
+                                    Some(&entry_key),
+                                    fin.written,
+                                    fin.unpacked_size,
+                                    &msg,
+                                    Some(&detail),
+                                );
                                 return Ok(false);
                             }
+                            completed_bytes = fin.written;
                         }
                         Err(e) => {
-                            self.abort(&format!(
+                            let msg = format!(
                                 "Direct Unpack RAR5 finish failed on '{}': {e}",
                                 ch.filename
-                            ));
+                            );
+                            self.abort_with_context(
+                                vol_index,
+                                &vol_name,
+                                Some(&entry_key),
+                                fin.written,
+                                fin.unpacked_size,
+                                &msg,
+                                None,
+                            );
                             return Ok(false);
                         }
                     }
@@ -1556,18 +2147,63 @@ impl DirectUnpacker {
                     );
                     std::mem::swap(&mut dec_state.key_cache, &mut self.key_cache);
                     if let Err(e) = decode_res {
-                        self.abort(&format!(
+                        let written = std::fs::metadata(&fin.target).map(|m| m.len()).unwrap_or(0);
+                        let msg = format!(
                             "Direct Unpack compressed decode failed on '{}': {e:?}",
                             ch.filename
-                        ));
+                        );
+                        self.abort_with_context(
+                            vol_index,
+                            &vol_name,
+                            Some(&entry_key),
+                            written,
+                            fin.unpacked_size,
+                            &msg,
+                            None,
+                        );
                         return Ok(false);
                     }
+                    completed_bytes = std::fs::metadata(&fin.target)
+                        .map(|m| m.len())
+                        .unwrap_or(fin.unpacked_size);
                 }
+                tracing::debug!(
+                    component = "unpack",
+                    vol_index,
+                    filename = %vol_name,
+                    member = %entry_key,
+                    bytes = completed_bytes,
+                    expected_bytes = fin.unpacked_size,
+                    "DirectUnpack member completed"
+                );
                 self.finished_files.push(fin.target);
             }
         }
 
-        self.expecting_more_volumes = self.active_split_key.is_some();
+        if let Some((dangling_key, _)) = self
+            .open_splits
+            .iter()
+            .find(|(_, last_vol)| *last_vol < vol_index)
+            .cloned()
+        {
+            let (written_bytes, expected_bytes) = self
+                .active_files
+                .get(&dangling_key)
+                .map(|a| (a.written, a.unpacked_size))
+                .unwrap_or((0, 0));
+            self.abort_with_context(
+                vol_index,
+                &vol_name,
+                Some(&dangling_key),
+                written_bytes,
+                expected_bytes,
+                "Incomplete multi-volume RAR stream: missing continuation chunk",
+                None,
+            );
+            return Ok(false);
+        }
+
+        self.expecting_more_volumes = !self.open_splits.is_empty();
         self.consumed_volumes.push(volume_path.to_path_buf());
         self.progress
             .store(self.consumed_volumes.len(), Ordering::Relaxed);
@@ -1575,13 +2211,17 @@ impl DirectUnpacker {
     }
 
     pub fn abort(&mut self, reason: &str) {
-        self.aborted = true;
-        self.progress.store(0, Ordering::Relaxed);
-        self.abort_reason = Some(reason.to_string());
-        self.active_files.clear();
-        self.active_split_key = None;
-        self.finished_files.clear();
-        let _ = std::fs::remove_dir_all(&self.unpack_dir);
+        let vol_index = self.consumed_volumes.len();
+        let (active_member, written_bytes, expected_bytes) = self.active_member_snapshot();
+        self.abort_with_context(
+            vol_index,
+            "<external>",
+            active_member.as_deref(),
+            written_bytes,
+            expected_bytes,
+            reason,
+            None,
+        );
     }
 
     pub fn finish(mut self) -> Option<ExtractReport> {
@@ -1591,6 +2231,21 @@ impl DirectUnpacker {
             || self.expecting_more_volumes
             || !self.active_files.is_empty()
         {
+            if self.started && !self.aborted {
+                let vol_index = self.consumed_volumes.len();
+                let (active_member, written_bytes, expected_bytes) = self.active_member_snapshot();
+                tracing::warn!(
+                    component = "unpack",
+                    vol_index,
+                    filename = "<finish>",
+                    active_member = %active_member.unwrap_or_else(|| "<none>".to_string()),
+                    written_bytes,
+                    expected_bytes,
+                    expecting_more_volumes = self.expecting_more_volumes,
+                    reason = "incomplete_stream_at_finish",
+                    "DirectUnpack discarded incomplete output on finish"
+                );
+            }
             self.active_files.clear();
             if self.unpack_dir.exists() {
                 let _ = std::fs::remove_dir_all(&self.unpack_dir);
