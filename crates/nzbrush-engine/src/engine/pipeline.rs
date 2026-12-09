@@ -2,6 +2,15 @@ use super::checkpoint::{disk_signature_matches, DownloadPhaseOutcome};
 use super::*;
 use tracing::Instrument;
 
+/// Releases the schedule loop's in-flight expiry dispatch flag on completion, panic, or abort.
+struct ExpiryDispatchGuard(Arc<AtomicBool>);
+
+impl Drop for ExpiryDispatchGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 impl NzbEngine {
     /// Pick the next downloadable job respecting global pause, category pause, item pause,
     /// `Force` priority bypass, propagation delay, `top_only`, and jobs already in PP/active download.
@@ -1368,6 +1377,7 @@ impl NzbEngine {
         handles.push(tokio::spawn(async move {
             let mut last_fired_key: Option<(i16, i16, i8, i8)> = None;
             let mut last_expiry_check_key: Option<(i16, i16, i8, i8)> = None;
+            let expiry_dispatch_in_flight = Arc::new(AtomicBool::new(false));
             loop {
                 if sch_eng.is_shutdown_requested() {
                     break;
@@ -1378,22 +1388,32 @@ impl NzbEngine {
                 let now = Timestamp::now();
                 let zdt = Offset::UTC.to_datetime(now);
                 let key = (zdt.year(), zdt.day_of_year(), zdt.hour(), zdt.minute());
-                if last_expiry_check_key != Some(key) {
-                    last_expiry_check_key = Some(key);
-                    let alerts = sch_eng.check_and_notify_server_expiries().await;
-                    for w in alerts {
-                        tracing::warn!(component = "nntp", "{w}");
-                    }
-                }
                 let (has_schedules, poll_ms) = {
                     let c = sch_eng.config.lock();
                     (!c.schedules.is_empty(), c.schedule_poll_ms.clamp(50, 5000))
                 };
+                if has_schedules && last_fired_key != Some(key) {
+                    last_fired_key = Some(key);
+                    let _ = sch_eng.run_schedules_at(now).await;
+                }
+                if last_expiry_check_key != Some(key)
+                    && !sch_eng.is_shutdown_requested()
+                    && expiry_dispatch_in_flight
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                {
+                    last_expiry_check_key = Some(key);
+                    let expiry_eng = sch_eng.clone();
+                    let in_flight = Arc::clone(&expiry_dispatch_in_flight);
+                    tokio::spawn(async move {
+                        let _guard = ExpiryDispatchGuard(in_flight);
+                        let alerts = expiry_eng.check_and_notify_server_expiries().await;
+                        for w in alerts {
+                            tracing::warn!(component = "nntp", "{w}");
+                        }
+                    });
+                }
                 if has_schedules {
-                    if last_fired_key != Some(key) {
-                        last_fired_key = Some(key);
-                        let _ = sch_eng.run_schedules_at(now).await;
-                    }
                     let shutdown = sch_eng.shutdown_notify.notified();
                     tokio::pin!(shutdown);
                     shutdown.as_mut().enable();

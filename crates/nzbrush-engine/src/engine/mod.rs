@@ -9,6 +9,8 @@ mod tests;
 #[cfg(test)]
 mod tests_resume;
 
+pub(crate) use ingest::extract_braced_password_after_cat_prefix;
+
 use crate::fault::FaultInjector;
 use crate::http_client::{explain_http_proxy_route, fetch_nzb_url};
 use crate::indexer::{search_indexers, test_indexer, IndexerSearchResponse};

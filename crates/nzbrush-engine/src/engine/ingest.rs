@@ -1937,7 +1937,7 @@ fn split_leading_category_prefix(raw: &str) -> (Option<String>, String) {
 
 /// Extract a braced `{{password}}` from a filename or job title AFTER stripping any leading
 /// `{{category}}` prefix.
-pub(super) fn extract_braced_password_after_cat_prefix(raw: &str) -> Option<String> {
+pub(crate) fn extract_braced_password_after_cat_prefix(raw: &str) -> Option<String> {
     let (_, without_cat) = split_leading_category_prefix(raw);
     extract_braced_password(&without_cat)
 }
