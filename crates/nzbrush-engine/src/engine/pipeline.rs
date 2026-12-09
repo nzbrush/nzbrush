@@ -247,7 +247,7 @@ impl NzbEngine {
             bytes_downloaded = job.bytes_downloaded,
             "Picked job for download"
         );
-        let dl_span = tracing::info_span!("download", nzo_id = %job.nzo_id);
+        let dl_span = tracing::error_span!("download", nzo_id = %job.nzo_id);
 
         // Optional Pre-Check (STAT sample check before full download)
         if cfg.pre_check && !job.pre_check_done {
@@ -730,7 +730,7 @@ impl NzbEngine {
             })
             .unwrap_or_default();
         let job_id = job.nzo_id.clone();
-        let pp_span = tracing::info_span!("postproc", nzo_id = %job_id);
+        let pp_span = tracing::error_span!("postproc", nzo_id = %job_id);
         let pp_outcome = {
             let pp = run_post_processing(
                 &pp_cfg,
@@ -1367,6 +1367,7 @@ impl NzbEngine {
         let sch_eng = self.clone();
         handles.push(tokio::spawn(async move {
             let mut last_fired_key: Option<(i16, i16, i8, i8)> = None;
+            let mut last_expiry_check_key: Option<(i16, i16, i8, i8)> = None;
             loop {
                 if sch_eng.is_shutdown_requested() {
                     break;
@@ -1374,14 +1375,21 @@ impl NzbEngine {
                 let notified = sch_eng.queue_notify.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
+                let now = Timestamp::now();
+                let zdt = Offset::UTC.to_datetime(now);
+                let key = (zdt.year(), zdt.day_of_year(), zdt.hour(), zdt.minute());
+                if last_expiry_check_key != Some(key) {
+                    last_expiry_check_key = Some(key);
+                    let alerts = sch_eng.check_and_notify_server_expiries().await;
+                    for w in alerts {
+                        tracing::warn!(component = "nntp", "{w}");
+                    }
+                }
                 let (has_schedules, poll_ms) = {
                     let c = sch_eng.config.lock();
                     (!c.schedules.is_empty(), c.schedule_poll_ms.clamp(50, 5000))
                 };
                 if has_schedules {
-                    let now = Timestamp::now();
-                    let zdt = Offset::UTC.to_datetime(now);
-                    let key = (zdt.year(), zdt.day_of_year(), zdt.hour(), zdt.minute());
                     if last_fired_key != Some(key) {
                         last_fired_key = Some(key);
                         let _ = sch_eng.run_schedules_at(now).await;

@@ -212,6 +212,13 @@ impl NzbEngine {
             .and_then(|u| u.path_segments()?.next_back().map(String::from))
             .filter(|s| !s.is_empty());
 
+        let url_cat_filename = opts
+            .original_filename
+            .as_deref()
+            .or(url_filename.as_deref())
+            .map(str::trim)
+            .filter(|f| split_leading_category_prefix(f).0.is_some());
+
         let resolved = resolve_category(
             &cfg,
             &CategoryInputs {
@@ -220,10 +227,7 @@ impl NzbEngine {
                 rss_feed_cat: opts.rss_feed_cat.as_deref(),
                 rss_entry_cat: opts.rss_entry_cat.as_deref(),
                 watch_subdir_cat: opts.watch_subdir_cat.as_deref(),
-                filename: opts
-                    .original_filename
-                    .as_deref()
-                    .or(url_filename.as_deref()),
+                filename: url_cat_filename,
                 indexer_header_cats: &opts.indexer_header_cats,
                 nzb: None,
             },
@@ -690,29 +694,25 @@ impl NzbEngine {
             .name
             .clone()
             .or_else(|| nzb.meta.title.clone())
-            .unwrap_or_else(|| {
-                entry_name
-                    .strip_suffix(".nzb")
-                    .or_else(|| entry_name.strip_suffix(".NZB"))
-                    .unwrap_or(entry_name)
-                    .to_string()
-            });
+            .unwrap_or_else(|| strip_nzb_ext(entry_name).to_string());
 
-        let filename_prefix_cat = extract_filename_category_prefix(entry_name).map(|(c, _)| c);
+        let (filename_prefix_cat, entry_without_cat) = split_leading_category_prefix(entry_name);
         let (pref_stripped_name, filename_pw) = {
-            let without_cat = extract_filename_category_prefix(&raw_base_name)
-                .map(|(_, rest)| {
-                    if rest.is_empty() {
-                        raw_base_name.clone()
-                    } else {
-                        rest
-                    }
+            let (_, name_without_cat_prefix) = split_leading_category_prefix(&raw_base_name);
+            let pw = extract_braced_password(&name_without_cat_prefix)
+                .or_else(|| extract_braced_password(&entry_without_cat))
+                .or_else(|| {
+                    opts.original_filename
+                        .as_deref()
+                        .and_then(extract_braced_password_after_cat_prefix)
                 })
-                .unwrap_or_else(|| raw_base_name.clone());
-            let pw = extract_braced_password(&raw_base_name)
-                .or_else(|| extract_braced_password(entry_name))
-                .or_else(|| report.filename_password.clone());
-            (strip_braced_password(&without_cat), pw)
+                .or_else(|| {
+                    nzb.meta
+                        .title
+                        .as_deref()
+                        .and_then(extract_braced_password_after_cat_prefix)
+                });
+            (strip_braced_password(&name_without_cat_prefix), pw)
         };
 
         let mut job_name = if pref_stripped_name.is_empty() {
@@ -721,7 +721,9 @@ impl NzbEngine {
             pref_stripped_name
         };
 
-        // Resolve category & inherited options
+        // Resolve category & inherited options.
+        // Only forward `filename` when `entry_name` has a leading `{{cat}}` prefix followed by
+        // non-empty title content so `{{OnlyPass}}.nzb` is not misclassified as a category.
         let resolved = resolve_category(
             &cfg,
             &CategoryInputs {
@@ -730,7 +732,7 @@ impl NzbEngine {
                 rss_feed_cat: opts.rss_feed_cat.as_deref(),
                 rss_entry_cat: opts.rss_entry_cat.as_deref(),
                 watch_subdir_cat: opts.watch_subdir_cat.as_deref(),
-                filename: Some(entry_name),
+                filename: filename_prefix_cat.as_ref().map(|_| entry_name.trim()),
                 indexer_header_cats: &opts.indexer_header_cats,
                 nzb: Some(&nzb),
             },
@@ -1895,52 +1897,86 @@ fn dup_action_label(action: DupAction) -> &'static str {
     }
 }
 
+/// Strip a trailing `.nzb` extension case-insensitively.
+fn strip_nzb_ext(s: &str) -> &str {
+    if s.len() >= 4 && s[s.len() - 4..].eq_ignore_ascii_case(".nzb") {
+        &s[..s.len() - 4]
+    } else {
+        s
+    }
+}
+
+/// Returns `true` when the remainder after a leading `{{...}}` contains real title content
+/// (not empty and not solely an `.nzb` / container extension).
+fn remainder_has_title_content(rest: &str) -> bool {
+    let mut s = rest.trim();
+    for ext in [
+        ".nzb.gz", ".nzb.bz2", ".nzb", ".zip", ".rar", ".7z", ".gz", ".bz2",
+    ] {
+        if s.len() >= ext.len() && s[s.len() - ext.len()..].eq_ignore_ascii_case(ext) {
+            s = s[..s.len() - ext.len()].trim();
+            break;
+        }
+    }
+    !s.is_empty()
+}
+
+/// Separate a leading `{{category}}` prefix from a filename or job name ONLY when non-empty title
+/// content follows the prefix (ignoring trailing `.nzb`/container extensions). For inputs like
+/// `{{OnlyPass}}.nzb`, returns `(None, trimmed)` so the braced token stays available for password
+/// extraction instead of being misclassified as a category.
+fn split_leading_category_prefix(raw: &str) -> (Option<String>, String) {
+    let trimmed = raw.trim();
+    if let Some((cat, rest)) = extract_filename_category_prefix(trimmed) {
+        if remainder_has_title_content(&rest) {
+            return (Some(cat), rest);
+        }
+    }
+    (None, trimmed.to_string())
+}
+
+/// Extract a braced `{{password}}` from a filename or job title AFTER stripping any leading
+/// `{{category}}` prefix.
+pub(super) fn extract_braced_password_after_cat_prefix(raw: &str) -> Option<String> {
+    let (_, without_cat) = split_leading_category_prefix(raw);
+    extract_braced_password(&without_cat)
+}
+
+pub(super) use nzbrush_core::logging::redact_braced_passwords;
+
 /// Redact URL secrets and any `{{password}}` tokens inside raw filenames, entry names,
 /// or log strings so braced NZB passwords never leave logging callsites in plaintext.
 pub(super) fn sanitize_log_filename(name: &str) -> String {
-    let url_safe = redact_urls_in_text(name);
-    redact_braced_passwords(&url_safe)
-}
-
-/// Replace non-empty `{{...}}` braced password segments with `{{***}}`.
-pub(super) fn redact_braced_passwords(input: &str) -> String {
-    if !input.contains("{{") {
-        return input.to_string();
-    }
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(open) = rest.find("{{") {
-        out.push_str(&rest[..open]);
-        let after_open = &rest[open + 2..];
-        if let Some(close) = after_open.find("}}") {
-            if close == 0 {
-                out.push_str("{{}}");
-            } else {
-                out.push_str("{{***}}");
-            }
-            rest = &after_open[close + 2..];
-        } else {
-            out.push_str("{{");
-            rest = after_open;
-        }
-    }
-    out.push_str(rest);
-    out
+    nzbrush_core::logging::redact_braced_passwords(&redact_urls_in_text(name))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::sanitize_log_filename;
+    use super::*;
+
+    fn minimal_nzb_bytes() -> &'static [u8] {
+        br#"<?xml version="1.0" encoding="UTF-8"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+  <file poster="tester@example.com" date="1700000000" subject="sample &quot;sample.bin&quot; yEnc (1/1)">
+    <groups><group>alt.binaries.misc</group></groups>
+    <segments><segment bytes="128" number="1">seg1@example.com</segment></segments>
+  </file>
+</nzb>"#
+    }
 
     #[test]
     fn sanitize_log_filename_redacts_braced_passwords_and_urls() {
         assert_eq!(
             sanitize_log_filename("Movie.2026{{TopSecretPw42}}.nzb"),
-            "Movie.2026{{***}}.nzb"
+            "Movie.2026{{**********}}.nzb"
         );
         assert_eq!(
-            sanitize_log_filename("{{movies}}Release{{Pw1}}Part{{Pw2}}.rar"),
-            "{{***}}Release{{***}}Part{{***}}.rar"
+            sanitize_log_filename("{{movies}}Release{{TopSecretPw42}}.nzb"),
+            "{{movies}}Release{{**********}}.nzb"
+        );
+        assert_eq!(
+            sanitize_log_filename("Release{{Pw1}}Part{{Pw2}}.rar"),
+            "Release{{**********}}Part{{**********}}.rar"
         );
         assert_eq!(
             sanitize_log_filename("Movie.2026.1080p.nzb"),
@@ -1959,8 +1995,110 @@ mod tests {
             "braced password leaked: {combined}"
         );
         assert!(
-            combined.contains("{{***}}"),
+            combined.contains("{{**********}}"),
             "expected masked braces: {combined}"
         );
+    }
+
+    #[tokio::test]
+    async fn braced_category_prefix_and_password_extraction() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+        cfg.categories = vec![
+            CategoryConfig::default(),
+            CategoryConfig {
+                name: "movies".into(),
+                ..Default::default()
+            },
+        ];
+        let engine = NzbEngine::new(cfg).unwrap();
+
+        // 1. {{cat}}Title{{pw}}.nzb -> category = "movies", password = Some("RealPass"), name = "Release"
+        let out1 = engine
+            .add_nzb_bytes(
+                "{{movies}}Release{{RealPass}}.nzb",
+                minimal_nzb_bytes(),
+                AddJobOptions::default(),
+            )
+            .await
+            .unwrap();
+        let job1 = engine.get_job(&out1.nzo_ids[0]).unwrap().unwrap();
+        assert_eq!(job1.category, "movies");
+        assert_eq!(job1.password.as_deref(), Some("RealPass"));
+        assert_eq!(job1.name, "Release");
+
+        // 2. {{cat}}Title.nzb -> category = "movies", password = None, name = "Release"
+        let out2 = engine
+            .add_nzb_bytes(
+                "{{movies}}Release.nzb",
+                minimal_nzb_bytes(),
+                AddJobOptions::default(),
+            )
+            .await
+            .unwrap();
+        let job2 = engine.get_job(&out2.nzo_ids[0]).unwrap().unwrap();
+        assert_eq!(job2.category, "movies");
+        assert_eq!(job2.password, None);
+        assert_eq!(job2.name, "Release");
+
+        // 3. Title{{pw}}.nzb -> category = "*", password = Some("RealPass"), name = "Release"
+        let out3 = engine
+            .add_nzb_bytes(
+                "Release{{RealPass}}.nzb",
+                minimal_nzb_bytes(),
+                AddJobOptions::default(),
+            )
+            .await
+            .unwrap();
+        let job3 = engine.get_job(&out3.nzo_ids[0]).unwrap().unwrap();
+        assert_eq!(job3.category, "*");
+        assert_eq!(job3.password.as_deref(), Some("RealPass"));
+        assert_eq!(job3.name, "Release");
+
+        // 4. {{OnlyPass}}.nzb -> password = Some("OnlyPass"), NOT misclassified as category
+        let out4 = engine
+            .add_nzb_bytes(
+                "{{OnlyPass}}.nzb",
+                minimal_nzb_bytes(),
+                AddJobOptions::default(),
+            )
+            .await
+            .unwrap();
+        let job4 = engine.get_job(&out4.nzo_ids[0]).unwrap().unwrap();
+        assert_eq!(job4.category, "*");
+        assert_eq!(job4.password.as_deref(), Some("OnlyPass"));
+
+        // 5. opts.name override still extracts RealPass (and never "movies") from entry_name
+        let out5 = engine
+            .add_nzb_bytes(
+                "{{movies}}Release{{RealPass}}.nzb",
+                minimal_nzb_bytes(),
+                AddJobOptions {
+                    name: Some("CustomTitle".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let job5 = engine.get_job(&out5.nzo_ids[0]).unwrap().unwrap();
+        assert_eq!(job5.category, "movies");
+        assert_eq!(job5.password.as_deref(), Some("RealPass"));
+        assert_eq!(job5.name, "CustomTitle");
+
+        let out6 = engine
+            .add_nzb_bytes(
+                "{{movies}}Release.nzb",
+                minimal_nzb_bytes(),
+                AddJobOptions {
+                    name: Some("CustomNoPw".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let job6 = engine.get_job(&out6.nzo_ids[0]).unwrap().unwrap();
+        assert_eq!(job6.category, "movies");
+        assert_eq!(job6.password, None);
+        assert_eq!(job6.name, "CustomNoPw");
     }
 }

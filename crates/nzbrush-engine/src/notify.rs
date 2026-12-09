@@ -1383,4 +1383,77 @@ mod tests {
             "Body should remain UTF-8: {raw}"
         );
     }
+
+    #[test]
+    fn notification_error_redacts_telegram_discord_and_slack_urls() {
+        let tg_err = "error sending request for url (https://api.telegram.org/bot123456:TG_SUPER_SECRET/sendMessage): connection refused";
+        let tg_redacted = nzbrush_core::config::redact_urls_in_text(tg_err);
+        assert!(
+            !tg_redacted.contains("TG_SUPER_SECRET"),
+            "Telegram bot secret leaked: {tg_redacted}"
+        );
+        assert!(
+            tg_redacted.contains("api.telegram.org") && tg_redacted.contains("**********"),
+            "Telegram host/mask missing: {tg_redacted}"
+        );
+
+        let discord_err = "error sending request for url (https://discord.com/api/webhooks/111222333/DISCORD_WEBHOOK_SECRET): timed out";
+        let discord_redacted = nzbrush_core::config::redact_urls_in_text(discord_err);
+        assert!(
+            !discord_redacted.contains("DISCORD_WEBHOOK_SECRET"),
+            "Discord webhook secret leaked: {discord_redacted}"
+        );
+        assert!(
+            discord_redacted.contains("discord.com/api/webhooks/")
+                && discord_redacted.contains("**********"),
+            "Discord webhook prefix/mask missing: {discord_redacted}"
+        );
+
+        let slack_err = "error sending request for url (https://hooks.slack.com/services/T1/B2/SLACK_WEBHOOK_SECRET): dns error";
+        let slack_redacted = nzbrush_core::config::redact_urls_in_text(slack_err);
+        assert!(
+            !slack_redacted.contains("SLACK_WEBHOOK_SECRET"),
+            "Slack webhook secret leaked: {slack_redacted}"
+        );
+        assert!(
+            slack_redacted.contains("hooks.slack.com/services/")
+                && slack_redacted.contains("**********"),
+            "Slack host/path prefix or mask missing: {slack_redacted}"
+        );
+    }
+
+    #[tokio::test]
+    async fn delivery_record_redacts_webhook_error_urls() {
+        // Bind and immediately drop a local listener to obtain a closed port for deterministic failure.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::with_base_dir(tmp.path().join("notify_test"));
+        cfg.proxy.no_proxy = vec!["127.0.0.1".into()];
+        cfg.notifications
+            .push(nzbrush_core::config::NotificationChannel {
+                name: "test-webhook".into(),
+                enabled: true,
+                events: vec![NotifyEvent::Warning],
+                categories: Vec::new(),
+                kind: NotificationChannelKind::Webhook {
+                    url: format!(
+                        "http://user:TOP_PASS@127.0.0.1:{closed_port}/hook?apikey=SECRET_KEY_99"
+                    ),
+                    headers: std::collections::HashMap::new(),
+                },
+            });
+
+        let notifier = Notifier::new();
+        let records = notifier
+            .deliver(&cfg, NotifyEvent::Warning, "Warn", "Body", None, None)
+            .await;
+        assert_eq!(records.len(), 1);
+        assert!(!records[0].success);
+        let err = records[0].error.as_deref().unwrap_or("");
+        assert!(!err.contains("TOP_PASS"), "userinfo password leaked: {err}");
+        assert!(!err.contains("SECRET_KEY_99"), "query apikey leaked: {err}");
+    }
 }

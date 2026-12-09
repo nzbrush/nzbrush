@@ -273,6 +273,7 @@ pub struct ProviderPool {
     speed_meter: Mutex<SpeedMeter>,
     connection_limit_backoff_base: Mutex<Duration>,
     auth_retry_backoff_base: Mutex<Duration>,
+    last_expiry_warn_day: Mutex<HashMap<String, String>>,
 }
 
 impl ProviderPool {
@@ -306,6 +307,7 @@ impl ProviderPool {
             speed_meter: Mutex::new(SpeedMeter::default()),
             connection_limit_backoff_base: Mutex::new(DEFAULT_CONNECTION_LIMIT_BACKOFF_BASE),
             auth_retry_backoff_base: Mutex::new(DEFAULT_BACKUP_AUTH_BACKOFF_BASE),
+            last_expiry_warn_day: Mutex::new(HashMap::new()),
         }
     }
 
@@ -888,22 +890,59 @@ impl ProviderPool {
         alerts
     }
 
+    /// Return expiry alerts for enabled servers that have not yet been warned on the current UTC
+    /// day (`YYYY-MM-DD`), recording today's date for every returned server.
+    ///
+    /// Unlike [`Self::check_expiry_alerts`] (which remains pure for diagnostics polling), this
+    /// deduplicates alerts across startup and periodic daemon ticks within the same UTC day.
+    pub fn take_due_daily_expiry_alerts(&self) -> Vec<(String, String)> {
+        let today_utc = jiff::tz::Offset::UTC
+            .to_datetime(Timestamp::now())
+            .date()
+            .to_string();
+        self.take_due_daily_expiry_alerts_for_day(&today_utc)
+    }
+
+    fn take_due_daily_expiry_alerts_for_day(&self, today_utc: &str) -> Vec<(String, String)> {
+        let alerts = self.check_expiry_alerts();
+        if alerts.is_empty() {
+            return alerts;
+        }
+        let mut warned = self.last_expiry_warn_day.lock();
+        let mut due = Vec::new();
+        for (srv, msg) in alerts {
+            if warned.get(&srv).map(String::as_str) != Some(today_utc) {
+                warned.insert(srv.clone(), today_utc.to_string());
+                due.push((srv, msg));
+            }
+        }
+        due
+    }
+
     /// Add or replace a server configuration live in the pool.
     pub fn upsert_server(&self, cfg: ServerConfig) {
-        let mut guard = self.providers.lock();
-        if let Some(existing) = guard.iter().find(|p| p.matches_name(&cfg.name)) {
-            existing.replace_config_and_reset(cfg);
-        } else {
-            guard.push(Arc::new(ProviderRuntime::new(cfg, None)));
+        let srv_name = cfg.name.clone();
+        {
+            let mut guard = self.providers.lock();
+            if let Some(existing) = guard.iter().find(|p| p.matches_name(&cfg.name)) {
+                existing.replace_config_and_reset(cfg);
+            } else {
+                guard.push(Arc::new(ProviderRuntime::new(cfg, None)));
+            }
         }
+        self.last_expiry_warn_day.lock().remove(&srv_name);
     }
 
     /// Remove a server by name from the pool.
     pub fn remove_server(&self, name: &str) -> bool {
-        let mut guard = self.providers.lock();
-        let before = guard.len();
-        guard.retain(|p| !p.matches_name(name));
-        guard.len() != before
+        let removed = {
+            let mut guard = self.providers.lock();
+            let before = guard.len();
+            guard.retain(|p| !p.matches_name(name));
+            guard.len() != before
+        };
+        self.last_expiry_warn_day.lock().remove(name);
+        removed
     }
 
     pub fn set_server_enabled(&self, name: &str, enabled: bool) -> bool {
@@ -1171,5 +1210,69 @@ impl ProviderPool {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod expiry_tests {
+    use super::*;
+
+    fn expired_server(name: &str, expire_date: &str) -> ServerConfig {
+        ServerConfig {
+            name: name.to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 119,
+            enabled: true,
+            expire_date: Some(expire_date.to_string()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn daily_expiry_alerts_dedup_within_day_rollover_and_reset_on_upsert_remove() {
+        let pool = ProviderPool::new(
+            vec![expired_server("exp_srv", "2020-01-01")],
+            ProxyConfig::default(),
+            4,
+            1,
+            0,
+            &[],
+        );
+
+        // First call on day 1 returns alert; pure check_expiry_alerts still reports it.
+        let first = pool.take_due_daily_expiry_alerts_for_day("2026-12-09");
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].0, "exp_srv");
+        assert!(first[0].1.contains("expired"));
+        assert_eq!(pool.check_expiry_alerts().len(), 1);
+
+        // Second call on same UTC day is deduped to empty, while check_expiry_alerts stays pure.
+        assert!(pool
+            .take_due_daily_expiry_alerts_for_day("2026-12-09")
+            .is_empty());
+        assert_eq!(pool.check_expiry_alerts().len(), 1);
+
+        // Next UTC day fires once again, then dedups.
+        let next_day = pool.take_due_daily_expiry_alerts_for_day("2026-12-10");
+        assert_eq!(next_day.len(), 1);
+        assert!(pool
+            .take_due_daily_expiry_alerts_for_day("2026-12-10")
+            .is_empty());
+
+        // upsert_server clears dedup state so reconfigured expiring server alerts immediately.
+        pool.upsert_server(expired_server("exp_srv", "2020-02-02"));
+        let after_upsert = pool.take_due_daily_expiry_alerts_for_day("2026-12-10");
+        assert_eq!(after_upsert.len(), 1);
+        assert!(after_upsert[0].1.contains("2020-02-02"));
+
+        // remove_server clears dedup state as well.
+        assert!(pool.remove_server("exp_srv"));
+        assert!(pool
+            .take_due_daily_expiry_alerts_for_day("2026-12-10")
+            .is_empty());
+        pool.upsert_server(expired_server("exp_srv", "2020-03-03"));
+        let after_readd = pool.take_due_daily_expiry_alerts_for_day("2026-12-10");
+        assert_eq!(after_readd.len(), 1);
+        assert!(after_readd[0].1.contains("2020-03-03"));
     }
 }

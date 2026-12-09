@@ -8,7 +8,7 @@ use super::checkpoint::{
     ActiveFileState, DeferredTentativeFile, DiskPrefixProbe, DownloadPhaseOutcome,
     StreamingPar2Work,
 };
-use super::ingest::sanitize_log_filename;
+use super::ingest::{extract_braced_password_after_cat_prefix, sanitize_log_filename};
 use super::*;
 
 impl NzbEngine {
@@ -86,11 +86,11 @@ impl NzbEngine {
         let mut direct_unpacker: Option<DirectUnpacker> = if cfg.direct_unpack
             && job.pp_level.as_i32() >= PostProcessLevel::Unpack.as_i32()
         {
-            let name_pw = extract_braced_password(&job.name).or_else(|| {
+            let name_pw = extract_braced_password_after_cat_prefix(&job.name).or_else(|| {
                 job.source
                     .original_filename
                     .as_deref()
-                    .and_then(extract_braced_password)
+                    .and_then(extract_braced_password_after_cat_prefix)
             });
             let idx_pw = self.indexer_passwords.lock().get(&job.nzo_id).cloned();
             let candidates = resolve_password_candidates(

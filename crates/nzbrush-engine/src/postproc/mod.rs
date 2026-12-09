@@ -23,6 +23,7 @@ use nzbrush_core::archive::{
     resolve_password_candidates, ArchiveFormat, ExtractOptions, ExtractOutcome, ExtractReport,
     PasswordCandidate,
 };
+use nzbrush_core::category::extract_filename_category_prefix;
 use nzbrush_core::config::{Config, EncryptedArchivePolicy, PostProcessLevel, UnwantedExtAction};
 use nzbrush_core::error::{NzbError, Result};
 use nzbrush_core::nzb::extract_braced_password;
@@ -677,6 +678,25 @@ pub trait Par2VolumeFetcher {
     ) -> Result<Par2RecoveryFetchReport>;
 }
 
+fn extract_braced_password_after_cat_prefix(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if let Some((_, rest)) = extract_filename_category_prefix(trimmed) {
+        let mut s = rest.trim();
+        for ext in [
+            ".nzb.gz", ".nzb.bz2", ".nzb", ".zip", ".rar", ".7z", ".gz", ".bz2",
+        ] {
+            if s.len() >= ext.len() && s[s.len() - ext.len()..].eq_ignore_ascii_case(ext) {
+                s = s[..s.len() - ext.len()].trim();
+                break;
+            }
+        }
+        if !s.is_empty() {
+            return extract_braced_password(&rest);
+        }
+    }
+    extract_braced_password(trimmed)
+}
+
 /// Run the complete post-processing pipeline for a job.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_post_processing<F: Par2VolumeFetcher>(
@@ -694,7 +714,7 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
     faults: &FaultInjector,
     cancel: Arc<AtomicBool>,
 ) -> Result<PostProcResult> {
-    let pp_span = tracing::info_span!("postproc", nzo_id = %job.nzo_id);
+    let pp_span = tracing::error_span!("postproc", nzo_id = %job.nzo_id);
     run_post_processing_inner(
         cfg,
         store,
@@ -1432,11 +1452,11 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
             let _ = store.update_job(job);
         }
         let mut unpack_actions = Vec::new();
-        let name_pw = extract_braced_password(&job.name).or_else(|| {
+        let name_pw = extract_braced_password_after_cat_prefix(&job.name).or_else(|| {
             job.source
                 .original_filename
                 .as_deref()
-                .and_then(extract_braced_password)
+                .and_then(extract_braced_password_after_cat_prefix)
         });
         let passwords = resolve_password_candidates(
             job.password.as_deref(),

@@ -1050,7 +1050,7 @@ pub(super) async fn register_existing_par2_in_dir_async(
     work_dir: PathBuf,
     streaming_par2: &mut StreamingPar2Verifier,
 ) {
-    let span = tracing::info_span!("checkpoint", nzo_id = %nzo_id);
+    let span = tracing::error_span!("checkpoint", nzo_id = %nzo_id);
     let loaded = tokio::task::spawn_blocking(move || {
         let _enter = span.enter();
         let Ok(entries) = std::fs::read_dir(&work_dir) else {
@@ -1239,7 +1239,7 @@ pub(super) async fn backfill_par2_for_assembler_async(
     let path_owned = fpath.to_path_buf();
     let spec_owned = Arc::clone(spec);
     let metrics_owned = Arc::clone(metrics);
-    let span = tracing::info_span!("checkpoint", nzo_id = %nzo_id);
+    let span = tracing::error_span!("checkpoint", nzo_id = %nzo_id);
     type Par2BackfillScan = (Vec<(usize, bool)>, Vec<Par2SliceCrcFragment>);
     let (hits, frags) = tokio::task::spawn_blocking(move || -> Result<Par2BackfillScan> {
         let _enter = span.enter();
@@ -1636,7 +1636,7 @@ impl NzbEngine {
         }
         if let Some(cp) = self.store.get_postproc_checkpoint(&job.nzo_id)? {
             let work_dir = job.work_dir.clone();
-            let span = tracing::info_span!("checkpoint", nzo_id = %job.nzo_id);
+            let span = tracing::error_span!("checkpoint", nzo_id = %job.nzo_id);
             let rep = tokio::task::spawn_blocking(move || {
                 let _enter = span.enter();
                 verify_postproc_checkpoint_detailed(&work_dir, &cp)
@@ -1687,7 +1687,7 @@ impl NzbEngine {
         let store = Arc::clone(&self.store);
         let work_dir = job.work_dir.clone();
         let job_snap = job.clone();
-        let span = tracing::info_span!("checkpoint", nzo_id = %job.nzo_id);
+        let span = tracing::error_span!("checkpoint", nzo_id = %job.nzo_id);
         let valid = tokio::task::spawn_blocking(move || {
             let _enter = span.enter();
             verify_legacy_par2_postproc_resumable(&store, &work_dir, &job_snap, &job_files)
@@ -2685,7 +2685,7 @@ pub(super) async fn finalize_or_defer_active_file(
     // `RecvSlic` bodies via `seek`), reusing `loaded_par2_sets` for both conflict resolution and registration.
     let loaded_par2_sets = if is_par2_on_disk && af.fpath.is_file() {
         let p = af.fpath.clone();
-        let span = tracing::info_span!("checkpoint", nzo_id = %job.nzo_id);
+        let span = tracing::error_span!("checkpoint", nzo_id = %job.nzo_id);
         tokio::task::spawn_blocking(move || {
             let _enter = span.enter();
             load_par2_metadata_files(std::slice::from_ref(&p)).ok()

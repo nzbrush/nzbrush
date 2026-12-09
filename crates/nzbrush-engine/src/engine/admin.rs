@@ -14,9 +14,10 @@ impl Drop for RetryGateGuard<'_> {
 }
 
 impl NzbEngine {
-    /// Dispatch warning notifications for any expired or soon-expiring NNTP servers.
+    /// Dispatch warning notifications for any expired or soon-expiring NNTP servers
+    /// that have not already been alerted on the current UTC day.
     pub async fn check_and_notify_server_expiries(&self) -> Vec<String> {
-        let alerts = self.pool.check_expiry_alerts();
+        let alerts = self.pool.take_due_daily_expiry_alerts();
         let cfg = self.config_snapshot();
         let mut msgs = Vec::new();
         for (srv, msg) in alerts {
