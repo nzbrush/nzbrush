@@ -37,6 +37,7 @@ pub const GLOBAL_RING_CAPACITY: usize = 2000;
 pub const PER_JOB_RING_CAPACITY: usize = 200;
 pub const MAX_TRACKED_JOB_RINGS: usize = 128;
 const FILE_CHANNEL_CAPACITY: usize = 4096;
+const UNWRITABLE_DIR_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Map numeric SABnzbd-compatible verbosity level (`0..=3`) to its canonical label.
 pub fn log_level_name(level: u8) -> &'static str {
@@ -268,14 +269,14 @@ impl LogRing {
 /// - NNTP `AUTHINFO PASS <secret>` commands (case-insensitive),
 /// - HTTP `Authorization` / `Proxy-Authorization` (`Bearer`, `Basic`, `Token`, `Digest`, or raw)
 ///   and `Cookie` / `Set-Cookie` headers,
-/// - CLI secret flags (`--password <val>`, `--apikey <val>`, `--api-key <val>`, `--token <val>`,
-///   `--secret <val>`),
+/// - CLI secret flags (`--password <val>`, `--pass <val>`, `--apikey <val>`, `--api-key <val>`,
+///   `--token <val>`, `--secret <val>`),
 /// - secret key/value pairs (`=` or `:` with optional whitespace, JSON quotes, Rust Debug escaped
 ///   JSON `\"key\":\"val\"`, or `Some("...")` wrappers) for exact keys (`apikey`, `api_key`,
 ///   `api-key`, `nzbkey`, `nzb_key`, `password`, `passwd`, `pass` when non-benign, `pw`, `pwd`,
-///   `token`, `secret`, `cookie`, `set-cookie`, `authorization`, plus specific `*_key` secret
-///   suffixes) while preserving benign status/boolean/metadata fields (`pass=ok`, `no_password=true`,
-///   `has_password=true`, `active_split_key=...`, `password: invalid UTF-8 sequence`).
+///   `token`, `secret`, `session_key`, `cookie`, `set-cookie`, `authorization`, plus specific
+///   `*_key` secret suffixes) while preserving benign status/boolean/metadata fields (`pass=ok`,
+///   `no_password=true`, `has_password=true`, `active_split_key=...`, `password: invalid UTF-8 sequence`).
 pub fn redact_log_message(text: &str) -> String {
     let url_redacted = redact_urls_in_text(text);
     let braced_redacted = redact_braced_passwords(&url_redacted);
@@ -393,10 +394,10 @@ fn redact_authinfo_pass(input: &str) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SensitiveKeyKind {
     None,
-    /// Bare `pass` key: redacted unless the value is a benign status/bool/number.
+    /// Bare `pass` key: redacted unless the value is a benign status/boolean (`0`/`1`/bool/status word).
     BarePass,
     /// Secret key with a boolean-status prefix (`has_`, `no_`, `wrong_`, etc.):
-    /// exempt when the value is `true`/`false` (case-insensitive) or pure ASCII digits.
+    /// exempt when the value is `true`/`false` (case-insensitive) or `"0"`/`"1"`.
     BooleanStatusPrefixed,
     /// Unconditionally sensitive secret key (subject only to unquoted colon-prose exemption).
     Secret,
@@ -504,6 +505,8 @@ fn classify_sensitive_kv_key(key_lower: &str) -> SensitiveKeyKind {
         "signing-key",
         "encryption_key",
         "encryption-key",
+        "session_key",
+        "session-key",
     ];
     const SUFFIXES: &[&str] = &[
         "_password",
@@ -534,6 +537,8 @@ fn classify_sensitive_kv_key(key_lower: &str) -> SensitiveKeyKind {
         "-signing-key",
         "_encryption_key",
         "-encryption-key",
+        "_session_key",
+        "-session-key",
         "_token",
         "-token",
         "_secret",
@@ -556,21 +561,28 @@ fn classify_sensitive_kv_key(key_lower: &str) -> SensitiveKeyKind {
     }
 }
 
-fn is_bool_or_digits(val: &str) -> bool {
-    !val.is_empty()
-        && (val.eq_ignore_ascii_case("true")
-            || val.eq_ignore_ascii_case("false")
-            || val.bytes().all(|b| b.is_ascii_digit()))
+fn is_bool_flag_value(val: &str) -> bool {
+    val.eq_ignore_ascii_case("true")
+        || val.eq_ignore_ascii_case("false")
+        || val == "0"
+        || val == "1"
 }
 
 fn is_benign_pass_value(val: &str) -> bool {
-    if val.is_empty() || val.bytes().all(|b| b.is_ascii_digit()) {
+    if val.is_empty() || val == "0" || val == "1" {
         return true;
     }
     matches!(
         val.to_ascii_lowercase().as_str(),
         "ok" | "true" | "false" | "passed" | "pass" | "yes" | "no" | "none"
     )
+}
+
+fn is_benign_cli_pass_value(val: &str) -> bool {
+    if val.is_empty() || val == "0" || val == "1" {
+        return true;
+    }
+    matches!(val.to_ascii_lowercase().as_str(), "ok" | "true" | "false")
 }
 
 fn is_colon_prose(token: &str, trailing: &str) -> bool {
@@ -632,7 +644,7 @@ fn should_redact_structured_field(key_lower: &str, value: &str) -> bool {
     match classify_sensitive_kv_key(key_lower) {
         SensitiveKeyKind::None => false,
         SensitiveKeyKind::BarePass => !is_benign_pass_value(value),
-        SensitiveKeyKind::BooleanStatusPrefixed => !is_bool_or_digits(value),
+        SensitiveKeyKind::BooleanStatusPrefixed => !is_bool_flag_value(value),
         SensitiveKeyKind::Secret => true,
     }
 }
@@ -868,7 +880,7 @@ fn redact_kv_secrets(input: &str) -> String {
                 {
                     Some((SepKind::Colon, sep + 1))
                 } else if !key_quoted
-                    && kind == SensitiveKeyKind::Secret
+                    && matches!(kind, SensitiveKeyKind::Secret | SensitiveKeyKind::BarePass)
                     && bytes[k_start..k_end].starts_with(b"--")
                     && sep > after_key
                     && sep < bytes.len()
@@ -948,9 +960,13 @@ fn redact_kv_secrets(input: &str) -> String {
 
                     let exempt = v_end == v_start
                         || (kind == SensitiveKeyKind::BarePass
-                            && is_benign_pass_value(initial_val))
+                            && if sep_kind == SepKind::CliSpace {
+                                is_benign_cli_pass_value(initial_val)
+                            } else {
+                                is_benign_pass_value(initial_val)
+                            })
                         || (kind == SensitiveKeyKind::BooleanStatusPrefixed
-                            && is_bool_or_digits(initial_val))
+                            && is_bool_flag_value(initial_val))
                         || (!key_quoted
                             && sep_kind == SepKind::Colon
                             && !in_some
@@ -1241,6 +1257,23 @@ enum FileLogCommand {
     Flush(SyncSender<()>),
 }
 
+fn format_dropped_lines_notice(prior_dropped: u64, format: LogFormat) -> String {
+    let now = Timestamp::now();
+    let note_entry = RuntimeLogEntry {
+        time: now.as_second(),
+        time_ms: now.as_millisecond(),
+        level: 0,
+        level_name: "WARNING".to_string(),
+        component: "logging".to_string(),
+        nzo_id: None,
+        server: None,
+        message: format!(
+            "Dropped {prior_dropped} log line(s) because file log writer queue was full"
+        ),
+    };
+    format_log_entry(&note_entry, format)
+}
+
 struct AsyncRotatingFileSink {
     tx: SyncSender<FileLogCommand>,
     dropped: Arc<AtomicU64>,
@@ -1293,14 +1326,10 @@ impl AsyncRotatingFileSink {
         Self { tx, dropped }
     }
 
-    fn write_line(&self, line: String) {
+    fn write_line(&self, line: String, format: LogFormat) {
         let prior_dropped = self.dropped.load(Ordering::Relaxed);
         if prior_dropped > 0 {
-            let note = format!(
-                "{} WARNING [logging] Dropped {} log line(s) because file log writer queue was full",
-                format_utc_timestamp(Timestamp::now()),
-                prior_dropped
-            );
+            let note = format_dropped_lines_notice(prior_dropped, format);
             if self.tx.try_send(FileLogCommand::Write(note)).is_ok() {
                 self.dropped.fetch_sub(prior_dropped, Ordering::Relaxed);
             }
@@ -1943,7 +1972,7 @@ impl ConsoleSink {
     }
 }
 
-fn check_log_dir_writable(log_dir: &std::path::Path) -> io::Result<()> {
+fn probe_log_dir_writable(log_dir: &std::path::Path) -> io::Result<()> {
     fs::create_dir_all(log_dir)?;
     let active = log_dir.join(LOG_FILE_NAME);
     let _ = OpenOptions::new().create(true).append(true).open(&active)?;
@@ -1958,7 +1987,9 @@ pub struct LoggingRuntime {
     file_enabled: AtomicBool,
     file_writable: AtomicBool,
     max_file_line_bytes: AtomicU64,
+    log_dir: Mutex<PathBuf>,
     log_file_path: Mutex<PathBuf>,
+    last_dir_probe: Mutex<Option<std::time::Instant>>,
     warned_unwritable_dir: Mutex<Option<PathBuf>>,
     ring: Mutex<LogRing>,
     file_sink: AsyncRotatingFileSink,
@@ -1984,7 +2015,7 @@ impl LoggingRuntime {
         }
     }
 
-    fn ingest_entry(&self, entry: RuntimeLogEntry) {
+    fn write_entry_to_sinks(&self, entry: RuntimeLogEntry, write_to_file: bool) {
         let fmt = Self::decode_format(self.format.load(Ordering::Relaxed));
         let file_enabled = self.file_enabled.load(Ordering::Relaxed);
         let max_line_bytes =
@@ -2003,9 +2034,72 @@ impl LoggingRuntime {
             }
             ConsoleSink::None => {}
         }
-        if file_enabled && self.file_writable.load(Ordering::Relaxed) {
-            self.file_sink.write_line(formatted);
+        if write_to_file {
+            self.file_sink.write_line(formatted, fmt);
         }
+    }
+
+    fn maybe_recover_file_sink(&self, now: std::time::Instant) -> bool {
+        if self.file_writable.load(Ordering::Relaxed) {
+            return true;
+        }
+        {
+            let mut last_probe = self.last_dir_probe.lock();
+            if self.file_writable.load(Ordering::Relaxed) {
+                return true;
+            }
+            if let Some(prev) = *last_probe {
+                if now.saturating_duration_since(prev) < UNWRITABLE_DIR_RETRY_INTERVAL {
+                    return false;
+                }
+            }
+            *last_probe = Some(now);
+        }
+        if !self.file_enabled.load(Ordering::Relaxed) {
+            return false;
+        }
+        let log_dir = self.log_dir.lock().clone();
+        if probe_log_dir_writable(&log_dir).is_ok() {
+            if !self.file_enabled.load(Ordering::Relaxed) || *self.log_dir.lock() != log_dir {
+                return self.file_writable.load(Ordering::Relaxed);
+            }
+            let was_writable = self.file_writable.swap(true, Ordering::Relaxed);
+            *self.warned_unwritable_dir.lock() = None;
+            *self.last_dir_probe.lock() = None;
+            if !was_writable {
+                let now_ts = Timestamp::now();
+                self.write_entry_to_sinks(
+                    RuntimeLogEntry {
+                        time: now_ts.as_second(),
+                        time_ms: now_ts.as_millisecond(),
+                        level: 1,
+                        level_name: "INFO".to_string(),
+                        component: "logging".to_string(),
+                        nzo_id: None,
+                        server: None,
+                        message:
+                            "File logging directory is writable again; resumed rotating file output"
+                                .to_string(),
+                    },
+                    true,
+                );
+            }
+            return true;
+        }
+        false
+    }
+
+    #[cfg(test)]
+    fn try_recover_file_sink_at(&self, now: std::time::Instant) -> bool {
+        self.maybe_recover_file_sink(now)
+    }
+
+    fn ingest_entry(&self, entry: RuntimeLogEntry) {
+        let file_enabled = self.file_enabled.load(Ordering::Relaxed);
+        let write_to_file = file_enabled
+            && (self.file_writable.load(Ordering::Relaxed)
+                || self.maybe_recover_file_sink(std::time::Instant::now()));
+        self.write_entry_to_sinks(entry, write_to_file);
     }
 
     fn maybe_warn_unwritable_log_dir(&self, log_dir: &std::path::Path, err: &io::Error) {
@@ -2021,16 +2115,19 @@ impl LoggingRuntime {
             "File logging directory is not writable; continuing with console and in-memory ring logs only log_dir={} error={err}",
             log_dir.display()
         ));
-        self.ingest_entry(RuntimeLogEntry {
-            time: now.as_second(),
-            time_ms: now.as_millisecond(),
-            level: 0,
-            level_name: "WARNING".to_string(),
-            component: "logging".to_string(),
-            nzo_id: None,
-            server: None,
-            message,
-        });
+        self.write_entry_to_sinks(
+            RuntimeLogEntry {
+                time: now.as_second(),
+                time_ms: now.as_millisecond(),
+                level: 0,
+                level_name: "WARNING".to_string(),
+                component: "logging".to_string(),
+                nzo_id: None,
+                server: None,
+                message,
+            },
+            false,
+        );
     }
 
     pub fn level(&self) -> u8 {
@@ -2086,23 +2183,27 @@ impl LoggingRuntime {
         let sink_cfg = FileSinkSettings::from_config(cfg, log_dir);
         self.max_file_line_bytes
             .store(sink_cfg.max_log_size, Ordering::Relaxed);
+        *self.log_dir.lock() = sink_cfg.log_dir.clone();
         *self.log_file_path.lock() = sink_cfg.active_file_path();
 
         let unwritable_err = if cfg.log_to_file {
-            match check_log_dir_writable(&sink_cfg.log_dir) {
+            match probe_log_dir_writable(&sink_cfg.log_dir) {
                 Ok(()) => {
                     self.file_writable.store(true, Ordering::Relaxed);
                     *self.warned_unwritable_dir.lock() = None;
+                    *self.last_dir_probe.lock() = None;
                     None
                 }
                 Err(e) => {
                     self.file_writable.store(false, Ordering::Relaxed);
+                    *self.last_dir_probe.lock() = Some(std::time::Instant::now());
                     Some((sink_cfg.log_dir.clone(), e))
                 }
             }
         } else {
             self.file_writable.store(true, Ordering::Relaxed);
             *self.warned_unwritable_dir.lock() = None;
+            *self.last_dir_probe.lock() = None;
             None
         };
 
@@ -2165,9 +2266,10 @@ pub fn init_global_logging(
 
     let sink_cfg = FileSinkSettings::from_config(cfg, log_dir);
     let max_file_line_bytes = sink_cfg.max_log_size;
+    let initial_log_dir = sink_cfg.log_dir.clone();
     let active_path = sink_cfg.active_file_path();
     let (file_writable, unwritable_err) = if cfg.log_to_file {
-        match check_log_dir_writable(&sink_cfg.log_dir) {
+        match probe_log_dir_writable(&sink_cfg.log_dir) {
             Ok(()) => (true, None),
             Err(e) => (false, Some((sink_cfg.log_dir.clone(), e))),
         }
@@ -2183,7 +2285,9 @@ pub fn init_global_logging(
         file_enabled: AtomicBool::new(cfg.log_to_file),
         file_writable: AtomicBool::new(file_writable),
         max_file_line_bytes: AtomicU64::new(max_file_line_bytes),
+        log_dir: Mutex::new(initial_log_dir),
         log_file_path: Mutex::new(active_path),
+        last_dir_probe: Mutex::new((!file_writable).then(std::time::Instant::now)),
         warned_unwritable_dir: Mutex::new(None),
         ring: Mutex::new(LogRing::default()),
         file_sink,
@@ -2591,7 +2695,9 @@ mod tests {
             file_enabled: AtomicBool::new(false),
             file_writable: AtomicBool::new(true),
             max_file_line_bytes: AtomicU64::new(cfg.clamped_max_log_size()),
+            log_dir: Mutex::new(dir.path().to_path_buf()),
             log_file_path: Mutex::new(dir.path().join(LOG_FILE_NAME)),
+            last_dir_probe: Mutex::new(None),
             warned_unwritable_dir: Mutex::new(None),
             ring: Mutex::new(LogRing::default()),
             file_sink: AsyncRotatingFileSink::spawn(FileSinkSettings::from_config(
@@ -3027,7 +3133,9 @@ mod tests {
             file_enabled: AtomicBool::new(true),
             file_writable: AtomicBool::new(true),
             max_file_line_bytes: AtomicU64::new(file_cap),
+            log_dir: Mutex::new(dir.path().to_path_buf()),
             log_file_path: Mutex::new(dir.path().join(LOG_FILE_NAME)),
+            last_dir_probe: Mutex::new(None),
             warned_unwritable_dir: Mutex::new(None),
             ring: Mutex::new(LogRing::default()),
             file_sink: AsyncRotatingFileSink::spawn(FileSinkSettings {
@@ -3112,7 +3220,9 @@ mod tests {
             file_enabled: AtomicBool::new(false),
             file_writable: AtomicBool::new(true),
             max_file_line_bytes: AtomicU64::new(cfg.clamped_max_log_size()),
+            log_dir: Mutex::new(dir.path().to_path_buf()),
             log_file_path: Mutex::new(dir.path().join(LOG_FILE_NAME)),
+            last_dir_probe: Mutex::new(None),
             warned_unwritable_dir: Mutex::new(None),
             ring: Mutex::new(LogRing::default()),
             file_sink: AsyncRotatingFileSink::spawn(FileSinkSettings::from_config(
@@ -3210,7 +3320,7 @@ mod tests {
         );
         assert_eq!(
             redact_url_secrets("slack://T00000000/B00000000/AppriseSlackSecret"),
-            "slack://T00000000/B00000000/**********"
+            "slack://**********/**********/**********"
         );
         assert_eq!(
             redact_url_secrets("gotify://push.example.com:8443/GotifyAppSecret"),
@@ -3262,11 +3372,352 @@ mod tests {
         );
         assert!(scrubbed.contains("tgram://**********/42,"), "{scrubbed}");
         assert!(scrubbed.contains("discord://888/**********,"), "{scrubbed}");
-        assert!(scrubbed.contains("slack://T1/B2/**********,"), "{scrubbed}");
+        assert!(
+            scrubbed.contains("slack://**********/**********/**********,"),
+            "{scrubbed}"
+        );
         assert!(
             scrubbed.contains("gotify://gotify.local/**********"),
             "{scrubbed}"
         );
         assert_eq!(redact_log_message(log_line), scrubbed);
+    }
+
+    #[test]
+    fn unwritable_log_dir_auto_recovers_after_retry_interval() {
+        let dir = tempfile::tempdir().unwrap();
+        let target_log_dir = dir.path().join("delayed_nas_logs");
+        // Occupy `log_dir` with a regular file so initial probe fails.
+        fs::write(&target_log_dir, b"blocking file").unwrap();
+
+        let cfg = LoggingConfig {
+            log_to_file: true,
+            ..LoggingConfig::default()
+        };
+        let runtime = LoggingRuntime {
+            level: AtomicU8::new(1),
+            format: AtomicU8::new(LoggingRuntime::encode_format(LogFormat::Text)),
+            console_sink: AtomicU8::new(ConsoleSink::None.encode()),
+            file_enabled: AtomicBool::new(false),
+            file_writable: AtomicBool::new(true),
+            max_file_line_bytes: AtomicU64::new(cfg.clamped_max_log_size()),
+            log_dir: Mutex::new(dir.path().to_path_buf()),
+            log_file_path: Mutex::new(dir.path().join(LOG_FILE_NAME)),
+            last_dir_probe: Mutex::new(None),
+            warned_unwritable_dir: Mutex::new(None),
+            ring: Mutex::new(LogRing::default()),
+            file_sink: AsyncRotatingFileSink::spawn(FileSinkSettings::from_config(
+                &LoggingConfig {
+                    log_to_file: false,
+                    ..LoggingConfig::default()
+                },
+                dir.path().to_path_buf(),
+            )),
+            reload_handle: Mutex::new(None),
+            custom_env_filter: None,
+        };
+
+        runtime.apply_config(&cfg, target_log_dir.clone(), false);
+        assert!(!runtime.file_writable.load(Ordering::Relaxed));
+        assert!(
+            runtime.output_mode_label().contains("(unavailable)"),
+            "expected unavailable label: {}",
+            runtime.output_mode_label()
+        );
+
+        // Replace blocking file with a real writable directory.
+        fs::remove_file(&target_log_dir).unwrap();
+        fs::create_dir_all(&target_log_dir).unwrap();
+
+        // Within the 30s retry interval, recovery probe is throttled.
+        assert!(!runtime.try_recover_file_sink_at(
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+        ));
+        assert!(!runtime.file_writable.load(Ordering::Relaxed));
+        assert!(runtime.output_mode_label().contains("(unavailable)"));
+
+        // Past the 30s retry interval, recovery succeeds deterministically without sleeping.
+        assert!(runtime.try_recover_file_sink_at(
+            std::time::Instant::now() + std::time::Duration::from_secs(31),
+        ));
+        assert!(runtime.file_writable.load(Ordering::Relaxed));
+        assert!(
+            runtime.output_mode_label().contains("rotating file")
+                && !runtime.output_mode_label().contains("(unavailable)"),
+            "expected recovered label: {}",
+            runtime.output_mode_label()
+        );
+
+        let now = Timestamp::now();
+        runtime.ingest_entry(RuntimeLogEntry {
+            time: now.as_second(),
+            time_ms: now.as_millisecond(),
+            level: 1,
+            level_name: "INFO".into(),
+            component: "test".into(),
+            nzo_id: None,
+            server: None,
+            message: "line-after-auto-recovery".into(),
+        });
+        runtime.flush();
+
+        let log_file = target_log_dir.join(LOG_FILE_NAME);
+        assert!(
+            log_file.is_file(),
+            "expected {} to exist",
+            log_file.display()
+        );
+        let content = fs::read_to_string(&log_file).unwrap();
+        assert!(
+            content
+                .contains("File logging directory is writable again; resumed rotating file output"),
+            "expected recovery notice in file: {content}"
+        );
+        assert!(
+            content.contains("line-after-auto-recovery"),
+            "expected post-recovery line in file: {content}"
+        );
+
+        // Exactly one INFO recovery entry emitted into the in-memory ring.
+        let logging_entries = runtime.query_logs(&LogQuery {
+            max_level: 1,
+            limit: 20,
+            component: Some("logging".into()),
+            ..Default::default()
+        });
+        let recovery_count = logging_entries
+            .iter()
+            .filter(|e| {
+                e.level_name == "INFO"
+                    && e.message.contains(
+                        "File logging directory is writable again; resumed rotating file output",
+                    )
+            })
+            .count();
+        assert_eq!(recovery_count, 1, "logging entries: {logging_entries:?}");
+    }
+
+    #[test]
+    fn dropped_lines_notice_formats_valid_json_and_text() {
+        let json_notice = format_dropped_lines_notice(12, LogFormat::Json);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&json_notice).expect("dropped-lines notice must be valid JSON");
+        assert_eq!(parsed["level"], "WARNING");
+        assert_eq!(parsed["component"], "logging");
+        assert_eq!(
+            parsed["message"],
+            "Dropped 12 log line(s) because file log writer queue was full"
+        );
+        assert!(parsed["ts"].is_string(), "{json_notice}");
+
+        let text_notice = format_dropped_lines_notice(12, LogFormat::Text);
+        assert!(!text_notice.contains('\n'), "{text_notice:?}");
+        assert!(
+            text_notice.contains(
+                "WARNING [logging] Dropped 12 log line(s) because file log writer queue was full"
+            ),
+            "{text_notice}"
+        );
+
+        // End-to-end check via AsyncRotatingFileSink under LogFormat::Json.
+        let dir = tempfile::tempdir().unwrap();
+        let sink = AsyncRotatingFileSink::spawn(FileSinkSettings {
+            enabled: true,
+            log_dir: dir.path().to_path_buf(),
+            max_log_size: 4096,
+            log_backups: 1,
+        });
+        sink.dropped.store(4, Ordering::Relaxed);
+        let sample_entry = RuntimeLogEntry {
+            time: 1_700_000_000,
+            time_ms: 1_700_000_000_123,
+            level: 1,
+            level_name: "INFO".into(),
+            component: "test".into(),
+            nzo_id: None,
+            server: None,
+            message: "after-drop".into(),
+        };
+        sink.write_line(
+            format_log_entry(&sample_entry, LogFormat::Json),
+            LogFormat::Json,
+        );
+        sink.flush();
+
+        let disk = fs::read_to_string(dir.path().join(LOG_FILE_NAME)).unwrap();
+        let lines: Vec<&str> = disk.lines().collect();
+        assert_eq!(lines.len(), 2, "expected dropped notice + entry: {disk:?}");
+        let v0: serde_json::Value =
+            serde_json::from_str(lines[0]).expect("dropped notice on disk must be valid JSON");
+        assert_eq!(v0["level"], "WARNING");
+        assert_eq!(v0["component"], "logging");
+        assert_eq!(
+            v0["message"],
+            "Dropped 4 log line(s) because file log writer queue was full"
+        );
+        let v1: serde_json::Value =
+            serde_json::from_str(lines[1]).expect("following entry on disk must be valid JSON");
+        assert_eq!(v1["message"], "after-drop");
+    }
+
+    #[test]
+    fn redact_p3_6_tightened_numeric_cli_pass_and_session_key() {
+        let sensitive = concat!(
+            "pass=12345678 use_password=123456 --pass secretA --pass 987654 ",
+            "session_key=sess999 user_session_key=sess888 x-session-key: sess777",
+        );
+        let clean = redact_log_message(sensitive);
+        for leaked in [
+            "12345678", "123456", "secretA", "987654", "sess999", "sess888", "sess777",
+        ] {
+            assert!(
+                !clean.contains(leaked),
+                "secret `{leaked}` leaked in: {clean}"
+            );
+        }
+        assert!(clean.contains("pass=**********"), "{clean}");
+        assert!(clean.contains("use_password=**********"), "{clean}");
+        assert!(clean.contains("--pass **********"), "{clean}");
+        assert!(clean.contains("session_key=**********"), "{clean}");
+        assert!(clean.contains("user_session_key=**********"), "{clean}");
+        assert!(clean.contains("x-session-key: **********"), "{clean}");
+
+        let benign = concat!(
+            "pass=ok pass=0 pass=1 has_password=true use_password=1 use_password=0 ",
+            "--pass ok --pass true --pass false --pass 0 --pass 1 ",
+            "-p 8080 --port 8080",
+        );
+        assert_eq!(redact_log_message(benign), benign);
+    }
+
+    #[test]
+    fn redact_p3_2_slack_bark_and_telegram_urls() {
+        use crate::config::redact_url_secrets;
+
+        // Slack Apprise URLs
+        assert_eq!(
+            redact_url_secrets("slack://xoxb-123-BOTTOKEN/@user"),
+            "slack://**********/@user"
+        );
+        let slack_bot_with_user = redact_url_secrets("slack://bot@xoxb-123-BOTTOKEN/C01234");
+        assert!(
+            !slack_bot_with_user.contains("bot")
+                && !slack_bot_with_user.contains("xoxb-123-BOTTOKEN"),
+            "{slack_bot_with_user}"
+        );
+        assert_eq!(slack_bot_with_user, "slack://**********@**********/C01234");
+        assert_eq!(
+            redact_url_secrets("slack://TokenA/TokenB/TokenC"),
+            "slack://**********/**********/**********"
+        );
+        assert_eq!(
+            redact_url_secrets("slack://TokenA/TokenB/TokenC/#general"),
+            "slack://**********/**********/**********/#general"
+        );
+        assert_eq!(
+            redact_url_secrets(
+                "slack://TokenA/TokenB/TokenC/#general?token=QuerySecret&format=text"
+            ),
+            "slack://**********/**********/**********/#general?token=**********&format=text"
+        );
+
+        // Slack HTTPS webhooks
+        assert_eq!(
+            redact_url_secrets("https://hooks.slack.com/services/T000/B000/SECRET"),
+            "https://hooks.slack.com/services/T000/B000/**********"
+        );
+        assert_eq!(
+            redact_url_secrets("https://hooks.slack.com/services/xoxb-123-BOTTOKEN/"),
+            "https://hooks.slack.com/services/**********/"
+        );
+        assert_eq!(
+            redact_url_secrets("https://slack.com/services/xoxb-123/456-BOTTOKEN/"),
+            "https://slack.com/services/**********/**********/"
+        );
+        assert_eq!(
+            redact_url_secrets("https://hooks.slack.com/triggers/T000/123456/SECRET"),
+            "https://hooks.slack.com/triggers/**********/**********/**********"
+        );
+        assert_eq!(
+            redact_url_secrets("https://hooks.slack.com/workflows/T000/A000/123456/SECRET"),
+            "https://hooks.slack.com/workflows/**********/**********/**********/**********"
+        );
+
+        // Bark Apprise URLs (all device keys masked)
+        assert_eq!(
+            redact_url_secrets("bark://host/KEY1/KEY2"),
+            "bark://host/**********/**********"
+        );
+        assert_eq!(
+            redact_url_secrets("barks://api.day.app/KEY1/KEY2/KEY3?sound=bell"),
+            "barks://api.day.app/**********/**********/**********?sound=bell"
+        );
+
+        // Telegram Apprise URLs (with `:` token that fails url::Url::parse)
+        assert_eq!(
+            redact_url_secrets("tgram://123456789:AAH_SECRET/987654"),
+            "tgram://**********/987654"
+        );
+        assert_eq!(
+            redact_url_secrets("tgram://123456789:AAH_SECRET/987654?token=QSec&silent=yes"),
+            "tgram://**********/987654?token=**********&silent=yes"
+        );
+
+        // Embedded in free text (including non-ASCII delimiters)
+        let embedded = concat!(
+            "failed: “tgram://123456789:AAH_SECRET/987654”, ",
+            "slack://xoxb-123-BOTTOKEN/@user, ",
+            "slack://bot@xoxb-123-BOTTOKEN/C01234, ",
+            "slack://TokenA/TokenB/TokenC/#general, ",
+            "https://hooks.slack.com/services/xoxb-123-BOTTOKEN/, ",
+            "https://hooks.slack.com/triggers/T000/12345/TRIGSEC, ",
+            "https://hooks.slack.com/workflows/T000/A000/WFSEC, ",
+            "bark://host/KEY1/KEY2",
+        );
+        let scrubbed = redact_urls_in_text(embedded);
+        for secret in [
+            "AAH_SECRET",
+            "123456789",
+            "xoxb-123-BOTTOKEN",
+            "TokenA",
+            "TokenB",
+            "TokenC",
+            "TRIGSEC",
+            "WFSEC",
+            "KEY1",
+            "KEY2",
+        ] {
+            assert!(
+                !scrubbed.contains(secret),
+                "URL secret `{secret}` leaked in: {scrubbed}"
+            );
+        }
+        assert!(scrubbed.contains("tgram://**********/987654"), "{scrubbed}");
+        assert!(scrubbed.contains("slack://**********/@user"), "{scrubbed}");
+        assert!(
+            scrubbed.contains("slack://**********@**********/C01234"),
+            "{scrubbed}"
+        );
+        assert!(
+            scrubbed.contains("slack://**********/**********/**********/#general"),
+            "{scrubbed}"
+        );
+        assert!(
+            scrubbed.contains("https://hooks.slack.com/services/**********/"),
+            "{scrubbed}"
+        );
+        assert!(
+            scrubbed.contains("https://hooks.slack.com/triggers/**********/**********/**********"),
+            "{scrubbed}"
+        );
+        assert!(
+            scrubbed.contains("https://hooks.slack.com/workflows/**********/**********/**********"),
+            "{scrubbed}"
+        );
+        assert!(
+            scrubbed.contains("bark://host/**********/**********"),
+            "{scrubbed}"
+        );
+        assert_eq!(redact_log_message(embedded), scrubbed);
     }
 }

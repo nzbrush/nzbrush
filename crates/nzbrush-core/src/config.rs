@@ -479,6 +479,58 @@ fn redact_last_non_empty_path_segment(path: &str) -> String {
     path.to_string()
 }
 
+fn is_slack_token_segment(seg: &str) -> bool {
+    let bytes = seg.as_bytes();
+    let is_xox = bytes.len() >= 6
+        && bytes[..3].eq_ignore_ascii_case(b"xox")
+        && bytes[3].is_ascii_alphabetic()
+        && matches!(bytes[4], b'-' | b'.');
+    let is_xapp = bytes.len() >= 6 && bytes[..5].eq_ignore_ascii_case(b"xapp-");
+    is_xox || is_xapp
+}
+
+fn redact_all_non_empty_path_segments(path: &str) -> String {
+    if path.is_empty() {
+        return String::new();
+    }
+    let mut segs: Vec<&str> = path.split('/').collect();
+    let mut changed = false;
+    for seg in &mut segs {
+        if !seg.is_empty() {
+            *seg = SECRET_MASK;
+            changed = true;
+        }
+    }
+    if changed {
+        segs.join("/")
+    } else {
+        path.to_string()
+    }
+}
+
+fn redact_slack_apprise_path(path: &str, host_is_bot_token: bool) -> String {
+    if path.is_empty() {
+        return String::new();
+    }
+    let mut segs: Vec<&str> = path.split('/').collect();
+    let mut changed = false;
+    for seg in &mut segs {
+        if seg.is_empty() || seg.starts_with('#') || seg.starts_with('@') {
+            continue;
+        }
+        if host_is_bot_token && !is_slack_token_segment(seg) {
+            continue;
+        }
+        *seg = SECRET_MASK;
+        changed = true;
+    }
+    if changed {
+        segs.join("/")
+    } else {
+        path.to_string()
+    }
+}
+
 fn redact_webhook_path(path: &str, host_lower: &str) -> String {
     if path.is_empty() || !path.contains('/') {
         return path.to_string();
@@ -487,11 +539,14 @@ fn redact_webhook_path(path: &str, host_lower: &str) -> String {
         path.split('/').map(std::borrow::Cow::Borrowed).collect();
     let mut changed = false;
 
-    // 1. Telegram Bot API: `.../bot<id>:<token>/...`
+    // 1. Telegram Bot API (`.../bot<id>:<token>/...`) and Slack OAuth/Bot tokens (`xox*-...`, `xapp-...`)
     for seg in &mut segs {
         if is_telegram_bot_segment(seg) {
             let prefix = &seg[..3];
             *seg = std::borrow::Cow::Owned(format!("{prefix}{SECRET_MASK}"));
+            changed = true;
+        } else if is_slack_token_segment(seg) {
+            *seg = std::borrow::Cow::Borrowed(SECRET_MASK);
             changed = true;
         }
     }
@@ -519,21 +574,61 @@ fn redact_webhook_path(path: &str, host_lower: &str) -> String {
         }
     }
 
-    // 3. Slack webhooks: `/services/<T...>/<B...>/<TOKEN>`
+    // 3. Slack HTTPS webhooks:
+    //    - `/services/<T...>/<B...>/<TOKEN>[/...]` -> preserve `<T...>/<B...>`, mask `<TOKEN>`
+    //    - `/services/xox*[/...]` -> mask the `xox*` token and any subsequent segments
+    //    - `/triggers/<...>` and `/workflows/<...>` -> mask secret path segments
     let is_slack_host = host_lower.contains("slack");
     for idx in 0..len {
-        if idx + 3 < len
-            && segs[idx].eq_ignore_ascii_case("services")
-            && !segs[idx + 1].is_empty()
-            && !segs[idx + 2].is_empty()
-            && !segs[idx + 3].is_empty()
+        if segs[idx].eq_ignore_ascii_case("services") {
+            if idx + 1 < len && segs[idx + 1] == SECRET_MASK {
+                for seg in &mut segs[idx + 2..] {
+                    if !seg.is_empty() {
+                        *seg = std::borrow::Cow::Borrowed(SECRET_MASK);
+                        changed = true;
+                    }
+                }
+            } else if idx + 3 < len
+                && !segs[idx + 1].is_empty()
+                && !segs[idx + 2].is_empty()
+                && !segs[idx + 3].is_empty()
+            {
+                let looks_like_slack = (is_slack_id_segment(&segs[idx + 1], b"TE")
+                    && is_slack_id_segment(&segs[idx + 2], b"B"))
+                    || is_slack_host;
+                if looks_like_slack {
+                    for seg in &mut segs[idx + 3..] {
+                        if !seg.is_empty() {
+                            *seg = std::borrow::Cow::Borrowed(SECRET_MASK);
+                            changed = true;
+                        }
+                    }
+                }
+            } else if is_slack_host {
+                for seg in &mut segs[idx + 1..] {
+                    if !seg.is_empty() && !is_slack_id_segment(seg, b"TEB") {
+                        *seg = std::borrow::Cow::Borrowed(SECRET_MASK);
+                        changed = true;
+                    }
+                }
+            }
+        } else if segs[idx].eq_ignore_ascii_case("triggers")
+            || segs[idx].eq_ignore_ascii_case("workflows")
         {
-            let looks_like_slack = (is_slack_id_segment(&segs[idx + 1], b"TE")
-                && is_slack_id_segment(&segs[idx + 2], b"B"))
-                || is_slack_host;
-            if looks_like_slack {
-                segs[idx + 3] = std::borrow::Cow::Borrowed(SECRET_MASK);
-                changed = true;
+            if is_slack_host {
+                for seg in &mut segs[idx + 1..] {
+                    if !seg.is_empty() {
+                        *seg = std::borrow::Cow::Borrowed(SECRET_MASK);
+                        changed = true;
+                    }
+                }
+            } else if idx + 2 < len && is_slack_id_segment(&segs[idx + 1], b"TE") {
+                for seg in &mut segs[idx + 2..] {
+                    if !seg.is_empty() {
+                        *seg = std::borrow::Cow::Borrowed(SECRET_MASK);
+                        changed = true;
+                    }
+                }
             }
         }
     }
@@ -562,9 +657,15 @@ pub fn redact_url_secrets(raw: &str) -> String {
     let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..authority_end];
     let tail = &rest[authority_end..];
-    let (before_frag, frag) = match tail.find('#') {
-        Some(f) => (&tail[..f], &tail[f..]),
-        None => (tail, ""),
+    let (before_frag, frag) = if scheme_lower == "slack" {
+        // In Apprise `slack://` URLs, `#channel` is a channel target in the path rather than a
+        // URI fragment, and query parameters may follow `#channel`.
+        (tail, "")
+    } else {
+        match tail.find('#') {
+            Some(f) => (&tail[..f], &tail[f..]),
+            None => (tail, ""),
+        }
     };
     let (path, query) = match before_frag.find('?') {
         Some(q) => (&before_frag[..q], Some(&before_frag[q + 1..])),
@@ -572,6 +673,8 @@ pub fn redact_url_secrets(raw: &str) -> String {
     };
 
     match scheme_lower.as_str() {
+        // String-level authority scrubbing avoids `url::Url::parse` failures on `tgram://`
+        // bot tokens containing `:` (which otherwise fail with `InvalidPort`).
         "tgram" | "pbul" => {
             if !authority.is_empty() {
                 out.push_str(SECRET_MASK);
@@ -593,19 +696,23 @@ pub fn redact_url_secrets(raw: &str) -> String {
             out.push_str(&redact_nth_non_empty_path_segment(path, 0));
         }
         "slack" => {
-            let non_empty_count = path.split('/').filter(|s| !s.is_empty()).count();
-            if non_empty_count >= 2 {
-                push_redacted_authority(&mut out, authority);
-                out.push_str(&redact_nth_non_empty_path_segment(path, 1));
-            } else if non_empty_count == 1 {
-                push_redacted_authority(&mut out, authority);
-                out.push_str(&redact_nth_non_empty_path_segment(path, 0));
+            let authority_host = if let Some((user, host)) = authority.rsplit_once('@') {
+                if !user.is_empty() {
+                    out.push_str(SECRET_MASK);
+                }
+                out.push('@');
+                if !host.is_empty() {
+                    out.push_str(SECRET_MASK);
+                }
+                host
             } else {
                 if !authority.is_empty() {
                     out.push_str(SECRET_MASK);
                 }
-                out.push_str(path);
-            }
+                authority
+            };
+            let host_is_bot_token = is_slack_token_segment(authority_host);
+            out.push_str(&redact_slack_apprise_path(path, host_is_bot_token));
         }
         "gotify" | "gotifys" => {
             push_redacted_authority(&mut out, authority);
@@ -613,7 +720,7 @@ pub fn redact_url_secrets(raw: &str) -> String {
         }
         "bark" | "barks" => {
             push_redacted_authority(&mut out, authority);
-            out.push_str(&redact_nth_non_empty_path_segment(path, 0));
+            out.push_str(&redact_all_non_empty_path_segments(path));
         }
         _ => {
             push_redacted_authority(&mut out, authority);
@@ -672,8 +779,10 @@ pub fn redact_urls_in_text(text: &str) -> String {
     while let Some(scheme_pos) = rest.find("://") {
         let prefix = &rest[..scheme_pos];
         let scheme_start = prefix
-            .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
-            .map(|i| i + 1)
+            .char_indices()
+            .rev()
+            .find(|(_, c)| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
+            .map(|(i, c)| i + c.len_utf8())
             .unwrap_or(0);
         out.push_str(&prefix[..scheme_start]);
         let url_and_after = &rest[scheme_start..];
