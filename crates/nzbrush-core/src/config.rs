@@ -1136,7 +1136,8 @@ impl Config {
             std::fs::create_dir_all(d)?;
         }
         if self.logging.log_to_file {
-            std::fs::create_dir_all(self.effective_log_dir())?;
+            // Best-effort: an unwritable custom log_dir must not abort daemon startup.
+            let _ = std::fs::create_dir_all(self.effective_log_dir());
         }
         Ok(())
     }
