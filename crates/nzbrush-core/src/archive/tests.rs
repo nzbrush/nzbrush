@@ -2794,3 +2794,309 @@ fn test_rar4_renamed_first_volume_split_continuation_extract_and_direct_unpack()
     assert!(!du_dn.feed_volume(&dn2).unwrap());
     assert!(du_dn.is_aborted());
 }
+
+#[test]
+fn test_rar5_open_splits_interleaved_dangling_and_missing_middle_volume() {
+    use super::rar_extract::DirectUnpacker;
+
+    fn write_rar5_vint(mut val: u64, out: &mut Vec<u8>) {
+        loop {
+            let mut byte = (val & 0x7F) as u8;
+            val >>= 7;
+            if val != 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if val == 0 {
+                break;
+            }
+        }
+    }
+
+    fn wrap_rar5_block(body: &[u8]) -> Vec<u8> {
+        let mut size_vint = Vec::new();
+        write_rar5_vint(body.len() as u64, &mut size_vint);
+        let mut to_crc = Vec::with_capacity(size_vint.len() + body.len());
+        to_crc.extend_from_slice(&size_vint);
+        to_crc.extend_from_slice(body);
+        let crc = crc32fast::hash(&to_crc);
+        let mut out = Vec::with_capacity(4 + to_crc.len());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&to_crc);
+        out
+    }
+
+    type Rar5TestEntry<'a> = (&'a str, &'a [u8], u64, u32, bool, bool);
+
+    fn build_rar5_volume_with_entries(
+        vol_num: u64,
+        has_next_vol: bool,
+        entries: &[Rar5TestEntry<'_>],
+    ) -> Vec<u8> {
+        const RAR5_SIG: &[u8] = b"Rar!\x1a\x07\x01\x00";
+        const RAR5_HEAD_MAIN: u64 = 1;
+        const RAR5_HEAD_FILE: u64 = 2;
+        const RAR5_HEAD_ENDARC: u64 = 5;
+        const RAR5_HFL_DATA: u64 = 0x0002;
+        const RAR5_HFL_SPLITBEFORE: u64 = 0x0008;
+        const RAR5_HFL_SPLITAFTER: u64 = 0x0010;
+        const RAR5_MHFL_VOLUME: u64 = 0x0001;
+        const RAR5_MHFL_VOLNUMBER: u64 = 0x0002;
+        const RAR5_FHFL_CRC32: u64 = 0x0004;
+
+        let mut buf = Vec::new();
+        buf.extend_from_slice(RAR5_SIG);
+
+        let mut main_body = Vec::new();
+        write_rar5_vint(RAR5_HEAD_MAIN, &mut main_body);
+        write_rar5_vint(0, &mut main_body);
+        let mut arch_flags = RAR5_MHFL_VOLUME;
+        if vol_num > 0 {
+            arch_flags |= RAR5_MHFL_VOLNUMBER;
+        }
+        write_rar5_vint(arch_flags, &mut main_body);
+        if vol_num > 0 {
+            write_rar5_vint(vol_num, &mut main_body);
+        }
+        buf.extend_from_slice(&wrap_rar5_block(&main_body));
+
+        for &(name, slice, unpacked_size, crc32, split_before, split_after) in entries {
+            let mut hflags = RAR5_HFL_DATA;
+            if split_before {
+                hflags |= RAR5_HFL_SPLITBEFORE;
+            }
+            if split_after {
+                hflags |= RAR5_HFL_SPLITAFTER;
+            }
+            let mut fbody = Vec::new();
+            write_rar5_vint(RAR5_HEAD_FILE, &mut fbody);
+            write_rar5_vint(hflags, &mut fbody);
+            write_rar5_vint(slice.len() as u64, &mut fbody);
+            let file_flags = if split_after { 0 } else { RAR5_FHFL_CRC32 };
+            write_rar5_vint(file_flags, &mut fbody);
+            write_rar5_vint(unpacked_size, &mut fbody);
+            write_rar5_vint(0o644, &mut fbody);
+            if !split_after {
+                fbody.extend_from_slice(&crc32.to_le_bytes());
+            }
+            let comp_info = 1u64 << 10; // stored (method 0), dict 256 KiB
+            write_rar5_vint(comp_info, &mut fbody);
+            write_rar5_vint(1, &mut fbody); // Unix
+            let nb = name.as_bytes();
+            write_rar5_vint(nb.len() as u64, &mut fbody);
+            fbody.extend_from_slice(nb);
+            buf.extend_from_slice(&wrap_rar5_block(&fbody));
+            buf.extend_from_slice(slice);
+        }
+
+        let mut ebody = Vec::new();
+        write_rar5_vint(RAR5_HEAD_ENDARC, &mut ebody);
+        write_rar5_vint(0, &mut ebody);
+        write_rar5_vint(if has_next_vol { 1 } else { 0 }, &mut ebody);
+        buf.extend_from_slice(&wrap_rar5_block(&ebody));
+        buf
+    }
+
+    let dir = tempdir().unwrap();
+
+    // (a) Interleaved multi-file multi-volume RAR5 archive (`create_rar5_volumes` with 2 files
+    //     across 2 volumes: vol 0 opens both files with `split_after=true`, vol 1 closes both
+    //     with `split_before=true`) MUST succeed in BOTH `extract_archive_set` and `DirectUnpacker`.
+    let alpha: Vec<u8> = (0..9_000usize)
+        .map(|i| ((i.wrapping_mul(31) ^ (i >> 2) ^ 0xA5) & 0xFF) as u8)
+        .collect();
+    let beta: Vec<u8> = (0..7_500usize)
+        .map(|i| ((i.wrapping_mul(17) ^ (i >> 1) ^ 0x3C) & 0xFF) as u8)
+        .collect();
+    for (label, compress) in [("stored", false), ("compressed", true)] {
+        let vol_dir = dir.path().join(format!("interleaved_{label}"));
+        let vols = create_rar5_volumes(
+            &[("alpha.bin", &alpha), ("beta.bin", &beta)],
+            &vol_dir,
+            &[
+                format!("interleaved_{label}.part1.rar"),
+                format!("interleaved_{label}.part2.rar"),
+            ],
+            compress,
+            None,
+        )
+        .unwrap();
+
+        let out_pp = dir.path().join(format!("out_interleaved_pp_{label}"));
+        match extract_archive_set(&vols[0], &vols, &out_pp, false, &[]).unwrap() {
+            ExtractOutcome::Success(rep) => {
+                assert_eq!(rep.extracted_files.len(), 2);
+                assert_eq!(std::fs::read(out_pp.join("alpha.bin")).unwrap(), alpha);
+                assert_eq!(std::fs::read(out_pp.join("beta.bin")).unwrap(), beta);
+            }
+            other => {
+                panic!("interleaved RAR5 ({label}) extract_archive_set must succeed, got {other:?}")
+            }
+        }
+
+        let out_du = dir.path().join(format!("out_interleaved_du_{label}"));
+        let mut du = DirectUnpacker::new(out_du.clone(), false);
+        for vp in &vols {
+            assert!(
+                du.feed_volume(vp).unwrap(),
+                "interleaved RAR5 ({label}) DirectUnpacker aborted on {:?}: {:?}",
+                vp,
+                du.abort_reason()
+            );
+        }
+        let du_rep = du
+            .finish()
+            .expect("interleaved RAR5 DirectUnpacker must finish cleanly");
+        assert_eq!(du_rep.extracted_files.len(), 2);
+        assert_eq!(std::fs::read(out_du.join("alpha.bin")).unwrap(), alpha);
+        assert_eq!(std::fs::read(out_du.join("beta.bin")).unwrap(), beta);
+    }
+
+    // (b) Dangling RAR5 split continuation across volumes (`part1.rar` has `split_after=true`,
+    //     `part2.rar` starts a different file with `split_before=false`) MUST be rejected in BOTH
+    //     `extract_archive_set` and `DirectUnpacker`, and retain the intact sibling under
+    //     `keep_broken = true`.
+    let sibling = b"intact-rar5-sibling-file-in-vol2";
+    let sibling_crc = crc32fast::hash(sibling);
+    let dangling_dir = dir.path().join("rar5_dangling");
+    std::fs::create_dir_all(&dangling_dir).unwrap();
+    let d_part1 = dangling_dir.join("dangling.part1.rar");
+    let d_part2 = dangling_dir.join("dangling.part2.rar");
+    std::fs::write(
+        &d_part1,
+        build_rar5_volume_with_entries(
+            0,
+            true,
+            &[(
+                "truncated.bin",
+                &alpha[..4_000],
+                alpha.len() as u64,
+                crc32fast::hash(&alpha),
+                false,
+                true,
+            )],
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        &d_part2,
+        build_rar5_volume_with_entries(
+            1,
+            false,
+            &[(
+                "sibling.txt",
+                sibling,
+                sibling.len() as u64,
+                sibling_crc,
+                false,
+                false,
+            )],
+        ),
+    )
+    .unwrap();
+    let d_vols = vec![d_part1.clone(), d_part2.clone()];
+
+    match extract_archive_set(
+        &d_part1,
+        &d_vols,
+        &dir.path().join("out_rar5_dangling"),
+        false,
+        &[],
+    )
+    .unwrap()
+    {
+        ExtractOutcome::Corrupt(msg) => {
+            assert!(
+                msg.contains("missing continuation"),
+                "unexpected dangling RAR5 msg: {msg}"
+            );
+        }
+        other => panic!("expected Corrupt for dangling RAR5 split, got {other:?}"),
+    }
+
+    let out_d_kb = dir.path().join("out_rar5_dangling_kb");
+    match extract_archive_set_with_options(
+        &d_part1,
+        &d_vols,
+        &out_d_kb,
+        ExtractOptions {
+            flat: false,
+            keep_broken: true,
+        },
+        &[],
+        None,
+    )
+    .unwrap()
+    {
+        ExtractOutcome::PartialCorrupt { report, reason } => {
+            assert!(
+                reason.contains("missing continuation"),
+                "unexpected keep_broken reason: {reason}"
+            );
+            assert_eq!(
+                std::fs::read(out_d_kb.join("sibling.txt")).unwrap(),
+                sibling
+            );
+            assert!(
+                report
+                    .corrupt_files
+                    .iter()
+                    .any(|p| p.file_name().unwrap().to_string_lossy() == "truncated.bin"),
+                "truncated split member must be flagged corrupt: {:?}",
+                report.corrupt_files
+            );
+        }
+        other => panic!("expected PartialCorrupt for dangling RAR5 keep_broken, got {other:?}"),
+    }
+
+    let mut du_d = DirectUnpacker::new(dir.path().join("out_rar5_dangling_du"), false);
+    assert!(du_d.feed_volume(&d_part1).unwrap());
+    assert!(!du_d.feed_volume(&d_part2).unwrap());
+    assert!(du_d.is_aborted());
+    assert!(du_d.finish().is_none());
+
+    // (c) Missing middle volume in a 3-volume RAR5 set (`[part1, part3]`) MUST be rejected
+    //     cleanly in `extract_archive_set` (and `DirectUnpacker`) without publishing partial output.
+    let mid_dir = dir.path().join("rar5_missing_mid");
+    let three_vols = create_rar5_volumes(
+        &[("movie.mkv", &alpha), ("subtitles.srt", &beta)],
+        &mid_dir,
+        &[
+            "release.part1.rar".into(),
+            "release.part2.rar".into(),
+            "release.part3.rar".into(),
+        ],
+        false,
+        None,
+    )
+    .unwrap();
+    let missing_mid_vols = vec![three_vols[0].clone(), three_vols[2].clone()];
+    let out_mid = dir.path().join("out_rar5_missing_mid");
+    match extract_archive_set(
+        &missing_mid_vols[0],
+        &missing_mid_vols,
+        &out_mid,
+        false,
+        &[],
+    )
+    .unwrap()
+    {
+        ExtractOutcome::Corrupt(msg) => {
+            assert!(
+                msg.contains("missing volume") || msg.contains("Incomplete"),
+                "expected clear missing-volume message, got: {msg}"
+            );
+        }
+        other => panic!("expected Corrupt for missing middle RAR5 volume, got {other:?}"),
+    }
+    assert!(
+        !out_mid.join("movie.mkv").exists() && !out_mid.join("subtitles.srt").exists(),
+        "missing middle volume must not leave partial extracted files"
+    );
+
+    let mut du_mid = DirectUnpacker::new(dir.path().join("out_rar5_missing_mid_du"), false);
+    assert!(du_mid.feed_volume(&missing_mid_vols[0]).unwrap());
+    assert!(!du_mid.feed_volume(&missing_mid_vols[1]).unwrap());
+    assert!(du_mid.is_aborted());
+    assert!(du_mid.finish().is_none());
+}

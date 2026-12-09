@@ -692,6 +692,38 @@ pub(super) fn extract_rar_volumes(
     for (vol_index, info) in parsed_vols.iter().enumerate() {
         check_cancelled(cancel)?;
         let vol_path_for_log = volumes.get(vol_index).unwrap_or(&volumes[0]);
+        if vol_index > 0 {
+            if let (Some(prev_vol_num), Some(next_vol_num)) =
+                (parsed_vols[vol_index - 1].volume_number, info.volume_number)
+            {
+                let expected_vol_num = prev_vol_num.saturating_add(1);
+                if info.is_rar5 && info.is_multivolume && next_vol_num > expected_vol_num {
+                    let msg = format!(
+                        "Incomplete multi-volume RAR5 set: missing volume(s) between {} and {} (expected {})",
+                        prev_vol_num, next_vol_num, expected_vol_num
+                    );
+                    tracing::warn!(
+                        component = "unpack",
+                        volume = %path_basename(vol_path_for_log),
+                        vol_index,
+                        prev_vol_num,
+                        next_vol_num,
+                        expected_vol_num,
+                        member_name = "<volume>",
+                        method = 0u8,
+                        written_bytes = 0u64,
+                        expected_bytes = 0u64,
+                        reason = %msg,
+                        "RAR5 volume sequence gap detected (missing middle volume)"
+                    );
+                    if options.keep_broken {
+                        initial_error.get_or_insert(msg);
+                    } else {
+                        return Ok(ExtractOutcome::Corrupt(msg));
+                    }
+                }
+            }
+        }
         for ch in &info.chunks {
             check_cancelled(cancel)?;
             let entry_key = if ch.split_before {
@@ -1194,6 +1226,7 @@ pub struct DirectUnpacker {
     progress: Arc<AtomicUsize>,
     active_files: std::collections::HashMap<String, DirectUnpackActiveFile>,
     open_splits: Vec<(String, usize)>,
+    last_rar5_vol_number: Option<u64>,
     finished_files: Vec<PathBuf>,
     collision_renames: usize,
     expecting_more_volumes: bool,
@@ -1227,6 +1260,7 @@ impl DirectUnpacker {
             progress: Arc::new(AtomicUsize::new(0)),
             active_files: std::collections::HashMap::new(),
             open_splits: Vec::new(),
+            last_rar5_vol_number: None,
             finished_files: Vec::new(),
             collision_renames: 0,
             expecting_more_volumes: false,
@@ -1527,6 +1561,43 @@ impl DirectUnpacker {
                 ArchiveFormat::Rar4
             };
             self.started = true;
+        }
+
+        if let (Some(prev_vol_num), Some(next_vol_num)) =
+            (self.last_rar5_vol_number, info.volume_number)
+        {
+            let expected_vol_num = prev_vol_num.saturating_add(1);
+            if info.is_rar5 && info.is_multivolume && next_vol_num > expected_vol_num {
+                let msg = format!(
+                    "Incomplete multi-volume RAR5 stream: missing volume(s) between {} and {} (expected {})",
+                    prev_vol_num, next_vol_num, expected_vol_num
+                );
+                tracing::warn!(
+                    component = "unpack",
+                    volume = %vol_name,
+                    vol_index,
+                    prev_vol_num,
+                    next_vol_num,
+                    expected_vol_num,
+                    member_name = "<volume>",
+                    method = 0u8,
+                    written_bytes = 0u64,
+                    expected_bytes = 0u64,
+                    reason = %msg,
+                    "DirectUnpack RAR5 volume sequence gap detected (missing middle volume)"
+                );
+                let (active_member, written_bytes, expected_bytes) = self.active_member_snapshot();
+                self.abort_with_context(
+                    vol_index,
+                    &vol_name,
+                    active_member.as_deref(),
+                    written_bytes,
+                    expected_bytes,
+                    &msg,
+                    None,
+                );
+                return Ok(false);
+            }
         }
 
         tracing::debug!(
@@ -2203,6 +2274,9 @@ impl DirectUnpacker {
             return Ok(false);
         }
 
+        if info.is_rar5 && info.is_multivolume {
+            self.last_rar5_vol_number = info.volume_number;
+        }
         self.expecting_more_volumes = !self.open_splits.is_empty();
         self.consumed_volumes.push(volume_path.to_path_buf());
         self.progress
