@@ -1981,6 +1981,30 @@ fn par2_detection_rejects_ext4_gpt_btrfs_disk_images() {
         "zero-prefixed Btrfs image containing valid PAR2 packets must be rejected"
     );
 
+    // (4) HFS+/HFSX volume header at 0x400 -> rejected in O(1), while bogus block size is ignored.
+    for (tag, sig, ver) in [("hfsplus_noext", b"H+", 4u16), ("hfsx_noext", b"HX", 5u16)] {
+        let p_hfs = build_zero_prefixed_with_par2(tag, &|buf| {
+            buf[0x400..0x402].copy_from_slice(sig);
+            buf[0x402..0x404].copy_from_slice(&ver.to_be_bytes());
+            buf[0x428..0x42C].copy_from_slice(&4096u32.to_be_bytes());
+            buf[0x42C..0x430].copy_from_slice(&1024u32.to_be_bytes());
+        });
+        assert!(
+            !is_par2_file_path(&p_hfs),
+            "{tag}: zero-prefixed HFS+/HFSX image containing valid PAR2 packets must be rejected"
+        );
+    }
+    let p_hfs_bogus = build_zero_prefixed_with_par2("par2_stray_hfs_magic", &|buf| {
+        buf[0x400..0x402].copy_from_slice(b"H+");
+        buf[0x402..0x404].copy_from_slice(&4u16.to_be_bytes());
+        buf[0x428..0x42C].copy_from_slice(&300u32.to_be_bytes()); // non-power-of-two < 512
+        buf[0x42C..0x430].copy_from_slice(&1024u32.to_be_bytes());
+    });
+    assert!(
+        is_par2_file_path(&p_hfs_bogus),
+        "stray H+ magic with invalid block size must still allow real zero-prefixed PAR2"
+    );
+
     // Ensure seek-back works properly even when file is shorter than 0x10048.
     let p_short_real = dir.path().join("short_real_zero_par2");
     {

@@ -841,10 +841,22 @@ fn has_disk_image_or_fs_signature(f: &mut std::fs::File, file_len: u64) -> bool 
         }
     }
 
-    // 2) ext2/3/4 superblock at byte offset 0x400 (validating 6 fields to prevent 16-bit collisions).
+    // 2) ext2/3/4 superblock (magic 0xEF53 at +0x38) or HFS+/HFSX volume header (`H+`/`HX`
+    //    with version 4/5 and valid power-of-two block size at +0x28) at byte offset 0x400.
     if file_len >= 0x460 {
         let mut sb = [0u8; 0x60];
         if f.seek(SeekFrom::Start(0x400)).is_ok() && f.read_exact(&mut sb).is_ok() {
+            let hfs_ver = u16::from_be_bytes([sb[0x02], sb[0x03]]);
+            let hfs_block_size = u32::from_be_bytes([sb[0x28], sb[0x29], sb[0x2A], sb[0x2B]]);
+            let hfs_total_blocks = u32::from_be_bytes([sb[0x2C], sb[0x2D], sb[0x2E], sb[0x2F]]);
+            if (&sb[0..2] == b"H+" || &sb[0..2] == b"HX")
+                && matches!(hfs_ver, 4 | 5)
+                && hfs_block_size >= 512
+                && hfs_block_size.is_power_of_two()
+                && hfs_total_blocks > 0
+            {
+                return true;
+            }
             let s_magic = u16::from_le_bytes([sb[0x38], sb[0x39]]);
             let s_inodes_count = u32::from_le_bytes([sb[0x00], sb[0x01], sb[0x02], sb[0x03]]);
             let s_blocks_count_lo = u32::from_le_bytes([sb[0x04], sb[0x05], sb[0x06], sb[0x07]]);
