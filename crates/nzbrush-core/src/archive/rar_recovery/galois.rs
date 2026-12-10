@@ -37,6 +37,10 @@ pub(super) const RAR5_RR_MIN_SECTOR_SIZE: u32 = 512;
 pub(super) const RAR5_RR_MAX_SECTOR_SIZE: u32 = 1024 * 1024;
 pub(super) const RAR5_RR_HEADER_LEN: usize = 28;
 
+pub(super) const RAR5_RB_MAGIC: &[u8; 4] = b"{RB}";
+pub(super) const RAR5_RB_FIXED_HEADER_LEN: usize = 64;
+pub(super) const RAR5_RB_MAX_SLICE_LEN: usize = 1024 * 1024;
+
 pub(super) const RAR4_REV_FOOTER_LEN: usize = 7;
 
 pub(super) const RAR5_REV_SIGN: &[u8; 8] = b"Rar!\x1aRev";
@@ -543,6 +547,55 @@ pub(super) fn invert_matrix_gf65536(
         }
     }
     Ok(inv)
+}
+
+// ============================================================================
+// ECMA-182 Reflected CRC-64 (RAR5 {RB} Recovery Blocks & Data Sector Hashes)
+// ============================================================================
+
+const CRC64_ECMA_POLY_REFLECTED: u64 = 0xC96C_5795_D787_0F42;
+
+const CRC64_ECMA_TABLE: [u64; 256] = {
+    let mut table = [0u64; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u64;
+        let mut bit = 0;
+        while bit < 8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ CRC64_ECMA_POLY_REFLECTED;
+            } else {
+                crc >>= 1;
+            }
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
+/// Streams bytes into an ECMA-182 reflected CRC-64 state without pre/post inversion.
+#[inline]
+pub(super) fn crc64_ecma_update(mut crc: u64, data: &[u8]) -> u64 {
+    for &b in data {
+        crc = CRC64_ECMA_TABLE[((crc ^ b as u64) & 0xFF) as usize] ^ (crc >> 8);
+    }
+    crc
+}
+
+/// Standard ECMA-182 reflected CRC-64 (`init = !0`, `xorout = !0`), used to verify RAR5 `{RB}`
+/// recovery block payloads (`raw[12..rec_block_size]`).
+#[inline]
+pub(super) fn crc64_ecma_std(data: &[u8]) -> u64 {
+    !crc64_ecma_update(!0u64, data)
+}
+
+/// Uninverted ECMA-182 reflected CRC-64 (`init = 0`, `xorout = 0`), used by RAR5 `{RB}`
+/// recovery records to verify unpadded data sector slices.
+#[inline]
+pub(super) fn crc64_ecma_uninit(data: &[u8]) -> u64 {
+    crc64_ecma_update(0u64, data)
 }
 
 // ============================================================================
