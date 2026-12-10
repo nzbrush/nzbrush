@@ -45,6 +45,171 @@ pub(super) fn is_par2_file_on_disk(declared_is_par2: bool, path: &Path) -> bool 
     declared_is_par2 || crate::postproc::is_par2_file_path(path)
 }
 
+const PAR2_MAGIC: &[u8; 8] = b"PAR2\0PKT";
+const PAR2_TYPE_RECV_SLIC: &[u8; 16] = b"PAR 2.0\0RecvSlic";
+
+/// Fast check whether `path` contains at least one PAR2 recovery slice (`RecvSlic`) packet.
+///
+/// Walks 64-byte packet headers using `seek` (skipping multi-MB slice bodies), returning `true`
+/// on the first in-bounds `RecvSlic` header (`pkt_len >= 68`). Falls back to `load_par2_files`
+/// only when a partial/damaged PAR2 file needs interior magic rescanning.
+pub(super) fn file_has_par2_recovery_slices(path: &Path) -> bool {
+    let has_par2_ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("par2"));
+    file_has_par2_recovery_slices_with_scan(path, has_par2_ext)
+}
+
+fn file_has_par2_recovery_slices_with_scan(path: &Path, allow_interior_scan: bool) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Ok(meta) = f.metadata() else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    let file_len = meta.len();
+    if file_len < 68 {
+        return false;
+    }
+
+    let mut pos = 0u64;
+    let mut hdr = [0u8; 64];
+    let mut saw_par2_magic = false;
+    let mut needs_fallback = false;
+
+    while file_len.saturating_sub(pos) >= 64 {
+        if f.seek(SeekFrom::Start(pos)).is_err() || f.read_exact(&mut hdr).is_err() {
+            needs_fallback = saw_par2_magic || allow_interior_scan;
+            break;
+        }
+        if &hdr[0..8] != PAR2_MAGIC {
+            // An obfuscated/extensionless PAR2 recovery volume whose first segment was missing
+            // (430) starts with zero-filled bytes at offset 0 while later segments still hold
+            // intact `PAR2\0PKT` + `RecvSlic` packets; allow interior scanning in that case too.
+            needs_fallback =
+                saw_par2_magic || allow_interior_scan || (pos == 0 && hdr[0..8] == [0u8; 8]);
+            break;
+        }
+        saw_par2_magic = true;
+        let pkt_len = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+        let Some(next_pos) = pos.checked_add(pkt_len) else {
+            needs_fallback = true;
+            break;
+        };
+        if pkt_len < 64 || next_pos > file_len {
+            needs_fallback = true;
+            break;
+        }
+        if &hdr[48..64] == PAR2_TYPE_RECV_SLIC && pkt_len >= 68 {
+            return true;
+        }
+        pos = next_pos;
+    }
+
+    if needs_fallback {
+        return nzbrush_core::par2::load_par2_files(std::slice::from_ref(&path.to_path_buf()))
+            .map(|sets| sets.values().any(|s| !s.recovery_slices.is_empty()))
+            .unwrap_or(false);
+    }
+    false
+}
+
+/// Returns `true` if `f` (when non-deleted) could turn out to be a PAR2 or RAR recovery volume
+/// once downloaded and inspected on disk.
+///
+/// Covers explicit recovery volumes (`.volNN+MM.par2`, `.rev`), obfuscated `.par2` recovery
+/// volumes lacking a `.vol` suffix (`<random>.par2`), extensionless obfuscated files, and files
+/// with unknown extensions — while excluding clearly recognized non-PAR2 archive/media/metadata
+/// extensions so ordinary non-repairable jobs still fail fast on missing articles.
+pub(super) fn may_hide_obfuscated_recovery(f: &JobFileRecord) -> bool {
+    if f.deleted {
+        return false;
+    }
+    let path = Path::new(&f.filename);
+    if f.is_par2_recovery || nzbrush_core::rar_recovery::is_rar_rev_file(path) || f.is_par2 {
+        return true;
+    }
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&f.filename);
+    if nzbrush_core::archive::parse_rar_volume_name(fname).is_some()
+        || nzbrush_core::archive::parse_7z_volume_name(fname).is_some()
+    {
+        return false;
+    }
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return true;
+    };
+    if ext.is_empty() {
+        return true;
+    }
+    let ext_lower = ext.to_ascii_lowercase();
+    !matches!(
+        ext_lower.as_str(),
+        "7z" | "zip"
+            | "tar"
+            | "gz"
+            | "tgz"
+            | "bz2"
+            | "tbz2"
+            | "xz"
+            | "mkv"
+            | "mp4"
+            | "avi"
+            | "mov"
+            | "wmv"
+            | "m4v"
+            | "ts"
+            | "m2ts"
+            | "vob"
+            | "ifo"
+            | "bup"
+            | "iso"
+            | "img"
+            | "mp3"
+            | "flac"
+            | "aac"
+            | "ogg"
+            | "wav"
+            | "m4a"
+            | "nfo"
+            | "sfv"
+            | "srr"
+            | "srs"
+            | "nzb"
+            | "txt"
+            | "srt"
+            | "sub"
+            | "idx"
+            | "ass"
+            | "sup"
+            | "jpg"
+            | "jpeg"
+            | "png"
+            | "gif"
+            | "webp"
+            | "pdf"
+            | "epub"
+            | "exe"
+            | "dll"
+            | "msi"
+            | "dmg"
+            | "pkg"
+            | "deb"
+            | "rpm"
+            | "bin"
+            | "dat"
+            | "part"
+    )
+}
+
 const MAX_LOGGED_MISMATCHES: usize = 10;
 
 fn fmt_hex16(bytes: &[u8; 16]) -> String {
@@ -2659,7 +2824,8 @@ pub(super) async fn finalize_or_defer_active_file(
     next_du_order: &mut usize,
     missing_data_segments: &mut usize,
     metrics: &Arc<nzbrush_core::storage::StorageMetrics>,
-    has_par2_recovery: bool,
+    has_confirmed_recovery: &mut bool,
+    uninspected_recovery_candidates: &mut HashSet<usize>,
     has_more_files: bool,
 ) -> Result<Option<DownloadPhaseOutcome>> {
     flush_segment_db_batches(
@@ -2682,20 +2848,33 @@ pub(super) async fn finalize_or_defer_active_file(
         af.detected_par2_payload || is_par2_file_on_disk(af.file.is_par2, &af.fpath);
 
     // Parse PAR2 metadata packets AT MOST ONCE off the async worker thread (skipping multi-MB
-    // `RecvSlic` bodies via `seek`), reusing `loaded_par2_sets` for both conflict resolution and registration.
-    let loaded_par2_sets = if is_par2_on_disk && af.fpath.is_file() {
+    // `RecvSlic` bodies via `seek`), reusing `loaded_par2_sets` for both conflict resolution and
+    // registration, and simultaneously detecting whether this file contains PAR2 recovery slices
+    // (critical for obfuscated `<random>.par2` or extensionless PAR2 recovery volumes).
+    let (loaded_par2_sets, file_has_recovery_slices) = if is_par2_on_disk && af.fpath.is_file() {
         let p = af.fpath.clone();
+        let declared_is_par2 = af.file.is_par2;
         let span = tracing::error_span!("checkpoint", nzo_id = %job.nzo_id);
         tokio::task::spawn_blocking(move || {
             let _enter = span.enter();
-            load_par2_metadata_files(std::slice::from_ref(&p)).ok()
+            let sets = load_par2_metadata_files(std::slice::from_ref(&p)).ok();
+            let has_recovery = sets
+                .as_ref()
+                .is_some_and(|s| s.values().any(|set| !set.recovery_slices.is_empty()))
+                || file_has_par2_recovery_slices_with_scan(&p, declared_is_par2);
+            (sets, has_recovery)
         })
         .await
-        .ok()
-        .flatten()
+        .unwrap_or((None, false))
     } else {
-        None
+        (None, false)
     };
+    if file_has_recovery_slices {
+        *has_confirmed_recovery = true;
+    }
+    uninspected_recovery_candidates.remove(&af.file.file_index);
+    let effective_has_recovery =
+        *has_confirmed_recovery || !uninspected_recovery_candidates.is_empty();
 
     if is_par2_on_disk
         && af.assembler.has_tentative_size_conflict()
@@ -2786,7 +2965,7 @@ pub(super) async fn finalize_or_defer_active_file(
                     next_du_order,
                     missing_data_segments,
                     metrics,
-                    has_par2_recovery,
+                    effective_has_recovery,
                 )
                 .await;
             }
@@ -2903,7 +3082,7 @@ pub(super) async fn finalize_or_defer_active_file(
             let file_missing_hash16k_prefix =
                 af.assembler.contiguous_verified_prefix() < 16384 && af.verified_segment_count > 0;
             let can_attempt_par2_rolling_rescue = file_missing_hash16k_prefix
-                && has_par2_recovery
+                && effective_has_recovery
                 && streaming_par2.has_registered_specs();
             if !is_par2_on_disk
                 && auth_size.is_none()
@@ -2916,7 +3095,7 @@ pub(super) async fn finalize_or_defer_active_file(
             }
             if is_par2_on_disk
                 || af.file.is_par2_recovery
-                || has_par2_recovery
+                || effective_has_recovery
                 || (had_overlap_conflict && full_auth_verify)
             {
                 Ok(None)

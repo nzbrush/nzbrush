@@ -1,12 +1,12 @@
 use super::checkpoint::{
     apply_par2_spec_to_active_file, backfill_par2_for_assembler_async, cached_resume_matches_disk,
     compute_streaming_par2_slice_work, compute_streaming_par2_work, disk_signature_matches,
-    drain_direct_unpack_ordered, finalize_or_defer_active_file, finalize_unmatched_deferred_files,
-    flush_segment_db_batches, probe_disk_prefix, reconcile_legacy_par2_renamed_files,
-    register_existing_par2_in_dir_async, resolve_par2_spec_for_assembler,
-    resolve_par2_spec_from_probe, resolve_par2_spec_with_gen_cache, validate_frame_against_spec,
-    ActiveFileState, DeferredTentativeFile, DiskPrefixProbe, DownloadPhaseOutcome,
-    StreamingPar2Work,
+    drain_direct_unpack_ordered, file_has_par2_recovery_slices, finalize_or_defer_active_file,
+    finalize_unmatched_deferred_files, flush_segment_db_batches, may_hide_obfuscated_recovery,
+    probe_disk_prefix, reconcile_legacy_par2_renamed_files, register_existing_par2_in_dir_async,
+    resolve_par2_spec_for_assembler, resolve_par2_spec_from_probe,
+    resolve_par2_spec_with_gen_cache, validate_frame_against_spec, ActiveFileState,
+    DeferredTentativeFile, DiskPrefixProbe, DownloadPhaseOutcome, StreamingPar2Work,
 };
 use super::ingest::{extract_braced_password_after_cat_prefix, sanitize_log_filename};
 use super::*;
@@ -348,6 +348,7 @@ impl NzbEngine {
         let mut file_missing_segs: BTreeMap<usize, (String, u64, u64)> = BTreeMap::new();
         let mut per_server: BTreeMap<String, ServerDownloadStats> = BTreeMap::new();
         let mut pending_files: VecDeque<(usize, JobFileRecord)> = VecDeque::new();
+        let mut completed_recovery_candidates: Vec<PathBuf> = Vec::new();
         for (order_idx, mut file) in ordered_files.into_iter().enumerate() {
             let fpath = job.work_dir.join(&file.filename);
             if file.completed && fpath.is_file() {
@@ -368,6 +369,9 @@ impl NzbEngine {
                     .map(|m| expected_sz.map(|sz| m.len() == sz).unwrap_or(m.len() > 0))
                     .unwrap_or(false);
                 if on_disk_ok {
+                    if may_hide_obfuscated_recovery(&file) {
+                        completed_recovery_candidates.push(fpath.clone());
+                    }
                     if let Some(ref spec) = auth_spec {
                         if file.actual_total_size != Some(spec.length) {
                             file.actual_total_size = Some(spec.length);
@@ -587,11 +591,29 @@ impl NzbEngine {
 
         let mut missing_data_segments = 0usize;
         let mut total_bytes_tried: u64 = 0;
-        let has_par2_recovery = all_files.iter().any(|f| {
+        let mut has_confirmed_recovery = all_files.iter().any(|f| {
             !f.deleted
                 && (f.is_par2_recovery
                     || nzbrush_core::rar_recovery::is_rar_rev_file(Path::new(&f.filename)))
         });
+        if !has_confirmed_recovery && !completed_recovery_candidates.is_empty() {
+            let span = tracing::error_span!("download", nzo_id = %job.nzo_id);
+            has_confirmed_recovery = tokio::task::spawn_blocking(move || {
+                let _enter = span.enter();
+                completed_recovery_candidates.into_iter().any(|p| {
+                    p.is_file()
+                        && (nzbrush_core::rar_recovery::is_rar_rev_file(&p)
+                            || file_has_par2_recovery_slices(&p))
+                })
+            })
+            .await
+            .unwrap_or(false);
+        }
+        let mut uninspected_recovery_candidates: HashSet<usize> = pending_files
+            .iter()
+            .filter(|(_, f)| may_hide_obfuscated_recovery(f))
+            .map(|(_, f)| f.file_index)
+            .collect();
         let max_conns_concurrency: usize = cfg
             .servers
             .iter()
@@ -1030,7 +1052,8 @@ impl NzbEngine {
                             &mut next_du_order,
                             &mut missing_data_segments,
                             &self.limiter.metrics,
-                            has_par2_recovery,
+                            &mut has_confirmed_recovery,
+                            &mut uninspected_recovery_candidates,
                             has_more_files,
                         )
                         .await?;
@@ -1608,7 +1631,8 @@ impl NzbEngine {
                                             &mut next_du_order,
                                             &mut missing_data_segments,
                                             &self.limiter.metrics,
-                                            has_par2_recovery,
+                                            &mut has_confirmed_recovery,
+                                            &mut uninspected_recovery_candidates,
                                             has_more_files,
                                         )
                                         .await?;
@@ -2064,7 +2088,8 @@ impl NzbEngine {
                                 &mut next_du_order,
                                 &mut missing_data_segments,
                                 &self.limiter.metrics,
-                                has_par2_recovery,
+                                &mut has_confirmed_recovery,
+                                &mut uninspected_recovery_candidates,
                                 has_more_files,
                             )
                             .await?;
@@ -2610,7 +2635,8 @@ impl NzbEngine {
                     &mut next_du_order,
                     &mut missing_data_segments,
                     &self.limiter.metrics,
-                    has_par2_recovery,
+                    &mut has_confirmed_recovery,
+                    &mut uninspected_recovery_candidates,
                     has_more_files,
                 )
                 .await?;
@@ -2676,6 +2702,33 @@ impl NzbEngine {
             }
         }
 
+        // Final safety net: before failing due to missing segments or unmatched deferred files,
+        // scan `work_dir` off-thread for any regular file containing PAR2 recovery slices
+        // (covers files completed through any path or with unexpected obfuscated names).
+        if !has_confirmed_recovery && (missing_data_segments > 0 || !deferred_tentative.is_empty())
+        {
+            let work_dir_scan = job.work_dir.clone();
+            let span = tracing::error_span!("download", nzo_id = %job.nzo_id);
+            has_confirmed_recovery = tokio::task::spawn_blocking(move || {
+                let _enter = span.enter();
+                let Ok(entries) = std::fs::read_dir(&work_dir_scan) else {
+                    return false;
+                };
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_file()
+                        && (nzbrush_core::rar_recovery::is_rar_rev_file(&p)
+                            || file_has_par2_recovery_slices(&p))
+                    {
+                        return true;
+                    }
+                }
+                false
+            })
+            .await
+            .unwrap_or(false);
+        }
+
         // Any file still in `deferred_tentative` after every `.par2` file in the job has been
         // downloaded has contradictory yEnc size/overlap assembly and NO matching PAR2 descriptor.
         let deferred_first_name = deferred_tentative
@@ -2691,7 +2744,7 @@ impl NzbEngine {
             &mut completed_for_du,
             &mut next_du_order,
             &mut missing_data_segments,
-            has_par2_recovery,
+            has_confirmed_recovery,
         ) {
             let missing_delta =
                 missing_data_segments.saturating_sub(missing_before_deferred) as u64;
@@ -2739,7 +2792,7 @@ impl NzbEngine {
 
         self.clear_clean_resume_cache_for_job(&job.nzo_id);
 
-        if missing_data_segments > 0 && !has_par2_recovery {
+        if missing_data_segments > 0 && !has_confirmed_recovery {
             let fail_reason = "Download failed - Not on your server(s)".to_string();
             let du_was_started = direct_unpacker.as_ref().is_some_and(|du| du.is_started());
             let du_was_aborted = direct_unpacker.as_ref().is_some_and(|du| du.is_aborted());
