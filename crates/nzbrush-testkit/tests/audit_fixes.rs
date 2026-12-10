@@ -5,7 +5,8 @@ use nzbrush_api::spawn_http_server;
 use nzbrush_core::archive::{extract_archive_set, ExtractOutcome, PasswordCandidate};
 use nzbrush_core::config::{Config, PostProcessLevel, ProxyConfig, ServerConfig};
 use nzbrush_core::migrate::import_legacy_queue_json_detailed;
-use nzbrush_core::nzb::{NzbDocument, NzbMeta};
+use nzbrush_core::nzb::{parse_nzb, NzbDocument, NzbMeta};
+use nzbrush_core::par2::create_par2_set;
 use nzbrush_core::rar::{
     aes_cbc_encrypt, create_rar4_volumes_real, rar4_derive_aes128_key_iv,
     rar4_derive_aes128_key_iv_ex,
@@ -18,7 +19,8 @@ use nzbrush_testkit::fixtures::{build_nzb_for_files, build_three_part_fixture, s
 use nzbrush_testkit::mock_nntp::{MockNntpServer, MockNntpState, ScriptedResponse};
 use std::collections::HashMap;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
@@ -997,4 +999,893 @@ async fn test_queue_switch_by_id_move_nzf_bulk_get_files_and_rolling_stats() {
         (s4.bytes_total, s4.bytes_day, s4.bytes_week, s4.bytes_month),
         (1500, 0, 0, 0)
     );
+}
+
+fn deterministic_bytes(len: usize, seed: u64) -> Vec<u8> {
+    let mut out = vec![0u8; len];
+    let mut state = seed;
+    for b in &mut out {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        *b = (state >> 56) as u8;
+    }
+    out
+}
+
+fn file_segment_message_ids(nzb_xml: &str, filename: &str) -> Vec<String> {
+    let parsed = parse_nzb(nzb_xml.as_bytes(), false).unwrap();
+    parsed
+        .document
+        .files
+        .into_iter()
+        .find(|f| f.filename == filename)
+        .unwrap_or_else(|| panic!("file '{filename}' not found in NZB"))
+        .segments
+        .into_iter()
+        .map(|s| s.message_id)
+        .collect()
+}
+
+/// Mutate a single non-escape, non-line-ending payload byte inside a yEnc article so `pcrc32`
+/// verification deterministically fails without breaking NNTP framing or yEnc syntax.
+fn corrupt_yenc_payload_crc(raw: &[u8]) -> Vec<u8> {
+    let mut bad = raw.to_vec();
+    let hdr_pos = bad
+        .windows(6)
+        .position(|w| w == b"=ypart")
+        .or_else(|| bad.windows(7).position(|w| w == b"=ybegin"))
+        .expect("yEnc header must be present");
+    let nl = bad[hdr_pos..]
+        .iter()
+        .position(|&b| b == b'\n')
+        .expect("yEnc header newline must be present");
+    let body_start = hdr_pos + nl + 1;
+    let yend_pos = bad[body_start..]
+        .windows(5)
+        .position(|w| w == b"=yend")
+        .map(|off| body_start + off)
+        .expect("=yend trailer must be present");
+
+    let mut mutated = false;
+    let mut i = body_start;
+    while i < yend_pos {
+        let b = bad[i];
+        if b == b'=' {
+            i += 2;
+            continue;
+        }
+        if b != b'\r' && b != b'\n' && b != b'.' {
+            bad[i] = if b == b'A' { b'B' } else { b'A' };
+            mutated = true;
+            break;
+        }
+        i += 1;
+    }
+    assert!(mutated, "must find a safe yEnc payload byte to corrupt");
+    bad
+}
+
+fn published_file_path(storage: &str, filename: &str) -> PathBuf {
+    let p = Path::new(storage);
+    if p.is_file() {
+        p.to_path_buf()
+    } else {
+        p.join(filename)
+    }
+}
+
+/// Production `babel` regression (inline decode `articles_per_request = 2`):
+/// 3-tier providers (`primary` prio 0 / 2 conns, `mid` prio 1 / 2 conns, `backup` prio 5 / 2 conns),
+/// multi-file job with >= 80 segments + PAR2 index & recovery volume.
+/// Segment 5 of file 1 is 430 on `primary` and `mid`, and returns a 2-byte corrupt body (`\r\n`)
+/// on `backup`. Must never deadlock the saturated primary stream, must never re-query `primary`,
+/// must attribute `articles_failed >= 1` / `articles_success == 0` to `backup`, and must repair
+/// cleanly via PAR2 to exact original SHA-256.
+#[tokio::test]
+async fn test_backup_corrupt_body_does_not_deadlock_saturated_primary_stream() {
+    let tmp = TempDir::new().unwrap();
+    let src_dir = tmp.path().join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+
+    let seg_size = 2048usize;
+    let part1 = deterministic_bytes(44 * seg_size, 0x1111_2222_3333_4444);
+    let part2 = deterministic_bytes(44 * seg_size, 0x5555_6666_7777_8888);
+    let expected_sha1 = sha256_hex(&part1);
+    let expected_sha2 = sha256_hex(&part2);
+
+    let p1_path = src_dir.join("part1.bin");
+    let p2_path = src_dir.join("part2.bin");
+    std::fs::write(&p1_path, &part1).unwrap();
+    std::fs::write(&p2_path, &part2).unwrap();
+
+    let par2_paths = create_par2_set(
+        &[p1_path, p2_path],
+        &src_dir,
+        "babel",
+        seg_size as u64,
+        &[(0, 2)],
+    )
+    .unwrap();
+    let idx_bytes = std::fs::read(&par2_paths[0]).unwrap();
+    let vol_bytes = std::fs::read(&par2_paths[1]).unwrap();
+    let vol_name = par2_paths[1]
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    let files: Vec<(&str, &[u8])> = vec![
+        ("part1.bin", &part1),
+        ("part2.bin", &part2),
+        ("babel.par2", &idx_bytes),
+        (&vol_name, &vol_bytes),
+    ];
+    let (nzb_xml, articles) = build_nzb_for_files(
+        "BabelCorruptBackupInline",
+        &files,
+        seg_size,
+        NzbMeta::default(),
+        "alt.binaries.test",
+        1_700_000_000,
+    );
+
+    let part1_mids = file_segment_message_ids(&nzb_xml, "part1.bin");
+    let part2_mids = file_segment_message_ids(&nzb_xml, "part2.bin");
+    assert!(
+        part1_mids.len() + part2_mids.len() >= 80,
+        "must have >= 80 data segments to saturate primary"
+    );
+    let bad_mid = part1_mids[4].clone();
+
+    let primary_st = Arc::new(MockNntpState::default());
+    primary_st.insert_articles(articles);
+    primary_st.articles.lock().remove(&bad_mid);
+    primary_st.rtt_ms.store(2, Ordering::Relaxed);
+    let primary_srv = MockNntpServer::start_plain(primary_st.clone()).await;
+
+    let mid_st = Arc::new(MockNntpState::default());
+    let mid_srv = MockNntpServer::start_plain(mid_st.clone()).await;
+
+    let backup_st = Arc::new(MockNntpState::default());
+    backup_st
+        .articles
+        .lock()
+        .insert(bad_mid.clone(), b"\r\n".to_vec());
+    let backup_srv = MockNntpServer::start_plain(backup_st.clone()).await;
+
+    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+    cfg.articles_per_request = 2;
+    cfg.default_pp = PostProcessLevel::Delete;
+    cfg.servers = vec![
+        local_srv("primary", primary_srv.addr.port(), 0, 2),
+        local_srv("mid", mid_srv.addr.port(), 1, 2),
+        local_srv("backup", backup_srv.addr.port(), 5, 2),
+    ];
+
+    let engine = NzbEngine::new(cfg).unwrap();
+    let nzo_id = engine
+        .add_nzb_bytes(
+            "babel_inline.nzb",
+            nzb_xml.as_bytes(),
+            AddJobOptions {
+                name: Some("BabelCorruptBackupInline".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .nzo_ids
+        .remove(0);
+
+    tokio::time::timeout(Duration::from_secs(20), engine.run_until_idle())
+        .await
+        .expect("saturated primary stream must not deadlock on corrupt backup body (inline decode)")
+        .unwrap();
+
+    let hist = engine.get_history_item(&nzo_id).unwrap().unwrap();
+    assert_eq!(
+        hist.status, "Completed",
+        "PAR2 repair must recover single corrupt backup segment: {:?}",
+        hist.fail_message
+    );
+    assert_eq!(
+        sha256_hex(&std::fs::read(published_file_path(&hist.storage, "part1.bin")).unwrap()),
+        expected_sha1
+    );
+    assert_eq!(
+        sha256_hex(&std::fs::read(published_file_path(&hist.storage, "part2.bin")).unwrap()),
+        expected_sha2
+    );
+
+    assert_eq!(
+        primary_st.requests_for(&bad_mid),
+        1,
+        "primary must be asked for bad segment at most once (never re-queried after corrupt backup)"
+    );
+    assert_eq!(mid_st.requests_for(&bad_mid), 1);
+    assert_eq!(backup_st.requests_for(&bad_mid), 1);
+    assert_eq!(mid_st.requested_ids.lock().len(), 1);
+    assert_eq!(backup_st.requested_ids.lock().len(), 1);
+
+    let backup_stats = engine
+        .server_stats()
+        .into_iter()
+        .find(|s| s.server_name == "backup")
+        .expect("backup server_stats must exist");
+    assert!(
+        backup_stats.articles_failed >= 1,
+        "backup must record corrupt inline body as failed article: {backup_stats:?}"
+    );
+    assert_eq!(
+        backup_stats.articles_success, 0,
+        "backup must not record corrupt inline body as successful article: {backup_stats:?}"
+    );
+
+    primary_srv.shutdown();
+    mid_srv.shutdown();
+    backup_srv.shutdown();
+}
+
+/// Non-inline decode (`articles_per_request = 1`, `decode_yenc = false`, `spawn_blocking` path):
+/// 1. Same 3-server saturated-primary + corrupt 2-byte backup body scenario with PAR2 repair:
+///    completes without deadlocking and queries each provider at most once for the bad segment.
+/// 2. Primary returns corrupt yEnc on the VERY LAST segment of a job (`articles_per_request = 1`)
+///    while `backup` has the valid segment: keeping `work_tx` open until
+///    `in_flight_segments == 0 && decode_tasks.is_empty()` lets last-segment failover succeed.
+#[tokio::test]
+async fn test_backup_corrupt_body_non_inline_decode_does_not_deadlock_saturated_primary() {
+    let tmp = TempDir::new().unwrap();
+
+    // Part A: 3-server saturated-primary with corrupt backup body and non-inline decode + PAR2.
+    {
+        let src_dir = tmp.path().join("src_a");
+        std::fs::create_dir_all(&src_dir).unwrap();
+
+        let seg_size = 2048usize;
+        let part1 = deterministic_bytes(44 * seg_size, 0x2222_3333_4444_5555);
+        let part2 = deterministic_bytes(44 * seg_size, 0x6666_7777_8888_9999);
+        let expected_sha1 = sha256_hex(&part1);
+        let expected_sha2 = sha256_hex(&part2);
+
+        let p1_path = src_dir.join("part1.bin");
+        let p2_path = src_dir.join("part2.bin");
+        std::fs::write(&p1_path, &part1).unwrap();
+        std::fs::write(&p2_path, &part2).unwrap();
+
+        let par2_paths = create_par2_set(
+            &[p1_path, p2_path],
+            &src_dir,
+            "babel_noninline",
+            seg_size as u64,
+            &[(0, 2)],
+        )
+        .unwrap();
+        let idx_bytes = std::fs::read(&par2_paths[0]).unwrap();
+        let vol_bytes = std::fs::read(&par2_paths[1]).unwrap();
+        let vol_name = par2_paths[1]
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        let files: Vec<(&str, &[u8])> = vec![
+            ("part1.bin", &part1),
+            ("part2.bin", &part2),
+            ("babel_noninline.par2", &idx_bytes),
+            (&vol_name, &vol_bytes),
+        ];
+        let (nzb_xml, articles) = build_nzb_for_files(
+            "BabelCorruptBackupNonInline",
+            &files,
+            seg_size,
+            NzbMeta::default(),
+            "alt.binaries.test",
+            1_700_000_000,
+        );
+
+        let part1_mids = file_segment_message_ids(&nzb_xml, "part1.bin");
+        let part2_mids = file_segment_message_ids(&nzb_xml, "part2.bin");
+        assert!(part1_mids.len() + part2_mids.len() >= 80);
+        let bad_mid = part1_mids[4].clone();
+
+        let primary_st = Arc::new(MockNntpState::default());
+        primary_st.insert_articles(articles);
+        primary_st.articles.lock().remove(&bad_mid);
+        primary_st.rtt_ms.store(2, Ordering::Relaxed);
+        let primary_srv = MockNntpServer::start_plain(primary_st.clone()).await;
+
+        let mid_st = Arc::new(MockNntpState::default());
+        let mid_srv = MockNntpServer::start_plain(mid_st.clone()).await;
+
+        let backup_st = Arc::new(MockNntpState::default());
+        backup_st
+            .articles
+            .lock()
+            .insert(bad_mid.clone(), b"\r\n".to_vec());
+        let backup_srv = MockNntpServer::start_plain(backup_st.clone()).await;
+
+        let mut cfg = Config::with_base_dir(tmp.path().join("data_a"));
+        cfg.articles_per_request = 1;
+        cfg.default_pp = PostProcessLevel::Delete;
+        cfg.servers = vec![
+            local_srv("primary", primary_srv.addr.port(), 0, 2),
+            local_srv("mid", mid_srv.addr.port(), 1, 2),
+            local_srv("backup", backup_srv.addr.port(), 5, 2),
+        ];
+
+        let engine = NzbEngine::new(cfg).unwrap();
+        let nzo_id = engine
+            .add_nzb_bytes(
+                "babel_noninline.nzb",
+                nzb_xml.as_bytes(),
+                AddJobOptions {
+                    name: Some("BabelCorruptBackupNonInline".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .nzo_ids
+            .remove(0);
+
+        tokio::time::timeout(Duration::from_secs(20), engine.run_until_idle())
+            .await
+            .expect(
+                "saturated primary stream must not deadlock on corrupt backup body (non-inline decode)",
+            )
+            .unwrap();
+
+        let hist = engine.get_history_item(&nzo_id).unwrap().unwrap();
+        assert_eq!(
+            hist.status, "Completed",
+            "PAR2 repair must complete under non-inline decode: {:?}",
+            hist.fail_message
+        );
+        assert_eq!(
+            sha256_hex(&std::fs::read(published_file_path(&hist.storage, "part1.bin")).unwrap()),
+            expected_sha1
+        );
+        assert_eq!(
+            sha256_hex(&std::fs::read(published_file_path(&hist.storage, "part2.bin")).unwrap()),
+            expected_sha2
+        );
+
+        assert_eq!(primary_st.requests_for(&bad_mid), 1);
+        assert_eq!(mid_st.requests_for(&bad_mid), 1);
+        assert_eq!(backup_st.requests_for(&bad_mid), 1);
+        assert_eq!(mid_st.requested_ids.lock().len(), 1);
+        assert_eq!(backup_st.requested_ids.lock().len(), 1);
+
+        primary_srv.shutdown();
+        mid_srv.shutdown();
+        backup_srv.shutdown();
+    }
+
+    // Part B: Corrupt yEnc on the VERY LAST segment with `articles_per_request = 1`.
+    // Delaying the last segment ensures `pending_files` and `ready_to_send` are drained while
+    // the last segment is in flight / decoding, proving `work_tx` stays open for re-injection.
+    {
+        let payload = deterministic_bytes(4 * 2048, 0xAAAA_BBBB_CCCC_DDDD);
+        let expected_sha = sha256_hex(&payload);
+        let files: Vec<(&str, &[u8])> = vec![("last_seg.bin", &payload)];
+        let (nzb_xml, articles) = build_nzb_for_files(
+            "LastSegFailoverNonInline",
+            &files,
+            2048,
+            NzbMeta::default(),
+            "alt.binaries.test",
+            1_700_000_000,
+        );
+        let mids = file_segment_message_ids(&nzb_xml, "last_seg.bin");
+        assert_eq!(mids.len(), 4);
+        let last_mid = mids.last().unwrap().clone();
+        let corrupt_last = corrupt_yenc_payload_crc(articles.get(&last_mid).unwrap());
+
+        let primary_st = Arc::new(MockNntpState::default());
+        primary_st.insert_articles(articles.clone());
+        primary_st.push_script(
+            &last_mid,
+            ScriptedResponse::DelayThen {
+                delay: Duration::from_millis(30),
+                inner: Box::new(ScriptedResponse::Body(corrupt_last)),
+            },
+        );
+        let primary_srv = MockNntpServer::start_plain(primary_st.clone()).await;
+
+        let backup_st = Arc::new(MockNntpState::default());
+        backup_st.insert_articles(articles);
+        let backup_srv = MockNntpServer::start_plain(backup_st.clone()).await;
+
+        let mut cfg = Config::with_base_dir(tmp.path().join("data_b"));
+        cfg.articles_per_request = 1;
+        cfg.servers = vec![
+            local_srv("primary", primary_srv.addr.port(), 0, 1),
+            local_srv("backup", backup_srv.addr.port(), 1, 1),
+        ];
+
+        let engine = NzbEngine::new(cfg).unwrap();
+        let nzo_id = engine
+            .add_nzb_bytes(
+                "last_seg_noninline.nzb",
+                nzb_xml.as_bytes(),
+                AddJobOptions {
+                    name: Some("LastSegFailoverNonInline".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .nzo_ids
+            .remove(0);
+
+        tokio::time::timeout(Duration::from_secs(20), engine.run_until_idle())
+            .await
+            .expect("last-segment non-inline failover must complete without deadlocking")
+            .unwrap();
+
+        let hist = engine.get_history_item(&nzo_id).unwrap().unwrap();
+        assert_eq!(
+            hist.status, "Completed",
+            "last-segment corrupt yEnc must fail over to backup cleanly: {:?}",
+            hist.fail_message
+        );
+        let final_bytes =
+            std::fs::read(published_file_path(&hist.storage, "last_seg.bin")).unwrap();
+        assert_eq!(sha256_hex(&final_bytes), expected_sha);
+
+        assert_eq!(primary_st.requests_for(&last_mid), 1);
+        assert_eq!(backup_st.requests_for(&last_mid), 1);
+        assert_eq!(
+            backup_st.requested_ids.lock().len(),
+            1,
+            "backup must only be queried for the corrupt last segment"
+        );
+
+        primary_srv.shutdown();
+        backup_srv.shutdown();
+    }
+}
+
+/// PAR2 recovery volume fetch (`EnginePar2Fetcher` high-priority `fetch_stream_dynamic`):
+/// Missing data segment forces `Repairing`. First PAR2 recovery volume (`vol00+01.par2`) has
+/// >= 530 segments — strictly exceeding `EnginePar2Fetcher`'s `res_tx` bounded channel cap (512)
+/// — while saturating `primary`'s 1 connection. Segment 1 is `430` on `primary` and returns a
+/// 2-byte corrupt body (`\r\n`) on `backup`, while segment 2 delays briefly on `primary` so
+/// `backup`'s corrupt result arrives while `primary` still holds its single permit with > 512
+/// segments remaining to push (guaranteed AB-BA deadlock if the consumer blocks on
+/// `fetch_batch_excluding`). Must complete promptly without deadlocking, never re-query `primary`
+/// for that PAR2 recovery segment, and recover cleanly using the intact second recovery volume
+/// (`vol01+02.par2`).
+#[tokio::test]
+async fn test_par2_recovery_corrupt_backup_does_not_deadlock() {
+    let tmp = TempDir::new().unwrap();
+    let src_dir = tmp.path().join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+
+    // 276,480 B slice / 512 B per segment => vol00+01.par2 has ~541 segments (> res_tx cap 512).
+    let seg_size = 512usize;
+    let slice_size = 540 * seg_size;
+    let payload = deterministic_bytes(2 * slice_size, 0x1357_2468_9ACE_BDF0);
+    let expected_sha = sha256_hex(&payload);
+    let payload_path = src_dir.join("payload.bin");
+    std::fs::write(&payload_path, &payload).unwrap();
+
+    // Two recovery volumes: vol00+01 (1 slice -> ~541 segments > 512 channel cap, selected first)
+    // and vol01+02 (2 slices -> intact fallback volume for round 2).
+    let par2_paths = create_par2_set(
+        &[payload_path],
+        &src_dir,
+        "par2corrupt",
+        slice_size as u64,
+        &[(0, 1), (1, 2)],
+    )
+    .unwrap();
+    let idx_bytes = std::fs::read(&par2_paths[0]).unwrap();
+    let vol0_name = par2_paths[1]
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let vol0_bytes = std::fs::read(&par2_paths[1]).unwrap();
+    let vol1_name = par2_paths[2]
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let vol1_bytes = std::fs::read(&par2_paths[2]).unwrap();
+
+    let files: Vec<(&str, &[u8])> = vec![
+        ("payload.bin", &payload),
+        ("par2corrupt.par2", &idx_bytes),
+        (&vol0_name, &vol0_bytes),
+        (&vol1_name, &vol1_bytes),
+    ];
+    let (nzb_xml, articles) = build_nzb_for_files(
+        "Par2RecoveryCorruptBackup",
+        &files,
+        seg_size,
+        NzbMeta::default(),
+        "alt.binaries.test",
+        1_700_000_000,
+    );
+
+    let payload_mids = file_segment_message_ids(&nzb_xml, "payload.bin");
+    let vol0_mids = file_segment_message_ids(&nzb_xml, &vol0_name);
+    let vol1_mids = file_segment_message_ids(&nzb_xml, &vol1_name);
+    assert!(
+        vol0_mids.len() >= 530,
+        "PAR2 recovery volume must have >= 530 segments to exceed res_tx cap (512), got {}",
+        vol0_mids.len()
+    );
+
+    // Drop 1 payload segment on both servers to force PAR2 recovery fetch.
+    let missing_data_mid = payload_mids[2].clone();
+    // Segment 1 of vol00+01.par2 (start of recovery slice packet): 430 on primary, 2-byte corrupt
+    // body on backup. Delay segment 2 briefly on primary so backup's corrupt body arrives first
+    // while primary still holds its 1 permit with > 512 remaining segments to send into res_tx.
+    let bad_par2_mid = vol0_mids[0].clone();
+    let slow_par2_mid = vol0_mids[1].clone();
+    let slow_par2_body = articles.get(&slow_par2_mid).unwrap().clone();
+
+    let primary_st = Arc::new(MockNntpState::default());
+    primary_st.insert_articles(articles);
+    primary_st.articles.lock().remove(&missing_data_mid);
+    primary_st.articles.lock().remove(&bad_par2_mid);
+    primary_st.push_script(
+        &slow_par2_mid,
+        ScriptedResponse::DelayThen {
+            delay: Duration::from_millis(30),
+            inner: Box::new(ScriptedResponse::Body(slow_par2_body)),
+        },
+    );
+    let primary_srv = MockNntpServer::start_plain(primary_st.clone()).await;
+
+    let backup_st = Arc::new(MockNntpState::default());
+    backup_st
+        .articles
+        .lock()
+        .insert(bad_par2_mid.clone(), b"\r\n".to_vec());
+    let backup_srv = MockNntpServer::start_plain(backup_st.clone()).await;
+
+    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+    cfg.articles_per_request = 2;
+    cfg.default_pp = PostProcessLevel::Delete;
+    cfg.servers = vec![
+        local_srv("primary", primary_srv.addr.port(), 0, 1),
+        local_srv("backup", backup_srv.addr.port(), 1, 1),
+    ];
+
+    let engine = NzbEngine::new(cfg).unwrap();
+    let nzo_id = engine
+        .add_nzb_bytes(
+            "par2_corrupt_backup.nzb",
+            nzb_xml.as_bytes(),
+            AddJobOptions {
+                name: Some("Par2RecoveryCorruptBackup".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .nzo_ids
+        .remove(0);
+
+    tokio::time::timeout(Duration::from_secs(20), engine.run_until_idle())
+        .await
+        .expect("PAR2 recovery fetch must not deadlock when backup returns corrupt body")
+        .unwrap();
+
+    let hist = engine.get_history_item(&nzo_id).unwrap().unwrap();
+    assert_eq!(
+        hist.status, "Completed",
+        "Job must finish PAR2 repair via second recovery volume: {:?}",
+        hist.fail_message
+    );
+    assert_eq!(
+        sha256_hex(&std::fs::read(published_file_path(&hist.storage, "payload.bin")).unwrap()),
+        expected_sha
+    );
+
+    assert_eq!(
+        primary_st.requests_for(&bad_par2_mid),
+        1,
+        "primary must be asked for corrupt PAR2 recovery segment only once"
+    );
+    assert_eq!(backup_st.requests_for(&bad_par2_mid), 1);
+    assert!(
+        primary_st.requests_for(&vol1_mids[0]) >= 1,
+        "round 2 must fetch fallback recovery volume vol01+02.par2 after vol00+01.par2 corruption"
+    );
+
+    let backup_stats = engine
+        .server_stats()
+        .into_iter()
+        .find(|s| s.server_name == "backup")
+        .expect("backup server_stats must exist");
+    assert!(backup_stats.articles_failed >= 1);
+    assert_eq!(backup_stats.articles_success, 0);
+
+    primary_srv.shutdown();
+    backup_srv.shutdown();
+}
+
+/// Saturated primary (`connections = 1`, `articles_per_request = 2`, >= 50 segments) returns
+/// corrupt yEnc (`pcrc32` mismatch) on segment 3 while `backup` holds the intact segment.
+/// Must complete with exact SHA-256 within timeout, query `backup` ONLY for segment 3 (`== 1`),
+/// and never re-query `primary` (`== 1`).
+#[tokio::test]
+async fn test_corrupt_crc_primary_saturated_fails_over_without_deadlock() {
+    let tmp = TempDir::new().unwrap();
+    let seg_size = 1024usize;
+    let payload = deterministic_bytes(60 * seg_size, 0xDEAD_BEEF_CAFE_BABE);
+    let expected_sha = sha256_hex(&payload);
+
+    let files: Vec<(&str, &[u8])> = vec![("saturated_crc.bin", &payload)];
+    let (nzb_xml, articles) = build_nzb_for_files(
+        "CorruptCrcPrimarySaturated",
+        &files,
+        seg_size,
+        NzbMeta::default(),
+        "alt.binaries.test",
+        1_700_000_000,
+    );
+
+    let mids = file_segment_message_ids(&nzb_xml, "saturated_crc.bin");
+    assert!(mids.len() >= 50, "must have >= 50 segments");
+    let bad_mid = mids[2].clone();
+    let corrupt_seg3 = corrupt_yenc_payload_crc(articles.get(&bad_mid).unwrap());
+
+    let primary_st = Arc::new(MockNntpState::default());
+    primary_st.insert_articles(articles.clone());
+    primary_st
+        .articles
+        .lock()
+        .insert(bad_mid.clone(), corrupt_seg3);
+    primary_st.rtt_ms.store(1, Ordering::Relaxed);
+    let primary_srv = MockNntpServer::start_plain(primary_st.clone()).await;
+
+    let backup_st = Arc::new(MockNntpState::default());
+    backup_st.insert_articles(articles);
+    let backup_srv = MockNntpServer::start_plain(backup_st.clone()).await;
+
+    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+    cfg.articles_per_request = 2;
+    cfg.servers = vec![
+        local_srv("primary", primary_srv.addr.port(), 0, 1),
+        local_srv("backup", backup_srv.addr.port(), 1, 1),
+    ];
+
+    let engine = NzbEngine::new(cfg).unwrap();
+    let nzo_id = engine
+        .add_nzb_bytes(
+            "saturated_crc.nzb",
+            nzb_xml.as_bytes(),
+            AddJobOptions {
+                name: Some("CorruptCrcPrimarySaturated".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .nzo_ids
+        .remove(0);
+
+    tokio::time::timeout(Duration::from_secs(20), engine.run_until_idle())
+        .await
+        .expect("corrupt CRC on saturated primary must fail over without deadlocking")
+        .unwrap();
+
+    let hist = engine.get_history_item(&nzo_id).unwrap().unwrap();
+    assert_eq!(
+        hist.status, "Completed",
+        "backup must repair corrupt segment 3: {:?}",
+        hist.fail_message
+    );
+    let final_bytes =
+        std::fs::read(published_file_path(&hist.storage, "saturated_crc.bin")).unwrap();
+    assert_eq!(sha256_hex(&final_bytes), expected_sha);
+
+    assert_eq!(
+        primary_st.requests_for(&bad_mid),
+        1,
+        "primary must not be re-queried for corrupt segment 3"
+    );
+    assert_eq!(backup_st.requests_for(&bad_mid), 1);
+    assert_eq!(
+        backup_st.requested_ids.lock().len(),
+        1,
+        "backup must only be queried for corrupt segment 3"
+    );
+
+    let stats = engine.server_stats();
+    let primary_stats = stats
+        .iter()
+        .find(|s| s.server_name == "primary")
+        .expect("primary stats must exist");
+    let backup_stats = stats
+        .iter()
+        .find(|s| s.server_name == "backup")
+        .expect("backup stats must exist");
+    assert_eq!(primary_stats.articles_failed, 1);
+    assert_eq!(primary_stats.articles_success, (mids.len() - 1) as u64);
+    assert_eq!(backup_stats.articles_success, 1);
+    assert_eq!(backup_stats.articles_failed, 0);
+
+    primary_srv.shutdown();
+    backup_srv.shutdown();
+}
+
+/// P1-1 E2E regression: when one connection of a multi-connection `primary` provider fails auth
+/// (`481`) and deactivates `primary` while a sibling connection already has an in-flight `BODY`
+/// that subsequently suffers a transient disconnect (`DisconnectMidBody`), the sibling worker
+/// must fail those in-flight + pipelined segments over to `backup` instead of re-queuing them
+/// onto the dead `primary` group queue and hanging the download forever.
+#[tokio::test]
+async fn test_provider_auth_death_during_inflight_disconnect_does_not_hang_download() {
+    let tmp = TempDir::new().unwrap();
+    let seg_size = 2048usize;
+    let payload = deterministic_bytes(6 * seg_size, 0x4155_5448_DEAD_C0DE);
+    let expected_sha = sha256_hex(&payload);
+
+    let warmup_payload = deterministic_bytes(512, 0x0011_2233_4455_6677);
+    let (warmup_nzb, warmup_articles) = build_nzb_for_files(
+        "AuthWarmup",
+        &[("warmup.bin", &warmup_payload)],
+        seg_size,
+        NzbMeta::default(),
+        "alt.binaries.test",
+        1_700_000_000,
+    );
+
+    let (nzb_xml, articles) = build_nzb_for_files(
+        "AuthDeathInflightDisconnect",
+        &[("auth_race.bin", &payload)],
+        seg_size,
+        NzbMeta::default(),
+        "alt.binaries.test",
+        1_700_000_000,
+    );
+    let mids = file_segment_message_ids(&nzb_xml, "auth_race.bin");
+    assert_eq!(mids.len(), 6, "fixture must produce exactly 6 segments");
+
+    let primary_st = Arc::new(MockNntpState::default());
+    *primary_st.auth.lock() = Some(("u".into(), "p".into()));
+    primary_st.insert_articles(warmup_articles);
+    let primary_srv = MockNntpServer::start_plain(primary_st.clone()).await;
+
+    let backup_st = Arc::new(MockNntpState::default());
+    backup_st.insert_articles(articles.clone());
+    let backup_srv = MockNntpServer::start_plain(backup_st.clone()).await;
+
+    let mut primary_cfg = local_srv("primary", primary_srv.addr.port(), 0, 2);
+    primary_cfg.username = "u".into();
+    primary_cfg.password = "p".into();
+
+    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+    cfg.articles_per_request = 2;
+    cfg.max_art_tries = 3;
+    cfg.disconnect_on_empty_queue = false;
+    cfg.servers = vec![
+        primary_cfg,
+        local_srv("backup", backup_srv.addr.port(), 1, 2),
+    ];
+
+    let engine = NzbEngine::new(cfg).unwrap();
+
+    // Warm exactly 1 authenticated idle connection on `primary` so that on the next job, one
+    // worker is guaranteed to check out that live connection and issue an in-flight BODY onto
+    // `barrier` while the second worker opens a fresh connection and hits `481`.
+    let warmup_id = engine
+        .add_nzb_bytes(
+            "warmup.nzb",
+            warmup_nzb.as_bytes(),
+            AddJobOptions {
+                name: Some("AuthWarmup".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .nzo_ids
+        .remove(0);
+    tokio::time::timeout(Duration::from_secs(10), engine.run_until_idle())
+        .await
+        .expect("warmup job must complete")
+        .unwrap();
+    assert_eq!(
+        engine.get_history_item(&warmup_id).unwrap().unwrap().status,
+        "Completed"
+    );
+    assert_eq!(primary_st.sessions_opened.load(Ordering::SeqCst), 1);
+    assert_eq!(backup_st.requested_ids.lock().len(), 0);
+    primary_st.requested_ids.lock().clear();
+
+    // Now reject all new auth attempts on `primary` with 481, and gate every BODY on the warm
+    // connection behind `barrier` followed by an abrupt mid-body TCP disconnect.
+    *primary_st.auth_error_always.lock() = Some("481 Authentication rejected".into());
+    let barrier = Arc::new(Notify::new());
+    for mid in &mids {
+        let body = articles.get(mid).unwrap().clone();
+        primary_st.push_script(
+            mid,
+            ScriptedResponse::BarrierThen {
+                barrier: Arc::clone(&barrier),
+                inner: Box::new(ScriptedResponse::DisconnectMidBody {
+                    body,
+                    cut_after_bytes: 32,
+                }),
+            },
+        );
+    }
+
+    let nzo_id = engine
+        .add_nzb_bytes(
+            "auth_race.nzb",
+            nzb_xml.as_bytes(),
+            AddJobOptions {
+                name: Some("AuthDeathInflightDisconnect".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .nzo_ids
+        .remove(0);
+
+    let run_engine = engine.clone();
+    let run_handle = tokio::spawn(async move { run_engine.run_until_idle().await });
+
+    // Wait until conn 2's 481 auth failure has killed `primary` and routed the other 4 segments
+    // to `backup`, while conn 1 has at least 1 in-flight BODY parked on `barrier`.
+    let mut ready = false;
+    for _ in 0..250 {
+        let backup_reqs = backup_st.requested_ids.lock().len();
+        let primary_reqs = primary_st.requested_ids.lock().len();
+        if backup_reqs >= 4 && primary_reqs >= 1 {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        ready,
+        "expected conn 2 auth failure to route >= 4 segments to backup while conn 1 has >= 1 BODY waiting on barrier (backup={}, primary={})",
+        backup_st.requested_ids.lock().len(),
+        primary_st.requested_ids.lock().len()
+    );
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    barrier.notify_waiters();
+
+    tokio::time::timeout(Duration::from_secs(15), run_handle)
+        .await
+        .expect("download must not hang when in-flight conn disconnects after provider auth death")
+        .expect("run_until_idle task must not panic")
+        .unwrap();
+
+    let hist = engine.get_history_item(&nzo_id).unwrap().unwrap();
+    assert_eq!(
+        hist.status, "Completed",
+        "backup must recover all 6 segments after primary auth death + disconnect: {:?}",
+        hist.fail_message
+    );
+    let final_bytes = std::fs::read(published_file_path(&hist.storage, "auth_race.bin")).unwrap();
+    assert_eq!(sha256_hex(&final_bytes), expected_sha);
+
+    assert_eq!(
+        backup_st.requested_ids.lock().len(),
+        6,
+        "backup must serve all 6 segments"
+    );
+    for mid in &mids {
+        assert_eq!(
+            backup_st.requests_for(mid),
+            1,
+            "backup must receive segment {mid} exactly once"
+        );
+    }
+
+    primary_srv.shutdown();
+    backup_srv.shutdown();
 }
