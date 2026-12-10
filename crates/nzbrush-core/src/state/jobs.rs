@@ -390,6 +390,46 @@ impl StateStore {
         Ok(changed > 0)
     }
 
+    /// Persist the indexer HTTP header password (`X-DNZB-Password`) for a job so it remains
+    /// available as a fallback candidate across restarts and retries.
+    pub fn set_job_indexer_password(&self, nzo_id: &str, password: &str) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE jobs SET indexer_password = ?2 WHERE nzo_id = ?1",
+            params![nzo_id, password],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Retrieve the persisted indexer HTTP header password for a job, if any.
+    pub fn get_job_indexer_password(&self, nzo_id: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock();
+        let val: Option<Option<String>> = conn
+            .query_row(
+                "SELECT indexer_password FROM jobs WHERE nzo_id = ?1",
+                params![nzo_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_err)?;
+        Ok(val.flatten().filter(|s| !s.is_empty()))
+    }
+
+    /// Retrieve the persisted NZB XML for a job, if stored and non-empty.
+    pub fn get_job_nzb_xml(&self, nzo_id: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock();
+        let val: Option<Option<String>> = conn
+            .query_row(
+                "SELECT nzb_xml FROM jobs WHERE nzo_id = ?1",
+                params![nzo_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_err)?;
+        Ok(val.flatten().filter(|s| !s.is_empty()))
+    }
+
     pub fn get_job_files(&self, nzo_id: &str) -> Result<Vec<JobFileRecord>> {
         let conn = self.conn.lock();
         query_rows(

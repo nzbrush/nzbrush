@@ -3100,3 +3100,634 @@ fn test_rar5_open_splits_interleaved_dangling_and_missing_middle_volume() {
     assert!(du_mid.is_aborted());
     assert!(du_mid.finish().is_none());
 }
+
+#[test]
+fn test_7z_wrong_password_lzma2_early_eos_never_returns_false_success() {
+    let dir = tempdir().unwrap();
+    let correct_pw = "correct-7z-pass";
+    let mut seed: u64 = 0x5EED_7200_1234_5678;
+    let payload: Vec<u8> = (0..2048)
+        .map(|_| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as u8
+        })
+        .collect();
+
+    // Build a deterministic encrypted 7z archive (unencrypted header, AES256SHA256 + LZMA2 stream)
+    // with `num_cycles_power = 0` (1 SHA-256 round) so finding a wrong password whose decrypted
+    // first LZMA2 control byte is 0x00 (immediate EOS) is 100% deterministic and takes <1ms.
+    let aes_opts = sevenz_rust::AesEncoderOptions {
+        password: sevenz_rust::Password::from(correct_pw),
+        iv: [0x11; 16],
+        salt: [0x22; 16],
+        num_cycles_power: 0,
+    };
+    let aes_props = aes_opts.properties();
+    let mut cursor = std::io::Cursor::new(Vec::<u8>::new());
+    {
+        let mut writer = sevenz_rust::SevenZWriter::new(&mut cursor).unwrap();
+        let lzma2_opts = sevenz_rust::lzma::LZMA2Options::with_preset(0);
+        writer.set_content_methods(vec![aes_opts.into(), lzma2_opts.into()]);
+        writer.set_encrypt_header(false);
+        let mut entry = sevenz_rust::SevenZArchiveEntry::default();
+        entry.name = "movie.mkv".to_string();
+        entry.is_directory = false;
+        entry.has_stream = true;
+        entry.size = payload.len() as u64;
+        writer
+            .push_archive_entry(entry, Some(payload.as_slice()))
+            .unwrap();
+        writer.finish().unwrap();
+    }
+    let raw = cursor.into_inner();
+    assert!(raw.len() >= 48);
+    let first_cipher_block = &raw[32..48];
+
+    // Deterministically locate a wrong password that decrypts byte 0 of the LZMA2 stream to 0x00.
+    let poison_pw = (0u32..4096)
+        .map(|i| format!("poison_wrong_{i}"))
+        .find(|cand| {
+            let pw = sevenz_rust::Password::from(cand.as_str());
+            let mut slice = first_cipher_block;
+            let mut dec =
+                sevenz_rust::Aes256Sha256Decoder::new(&mut slice, &aes_props, pw.as_ref()).unwrap();
+            let mut first = [0u8; 1];
+            dec.read_exact(&mut first).is_ok() && first[0] == 0x00
+        })
+        .expect("must find deterministic wrong password decrypting LZMA2 byte 0 to 0x00");
+
+    // 1. Self-verify fixture: raw `sevenz-rust` silently returns Ok(()) with 0 bytes extracted.
+    let mut raw_bytes = 0u64;
+    let raw_probe_dir = dir.path().join("raw_probe");
+    let raw_res = sevenz_rust::decompress_with_extract_fn_and_password(
+        std::io::Cursor::new(&raw),
+        &raw_probe_dir,
+        sevenz_rust::Password::from(poison_pw.as_str()),
+        |_entry, reader, _| {
+            let mut buf = Vec::new();
+            reader.read_to_end(&mut buf)?;
+            raw_bytes += buf.len() as u64;
+            Ok(true)
+        },
+    );
+    assert!(
+        raw_res.is_ok() && raw_bytes == 0,
+        "poison fixture must trigger upstream sevenz-rust 0x00 early-EOS bug: res={raw_res:?}, bytes={raw_bytes}"
+    );
+
+    let archive_path = dir.path().join("poison.7z");
+    std::fs::write(&archive_path, &raw).unwrap();
+    let vols = vec![archive_path.clone()];
+
+    // 2. With ONLY the poison wrong password -> MUST return WrongPassword and leave 0 files.
+    let out_wrong = dir.path().join("out_wrong");
+    let wrong_only = vec![PasswordCandidate {
+        source: "manual".into(),
+        value: poison_pw.clone(),
+    }];
+    match extract_archive_set_with_options(
+        &archive_path,
+        &vols,
+        &out_wrong,
+        ExtractOptions {
+            flat: false,
+            keep_broken: true,
+        },
+        &wrong_only,
+        None,
+    )
+    .unwrap()
+    {
+        ExtractOutcome::WrongPassword { encrypted: true } => {}
+        other => panic!(
+            "poison wrong password must return WrongPassword (not false Success!), got {other:?}"
+        ),
+    }
+    assert!(
+        std::fs::read_dir(&out_wrong).unwrap().next().is_none(),
+        "poison wrong password must not leave any 0-byte or partial output files"
+    );
+
+    // 3. With [poison_pw, correct_pw] -> MUST reject poison_pw, advance to correct_pw, and succeed.
+    let out_ok = dir.path().join("out_ok");
+    let cands = vec![
+        PasswordCandidate {
+            source: "password_file:1".into(),
+            value: poison_pw,
+        },
+        PasswordCandidate {
+            source: "nzb_meta".into(),
+            value: correct_pw.into(),
+        },
+    ];
+    match extract_archive_set_with_options(
+        &archive_path,
+        &vols,
+        &out_ok,
+        ExtractOptions {
+            flat: false,
+            keep_broken: false,
+        },
+        &cands,
+        None,
+    )
+    .unwrap()
+    {
+        ExtractOutcome::Success(rep) => {
+            assert!(rep.encrypted);
+            assert_eq!(rep.used_password_source.as_deref(), Some("nzb_meta"));
+            assert_eq!(std::fs::read(out_ok.join("movie.mkv")).unwrap(), payload);
+        }
+        other => panic!("expected Success after rejecting poison password, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_7z_unencrypted_truncated_lzma2_and_corrupt_crc_rejection() {
+    let dir = tempdir().unwrap();
+    let mut seed: u64 = 0xCAFE_B00B_9988_7766;
+    let payload: Vec<u8> = (0..2048)
+        .map(|_| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as u8
+        })
+        .collect();
+
+    let mut cursor = std::io::Cursor::new(Vec::<u8>::new());
+    {
+        let mut writer = sevenz_rust::SevenZWriter::new(&mut cursor).unwrap();
+        let lzma2_opts = sevenz_rust::lzma::LZMA2Options::with_preset(0);
+        writer.set_content_methods(vec![lzma2_opts.into()]);
+        writer.set_encrypt_header(false);
+        let mut entry = sevenz_rust::SevenZArchiveEntry::default();
+        entry.name = "trunc.bin".to_string();
+        entry.is_directory = false;
+        entry.has_stream = true;
+        entry.size = payload.len() as u64;
+        writer
+            .push_archive_entry(entry, Some(payload.as_slice()))
+            .unwrap();
+        writer.finish().unwrap();
+    }
+    let plain_raw = cursor.into_inner();
+    let next_hdr_off = u64::from_le_bytes(plain_raw[12..20].try_into().unwrap()) as usize;
+    let hdr_start = 32 + next_hdr_off;
+    assert!(hdr_start >= 32 + 68, "packed stream too short: {hdr_start}");
+    assert_eq!(
+        plain_raw[32], 0x01,
+        "incompressible 2048B payload should emit uncompressed LZMA2 chunk"
+    );
+
+    // (a) Truncated LZMA2 stream: valid 64-byte uncompressed chunk followed immediately by 0x00 EOS
+    //     while the 7z header still declares 2048 bytes.
+    let mut trunc_raw = plain_raw.clone();
+    trunc_raw[32] = 0x01; // LZMA2 uncompressed chunk with dict reset
+    trunc_raw[33] = 0x00;
+    trunc_raw[34] = 0x3F; // 63 + 1 = 64 bytes
+    trunc_raw[35..99].copy_from_slice(&payload[..64]);
+    trunc_raw[99] = 0x00; // premature LZMA2 EOS
+
+    // Self-verify upstream `sevenz-rust` silently succeeds with 64/2048 bytes.
+    let mut raw_trunc_bytes = 0u64;
+    let raw_trunc_res = sevenz_rust::decompress_with_extract_fn(
+        std::io::Cursor::new(&trunc_raw),
+        dir.path().join("raw_trunc_probe"),
+        |_entry, reader, _| {
+            let mut buf = Vec::new();
+            reader.read_to_end(&mut buf)?;
+            raw_trunc_bytes += buf.len() as u64;
+            Ok(true)
+        },
+    );
+    assert!(
+        raw_trunc_res.is_ok() && raw_trunc_bytes == 64,
+        "expected upstream sevenz-rust premature EOS of 64 bytes, got res={raw_trunc_res:?}, bytes={raw_trunc_bytes}"
+    );
+
+    let trunc_path = dir.path().join("trunc.7z");
+    std::fs::write(&trunc_path, &trunc_raw).unwrap();
+    let trunc_vols = vec![trunc_path.clone()];
+
+    // With `keep_broken = false` -> Corrupt and 0 files left behind.
+    let out_corrupt = dir.path().join("out_trunc_corrupt");
+    match extract_archive_set_with_options(
+        &trunc_path,
+        &trunc_vols,
+        &out_corrupt,
+        ExtractOptions {
+            flat: false,
+            keep_broken: false,
+        },
+        &[],
+        None,
+    )
+    .unwrap()
+    {
+        ExtractOutcome::Corrupt(reason) => {
+            assert!(
+                reason.contains("truncated") || reason.contains("size mismatch"),
+                "unexpected truncation reason: {reason}"
+            );
+        }
+        other => panic!("expected Corrupt for truncated LZMA2 stream, got {other:?}"),
+    }
+    assert!(std::fs::read_dir(&out_corrupt).unwrap().next().is_none());
+
+    // With `keep_broken = true` -> PartialCorrupt retaining the 64-byte partial file in corrupt_files.
+    let out_kb = dir.path().join("out_trunc_kb");
+    match extract_archive_set_with_options(
+        &trunc_path,
+        &trunc_vols,
+        &out_kb,
+        ExtractOptions {
+            flat: false,
+            keep_broken: true,
+        },
+        &[],
+        None,
+    )
+    .unwrap()
+    {
+        ExtractOutcome::PartialCorrupt { report, reason } => {
+            assert!(
+                reason.contains("truncated") || reason.contains("size mismatch"),
+                "unexpected PartialCorrupt reason: {reason}"
+            );
+            let partial = out_kb.join("trunc.bin");
+            assert_eq!(report.extracted_files, vec![partial.clone()]);
+            assert_eq!(report.corrupt_files, vec![partial.clone()]);
+            assert_eq!(std::fs::read(&partial).unwrap(), &payload[..64]);
+        }
+        other => {
+            panic!("expected PartialCorrupt for truncated LZMA2 with keep_broken, got {other:?}")
+        }
+    }
+
+    // (b) Full-length stream with 1 corrupted byte -> CRC failure returns Corrupt and leaves 0 files.
+    let mut bad_crc_raw = plain_raw;
+    bad_crc_raw[35] ^= 0xFF;
+    let bad_crc_path = dir.path().join("bad_crc.7z");
+    std::fs::write(&bad_crc_path, &bad_crc_raw).unwrap();
+    let bad_crc_vols = vec![bad_crc_path.clone()];
+    let out_bad_crc = dir.path().join("out_bad_crc");
+    match extract_archive_set_with_options(
+        &bad_crc_path,
+        &bad_crc_vols,
+        &out_bad_crc,
+        ExtractOptions {
+            flat: false,
+            keep_broken: false,
+        },
+        &[],
+        None,
+    )
+    .unwrap()
+    {
+        ExtractOutcome::Corrupt(_) => {}
+        other => panic!("expected Corrupt for corrupted-CRC 7z entry, got {other:?}"),
+    }
+    assert!(std::fs::read_dir(&out_bad_crc).unwrap().next().is_none());
+}
+
+#[test]
+fn test_7z_create_volumes_encrypt_header_truly_encrypts_header() {
+    let dir = tempdir().unwrap();
+    let pw = "RealHdrPass#9";
+    let wrong_pw = "WrongHdrPass#0";
+    let mut seed: u64 = 0x1234_ABCD_5678_EF01;
+    let payload: Vec<u8> = (0..512)
+        .map(|_| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as u8
+        })
+        .collect();
+
+    for (label, vol_size) in [("single", 0usize), ("multi", 128usize)] {
+        let vol_dir = dir.path().join(label);
+        let vols = create_7z_volumes(
+            &[("movie.mkv", payload.as_slice())],
+            &vol_dir,
+            "hdrtest",
+            vol_size,
+            Some(pw),
+            true,
+        )
+        .unwrap();
+        if vol_size == 0 {
+            assert_eq!(vols.len(), 1);
+        } else {
+            assert!(vols.len() >= 3, "expected >=3 volumes, got {}", vols.len());
+        }
+
+        let mut combined = Vec::new();
+        for v in &vols {
+            combined.extend_from_slice(&std::fs::read(v).unwrap());
+        }
+
+        // Plaintext UTF-16LE filename must NOT appear anywhere in the encrypted-header archive.
+        let utf16_name: Vec<u8> = "movie.mkv"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert!(
+            !combined
+                .windows(utf16_name.len())
+                .any(|w| w == utf16_name.as_slice()),
+            "{label}: plaintext UTF-16LE filename leaked into encrypted-header 7z"
+        );
+
+        // `Archive::read` with empty password must fail with `PasswordRequired`.
+        let empty_res = sevenz_rust::Archive::read(
+            &mut std::io::Cursor::new(&combined),
+            combined.len() as u64,
+            &[],
+        );
+        assert!(
+            matches!(empty_res, Err(sevenz_rust::Error::PasswordRequired)),
+            "{label}: expected PasswordRequired with empty password, got {empty_res:?}"
+        );
+
+        // `Archive::read` with wrong password must fail.
+        let wrong_hdr_res = sevenz_rust::Archive::read(
+            &mut std::io::Cursor::new(&combined),
+            combined.len() as u64,
+            sevenz_rust::Password::from(wrong_pw).as_ref(),
+        );
+        assert!(
+            wrong_hdr_res.is_err(),
+            "{label}: Archive::read with wrong password must fail, got {wrong_hdr_res:?}"
+        );
+
+        // `Archive::read` with right password must succeed and list "movie.mkv".
+        let ok_arch = sevenz_rust::Archive::read(
+            &mut std::io::Cursor::new(&combined),
+            combined.len() as u64,
+            sevenz_rust::Password::from(pw).as_ref(),
+        )
+        .expect("Archive::read with right password must succeed");
+        assert_eq!(ok_arch.files.len(), 1);
+        assert_eq!(ok_arch.files[0].name(), "movie.mkv");
+
+        // Extraction with wrong password returns WrongPassword and leaves no files.
+        let out_wrong = dir.path().join(format!("out_wrong_{label}"));
+        let bad_cands = vec![PasswordCandidate {
+            source: "manual".into(),
+            value: wrong_pw.into(),
+        }];
+        match extract_archive_set_with_options(
+            &vols[0],
+            &vols,
+            &out_wrong,
+            ExtractOptions {
+                flat: false,
+                keep_broken: false,
+            },
+            &bad_cands,
+            None,
+        )
+        .unwrap()
+        {
+            ExtractOutcome::WrongPassword { encrypted: true } => {}
+            other => panic!("{label}: expected WrongPassword, got {other:?}"),
+        }
+        assert!(std::fs::read_dir(&out_wrong).unwrap().next().is_none());
+
+        // Extraction with right password returns Success and exact payload bytes.
+        let out_ok = dir.path().join(format!("out_ok_{label}"));
+        let good_cands = vec![
+            PasswordCandidate {
+                source: "password_file:1".into(),
+                value: wrong_pw.into(),
+            },
+            PasswordCandidate {
+                source: "manual".into(),
+                value: pw.into(),
+            },
+        ];
+        match extract_archive_set_with_options(
+            &vols[0],
+            &vols,
+            &out_ok,
+            ExtractOptions {
+                flat: false,
+                keep_broken: false,
+            },
+            &good_cands,
+            None,
+        )
+        .unwrap()
+        {
+            ExtractOutcome::Success(rep) => {
+                assert_eq!(rep.format, ArchiveFormat::SevenZ);
+                assert!(rep.encrypted);
+                assert_eq!(rep.used_password_source.as_deref(), Some("manual"));
+                assert_eq!(rep.source_volumes, vols);
+                assert_eq!(std::fs::read(out_ok.join("movie.mkv")).unwrap(), payload);
+            }
+            other => panic!("{label}: expected Success, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn test_resolve_password_candidates_preserves_whitespace_and_nzb_meta_extract() {
+    let dir = tempdir().unwrap();
+
+    // 1. Each source preserves leading/trailing whitespace first, followed by trimmed fallback.
+    let pw_file = dir.path().join("passwords.txt");
+    std::fs::write(&pw_file, "   \r\n secret \r\n\nplain_pw\n").unwrap();
+
+    let manual_only = resolve_password_candidates(Some(" secret "), None, None, None, None);
+    assert_eq!(
+        manual_only
+            .iter()
+            .map(|c| (c.source.as_str(), c.value.as_str()))
+            .collect::<Vec<_>>(),
+        vec![("manual", " secret "), ("manual:trimmed", "secret")]
+    );
+
+    let name_only = resolve_password_candidates(None, Some(" secret "), None, None, None);
+    assert_eq!(
+        name_only
+            .iter()
+            .map(|c| (c.source.as_str(), c.value.as_str()))
+            .collect::<Vec<_>>(),
+        vec![("filename", " secret "), ("filename:trimmed", "secret")]
+    );
+
+    let meta_only = resolve_password_candidates(None, None, Some(" secret "), None, None);
+    assert_eq!(
+        meta_only
+            .iter()
+            .map(|c| (c.source.as_str(), c.value.as_str()))
+            .collect::<Vec<_>>(),
+        vec![("nzb_meta", " secret "), ("nzb_meta:trimmed", "secret")]
+    );
+
+    let idx_only = resolve_password_candidates(None, None, None, Some(" secret "), None);
+    assert_eq!(
+        idx_only
+            .iter()
+            .map(|c| (c.source.as_str(), c.value.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("indexer_header", " secret "),
+            ("indexer_header:trimmed", "secret"),
+        ]
+    );
+
+    let file_only = resolve_password_candidates(None, None, None, None, Some(&pw_file));
+    assert_eq!(
+        file_only
+            .iter()
+            .map(|c| (c.source.as_str(), c.value.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("password_file:2", " secret "),
+            ("password_file:2:trimmed", "secret"),
+            ("password_file:4", "plain_pw"),
+        ]
+    );
+
+    // Precedence order across all 5 sources with deduplication.
+    let combined = resolve_password_candidates(
+        Some(" m_pw "),
+        Some(" f_pw "),
+        Some(" n_pw "),
+        Some(" i_pw "),
+        Some(&pw_file),
+    );
+    assert_eq!(
+        combined
+            .iter()
+            .map(|c| (c.source.as_str(), c.value.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("manual", " m_pw "),
+            ("manual:trimmed", "m_pw"),
+            ("filename", " f_pw "),
+            ("filename:trimmed", "f_pw"),
+            ("nzb_meta", " n_pw "),
+            ("nzb_meta:trimmed", "n_pw"),
+            ("indexer_header", " i_pw "),
+            ("indexer_header:trimmed", "i_pw"),
+            ("password_file:2", " secret "),
+            ("password_file:2:trimmed", "secret"),
+            ("password_file:4", "plain_pw"),
+        ]
+    );
+
+    // 2. `extract_nzb_meta_password` and `parse_nzb` both preserve leading/trailing spaces
+    //    inside `<meta type="password">`, ignore blank/empty tags, and stop at `</head>` / `<file>`.
+    let nzb_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+  <head>
+    <meta type="title">Release</meta>
+    <meta type="password"> lead trail </meta>
+    <meta type="password">   </meta>
+  </head>
+  <file poster="p" date="1700000000" subject="&quot;a.bin&quot; yEnc (1/1)">
+    <groups><group>alt.binaries.test</group></groups>
+    <segments><segment bytes="10" number="1">m1@test</segment></segments>
+  </file>
+</nzb>"#;
+    assert_eq!(
+        crate::nzb::extract_nzb_meta_password(nzb_xml).as_deref(),
+        Some(" lead trail ")
+    );
+    let parsed = crate::nzb::parse_nzb(nzb_xml.as_bytes(), false).unwrap();
+    assert_eq!(
+        parsed.document.meta.password.as_deref(),
+        Some(" lead trail ")
+    );
+    let roundtrip = crate::nzb::parse_nzb(parsed.document.to_xml().as_bytes(), false).unwrap();
+    assert_eq!(
+        roundtrip.document.meta.password.as_deref(),
+        Some(" lead trail ")
+    );
+
+    let cdata_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<nzb><head><meta TYPE="Password"><![CDATA[ cdata pad ]]></meta></head><file/></nzb>"#;
+    assert_eq!(
+        crate::nzb::extract_nzb_meta_password(cdata_xml).as_deref(),
+        Some(" cdata pad ")
+    );
+
+    let empty_pw_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<nzb><head><meta type="password">   </meta></head><file/></nzb>"#;
+    assert_eq!(crate::nzb::extract_nzb_meta_password(empty_pw_xml), None);
+
+    // 3. End-to-end encrypted 7z extraction with a truly space-padded password AND trimmed fallback.
+    let payload = b"space-padded-password-7z-payload";
+    let padded_vols = create_7z_volumes(
+        &[("padded.txt", payload.as_slice())],
+        &dir.path().join("padded_7z"),
+        "padded",
+        0,
+        Some(" secret "),
+        true,
+    )
+    .unwrap();
+    let out_padded = dir.path().join("out_padded");
+    match extract_archive_set_with_options(
+        &padded_vols[0],
+        &padded_vols,
+        &out_padded,
+        ExtractOptions {
+            flat: false,
+            keep_broken: false,
+        },
+        &manual_only,
+        None,
+    )
+    .unwrap()
+    {
+        ExtractOutcome::Success(rep) => {
+            assert_eq!(rep.used_password_source.as_deref(), Some("manual"));
+            assert_eq!(
+                std::fs::read(out_padded.join("padded.txt")).unwrap(),
+                payload
+            );
+        }
+        other => panic!("expected Success with space-padded password, got {other:?}"),
+    }
+
+    let trimmed_vols = create_7z_volumes(
+        &[("trimmed.txt", payload.as_slice())],
+        &dir.path().join("trimmed_7z"),
+        "trimmed",
+        0,
+        Some("secret"),
+        true,
+    )
+    .unwrap();
+    let out_trimmed = dir.path().join("out_trimmed");
+    match extract_archive_set_with_options(
+        &trimmed_vols[0],
+        &trimmed_vols,
+        &out_trimmed,
+        ExtractOptions {
+            flat: false,
+            keep_broken: false,
+        },
+        &manual_only,
+        None,
+    )
+    .unwrap()
+    {
+        ExtractOutcome::Success(rep) => {
+            assert_eq!(rep.used_password_source.as_deref(), Some("manual:trimmed"));
+            assert_eq!(
+                std::fs::read(out_trimmed.join("trimmed.txt")).unwrap(),
+                payload
+            );
+        }
+        other => panic!("expected Success via trimmed fallback password, got {other:?}"),
+    }
+}

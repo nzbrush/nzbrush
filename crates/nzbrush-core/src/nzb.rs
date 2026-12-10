@@ -635,7 +635,11 @@ pub fn parse_nzb(raw: &[u8], allow_incomplete: bool) -> Result<NzbParseReport> {
                                         }
                                     }
                                 }
-                                "password" => meta.password = Some(val),
+                                "password" => {
+                                    if let Some(pw) = normalize_meta_password(&text_buf) {
+                                        meta.password = Some(pw);
+                                    }
+                                }
                                 "category" => {
                                     if !val.is_empty() {
                                         if meta.category.is_none() {
@@ -786,6 +790,82 @@ pub fn parse_nzb(raw: &[u8], allow_incomplete: bool) -> Result<NzbParseReport> {
         recovered_segments,
         filename_password,
     })
+}
+
+fn normalize_meta_password(text: &str) -> Option<String> {
+    let raw = text.trim_matches(|c| c == '\r' || c == '\n');
+    if raw.trim().is_empty() {
+        None
+    } else {
+        Some(raw.to_string())
+    }
+}
+
+/// Quickly extract `<meta type="password">` from an NZB XML document's `<head>`
+/// without parsing `<file>` or `<segment>` entries.
+pub fn extract_nzb_meta_password(nzb_xml: &str) -> Option<String> {
+    let mut reader = Reader::from_str(nzb_xml);
+    reader.config_mut().trim_text(false);
+    reader.config_mut().check_end_names = false;
+
+    let mut in_password_meta = false;
+    let mut text_buf = String::new();
+    let mut found: Option<String> = None;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                let local = e.local_name();
+                if local.as_ref().eq_ignore_ascii_case(b"file") {
+                    break;
+                }
+                if local.as_ref().eq_ignore_ascii_case(b"meta") {
+                    let is_pw = e.attributes().flatten().any(|attr| {
+                        attr.key.as_ref().eq_ignore_ascii_case(b"type")
+                            && attr
+                                .unescape_value()
+                                .ok()
+                                .is_some_and(|v| v.eq_ignore_ascii_case("password"))
+                    });
+                    in_password_meta = is_pw;
+                    text_buf.clear();
+                }
+            }
+            Ok(Event::Empty(e)) => {
+                if e.local_name().as_ref().eq_ignore_ascii_case(b"file") {
+                    break;
+                }
+            }
+            Ok(Event::Text(e)) if in_password_meta => {
+                let s = e
+                    .unescape()
+                    .map(|v| v.into_owned())
+                    .unwrap_or_else(|_| String::from_utf8_lossy(e.as_ref()).into_owned());
+                text_buf.push_str(&s);
+            }
+            Ok(Event::CData(e)) if in_password_meta => {
+                text_buf.push_str(&String::from_utf8_lossy(e.as_ref()));
+            }
+            Ok(Event::End(e)) => {
+                let local = e.local_name();
+                if local.as_ref().eq_ignore_ascii_case(b"meta") {
+                    if in_password_meta {
+                        if let Some(pw) = normalize_meta_password(&text_buf) {
+                            found = Some(pw);
+                        }
+                        in_password_meta = false;
+                        text_buf.clear();
+                    }
+                } else if local.as_ref().eq_ignore_ascii_case(b"head") {
+                    break;
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+
+    found
 }
 
 /// Extract password from `name{{password}}` syntax.

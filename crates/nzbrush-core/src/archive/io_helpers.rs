@@ -265,32 +265,43 @@ pub fn resolve_password_candidates(
 ) -> Vec<PasswordCandidate> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    let mut push = |source: &str, pw: &str| {
-        let p = pw.trim();
-        if !p.is_empty() && seen.insert(p.to_string()) {
+    let mut push_one = |source: String, value: &str| {
+        if !value.is_empty() && seen.insert(value.to_string()) {
             out.push(PasswordCandidate {
-                source: source.to_string(),
-                value: p.to_string(),
+                source,
+                value: value.to_string(),
             });
+        }
+    };
+    let mut push_exact_and_trimmed = |source: &str, raw: &str, skip_blank: bool| {
+        if raw.is_empty() || (skip_blank && raw.trim().is_empty()) {
+            return;
+        }
+        // Preserve leading/trailing spaces verbatim first so space-padded archive passwords
+        // work, then queue the trimmed variant as a fallback under a distinct source tag.
+        push_one(source.to_string(), raw);
+        let trimmed = raw.trim();
+        if trimmed != raw && !trimmed.is_empty() {
+            push_one(format!("{source}:trimmed"), trimmed);
         }
     };
 
     if let Some(p) = manual {
-        push("manual", p);
+        push_exact_and_trimmed("manual", p, false);
     }
     if let Some(p) = name_pw {
-        push("filename", p);
+        push_exact_and_trimmed("filename", p, false);
     }
     if let Some(p) = nzb_meta_pw {
-        push("nzb_meta", p);
+        push_exact_and_trimmed("nzb_meta", p, false);
     }
     if let Some(p) = indexer_header_pw {
-        push("indexer_header", p);
+        push_exact_and_trimmed("indexer_header", p, false);
     }
     if let Some(pf) = password_file {
         if let Ok(content) = std::fs::read_to_string(pf) {
             for (idx, line) in content.lines().enumerate() {
-                push(&format!("password_file:{}", idx + 1), line);
+                push_exact_and_trimmed(&format!("password_file:{}", idx + 1), line, true);
             }
         }
     }

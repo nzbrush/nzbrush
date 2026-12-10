@@ -439,7 +439,8 @@ impl StateStore {
                 duplicate_of TEXT,
                 published INTEGER NOT NULL DEFAULT 0,
                 stage_log_json TEXT NOT NULL DEFAULT '[]',
-                nzb_xml TEXT
+                nzb_xml TEXT,
+                indexer_password TEXT
             );
 
             CREATE TABLE IF NOT EXISTS job_files (
@@ -661,6 +662,24 @@ impl StateStore {
                 [],
             )
             .map_err(|e| NzbError::Database(e.to_string()))?;
+        }
+
+        // Idempotent schema upgrade for pre-existing databases lacking jobs.indexer_password.
+        let mut job_cols = std::collections::HashSet::new();
+        {
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(jobs)")
+                .map_err(|e| NzbError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .map_err(|e| NzbError::Database(e.to_string()))?;
+            for row in rows {
+                job_cols.insert(row.map_err(|e| NzbError::Database(e.to_string()))?);
+            }
+        }
+        if !job_cols.contains("indexer_password") {
+            conn.execute("ALTER TABLE jobs ADD COLUMN indexer_password TEXT", [])
+                .map_err(|e| NzbError::Database(e.to_string()))?;
         }
         Ok(())
     }
@@ -1122,5 +1141,205 @@ mod tests {
         assert!(store.delete_history_item("url_attempt").unwrap());
         assert!(store.retry_source("url_attempt").unwrap().is_none());
         assert!(!store.history_retry_available("url_attempt").unwrap());
+    }
+
+    #[test]
+    fn indexer_password_and_nzb_xml_migrate_and_survive_reopen_and_rekey() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("legacy_state.db");
+
+        // Create a pre-migration `jobs` table lacking `indexer_password`.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE jobs (
+                    nzo_id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    source_json TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    priority INTEGER NOT NULL,
+                    pp_level INTEGER NOT NULL,
+                    script TEXT NOT NULL,
+                    password TEXT,
+                    status TEXT NOT NULL,
+                    paused INTEGER NOT NULL,
+                    fail_message TEXT NOT NULL,
+                    recovered_incomplete INTEGER NOT NULL,
+                    recovered_files INTEGER NOT NULL,
+                    recovered_segments INTEGER NOT NULL,
+                    warnings_json TEXT NOT NULL,
+                    content_hash TEXT NOT NULL,
+                    failure_url TEXT,
+                    work_dir TEXT NOT NULL,
+                    final_dir TEXT,
+                    queue_order INTEGER NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    completed_at INTEGER,
+                    bytes_total INTEGER NOT NULL,
+                    bytes_downloaded INTEGER NOT NULL,
+                    post_date INTEGER,
+                    retry_count INTEGER NOT NULL DEFAULT 0,
+                    pre_check_done INTEGER NOT NULL DEFAULT 0,
+                    duplicate_of TEXT,
+                    published INTEGER NOT NULL DEFAULT 0,
+                    stage_log_json TEXT NOT NULL DEFAULT '[]',
+                    nzb_xml TEXT
+                );
+                "#,
+            )
+            .unwrap();
+        }
+
+        let store = StateStore::open(&db_path).unwrap();
+        {
+            let conn = store.conn.lock();
+            let mut stmt = conn.prepare("PRAGMA table_info(jobs)").unwrap();
+            let cols: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            assert!(cols.iter().any(|c| c == "indexer_password"));
+        }
+
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+ <head>
+  <meta type="password">meta-pw</meta>
+ </head>
+ <file poster="p" date="1700000000" subject="&quot;archive.rar&quot; yEnc (1/1)">
+  <groups><group>alt.test</group></groups>
+  <segments>
+   <segment bytes="100" number="1">seg1@test.invalid</segment>
+  </segments>
+ </file>
+</nzb>"#;
+        let doc = crate::nzb::parse_nzb(xml.as_bytes(), false)
+            .unwrap()
+            .document;
+
+        let job = JobRecord {
+            nzo_id: "pw_old".into(),
+            name: "PasswordJob".into(),
+            source: JobSource {
+                kind: "url".into(),
+                origin: "http://idx.invalid/get".into(),
+                original_filename: Some("pw.nzb".into()),
+            },
+            category: "*".into(),
+            priority: Priority::Normal,
+            pp_level: PostProcessLevel::Delete,
+            script: String::new(),
+            password: None,
+            status: JobStatus::Failed,
+            paused: false,
+            fail_message: "Wrong password".into(),
+            recovered_incomplete: false,
+            recovered_files: 0,
+            recovered_segments: 0,
+            warnings: Vec::new(),
+            content_hash: doc.content_hash.clone(),
+            failure_url: None,
+            work_dir: dir.path().join("work_pw"),
+            final_dir: None,
+            queue_order: 1,
+            created_at: 1_700_000_000,
+            completed_at: Some(1_700_000_100),
+            bytes_total: 100,
+            bytes_downloaded: 100,
+            post_date: None,
+            retry_count: 0,
+            pre_check_done: false,
+            duplicate_of: None,
+            published: false,
+            stage_log: Vec::new(),
+        };
+        store.insert_job(&job, &doc).unwrap();
+        assert_eq!(store.get_job_indexer_password("pw_old").unwrap(), None);
+        assert_eq!(store.get_job_indexer_password("missing_id").unwrap(), None);
+        assert_eq!(store.get_job_nzb_xml("missing_id").unwrap(), None);
+
+        store
+            .set_job_indexer_password("pw_old", "header-pw")
+            .unwrap();
+        assert_eq!(
+            store.get_job_indexer_password("pw_old").unwrap().as_deref(),
+            Some("header-pw")
+        );
+        let stored_xml = store
+            .get_job_nzb_xml("pw_old")
+            .unwrap()
+            .expect("nzb_xml should be stored");
+        assert!(stored_xml.contains("<meta type=\"password\">meta-pw</meta>"));
+
+        // Replacing a Fetching placeholder populates nzb_xml and preserves indexer_password.
+        let mut placeholder = job.clone();
+        placeholder.nzo_id = "pw_placeholder".into();
+        placeholder.status = JobStatus::Fetching;
+        placeholder.queue_order = 2;
+        store.insert_placeholder_job(&placeholder).unwrap();
+        assert_eq!(store.get_job_nzb_xml("pw_placeholder").unwrap(), None);
+        store
+            .set_job_indexer_password("pw_placeholder", "placeholder-hdr-pw")
+            .unwrap();
+        placeholder.status = JobStatus::Queued;
+        assert!(store
+            .replace_placeholder_job_with_nzb(&placeholder, &doc)
+            .unwrap());
+        assert_eq!(
+            store
+                .get_job_indexer_password("pw_placeholder")
+                .unwrap()
+                .as_deref(),
+            Some("placeholder-hdr-pw")
+        );
+        assert!(store
+            .get_job_nzb_xml("pw_placeholder")
+            .unwrap()
+            .unwrap()
+            .contains("<meta type=\"password\">meta-pw</meta>"));
+
+        // Close and reopen StateStore (also verifies migration is idempotent).
+        drop(store);
+        let store = StateStore::open(&db_path).unwrap();
+        assert_eq!(
+            store.get_job_indexer_password("pw_old").unwrap().as_deref(),
+            Some("header-pw")
+        );
+        assert!(store
+            .get_job_nzb_xml("pw_old")
+            .unwrap()
+            .unwrap()
+            .contains("<meta type=\"password\">meta-pw</meta>"));
+
+        // Rekeying a failed job for retry preserves both indexer_password and nzb_xml.
+        assert!(store
+            .rekey_failed_job_for_retry("pw_old", "pw_new")
+            .unwrap());
+        assert_eq!(store.get_job_indexer_password("pw_old").unwrap(), None);
+        assert_eq!(store.get_job_nzb_xml("pw_old").unwrap(), None);
+        assert_eq!(
+            store.get_job_indexer_password("pw_new").unwrap().as_deref(),
+            Some("header-pw")
+        );
+        assert!(store
+            .get_job_nzb_xml("pw_new")
+            .unwrap()
+            .unwrap()
+            .contains("<meta type=\"password\">meta-pw</meta>"));
+
+        // Survives another close and reopen after rekey.
+        drop(store);
+        let store = StateStore::open(&db_path).unwrap();
+        assert_eq!(
+            store.get_job_indexer_password("pw_new").unwrap().as_deref(),
+            Some("header-pw")
+        );
+        assert!(store
+            .get_job_nzb_xml("pw_new")
+            .unwrap()
+            .unwrap()
+            .contains("<meta type=\"password\">meta-pw</meta>"));
     }
 }
