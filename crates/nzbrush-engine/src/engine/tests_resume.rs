@@ -5586,3 +5586,599 @@ async fn test_extensionless_containers_with_nested_par2_missing_seg0_not_misclas
         srv.abort();
     }
 }
+
+#[tokio::test]
+async fn test_obfuscated_containers_with_wiped_inner_par2_header_mode_a_b_c_complete() {
+    use nzbrush_core::archive::create_rar5_volumes;
+    use nzbrush_core::par2::{create_par2_set, load_par2_files};
+
+    let tmp = tempfile::tempdir().unwrap();
+
+    // =========================================================================
+    // Mode A (ec3_tarb_seg0_seg16): Obfuscated `.tar` holding `notes.txt`,
+    // `extra.dat`, `inner.par2`, `inner.vol00+04.par2`, protected by an outer
+    // obfuscated PAR2 set (`z9x8c7v6` + `m5n6b7v8`). Missing BOTH seg 0 AND the
+    // interior segment covering the TAR headers before `inner.par2` /
+    // `inner.vol00+04.par2` causes `is_par2_file_path` to heuristically classify
+    // the damaged `.tar` as a PAR2 file containing `inner_set_id < outer_set_id`
+    // with fewer recovery slices than input slices.
+    // Primary outer PAR2 MUST run first, repair & rename `t5y6u7i8 -> tb_*.tar`,
+    // skip the stale heuristic-only inner set, unpack, verify nested PAR2, and
+    // publish `notes.txt` + `extra.dat` byte-for-byte.
+    // =========================================================================
+    {
+        let inner_dir = tmp.path().join("mode_a_inner");
+        let outer_dir = tmp.path().join("mode_a_outer");
+        std::fs::create_dir_all(&inner_dir).unwrap();
+        std::fs::create_dir_all(&outer_dir).unwrap();
+
+        let notes = test_deterministic_payload(0x0EC3_A001, 4096);
+        let extra = test_deterministic_payload(0x0EC3_A002, 32 * 1024);
+        let notes_path = inner_dir.join("notes.txt");
+        let extra_path = inner_dir.join("extra.dat");
+        std::fs::write(&notes_path, &notes).unwrap();
+        std::fs::write(&extra_path, &extra).unwrap();
+
+        let inner_par2_paths = create_par2_set(
+            &[notes_path, extra_path],
+            &inner_dir,
+            "inner",
+            4096,
+            &[(0, 4)],
+        )
+        .unwrap();
+        let inner_idx = std::fs::read(&inner_par2_paths[0]).unwrap();
+        let inner_vol = std::fs::read(&inner_par2_paths[1]).unwrap();
+        let inner_sid = *load_par2_files(&inner_par2_paths)
+            .unwrap()
+            .keys()
+            .next()
+            .unwrap();
+
+        let tar_bytes = build_ustar_fixture(&[
+            ("notes.txt", notes.as_slice()),
+            ("extra.dat", extra.as_slice()),
+            ("inner.par2", inner_idx.as_slice()),
+            ("inner.vol00+04.par2", inner_vol.as_slice()),
+        ]);
+
+        // Deterministically choose a canonical `.tar` filename whose outer PAR2
+        // `set_id` sorts AFTER `inner_sid` (`inner_sid < outer_sid`) so Mode A
+        // would run the bogus inner heuristic set first without batch ordering.
+        let mut chosen_outer = None;
+        for attempt in 0u32..128 {
+            let candidate_name = format!("tb_{attempt}.tar");
+            let candidate_path = outer_dir.join(&candidate_name);
+            std::fs::write(&candidate_path, &tar_bytes).unwrap();
+            let base = format!("outer_a_{attempt}");
+            let par2_paths = create_par2_set(
+                std::slice::from_ref(&candidate_path),
+                &outer_dir,
+                &base,
+                4096,
+                &[(0, 16)],
+            )
+            .unwrap();
+            let outer_sid = *load_par2_files(&par2_paths).unwrap().keys().next().unwrap();
+            if inner_sid < outer_sid {
+                chosen_outer = Some((
+                    candidate_name,
+                    outer_sid,
+                    std::fs::read(&par2_paths[0]).unwrap(),
+                    std::fs::read(&par2_paths[1]).unwrap(),
+                ));
+                break;
+            }
+        }
+        let (canonical_tar_name, outer_sid, outer_idx, outer_vol) = chosen_outer
+            .expect("must find canonical .tar name with inner_sid < outer_sid for Mode A");
+        assert!(inner_sid < outer_sid);
+
+        // Locate the TAR header immediately before `inner.par2` and verify that
+        // dropping seg 0 + the interior 4096-byte segment covering both
+        // `inner.par2`'s and `inner.vol00+04.par2`'s TAR headers makes
+        // `is_par2_file_path` heuristically classify the damaged `.tar` as PAR2.
+        let seg_sz = 4096usize;
+        let inner_idx_off = tar_bytes
+            .windows(inner_idx.len())
+            .position(|w| w == inner_idx.as_slice())
+            .unwrap();
+        let inner_tar_hdr_off = inner_idx_off - 512;
+        let interior_seg = inner_tar_hdr_off / seg_sz;
+        assert!(interior_seg > 0);
+
+        let mut damaged_tar = tar_bytes.clone();
+        damaged_tar[0..seg_sz].fill(0);
+        let int_start = interior_seg * seg_sz;
+        let int_end = ((interior_seg + 1) * seg_sz).min(damaged_tar.len());
+        damaged_tar[int_start..int_end].fill(0);
+        let probe_damaged = tmp.path().join("t5y6u7i8_mode_a_probe");
+        std::fs::write(&probe_damaged, &damaged_tar).unwrap();
+        assert!(
+            crate::postproc::is_par2_file_path(&probe_damaged),
+            "Mode A fixture must trigger zero-prefixed heuristic PAR2 classification on damaged .tar"
+        );
+        let probe_sets = load_par2_files(&[probe_damaged]).unwrap();
+        let probe_inner = probe_sets
+            .get(&inner_sid)
+            .expect("Mode A damaged .tar must expose inner PAR2 set");
+        assert!(
+            probe_inner.recovery_slices.len() < probe_inner.total_input_slices(),
+            "Mode A fixture must have fewer inner recovery slices ({}) than input slices ({})",
+            probe_inner.recovery_slices.len(),
+            probe_inner.total_input_slices()
+        );
+
+        for (label, serial) in [("mode_a_tar_serial", true), ("mode_a_tar_parallel", false)] {
+            let (nzb_xml, mut bodies, file_mids) = build_multi_seg_nzb_fixture(
+                label,
+                &[
+                    ("t5y6u7i8", tar_bytes.as_slice(), seg_sz),
+                    ("z9x8c7v6", outer_idx.as_slice(), 16 * 1024),
+                    ("m5n6b7v8", outer_vol.as_slice(), 16 * 1024),
+                ],
+            );
+            assert!(bodies.remove(&file_mids[0][0]).is_some());
+            assert!(bodies.remove(&file_mids[0][interior_seg]).is_some());
+
+            let (port, _requested, srv) = spawn_obf_par2_mock_nntp(bodies).await;
+            let engine = NzbEngine::new(make_obf_par2_test_config(
+                &tmp.path().join(format!("data_{label}")),
+                port,
+                serial,
+            ))
+            .unwrap();
+            let nzo_id = engine
+                .add_nzb_bytes(
+                    &format!("{label}.nzb"),
+                    nzb_xml.as_bytes(),
+                    AddJobOptions {
+                        name: Some(format!("ModeA_{label}")),
+                        pp: Some(PostProcessLevel::Delete),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap()
+                .nzo_ids[0]
+                .clone();
+
+            engine.run_until_idle().await.unwrap();
+
+            let done = engine.get_job(&nzo_id).unwrap().unwrap();
+            assert_eq!(
+                done.status,
+                JobStatus::Completed,
+                "{label}: outer PAR2 must repair & rename {canonical_tar_name} before skipping bogus inner set: fail_message={:?}, stage_log={:?}",
+                done.fail_message,
+                done.stage_log
+            );
+            assert!(done.fail_message.is_empty());
+            let final_dir = done.final_dir.unwrap();
+            assert_eq!(std::fs::read(final_dir.join("notes.txt")).unwrap(), notes);
+            assert_eq!(std::fs::read(final_dir.join("extra.dat")).unwrap(), extra);
+            assert!(!final_dir.join("t5y6u7i8").exists());
+            assert!(!final_dir.join(&canonical_tar_name).exists());
+            assert!(!final_dir.join("inner.par2").exists());
+            assert!(!final_dir.join("inner.vol00+04.par2").exists());
+            assert!(!final_dir.join("z9x8c7v6").exists());
+            assert!(!final_dir.join("m5n6b7v8").exists());
+            let inner_short = format!(
+                "{:02x}{:02x}{:02x}{:02x}",
+                inner_sid[0], inner_sid[1], inner_sid[2], inner_sid[3]
+            );
+            let outer_short = format!(
+                "{:02x}{:02x}{:02x}{:02x}",
+                outer_sid[0], outer_sid[1], outer_sid[2], outer_sid[3]
+            );
+            let all_actions: Vec<&str> = done
+                .stage_log
+                .iter()
+                .flat_map(|s| s.actions.iter().map(String::as_str))
+                .collect();
+            assert!(
+                all_actions
+                    .iter()
+                    .any(|a| a.starts_with(&format!("PAR2 set {outer_short}:"))),
+                "{label}: expected outer PAR2 set {outer_short} verification in stage_log={:?}",
+                done.stage_log
+            );
+            assert!(
+                !all_actions
+                    .iter()
+                    .any(|a| a.starts_with(&format!("PAR2 set {inner_short}:"))),
+                "{label}: stale heuristic inner PAR2 set {inner_short} must be skipped in outer Step 1: stage_log={:?}",
+                done.stage_log
+            );
+            assert!(
+                all_actions
+                    .iter()
+                    .any(|a| a.starts_with(&format!("Nested PAR2 set {inner_short}:"))),
+                "{label}: expected nested PAR2 set {inner_short} verification after unpack: stage_log={:?}",
+                done.stage_log
+            );
+            srv.abort();
+        }
+    }
+
+    // =========================================================================
+    // Mode B (ec3_m0b16k_seg0_67_last / ec4_zxa_seg0_last): Obfuscated stored
+    // (`-m0`) RAR5 archive holding `notes.txt`, `extra.dat`, `inner.par2`,
+    // `inner.vol00+07.par2`, protected by an outer obfuscated PAR2 set with
+    // `outer_sid < inner_sid`. Missing seg 0 + the interior segment covering the
+    // RAR `HEAD_FILE` before `inner.par2` / `inner.vol00+07.par2` + the final
+    // segment (wiping `HEAD_ENDARC`) makes `is_par2_file_path` classify the
+    // damaged RAR as a heuristic PAR2 file whose inner set is repairable
+    // (`available_recovery_slices >= total_input_slices`).
+    // Without skipping/pruning stale heuristic sets after the outer set renames
+    // `r7t8y9u0 -> m0b_*.rar`, `repair_par2_set` opens `r7t8y9u0` -> ENOENT ->
+    // job enters `Paused`. With the fix, job MUST complete cleanly.
+    // =========================================================================
+    {
+        let inner_dir = tmp.path().join("mode_b_inner");
+        let outer_dir = tmp.path().join("mode_b_outer");
+        std::fs::create_dir_all(&inner_dir).unwrap();
+        std::fs::create_dir_all(&outer_dir).unwrap();
+
+        let seg_sz = 4096usize;
+        let notes = test_deterministic_payload(0x0EC3_B001, 4096);
+        let notes_path = inner_dir.join("notes.txt");
+        let extra_path = inner_dir.join("extra.dat");
+        std::fs::write(&notes_path, &notes).unwrap();
+
+        // Probe once to determine the exact `extra.dat` length (within 8193..=16000
+        // so `total_input_slices <= 5` and RAR5 vint header sizes stay constant)
+        // that simultaneously gives:
+        //   - 4-byte-aligned `inner.vol00+07.par2` offset inside the `-m0` RAR5
+        //   - `inner.par2` HEAD_FILE + body + `inner.vol00+07.par2` HEAD_FILE all
+        //     inside one interior 4096-byte segment
+        //   - a short trailing final segment (32..=72 bytes) wiping HEAD_ENDARC
+        //     while leaving Main/FileDesc/IFSC and >= 5 RecvSlic packets intact.
+        let probe_extra = test_deterministic_payload(0x0EC3_B002, 9216);
+        std::fs::write(&extra_path, &probe_extra).unwrap();
+        let probe_par2 = create_par2_set(
+            &[notes_path.clone(), extra_path.clone()],
+            &inner_dir,
+            "probe_b",
+            4096,
+            &[(0, 7)],
+        )
+        .unwrap();
+        let probe_idx = std::fs::read(&probe_par2[0]).unwrap();
+        let probe_vol = std::fs::read(&probe_par2[1]).unwrap();
+        let probe_rar_path = create_rar5_volumes(
+            &[
+                ("notes.txt", notes.as_slice()),
+                ("extra.dat", probe_extra.as_slice()),
+                ("inner.par2", probe_idx.as_slice()),
+                ("inner.vol00+07.par2", probe_vol.as_slice()),
+            ],
+            &inner_dir,
+            &["probe_b.rar".to_string()],
+            false,
+            None,
+        )
+        .unwrap();
+        let probe_rar = std::fs::read(&probe_rar_path[0]).unwrap();
+        let probe_idx_off = probe_rar
+            .windows(probe_idx.len())
+            .position(|w| w == probe_idx.as_slice())
+            .unwrap();
+        let probe_vol_off = probe_rar[probe_idx_off + probe_idx.len()..]
+            .windows(8)
+            .position(|w| w == b"PAR2\0PKT")
+            .unwrap()
+            + probe_idx_off
+            + probe_idx.len();
+        let align_rem = (4 - (probe_vol_off % 4)) % 4;
+        let mut target_extra_len = None;
+        for delta in (align_rem..=6000).step_by(4) {
+            let cand_len = 9216 + delta;
+            if cand_len > 12288 {
+                continue;
+            }
+            let cand_total = probe_rar.len() + delta;
+            let tail = cand_total % seg_sz;
+            if !(32..=72).contains(&tail) {
+                continue;
+            }
+            let cand_idx_hdr = (probe_idx_off + delta).saturating_sub(64);
+            let cand_vol_off = probe_vol_off + delta;
+            if cand_idx_hdr / seg_sz == cand_vol_off / seg_sz {
+                target_extra_len = Some(cand_len);
+                break;
+            }
+        }
+        let extra_len = target_extra_len
+            .expect("must find aligned extra.dat length for Mode B -m0 RAR5 fixture");
+        let extra = test_deterministic_payload(0x0EC3_B002, extra_len);
+        std::fs::write(&extra_path, &extra).unwrap();
+
+        let inner_par2_paths = create_par2_set(
+            &[notes_path, extra_path],
+            &inner_dir,
+            "inner",
+            4096,
+            &[(0, 7)],
+        )
+        .unwrap();
+        let inner_idx = std::fs::read(&inner_par2_paths[0]).unwrap();
+        let inner_vol = std::fs::read(&inner_par2_paths[1]).unwrap();
+        let inner_sid = *load_par2_files(&inner_par2_paths)
+            .unwrap()
+            .keys()
+            .next()
+            .unwrap();
+
+        // Pick a canonical `.rar` filename whose outer PAR2 `set_id` sorts
+        // BEFORE `inner_sid` (`outer_sid < inner_sid`) to exercise Mode B.
+        let mut chosen_outer = None;
+        for attempt in 0u32..128 {
+            let candidate_name = format!("m0b_{attempt}.rar");
+            let rar_vols = create_rar5_volumes(
+                &[
+                    ("notes.txt", notes.as_slice()),
+                    ("extra.dat", extra.as_slice()),
+                    ("inner.par2", inner_idx.as_slice()),
+                    ("inner.vol00+07.par2", inner_vol.as_slice()),
+                ],
+                &outer_dir,
+                std::slice::from_ref(&candidate_name),
+                false,
+                None,
+            )
+            .unwrap();
+            let base = format!("outer_b_{attempt}");
+            let par2_paths = create_par2_set(
+                std::slice::from_ref(&rar_vols[0]),
+                &outer_dir,
+                &base,
+                4096,
+                &[(0, 16)],
+            )
+            .unwrap();
+            let outer_sid = *load_par2_files(&par2_paths).unwrap().keys().next().unwrap();
+            if outer_sid < inner_sid {
+                chosen_outer = Some((
+                    candidate_name,
+                    outer_sid,
+                    std::fs::read(&rar_vols[0]).unwrap(),
+                    std::fs::read(&par2_paths[0]).unwrap(),
+                    std::fs::read(&par2_paths[1]).unwrap(),
+                ));
+                break;
+            }
+        }
+        let (canonical_rar_name, outer_sid, rar_bytes, outer_idx, outer_vol) = chosen_outer
+            .expect("must find canonical .rar name with outer_sid < inner_sid for Mode B");
+        assert!(outer_sid < inner_sid);
+
+        let idx_off = rar_bytes
+            .windows(inner_idx.len())
+            .position(|w| w == inner_idx.as_slice())
+            .unwrap();
+        let vol_off = rar_bytes[idx_off + inner_idx.len()..]
+            .windows(8)
+            .position(|w| w == b"PAR2\0PKT")
+            .unwrap()
+            + idx_off
+            + inner_idx.len();
+        assert_eq!(vol_off % 4, 0);
+        let interior_seg = vol_off / seg_sz;
+        let last_seg = rar_bytes.len().div_ceil(seg_sz) - 1;
+        assert!(interior_seg > 0 && interior_seg < last_seg);
+
+        let mut damaged_rar = rar_bytes.clone();
+        damaged_rar[0..seg_sz].fill(0);
+        let rar_int_end = ((interior_seg + 1) * seg_sz).min(damaged_rar.len());
+        damaged_rar[interior_seg * seg_sz..rar_int_end].fill(0);
+        damaged_rar[last_seg * seg_sz..].fill(0);
+        let probe_damaged = tmp.path().join("r7t8y9u0_mode_b_probe");
+        std::fs::write(&probe_damaged, &damaged_rar).unwrap();
+        assert!(
+            crate::postproc::is_par2_file_path(&probe_damaged),
+            "Mode B fixture must trigger zero-prefixed heuristic PAR2 classification on damaged -m0 RAR5"
+        );
+        let probe_sets = load_par2_files(&[probe_damaged]).unwrap();
+        let probe_inner = probe_sets
+            .get(&inner_sid)
+            .expect("Mode B damaged -m0 RAR5 must expose inner PAR2 set");
+        assert!(
+            probe_inner.recovery_slices.len() >= probe_inner.total_input_slices(),
+            "Mode B fixture must have enough inner recovery slices ({}) for repairable=true (input={})",
+            probe_inner.recovery_slices.len(),
+            probe_inner.total_input_slices()
+        );
+
+        for (label, serial) in [("mode_b_rar_serial", true), ("mode_b_rar_parallel", false)] {
+            let (nzb_xml, mut bodies, file_mids) = build_multi_seg_nzb_fixture(
+                label,
+                &[
+                    ("r7t8y9u0", rar_bytes.as_slice(), seg_sz),
+                    ("z9x8c7v6", outer_idx.as_slice(), 16 * 1024),
+                    ("m5n6b7v8", outer_vol.as_slice(), 16 * 1024),
+                ],
+            );
+            assert!(bodies.remove(&file_mids[0][0]).is_some());
+            assert!(bodies.remove(&file_mids[0][interior_seg]).is_some());
+            assert!(bodies.remove(file_mids[0].last().unwrap()).is_some());
+
+            let (port, _requested, srv) = spawn_obf_par2_mock_nntp(bodies).await;
+            let engine = NzbEngine::new(make_obf_par2_test_config(
+                &tmp.path().join(format!("data_{label}")),
+                port,
+                serial,
+            ))
+            .unwrap();
+            let nzo_id = engine
+                .add_nzb_bytes(
+                    &format!("{label}.nzb"),
+                    nzb_xml.as_bytes(),
+                    AddJobOptions {
+                        name: Some(format!("ModeB_{label}")),
+                        pp: Some(PostProcessLevel::Delete),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap()
+                .nzo_ids[0]
+                .clone();
+
+            engine.run_until_idle().await.unwrap();
+
+            let done = engine.get_job(&nzo_id).unwrap().unwrap();
+            assert_eq!(
+                done.status,
+                JobStatus::Completed,
+                "{label}: outer PAR2 must repair & rename {canonical_rar_name} without ENOENT/Paused from stale inner set: fail_message={:?}, stage_log={:?}",
+                done.fail_message,
+                done.stage_log
+            );
+            assert!(done.fail_message.is_empty());
+            let final_dir = done.final_dir.unwrap();
+            assert_eq!(std::fs::read(final_dir.join("notes.txt")).unwrap(), notes);
+            assert_eq!(std::fs::read(final_dir.join("extra.dat")).unwrap(), extra);
+            assert!(!final_dir.join("r7t8y9u0").exists());
+            assert!(!final_dir.join(&canonical_rar_name).exists());
+            assert!(!final_dir.join("inner.par2").exists());
+            assert!(!final_dir.join("inner.vol00+07.par2").exists());
+            assert!(!final_dir.join("z9x8c7v6").exists());
+            assert!(!final_dir.join("m5n6b7v8").exists());
+            let inner_short = format!(
+                "{:02x}{:02x}{:02x}{:02x}",
+                inner_sid[0], inner_sid[1], inner_sid[2], inner_sid[3]
+            );
+            let outer_short = format!(
+                "{:02x}{:02x}{:02x}{:02x}",
+                outer_sid[0], outer_sid[1], outer_sid[2], outer_sid[3]
+            );
+            let all_actions: Vec<&str> = done
+                .stage_log
+                .iter()
+                .flat_map(|s| s.actions.iter().map(String::as_str))
+                .collect();
+            assert!(
+                all_actions
+                    .iter()
+                    .any(|a| a.starts_with(&format!("PAR2 set {outer_short}:"))),
+                "{label}: expected outer PAR2 set {outer_short} verification in stage_log={:?}",
+                done.stage_log
+            );
+            assert!(
+                !all_actions
+                    .iter()
+                    .any(|a| a.starts_with(&format!("PAR2 set {inner_short}:"))),
+                "{label}: stale heuristic inner PAR2 set {inner_short} must be skipped in outer Step 1: stage_log={:?}",
+                done.stage_log
+            );
+            assert!(
+                all_actions
+                    .iter()
+                    .any(|a| a.starts_with(&format!("Nested PAR2 set {inner_short}:"))),
+                "{label}: expected nested PAR2 set {inner_short} verification after unpack: stage_log={:?}",
+                done.stage_log
+            );
+            srv.abort();
+        }
+    }
+
+    // =========================================================================
+    // Mode C (Publish safety): A non-archive protected target file claimed by
+    // an outer primary PAR2 set that starts with zero bytes + valid PAR2 packet
+    // chain (so `is_par2_file_path` returns true) MUST NOT be mistakenly
+    // dropped as a PAR2 file during Step 3 publish in `PostProcessLevel::Delete`.
+    // =========================================================================
+    {
+        let inner_dir = tmp.path().join("mode_c_inner");
+        let outer_dir = tmp.path().join("mode_c_outer");
+        std::fs::create_dir_all(&inner_dir).unwrap();
+        std::fs::create_dir_all(&outer_dir).unwrap();
+
+        let dummy_payload = test_deterministic_payload(0x0EC3_C001, 8192);
+        let dummy_path = inner_dir.join("inner_data.bin");
+        std::fs::write(&dummy_path, &dummy_payload).unwrap();
+        let inner_par2_paths = create_par2_set(
+            std::slice::from_ref(&dummy_path),
+            &inner_dir,
+            "embedded",
+            4096,
+            &[(0, 1)],
+        )
+        .unwrap();
+        let embedded_par2 = std::fs::read(&inner_par2_paths[1]).unwrap();
+
+        // Extensionless protected target starting with 64 zero bytes followed by
+        // a contiguous PAR2 packet chain so `is_par2_file_path` returns `true`.
+        let mut zero_blob = vec![0u8; 64];
+        zero_blob.extend_from_slice(&embedded_par2);
+        let target_path = outer_dir.join("payload_blob");
+        std::fs::write(&target_path, &zero_blob).unwrap();
+        assert!(
+            crate::postproc::is_par2_file_path(&target_path),
+            "Mode C target must match heuristic is_par2_file_path to test publish guard"
+        );
+
+        let outer_par2 = create_par2_set(
+            std::slice::from_ref(&target_path),
+            &outer_dir,
+            "outer_c",
+            4096,
+            &[(0, 4)],
+        )
+        .unwrap();
+        let outer_idx = std::fs::read(&outer_par2[0]).unwrap();
+        let outer_vol = std::fs::read(&outer_par2[1]).unwrap();
+
+        let (nzb_xml, bodies, _file_mids) = build_multi_seg_nzb_fixture(
+            "mode_c_publish",
+            &[
+                ("payload_blob", zero_blob.as_slice(), 4096),
+                ("outer_c.par2", outer_idx.as_slice(), 16 * 1024),
+                ("outer_c.vol00+04.par2", outer_vol.as_slice(), 16 * 1024),
+            ],
+        );
+
+        let (port, _requested, srv) = spawn_obf_par2_mock_nntp(bodies).await;
+        let engine = NzbEngine::new(make_obf_par2_test_config(
+            &tmp.path().join("data_mode_c"),
+            port,
+            true,
+        ))
+        .unwrap();
+        let nzo_id = engine
+            .add_nzb_bytes(
+                "mode_c_publish.nzb",
+                nzb_xml.as_bytes(),
+                AddJobOptions {
+                    name: Some("ModeCPublishGuard".into()),
+                    pp: Some(PostProcessLevel::Delete),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .nzo_ids[0]
+            .clone();
+
+        engine.run_until_idle().await.unwrap();
+
+        let done = engine.get_job(&nzo_id).unwrap().unwrap();
+        assert_eq!(
+            done.status,
+            JobStatus::Completed,
+            "Mode C: protected zero-prefixed target must complete and be published: fail_message={:?}, stage_log={:?}",
+            done.fail_message,
+            done.stage_log
+        );
+        let final_dir = done.final_dir.unwrap();
+        assert_eq!(
+            std::fs::read(final_dir.join("payload_blob")).unwrap(),
+            zero_blob,
+            "Mode C: claimed protected target file must NOT be dropped as a PAR2 file during publish"
+        );
+        assert!(!final_dir.join("outer_c.par2").exists());
+        assert!(!final_dir.join("outer_c.vol00+04.par2").exists());
+        srv.abort();
+    }
+}
