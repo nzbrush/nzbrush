@@ -4410,3 +4410,152 @@ async fn test_non_obfuscated_index_only_par2_still_fails_fast_on_missing_article
 
     srv.abort();
 }
+
+#[tokio::test]
+async fn test_rar5_embedded_rr_repairs_missing_article_without_par2() {
+    use nzbrush_core::archive::create_rar5_volumes;
+    use nzbrush_core::rar_recovery::append_rar5_recovery_record;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let src_dir = tmp.path().join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+
+    let payload = test_deterministic_payload(0x5252_0005, 64 * 1024);
+
+    // Subcase A (always-on, no external CLI): RAR5 archive with embedded RR and ZERO PAR2 files,
+    // missing segment 0 (wiping the RAR5 signature). Must NOT fail fast in download phase; PostProc
+    // repairs the archive via embedded RR and extracts the exact payload.
+    let vol_names = vec!["release.rar".to_string()];
+    let vols = create_rar5_volumes(
+        &[("payload.bin", payload.as_slice())],
+        &src_dir,
+        &vol_names,
+        false,
+        None,
+    )
+    .unwrap();
+    append_rar5_recovery_record(&vols[0], 6).unwrap();
+    let rar_bytes = std::fs::read(&vols[0]).unwrap();
+
+    let (nzb_xml, mut bodies, file_mids) = build_multi_seg_nzb_fixture(
+        "rr5_no_par2",
+        &[("release.rar", rar_bytes.as_slice(), 4096)],
+    );
+    assert!(file_mids[0].len() >= 10);
+    // Drop segment 0 (bytes 0..4096, destroying the RAR5 signature & HEAD_MAIN).
+    assert!(bodies.remove(&file_mids[0][0]).is_some());
+
+    let (port, _reqs, srv) = spawn_obf_par2_mock_nntp(bodies).await;
+    let engine = NzbEngine::new(make_obf_par2_test_config(
+        &tmp.path().join("data_a"),
+        port,
+        true,
+    ))
+    .unwrap();
+    let nzo_id = engine
+        .add_nzb_bytes(
+            "rr5_no_par2.nzb",
+            nzb_xml.as_bytes(),
+            AddJobOptions {
+                name: Some("Rar5EmbeddedRrNoPar2".into()),
+                pp: Some(PostProcessLevel::Delete),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .nzo_ids[0]
+        .clone();
+    engine.run_until_idle().await.unwrap();
+    let done = engine.get_job(&nzo_id).unwrap().unwrap();
+    assert_eq!(
+        done.status,
+        JobStatus::Completed,
+        "RAR5 with embedded RR must repair and complete without PAR2: fail={}",
+        done.fail_message
+    );
+    let hist = engine.store.get_history_item(&nzo_id).unwrap().unwrap();
+    let out_a = PathBuf::from(&hist.storage);
+    let file_a = if out_a.is_file() {
+        out_a
+    } else {
+        out_a.join("payload.bin")
+    };
+    assert_eq!(std::fs::read(&file_a).unwrap(), payload);
+    srv.abort();
+
+    // Subcase B (when official `rar` CLI is installed): real `rar -ma5 -m3 -rr15%` `{RB}` archive
+    // with ZERO PAR2 files and missing segment 0 (wiping RAR5 signature).
+    let rar_bin = ["/opt/homebrew/bin/rar", "/usr/local/bin/rar", "rar"]
+        .into_iter()
+        .find(|cand| {
+            std::process::Command::new(cand)
+                .arg("-?")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok()
+        });
+    if let Some(rar_bin) = rar_bin {
+        let src_file = src_dir.join("real_payload.bin");
+        let real_arc = src_dir.join("real_rb.rar");
+        std::fs::write(&src_file, &payload).unwrap();
+        let st = std::process::Command::new(rar_bin)
+            .args(["a", "-ma5", "-m3", "-rr15%", "-ep"])
+            .arg(&real_arc)
+            .arg(&src_file)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(st.success(), "rar CLI failed to create real {{RB}} fixture");
+        let real_bytes = std::fs::read(&real_arc).unwrap();
+
+        let (nzb_xml_b, mut bodies_b, mids_b) = build_multi_seg_nzb_fixture(
+            "real_rb_no_par2",
+            &[("real_rb.rar", real_bytes.as_slice(), 2048)],
+        );
+        assert!(mids_b[0].len() >= 10);
+        // Drop segment 0 (bytes 0..2048, wiping RAR5 signature & headers).
+        assert!(bodies_b.remove(&mids_b[0][0]).is_some());
+
+        let (port_b, _reqs_b, srv_b) = spawn_obf_par2_mock_nntp(bodies_b).await;
+        let engine_b = NzbEngine::new(make_obf_par2_test_config(
+            &tmp.path().join("data_b"),
+            port_b,
+            true,
+        ))
+        .unwrap();
+        let nzo_b = engine_b
+            .add_nzb_bytes(
+                "real_rb_no_par2.nzb",
+                nzb_xml_b.as_bytes(),
+                AddJobOptions {
+                    name: Some("RealRar5RbNoPar2".into()),
+                    pp: Some(PostProcessLevel::Delete),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .nzo_ids[0]
+            .clone();
+        engine_b.run_until_idle().await.unwrap();
+        let done_b = engine_b.get_job(&nzo_b).unwrap().unwrap();
+        assert_eq!(
+            done_b.status,
+            JobStatus::Completed,
+            "Real RAR5 {{RB}} archive must repair missing segment 0 without PAR2: fail={}",
+            done_b.fail_message
+        );
+        let hist_b = engine_b.store.get_history_item(&nzo_b).unwrap().unwrap();
+        let out_b = PathBuf::from(&hist_b.storage);
+        let file_b = if out_b.is_file() {
+            out_b
+        } else {
+            out_b.join("real_payload.bin")
+        };
+        assert_eq!(std::fs::read(&file_b).unwrap(), payload);
+        srv_b.abort();
+    }
+}

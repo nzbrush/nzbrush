@@ -2161,6 +2161,34 @@ fn repair_rar5_rb_recovery_record(
     Ok(repaired_sectors)
 }
 
+/// Returns `true` if `path` contains a valid embedded RAR5 (`{RB}` or legacy `RR5\0`) or RAR4
+/// (`Protect+` / legacy `0x78` `PROTECT_HEAD`) recovery record.
+///
+/// Intended as a cold-path check when an archive volume finishes downloading with missing articles
+/// and no PAR2/`.rev` recovery exists, so PostProc gets a chance to repair the volume in place.
+pub fn file_has_embedded_rar_recovery_record(path: &Path) -> bool {
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let Ok(meta) = f.metadata() else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() < 16 {
+        return false;
+    }
+    let file_len = meta.len();
+    if matches!(find_rar5_rb_record(&mut f, file_len, None), Ok(Some(_))) {
+        return true;
+    }
+    if matches!(find_rar5_rr_record(&mut f, file_len, None), Ok(Some(_))) {
+        return true;
+    }
+    matches!(
+        find_rar4_protect_record(&mut f, file_len, None),
+        Ok(Some(_))
+    )
+}
+
 /// Verifies and repairs damaged sectors in a RAR5 archive using its embedded recovery record.
 ///
 /// Supports both official WinRAR / `rar -ma5 -rr` `{RB}` recovery records (GF(2^16) Cauchy

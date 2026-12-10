@@ -11,11 +11,10 @@
 //!     interleaved `(file_size, file_crc)` entries) with GF(2^16) polynomial `0x1100B` Cauchy
 //!     Reed-Solomon (`coeff = inv((data_count + r) ^ d)`).
 //! - Embedded RAR4 `Protect+` (`MHD_PROTECT`, `0x7A` `"RR"` subblock with 20-byte `SubData`
-//!   inserted before `HEAD_ENDARC`, plus legacy `0x78` `PROTECT_HEAD`) and RAR5 `RR`
-//!   (`MHFL_PROTECT`, `HEAD_SERVICE` `"RR"` with `FHEXTRA_SUBDATA (0x07)` inserted before
-//!   `HEAD_ENDARC`) follow official RAR archive header flags and subblock layout; their internal
-//!   sector-repair math is a pure-Rust implementation (official `unrar` detects RR headers and
-//!   repairs `.rev` recovery volumes).
+//!   inserted before `HEAD_ENDARC`, plus legacy `0x78` `PROTECT_HEAD`) and official RAR5 `{RB}`
+//!   (`MHFL_PROTECT`, `HEAD_SERVICE` `"RR"` with GF(2^16) Cauchy RS and ECMA-182 CRC-64 block &
+//!   sector verification, single- and multi-stripe, including `-hp` encrypted-header archives;
+//!   legacy synthetic `RR5\0` GF(2^8) records remain supported as fallback).
 //!
 //! All mutating operations write to sibling temporary files, verify integrity, fsync, and commit
 //! via atomic rename so interrupted or unverified repairs never leave corrupt volumes behind.
@@ -29,7 +28,8 @@ mod tests;
 
 pub use galois::{bench_gf_mul_acc, is_rar_rev_file, RarRecoveryReport};
 pub use records::{
-    append_rar4_recovery_record, append_rar5_recovery_record, repair_rar4_recovery_record,
+    append_rar4_recovery_record, append_rar5_recovery_record,
+    file_has_embedded_rar_recovery_record, repair_rar4_recovery_record,
     repair_rar5_recovery_record,
 };
 pub use rev::{

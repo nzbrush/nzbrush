@@ -2703,11 +2703,20 @@ impl NzbEngine {
         }
 
         // Final safety net: before failing due to missing segments or unmatched deferred files,
-        // scan `work_dir` off-thread for any regular file containing PAR2 recovery slices
-        // (covers files completed through any path or with unexpected obfuscated names).
+        // scan `work_dir` off-thread for any regular file containing PAR2 recovery slices or
+        // `.rev` volumes, or verify that every incomplete file carries an embedded RAR4/RAR5
+        // recovery record so PostProc gets a chance to repair it.
         if !has_confirmed_recovery && (missing_data_segments > 0 || !deferred_tentative.is_empty())
         {
             let work_dir_scan = job.work_dir.clone();
+            let incomplete_names: Vec<String> = if deferred_tentative.is_empty() {
+                file_missing_segs
+                    .values()
+                    .map(|(fname, _, _)| fname.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let span = tracing::error_span!("download", nzo_id = %job.nzo_id);
             has_confirmed_recovery = tokio::task::spawn_blocking(move || {
                 let _enter = span.enter();
@@ -2723,7 +2732,12 @@ impl NzbEngine {
                         return true;
                     }
                 }
-                false
+                !incomplete_names.is_empty()
+                    && incomplete_names.iter().all(|fname| {
+                        let p = work_dir_scan.join(fname);
+                        p.is_file()
+                            && nzbrush_core::rar_recovery::file_has_embedded_rar_recovery_record(&p)
+                    })
             })
             .await
             .unwrap_or(false);

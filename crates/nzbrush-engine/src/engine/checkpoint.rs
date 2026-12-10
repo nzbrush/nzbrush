@@ -3100,9 +3100,28 @@ pub(super) async fn finalize_or_defer_active_file(
             {
                 Ok(None)
             } else {
-                Ok(Some(DownloadPhaseOutcome::Failed(
-                    "Download failed - Not on your server(s)".to_string(),
-                )))
+                // Cold-path check: if this incomplete file itself carries an embedded RAR4/RAR5
+                // recovery record (`{RB}`, `RR5\0`, or `Protect+`), defer failure to PostProc so
+                // `attempt_rar_recovery` can repair it even when no PAR2/`.rev` files exist.
+                let has_file_embedded_rr = if af.fpath.is_file() {
+                    let p = af.fpath.clone();
+                    let span = tracing::error_span!("checkpoint", nzo_id = %job.nzo_id);
+                    tokio::task::spawn_blocking(move || {
+                        let _enter = span.enter();
+                        nzbrush_core::rar_recovery::file_has_embedded_rar_recovery_record(&p)
+                    })
+                    .await
+                    .unwrap_or(false)
+                } else {
+                    false
+                };
+                if has_file_embedded_rr {
+                    Ok(None)
+                } else {
+                    Ok(Some(DownloadPhaseOutcome::Failed(
+                        "Download failed - Not on your server(s)".to_string(),
+                    )))
+                }
             }
         }
     }
