@@ -625,6 +625,7 @@ const RAR4_MHD_ENCRYPTVER: u16 = 0x0200;
 const RAR4_EARC_NEXT_VOLUME: u16 = 0x0001;
 const RAR4_EARC_DATACRC: u16 = 0x0002;
 const RAR4_EARC_REVSPACE: u16 = 0x0004;
+const RAR4_EARC_VOLNUMBER: u16 = 0x0008;
 const RAR4_HEAD_SUB: u8 = 0x7A;
 const RAR4_LHD_SPLIT_BEFORE: u16 = 0x0001;
 const RAR4_LHD_SPLIT_AFTER: u16 = 0x0002;
@@ -650,6 +651,7 @@ pub fn parse_rar4_unified_with_password(
     let mut pos = 7usize;
     let mut is_multivolume = false;
     let mut is_first_volume = false;
+    let mut volume_number: Option<u64> = None;
     let mut header_encrypted = false;
     let mut header_decrypted_ok = false;
     let mut decrypt_headers = false;
@@ -865,6 +867,13 @@ pub fn parse_rar4_unified_with_password(
                 });
             }
         } else if head_type == RAR4_HEAD_ENDARC {
+            let mut off = 7usize;
+            if (head_flags & RAR4_EARC_DATACRC) != 0 {
+                off += 4;
+            }
+            if (head_flags & RAR4_EARC_VOLNUMBER) != 0 && off + 2 <= hdr_buf.len() {
+                volume_number = Some(u16::from_le_bytes([hdr_buf[off], hdr_buf[off + 1]]) as u64);
+            }
             break;
         }
 
@@ -875,7 +884,7 @@ pub fn parse_rar4_unified_with_password(
         is_rar5: false,
         is_multivolume,
         is_first_volume,
-        volume_number: None,
+        volume_number,
         header_encrypted,
         header_decrypted_ok,
         chunks,
@@ -1034,16 +1043,24 @@ pub fn create_rar4_volumes_real(
         }
 
         let arc_data_crc = crc32fast::hash(&buf);
+        let write_vol_number = is_multi && vidx <= u16::MAX as usize;
         let mut eflags: u16 = RAR4_EARC_DATACRC | RAR4_EARC_REVSPACE;
+        if write_vol_number {
+            eflags |= RAR4_EARC_VOLNUMBER;
+        }
         if vidx + 1 < num_vols {
             eflags |= RAR4_EARC_NEXT_VOLUME;
         }
-        let mut ehdr = Vec::with_capacity(18);
+        let end_head_size: u16 = if write_vol_number { 20 } else { 18 };
+        let mut ehdr = Vec::with_capacity(end_head_size as usize);
         ehdr.extend_from_slice(&[0u8, 0u8]);
         ehdr.push(RAR4_HEAD_ENDARC);
         ehdr.extend_from_slice(&eflags.to_le_bytes());
-        ehdr.extend_from_slice(&18u16.to_le_bytes());
+        ehdr.extend_from_slice(&end_head_size.to_le_bytes());
         ehdr.extend_from_slice(&arc_data_crc.to_le_bytes());
+        if write_vol_number {
+            ehdr.extend_from_slice(&(vidx as u16).to_le_bytes());
+        }
         ehdr.extend_from_slice(&[0u8; 7]);
         let ecrc = (crc32fast::hash(&ehdr[2..]) & 0xFFFF) as u16;
         ehdr[0..2].copy_from_slice(&ecrc.to_le_bytes());
@@ -1551,6 +1568,7 @@ fn parse_rar4_headers_from_file(
     let mut pos = 7u64;
     let mut is_multivolume = false;
     let mut is_first_volume = false;
+    let mut volume_number: Option<u64> = None;
     let mut header_encrypted = false;
     let mut header_decrypted_ok = false;
     let mut decrypt_headers = false;
@@ -1790,6 +1808,13 @@ fn parse_rar4_headers_from_file(
                 });
             }
         } else if head_type == RAR4_HEAD_ENDARC {
+            let mut off = 7usize;
+            if (head_flags & RAR4_EARC_DATACRC) != 0 {
+                off += 4;
+            }
+            if (head_flags & RAR4_EARC_VOLNUMBER) != 0 && off + 2 <= hdr_buf.len() {
+                volume_number = Some(u16::from_le_bytes([hdr_buf[off], hdr_buf[off + 1]]) as u64);
+            }
             break;
         }
 
@@ -1800,7 +1825,7 @@ fn parse_rar4_headers_from_file(
         is_rar5: false,
         is_multivolume,
         is_first_volume,
-        volume_number: None,
+        volume_number,
         header_encrypted,
         header_decrypted_ok,
         confirmed_rar350_mode,

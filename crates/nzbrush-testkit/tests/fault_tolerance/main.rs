@@ -565,20 +565,29 @@ async fn test_rar_recovery_record_and_rev_volume_repair_end_to_end() {
         let revs = create_rar4_rev_volumes(&vols, 1).unwrap();
         assert_eq!(revs.len(), 1);
 
-        // Verify HEAD_ENDARC flag bits: non-final = 0x0007, final = 0x0006 (no NEXT_VOLUME 0x0001)
+        // Verify 20-byte HEAD_ENDARC flag bits & EARC_VOLNUMBER:
+        // non-final = 0x000F (NEXT_VOLUME|DATACRC|REVSPACE|VOLNUMBER), final = 0x000E (no NEXT_VOLUME)
         let v1_bytes = std::fs::read(&vols[0]).unwrap();
         let v3_bytes = std::fs::read(&vols[2]).unwrap();
         let v1_eflags =
-            u16::from_le_bytes([v1_bytes[v1_bytes.len() - 15], v1_bytes[v1_bytes.len() - 14]]);
+            u16::from_le_bytes([v1_bytes[v1_bytes.len() - 17], v1_bytes[v1_bytes.len() - 16]]);
         let v3_eflags =
-            u16::from_le_bytes([v3_bytes[v3_bytes.len() - 15], v3_bytes[v3_bytes.len() - 14]]);
+            u16::from_le_bytes([v3_bytes[v3_bytes.len() - 17], v3_bytes[v3_bytes.len() - 16]]);
         assert_eq!(
-            v1_eflags, 0x0007,
-            "non-final RAR4 volume must set NEXT_VOLUME|DATACRC|REVSPACE"
+            v1_eflags, 0x000F,
+            "non-final RAR4 volume must set NEXT_VOLUME|DATACRC|REVSPACE|VOLNUMBER"
         );
         assert_eq!(
-            v3_eflags, 0x0006,
-            "final RAR4 volume must set DATACRC|REVSPACE without NEXT_VOLUME"
+            v3_eflags, 0x000E,
+            "final RAR4 volume must set DATACRC|REVSPACE|VOLNUMBER without NEXT_VOLUME"
+        );
+        assert_eq!(
+            u16::from_le_bytes([v1_bytes[v1_bytes.len() - 9], v1_bytes[v1_bytes.len() - 8]]),
+            0
+        );
+        assert_eq!(
+            u16::from_le_bytes([v3_bytes[v3_bytes.len() - 9], v3_bytes[v3_bytes.len() - 8]]),
+            2
         );
 
         // Corrupt payload bytes inside the FINAL volume (keeping headers valid!)
