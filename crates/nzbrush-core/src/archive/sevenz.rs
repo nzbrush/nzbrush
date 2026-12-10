@@ -667,6 +667,38 @@ fn format_7z_error(err: &sevenz_rust::Error) -> String {
     }
 }
 
+struct Crc32Writer<W> {
+    inner: W,
+    hasher: Option<crc32fast::Hasher>,
+}
+
+impl<W> Crc32Writer<W> {
+    fn new(inner: W, compute_crc: bool) -> Self {
+        Self {
+            inner,
+            hasher: compute_crc.then(crc32fast::Hasher::new),
+        }
+    }
+
+    fn finalize_crc(&mut self) -> Option<u32> {
+        self.hasher.take().map(|h| h.finalize())
+    }
+}
+
+impl<W: Write> Write for Crc32Writer<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        if let Some(ref mut h) = self.hasher {
+            h.update(&buf[..n]);
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 /// Extract a single-volume (`.7z`) or multi-volume (`.7z.001`..`.7z.NNN`) 7z archive.
 pub(super) fn extract_7z_volumes(
     first_volume: &Path,
@@ -758,37 +790,40 @@ pub(super) fn extract_7z_volumes(
                     }
                 };
                 let was_renamed = target != desired_target;
-                let mut out =
-                    CancellableWriter::new(BufWriter::with_capacity(64 * 1024, out_file), cancel);
-                match copy_cancellable_tracked(reader, &mut out, &mut copy_buf, cancel) {
-                    Ok(_) => {}
-                    Err(CopySideError::Cancelled) => {
-                        drop(out);
-                        let _ = std::fs::remove_file(&target);
-                        return Err(std::io::Error::other("cancelled").into());
-                    }
-                    Err(CopySideError::Write(e)) => {
-                        drop(out);
-                        let _ = std::fs::remove_file(&target);
-                        let msg = e.to_string();
-                        write_err = Some(e);
-                        return Err(sevenz_rust::Error::other(msg));
-                    }
-                    Err(CopySideError::Read { written, err }) => {
-                        if !is_cancelled(cancel) && keep_partial_on_err && written > 0 {
-                            let _ = out.flush();
-                            drop(out);
-                            if was_renamed {
-                                collision_renames += 1;
-                            }
-                            extracted.push(target);
-                        } else {
+                let mut out = CancellableWriter::new(
+                    Crc32Writer::new(BufWriter::with_capacity(64 * 1024, out_file), entry.has_crc),
+                    cancel,
+                );
+                let written =
+                    match copy_cancellable_tracked(reader, &mut out, &mut copy_buf, cancel) {
+                        Ok(n) => n,
+                        Err(CopySideError::Cancelled) => {
                             drop(out);
                             let _ = std::fs::remove_file(&target);
+                            return Err(std::io::Error::other("cancelled").into());
                         }
-                        return Err(err.into());
-                    }
-                }
+                        Err(CopySideError::Write(e)) => {
+                            drop(out);
+                            let _ = std::fs::remove_file(&target);
+                            let msg = e.to_string();
+                            write_err = Some(e);
+                            return Err(sevenz_rust::Error::other(msg));
+                        }
+                        Err(CopySideError::Read { written, err }) => {
+                            if !is_cancelled(cancel) && keep_partial_on_err && written > 0 {
+                                let _ = out.flush();
+                                drop(out);
+                                if was_renamed {
+                                    collision_renames += 1;
+                                }
+                                extracted.push(target);
+                            } else {
+                                drop(out);
+                                let _ = std::fs::remove_file(&target);
+                            }
+                            return Err(err.into());
+                        }
+                    };
                 if let Err(e) = out.flush() {
                     drop(out);
                     let _ = std::fs::remove_file(&target);
@@ -798,6 +833,33 @@ pub(super) fn extract_7z_volumes(
                         return Err(sevenz_rust::Error::other(msg));
                     }
                     return Err(e.into());
+                }
+                // `sevenz-rust 0.6.1`'s `Crc32VerifyingReader` only verifies CRC once `remaining <= 0`,
+                // so a premature LZMA2 EOS (`0x00` control byte, ~1/256 on wrong-password AES garbage)
+                // silently returns `Ok(0)` without verifying CRC. Enforce BOTH declared size and CRC32.
+                let actual_crc = out.inner.finalize_crc();
+                let expected_size = entry.size();
+                let size_mismatch = written != expected_size;
+                let crc_mismatch = entry.has_crc && actual_crc.map(u64::from) != Some(entry.crc);
+                if size_mismatch || crc_mismatch {
+                    if !is_cancelled(cancel) && keep_partial_on_err && written > 0 {
+                        drop(out);
+                        if was_renamed {
+                            collision_renames += 1;
+                        }
+                        extracted.push(target);
+                    } else {
+                        drop(out);
+                        let _ = std::fs::remove_file(&target);
+                    }
+                    return if crc_mismatch && !size_mismatch {
+                        Err(sevenz_rust::Error::ChecksumVerificationFailed)
+                    } else {
+                        Err(sevenz_rust::Error::other(format!(
+                            "7z entry '{}' truncated/size mismatch: extracted {written} bytes, expected {expected_size}",
+                            entry.name()
+                        )))
+                    };
                 }
                 if was_renamed {
                     collision_renames += 1;
@@ -978,6 +1040,28 @@ pub(super) fn extract_7z_volumes(
     Ok(ExtractOutcome::WrongPassword { encrypted: true })
 }
 
+#[cfg(any(test, feature = "test-support"))]
+fn write_7z_u64(out: &mut Vec<u8>, mut value: u64) {
+    let mut first = 0u64;
+    let mut mask = 0x80u64;
+    let mut i = 0u32;
+    while i < 8 {
+        if value < (1u64 << (7 * (i + 1))) {
+            first |= value >> (8 * i);
+            break;
+        }
+        first |= mask;
+        mask >>= 1;
+        i += 1;
+    }
+    out.push((first & 0xff) as u8);
+    while i > 0 {
+        out.push((value & 0xff) as u8);
+        value >>= 8;
+        i -= 1;
+    }
+}
+
 /// Create a synthetic single-volume (`volume_size == 0`) or split multi-volume
 /// (`<stem>.7z.001`, `.002`, ...) 7z archive with optional AES-256 encryption.
 #[cfg(any(test, feature = "test-support"))]
@@ -1017,7 +1101,93 @@ pub fn create_7z_volumes(
             .finish()
             .map_err(|e| NzbError::Archive(e.to_string()))?;
     }
-    let raw = cursor.into_inner();
+    let mut raw = cursor.into_inner();
+    if let Some(pw) = password.filter(|_| encrypt_header) {
+        // `sevenz-rust 0.6.1`'s `write_encoded_header` silently falls back to an unencrypted
+        // `K_HEADER` (0x01) whenever `compress_size + 20 >= raw_header.len()` (which happens
+        // for small test fixtures). Re-wrap any unencrypted `K_HEADER` in a genuine
+        // AES256SHA256 `K_ENCODED_HEADER` (0x17) so `encrypt_header: true` always encrypts.
+        if raw.len() >= SIGNATURE_HEADER_SIZE as usize {
+            let next_header_offset = u64::from_le_bytes(raw[12..20].try_into().unwrap());
+            let next_header_size = u64::from_le_bytes(raw[20..28].try_into().unwrap());
+            let hdr_start = (SIGNATURE_HEADER_SIZE + next_header_offset) as usize;
+            let hdr_end = hdr_start.saturating_add(next_header_size as usize);
+            if hdr_end <= raw.len() && raw.get(hdr_start) == Some(&0x01) {
+                let raw_header = raw[hdr_start..hdr_end].to_vec();
+                raw.truncate(hdr_start);
+
+                let aes_opts = sevenz_rust::AesEncoderOptions::new(pw.into());
+                let mut enc_bytes = Vec::with_capacity(raw_header.len() + 16);
+                {
+                    let cw = sevenz_rust::lzma::CountingWriter::new(&mut enc_bytes);
+                    let mut enc = sevenz_rust::Aes256Sha256Encoder::new(cw, &aes_opts)
+                        .map_err(|e| NzbError::Archive(e.to_string()))?;
+                    enc.write_all(&raw_header)?;
+                    let _ = enc.write(&[])?;
+                }
+                raw.extend_from_slice(&enc_bytes);
+
+                let mut enc_header_desc = Vec::with_capacity(96);
+                enc_header_desc.push(0x17); // K_ENCODED_HEADER
+                                            // PackInfo
+                enc_header_desc.push(0x06); // K_PACK_INFO
+                write_7z_u64(&mut enc_header_desc, next_header_offset);
+                write_7z_u64(&mut enc_header_desc, 1); // num_pack_streams = 1
+                enc_header_desc.push(0x09); // K_SIZE
+                write_7z_u64(&mut enc_header_desc, enc_bytes.len() as u64);
+                enc_header_desc.push(0x0A); // K_CRC
+                enc_header_desc.push(1); // all defined
+                enc_header_desc.extend_from_slice(&crc32fast::hash(&enc_bytes).to_le_bytes());
+                enc_header_desc.push(0x00); // K_END (PackInfo)
+                                            // UnpackInfo
+                enc_header_desc.push(0x07); // K_UNPACK_INFO
+                enc_header_desc.push(0x0B); // K_FOLDER
+                write_7z_u64(&mut enc_header_desc, 1); // num_folders = 1
+                enc_header_desc.push(0); // external = 0
+                write_7z_u64(&mut enc_header_desc, 1); // num_coders = 1
+                let coder_id = sevenz_rust::SevenZMethod::ID_AES256SHA256;
+                let props = aes_opts.properties();
+                enc_header_desc.push((coder_id.len() as u8) | 0x20); // simple coder + has_attributes
+                enc_header_desc.extend_from_slice(coder_id);
+                write_7z_u64(&mut enc_header_desc, props.len() as u64);
+                enc_header_desc.extend_from_slice(&props);
+                enc_header_desc.push(0x0C); // K_CODERS_UNPACK_SIZE
+                write_7z_u64(&mut enc_header_desc, raw_header.len() as u64);
+                enc_header_desc.push(0x0A); // K_CRC
+                enc_header_desc.push(1); // all defined
+                enc_header_desc.extend_from_slice(&crc32fast::hash(&raw_header).to_le_bytes());
+                enc_header_desc.push(0x00); // K_END (UnpackInfo)
+                enc_header_desc.push(0x00); // K_END (StreamsInfo)
+
+                let new_next_header_offset = (raw.len() as u64) - SIGNATURE_HEADER_SIZE;
+                let new_next_header_size = enc_header_desc.len() as u64;
+                let new_next_header_crc = crc32fast::hash(&enc_header_desc);
+                raw.extend_from_slice(&enc_header_desc);
+
+                raw[12..20].copy_from_slice(&new_next_header_offset.to_le_bytes());
+                raw[20..28].copy_from_slice(&new_next_header_size.to_le_bytes());
+                raw[28..32].copy_from_slice(&new_next_header_crc.to_le_bytes());
+                let new_start_crc = crc32fast::hash(&raw[12..32]);
+                raw[8..12].copy_from_slice(&new_start_crc.to_le_bytes());
+            }
+        }
+        debug_assert!(
+            matches!(
+                sevenz_rust::Archive::read(&mut std::io::Cursor::new(&raw), raw.len() as u64, &[],),
+                Err(sevenz_rust::Error::PasswordRequired)
+            ),
+            "create_7z_volumes(encrypt_header=true) must require a password to read header"
+        );
+        debug_assert!(
+            sevenz_rust::Archive::read(
+                &mut std::io::Cursor::new(&raw),
+                raw.len() as u64,
+                sevenz_rust::Password::from(pw).as_ref(),
+            )
+            .is_ok(),
+            "create_7z_volumes(encrypt_header=true) must parse cleanly with the configured password"
+        );
+    }
     if volume_size == 0 {
         let out = output_dir.join(format!("{stem}.7z"));
         std::fs::write(&out, &raw)?;
