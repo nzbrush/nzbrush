@@ -121,83 +121,91 @@ impl ProviderPool {
             }
 
             // Step 1: Fill the sliding window ONLY when `stop_sending` is NOT set and not preempted.
-            if !is_dynamic_stop_sending(&control, &internal_stop)
-                && (high_priority || !provider.has_high_priority_waiters())
-            {
-                while local_in_flight.len() + to_send.len() < depth {
-                    if is_dynamic_stop_sending(&control, &internal_stop)
-                        || (!high_priority && provider.has_high_priority_waiters())
-                    {
-                        break;
-                    }
-                    if local_in_flight.is_empty() && to_send.is_empty() {
-                        let popped = if !high_priority && permit.is_some() {
-                            tokio::select! {
-                                biased;
-                                _ = provider.wait_high_priority_start() => None,
-                                res = pop_or_wait_dynamic_work(
+            let mut hp_preempted = false;
+            if !is_dynamic_stop_sending(&control, &internal_stop) {
+                if !high_priority && provider.has_high_priority_waiters() {
+                    hp_preempted = true;
+                } else {
+                    while local_in_flight.len() + to_send.len() < depth {
+                        if is_dynamic_stop_sending(&control, &internal_stop) {
+                            break;
+                        }
+                        if !high_priority && provider.has_high_priority_waiters() {
+                            hp_preempted = true;
+                            break;
+                        }
+                        if local_in_flight.is_empty() && to_send.is_empty() {
+                            let popped = if !high_priority && permit.is_some() {
+                                tokio::select! {
+                                    biased;
+                                    _ = provider.wait_high_priority_start() => {
+                                        hp_preempted = true;
+                                        None
+                                    }
+                                    res = pop_or_wait_dynamic_work(
+                                        &shared,
+                                        p_idx,
+                                        &work_notify,
+                                        &control,
+                                        &internal_stop,
+                                        &feeder_done,
+                                    ) => res,
+                                }
+                            } else {
+                                pop_or_wait_dynamic_work(
                                     &shared,
                                     p_idx,
                                     &work_notify,
                                     &control,
                                     &internal_stop,
                                     &feeder_done,
-                                ) => res,
+                                )
+                                .await
+                            };
+                            match popped {
+                                Some(mut q) => {
+                                    q.attempts_by_provider[p_idx] += 1;
+                                    if q.attempts_by_provider[p_idx] > 1 {
+                                        self.total_retries.fetch_add(1, Ordering::Relaxed);
+                                        tracing::trace!(
+                                            component = "nntp",
+                                            server = %srv_name,
+                                            message_id = %q.item.message_id,
+                                            attempt = q.attempts_by_provider[p_idx],
+                                            max_tries,
+                                            "Retrying article in dynamic stream"
+                                        );
+                                    }
+                                    to_send.push(q);
+                                }
+                                None => break,
                             }
                         } else {
-                            pop_or_wait_dynamic_work(
-                                &shared,
-                                p_idx,
-                                &work_notify,
-                                &control,
-                                &internal_stop,
-                                &feeder_done,
-                            )
-                            .await
-                        };
-                        match popped {
-                            Some(mut q) => {
-                                q.attempts_by_provider[p_idx] += 1;
-                                if q.attempts_by_provider[p_idx] > 1 {
-                                    self.total_retries.fetch_add(1, Ordering::Relaxed);
-                                    tracing::trace!(
-                                        component = "nntp",
-                                        server = %srv_name,
-                                        message_id = %q.item.message_id,
-                                        attempt = q.attempts_by_provider[p_idx],
-                                        max_tries,
-                                        "Retrying article in dynamic stream"
-                                    );
+                            let req_group = if send_group {
+                                active_group
+                                    .as_deref()
+                                    .or_else(|| to_send.first().and_then(|q| q.group.as_deref()))
+                            } else {
+                                None
+                            };
+                            match try_pop_dynamic_work(&shared, p_idx, req_group) {
+                                Some(mut q) => {
+                                    q.attempts_by_provider[p_idx] += 1;
+                                    if q.attempts_by_provider[p_idx] > 1 {
+                                        self.total_retries.fetch_add(1, Ordering::Relaxed);
+                                        tracing::trace!(
+                                            component = "nntp",
+                                            server = %srv_name,
+                                            message_id = %q.item.message_id,
+                                            attempt = q.attempts_by_provider[p_idx],
+                                            max_tries,
+                                            "Retrying article in dynamic stream"
+                                        );
+                                    }
+                                    to_send.push(q);
                                 }
-                                to_send.push(q);
+                                None => break,
                             }
-                            None => break,
-                        }
-                    } else {
-                        let req_group = if send_group {
-                            active_group
-                                .as_deref()
-                                .or_else(|| to_send.first().and_then(|q| q.group.as_deref()))
-                        } else {
-                            None
-                        };
-                        match try_pop_dynamic_work(&shared, p_idx, req_group) {
-                            Some(mut q) => {
-                                q.attempts_by_provider[p_idx] += 1;
-                                if q.attempts_by_provider[p_idx] > 1 {
-                                    self.total_retries.fetch_add(1, Ordering::Relaxed);
-                                    tracing::trace!(
-                                        component = "nntp",
-                                        server = %srv_name,
-                                        message_id = %q.item.message_id,
-                                        attempt = q.attempts_by_provider[p_idx],
-                                        max_tries,
-                                        "Retrying article in dynamic stream"
-                                    );
-                                }
-                                to_send.push(q);
-                            }
-                            None => break,
                         }
                     }
                 }
@@ -215,7 +223,7 @@ impl ProviderPool {
 
             if local_in_flight.is_empty() && to_send.is_empty() {
                 if !high_priority
-                    && provider.has_high_priority_waiters()
+                    && (hp_preempted || provider.has_high_priority_waiters())
                     && !is_dynamic_stop_sending(&control, &internal_stop)
                 {
                     continue;
@@ -1170,7 +1178,7 @@ impl ProviderPool {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn handle_dynamic_conn_error(
+    pub(super) fn handle_dynamic_conn_error(
         &self,
         shared: &Mutex<DynamicGroupState>,
         downstream_groups: &[NextDynamicGroup],
