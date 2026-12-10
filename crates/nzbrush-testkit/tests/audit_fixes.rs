@@ -1889,3 +1889,95 @@ async fn test_provider_auth_death_during_inflight_disconnect_does_not_hang_downl
     primary_srv.shutdown();
     backup_srv.shutdown();
 }
+
+/// P1 E2E regression: two same-priority (`priority = 0`) providers (`prov_a`, `prov_b`) with low
+/// `max_inflight_articles` (`2` and `1`) where `prov_a` returns `430` on segment 1 while `prov_b`
+/// holds all 6 valid segments. Must neither hang nor return a false `430`, and `prov_b` must
+/// serve the missing segment so the job completes with exact SHA-256.
+#[tokio::test]
+async fn test_same_tier_providers_low_max_inflight_articles_does_not_hang_or_false_430() {
+    for max_inflight in [2usize, 1usize] {
+        let tmp = TempDir::new().unwrap();
+        let seg_size = 2048usize;
+        let payload =
+            deterministic_bytes(6 * seg_size, 0x5A3E_71E2_0000_0000 ^ (max_inflight as u64));
+        let expected_sha = sha256_hex(&payload);
+
+        let (nzb_xml, articles) = build_nzb_for_files(
+            &format!("SameTierLowInflight_{max_inflight}"),
+            &[("same_tier.bin", &payload)],
+            seg_size,
+            NzbMeta::default(),
+            "alt.binaries.test",
+            1_700_000_000,
+        );
+        let mids = file_segment_message_ids(&nzb_xml, "same_tier.bin");
+        assert_eq!(mids.len(), 6, "fixture must produce exactly 6 segments");
+        let missing_mid = mids[0].clone();
+
+        // prov_a holds segments 2..=6 and returns 430 on segment 1 (`missing_mid`).
+        let prov_a_st = Arc::new(MockNntpState::default());
+        prov_a_st.insert_articles(articles.clone());
+        prov_a_st.articles.lock().remove(&missing_mid);
+        let prov_a_srv = MockNntpServer::start_plain(prov_a_st.clone()).await;
+
+        // prov_b holds all 6 valid segments (1..=6).
+        let prov_b_st = Arc::new(MockNntpState::default());
+        prov_b_st.insert_articles(articles);
+        let prov_b_srv = MockNntpServer::start_plain(prov_b_st.clone()).await;
+
+        let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+        cfg.max_inflight_articles = max_inflight;
+        cfg.articles_per_request = 2;
+        cfg.direct_unpack = false;
+        cfg.servers = vec![
+            local_srv("prov_a", prov_a_srv.addr.port(), 0, 2),
+            local_srv("prov_b", prov_b_srv.addr.port(), 0, 2),
+        ];
+
+        let engine = NzbEngine::new(cfg).unwrap();
+        let nzo_id = engine
+            .add_nzb_bytes(
+                &format!("same_tier_{max_inflight}.nzb"),
+                nzb_xml.as_bytes(),
+                AddJobOptions {
+                    name: Some(format!("SameTierLowInflight_{max_inflight}")),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .nzo_ids
+            .remove(0);
+
+        tokio::time::timeout(Duration::from_secs(15), engine.run_until_idle())
+            .await
+            .unwrap_or_else(|_| {
+                panic!("max_inflight={max_inflight}: same-tier failover hung past 15s timeout")
+            })
+            .unwrap();
+
+        let hist = engine.get_history_item(&nzo_id).unwrap().unwrap();
+        assert_eq!(
+            hist.status, "Completed",
+            "max_inflight={max_inflight}: job must complete without false 430: {:?}",
+            hist.fail_message
+        );
+        let final_bytes =
+            std::fs::read(published_file_path(&hist.storage, "same_tier.bin")).unwrap();
+        assert_eq!(
+            sha256_hex(&final_bytes),
+            expected_sha,
+            "max_inflight={max_inflight}: published payload SHA-256 mismatch"
+        );
+        assert!(
+            prov_b_st.requests_for(&missing_mid) >= 1,
+            "max_inflight={max_inflight}: prov_b must serve segment 1 missing on prov_a (prov_b={}, prov_a={})",
+            prov_b_st.requests_for(&missing_mid),
+            prov_a_st.requests_for(&missing_mid),
+        );
+
+        prov_a_srv.shutdown();
+        prov_b_srv.shutdown();
+    }
+}
