@@ -554,6 +554,10 @@ fn is_all_zero(slice: &[u8]) -> bool {
 const PAR2_MAGIC: &[u8; 8] = b"PAR2\0PKT";
 const PAR2_HDR_LEN: usize = 64;
 const MAX_PAR2_PKT_LEN: u64 = 512 * 1024 * 1024;
+// 132 KiB covers max-size ZIP local file headers (30 + 65535 + 65535 = 131,100 bytes),
+// max-size RAR4 `HEAD_FILE` headers (65,535 bytes), and long-path / large-extra-area
+// RAR5 `HEAD_FILE` headers up to 132 KiB.
+const CONTAINER_HDR_WINDOW_MAX: usize = 132 * 1024;
 const KNOWN_PAR2_PACKET_TYPES: &[[u8; 16]] = &[
     *b"PAR 2.0\0Main\0\0\0\0",
     *b"PAR 2.0\0FileDesc",
@@ -578,7 +582,7 @@ fn is_known_par2_packet_type_prefix(prefix: &[u8]) -> bool {
         .any(|k| k.starts_with(prefix))
 }
 
-fn is_truncated_par2_header_prefix(t: &[u8]) -> bool {
+fn is_truncated_par2_header_prefix(t: &[u8], expected_set_id: &[u8; 16]) -> bool {
     let rem = t.len();
     if rem == 0 || rem >= PAR2_HDR_LEN {
         return false;
@@ -596,7 +600,14 @@ fn is_truncated_par2_header_prefix(t: &[u8]) -> bool {
         }
     } else {
         let pkt_len = u64::from_le_bytes(t[8..16].try_into().unwrap());
-        if pkt_len < PAR2_HDR_LEN as u64 || pkt_len % 4 != 0 || pkt_len > MAX_PAR2_PKT_LEN {
+        if pkt_len < PAR2_HDR_LEN as u64 || !pkt_len.is_multiple_of(4) || pkt_len > MAX_PAR2_PKT_LEN
+        {
+            return false;
+        }
+    }
+    if rem > 32 {
+        let set_end = rem.min(48);
+        if t[32..set_end] != expected_set_id[..set_end - 32] {
             return false;
         }
     }
@@ -666,13 +677,18 @@ fn is_valid_tar_header(hdr: &[u8; 512]) -> bool {
             || &hdr[257..265] == b"ustar  \0")
 }
 
+#[inline]
 fn read_rar5_vint(data: &[u8]) -> Option<(u64, usize)> {
     let mut val = 0u64;
     let mut shift = 0u32;
-    for (i, &b) in data.iter().take(10).enumerate() {
+    let limit = data.len().min(10);
+    let mut i = 0usize;
+    while i < limit {
+        let b = data[i];
         val |= ((b & 0x7F) as u64) << shift;
+        i += 1;
         if (b & 0x80) == 0 {
-            return Some((val, i + 1));
+            return Some((val, i));
         }
         shift += 7;
     }
@@ -682,20 +698,21 @@ fn read_rar5_vint(data: &[u8]) -> Option<(u64, usize)> {
 /// Return `true` when `pkt_off` is immediately preceded by a TAR, RAR5 `HEAD_FILE`, RAR4
 /// `HEAD_FILE`, or ZIP `PK\x03\x04` local file header, proving the `PAR2\0PKT` bytes belong to an
 /// uncompressed `.par2` stored inside a container archive rather than a standalone PAR2 volume.
-fn is_preceded_by_container_header(f: &mut std::fs::File, pkt_off: u64) -> bool {
+fn is_preceded_by_container_header(
+    f: &mut std::fs::File,
+    pkt_off: u64,
+    win_buf: &mut Vec<u8>,
+) -> bool {
     use std::io::{Read, Seek, SeekFrom};
 
-    // 132 KiB covers max-size ZIP local file headers (30 + 65535 + 65535 = 131,100 bytes),
-    // max-size RAR4 `HEAD_FILE` headers (65,535 bytes), and long-path / large-extra-area
-    // RAR5 `HEAD_FILE` headers up to 132 KiB.
-    const WINDOW_MAX: usize = 132 * 1024;
-    let win_len = pkt_off.min(WINDOW_MAX as u64) as usize;
+    let win_len = pkt_off.min(CONTAINER_HDR_WINDOW_MAX as u64) as usize;
     if win_len < 15 {
         return false;
     }
     let window_start = pkt_off - win_len as u64;
-    let mut win = vec![0u8; win_len];
-    if f.seek(SeekFrom::Start(window_start)).is_err() || f.read_exact(&mut win).is_err() {
+    win_buf.resize(win_len, 0);
+    let win = &mut win_buf[..win_len];
+    if f.seek(SeekFrom::Start(window_start)).is_err() || f.read_exact(win).is_err() {
         return false;
     }
 
@@ -709,6 +726,15 @@ fn is_preceded_by_container_header(f: &mut std::fs::File, pkt_off: u64) -> bool 
 
     // 2) RAR5 `HEAD_FILE` (type 2, HFL_DATA set) ending at exact `pkt_off` with valid CRC32.
     for c in 0..=win_len.saturating_sub(15) {
+        let rem = win_len - c - 4;
+        // Fast rejection before decoding the header-size vint: a 1-byte vint encodes at most
+        // 127 (total <= 128) and a 2-byte vint at most 16,383 (total <= 16,385).
+        if rem > 128 && win[c + 4] < 0x80 {
+            continue;
+        }
+        if rem > 16_385 && win[c + 5] < 0x80 {
+            continue;
+        }
         let Some((hdr_size, size_len)) = read_rar5_vint(&win[c + 4..]) else {
             continue;
         };
@@ -822,59 +848,159 @@ enum ChainVerifyResult {
     Invalid,
     ContainerDetected,
     BudgetExhausted,
+    SetIdMismatch,
+}
+
+struct Par2ScanState {
+    remaining_wasted_resync_budget: u64,
+    remaining_total_resync_budget: u64,
+    remaining_container_probe_budget: u64,
+    dead_chain_offsets: HashSet<u64>,
+    chain_buf: Vec<u8>,
+    container_win_buf: Vec<u8>,
+    hole_buf: Vec<u8>,
+    hole_work: Vec<u8>,
+}
+
+/// Lightweight 64 KiB buffered sequential forward reader for packet headers and tiny EOF tails.
+/// Serves reads within the buffered window without syscalls; any direct `File` access via
+/// `file_mut()` invalidates the window automatically.
+struct ChainReader<'a> {
+    file: &'a mut std::fs::File,
+    file_len: u64,
+    buf: &'a mut Vec<u8>,
+    win_start: u64,
+    win_len: usize,
+}
+
+impl<'a> ChainReader<'a> {
+    const BUF_LEN: usize = 64 * 1024;
+
+    fn new(file: &'a mut std::fs::File, file_len: u64, buf: &'a mut Vec<u8>) -> Self {
+        if buf.len() != Self::BUF_LEN {
+            buf.resize(Self::BUF_LEN, 0);
+        }
+        Self {
+            file,
+            file_len,
+            buf,
+            win_start: 0,
+            win_len: 0,
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.win_start = 0;
+        self.win_len = 0;
+    }
+
+    fn file_mut(&mut self) -> &mut std::fs::File {
+        self.invalidate();
+        self.file
+    }
+
+    fn read_at(&mut self, offset: u64, out: &mut [u8]) -> bool {
+        use std::io::{Read, Seek, SeekFrom};
+
+        if out.is_empty() {
+            return true;
+        }
+        if out.len() > self.buf.len() {
+            return false;
+        }
+        if offset >= self.win_start {
+            let rel = offset - self.win_start;
+            if rel <= self.win_len as u64 {
+                let rel = rel as usize;
+                if self.win_len - rel >= out.len() {
+                    out.copy_from_slice(&self.buf[rel..rel + out.len()]);
+                    return true;
+                }
+            }
+        }
+        self.invalidate();
+        let want = self
+            .file_len
+            .saturating_sub(offset)
+            .min(self.buf.len() as u64) as usize;
+        if want < out.len() {
+            return false;
+        }
+        if self.file.seek(SeekFrom::Start(offset)).is_err() {
+            return false;
+        }
+        let mut filled = 0usize;
+        while filled < want {
+            match self.file.read(&mut self.buf[filled..want]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return false,
+            }
+        }
+        if filled < out.len() {
+            return false;
+        }
+        self.win_start = offset;
+        self.win_len = filled;
+        out.copy_from_slice(&self.buf[..out.len()]);
+        true
+    }
 }
 
 /// Verify that valid `PAR2\0PKT` packets starting at `start_off` chain contiguously all the way
-/// to `file_len` (tolerating interior/trailing all-zero missing-segment holes and a truncated
-/// final packet or header when the final segment is also missing before `set_len`). Rejects
-/// uncompressed `-m0` RAR/TAR/ZIP archives that happen to contain an embedded `.par2` file.
+/// to `file_len` with a consistent 16-byte `recovery_set_id` (tolerating interior/trailing
+/// all-zero missing-segment holes and a truncated final packet or header when the final segment is
+/// also missing before `set_len`). Rejects uncompressed `-m0` RAR/TAR/ZIP archives that happen to
+/// contain an embedded `.par2` file.
 ///
-/// Assumes the caller already checked `!is_preceded_by_container_header(f, start_off)`. Shares
-/// `remaining_nonzero_budget` with the caller so total non-zero bytes read stay bounded, and
-/// records failed chain packet offsets in `dead_chain_offsets` so chained candidates are never
-/// re-verified.
+/// Assumes the caller already handled container lookback for `start_off` (or will check on
+/// `Valid`). Uses separated wasted-resync (256 MiB) and total-resync (2 GiB) budgets in `state`,
+/// and unconditionally records failed chain packet offsets in `dead_chain_offsets` (up to a safe
+/// cap) so chained candidates are never re-verified.
 fn verify_par2_packet_chain_to_eof(
     f: &mut std::fs::File,
     file_len: u64,
     start_off: u64,
-    remaining_nonzero_budget: &mut usize,
-    dead_chain_offsets: &mut HashSet<u64>,
+    state: &mut Par2ScanState,
 ) -> ChainVerifyResult {
     use std::io::{Read, Seek, SeekFrom};
 
     const HOLE_SCAN_CHUNK: usize = 64 * 1024;
-    const MAX_CHAIN_PACKETS: usize = 131_072;
+    const MAX_PER_HOLE_RESYNC_NONZERO: u64 = 256 * 1024 * 1024;
+    const MAX_DEAD_CHAIN_OFFSETS: usize = 2_000_000;
 
+    let mut reader = ChainReader::new(f, file_len, &mut state.chain_buf);
     let mut pos = start_off;
     let mut hdr = [0u8; PAR2_HDR_LEN];
     let mut packets_seen = 0usize;
+    let mut expected_set_id = [0u8; 16];
     let mut visited: Vec<u64> = Vec::new();
 
     let result = 'verify: {
-        while pos < file_len && packets_seen < MAX_CHAIN_PACKETS {
-            if dead_chain_offsets.contains(&pos) {
+        while pos < file_len {
+            if state.dead_chain_offsets.contains(&pos) {
                 break 'verify ChainVerifyResult::Invalid;
             }
             if file_len - pos < PAR2_HDR_LEN as u64 {
                 if packets_seen == 0 {
                     break 'verify ChainVerifyResult::Invalid;
                 }
-                if f.seek(SeekFrom::Start(pos)).is_err() {
-                    break 'verify ChainVerifyResult::Invalid;
-                }
                 let rem = (file_len - pos) as usize;
                 let mut tail = [0u8; PAR2_HDR_LEN];
-                if f.read_exact(&mut tail[..rem]).is_err() {
+                if !reader.read_at(pos, &mut tail[..rem]) {
                     break 'verify ChainVerifyResult::Invalid;
                 }
                 let t = &tail[..rem];
-                break 'verify if is_all_zero(t) || is_truncated_par2_header_prefix(t) {
+                break 'verify if is_all_zero(t)
+                    || is_truncated_par2_header_prefix(t, &expected_set_id)
+                {
                     ChainVerifyResult::Valid
                 } else {
                     ChainVerifyResult::Invalid
                 };
             }
-            if f.seek(SeekFrom::Start(pos)).is_err() || f.read_exact(&mut hdr).is_err() {
+            if !reader.read_at(pos, &mut hdr) {
                 break 'verify ChainVerifyResult::Invalid;
             }
             if &hdr[0..8] == PAR2_MAGIC && is_known_par2_packet_type(&hdr[48..64]) {
@@ -888,8 +1014,15 @@ fn verify_par2_packet_chain_to_eof(
                 {
                     break 'verify ChainVerifyResult::Invalid;
                 }
+                if packets_seen == 0 {
+                    expected_set_id.copy_from_slice(&hdr[32..48]);
+                } else if hdr[32..48] != expected_set_id {
+                    break 'verify ChainVerifyResult::SetIdMismatch;
+                }
                 if next_pos <= file_len {
-                    visited.push(pos);
+                    if state.dead_chain_offsets.len() + visited.len() < MAX_DEAD_CHAIN_OFFSETS {
+                        visited.push(pos);
+                    }
                     pos = next_pos;
                     packets_seen += 1;
                     continue;
@@ -904,18 +1037,25 @@ fn verify_par2_packet_chain_to_eof(
                 if hdr[16..32] != [0u8; 16] && hdr[32..48] != [0u8; 16] {
                     break 'verify ChainVerifyResult::Valid;
                 }
-                visited.push(pos);
+                if state.dead_chain_offsets.len() + visited.len() < MAX_DEAD_CHAIN_OFFSETS {
+                    visited.push(pos);
+                }
                 break 'verify ChainVerifyResult::Invalid;
             }
             // Tolerate an interior missing segment ending 1..=7 bytes into a PAR2 packet header once
             // at least one complete PAR2 packet has already been verified.
             if packets_seen >= 1 {
                 if let Some(pkt_len) = leading_zero_masked_par2_pkt_len(&hdr) {
+                    if hdr[32..48] != expected_set_id {
+                        break 'verify ChainVerifyResult::SetIdMismatch;
+                    }
                     let Some(next_pos) = pos.checked_add(pkt_len) else {
                         break 'verify ChainVerifyResult::Invalid;
                     };
                     if next_pos <= file_len {
-                        visited.push(pos);
+                        if state.dead_chain_offsets.len() + visited.len() < MAX_DEAD_CHAIN_OFFSETS {
+                            visited.push(pos);
+                        }
                         pos = next_pos;
                         packets_seen += 1;
                         continue;
@@ -931,63 +1071,85 @@ fn verify_par2_packet_chain_to_eof(
                 pos
             } else if packets_seen >= 1 {
                 let nz_len = hdr.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
-                if nz_len > 0
-                    && nz_len < PAR2_HDR_LEN
-                    && is_truncated_par2_header_prefix(&hdr[..nz_len])
-                {
-                    pos + PAR2_HDR_LEN as u64
+                if nz_len > 0 && nz_len < PAR2_HDR_LEN {
+                    if is_truncated_par2_header_prefix(&hdr[..nz_len], &expected_set_id) {
+                        pos + PAR2_HDR_LEN as u64
+                    } else if nz_len >= 48
+                        && is_truncated_par2_header_prefix(
+                            &hdr[..nz_len],
+                            hdr[32..48].try_into().unwrap(),
+                        )
+                    {
+                        break 'verify ChainVerifyResult::SetIdMismatch;
+                    } else {
+                        // Non-zero non-PAR2 data (e.g., RAR HEAD_ENDARC or next archive entry)
+                        // immediately follows the embedded PAR2 packet: not a PAR2 volume.
+                        break 'verify ChainVerifyResult::Invalid;
+                    }
                 } else {
-                    // Non-zero non-PAR2 data (e.g., RAR HEAD_ENDARC or next archive entry) immediately
-                    // follows the embedded PAR2 packet: this file is a container, not a PAR2 volume.
                     break 'verify ChainVerifyResult::Invalid;
                 }
             } else {
                 break 'verify ChainVerifyResult::Invalid;
             };
             // Tolerate an interior or trailing zero-filled missing-segment hole: skip zeros and
-            // confirm either EOF or another valid `PAR2\0PKT` packet resuming after the hole.
-            if f.seek(SeekFrom::Start(hole_scan_start)).is_err() {
+            // confirm either EOF or another valid `PAR2\0PKT` packet matching `expected_set_id`
+            // resuming after the hole.
+            let hole_file = reader.file_mut();
+            if hole_file.seek(SeekFrom::Start(hole_scan_start)).is_err() {
                 break 'verify ChainVerifyResult::Invalid;
             }
+            if state.hole_buf.len() != HOLE_SCAN_CHUNK {
+                state.hole_buf.resize(HOLE_SCAN_CHUNK, 0);
+            }
+            let work_len = HOLE_SCAN_CHUNK + PAR2_HDR_LEN - 1;
+            if state.hole_work.len() != work_len {
+                state.hole_work.resize(work_len, 0);
+            }
+            let per_hole_cap =
+                MAX_PER_HOLE_RESYNC_NONZERO.min(state.remaining_wasted_resync_budget);
+            let mut hole_nonzero = 0u64;
             let mut scan_pos = hole_scan_start;
-            let mut buf = vec![0u8; HOLE_SCAN_CHUNK];
             let mut found_next_pkt: Option<u64> = None;
             let mut saw_nonzero_after_hole = false;
             let mut carry = 0usize;
-            let mut work = vec![0u8; HOLE_SCAN_CHUNK + PAR2_HDR_LEN - 1];
             let mut work_start = scan_pos;
 
             while scan_pos < file_len {
-                let to_read = ((file_len - scan_pos) as usize).min(HOLE_SCAN_CHUNK);
-                let n = match f.read(&mut buf[..to_read]) {
+                let to_read = (file_len - scan_pos).min(HOLE_SCAN_CHUNK as u64) as usize;
+                let n = match hole_file.read(&mut state.hole_buf[..to_read]) {
                     Ok(0) => break,
                     Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(_) => break 'verify ChainVerifyResult::Invalid,
                 };
-                let chunk_is_zero = is_all_zero(&buf[..n]);
+                let chunk_is_zero = is_all_zero(&state.hole_buf[..n]);
                 if carry == 0 && chunk_is_zero {
                     scan_pos += n as u64;
                     work_start = scan_pos;
                     continue;
                 }
-                work[carry..carry + n].copy_from_slice(&buf[..n]);
+                state.hole_work[carry..carry + n].copy_from_slice(&state.hole_buf[..n]);
                 let valid = carry + n;
                 if !chunk_is_zero {
                     saw_nonzero_after_hole = true;
-                    if *remaining_nonzero_budget == 0 {
+                    if state.remaining_total_resync_budget == 0 || per_hole_cap == 0 {
                         break 'verify ChainVerifyResult::BudgetExhausted;
                     }
-                    *remaining_nonzero_budget = remaining_nonzero_budget.saturating_sub(n);
+                    hole_nonzero = hole_nonzero.saturating_add(n as u64);
+                    state.remaining_total_resync_budget =
+                        state.remaining_total_resync_budget.saturating_sub(n as u64);
                 }
                 if valid >= PAR2_HDR_LEN {
                     let limit = valid - PAR2_HDR_LEN + 1;
                     let mut rel = 0usize;
                     while rel < limit {
-                        let Some(off) = work[rel..limit].iter().position(|&b| b == b'P') else {
+                        let Some(off) = state.hole_work[rel..limit].iter().position(|&b| b == b'P')
+                        else {
                             break;
                         };
                         let cand = rel + off;
-                        let h = &work[cand..cand + PAR2_HDR_LEN];
+                        let h = &state.hole_work[cand..cand + PAR2_HDR_LEN];
                         if &h[0..8] == PAR2_MAGIC && is_known_par2_packet_type(&h[48..64]) {
                             let plen = u64::from_le_bytes(h[8..16].try_into().unwrap());
                             let poff = work_start + cand as u64;
@@ -996,6 +1158,9 @@ fn verify_par2_packet_chain_to_eof(
                                 && plen.is_multiple_of(4)
                                 && plen <= MAX_PAR2_PKT_LEN
                             {
+                                if h[32..48] != expected_set_id {
+                                    break 'verify ChainVerifyResult::SetIdMismatch;
+                                }
                                 found_next_pkt = Some(poff);
                                 break;
                             }
@@ -1006,17 +1171,28 @@ fn verify_par2_packet_chain_to_eof(
                         break;
                     }
                 }
-                if !chunk_is_zero && *remaining_nonzero_budget == 0 {
-                    break 'verify ChainVerifyResult::BudgetExhausted;
+                if !chunk_is_zero {
+                    if state.remaining_total_resync_budget == 0 {
+                        break 'verify ChainVerifyResult::BudgetExhausted;
+                    }
+                    if hole_nonzero >= per_hole_cap {
+                        state.remaining_wasted_resync_budget = state
+                            .remaining_wasted_resync_budget
+                            .saturating_sub(hole_nonzero);
+                        if state.remaining_wasted_resync_budget == 0 {
+                            break 'verify ChainVerifyResult::BudgetExhausted;
+                        }
+                        break 'verify ChainVerifyResult::Invalid;
+                    }
                 }
                 let keep = valid.min(PAR2_HDR_LEN - 1);
-                if is_all_zero(&work[valid - keep..valid]) {
+                if is_all_zero(&state.hole_work[valid - keep..valid]) {
                     carry = 0;
                     work_start = scan_pos + n as u64;
                 } else {
                     let advance = valid - keep;
                     if advance > 0 {
-                        work.copy_within(advance..valid, 0);
+                        state.hole_work.copy_within(advance..valid, 0);
                         work_start += advance as u64;
                     }
                     carry = keep;
@@ -1024,18 +1200,40 @@ fn verify_par2_packet_chain_to_eof(
                 scan_pos += n as u64;
             }
             if let Some(next_pkt) = found_next_pkt {
-                if is_preceded_by_container_header(f, next_pkt) {
-                    break 'verify ChainVerifyResult::ContainerDetected;
+                if state.dead_chain_offsets.contains(&next_pkt) {
+                    state.remaining_wasted_resync_budget = state
+                        .remaining_wasted_resync_budget
+                        .saturating_sub(hole_nonzero);
+                    if state.remaining_wasted_resync_budget == 0 {
+                        break 'verify ChainVerifyResult::BudgetExhausted;
+                    }
+                    break 'verify ChainVerifyResult::Invalid;
+                }
+                let win_len = next_pkt.min(CONTAINER_HDR_WINDOW_MAX as u64);
+                if win_len >= 15 && state.remaining_container_probe_budget >= win_len {
+                    state.remaining_container_probe_budget -= win_len;
+                    if is_preceded_by_container_header(
+                        hole_file,
+                        next_pkt,
+                        &mut state.container_win_buf,
+                    ) {
+                        break 'verify ChainVerifyResult::ContainerDetected;
+                    }
                 }
                 pos = next_pkt;
                 continue;
             }
             // Reached EOF through pure zeros (missing trailing segment) after >= 1 valid PAR2 packet.
-            break 'verify if !saw_nonzero_after_hole && packets_seen > 0 {
-                ChainVerifyResult::Valid
-            } else {
-                ChainVerifyResult::Invalid
-            };
+            if !saw_nonzero_after_hole && packets_seen > 0 {
+                break 'verify ChainVerifyResult::Valid;
+            }
+            state.remaining_wasted_resync_budget = state
+                .remaining_wasted_resync_budget
+                .saturating_sub(hole_nonzero);
+            if state.remaining_wasted_resync_budget == 0 {
+                break 'verify ChainVerifyResult::BudgetExhausted;
+            }
+            break 'verify ChainVerifyResult::Invalid;
         }
 
         if packets_seen > 0 && pos == file_len {
@@ -1045,23 +1243,31 @@ fn verify_par2_packet_chain_to_eof(
         }
     };
 
-    if result == ChainVerifyResult::Invalid && packets_seen < MAX_CHAIN_PACKETS {
-        dead_chain_offsets.extend(visited);
+    if result == ChainVerifyResult::Invalid {
+        state.dead_chain_offsets.extend(visited);
     }
     result
 }
 
 /// Stream-scan a zero-prefixed file (starting at offset 8) in overlapping 64 KiB chunks for a
 /// valid 4-byte-aligned 64-byte PAR2 packet header (`PAR2\0PKT`, known 16-byte PAR 2.0 packet
-/// type, aligned bounded length) that chains contiguously to EOF. All-zero chunks are skipped
-/// without scanning or copying, and total non-zero scanning across the outer scan and any
-/// interior hole resync is bounded to a shared 256 MiB budget so large-slice PAR2 volumes
-/// (>32 MiB) are detected while huge damaged non-PAR2 files stay strictly linear and bounded.
+/// type, aligned bounded length) that chains contiguously to EOF with a consistent
+/// `recovery_set_id`. All-zero chunks are skipped without scanning or copying. Budgets are
+/// separated cleanly:
+/// - Outer scan: 256 MiB non-zero bytes (finding the first surviving packet after missing seg 0).
+/// - Wasted hole resyncs: 256 MiB non-zero bytes (only charged when a hole resync fails).
+/// - Total hole resyncs: 2 GiB hard linear safety ceiling across all holes (including successful
+///   multi-hole large-slice volumes).
+/// - Container header lookback: 16 MiB total lookback bytes with buffer reuse, plus a single
+///   final guard before accepting any candidate whose pre-probe was skipped.
 fn scan_zero_prefixed_par2_file(f: &mut std::fs::File, file_len: u64) -> bool {
     use std::io::{Read, Seek, SeekFrom};
 
     const CHUNK_LEN: usize = 64 * 1024;
-    const MAX_NONZERO_SCAN_BYTES: usize = 256 * 1024 * 1024;
+    const MAX_OUTER_NONZERO_SCAN: u64 = 256 * 1024 * 1024;
+    const MAX_WASTED_RESYNC_NONZERO: u64 = 256 * 1024 * 1024;
+    const MAX_TOTAL_RESYNC_NONZERO: u64 = 2 * 1024 * 1024 * 1024;
+    const MAX_CONTAINER_PROBE_BYTES: u64 = 16 * 1024 * 1024;
 
     if file_len < 8 + PAR2_HDR_LEN as u64 {
         return false;
@@ -1078,13 +1284,23 @@ fn scan_zero_prefixed_par2_file(f: &mut std::fs::File, file_len: u64) -> bool {
     let mut buf_start = 8u64;
     let mut read_pos = 8u64;
     let mut carry = 0usize;
-    let mut remaining_nonzero_budget = MAX_NONZERO_SCAN_BYTES;
-    let mut dead_chain_offsets: HashSet<u64> = HashSet::new();
+    let mut remaining_outer_nonzero = MAX_OUTER_NONZERO_SCAN;
+    let mut state = Par2ScanState {
+        remaining_wasted_resync_budget: MAX_WASTED_RESYNC_NONZERO,
+        remaining_total_resync_budget: MAX_TOTAL_RESYNC_NONZERO,
+        remaining_container_probe_budget: MAX_CONTAINER_PROBE_BYTES,
+        dead_chain_offsets: HashSet::new(),
+        chain_buf: Vec::new(),
+        container_win_buf: Vec::new(),
+        hole_buf: Vec::new(),
+        hole_work: Vec::new(),
+    };
 
     loop {
         let n = match f.read(&mut buf[carry..carry + CHUNK_LEN]) {
             Ok(0) => break,
             Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => return false,
         };
         read_pos += n as u64;
@@ -1095,7 +1311,7 @@ fn scan_zero_prefixed_par2_file(f: &mut std::fs::File, file_len: u64) -> bool {
             continue;
         }
         if !is_all_zero(&buf[carry..valid]) {
-            remaining_nonzero_budget = remaining_nonzero_budget.saturating_sub(n);
+            remaining_outer_nonzero = remaining_outer_nonzero.saturating_sub(n as u64);
         }
         if valid >= PAR2_HDR_LEN {
             let limit = valid - PAR2_HDR_LEN + 1;
@@ -1113,28 +1329,49 @@ fn scan_zero_prefixed_par2_file(f: &mut std::fs::File, file_len: u64) -> bool {
                         && pkt_len.is_multiple_of(4)
                         && pkt_len <= MAX_PAR2_PKT_LEN
                     {
-                        if dead_chain_offsets.contains(&pkt_off) {
+                        if state.dead_chain_offsets.contains(&pkt_off) {
                             rel = cand + 1;
                             continue;
                         }
-                        if is_preceded_by_container_header(f, pkt_off) {
-                            return false;
+                        let mut need_reseek = false;
+                        let mut probed = false;
+                        let win_len = pkt_off.min(CONTAINER_HDR_WINDOW_MAX as u64);
+                        if win_len >= 15 && state.remaining_container_probe_budget >= win_len {
+                            state.remaining_container_probe_budget -= win_len;
+                            probed = true;
+                            need_reseek = true;
+                            if is_preceded_by_container_header(
+                                f,
+                                pkt_off,
+                                &mut state.container_win_buf,
+                            ) {
+                                return false;
+                            }
                         }
                         if pkt_off.is_multiple_of(4) {
-                            match verify_par2_packet_chain_to_eof(
-                                f,
-                                file_len,
-                                pkt_off,
-                                &mut remaining_nonzero_budget,
-                                &mut dead_chain_offsets,
-                            ) {
-                                ChainVerifyResult::Valid => return true,
+                            need_reseek = true;
+                            match verify_par2_packet_chain_to_eof(f, file_len, pkt_off, &mut state)
+                            {
+                                ChainVerifyResult::Valid => {
+                                    if !probed
+                                        && win_len >= 15
+                                        && is_preceded_by_container_header(
+                                            f,
+                                            pkt_off,
+                                            &mut state.container_win_buf,
+                                        )
+                                    {
+                                        return false;
+                                    }
+                                    return true;
+                                }
                                 ChainVerifyResult::ContainerDetected
-                                | ChainVerifyResult::BudgetExhausted => return false,
+                                | ChainVerifyResult::BudgetExhausted
+                                | ChainVerifyResult::SetIdMismatch => return false,
                                 ChainVerifyResult::Invalid => {}
                             }
                         }
-                        if f.seek(SeekFrom::Start(read_pos)).is_err() {
+                        if need_reseek && f.seek(SeekFrom::Start(read_pos)).is_err() {
                             return false;
                         }
                     }
@@ -1142,7 +1379,7 @@ fn scan_zero_prefixed_par2_file(f: &mut std::fs::File, file_len: u64) -> bool {
                 rel = cand + 1;
             }
         }
-        if remaining_nonzero_budget == 0 {
+        if remaining_outer_nonzero == 0 {
             return false;
         }
         let keep = valid.min(PAR2_HDR_LEN - 1);

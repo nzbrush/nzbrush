@@ -1560,6 +1560,320 @@ fn par2_detection_bounds_multi_packet_rescan_linear_time() {
 }
 
 #[test]
+fn par2_detection_handles_over_131072_packets_linear_fast() {
+    use std::io::{Seek, SeekFrom, Write};
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let p_many = dir.path().join("par2_140k_packets");
+
+    const PKT_LEN: usize = 136;
+    const PKT_COUNT: usize = 140_000;
+    let mut pkt = [0u8; PKT_LEN];
+    pkt[0..8].copy_from_slice(b"PAR2\0PKT");
+    pkt[8..16].copy_from_slice(&(PKT_LEN as u64).to_le_bytes());
+    pkt[16..32].fill(0x3C);
+    pkt[32..48].fill(0xA7);
+    pkt[48..64].copy_from_slice(b"PAR 2.0\0FileDesc");
+
+    let mut batch = Vec::with_capacity(PKT_LEN * 512);
+    for _ in 0..512 {
+        batch.extend_from_slice(&pkt);
+    }
+
+    {
+        let mut f = std::fs::File::create(&p_many).unwrap();
+        // Leading 4 KiB zero hole (missing seg 0) followed by 140,000 chained packets (~19 MiB).
+        f.seek(SeekFrom::Start(4096)).unwrap();
+        let mut remaining = PKT_COUNT;
+        while remaining > 0 {
+            let n = remaining.min(512);
+            f.write_all(&batch[..n * PKT_LEN]).unwrap();
+            remaining -= n;
+        }
+    }
+
+    let start = Instant::now();
+    let detected = is_par2_file_path(&p_many);
+    let elapsed = start.elapsed();
+    assert!(
+        detected,
+        "zero-prefixed PAR2 volume with {PKT_COUNT} (> 131,072) chained packets must be detected"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "140k-packet valid PAR2 chain must complete in < 2s (debug), took {elapsed:?}"
+    );
+
+    // Append non-PAR2 garbage at EOF so the entire 140,000-packet chain is dead; dead-chain
+    // memoization must still record all visited offsets past 131,072 so rejection stays linear.
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&p_many)
+            .unwrap();
+        f.write_all(&[0xDEu8; 64]).unwrap();
+    }
+
+    let start_dead = Instant::now();
+    let detected_dead = is_par2_file_path(&p_many);
+    let elapsed_dead = start_dead.elapsed();
+    assert!(
+        !detected_dead,
+        "140k chained PAR2 packets followed by non-PAR2 EOF garbage must be rejected"
+    );
+    assert!(
+        elapsed_dead < Duration::from_secs(2),
+        "140k-packet dead chain must memoize past 131,072 and reject in < 2s (debug), took {elapsed_dead:?}"
+    );
+}
+
+#[test]
+fn par2_detection_accepts_multi_hole_large_slice_beyond_256mib_total() {
+    use std::io::{Seek, SeekFrom, Write};
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let chunk = vec![0x99u8; 4 * 1024 * 1024];
+    let write_nonzero_span = |f: &mut std::fs::File, mut rem: u64| {
+        while rem > 0 {
+            let n = rem.min(chunk.len() as u64) as usize;
+            f.write_all(&chunk[..n]).unwrap();
+            rem -= n as u64;
+        }
+    };
+
+    // (1) Valid 64 MiB-slice PAR2 volume with missing seg 0 (~64 MiB outer scan) PLUS 4 separate
+    // interior header holes (~64 MiB each = ~256 MiB successful hole resyncs; ~320 MiB total
+    // non-zero scanned > 256 MiB). Separated outer/wasted/total budgets must accept it.
+    let p_multi_hole = dir.path().join("bigslice_64mib_5_holes_320mib");
+    let slice_pkt_len: u64 = 64 * 1024 * 1024 + 68;
+    let hole_len: u64 = 64 * 1024;
+    let tail_len: u64 = slice_pkt_len - hole_len;
+
+    let mut slice_hdr = [0u8; 64];
+    slice_hdr[0..8].copy_from_slice(b"PAR2\0PKT");
+    slice_hdr[8..16].copy_from_slice(&slice_pkt_len.to_le_bytes());
+    slice_hdr[16..32].fill(0x21);
+    slice_hdr[32..48].fill(0x63);
+    slice_hdr[48..64].copy_from_slice(b"PAR 2.0\0RecvSlic");
+
+    {
+        let mut f = std::fs::File::create(&p_multi_hole).unwrap();
+        // Slice 0: missing seg 0 (64 KiB zeros) + ~64 MiB non-zero tail (~64 MiB outer scan).
+        f.seek(SeekFrom::Start(hole_len)).unwrap();
+        write_nonzero_span(&mut f, tail_len);
+        // Alternating intact slices (1, 3, 5, 7) with sparse bodies and 4 separate interior header
+        // holes (slices 2, 4, 6, 8), each followed by ~64 MiB non-zero tail (~256 MiB resyncs).
+        for hole_idx in [2u64, 4, 6, 8] {
+            let intact_off = (hole_idx - 1) * slice_pkt_len;
+            f.seek(SeekFrom::Start(intact_off)).unwrap();
+            f.write_all(&slice_hdr).unwrap();
+
+            let hole_off = hole_idx * slice_pkt_len;
+            f.seek(SeekFrom::Start(hole_off + hole_len)).unwrap();
+            write_nonzero_span(&mut f, tail_len);
+        }
+        // Slice 9: intact final slice to EOF.
+        let slice9_off = 9 * slice_pkt_len;
+        f.seek(SeekFrom::Start(slice9_off)).unwrap();
+        f.write_all(&slice_hdr).unwrap();
+        f.set_len(slice9_off + slice_pkt_len).unwrap();
+    }
+
+    let start_ok = Instant::now();
+    let detected_ok = is_par2_file_path(&p_multi_hole);
+    let elapsed_ok = start_ok.elapsed();
+    assert!(
+        detected_ok,
+        "valid 64 MiB-slice PAR2 volume with seg0 + 4 interior header holes (~320 MiB total) must be accepted"
+    );
+    assert!(
+        elapsed_ok < Duration::from_secs(3),
+        "320 MiB multi-hole large-slice PAR2 scan should stay fast (< 3s), took {elapsed_ok:?}"
+    );
+
+    // (2) `pkmany`-style non-PAR2 file with 500 non-chaining aligned PAR2 headers each jumping
+    // into a zero hole followed by 16 MiB of non-PAR2 garbage to EOF (8 GiB uncapped). Wasted
+    // hole-resync budget (256 MiB) must abort cleanly after 16 failed resyncs and return false.
+    let p_pkmany = dir.path().join("pkmany_failed_resync_abort");
+    {
+        let mut f = std::fs::File::create(&p_pkmany).unwrap();
+        let hdr_base: u64 = 0x10000;
+        let hole_base: u64 = 0x20000;
+        let count: u64 = 500;
+        let junk_start: u64 = hole_base + count * 4096;
+        f.seek(SeekFrom::Start(hdr_base)).unwrap();
+        for i in 0..count {
+            let hdr_off = hdr_base + i * 64;
+            let target_hole = hole_base + i * 4096;
+            let pkt_len = target_hole - hdr_off;
+            let mut h = [0u8; 64];
+            h[0..8].copy_from_slice(b"PAR2\0PKT");
+            h[8..16].copy_from_slice(&pkt_len.to_le_bytes());
+            h[16..32].fill(0x41);
+            h[32..48].fill(0x77);
+            h[48..64].copy_from_slice(b"PAR 2.0\0RecvSlic");
+            f.write_all(&h).unwrap();
+        }
+        f.seek(SeekFrom::Start(junk_start)).unwrap();
+        write_nonzero_span(&mut f, 16 * 1024 * 1024);
+    }
+
+    let start_bad = Instant::now();
+    let detected_bad = is_par2_file_path(&p_pkmany);
+    let elapsed_bad = start_bad.elapsed();
+    assert!(
+        !detected_bad,
+        "pkmany-style file with 500 failed hole resyncs must be rejected"
+    );
+    assert!(
+        elapsed_bad < Duration::from_secs(3),
+        "pkmany-style failed resyncs must abort at 256 MiB budget (< 3s), took {elapsed_bad:?}"
+    );
+}
+
+#[test]
+fn par2_detection_enforces_consistent_recovery_set_id_and_caps_unaligned_flood() {
+    use std::io::{Seek, SeekFrom, Write};
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+
+    let make_pkt = |pkt_len: usize, set_byte: u8, pkt_type: &[u8; 16]| -> Vec<u8> {
+        let mut pkt = vec![0x11u8; pkt_len];
+        pkt[0..8].copy_from_slice(b"PAR2\0PKT");
+        pkt[8..16].copy_from_slice(&(pkt_len as u64).to_le_bytes());
+        pkt[16..32].fill(0x22);
+        pkt[32..48].fill(set_byte);
+        pkt[48..64].copy_from_slice(pkt_type);
+        pkt
+    };
+
+    let set_a = 0xAAu8;
+    let set_b = 0xBBu8;
+    let pkt_a1 = make_pkt(128, set_a, b"PAR 2.0\0Main\0\0\0\0");
+    let pkt_a2 = make_pkt(128, set_a, b"PAR 2.0\0RecvSlic");
+    let pkt_b1 = make_pkt(128, set_b, b"PAR 2.0\0RecvSlic");
+    let pkt_b2 = make_pkt(128, set_b, b"PAR 2.0\0FileDesc");
+
+    // (1) Mid-chain `recovery_set_id` switch must be rejected; consistent set ID passes.
+    let mut mid_switch = vec![0u8; 4096];
+    mid_switch.extend_from_slice(&pkt_a1);
+    mid_switch.extend_from_slice(&pkt_a2);
+    mid_switch.extend_from_slice(&pkt_b1);
+    mid_switch.extend_from_slice(&pkt_b2);
+    let p_mid = dir.path().join("set_id_switch_mid_chain");
+    std::fs::write(&p_mid, &mid_switch).unwrap();
+    assert!(
+        !is_par2_file_path(&p_mid),
+        "zero-prefixed PAR2 chain switching recovery_set_id mid-chain must be rejected"
+    );
+
+    let mut mid_ok = vec![0u8; 4096];
+    mid_ok.extend_from_slice(&pkt_a1);
+    mid_ok.extend_from_slice(&pkt_a2);
+    let p_mid_ok = dir.path().join("set_id_consistent_mid_chain");
+    std::fs::write(&p_mid_ok, &mid_ok).unwrap();
+    assert!(is_par2_file_path(&p_mid_ok));
+
+    // (2) `recovery_set_id` switch across an interior hole (both pure-zero and zero+nonzero)
+    // must be rejected; matching set ID across the same hole passes.
+    for (tag, gap_nonzero) in [("pure_zero", false), ("nonzero_tail", true)] {
+        let mut hole_switch = vec![0u8; 4096];
+        hole_switch.extend_from_slice(&pkt_a1);
+        hole_switch.extend_from_slice(&[0u8; 4096]);
+        if gap_nonzero {
+            hole_switch.extend_from_slice(&[0x5Au8; 4096]);
+        }
+        hole_switch.extend_from_slice(&pkt_b1);
+        let p_hole = dir.path().join(format!("set_id_switch_hole_{tag}"));
+        std::fs::write(&p_hole, &hole_switch).unwrap();
+        assert!(
+            !is_par2_file_path(&p_hole),
+            "{tag}: switching recovery_set_id across an interior hole must be rejected"
+        );
+
+        let mut hole_ok = vec![0u8; 4096];
+        hole_ok.extend_from_slice(&pkt_a1);
+        hole_ok.extend_from_slice(&[0u8; 4096]);
+        if gap_nonzero {
+            hole_ok.extend_from_slice(&[0x5Au8; 4096]);
+        }
+        hole_ok.extend_from_slice(&pkt_a2);
+        let p_hole_ok = dir.path().join(format!("set_id_consistent_hole_{tag}"));
+        std::fs::write(&p_hole_ok, &hole_ok).unwrap();
+        assert!(is_par2_file_path(&p_hole_ok));
+    }
+
+    // (3) Leading-zero-masked packet and truncated header (>= 48 bytes) with mismatched set ID
+    // must also be rejected.
+    let mut masked_switch = vec![0u8; 4096];
+    masked_switch.extend_from_slice(&pkt_a1);
+    let mut pkt_b_masked = pkt_b1.clone();
+    pkt_b_masked[..4].fill(0);
+    masked_switch.extend_from_slice(&pkt_b_masked);
+    let p_masked = dir.path().join("set_id_switch_masked");
+    std::fs::write(&p_masked, &masked_switch).unwrap();
+    assert!(
+        !is_par2_file_path(&p_masked),
+        "leading-zero-masked packet with mismatched recovery_set_id must be rejected"
+    );
+
+    let mut trunc_switch = vec![0u8; 4096];
+    trunc_switch.extend_from_slice(&pkt_a1);
+    trunc_switch.extend_from_slice(&pkt_b1[..52]);
+    let p_trunc = dir.path().join("set_id_switch_trunc_hdr");
+    std::fs::write(&p_trunc, &trunc_switch).unwrap();
+    assert!(
+        !is_par2_file_path(&p_trunc),
+        "truncated PAR2 header (>= 48 bytes) with mismatched recovery_set_id must be rejected"
+    );
+
+    let mut split_switch = vec![0u8; 4096];
+    split_switch.extend_from_slice(&pkt_a1);
+    let mut split_b = [0u8; 64];
+    split_b[..52].copy_from_slice(&pkt_b1[..52]);
+    split_switch.extend_from_slice(&split_b);
+    split_switch.extend_from_slice(&[0u8; 4096]);
+    split_switch.extend_from_slice(&pkt_b2);
+    let p_split = dir.path().join("set_id_switch_split_hdr");
+    std::fs::write(&p_split, &split_switch).unwrap();
+    assert!(
+        !is_par2_file_path(&p_split),
+        "zero-padded split PAR2 header with mismatched recovery_set_id must be rejected"
+    );
+
+    // (4) Flood of 2,000 unaligned (`pkt_off % 4 != 0`) `PAR2\0PKT` headers positioned past 128 KiB
+    // so every hit would otherwise trigger a full 132 KiB container lookback scan. Container probe
+    // budgeting + buffer reuse must reject it in well under 1s even in debug mode.
+    let p_flood = dir.path().join("unaligned_par2_flood_2000");
+    {
+        let mut f = std::fs::File::create(&p_flood).unwrap();
+        // Start at 0x20001 (128 KiB + 1 byte) so every 64-byte header sits at offset % 4 == 1.
+        f.seek(SeekFrom::Start(0x20001)).unwrap();
+        let hdr = make_pkt(64, set_a, b"PAR 2.0\0Main\0\0\0\0");
+        let mut flood = Vec::with_capacity(64 * 2000);
+        for _ in 0..2000 {
+            flood.extend_from_slice(&hdr);
+        }
+        f.write_all(&flood).unwrap();
+    }
+
+    let start_flood = Instant::now();
+    let detected_flood = is_par2_file_path(&p_flood);
+    let elapsed_flood = start_flood.elapsed();
+    assert!(
+        !detected_flood,
+        "flood of 2,000 unaligned PAR2 headers must be rejected"
+    );
+    assert!(
+        elapsed_flood < Duration::from_secs(1),
+        "2,000 unaligned PAR2 header flood must finish in < 1s (debug), took {elapsed_flood:?}"
+    );
+}
+
+#[test]
 fn legacy_rar_rollover_candidates_entrypoints_and_pre_unpack_recovery() {
     use super::archive_ops::{
         collect_rar_candidates, find_archive_entrypoints, needs_pre_unpack_rar_recovery,
