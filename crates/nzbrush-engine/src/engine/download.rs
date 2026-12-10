@@ -648,12 +648,10 @@ impl NzbEngine {
         let mut stats_dirty_segs = 0usize;
         let mut early_outcome: Option<DownloadPhaseOutcome> = None;
         let mut deferred_job_only_fallback: Option<(String, String, u64)> = None;
-        const MAX_CORRUPT_WARN_LOGS: usize = 5;
         const DOWNLOAD_STALL_WARN_SECS: u64 = 60;
         let mut last_progress_at = Instant::now();
         let mut last_stall_warn_at: Option<Instant> = None;
-        let mut corrupt_warn_count: usize = 0;
-        let mut corrupt_warn_suppressed: usize = 0;
+        let mut corrupt_warns = CorruptWarnTracker::new(job.nzo_id.clone());
         let mut poll_tick = tokio::time::interval(Duration::from_millis(250));
         poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -1484,8 +1482,7 @@ impl NzbEngine {
                                             seg_number, af.file.filename
                                         ));
                                         let log_fname = sanitize_log_filename(&af.file.filename);
-                                        if corrupt_warn_count < MAX_CORRUPT_WARN_LOGS {
-                                            corrupt_warn_count += 1;
+                                        if corrupt_warns.allow_warn() {
                                             tracing::warn!(
                                                 component = "download",
                                                 nzo_id = %job.nzo_id,
@@ -1497,7 +1494,6 @@ impl NzbEngine {
                                                 "Segment failed integrity check across all providers"
                                             );
                                         } else {
-                                            corrupt_warn_suppressed += 1;
                                             tracing::debug!(
                                                 component = "download",
                                                 nzo_id = %job.nzo_id,
@@ -1698,8 +1694,7 @@ impl NzbEngine {
                             job.post_date,
                             &dispatch_meta[work_id].excluded_servers,
                         );
-                        if corrupt_warn_count < MAX_CORRUPT_WARN_LOGS {
-                            corrupt_warn_count += 1;
+                        if corrupt_warns.allow_warn() {
                             tracing::warn!(
                                 component = "download",
                                 nzo_id = %job.nzo_id,
@@ -1712,7 +1707,6 @@ impl NzbEngine {
                                 "yEnc decode/CRC/boundary check failed; evaluating provider failover"
                             );
                         } else {
-                            corrupt_warn_suppressed += 1;
                             tracing::debug!(
                                 component = "download",
                                 nzo_id = %job.nzo_id,
@@ -2129,16 +2123,7 @@ impl NzbEngine {
         nzbrush_core::storage::clear_article_buf_pool();
         self.record_provider_warnings_for_job(job, &summary.provider_warnings);
 
-        if corrupt_warn_suppressed > 0 {
-            tracing::warn!(
-                component = "download",
-                nzo_id = %job.nzo_id,
-                logged = corrupt_warn_count,
-                suppressed = corrupt_warn_suppressed,
-                total_corrupt_events = corrupt_warn_count + corrupt_warn_suppressed,
-                "Suppressed additional per-segment corrupt payload warnings during download"
-            );
-        }
+        corrupt_warns.emit_suppressed_summary();
 
         if !summary.quota_alerts.is_empty() {
             let msg = format!(
@@ -3250,4 +3235,186 @@ struct SegmentDispatchMeta {
     budget_bytes: usize,
     excluded_servers: Vec<String>,
     last_corrupt_err: Option<String>,
+}
+
+struct CorruptWarnTracker {
+    nzo_id: String,
+    logged: usize,
+    suppressed: usize,
+}
+
+impl CorruptWarnTracker {
+    const MAX_WARN_LOGS: usize = 5;
+
+    fn new(nzo_id: String) -> Self {
+        Self {
+            nzo_id,
+            logged: 0,
+            suppressed: 0,
+        }
+    }
+
+    fn allow_warn(&mut self) -> bool {
+        if self.logged < Self::MAX_WARN_LOGS {
+            self.logged += 1;
+            true
+        } else {
+            self.suppressed += 1;
+            false
+        }
+    }
+
+    fn emit_suppressed_summary(&mut self) {
+        if self.suppressed > 0 {
+            tracing::warn!(
+                component = "download",
+                nzo_id = %self.nzo_id,
+                logged = self.logged,
+                suppressed = self.suppressed,
+                total_corrupt_events = self.logged + self.suppressed,
+                "Suppressed additional per-segment corrupt payload warnings during download"
+            );
+            self.suppressed = 0;
+        }
+    }
+}
+
+impl Drop for CorruptWarnTracker {
+    fn drop(&mut self) {
+        self.emit_suppressed_summary();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FieldCollector(BTreeMap<String, String>);
+
+    impl tracing::field::Visit for FieldCollector {
+        fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+            self.0.insert(field.name().to_string(), value.to_string());
+        }
+
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.0.insert(field.name().to_string(), value.to_string());
+        }
+
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0
+                .insert(field.name().to_string(), format!("{value:?}"));
+        }
+    }
+
+    type CapturedEvent = (tracing::Level, BTreeMap<String, String>);
+
+    struct CaptureSubscriber {
+        events: Arc<parking_lot::Mutex<Vec<CapturedEvent>>>,
+    }
+
+    impl tracing::Subscriber for CaptureSubscriber {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut collector = FieldCollector(BTreeMap::new());
+            event.record(&mut collector);
+            self.events
+                .lock()
+                .push((*event.metadata().level(), collector.0));
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    #[test]
+    fn corrupt_warn_tracker_emits_on_early_drop_and_deduplicates_explicit_emit() {
+        let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let sub = CaptureSubscriber {
+            events: Arc::clone(&events),
+        };
+
+        tracing::subscriber::with_default(sub, || {
+            // Case 1: <= MAX_WARN_LOGS events -> no suppression summary on explicit emit or Drop.
+            {
+                let mut tracker = CorruptWarnTracker::new("nzo_under".into());
+                for _ in 0..CorruptWarnTracker::MAX_WARN_LOGS {
+                    assert!(tracker.allow_warn());
+                }
+                tracker.emit_suppressed_summary();
+            }
+            assert!(events.lock().is_empty());
+
+            // Case 2: explicit emit_suppressed_summary followed by Drop -> emits exactly once.
+            {
+                let mut tracker = CorruptWarnTracker::new("nzo_normal".into());
+                for i in 0..8 {
+                    assert_eq!(tracker.allow_warn(), i < CorruptWarnTracker::MAX_WARN_LOGS);
+                }
+                tracker.emit_suppressed_summary();
+                assert_eq!(events.lock().len(), 1);
+            }
+            assert_eq!(events.lock().len(), 1);
+
+            // Case 3: early return (`?`) drops tracker without explicit emit -> Drop still emits!
+            let early_return = || -> std::result::Result<(), &'static str> {
+                let mut tracker = CorruptWarnTracker::new("nzo_early".into());
+                for i in 0..9 {
+                    assert_eq!(tracker.allow_warn(), i < CorruptWarnTracker::MAX_WARN_LOGS);
+                }
+                Err("simulated storage error")
+            };
+            assert!(early_return().is_err());
+        });
+
+        let captured = events.lock();
+        assert_eq!(captured.len(), 2);
+
+        assert_eq!(captured[0].0, tracing::Level::WARN);
+        assert_eq!(
+            captured[0].1.get("nzo_id").map(String::as_str),
+            Some("nzo_normal")
+        );
+        assert_eq!(captured[0].1.get("logged").map(String::as_str), Some("5"));
+        assert_eq!(
+            captured[0].1.get("suppressed").map(String::as_str),
+            Some("3")
+        );
+        assert_eq!(
+            captured[0]
+                .1
+                .get("total_corrupt_events")
+                .map(String::as_str),
+            Some("8")
+        );
+
+        assert_eq!(captured[1].0, tracing::Level::WARN);
+        assert_eq!(
+            captured[1].1.get("nzo_id").map(String::as_str),
+            Some("nzo_early")
+        );
+        assert_eq!(captured[1].1.get("logged").map(String::as_str), Some("5"));
+        assert_eq!(
+            captured[1].1.get("suppressed").map(String::as_str),
+            Some("4")
+        );
+        assert_eq!(
+            captured[1]
+                .1
+                .get("total_corrupt_events")
+                .map(String::as_str),
+            Some("9")
+        );
+    }
 }
