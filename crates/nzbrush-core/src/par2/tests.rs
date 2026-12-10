@@ -1201,3 +1201,174 @@ fn count_verified_recovery_slices_rejects_truncated_and_sparse_holed_partial_vol
         0
     );
 }
+
+#[test]
+fn zero_slice_donor_not_claimed_as_matched_source_or_deleted_on_repair() {
+    let slice_size = 4096usize;
+    let mut seed: u64 = 0xD1B5_4A32_D192_ED03;
+    let mut a_sparse: Vec<u8> = (0..(4 * slice_size))
+        .map(|_| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as u8
+        })
+        .collect();
+    a_sparse[slice_size..2 * slice_size].fill(0);
+
+    let mut donor_bytes = vec![0u8; 8192];
+    donor_bytes.extend((0..16_384usize).map(|_| {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (seed >> 33) as u8
+    }));
+
+    // Subcase A: Canonical target is present on disk with its all-zero slice corrupted.
+    // Phase 2 borrows the zero slice from `aa_donor`, which must NOT be claimed as
+    // `matched_source_path` and must NOT be deleted by `repair_par2_set`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("a_sparse.bin");
+        std::fs::write(&target, &a_sparse).unwrap();
+        let par2_files = create_par2_set(
+            std::slice::from_ref(&target),
+            dir.path(),
+            "set_a",
+            slice_size as u64,
+            &[(0, 4)],
+        )
+        .unwrap();
+        let sets = load_par2_files(&par2_files).unwrap();
+        let set = sets.values().next().unwrap();
+
+        let mut damaged = a_sparse.clone();
+        damaged[slice_size..2 * slice_size].fill(0xA5);
+        std::fs::write(&target, &damaged).unwrap();
+        let donor = dir.path().join("aa_donor");
+        std::fs::write(&donor, &donor_bytes).unwrap();
+
+        let vrep = verify_par2_set(set, dir.path(), None).unwrap();
+        assert_eq!(vrep.missing_or_damaged_slices, 0);
+        assert!(vrep.needs_repair);
+        let st = &vrep.files[0];
+        assert!(st.present);
+        assert_eq!(
+            st.relocated_slices.get(&1).map(|l| &l.source_path),
+            Some(&donor)
+        );
+        assert_eq!(
+            st.matched_source_path, None,
+            "present canonical file must not claim read-only zero-slice donor as matched_source_path"
+        );
+
+        let rrep = repair_par2_set(set, dir.path(), &vrep, true).unwrap();
+        assert_eq!(rrep.repaired_slices, 0);
+        assert!(rrep.verified_after_repair);
+        assert_eq!(std::fs::read(&target).unwrap(), a_sparse);
+        assert_eq!(
+            std::fs::read(&donor).unwrap(),
+            donor_bytes,
+            "read-only zero-slice donor must remain intact on disk after repair"
+        );
+    }
+
+    // Subcase B: Obfuscated target (`zz_obf_a`, sorting AFTER `aa_donor`) missing slice 0
+    // (breaking `hash_16k`) + corrupted slice 1 (all-zero). Step 2b hits `aa_donor` first for
+    // slice 1 and `zz_obf_a` for slices 2 & 3 -> `matched_source_path` must be `zz_obf_a`, NOT
+    // `aa_donor`; repair deletes `zz_obf_a` and preserves `aa_donor`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("a_sparse.bin");
+        std::fs::write(&target, &a_sparse).unwrap();
+        let par2_files = create_par2_set(
+            std::slice::from_ref(&target),
+            dir.path(),
+            "set_b",
+            slice_size as u64,
+            &[(0, 4)],
+        )
+        .unwrap();
+        let sets = load_par2_files(&par2_files).unwrap();
+        let set = sets.values().next().unwrap();
+
+        std::fs::remove_file(&target).unwrap();
+        let mut damaged = a_sparse.clone();
+        damaged[0..slice_size].fill(0x11);
+        damaged[slice_size..2 * slice_size].fill(0x22);
+        let obf = dir.path().join("zz_obf_a");
+        std::fs::write(&obf, &damaged).unwrap();
+        let donor = dir.path().join("aa_donor");
+        std::fs::write(&donor, &donor_bytes).unwrap();
+
+        let vrep = verify_par2_set(set, dir.path(), None).unwrap();
+        assert_eq!(vrep.missing_or_damaged_slices, 1);
+        let st = &vrep.files[0];
+        assert!(!st.present);
+        assert_eq!(
+            st.relocated_slices.get(&1).map(|l| &l.source_path),
+            Some(&donor)
+        );
+        assert_eq!(
+            st.matched_source_path.as_ref(),
+            Some(&obf),
+            "Step 2b must prefer non-zero obfuscated source over earlier all-zero donor"
+        );
+
+        let rrep = repair_par2_set(set, dir.path(), &vrep, true).unwrap();
+        assert_eq!(rrep.repaired_slices, 1);
+        assert!(rrep.verified_after_repair);
+        assert_eq!(std::fs::read(&target).unwrap(), a_sparse);
+        assert!(!obf.exists(), "consumed obfuscated source must be removed");
+        assert_eq!(
+            std::fs::read(&donor).unwrap(),
+            donor_bytes,
+            "read-only zero-slice donor must remain intact on disk after RS repair"
+        );
+    }
+
+    // Subcase C: Canonical target completely absent from disk; `aa_donor` donates slice 1
+    // (all-zero) while RS repairs slices 0, 2, 3. `aa_donor` must NOT be claimed or deleted.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("a_sparse.bin");
+        std::fs::write(&target, &a_sparse).unwrap();
+        let par2_files = create_par2_set(
+            std::slice::from_ref(&target),
+            dir.path(),
+            "set_c",
+            slice_size as u64,
+            &[(0, 4)],
+        )
+        .unwrap();
+        let sets = load_par2_files(&par2_files).unwrap();
+        let set = sets.values().next().unwrap();
+
+        std::fs::remove_file(&target).unwrap();
+        let donor = dir.path().join("aa_donor");
+        std::fs::write(&donor, &donor_bytes).unwrap();
+
+        let vrep = verify_par2_set(set, dir.path(), None).unwrap();
+        assert_eq!(vrep.missing_or_damaged_slices, 3);
+        let st = &vrep.files[0];
+        assert!(!st.present);
+        assert_eq!(
+            st.relocated_slices.get(&1).map(|l| &l.source_path),
+            Some(&donor)
+        );
+        assert_eq!(
+            st.matched_source_path, None,
+            "absent target must not claim incidental all-zero donor as matched_source_path"
+        );
+
+        let rrep = repair_par2_set(set, dir.path(), &vrep, true).unwrap();
+        assert_eq!(rrep.repaired_slices, 3);
+        assert!(rrep.verified_after_repair);
+        assert_eq!(std::fs::read(&target).unwrap(), a_sparse);
+        assert_eq!(
+            std::fs::read(&donor).unwrap(),
+            donor_bytes,
+            "read-only zero-slice donor must remain intact when repairing absent target"
+        );
+    }
+}

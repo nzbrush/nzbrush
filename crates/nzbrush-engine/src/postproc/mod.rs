@@ -178,17 +178,9 @@ fn record_claimed_protected_paths(
     claimed: &mut HashSet<PathBuf>,
 ) {
     for f in &vrep.files {
-        let matched_on_disk = f.valid_slices > 0
-            || f.present
-            || f.matched_source_path.is_some()
-            || !f.relocated_slices.is_empty();
+        let matched_on_disk = f.valid_slices > 0 || f.present || f.matched_source_path.is_some();
         if let Some(ref src) = f.matched_source_path {
-            if matched_on_disk {
-                claimed.insert(src.clone());
-            }
-        }
-        for loc in f.relocated_slices.values() {
-            claimed.insert(loc.source_path.clone());
+            claimed.insert(src.clone());
         }
         if !f.unsafe_path {
             if let Ok(target_path) = safe_par2_target_path(work_dir, &f.filename) {

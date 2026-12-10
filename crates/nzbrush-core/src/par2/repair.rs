@@ -153,14 +153,12 @@ pub fn repair_par2_set_cancellable(
         if st.ignored {
             continue;
         }
+        // Only remove extra files explicitly matched as the renamed/obfuscated source for a
+        // target file; read-only `relocated_slices` donors (e.g., an unrelated file or another
+        // set's zero-prefixed heuristic PAR2 recovery volume) must never be deleted.
         if let Some(ref p) = st.matched_source_path {
             if !canonical_paths.contains(p) {
                 consumed_extra_sources.insert(p.clone());
-            }
-        }
-        for loc in st.relocated_slices.values() {
-            if !canonical_paths.contains(&loc.source_path) {
-                consumed_extra_sources.insert(loc.source_path.clone());
             }
         }
     }

@@ -6182,3 +6182,195 @@ async fn test_obfuscated_containers_with_wiped_inner_par2_header_mode_a_b_c_comp
         srv.abort();
     }
 }
+
+#[tokio::test]
+async fn test_primary_set_zero_slice_donor_does_not_prune_heuristic_set() {
+    use nzbrush_core::par2::create_par2_set;
+    use nzbrush_core::yenc::encode_yenc;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let src_a = tmp.path().join("src_a");
+    let src_b = tmp.path().join("src_b");
+    std::fs::create_dir_all(&src_a).unwrap();
+    std::fs::create_dir_all(&src_b).unwrap();
+
+    // Set A (primary `.par2` + recovery vol): protects `a_sparse.bin` (4 x 4 KiB slices)
+    // where slice 1 (`[4096..8192)`) is an all-zero slice.
+    let slice_sz = 4096usize;
+    let mut a_sparse = test_deterministic_payload(0x0A5A_0001, 4 * slice_sz);
+    a_sparse[slice_sz..2 * slice_sz].fill(0);
+    let a_path = src_a.join("a_sparse.bin");
+    std::fs::write(&a_path, &a_sparse).unwrap();
+    let par2_a = create_par2_set(
+        std::slice::from_ref(&a_path),
+        &src_a,
+        "set_a",
+        slice_sz as u64,
+        &[(0, 4)],
+    )
+    .unwrap();
+    let set_a_idx = std::fs::read(&par2_a[0]).unwrap();
+    let set_a_vol = std::fs::read(&par2_a[1]).unwrap();
+
+    // Set B (heuristic-only: NO offset-0 `.par2`, ONLY an obfuscated extensionless recovery
+    // volume `rec_b` missing seg 0 of length 8192 >= Set A's slice_size so `[0..8192)` is all
+    // zeros): protects `b_data.bin` (16 KiB, non-zero, 2 KiB segments so dropping 1 segment leaves
+    // only a 2 KiB zero hole and `rec_b` is the sole 4 KiB zero donor in `work_dir`).
+    let b_data = test_deterministic_payload(0x0B5B_0002, 4 * slice_sz);
+    assert!(
+        !b_data.windows(slice_sz).any(|w| w.iter().all(|&b| b == 0)),
+        "b_data must not accidentally contain a 4 KiB zero run"
+    );
+    let b_path = src_b.join("b_data.bin");
+    std::fs::write(&b_path, &b_data).unwrap();
+    let par2_b = create_par2_set(
+        std::slice::from_ref(&b_path),
+        &src_b,
+        "set_b",
+        slice_sz as u64,
+        &[(0, 8)],
+    )
+    .unwrap();
+    let rec_b_bytes = std::fs::read(&par2_b[1]).unwrap();
+    assert!(rec_b_bytes.len() > 24 * 1024);
+
+    // Sanity-check that `rec_b` missing seg 0 (8 KiB zero prefix) is heuristically classified as
+    // a PAR2 file (not primary).
+    let mut probe_rec_b = rec_b_bytes.clone();
+    probe_rec_b[0..8192].fill(0);
+    let probe_rec_b_path = tmp.path().join("rec_b_probe");
+    std::fs::write(&probe_rec_b_path, &probe_rec_b).unwrap();
+    assert!(
+        crate::postproc::is_par2_file_path(&probe_rec_b_path),
+        "zero-prefixed rec_b must classify as heuristic PAR2"
+    );
+
+    for (label, a_nzb_name, drop_a_seg0) in [
+        ("canonical_a", "a_sparse.bin", false),
+        ("obfuscated_a", "obf_a_sparse", false),
+        ("obfuscated_a_missing_seg0", "zz_obf_a", true),
+    ] {
+        let (nzb_xml, mut bodies, file_mids) = build_multi_seg_nzb_fixture(
+            &format!("zero_donor_{label}"),
+            &[
+                ("set_a.par2", set_a_idx.as_slice(), 16 * 1024),
+                ("set_a.vol00+04.par2", set_a_vol.as_slice(), 16 * 1024),
+                (a_nzb_name, a_sparse.as_slice(), slice_sz),
+                ("rec_b", rec_b_bytes.as_slice(), 8192),
+                ("b_data.bin", b_data.as_slice(), 2048),
+            ],
+        );
+
+        if drop_a_seg0 {
+            // Also drop seg 0 of `zz_obf_a` (breaking `hash_16k`) so Step 2b scans `rec_b`
+            // alphabetically before `zz_obf_a`.
+            assert!(bodies.remove(&file_mids[2][0]).is_some());
+        }
+
+        // Corrupt segment 1 (the all-zero slice `[4096..8192)`) of `a_sparse.bin` with valid yEnc
+        // non-zero bytes so Phase 1 flags slice 1 damaged and Phase 2 matches it against `rec_b@0`.
+        let corrupt_chunk = vec![0xA5u8; slice_sz];
+        let corrupt_yenc = encode_yenc(
+            &corrupt_chunk,
+            a_nzb_name,
+            128,
+            Some((
+                2,
+                4,
+                (slice_sz + 1) as u64,
+                (2 * slice_sz) as u64,
+                a_sparse.len() as u64,
+                None,
+            )),
+        );
+        bodies.insert(file_mids[2][1].clone(), corrupt_yenc);
+
+        // Drop seg 0 of `rec_b` so `[0..8192)` is zero-filled on disk (heuristic-only PAR2 volume).
+        assert!(bodies.remove(&file_mids[3][0]).is_some());
+        // Drop 1 segment (2 KiB) of `b_data.bin` so Set B MUST repair `b_data.bin`.
+        assert!(bodies.remove(&file_mids[4][2]).is_some());
+
+        let (port, _requested, srv) = spawn_obf_par2_mock_nntp(bodies).await;
+        let engine = NzbEngine::new(make_obf_par2_test_config(
+            &tmp.path().join(format!("data_{label}")),
+            port,
+            true,
+        ))
+        .unwrap();
+
+        let nzo_id = engine
+            .add_nzb_bytes(
+                &format!("zero_donor_{label}.nzb"),
+                nzb_xml.as_bytes(),
+                AddJobOptions {
+                    name: Some(format!("ZeroDonor_{label}")),
+                    pp: Some(PostProcessLevel::Delete),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .nzo_ids[0]
+            .clone();
+
+        engine.run_until_idle().await.unwrap();
+
+        let done = engine.get_job(&nzo_id).unwrap().unwrap();
+        assert_eq!(
+            done.status,
+            JobStatus::Completed,
+            "{label}: both primary Set A and heuristic-only Set B must complete: fail_message={:?}, stage_log={:?}",
+            done.fail_message,
+            done.stage_log
+        );
+        assert!(done.fail_message.is_empty());
+        assert!(done.published);
+        let all_actions: Vec<&str> = done
+            .stage_log
+            .iter()
+            .flat_map(|s| s.actions.iter().map(String::as_str))
+            .collect();
+        if !drop_a_seg0 {
+            assert!(
+                all_actions
+                    .iter()
+                    .any(|a| a.contains("a_sparse.bin") && a.contains("0 recovery slices needed")),
+                "{label}: expected Set A to borrow the missing all-zero slice from rec_b via Phase 2 (0 recovery slices needed), stage_log={:?}",
+                done.stage_log
+            );
+        } else {
+            assert!(
+                all_actions
+                    .iter()
+                    .any(|a| a.contains("a_sparse.bin") && a.contains("Repaired 1 slice(s)")),
+                "{label}: expected Set A to repair only seg 0 via RS while borrowing slice 1 from rec_b, stage_log={:?}",
+                done.stage_log
+            );
+        }
+        assert!(
+            all_actions
+                .iter()
+                .any(|a| a.contains("b_data.bin") && a.contains("Repaired 1 slice(s)")),
+            "{label}: expected heuristic-only Set B to repair b_data.bin, stage_log={:?}",
+            done.stage_log
+        );
+        let final_dir = done.final_dir.unwrap();
+        assert_eq!(
+            std::fs::read(final_dir.join("a_sparse.bin")).unwrap(),
+            a_sparse,
+            "{label}: a_sparse.bin must be repaired and published byte-for-byte intact"
+        );
+        assert_eq!(
+            std::fs::read(final_dir.join("b_data.bin")).unwrap(),
+            b_data,
+            "{label}: b_data.bin must be repaired by heuristic-only Set B and published intact"
+        );
+        assert!(
+            !final_dir.join("rec_b").exists(),
+            "{label}: heuristic PAR2 recovery volume rec_b must NOT be published under Delete PP"
+        );
+        assert!(!final_dir.join("set_a.par2").exists());
+        assert!(!final_dir.join("set_a.vol00+04.par2").exists());
+        srv.abort();
+    }
+}

@@ -1313,6 +1313,19 @@ fn verify_par2_set_phase2_inner(
             // Apply all discovered relocated/shifted slices back into `vrep.files`.
             if !hits.is_empty() {
                 let mut recovered_by_file: HashMap<usize, HashSet<usize>> = HashMap::new();
+                // Track non-canonical donor stats per missing target file (`!st.present &&
+                // matched_source_path.is_none()`) so we only claim a genuine obfuscated/renamed
+                // source file and never claim an incidental all-zero slice donor (e.g., a
+                // zero-prefixed heuristic PAR2 recovery volume missing segment 0).
+                let mut zero_slice_csum: Option<Par2SliceChecksum> = None;
+                let extra_len_by_path: HashMap<&Path, u64> = extra_files
+                    .iter()
+                    .map(|(p, len)| (p.as_path(), *len))
+                    .collect();
+                // Per file_idx -> source_path -> (non_zero_hits, total_hits, all_sequential)
+                let mut donor_stats: HashMap<usize, HashMap<PathBuf, (usize, usize, bool)>> =
+                    HashMap::new();
+
                 for hit in hits {
                     let (Some(fid), Some(ref canonical_path), on_disk_len) =
                         file_meta[hit.file_idx]
@@ -1339,13 +1352,87 @@ fn verify_par2_set_phase2_inner(
                         );
                         st.needs_reconstruction = true;
                     }
-                    if st.matched_source_path.is_none() && hit.source_path != *canonical_path {
-                        st.matched_source_path = Some(hit.source_path);
+                    if !st.present
+                        && st.matched_source_path.is_none()
+                        && !canonical_paths.contains(&hit.source_path)
+                    {
+                        let z_csum = *zero_slice_csum
+                            .get_or_insert_with(|| compute_slice_checksum(&[], slice_size));
+                        let is_zero_slice = set
+                            .checksums
+                            .get(&fid)
+                            .and_then(|cs| cs.get(hit.local_idx))
+                            .is_some_and(|c| *c == z_csum);
+                        let entry = donor_stats
+                            .entry(hit.file_idx)
+                            .or_default()
+                            .entry(hit.source_path)
+                            .or_insert((0, 0, true));
+                        if !is_zero_slice {
+                            entry.0 += 1;
+                        }
+                        entry.1 += 1;
+                        if hit.byte_offset != canonical_off {
+                            entry.2 = false;
+                        }
                     }
                     recovered_by_file
                         .entry(hit.file_idx)
                         .or_default()
                         .insert(hit.local_idx);
+                }
+
+                for (f_idx, donors) in donor_stats {
+                    let (Some(fid), _, _) = file_meta[f_idx] else {
+                        continue;
+                    };
+                    let Some(desc) = set.files.get(&fid) else {
+                        continue;
+                    };
+                    let st = &mut vrep.files[f_idx];
+                    if st.present || st.matched_source_path.is_some() {
+                        continue;
+                    }
+                    let z_csum = *zero_slice_csum
+                        .get_or_insert_with(|| compute_slice_checksum(&[], slice_size));
+                    let target_is_all_zero = set.checksums.get(&fid).is_some_and(|cs| {
+                        cs.len() >= st.total_slices
+                            && cs.iter().take(st.total_slices).all(|c| *c == z_csum)
+                    });
+
+                    let best = donors
+                        .into_iter()
+                        .filter(|(path, (non_zero_hits, total_hits, all_seq))| {
+                            if *non_zero_hits > 0 {
+                                return true;
+                            }
+                            if target_is_all_zero
+                                && *total_hits == st.total_slices
+                                && *all_seq
+                                && st.total_slices > 0
+                            {
+                                let len_matches = extra_len_by_path
+                                    .get(path.as_path())
+                                    .copied()
+                                    .or_else(|| std::fs::metadata(path).ok().map(|m| m.len()))
+                                    == Some(desc.length);
+                                return len_matches;
+                            }
+                            false
+                        })
+                        .max_by(|(p1, (nz1, tot1, _)), (p2, (nz2, tot2, _))| {
+                            let len1 =
+                                extra_len_by_path.get(p1.as_path()).copied() == Some(desc.length);
+                            let len2 =
+                                extra_len_by_path.get(p2.as_path()).copied() == Some(desc.length);
+                            (*nz1, *tot1, len1)
+                                .cmp(&(*nz2, *tot2, len2))
+                                .then_with(|| p2.cmp(p1))
+                        })
+                        .map(|(path, _)| path);
+                    if let Some(best_path) = best {
+                        st.matched_source_path = Some(best_path);
+                    }
                 }
 
                 for (f_idx, rec_set) in recovered_by_file {
