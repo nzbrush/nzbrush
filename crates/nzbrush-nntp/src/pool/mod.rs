@@ -145,7 +145,13 @@ pub struct FetchStreamOptions {
     pub post_date: Option<i64>,
     /// Provider names to exclude from this fetch (e.g., after corrupt payload failover).
     pub excluded_servers: HashSet<String>,
-    /// Optional cap on total concurrent connections spawned per priority group (`0` = use provider configs).
+    /// Target worker budget per priority group (`0` uses each provider's configured `connections`).
+    ///
+    /// When `> 0`, distributes the budget across providers in each priority group while guaranteeing
+    /// at least 1 lazy worker per provider in a same-priority tier so small budgets never starve
+    /// same-tier failover. Total workers in a tier may exceed `max_connections` when
+    /// `max_connections < tier_len`; workers acquire permits and open sockets lazily, and actual
+    /// in-flight article concurrency remains bounded by the caller's inflight window.
     pub max_connections: usize,
     /// When `true`, dynamic stream workers decode yEnc directly on the worker core while the
     /// raw body is still L2-cache-hot and release the raw buffer immediately.

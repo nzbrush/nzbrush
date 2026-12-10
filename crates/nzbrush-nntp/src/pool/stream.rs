@@ -328,6 +328,12 @@ impl ProviderPool {
                 break;
             }
 
+            // All workers for this priority tier have exited; mark every provider dead and sweep
+            // any straggler items left in `st.queue` into `st.fallthrough` so none are silently
+            // dropped before failing over to backup priority tiers.
+            st.alive_providers.fill(false);
+            st.sweep_orphaned_items_with_limit(None, None);
+
             remaining = st
                 .fallthrough
                 .drain(..)
@@ -404,7 +410,7 @@ impl ProviderPool {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn run_stream_worker(
+    pub(super) async fn run_stream_worker(
         &self,
         provider: Arc<ProviderRuntime>,
         g_idx: usize,
@@ -422,20 +428,32 @@ impl ProviderPool {
     ) {
         struct StreamLiveWorkerGuard<'a> {
             shared: &'a Mutex<GroupQueueState>,
+            work_notify: &'a Notify,
             p_idx: usize,
             active: bool,
         }
         impl Drop for StreamLiveWorkerGuard<'_> {
             fn drop(&mut self) {
                 if self.active {
-                    let mut st = self.shared.lock();
-                    st.live_workers_by_provider[self.p_idx] =
-                        st.live_workers_by_provider[self.p_idx].saturating_sub(1);
+                    let should_notify = {
+                        let mut st = self.shared.lock();
+                        st.live_workers_by_provider[self.p_idx] =
+                            st.live_workers_by_provider[self.p_idx].saturating_sub(1);
+                        let provider_exhausted = st.live_workers_by_provider[self.p_idx] == 0;
+                        if provider_exhausted {
+                            st.alive_providers[self.p_idx] = false;
+                        }
+                        provider_exhausted || st.in_flight_total == 0
+                    };
+                    if should_notify {
+                        self.work_notify.notify_waiters();
+                    }
                 }
             }
         }
         let mut live_guard = StreamLiveWorkerGuard {
             shared: &shared,
+            work_notify: &work_notify,
             p_idx,
             active: true,
         };
@@ -896,8 +914,29 @@ impl ProviderPool {
         st.in_flight_total = st.in_flight_total.saturating_sub(total_accounted);
 
         if err.is_temporary_provider_backoff() {
+            // If this provider is already dead during connect/auth phase on a ConnectionLimit,
+            // exit cleanly without falling through into FailoverCarryingLimit (which would trigger
+            // a spurious backoff and connection_limit_hit). Decrement `live_workers_by_provider`
+            // because the caller clears `live_guard.active` for `was_limit && should_exit`.
+            if err.is_connection_limit() && is_connect_phase && !st.alive_providers[p_idx] {
+                st.live_workers_by_provider[p_idx] =
+                    st.live_workers_by_provider[p_idx].saturating_sub(1);
+                for mut item in collateral.into_iter().rev() {
+                    item.attempts_by_provider[p_idx] =
+                        item.attempts_by_provider[p_idx].saturating_sub(1);
+                    st.requeue_or_fallthrough(item);
+                }
+                if let Some(mut h) = head {
+                    h.attempts_by_provider[p_idx] = h.attempts_by_provider[p_idx].saturating_sub(1);
+                    st.requeue_or_fallthrough(h);
+                }
+                work_notify.notify_waiters();
+                return true;
+            }
+
             if err.is_connection_limit()
                 && is_connect_phase
+                && st.alive_providers[p_idx]
                 && st.live_workers_by_provider[p_idx] > 1
                 && provider.has_active_or_connecting()
             {
@@ -913,11 +952,11 @@ impl ProviderPool {
                 for mut item in collateral.into_iter().rev() {
                     item.attempts_by_provider[p_idx] =
                         item.attempts_by_provider[p_idx].saturating_sub(1);
-                    st.queue.push_front(item);
+                    st.requeue_or_fallthrough(item);
                 }
                 if let Some(mut h) = head {
                     h.attempts_by_provider[p_idx] = h.attempts_by_provider[p_idx].saturating_sub(1);
-                    st.queue.push_front(h);
+                    st.requeue_or_fallthrough(h);
                 }
                 work_notify.notify_waiters();
                 return true;
@@ -1072,10 +1111,10 @@ impl ProviderPool {
             for mut item in collateral.into_iter().rev() {
                 item.attempts_by_provider[p_idx] =
                     item.attempts_by_provider[p_idx].saturating_sub(1);
-                st.queue.push_front(item);
+                st.requeue_or_fallthrough(item);
             }
 
-            let mut should_exit = false;
+            let mut should_exit = !st.alive_providers[p_idx];
             let mut requeued_head = false;
             if let Some(mut h) = head {
                 if h.attempts_by_provider[p_idx] >= max_tries {
@@ -1108,7 +1147,7 @@ impl ProviderPool {
                 } else {
                     requeued_head = true;
                     h.last_error = Some((srv_name.to_string(), err.clone()));
-                    st.queue.push_front(h);
+                    st.requeue_or_fallthrough(h);
                 }
             }
             if !should_exit {
@@ -1207,28 +1246,28 @@ impl ProviderPool {
     }
 }
 
-struct QueuedItem {
-    item: FetchWorkItem,
-    attempts_by_provider: Vec<usize>,
-    done_providers: Vec<bool>,
-    last_error: Option<(String, NntpError)>,
-    connection_limit_hit: Option<TemporaryProviderUnavailable>,
-    primary_auth_hit: Option<ProviderAuthFailure>,
-    saw_healthy_430: bool,
+pub(super) struct QueuedItem {
+    pub(super) item: FetchWorkItem,
+    pub(super) attempts_by_provider: Vec<usize>,
+    pub(super) done_providers: Vec<bool>,
+    pub(super) last_error: Option<(String, NntpError)>,
+    pub(super) connection_limit_hit: Option<TemporaryProviderUnavailable>,
+    pub(super) primary_auth_hit: Option<ProviderAuthFailure>,
+    pub(super) saw_healthy_430: bool,
 }
 
-struct GroupQueueState {
-    queue: VecDeque<QueuedItem>,
-    in_flight_total: usize,
-    alive_providers: Vec<bool>,
-    live_workers_by_provider: Vec<usize>,
-    fallthrough: Vec<QueuedItem>,
-    cancelled_out: Vec<FetchWorkItem>,
-    required_failure: Option<RequiredServerFailure>,
-    temporary_unavailable: Option<TemporaryProviderUnavailable>,
-    auth_failure: Option<ProviderAuthFailure>,
-    provider_warnings: Vec<String>,
-    quota_alerts: Vec<String>,
+pub(super) struct GroupQueueState {
+    pub(super) queue: VecDeque<QueuedItem>,
+    pub(super) in_flight_total: usize,
+    pub(super) alive_providers: Vec<bool>,
+    pub(super) live_workers_by_provider: Vec<usize>,
+    pub(super) fallthrough: Vec<QueuedItem>,
+    pub(super) cancelled_out: Vec<FetchWorkItem>,
+    pub(super) required_failure: Option<RequiredServerFailure>,
+    pub(super) temporary_unavailable: Option<TemporaryProviderUnavailable>,
+    pub(super) auth_failure: Option<ProviderAuthFailure>,
+    pub(super) provider_warnings: Vec<String>,
+    pub(super) quota_alerts: Vec<String>,
 }
 
 impl GroupQueueState {
@@ -1251,6 +1290,14 @@ impl GroupQueueState {
             self.queue.push_back(item);
         } else {
             self.fallthrough.push(item);
+        }
+    }
+
+    fn requeue_or_fallthrough(&mut self, item: QueuedItem) {
+        if self.has_untried_alive_provider(&item) {
+            self.queue.push_front(item);
+        } else {
+            self.route_after_provider_done(item);
         }
     }
 

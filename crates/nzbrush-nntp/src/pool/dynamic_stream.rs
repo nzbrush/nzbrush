@@ -496,6 +496,13 @@ impl ProviderPool {
                     .map(|p| p.config_snapshot().connections.max(1))
                     .collect();
                 let conns_per_provider = allocate_group_workers(&caps, max_connections);
+                // `allocate_group_workers` guarantees >= 1 worker per provider in every non-empty
+                // tier; retain the `conns == 0` guard below as defense in depth against future
+                // allocator changes (marking dead providers and flushing any stragglers).
+                debug_assert!(
+                    !conns_per_provider.contains(&0),
+                    "allocate_group_workers must allocate at least 1 worker per provider in non-empty tiers"
+                );
                 let any_zero_workers = {
                     let mut st = shared.lock();
                     st.live_workers_by_provider = conns_per_provider.clone();
