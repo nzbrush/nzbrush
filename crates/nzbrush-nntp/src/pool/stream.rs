@@ -221,25 +221,23 @@ impl ProviderPool {
                 .collect();
 
             let work_count = queue.len();
-            let mut conns_per_provider: Vec<usize> = Vec::with_capacity(num_providers);
-            let mut spawned_total = 0usize;
-            for provider in &prio_group {
-                let mut conns = provider
-                    .config_snapshot()
-                    .connections
-                    .max(1)
-                    .min(work_count);
-                if options.max_connections > 0 {
-                    let budget = options.max_connections.saturating_sub(spawned_total);
-                    conns = conns.min(budget);
-                }
-                spawned_total += conns;
-                conns_per_provider.push(conns);
-            }
+            let caps: Vec<usize> = prio_group
+                .iter()
+                .map(|p| {
+                    let base = p.config_snapshot().connections.max(1);
+                    if work_count > 0 {
+                        base.min(work_count).max(1)
+                    } else {
+                        base
+                    }
+                })
+                .collect();
+            let conns_per_provider =
+                super::dynamic_stream::allocate_group_workers(&caps, options.max_connections);
             let shared = Arc::new(Mutex::new(GroupQueueState {
                 queue,
                 in_flight_total: 0,
-                alive_providers: vec![true; num_providers],
+                alive_providers: conns_per_provider.iter().map(|&c| c > 0).collect(),
                 live_workers_by_provider: conns_per_provider.clone(),
                 fallthrough: Vec::new(),
                 cancelled_out: Vec::new(),
@@ -721,7 +719,7 @@ impl ProviderPool {
                     {
                         let mut st = shared.lock();
                         st.in_flight_total = st.in_flight_total.saturating_sub(1);
-                        if st.queue.is_empty() && st.in_flight_total == 0 {
+                        if st.in_flight_total == 0 {
                             work_notify.notify_waiters();
                         }
                     }

@@ -46,20 +46,33 @@ impl ProviderPool {
     ) {
         struct DynamicLiveWorkerGuard<'a> {
             shared: &'a Mutex<DynamicGroupState>,
+            work_notify: &'a Notify,
             p_idx: usize,
             active: bool,
         }
         impl Drop for DynamicLiveWorkerGuard<'_> {
             fn drop(&mut self) {
                 if self.active {
-                    let mut st = self.shared.lock();
-                    st.live_workers_by_provider[self.p_idx] =
-                        st.live_workers_by_provider[self.p_idx].saturating_sub(1);
+                    let should_notify = {
+                        let mut st = self.shared.lock();
+                        st.live_workers_by_provider[self.p_idx] =
+                            st.live_workers_by_provider[self.p_idx].saturating_sub(1);
+                        let provider_exhausted = st.live_workers_by_provider[self.p_idx] == 0
+                            && st.excess_parked_by_provider[self.p_idx] == 0;
+                        if provider_exhausted {
+                            st.alive_providers[self.p_idx] = false;
+                        }
+                        provider_exhausted || (st.input_closed && st.in_flight_total == 0)
+                    };
+                    if should_notify {
+                        self.work_notify.notify_waiters();
+                    }
                 }
             }
         }
         let mut live_guard = DynamicLiveWorkerGuard {
             shared: &shared,
+            work_notify: &work_notify,
             p_idx,
             active: true,
         };
@@ -422,12 +435,26 @@ impl ProviderPool {
                                                     || st.auth_failure.is_some()
                                                     || (st.input_closed
                                                         && feeder_done.load(Ordering::Acquire)
-                                                        && st.queue.is_empty()
+                                                        && !st
+                                                            .queue
+                                                            .iter()
+                                                            .any(|q| !q.done_providers[p_idx])
                                                         && st.in_flight_total == 0)
                                                 {
                                                     st.excess_parked_by_provider[p_idx] = st
                                                         .excess_parked_by_provider[p_idx]
                                                         .saturating_sub(1);
+                                                    let provider_exhausted = st
+                                                        .live_workers_by_provider[p_idx]
+                                                        == 0
+                                                        && st.excess_parked_by_provider[p_idx] == 0;
+                                                    if provider_exhausted {
+                                                        st.alive_providers[p_idx] = false;
+                                                    }
+                                                    drop(st);
+                                                    if provider_exhausted {
+                                                        work_notify.notify_waiters();
+                                                    }
                                                     break;
                                                 }
                                                 if st.ramp_permit_tokens[p_idx] > 0
@@ -446,10 +473,24 @@ impl ProviderPool {
                                             tokio::select! {
                                                 biased;
                                                 _ = wait_dynamic_stop_sending(&control, &internal_stop) => {
-                                                    let mut st = shared.lock();
-                                                    st.excess_parked_by_provider[p_idx] = st
-                                                        .excess_parked_by_provider[p_idx]
-                                                        .saturating_sub(1);
+                                                    let provider_exhausted = {
+                                                        let mut st = shared.lock();
+                                                        st.excess_parked_by_provider[p_idx] = st
+                                                            .excess_parked_by_provider[p_idx]
+                                                            .saturating_sub(1);
+                                                        let exhausted = st.live_workers_by_provider
+                                                            [p_idx]
+                                                            == 0
+                                                            && st.excess_parked_by_provider[p_idx]
+                                                                == 0;
+                                                        if exhausted {
+                                                            st.alive_providers[p_idx] = false;
+                                                        }
+                                                        exhausted
+                                                    };
+                                                    if provider_exhausted {
+                                                        work_notify.notify_waiters();
+                                                    }
                                                     break;
                                                 }
                                                 _ = notified => {}
@@ -800,7 +841,7 @@ impl ProviderPool {
                                 work_notify.notify_waiters();
                             }
                         }
-                        if st.input_closed && st.queue.is_empty() && st.in_flight_total == 0 {
+                        if st.input_closed && st.in_flight_total == 0 {
                             work_notify.notify_waiters();
                         }
                     }
@@ -1169,6 +1210,41 @@ impl ProviderPool {
         st.in_flight_total = st.in_flight_total.saturating_sub(total_accounted);
 
         if err.is_temporary_provider_backoff() {
+            // If this provider is already dead during connect/auth phase on a ConnectionLimit,
+            // exit cleanly without falling through into FailoverCarryingLimit (which would trigger
+            // a spurious backoff and connection_limit_hit). Decrement `live_workers_by_provider`
+            // (caller clears `live_guard.active` for `was_limit && should_exit` and skips parking
+            // because `!st.alive_providers[p_idx]`) without incrementing `excess_parked_by_provider`.
+            if err.is_connection_limit() && is_connect_phase && !st.alive_providers[p_idx] {
+                st.live_workers_by_provider[p_idx] =
+                    st.live_workers_by_provider[p_idx].saturating_sub(1);
+                for mut item in collateral.into_iter().rev() {
+                    item.attempts_by_provider[p_idx] =
+                        item.attempts_by_provider[p_idx].saturating_sub(1);
+                    requeue_or_route_dynamic_item(
+                        &mut st,
+                        item,
+                        downstream_groups,
+                        control,
+                        internal_stop,
+                        terminal_errors,
+                    );
+                }
+                if let Some(mut h) = head {
+                    h.attempts_by_provider[p_idx] = h.attempts_by_provider[p_idx].saturating_sub(1);
+                    requeue_or_route_dynamic_item(
+                        &mut st,
+                        h,
+                        downstream_groups,
+                        control,
+                        internal_stop,
+                        terminal_errors,
+                    );
+                }
+                work_notify.notify_waiters();
+                return true;
+            }
+
             // If this provider already has live active connections or sibling workers still
             // running/connecting during connect/auth phase for a per-account ConnectionLimit
             // (never for TemporaryAuthUnavailable backend outages), park only this excess

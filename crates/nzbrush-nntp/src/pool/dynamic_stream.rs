@@ -491,18 +491,34 @@ impl ProviderPool {
                     }
                 }
 
-                let mut conns_per_provider: Vec<usize> = Vec::with_capacity(prio_group.len());
-                let mut spawned_total = 0usize;
-                for provider in &prio_group {
-                    let mut conns = provider.config_snapshot().connections.max(1);
-                    if max_connections > 0 {
-                        let budget = max_connections.saturating_sub(spawned_total);
-                        conns = conns.min(budget);
+                let caps: Vec<usize> = prio_group
+                    .iter()
+                    .map(|p| p.config_snapshot().connections.max(1))
+                    .collect();
+                let conns_per_provider = allocate_group_workers(&caps, max_connections);
+                let any_zero_workers = {
+                    let mut st = shared.lock();
+                    st.live_workers_by_provider = conns_per_provider.clone();
+                    let mut zeroed = false;
+                    for (p_idx, &conns) in conns_per_provider.iter().enumerate() {
+                        if conns == 0 {
+                            st.alive_providers[p_idx] = false;
+                            zeroed = true;
+                        }
                     }
-                    spawned_total += conns;
-                    conns_per_provider.push(conns);
+                    zeroed
+                };
+                if any_zero_workers {
+                    flush_group_stragglers(
+                        &shared,
+                        &downstream_groups,
+                        &result_tx,
+                        &control,
+                        &internal_stop,
+                        false,
+                    )
+                    .await;
                 }
-                shared.lock().live_workers_by_provider = conns_per_provider.clone();
 
                 let mut worker_handles = Vec::new();
                 for (p_idx, provider) in prio_group.into_iter().enumerate() {
@@ -653,6 +669,42 @@ impl ProviderPool {
 
         summary
     }
+}
+
+/// Distribute a group's worker budget across same-priority providers.
+///
+/// When `max_connections == 0`, each provider receives its normalized cap (`cap.max(1)`).
+/// When `max_connections > 0`, every provider in the tier is guaranteed at least 1 worker
+/// (workers acquire permits and open sockets lazily on work, so small inflight limits do not
+/// open extra sockets while preventing same-tier failover starvation), and any remaining
+/// budget above `caps.len()` is distributed fairly round-robin up to each provider's cap.
+pub(super) fn allocate_group_workers(caps: &[usize], max_connections: usize) -> Vec<usize> {
+    if caps.is_empty() {
+        return Vec::new();
+    }
+    let normalized: Vec<usize> = caps.iter().map(|&c| c.max(1)).collect();
+    if max_connections == 0 {
+        return normalized;
+    }
+    let mut conns = vec![1usize; normalized.len()];
+    let mut remaining = max_connections.saturating_sub(normalized.len());
+    while remaining > 0 {
+        let mut progressed = false;
+        for (c, &cap) in conns.iter_mut().zip(normalized.iter()) {
+            if remaining == 0 {
+                break;
+            }
+            if *c < cap {
+                *c += 1;
+                remaining -= 1;
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    conns
 }
 
 pub(super) type NextDynamicGroup = (Arc<Mutex<DynamicGroupState>>, Arc<Notify>, usize);
@@ -874,7 +926,7 @@ pub(super) fn requeue_dynamic_unsent(
     work_notify.notify_waiters();
 }
 
-async fn flush_group_stragglers(
+pub(super) async fn flush_group_stragglers(
     shared: &Mutex<DynamicGroupState>,
     downstream_groups: &[NextDynamicGroup],
     result_tx: &mpsc::Sender<FetchWorkResult>,

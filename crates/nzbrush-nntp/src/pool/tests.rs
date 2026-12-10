@@ -2756,103 +2756,41 @@ async fn test_dynamic_stream_hp_preemption_after_provider_dies_does_not_strand_w
         );
     }
 
-    // prio0 (3 conns, auth enabled):
-    // - Test pre-acquires 2 of 3 permits so only 1 worker connects at a time while sibling workers
-    //   hold popped `to_send` items waiting on `acquire_permit()`.
-    // - Conn #0 pauses briefly (so siblings pop `to_send` and park on `acquire_permit()`), then
-    //   sends `502 Authentication failed`, marking `st.alive_providers[0] = false` and releasing
-    //   the 3rd permit.
-    // - Conn #1 (2nd worker acquiring the freed permit) pauses on `AUTHINFO PASS` and signals
-    //   `conn2_arrived`, proving `alive_providers[0]` is already `false` while the 3rd sibling
-    //   worker is still blocked on `acquire_permit()`.
-    // - Test then calls `enter_high_priority()`, preempting the 3rd worker into
-    //   `requeue_dynamic_unsent` AFTER prio0 is dead.
-    let listener0 = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port0 = listener0.local_addr().unwrap().port();
-    let conn_seq = Arc::new(AtomicUsize::new(0));
-    let conn2_arrived = Arc::new(Notify::new());
-    let conn2_arrived_flag = Arc::new(AtomicBool::new(false));
-    let release_conn2 = Arc::new(Notify::new());
-    let release_conn2_flag = Arc::new(AtomicBool::new(false));
-
-    let srv0 = tokio::spawn({
-        let conn_seq = Arc::clone(&conn_seq);
-        let conn2_arrived = Arc::clone(&conn2_arrived);
-        let conn2_arrived_flag = Arc::clone(&conn2_arrived_flag);
-        let release_conn2 = Arc::clone(&release_conn2);
-        let release_conn2_flag = Arc::clone(&release_conn2_flag);
-        async move {
-            loop {
-                let Ok((socket, _)) = listener0.accept().await else {
-                    break;
-                };
-                let _ = socket.set_nodelay(true);
-                let idx = conn_seq.fetch_add(1, Ordering::SeqCst);
-                let conn2_arrived = Arc::clone(&conn2_arrived);
-                let conn2_arrived_flag = Arc::clone(&conn2_arrived_flag);
-                let release_conn2 = Arc::clone(&release_conn2);
-                let release_conn2_flag = Arc::clone(&release_conn2_flag);
-                tokio::spawn(async move {
-                    let (r, mut w) = socket.into_split();
-                    if w.write_all(b"200 Mock prio0 ready\r\n").await.is_err() {
-                        return;
-                    }
-                    let _ = w.flush().await;
-                    let mut br = BufReader::new(r);
-                    let mut line = String::new();
-                    loop {
-                        line.clear();
-                        match br.read_line(&mut line).await {
-                            Ok(0) | Err(_) => break,
-                            Ok(_) => {}
-                        }
-                        let trimmed = line.trim();
-                        if trimmed.starts_with("AUTHINFO USER ") {
-                            let _ = w.write_all(b"381 Password required\r\n").await;
-                            let _ = w.flush().await;
-                        } else if trimmed.starts_with("AUTHINFO PASS ") {
-                            if idx == 0 {
-                                tokio::time::sleep(Duration::from_millis(25)).await;
-                                let _ = w.write_all(b"502 Authentication failed\r\n").await;
-                                let _ = w.flush().await;
-                                break;
-                            } else if idx == 1 {
-                                conn2_arrived_flag.store(true, Ordering::Release);
-                                conn2_arrived.notify_waiters();
-                                loop {
-                                    let notified = release_conn2.notified();
-                                    tokio::pin!(notified);
-                                    notified.as_mut().enable();
-                                    if release_conn2_flag.load(Ordering::Acquire) {
-                                        break;
-                                    }
-                                    notified.await;
-                                }
-                                let _ = w.write_all(b"502 Authentication failed\r\n").await;
-                                let _ = w.flush().await;
-                                break;
-                            } else {
-                                let _ = w.write_all(b"502 Authentication failed\r\n").await;
-                                let _ = w.flush().await;
-                                break;
-                            }
-                        }
-                    }
-                });
-            }
-        }
-    });
+    // primary (priority 0, 3 conns, auth enabled):
+    // - Test holds 2 of 3 permits externally (simulating another job) so only 1 worker connects
+    //   at a time while sibling workers hold popped `to_send` items blocked in `acquire_permit()`.
+    // - Exactly 1 connection gets `502 Authentication failed`, marking `alive_providers[0] = false`
+    //   and releasing its permit.
+    // - The 2nd worker acquires the freed permit, authenticates cleanly (since `auth_502_custom`
+    //   counter hit 0), and sends `BODY` (held by `proc_delay = 400ms`), so it NEVER sweeps
+    //   `st.queue` via `handle_dynamic_conn_error` while the 3rd worker is still waiting in
+    //   `acquire_permit()`.
+    // - Once `primary` records `>= 1` BODY request (proving `primary` is already dead and worker 2
+    //   is holding the only free permit), the test enters `enter_high_priority()` to preempt worker 3
+    //   into `requeue_dynamic_unsent`. Without `requeue_or_route_dynamic_item` (M1) and eager
+    //   `flush_group_stragglers` (M3), worker 3's items would strand in dead group 0 while
+    //   `work_tx` remains open.
+    let mut st_primary = Arc::try_unwrap(MockServerState::new(HashMap::new()))
+        .ok()
+        .unwrap();
+    st_primary.auth_502_custom = Some((
+        "Authentication failed".to_string(),
+        Arc::new(AtomicUsize::new(1)),
+    ));
+    st_primary.proc_delay = Duration::from_millis(400);
+    let st_primary = Arc::new(st_primary);
+    let (port_primary, srv_primary) = spawn_mock_nntp(Arc::clone(&st_primary)).await;
 
     let st_backup = MockServerState::new(bodies.clone());
     let (port_backup, srv_backup) = spawn_mock_nntp(Arc::clone(&st_backup)).await;
 
-    let mut cfg_prio0 = make_server_cfg("prio0", port0, 0, 3, 2);
-    cfg_prio0.username = "u".into();
-    cfg_prio0.password = "p".into();
+    let mut cfg_primary = make_server_cfg("primary", port_primary, 0, 3, 2);
+    cfg_primary.username = "u".into();
+    cfg_primary.password = "p".into();
     let cfg_backup = make_server_cfg("backup", port_backup, 1, 2, 4);
 
     let pool = Arc::new(ProviderPool::new(
-        vec![cfg_prio0, cfg_backup],
+        vec![cfg_primary, cfg_backup],
         ProxyConfig::default(),
         4,
         3,
@@ -2860,17 +2798,16 @@ async fn test_dynamic_stream_hp_preemption_after_provider_dies_does_not_strand_w
         &[],
     ));
 
-    let prio0_rt = pool
+    let p_rt = pool
         .providers
         .lock()
         .iter()
-        .find(|p| p.name() == "prio0")
-        .expect("prio0 provider must exist")
+        .find(|p| p.name() == "primary")
+        .expect("primary provider must exist")
         .clone();
-    // Hold 2 of 3 permits so only 1 worker connects at a time while sibling workers wait in
-    // `acquire_permit()` holding popped `to_send` items.
-    let p1 = prio0_rt.acquire_permit().await.unwrap();
-    let p2 = prio0_rt.acquire_permit().await.unwrap();
+    // Hold 2 of primary's 3 permits externally (simulating another job).
+    let p1 = p_rt.acquire_permit().await.unwrap();
+    let p2 = p_rt.acquire_permit().await.unwrap();
 
     let (work_tx, work_rx) = mpsc::channel::<DynamicWorkItem>(16);
     let (res_tx, mut res_rx) = mpsc::channel::<FetchWorkResult>(16);
@@ -2902,32 +2839,26 @@ async fn test_dynamic_stream_hp_preemption_after_provider_dies_does_not_strand_w
         }
     });
 
-    // Wait until Conn #1 reaches AUTHINFO PASS (proving Conn #0 already killed prio0 and exited,
-    // while Worker #2 is still blocked on `acquire_permit()`).
+    // Wait until primary has received >= 1 BODY request (meaning worker 1 already got 502 auth
+    // failure and marked primary dead, and worker 2 acquired the freed permit and sent BODY).
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let notified = conn2_arrived.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if conn2_arrived_flag.load(Ordering::Acquire) {
+            let body_reqs: usize = st_primary.requests_per_id.lock().values().sum();
+            if body_reqs >= 1 {
                 break;
             }
-            notified.await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
-    .expect("second worker must reach prio0 auth after first worker killed prio0");
+    .expect("second worker must reach BODY on primary after first worker killed primary");
 
-    // Preempt the waiting 3rd worker via `enter_high_priority()` while prio0 is dead.
-    let hp_guard = prio0_rt.enter_high_priority();
-    tokio::time::sleep(Duration::from_millis(25)).await;
-    drop(hp_guard);
-    release_conn2_flag.store(true, Ordering::Release);
-    release_conn2.notify_waiters();
-    drop(p1);
-    drop(p2);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let hp = p_rt.enter_high_priority();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    drop(hp);
 
-    // Keep `work_tx` OPEN: 100% of items MUST deliver via backup within 5s!
+    // Keep `work_tx` OPEN and permits `p1`/`p2` held: 10/10 items MUST arrive within 5s!
     let mut got = HashMap::new();
     tokio::time::timeout(Duration::from_secs(5), async {
         while got.len() < total_items {
@@ -2947,6 +2878,8 @@ async fn test_dynamic_stream_hp_preemption_after_provider_dies_does_not_strand_w
     .expect("HP preemption after provider death must not strand items with open work_tx");
 
     drop(work_tx);
+    drop(p1);
+    drop(p2);
     assert!(
         tokio::time::timeout(Duration::from_secs(5), res_rx.recv())
             .await
@@ -2963,7 +2896,7 @@ async fn test_dynamic_stream_hp_preemption_after_provider_dies_does_not_strand_w
     assert!(summary.auth_failure.is_none());
     assert!(summary.temporary_unavailable.is_none());
 
-    srv0.abort();
+    srv_primary.abort();
     srv_backup.abort();
 }
 
@@ -3124,4 +3057,437 @@ async fn test_dynamic_stream_dead_group_straggler_flushes_immediately_with_open_
 
     srv_quota.abort();
     srv_backup.abort();
+}
+
+#[test]
+fn test_allocate_group_workers_fair_and_min_one_per_provider() {
+    use super::dynamic_stream::allocate_group_workers;
+
+    assert_eq!(allocate_group_workers(&[], 0), Vec::<usize>::new());
+    assert_eq!(allocate_group_workers(&[], 4), Vec::<usize>::new());
+
+    assert_eq!(allocate_group_workers(&[2, 2], 0), vec![2, 2]);
+    assert_eq!(allocate_group_workers(&[2, 2], 1), vec![1, 1]);
+    assert_eq!(allocate_group_workers(&[2, 2], 2), vec![1, 1]);
+    assert_eq!(allocate_group_workers(&[2, 2], 3), vec![2, 1]);
+    assert_eq!(allocate_group_workers(&[2, 2], 4), vec![2, 2]);
+    assert_eq!(allocate_group_workers(&[2, 2], 10), vec![2, 2]);
+
+    let fair = allocate_group_workers(&[4, 2, 3], 5);
+    assert_eq!(fair, vec![2, 2, 1]);
+    assert_eq!(fair.iter().sum::<usize>(), 5);
+    assert!(fair.iter().all(|&c| c >= 1));
+
+    assert_eq!(allocate_group_workers(&[4, 2, 3], 7), vec![3, 2, 2]);
+    assert_eq!(allocate_group_workers(&[0, 3], 0), vec![1, 3]);
+    assert_eq!(allocate_group_workers(&[0, 3], 2), vec![1, 1]);
+    assert_eq!(allocate_group_workers(&[0, 3], 3), vec![1, 2]);
+}
+
+#[tokio::test]
+async fn test_flush_group_stragglers_whitebox_routes_without_polluting_tried_providers() {
+    use super::dynamic_stream::{
+        flush_group_stragglers, DynamicGroupState, DynamicQueuedItem, NextDynamicGroup,
+    };
+    use std::collections::VecDeque;
+
+    let make_state = |names: &[&str], queue: VecDeque<DynamicQueuedItem>| {
+        let n = names.len();
+        Arc::new(Mutex::new(DynamicGroupState {
+            queue,
+            in_flight_total: 0,
+            input_closed: false,
+            provider_names: names.iter().map(|s| (*s).to_string()).collect(),
+            alive_providers: vec![true; n],
+            live_workers_by_provider: vec![0; n],
+            excess_parked_by_provider: vec![0; n],
+            ramp_permit_tokens: vec![0; n],
+            ramp_success_counter: vec![0; n],
+            ramp_success_threshold: vec![16; n],
+            cancelled_out: Vec::new(),
+            required_failure: None,
+            temporary_unavailable: None,
+            auth_failure: None,
+            group_limit_hit: None,
+            group_auth_hit: None,
+            provider_warnings: Vec::new(),
+            quota_alerts: Vec::new(),
+        }))
+    };
+
+    let item_untried = DynamicQueuedItem {
+        item: FetchWorkItem {
+            id: 0,
+            message_id: "<wb-0@test>".to_string(),
+            expected_bytes: 0,
+        },
+        group: None,
+        attempts_by_provider: vec![0, 0],
+        done_providers: vec![false, false],
+        tried_providers: Vec::new(),
+        last_error: None,
+        corrupt_payload_err: None,
+        connection_limit_hit: None,
+        primary_auth_hit: None,
+        saw_healthy_430: false,
+        from_corrupt_failover: false,
+    };
+    let item_tried_a = DynamicQueuedItem {
+        item: FetchWorkItem {
+            id: 1,
+            message_id: "<wb-1@test>".to_string(),
+            expected_bytes: 0,
+        },
+        group: None,
+        attempts_by_provider: vec![1, 0],
+        done_providers: vec![true, false],
+        tried_providers: vec!["prov_a".to_string()],
+        last_error: Some(("prov_a".to_string(), NntpError::ArticleNotFound)),
+        corrupt_payload_err: None,
+        connection_limit_hit: None,
+        primary_auth_hit: None,
+        saw_healthy_430: true,
+        from_corrupt_failover: false,
+    };
+
+    let upstream = make_state(
+        &["prov_a", "prov_b"],
+        VecDeque::from([item_untried, item_tried_a]),
+    );
+    let downstream = make_state(&["backup"], VecDeque::new());
+    let downstream_notify = Arc::new(Notify::new());
+    let downstream_groups: Vec<NextDynamicGroup> = vec![(
+        Arc::clone(&downstream),
+        Arc::clone(&downstream_notify),
+        1usize,
+    )];
+
+    let (result_tx, mut result_rx) = mpsc::channel::<FetchWorkResult>(8);
+    let control = StreamControl::new();
+    let internal_stop = AtomicBool::new(false);
+
+    flush_group_stragglers(
+        &upstream,
+        &downstream_groups,
+        &result_tx,
+        &control,
+        &internal_stop,
+        true,
+    )
+    .await;
+
+    {
+        let st = upstream.lock();
+        assert_eq!(st.alive_providers, vec![false, false]);
+        assert!(st.queue.is_empty(), "upstream queue must be fully drained");
+    }
+    {
+        let dst = downstream.lock();
+        assert_eq!(dst.queue.len(), 2);
+        assert_eq!(dst.queue[0].item.id, 0);
+        assert!(
+            dst.queue[0].tried_providers.is_empty(),
+            "untried dead providers must not pollute tried_providers: {:?}",
+            dst.queue[0].tried_providers
+        );
+        assert_eq!(dst.queue[0].done_providers, vec![false]);
+
+        assert_eq!(dst.queue[1].item.id, 1);
+        assert_eq!(
+            dst.queue[1].tried_providers,
+            vec!["prov_a".to_string()],
+            "already-tried provider must be preserved without adding untried dead prov_b"
+        );
+        assert_eq!(dst.queue[1].done_providers, vec![false]);
+        assert!(dst.queue[1].saw_healthy_430);
+    }
+    assert!(result_rx.try_recv().is_err());
+
+    // Without downstream groups, stragglers emit terminal errors immediately without polluting
+    // `tried_providers` with untried dead providers.
+    let terminal_untried = DynamicQueuedItem {
+        item: FetchWorkItem {
+            id: 10,
+            message_id: "<wb-term-0@test>".to_string(),
+            expected_bytes: 0,
+        },
+        group: None,
+        attempts_by_provider: vec![0, 0],
+        done_providers: vec![false, false],
+        tried_providers: Vec::new(),
+        last_error: None,
+        corrupt_payload_err: None,
+        connection_limit_hit: None,
+        primary_auth_hit: None,
+        saw_healthy_430: false,
+        from_corrupt_failover: false,
+    };
+    let terminal_tried_a = DynamicQueuedItem {
+        item: FetchWorkItem {
+            id: 11,
+            message_id: "<wb-term-1@test>".to_string(),
+            expected_bytes: 0,
+        },
+        group: None,
+        attempts_by_provider: vec![1, 0],
+        done_providers: vec![true, false],
+        tried_providers: vec!["prov_a".to_string()],
+        last_error: Some(("prov_a".to_string(), NntpError::ArticleNotFound)),
+        corrupt_payload_err: None,
+        connection_limit_hit: None,
+        primary_auth_hit: None,
+        saw_healthy_430: true,
+        from_corrupt_failover: false,
+    };
+    let terminal_group = make_state(
+        &["prov_a", "prov_b"],
+        VecDeque::from([terminal_untried, terminal_tried_a]),
+    );
+
+    flush_group_stragglers(
+        &terminal_group,
+        &[],
+        &result_tx,
+        &control,
+        &internal_stop,
+        true,
+    )
+    .await;
+
+    {
+        let st = terminal_group.lock();
+        assert_eq!(st.alive_providers, vec![false, false]);
+        assert!(st.queue.is_empty());
+    }
+    let res0 = result_rx
+        .try_recv()
+        .expect("untried terminal error must be emitted immediately");
+    assert_eq!(res0.id, 10);
+    assert!(res0.outcome.is_err());
+    assert!(
+        res0.tried_providers.is_empty(),
+        "terminal error must not list untried dead providers"
+    );
+
+    let res1 = result_rx
+        .try_recv()
+        .expect("tried-on-prov_a terminal error must be emitted immediately");
+    assert_eq!(res1.id, 11);
+    assert!(matches!(res1.outcome, Err(NntpError::ArticleNotFound)));
+    assert_eq!(res1.tried_providers, vec!["prov_a".to_string()]);
+}
+
+#[tokio::test]
+async fn test_dynamic_stream_same_tier_small_max_connections_serves_430_and_never_hangs() {
+    let total_items = 6usize;
+    let mut bodies_b = HashMap::new();
+    let mut bodies_a = HashMap::new();
+    for i in 0..total_items {
+        let mid = format!("<same-tier-mc-{i}@test>");
+        let body = format!("payload-same-tier-{i}\r\n").into_bytes();
+        bodies_b.insert(mid.clone(), body.clone());
+        // prov_a misses article 0 (returns 430) and serves articles 1..6.
+        if i > 0 {
+            bodies_a.insert(mid, body);
+        }
+    }
+
+    let st_a = MockServerState::new(bodies_a);
+    let st_b = MockServerState::new(bodies_b.clone());
+    let (port_a, srv_a) = spawn_mock_nntp(Arc::clone(&st_a)).await;
+    let (port_b, srv_b) = spawn_mock_nntp(Arc::clone(&st_b)).await;
+
+    let cfg_a = make_server_cfg("prov_a", port_a, 0, 2, 2);
+    let cfg_b = make_server_cfg("prov_b", port_b, 0, 2, 2);
+    let pool = Arc::new(ProviderPool::new(
+        vec![cfg_a, cfg_b],
+        ProxyConfig::default(),
+        4,
+        2,
+        0,
+        &[],
+    ));
+
+    // Subcases (a) max_connections = 2 and (b) max_connections = 1 with work_tx kept OPEN.
+    for max_connections in [2usize, 1usize] {
+        let (work_tx, work_rx) = mpsc::channel::<DynamicWorkItem>(16);
+        let (res_tx, mut res_rx) = mpsc::channel::<FetchWorkResult>(16);
+        for i in 0..total_items {
+            work_tx
+                .send(DynamicWorkItem {
+                    item: FetchWorkItem {
+                        id: i,
+                        message_id: format!("<same-tier-mc-{i}@test>"),
+                        expected_bytes: 0,
+                    },
+                    group: None,
+                    excluded_servers: Vec::new(),
+                })
+                .await
+                .unwrap();
+        }
+
+        let stream_task = tokio::spawn({
+            let pool = Arc::clone(&pool);
+            async move {
+                pool.fetch_stream_dynamic(
+                    work_rx,
+                    FetchStreamOptions {
+                        max_connections,
+                        ..Default::default()
+                    },
+                    res_tx,
+                    StreamControl::new(),
+                )
+                .await
+            }
+        });
+
+        let mut got = HashMap::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while got.len() < total_items {
+                let res = res_rx
+                    .recv()
+                    .await
+                    .expect("result channel closed before all items arrived");
+                assert_eq!(
+                    res.outcome.as_ref().expect("article delivery must succeed"),
+                    &bodies_b[&res.message_id]
+                );
+                got.insert(res.id, res);
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!("open-input dynamic stream hung with max_connections={max_connections}")
+        });
+        assert_eq!(
+            got[&0].provider_id, "prov_b",
+            "article 0 (430 on prov_a) must be served by same-tier prov_b"
+        );
+
+        drop(work_tx);
+        assert!(tokio::time::timeout(Duration::from_secs(5), res_rx.recv())
+            .await
+            .expect("result channel must close promptly after work_tx drop")
+            .is_none());
+        let summary = tokio::time::timeout(Duration::from_secs(5), stream_task)
+            .await
+            .expect("stream task must finish promptly")
+            .unwrap();
+        assert!(summary.cancelled_items.is_empty());
+    }
+
+    // Subcase (c): max_connections = 2 with work_tx dropped immediately (bounded/PAR2 mode), 10x.
+    for iter in 0..10usize {
+        let (work_tx, work_rx) = mpsc::channel::<DynamicWorkItem>(16);
+        let (res_tx, mut res_rx) = mpsc::channel::<FetchWorkResult>(16);
+        for i in 0..total_items {
+            work_tx
+                .send(DynamicWorkItem {
+                    item: FetchWorkItem {
+                        id: i,
+                        message_id: format!("<same-tier-mc-{i}@test>"),
+                        expected_bytes: 0,
+                    },
+                    group: None,
+                    excluded_servers: Vec::new(),
+                })
+                .await
+                .unwrap();
+        }
+        drop(work_tx);
+
+        let stream_task = tokio::spawn({
+            let pool = Arc::clone(&pool);
+            async move {
+                pool.fetch_stream_dynamic(
+                    work_rx,
+                    FetchStreamOptions {
+                        max_connections: 2,
+                        ..Default::default()
+                    },
+                    res_tx,
+                    StreamControl::new(),
+                )
+                .await
+            }
+        });
+
+        let mut got = HashMap::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(res) = res_rx.recv().await {
+                assert_eq!(
+                    res.outcome.as_ref().unwrap_or_else(|e| panic!(
+                        "iter {iter}: unexpected error on {}: {e}",
+                        res.id
+                    )),
+                    &bodies_b[&res.message_id]
+                );
+                got.insert(res.id, res);
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("iter {iter}: bounded dynamic stream hung"));
+        assert_eq!(got.len(), total_items, "iter {iter}: missing articles");
+        assert_eq!(got[&0].provider_id, "prov_b");
+
+        let summary = tokio::time::timeout(Duration::from_secs(5), stream_task)
+            .await
+            .expect("bounded stream task must finish promptly")
+            .unwrap();
+        assert!(summary.cancelled_items.is_empty());
+    }
+
+    // Also verify bounded `fetch_stream` (`stream.rs`) with max_connections = 1 and 2.
+    for max_connections in [1usize, 2usize] {
+        let items: Vec<FetchWorkItem> = (0..total_items)
+            .map(|i| FetchWorkItem {
+                id: i,
+                message_id: format!("<same-tier-mc-{i}@test>"),
+                expected_bytes: 0,
+            })
+            .collect();
+        let (res_tx, mut res_rx) = mpsc::channel::<FetchWorkResult>(16);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stream_task = tokio::spawn({
+            let pool = Arc::clone(&pool);
+            async move {
+                pool.fetch_stream(
+                    items,
+                    FetchStreamOptions {
+                        max_connections,
+                        ..Default::default()
+                    },
+                    res_tx,
+                    cancel,
+                )
+                .await
+            }
+        });
+
+        let mut got = HashMap::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(res) = res_rx.recv().await {
+                assert_eq!(
+                    res.outcome.as_ref().expect("fetch_stream must succeed"),
+                    &bodies_b[&res.message_id]
+                );
+                got.insert(res.id, res);
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("fetch_stream hung with max_connections={max_connections}"));
+        assert_eq!(got.len(), total_items);
+        assert_eq!(got[&0].provider_id, "prov_b");
+
+        let summary = tokio::time::timeout(Duration::from_secs(5), stream_task)
+            .await
+            .expect("fetch_stream task must finish promptly")
+            .unwrap();
+        assert!(summary.cancelled_items.is_empty());
+    }
+
+    srv_a.abort();
+    srv_b.abort();
 }
