@@ -694,6 +694,160 @@ fn par2_detection_accepts_zero_prefixed_truncated_tail_variants() {
 }
 
 #[test]
+fn par2_detection_accepts_interior_hole_ending_inside_packet_magic() {
+    use nzbrush_core::par2::create_par2_set;
+
+    let dir = tempfile::tempdir().unwrap();
+    let src_dir = dir.path().join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+
+    let payload: Vec<u8> = (0..24 * 1024)
+        .map(|i| ((i * 37 + 11) & 0xFF) as u8)
+        .collect();
+    let data_file = src_dir.join("movie.bin");
+    std::fs::write(&data_file, &payload).unwrap();
+    let par2_paths = create_par2_set(
+        std::slice::from_ref(&data_file),
+        &src_dir,
+        "hole_magic_set",
+        4096,
+        &[(0, 6)],
+    )
+    .unwrap();
+    let rec_bytes = std::fs::read(&par2_paths[1]).unwrap();
+
+    // Parse exact packet start offsets from the real PAR2 recovery volume.
+    let mut pkt_offsets = Vec::new();
+    let mut off = 0usize;
+    while off + 64 <= rec_bytes.len() && &rec_bytes[off..off + 8] == b"PAR2\0PKT" {
+        pkt_offsets.push(off);
+        let len = u64::from_le_bytes(rec_bytes[off + 8..off + 16].try_into().unwrap()) as usize;
+        assert!(len >= 64 && len.is_multiple_of(4));
+        off += len;
+    }
+    assert!(
+        pkt_offsets.len() >= 6,
+        "real recovery volume must have >= 6 packets: {pkt_offsets:?}"
+    );
+
+    // Pick a target packet whose predecessor has a body (len > 64) and which itself has a body
+    // (len > 128) so we can test both full-packet chaining and truncated-final-packet EOF.
+    let target_idx = (2..pkt_offsets.len() - 1)
+        .find(|&i| {
+            pkt_offsets[i] - pkt_offsets[i - 1] > 64 && pkt_offsets[i + 1] - pkt_offsets[i] > 128
+        })
+        .expect("recovery volume must have two consecutive packets with bodies");
+    let prev_off = pkt_offsets[target_idx - 1];
+    let target_off = pkt_offsets[target_idx];
+    let next_off = pkt_offsets[target_idx + 1];
+
+    // Base slice ends right at `next_off` so `prev_off` is the ONLY intact `PAR2\0PKT` header
+    // in the file (ensuring `scan_zero_prefixed_par2_file` cannot bypass `target_off` by
+    // resynchronizing on a later intact packet).
+    let base_exact = &rec_bytes[..next_off];
+
+    // (1) Interior missing segment starts inside `prev`'s body and ends `k` bytes (1..=7,
+    // including k=4 where PAR2_MAGIC[4] is also 0, and k=7 where only 'T' survives) into
+    // `target`'s 64-byte header -> must be accepted.
+    for k in 1usize..=7 {
+        let mut bytes = base_exact.to_vec();
+        bytes[..prev_off].fill(0);
+        bytes[prev_off + 64..target_off + k].fill(0);
+        let p = dir.path().join(format!("masked_magic_k{k}"));
+        std::fs::write(&p, &bytes).unwrap();
+        assert!(
+            is_par2_file_path(&p),
+            "interior missing segment ending {k} bytes into PAR2 packet header must be detected"
+        );
+
+        // Same leading-zero-masked header followed by a trailing missing-segment hole must also
+        // chain past `target` via `next_pos <= file_len`.
+        let mut with_trailing_hole = bytes;
+        with_trailing_hole.extend_from_slice(&[0u8; 4096]);
+        let p_trail = dir.path().join(format!("masked_magic_k{k}_trailing_hole"));
+        std::fs::write(&p_trail, &with_trailing_hole).unwrap();
+        assert!(
+            is_par2_file_path(&p_trail),
+            "leading-zero-masked header (k={k}) followed by trailing zero hole must be detected"
+        );
+    }
+
+    // (2) Truncated final packet at EOF when the final packet's magic is also leading-zero-masked.
+    for k in [1usize, 4, 7] {
+        let mut trunc = rec_bytes[..target_off + 128].to_vec();
+        trunc[..prev_off].fill(0);
+        trunc[prev_off + 64..target_off + k].fill(0);
+        let p = dir.path().join(format!("masked_magic_trunc_k{k}"));
+        std::fs::write(&p, &trunc).unwrap();
+        assert!(
+            is_par2_file_path(&p),
+            "truncated final packet with {k}-byte leading-zero-masked magic must be detected"
+        );
+    }
+
+    // (3) Negative controls: corrupted non-PAR2 byte sequences at `target_off` must still be rejected.
+    for (tag, k, corrupt_idx, bad_byte) in [
+        ("bad_suffix_k3", 3usize, 3usize, b'X'),
+        ("bad_suffix_k7", 7, 7, b'X'),
+        ("bad_zero_slot_k1", 1, 4, 0x01),
+    ] {
+        let mut bad = base_exact.to_vec();
+        bad[..prev_off].fill(0);
+        bad[prev_off + 64..target_off + k].fill(0);
+        bad[target_off + corrupt_idx] = bad_byte;
+        let p = dir.path().join(format!("masked_magic_{tag}"));
+        std::fs::write(&p, &bad).unwrap();
+        assert!(
+            !is_par2_file_path(&p),
+            "{tag}: corrupted byte inside partially masked PAR2 magic must be rejected"
+        );
+    }
+
+    let mut non_par2 = base_exact.to_vec();
+    non_par2[..prev_off].fill(0);
+    non_par2[target_off..target_off + 64].fill(0xDE);
+    let p_non_par2 = dir.path().join("masked_magic_non_par2");
+    std::fs::write(&p_non_par2, &non_par2).unwrap();
+    assert!(
+        !is_par2_file_path(&p_non_par2),
+        "corrupted non-PAR2 sequence at next packet offset must be rejected"
+    );
+
+    let mut bad_type = base_exact.to_vec();
+    bad_type[..prev_off].fill(0);
+    bad_type[prev_off + 64..target_off + 4].fill(0);
+    bad_type[target_off + 48..target_off + 64].copy_from_slice(b"PAR 2.0\0BogusTyp");
+    let p_bad_type = dir.path().join("masked_magic_bad_type");
+    std::fs::write(&p_bad_type, &bad_type).unwrap();
+    assert!(
+        !is_par2_file_path(&p_bad_type),
+        "leading-zero-masked header with unknown packet type must be rejected"
+    );
+
+    let mut bad_len = base_exact.to_vec();
+    bad_len[..prev_off].fill(0);
+    bad_len[prev_off + 64..target_off + 4].fill(0);
+    bad_len[target_off + 8..target_off + 16].copy_from_slice(&65u64.to_le_bytes());
+    let p_bad_len = dir.path().join("masked_magic_bad_len");
+    std::fs::write(&p_bad_len, &bad_len).unwrap();
+    assert!(
+        !is_par2_file_path(&p_bad_len),
+        "leading-zero-masked header with unaligned pkt_len must be rejected"
+    );
+
+    let mut trailing_junk = base_exact.to_vec();
+    trailing_junk[..prev_off].fill(0);
+    trailing_junk[prev_off + 64..target_off + 4].fill(0);
+    trailing_junk.extend_from_slice(&[0xDEu8; 64]);
+    let p_junk = dir.path().join("masked_magic_trailing_junk");
+    std::fs::write(&p_junk, &trailing_junk).unwrap();
+    assert!(
+        !is_par2_file_path(&p_junk),
+        "non-PAR2 data after leading-zero-masked packet must still be rejected"
+    );
+}
+
+#[test]
 fn par2_detection_rejects_zero_prefixed_containers_with_embedded_par2() {
     use nzbrush_core::archive::{create_rar4_volumes_real, create_rar5_volumes};
     use nzbrush_core::par2::create_par2_set;

@@ -603,6 +603,21 @@ fn is_truncated_par2_header_prefix(t: &[u8]) -> bool {
     rem <= 48 || is_known_par2_packet_type_prefix(&t[48..rem])
 }
 
+fn leading_zero_masked_par2_pkt_len(hdr: &[u8; PAR2_HDR_LEN]) -> Option<u64> {
+    if hdr[0] != 0 || !is_known_par2_packet_type(&hdr[48..64]) {
+        return None;
+    }
+    let first_nz = hdr[..8].iter().position(|&b| b != 0)?;
+    if hdr[first_nz..8] != PAR2_MAGIC[first_nz..8] {
+        return None;
+    }
+    let pkt_len = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+    if pkt_len < PAR2_HDR_LEN as u64 || !pkt_len.is_multiple_of(4) || pkt_len > MAX_PAR2_PKT_LEN {
+        return None;
+    }
+    Some(pkt_len)
+}
+
 fn parse_tar_octal_checksum(field: &[u8; 8]) -> Option<i64> {
     let mut i = 0usize;
     while i < 8 && (field[i] == b' ' || field[i] == 0) {
@@ -840,6 +855,22 @@ fn verify_par2_packet_chain_to_eof(
                 return ChainVerifyResult::Valid;
             }
             return ChainVerifyResult::Invalid;
+        }
+        // Tolerate an interior missing segment ending 1..=7 bytes into a PAR2 packet header once
+        // at least one complete PAR2 packet has already been verified.
+        if packets_seen >= 1 {
+            if let Some(pkt_len) = leading_zero_masked_par2_pkt_len(&hdr) {
+                let Some(next_pos) = pos.checked_add(pkt_len) else {
+                    return ChainVerifyResult::Invalid;
+                };
+                if next_pos <= file_len {
+                    pos = next_pos;
+                    packets_seen += 1;
+                    continue;
+                }
+                // Truncated final packet at EOF (missing final segment before `set_len`).
+                return ChainVerifyResult::Valid;
+            }
         }
         // Tolerate either a zero-filled missing-segment hole at `pos`, or a 64-byte packet header
         // split by a missing segment (valid truncated PAR2 header prefix zero-padded to byte 64)
