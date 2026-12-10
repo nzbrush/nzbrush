@@ -1292,3 +1292,332 @@ fn test_par2_phase2_sliding_window_8mib_slice_linear_time() {
     assert_eq!(bvrep.files[0].relocated_slices[&2].byte_offset, off2 as u64);
     assert_eq!(bvrep.files[0].relocated_slices[&3].byte_offset, off3 as u64);
 }
+
+#[test]
+fn test_try_bind_by_digest_16k_refuses_all_zero_prefix() {
+    use md5::{Digest, Md5};
+
+    // Confirm cached `zero_16k_md5()` matches `MD5([0u8; 16384])` exactly.
+    let zero_md5: [u8; 16] = Md5::digest([0u8; 16_384]).into();
+    assert_eq!(zero_16k_md5(), zero_md5);
+
+    let dir = tempdir().unwrap();
+    let slice_size = 16_384u64;
+
+    // ISO 9660-like image: 32 KiB all-zero system area followed by non-zero volume descriptor.
+    let mut iso_a = vec![0u8; 48 * 1024];
+    iso_a[32_768..32_774].copy_from_slice(b"\x01CD001");
+    for (i, b) in iso_a[32_774..].iter_mut().enumerate() {
+        *b = ((i * 37 + 11) & 0xFF) as u8;
+    }
+    let f_iso = dir.path().join("a.iso");
+    std::fs::write(&f_iso, &iso_a).unwrap();
+
+    // Short all-zero file (< 16 KiB) and empty 0-byte file.
+    let f_short_zero = dir.path().join("zeros_short.bin");
+    std::fs::write(&f_short_zero, vec![0u8; 4096]).unwrap();
+    let f_empty = dir.path().join("empty.bin");
+    std::fs::write(&f_empty, []).unwrap();
+
+    let par2_paths = create_par2_set(
+        &[f_iso, f_short_zero, f_empty],
+        dir.path(),
+        "zero_prefix_iso",
+        slice_size,
+        &[],
+    )
+    .unwrap();
+    let sets = load_par2_files(&par2_paths).unwrap();
+    let set = sets.values().next().unwrap();
+
+    let mut sv = StreamingPar2Verifier::default();
+    sv.register_set(set);
+
+    // Exact canonical names MUST still resolve via `file_spec`.
+    let spec_a = sv
+        .file_spec("a.iso")
+        .expect("exact canonical name a.iso must still resolve");
+    assert_eq!(spec_a.length, iso_a.len() as u64);
+    assert_eq!(
+        sv.try_bind_by_digest_16k("a.iso", zero_md5)
+            .expect("canonical a.iso already resolves")
+            .file_id,
+        spec_a.file_id
+    );
+    assert_eq!(sv.file_spec("zeros_short.bin").unwrap().length, 4096);
+    assert_eq!(sv.file_spec("empty.bin").unwrap().length, 0);
+
+    // Another ISO (`b.iso`) sharing the all-zero 16 KiB prefix MUST NOT bind to `a.iso`.
+    assert!(
+        sv.try_bind_by_digest_16k("b.iso", zero_md5).is_none(),
+        "try_bind_by_digest_16k must refuse all-zero 16 KiB digest"
+    );
+    assert!(sv.file_spec("b.iso").is_none());
+
+    assert!(
+        sv.try_bind_by_prefix("b.iso", &vec![0u8; 32_768], None)
+            .is_none(),
+        "try_bind_by_prefix must refuse >=16 KiB all-zero prefix"
+    );
+    assert!(sv.file_spec("b.iso").is_none());
+
+    // Short all-zero file and 0-byte file MUST NOT bind by prefix either.
+    assert!(
+        sv.try_bind_by_prefix("other_short.bin", &vec![0u8; 4096], Some(4096))
+            .is_none(),
+        "try_bind_by_prefix must refuse short (<16 KiB) all-zero prefix"
+    );
+    assert!(sv.file_spec("other_short.bin").is_none());
+
+    assert!(
+        sv.try_bind_by_prefix("other_empty.bin", &[], Some(0))
+            .is_none(),
+        "try_bind_by_prefix must refuse empty 0-byte prefix"
+    );
+    assert!(sv.file_spec("other_empty.bin").is_none());
+}
+
+#[test]
+fn test_try_bind_by_digest_16k_refuses_duplicate_fid_binding() {
+    let dir = tempdir().unwrap();
+    let slice_size = 16_384u64;
+
+    let f_vol = dir.path().join("vol1.bin");
+    let d_vol: Vec<u8> = (0..40_000).map(|i| ((i * 23 + 17) & 0xFF) as u8).collect();
+    std::fs::write(&f_vol, &d_vol).unwrap();
+
+    let f_small = dir.path().join("small.bin");
+    let d_small: Vec<u8> = (0..2048).map(|i| ((i * 41 + 9) & 0xFF) as u8).collect();
+    std::fs::write(&f_small, &d_small).unwrap();
+
+    let par2_paths = create_par2_set(
+        &[f_vol, f_small],
+        dir.path(),
+        "dup_fid_guard",
+        slice_size,
+        &[],
+    )
+    .unwrap();
+    let sets = load_par2_files(&par2_paths).unwrap();
+    let set = sets.values().next().unwrap();
+
+    let digest = StreamingPar2Verifier::compute_prefix_16k_md5(&d_vol[..16_384]).unwrap();
+
+    // 1. Once `"obf_1"` binds `fid_1`, a second distinct `"obf_2"` with the same digest MUST fail.
+    let mut sv = StreamingPar2Verifier::default();
+    sv.register_set(set);
+
+    let bound_1 = sv
+        .try_bind_by_digest_16k("obf_1", digest)
+        .expect("first obfuscated alias for vol1.bin must succeed");
+    assert_eq!(bound_1.length, d_vol.len() as u64);
+    assert_eq!(
+        sv.try_bind_by_digest_16k("obf_1", digest)
+            .expect("idempotent re-bind for same filename must succeed")
+            .file_id,
+        bound_1.file_id
+    );
+    assert!(
+        sv.try_bind_by_digest_16k("obf_2", digest).is_none(),
+        "second distinct filename must not bind to an already-aliased file_id"
+    );
+    assert!(
+        sv.try_bind_by_prefix("obf_3", &d_vol[..16_384], None)
+            .is_none(),
+        "try_bind_by_prefix must also refuse already-aliased file_id"
+    );
+    assert!(sv.file_spec("obf_2").is_none());
+    assert!(sv.file_spec("obf_3").is_none());
+    assert_eq!(sv.file_spec("obf_1").unwrap().file_id, bound_1.file_id);
+
+    // Same duplicate-fid guard for short (<16 KiB) non-zero files.
+    let bound_small = sv
+        .try_bind_by_prefix("obf_small_1", &d_small, Some(d_small.len() as u64))
+        .expect("first short non-zero alias must succeed");
+    assert_eq!(bound_small.length, d_small.len() as u64);
+    assert!(
+        sv.try_bind_by_prefix("obf_small_2", &d_small, Some(d_small.len() as u64))
+            .is_none(),
+        "second distinct short filename must not bind to already-aliased file_id"
+    );
+    assert!(sv.file_spec("obf_small_2").is_none());
+
+    // 2. If canonical `"vol1.bin"` already has verified streaming progress, binding `"other_file"`
+    //    with the same `digest_16k` MUST return `None`.
+    let mut sv_verified = StreamingPar2Verifier::default();
+    sv_verified.register_set(set);
+    let canon_spec = sv_verified.file_spec("vol1.bin").unwrap();
+    let hits = verify_par2_range(&canon_spec, 0, &d_vol[..16_384], d_vol.len() as u64);
+    assert_eq!(hits, vec![(0, true)]);
+    sv_verified.record_verified_slices("vol1.bin", &hits);
+    assert!(sv_verified.has_file_progress("vol1.bin"));
+    assert!(
+        sv_verified
+            .try_bind_by_digest_16k("other_file", digest)
+            .is_none(),
+        "must not bind alias when canonical filename already has verified streaming progress"
+    );
+    assert!(sv_verified
+        .try_bind_by_prefix("other_file", &d_vol[..16_384], None)
+        .is_none());
+    assert!(sv_verified.file_spec("other_file").is_none());
+
+    // 3. Same check when canonical `"vol1.bin"` has only partial (in-progress) CRC fragments,
+    //    and for short canonical `"small.bin"` with progress.
+    let mut sv_partial = StreamingPar2Verifier::default();
+    sv_partial.register_set(set);
+    let partial_frags = compute_par2_range_crc_fragments(
+        &canon_spec,
+        0,
+        &d_vol[..4096],
+        d_vol.len() as u64,
+        Some(crc32fast::hash(&d_vol[..4096])),
+    );
+    sv_partial.record_slice_crc_fragments("vol1.bin", &partial_frags);
+    assert!(sv_partial.has_file_progress("vol1.bin"));
+    assert!(
+        sv_partial
+            .try_bind_by_digest_16k("other_partial", digest)
+            .is_none(),
+        "must not bind alias when canonical filename already has partial CRC progress"
+    );
+
+    let small_spec = sv_partial.file_spec("small.bin").unwrap();
+    let small_hits = verify_par2_range(&small_spec, 0, &d_small, d_small.len() as u64);
+    sv_partial.record_verified_slices("small.bin", &small_hits);
+    assert!(sv_partial.has_file_progress("small.bin"));
+    assert!(
+        sv_partial
+            .try_bind_by_prefix("other_small", &d_small, Some(d_small.len() as u64))
+            .is_none(),
+        "must not bind short alias when canonical short filename already has progress"
+    );
+}
+
+#[test]
+fn test_register_set_revokes_colliding_alias_and_rejects_poisoned_snapshot_aliases() {
+    let slice_size = 16_384u64;
+    let shared_16k: Vec<u8> = (0..16_384).map(|i| ((i * 59 + 13) & 0xFF) as u8).collect();
+
+    // Set 1: `tpl_a.bin` (40 KiB, starts with `shared_16k`), `unique.bin`, and `other_u.bin`.
+    let dir1 = tempdir().unwrap();
+    let mut tpl_a = shared_16k.clone();
+    tpl_a.extend((0..24_000).map(|i| ((i * 7 + 1) & 0xFF) as u8));
+    let unique_data: Vec<u8> = (0..32_768).map(|i| ((i * 19 + 5) & 0xFF) as u8).collect();
+    let other_u_data: Vec<u8> = (0..32_768).map(|i| ((i * 31 + 3) & 0xFF) as u8).collect();
+    let f_tpl_a = dir1.path().join("tpl_a.bin");
+    let f_unique = dir1.path().join("unique.bin");
+    let f_other_u = dir1.path().join("other_u.bin");
+    std::fs::write(&f_tpl_a, &tpl_a).unwrap();
+    std::fs::write(&f_unique, &unique_data).unwrap();
+    std::fs::write(&f_other_u, &other_u_data).unwrap();
+    let p1 = create_par2_set(
+        &[f_tpl_a, f_unique, f_other_u],
+        dir1.path(),
+        "s1",
+        slice_size,
+        &[],
+    )
+    .unwrap();
+    let sets1 = load_par2_files(&p1).unwrap();
+    let set1 = sets1.values().next().unwrap();
+
+    // Set 2: `tpl_b.bin` (60 KiB, ALSO starts with `shared_16k`!) and `a.iso` (zero 16 KiB prefix).
+    let dir2 = tempdir().unwrap();
+    let mut tpl_b = shared_16k.clone();
+    tpl_b.extend((0..44_000).map(|i| (((i * 11) ^ 0xA5) & 0xFF) as u8));
+    let mut iso_a = vec![0u8; 40_000];
+    iso_a[20_000..20_005].copy_from_slice(b"CD001");
+    let f_tpl_b = dir2.path().join("tpl_b.bin");
+    let f_iso_a = dir2.path().join("a.iso");
+    std::fs::write(&f_tpl_b, &tpl_b).unwrap();
+    std::fs::write(&f_iso_a, &iso_a).unwrap();
+    let p2 = create_par2_set(&[f_tpl_b, f_iso_a], dir2.path(), "s2", slice_size, &[]).unwrap();
+    let sets2 = load_par2_files(&p2).unwrap();
+    let set2 = sets2.values().next().unwrap();
+
+    let mut sv = StreamingPar2Verifier::default();
+    sv.register_set(set1);
+
+    let shared_digest = StreamingPar2Verifier::compute_prefix_16k_md5(&shared_16k).unwrap();
+    let other_u_digest = StreamingPar2Verifier::compute_prefix_16k_md5(&other_u_data).unwrap();
+
+    // Bind obfuscated alias for `tpl_a.bin` and a non-colliding alias for `other_u.bin`, plus
+    // record verified progress on canonical `unique.bin` and on `obf_mystery.bin`.
+    let bound_mystery = sv
+        .try_bind_by_digest_16k("obf_mystery.bin", shared_digest)
+        .expect("unique hash_16k before Set 2 arrives");
+    assert_eq!(bound_mystery.length, tpl_a.len() as u64);
+    let bound_other = sv
+        .try_bind_by_digest_16k("obf_other.bin", other_u_digest)
+        .expect("non-colliding alias must bind");
+    assert_eq!(bound_other.length, other_u_data.len() as u64);
+
+    let unique_spec = sv.file_spec("unique.bin").unwrap();
+    let unique_hits = verify_par2_range(&unique_spec, 0, &unique_data, unique_data.len() as u64);
+    sv.record_verified_slices("unique.bin", &unique_hits);
+    let mystery_hits = verify_par2_range(&bound_mystery, 0, &shared_16k, tpl_a.len() as u64);
+    sv.record_verified_slices("obf_mystery.bin", &mystery_hits);
+    assert_eq!(sv.streaming_verified_slices, 3);
+
+    // Register Set 2 introducing `tpl_b.bin` with colliding `hash_16k`:
+    // `obf_mystery.bin` must be revoked and cleared, while canonical progress and non-colliding
+    // aliases stay intact!
+    sv.register_set(set2);
+    assert!(
+        sv.file_spec("obf_mystery.bin").is_none(),
+        "late-arriving colliding hash_16k must revoke non-canonical alias"
+    );
+    assert!(!sv.has_file_progress("obf_mystery.bin"));
+    assert!(sv
+        .try_bind_by_digest_16k("obf_mystery.bin", shared_digest)
+        .is_none());
+    assert_eq!(sv.streaming_verified_slices, 2);
+    assert!(sv.has_file_progress("unique.bin"));
+    assert_eq!(
+        sv.file_spec("tpl_a.bin").unwrap().length,
+        tpl_a.len() as u64
+    );
+    assert_eq!(
+        sv.file_spec("tpl_b.bin").unwrap().length,
+        tpl_b.len() as u64
+    );
+    assert_eq!(
+        sv.file_spec("obf_other.bin").unwrap().file_id,
+        bound_other.file_id
+    );
+
+    // Poisoned legacy snapshot with a zero-prefix alias (`b.iso -> a.iso`) and duplicate aliases
+    // (`dup_1`, `dup_2 -> other_u.bin`) must be rejected regardless of register/restore order.
+    let iso_fid_hex = hex::encode(sv.file_spec("a.iso").unwrap().file_id);
+    let other_fid_hex = hex::encode(bound_other.file_id);
+    let mut poisoned = StreamingPar2Snapshot::default();
+    poisoned.aliases.insert("b.iso".into(), iso_fid_hex);
+    poisoned
+        .aliases
+        .insert("dup_1".into(), other_fid_hex.clone());
+    poisoned.aliases.insert("dup_2".into(), other_fid_hex);
+    poisoned.verified.insert("b.iso".into(), vec![(0, true)]);
+
+    for register_first in [true, false] {
+        let mut sv_snap = StreamingPar2Verifier::default();
+        if register_first {
+            sv_snap.register_set(set1);
+            sv_snap.register_set(set2);
+            sv_snap.restore_snapshot(&poisoned);
+        } else {
+            sv_snap.restore_snapshot(&poisoned);
+            sv_snap.register_set(set1);
+            sv_snap.register_set(set2);
+        }
+        assert!(
+            sv_snap.file_spec("b.iso").is_none(),
+            "zero-prefix alias in snapshot must be rejected (register_first={register_first})"
+        );
+        assert!(!sv_snap.has_file_progress("b.iso"));
+        assert!(
+            sv_snap.file_spec("dup_1").is_none() && sv_snap.file_spec("dup_2").is_none(),
+            "duplicate aliases for same file_id in snapshot must be rejected (register_first={register_first})"
+        );
+    }
+}

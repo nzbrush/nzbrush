@@ -431,7 +431,52 @@ pub(super) fn verify_slice_group_at(
     Ok((out, bytes_read, false))
 }
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+const _: () = assert!(ZERO_PAD.len() * 4 == 16384);
+
+/// Cached MD5 digest of 16,384 all-zero bytes (`[0u8; 16384]`).
+///
+/// ISO 9660 images, UDF images, ext2/3/4 filesystems, sparse disk images, and files missing
+/// segment 0 all start with 16 KiB+ of zeros and share this zero-entropy `hash_16k`. Never bind
+/// non-exact filenames by `hash_16k` when the digest equals this value; post-processing Phase 2
+/// safely matches obfuscated zero-prefixed files by their non-zero slices and whole-file MD5.
+pub(super) fn zero_16k_md5() -> [u8; 16] {
+    static DIGEST: OnceLock<[u8; 16]> = OnceLock::new();
+    *DIGEST.get_or_init(|| {
+        let mut h = Md5::new();
+        for _ in 0..4 {
+            h.update(ZERO_PAD);
+        }
+        h.finalize().into()
+    })
+}
+
+/// Returns `true` when `digest` equals the MD5 of `min(len, 16384)` all-zero bytes (including
+/// the empty 0-byte digest when `len == 0`).
+fn is_all_zero_md5(len: u64, digest: [u8; 16]) -> bool {
+    if len >= 16384 {
+        return digest == zero_16k_md5();
+    }
+    let mut h = Md5::new();
+    let mut rem = len as usize;
+    while rem > 0 {
+        let n = rem.min(ZERO_PAD.len());
+        h.update(&ZERO_PAD[..n]);
+        rem -= n;
+    }
+    let zero_digest: [u8; 16] = h.finalize().into();
+    digest == zero_digest
+}
+
+/// Returns `true` when two PAR2 file descriptors share a `hash_16k` in the same length regime
+/// (`>= 16384` bytes matched by 16 KiB prefix digest, or `< 16384` bytes with equal length).
+fn hash_16k_collides(len_a: u64, hash_a: [u8; 16], len_b: u64, hash_b: [u8; 16]) -> bool {
+    if hash_a != hash_b {
+        return false;
+    }
+    (len_a >= 16384 && len_b >= 16384) || (len_a < 16384 && len_a == len_b)
+}
 
 /// Immutable per-file PAR2 slice specification suitable for lock-free parallel verification.
 #[derive(Debug, Clone)]
@@ -681,6 +726,9 @@ impl StreamingPar2Verifier {
         if set.slice_size == 0 {
             return;
         }
+        let mut newly_inserted: Vec<([u8; 16], String, u64, [u8; 16])> = Vec::new();
+        let mut set_fids: Vec<[u8; 16]> = Vec::new();
+
         for fid in &set.recovery_file_ids {
             let Some(desc) = set.files.get(fid) else {
                 continue;
@@ -709,8 +757,10 @@ impl StreamingPar2Verifier {
                     },
                 );
                 self.registration_gen = self.registration_gen.wrapping_add(1);
+                newly_inserted.push((*fid, desc.filename.clone(), desc.length, desc.hash_16k));
                 s
             };
+            set_fids.push(*fid);
 
             if !self.ambiguous_names.contains(&desc.filename) {
                 match self.file_specs.get(&desc.filename) {
@@ -725,16 +775,77 @@ impl StreamingPar2Verifier {
                     }
                 }
             }
+        }
 
+        // Late-arriving ambiguity guard: if a newly registered `file_id` collides on `hash_16k`
+        // (in the same length regime) with an existing `alias_specs` binding to a different
+        // `file_id`, revoke that alias and clear its streaming state when the alias was bound
+        // purely by prefix (`alias != bound_reg.canonical_name`) or when the new descriptor also
+        // shares the same canonical name. Exact canonical-name bindings (`file_specs`) and their
+        // verified progress are never disturbed here.
+        if !newly_inserted.is_empty() && !self.alias_specs.is_empty() {
+            let mut revoked_aliases: Vec<String> = Vec::new();
+            for (alias, (bound_fid, _)) in &self.alias_specs {
+                let Some(bound_reg) = self.specs_by_id.get(bound_fid) else {
+                    continue;
+                };
+                let collides =
+                    newly_inserted
+                        .iter()
+                        .any(|(new_fid, new_canonical, new_len, new_hash)| {
+                            *new_fid != *bound_fid
+                                && (alias != &bound_reg.canonical_name
+                                    || new_canonical == &bound_reg.canonical_name)
+                                && hash_16k_collides(
+                                    bound_reg.spec.length,
+                                    bound_reg.hash_16k,
+                                    *new_len,
+                                    *new_hash,
+                                )
+                        });
+                if collides {
+                    revoked_aliases.push(alias.clone());
+                }
+            }
+            for alias in revoked_aliases {
+                self.alias_specs.remove(&alias);
+                self.clear_file_state(&alias);
+            }
+        }
+
+        // Promote any snapshot-restored `pending_aliases` whose `file_id` is now registered,
+        // applying the same zero-prefix, ambiguity, and single-owner invariants.
+        for fid in set_fids {
             let matched_pending: Vec<String> = self
                 .pending_aliases
                 .iter()
-                .filter(|&(_, want_fid)| want_fid == fid)
+                .filter(|&(_, want_fid)| *want_fid == fid)
                 .map(|(alias, _)| alias.clone())
                 .collect();
-            for alias in matched_pending {
-                self.pending_aliases.remove(&alias);
-                self.alias_specs.insert(alias, (*fid, Arc::clone(&spec)));
+            if matched_pending.is_empty() {
+                continue;
+            }
+            for alias in &matched_pending {
+                self.pending_aliases.remove(alias);
+            }
+            if matched_pending.len() > 1 {
+                for alias in &matched_pending {
+                    self.clear_file_state(alias);
+                }
+                continue;
+            }
+            let alias = matched_pending.into_iter().next().unwrap();
+            let Some(reg) = self.specs_by_id.get(&fid) else {
+                continue;
+            };
+            let canonical = reg.canonical_name.clone();
+            let length = reg.spec.length;
+            let hash_16k = reg.hash_16k;
+            let spec = Arc::clone(&reg.spec);
+            if self.can_accept_restored_alias(&alias, fid, &canonical, length, hash_16k) {
+                self.alias_specs.insert(alias, (fid, spec));
+            } else {
+                self.clear_file_state(&alias);
             }
         }
     }
@@ -752,7 +863,69 @@ impl StreamingPar2Verifier {
     }
 
     pub fn has_file_progress(&self, filename: &str) -> bool {
-        self.verified.contains_key(filename) || self.partial_crcs.contains_key(filename)
+        self.verified.get(filename).is_some_and(|m| !m.is_empty())
+            || self
+                .partial_crcs
+                .get(filename)
+                .is_some_and(|m| !m.is_empty())
+    }
+
+    /// Returns `true` if `fid` is already bound via alias to a different filename or already has
+    /// streaming verification progress recorded under its canonical filename (when distinct from
+    /// `filename`). Prevents binding two distinct filenames to the same PAR2 `file_id`.
+    fn is_fid_already_claimed_by_other(&self, fid: [u8; 16], filename: &str) -> bool {
+        if self
+            .alias_specs
+            .iter()
+            .any(|(other_name, (bound_fid, _))| *bound_fid == fid && other_name != filename)
+        {
+            return true;
+        }
+        if self
+            .pending_aliases
+            .iter()
+            .any(|(other_name, pending_fid)| *pending_fid == fid && other_name != filename)
+        {
+            return true;
+        }
+        if let Some(reg) = self.specs_by_id.get(&fid) {
+            let canon = &reg.canonical_name;
+            if canon != filename && self.has_file_progress(canon) {
+                // If `canon` became ambiguous across multiple PAR2 sets and was explicitly
+                // aliased to a *different* `file_id`, its streaming progress belongs to that
+                // other `file_id`, not `fid`.
+                let canon_bound_to_other_fid = self
+                    .alias_specs
+                    .get(canon)
+                    .is_some_and(|(bound_fid, _)| *bound_fid != fid);
+                if !canon_bound_to_other_fid {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn can_accept_restored_alias(
+        &self,
+        alias: &str,
+        fid: [u8; 16],
+        canonical_name: &str,
+        length: u64,
+        hash_16k: [u8; 16],
+    ) -> bool {
+        if is_all_zero_md5(length, hash_16k) {
+            return false;
+        }
+        if self.is_fid_already_claimed_by_other(fid, alias) {
+            return false;
+        }
+        let collides_with_other = self.specs_by_id.iter().any(|(other_fid, other_reg)| {
+            *other_fid != fid
+                && (alias != canonical_name || other_reg.canonical_name == canonical_name)
+                && hash_16k_collides(length, hash_16k, other_reg.spec.length, other_reg.hash_16k)
+        });
+        !collides_with_other
     }
 
     /// Return a cheap `Arc` handle to the immutable slice spec for lock-free worker-thread verification,
@@ -779,7 +952,14 @@ impl StreamingPar2Verifier {
     }
 
     /// Attempt to bind `filename` using a precomputed 16 KiB prefix MD5 (`0` I/O, `0` hashing).
-    /// Binds only when strictly 1 registered descriptor with `length >= 16384` matches `digest_16k`.
+    ///
+    /// Refuses to bind when:
+    /// - `digest_16k` equals the zero-entropy all-zero 16 KiB MD5 (`ISO 9660` / `UDF` / sparse
+    ///   disk images and files missing segment 0 all share it; post-processing Phase 2 matches
+    ///   those safely by non-zero slices and full MD5),
+    /// - 0 or `>= 2` distinct registered `file_id`s with `length >= 16384` match `digest_16k`, or
+    /// - the matched `file_id` is already bound in `alias_specs` / `pending_aliases` to another
+    ///   filename or already has streaming progress under its canonical filename.
     pub fn try_bind_by_digest_16k(
         &mut self,
         filename: &str,
@@ -788,7 +968,7 @@ impl StreamingPar2Verifier {
         if let Some(existing) = self.file_spec(filename) {
             return Some(existing);
         }
-        if self.specs_by_id.is_empty() {
+        if self.specs_by_id.is_empty() || digest_16k == zero_16k_md5() {
             return None;
         }
         let mut found: Option<([u8; 16], Arc<Par2FileSpec>)> = None;
@@ -798,11 +978,13 @@ impl StreamingPar2Verifier {
                     // Ambiguous: >= 2 distinct `file_id`s share this `hash_16k`.
                     return None;
                 }
-                let _ = &reg.canonical_name;
                 found = Some((*fid, Arc::clone(&reg.spec)));
             }
         }
         let (fid, spec) = found?;
+        if self.is_fid_already_claimed_by_other(fid, filename) {
+            return None;
+        }
         self.alias_specs
             .insert(filename.to_string(), (fid, Arc::clone(&spec)));
         Some(spec)
@@ -812,9 +994,11 @@ impl StreamingPar2Verifier {
     /// leading bytes starting at offset `0`.
     ///
     /// - For files of length `>= 16384`, requires `prefix.len() >= 16384` and matches `MD5(prefix[..16384])`
-    ///   against `Par2FileDesc.hash_16k`.
+    ///   against `Par2FileDesc.hash_16k` (delegating to [`Self::try_bind_by_digest_16k`], which rejects
+    ///   all-zero 16 KiB prefixes and duplicate `file_id` bindings).
     /// - For short files (`< 16384`), matches only when `exact_len_if_short` is provided and equals
-    ///   both `prefix.len()` and `desc.length`.
+    ///   both `prefix.len()` and `desc.length`, `prefix` is non-empty and not all-zero, and the
+    ///   matched `file_id` is not already claimed by another filename.
     /// - If 0 or `>= 2` distinct `file_id`s match, leaves identity undetermined (`None`) so another
     ///   volume's boundary is never applied by mistake.
     pub fn try_bind_by_prefix(
@@ -838,23 +1022,26 @@ impl StreamingPar2Verifier {
         if exact_len >= 16384 || prefix.len() as u64 != exact_len {
             return None;
         }
-        let digest: [u8; 16] = Md5::digest(prefix).into();
-        let matched: Vec<([u8; 16], Arc<Par2FileSpec>)> = self
-            .specs_by_id
-            .iter()
-            .filter(|&(_, reg)| reg.spec.length == exact_len && reg.hash_16k == digest)
-            .map(|(fid, reg)| (*fid, Arc::clone(&reg.spec)))
-            .collect();
-
-        if matched.len() == 1 {
-            let (fid, spec) = matched.into_iter().next().unwrap();
-            let _ = &self.specs_by_id[&fid].canonical_name;
-            self.alias_specs
-                .insert(filename.to_string(), (fid, Arc::clone(&spec)));
-            Some(spec)
-        } else {
-            None
+        if prefix.iter().all(|&b| b == 0) {
+            return None;
         }
+        let digest: [u8; 16] = Md5::digest(prefix).into();
+        let mut found: Option<([u8; 16], Arc<Par2FileSpec>)> = None;
+        for (fid, reg) in &self.specs_by_id {
+            if reg.spec.length == exact_len && reg.hash_16k == digest {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some((*fid, Arc::clone(&reg.spec)));
+            }
+        }
+        let (fid, spec) = found?;
+        if self.is_fid_already_claimed_by_other(fid, filename) {
+            return None;
+        }
+        self.alias_specs
+            .insert(filename.to_string(), (fid, Arc::clone(&spec)));
+        Some(spec)
     }
 
     /// Invalidate any cached verified or partial slice state overlapping `[offset, offset + len)`.
@@ -980,16 +1167,35 @@ impl StreamingPar2Verifier {
                 file_partials.insert(sidx, PartialSliceCrc::Uncombinable);
             }
         }
+        let mut snap_fid_counts: HashMap<[u8; 16], usize> = HashMap::new();
+        let mut parsed_aliases: Vec<(String, [u8; 16])> = Vec::new();
         for (alias, fid_hex) in &snap.aliases {
             if let Ok(bytes) = hex::decode(fid_hex) {
                 if let Ok(fid) = <[u8; 16]>::try_from(bytes.as_slice()) {
-                    if let Some(reg) = self.specs_by_id.get(&fid) {
-                        self.alias_specs
-                            .insert(alias.clone(), (fid, Arc::clone(&reg.spec)));
-                    } else {
-                        self.pending_aliases.insert(alias.clone(), fid);
-                    }
+                    *snap_fid_counts.entry(fid).or_insert(0) += 1;
+                    parsed_aliases.push((alias.clone(), fid));
                 }
+            }
+        }
+        for (alias, fid) in parsed_aliases {
+            if snap_fid_counts.get(&fid).copied().unwrap_or(0) > 1 {
+                self.clear_file_state(&alias);
+                continue;
+            }
+            if let Some(reg) = self.specs_by_id.get(&fid) {
+                let canonical = reg.canonical_name.clone();
+                let length = reg.spec.length;
+                let hash_16k = reg.hash_16k;
+                let spec = Arc::clone(&reg.spec);
+                if self.can_accept_restored_alias(&alias, fid, &canonical, length, hash_16k) {
+                    self.alias_specs.insert(alias, (fid, spec));
+                } else {
+                    self.clear_file_state(&alias);
+                }
+            } else if !self.is_fid_already_claimed_by_other(fid, &alias) {
+                self.pending_aliases.insert(alias, fid);
+            } else {
+                self.clear_file_state(&alias);
             }
         }
     }
