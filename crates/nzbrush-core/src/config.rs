@@ -767,7 +767,8 @@ pub fn redact_url_secrets(raw: &str) -> String {
                         || kl.contains("key")
                         || kl.contains("secret")
                         || kl.contains("pass")
-                        || kl.contains("auth"))
+                        || kl.contains("auth")
+                        || kl == "api")
                 {
                     out.push_str(k);
                     out.push('=');
@@ -1589,4 +1590,52 @@ fn default_max_log_size() -> u64 {
 }
 fn default_log_backups() -> usize {
     LoggingConfig::DEFAULT_LOG_BACKUPS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redact_url_secrets_redacts_exact_api_query_param() {
+        assert_eq!(
+            redact_url_secrets("https://api.example.org/nzb/?id=123&user=alice&api=SecretVal99"),
+            format!("https://api.example.org/nzb/?id=123&user=alice&api={SECRET_MASK}")
+        );
+        // Case-insensitive exact match preserves original parameter casing.
+        assert_eq!(
+            redact_url_secrets("https://api.example.org/nzb/?id=123&API=SecretVal99&Api=OtherVal"),
+            format!("https://api.example.org/nzb/?id=123&API={SECRET_MASK}&Api={SECRET_MASK}")
+        );
+        // Empty `api=` value stays unchanged.
+        assert_eq!(
+            redact_url_secrets("https://api.example.org/nzb/?id=123&api="),
+            "https://api.example.org/nzb/?id=123&api="
+        );
+        // Substring matches containing "api" (not exact key "api") must NOT be falsely redacted.
+        assert_eq!(
+            redact_url_secrets(
+                "https://api.example.org/nzb/?capital=foo&rapid=bar&api=SecretVal99#frag"
+            ),
+            format!("https://api.example.org/nzb/?capital=foo&rapid=bar&api={SECRET_MASK}#frag")
+        );
+        assert_eq!(
+            redact_url_secrets("https://api.example.org/nzb/?capital=foo&rapid=bar"),
+            "https://api.example.org/nzb/?capital=foo&rapid=bar"
+        );
+    }
+
+    #[test]
+    fn redact_urls_in_text_redacts_api_query_param_in_error_text() {
+        let err = "URL fetch failed for (https://api.example.org/nzb/?id=123&user=alice&api=SecretVal99&capital=foo&rapid=bar): HTTP 500";
+        let scrubbed = redact_urls_in_text(err);
+        assert!(!scrubbed.contains("SecretVal99"), "{scrubbed}");
+        assert_eq!(
+            scrubbed,
+            format!(
+                "URL fetch failed for (https://api.example.org/nzb/?id=123&user=alice&api={SECRET_MASK}&capital=foo&rapid=bar): HTTP 500"
+            )
+        );
+        assert_eq!(crate::logging::redact_log_message(err), scrubbed);
+    }
 }
