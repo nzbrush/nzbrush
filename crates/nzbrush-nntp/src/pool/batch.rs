@@ -55,10 +55,10 @@ impl ProviderPool {
         };
         for prio_group in groups {
             for provider in prio_group {
-                let permit = provider
-                    .acquire_permit()
-                    .await
-                    .ok_or(NntpError::ConnectionClosed)?;
+                let _hp = provider.enter_high_priority();
+                let permit = provider.acquire_permit().await;
+                drop(_hp);
+                let permit = permit.ok_or(NntpError::ConnectionClosed)?;
                 let mut conn = match self.checkout_conn(&provider, &article_ctx).await {
                     Ok(c) => c,
                     Err(e) => {
@@ -298,7 +298,10 @@ impl ProviderPool {
                             self.total_retries.fetch_add(1, Ordering::Relaxed);
                         }
 
-                        let permit = match provider.acquire_permit().await.ok_or(()) {
+                        let _hp = provider.enter_high_priority();
+                        let permit = provider.acquire_permit().await;
+                        drop(_hp);
+                        let permit = match permit.ok_or(()) {
                             Ok(p) => p,
                             Err(_) => break,
                         };

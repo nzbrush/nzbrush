@@ -99,6 +99,7 @@ impl ProviderPool {
                             outcome: Err(err.clone()),
                             decoded: None,
                             wire_bytes: 0,
+                            tried_providers: Vec::new(),
                         })
                         .await;
                 }
@@ -119,6 +120,7 @@ impl ProviderPool {
                         outcome: Err(err.clone()),
                         decoded: None,
                         wire_bytes: 0,
+                        tried_providers: Vec::new(),
                     })
                     .await;
             }
@@ -382,6 +384,11 @@ impl ProviderPool {
                     .last_error
                     .unwrap_or_else(|| (String::new(), NntpError::ArticleNotFound))
             };
+            let tried_providers = if provider_id.is_empty() {
+                Vec::new()
+            } else {
+                vec![provider_id.clone()]
+            };
             let _ = result_tx
                 .send(FetchWorkResult {
                     id: pending.item.id,
@@ -390,6 +397,7 @@ impl ProviderPool {
                     outcome: Err(err),
                     decoded: None,
                     wire_bytes: 0,
+                    tried_providers,
                 })
                 .await;
         }
@@ -725,6 +733,7 @@ impl ProviderPool {
                         outcome: Ok(body),
                         decoded: None,
                         wire_bytes,
+                        tried_providers: vec![srv_name.clone()],
                     };
                     match result_tx.try_send(work_res) {
                         Ok(()) => {}

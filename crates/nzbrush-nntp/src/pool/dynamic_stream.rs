@@ -104,6 +104,7 @@ impl ProviderPool {
                         outcome: Err(err.clone()),
                         decoded: None,
                         wire_bytes: 0,
+                        tried_providers: w.excluded_servers,
                     })
                     .await;
             }
@@ -132,14 +133,20 @@ impl ProviderPool {
         let feeder_done = Arc::new(AtomicBool::new(false));
         let num_groups = prio_groups.len();
         let group_sizes: Vec<usize> = prio_groups.iter().map(|g| g.len()).collect();
+        let group_provider_names: Vec<Vec<String>> = prio_groups
+            .iter()
+            .map(|g| g.iter().map(|p| p.name()).collect())
+            .collect();
 
         let group_states: Vec<Arc<Mutex<DynamicGroupState>>> = group_sizes
             .iter()
-            .map(|&n_prov| {
+            .zip(group_provider_names)
+            .map(|(&n_prov, provider_names)| {
                 Arc::new(Mutex::new(DynamicGroupState {
                     queue: VecDeque::new(),
                     in_flight_total: 0,
                     input_closed: false,
+                    provider_names,
                     alive_providers: vec![true; n_prov],
                     live_workers_by_provider: vec![0; n_prov],
                     excess_parked_by_provider: vec![0; n_prov],
@@ -161,12 +168,14 @@ impl ProviderPool {
             (0..num_groups).map(|_| Arc::new(Notify::new())).collect();
 
         // Feeder routes dynamically pushed items directly to the first group that still has at
-        // least one alive provider, carrying any limit/auth provenance from dead earlier groups.
+        // least one alive non-excluded provider, carrying any limit/auth provenance from dead
+        // earlier groups.
         let feeder_handle = tokio::spawn({
             let all_states = group_states.clone();
             let all_notifies = group_notifies.clone();
             let all_sizes = group_sizes.clone();
             let default_group = options.group.clone();
+            let feeder_result_tx = result_tx.clone();
             let control = control.clone();
             let internal_stop = Arc::clone(&internal_stop);
             let feeder_done = Arc::clone(&feeder_done);
@@ -186,36 +195,143 @@ impl ProviderPool {
                         all_states[0].lock().cancelled_out.push(w.item);
                         break;
                     }
-                    let mut carried_limit = init_limit_hit.clone();
-                    let mut carried_auth = init_auth_hit.clone();
+                    let is_corrupt_failover = !w.excluded_servers.is_empty();
+                    let mut carried_limit = init_limit_hit
+                        .as_ref()
+                        .filter(|tu| !w.excluded_servers.iter().any(|ex| ex == &tu.server_name))
+                        .cloned();
+                    let mut carried_auth = if is_corrupt_failover {
+                        None
+                    } else {
+                        init_auth_hit
+                            .as_ref()
+                            .filter(|af| !w.excluded_servers.iter().any(|ex| ex == &af.server_name))
+                            .cloned()
+                    };
                     let mut pending = Some(w);
                     for g in 0..all_states.len() {
                         let mut st = all_states[g].lock();
-                        if st.alive_providers.iter().any(|&a| a) {
+                        let excluded = &pending.as_ref().unwrap().excluded_servers;
+                        let done_providers: Vec<bool> = st
+                            .provider_names
+                            .iter()
+                            .map(|name| excluded.iter().any(|ex| ex == name))
+                            .collect();
+                        if st
+                            .alive_providers
+                            .iter()
+                            .zip(done_providers.iter())
+                            .any(|(&alive, &done)| alive && !done)
+                        {
                             let w = pending.take().unwrap();
                             let q = DynamicQueuedItem {
                                 item: w.item,
                                 group: w.group.or_else(|| default_group.clone()),
                                 attempts_by_provider: vec![0; all_sizes[g]],
-                                done_providers: vec![false; all_sizes[g]],
+                                done_providers,
+                                tried_providers: w.excluded_servers,
                                 last_error: None,
+                                corrupt_payload_err: None,
                                 connection_limit_hit: carried_limit.take(),
                                 primary_auth_hit: carried_auth.take(),
                                 saw_healthy_430: false,
+                                from_corrupt_failover: is_corrupt_failover,
                             };
                             st.queue.push_back(q);
                             drop(st);
                             all_notifies[g].notify_waiters();
                             break;
                         }
-                        if carried_limit.is_none() {
-                            carried_limit = st.group_limit_hit.clone();
-                        }
-                        if carried_auth.is_none() {
-                            carried_auth = st.group_auth_hit.clone();
+                        if done_providers.iter().any(|&done| !done) {
+                            if carried_limit.is_none() {
+                                carried_limit = st
+                                    .group_limit_hit
+                                    .as_ref()
+                                    .or(st.temporary_unavailable.as_ref())
+                                    .filter(|tu| !excluded.iter().any(|ex| ex == &tu.server_name))
+                                    .cloned();
+                            }
+                            if !is_corrupt_failover && carried_auth.is_none() {
+                                carried_auth = st
+                                    .group_auth_hit
+                                    .as_ref()
+                                    .or(st.auth_failure.as_ref())
+                                    .filter(|af| !excluded.iter().any(|ex| ex == &af.server_name))
+                                    .cloned();
+                            }
                         }
                     }
                     if let Some(w) = pending {
+                        if is_corrupt_failover {
+                            if let Some(tu) = carried_limit {
+                                if tu.scope == ProviderWaitScope::JobOnly {
+                                    {
+                                        let mut st = all_states[0].lock();
+                                        if st.temporary_unavailable.is_none() {
+                                            st.temporary_unavailable = Some(tu.clone());
+                                        }
+                                    }
+                                    let work_res = FetchWorkResult {
+                                        id: w.item.id,
+                                        message_id: w.item.message_id,
+                                        provider_id: tu.server_name,
+                                        outcome: Err(NntpError::ProviderDeferred(tu.reason)),
+                                        decoded: None,
+                                        wire_bytes: 0,
+                                        tried_providers: w.excluded_servers,
+                                    };
+                                    let sent = tokio::select! {
+                                        biased;
+                                        _ = wait_dynamic_abort_reads(&control, &internal_stop) => false,
+                                        r = feeder_result_tx.send(work_res) => r.is_ok(),
+                                    };
+                                    if !sent {
+                                        internal_stop.store(true, Ordering::SeqCst);
+                                        control.notify.notify_waiters();
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                tracing::warn!(
+                                    component = "nntp",
+                                    server = %tu.server_name,
+                                    backoff_secs = tu.retry_after_secs,
+                                    scope = ?tu.scope,
+                                    manual_resume_required = tu.manual_resume_required,
+                                    reason = %tu.reason,
+                                    "Dynamic stream stopped: non-excluded providers exhausted with active limit backoff"
+                                );
+                                let mut st = all_states[0].lock();
+                                if st.temporary_unavailable.is_none() {
+                                    st.temporary_unavailable = Some(tu);
+                                }
+                                st.cancelled_out.push(w.item);
+                                internal_stop.store(true, Ordering::SeqCst);
+                                control.notify.notify_waiters();
+                                break;
+                            } else {
+                                let work_res = FetchWorkResult {
+                                    id: w.item.id,
+                                    message_id: w.item.message_id,
+                                    provider_id: String::new(),
+                                    outcome: Err(NntpError::ArticleNotFound),
+                                    decoded: None,
+                                    wire_bytes: 0,
+                                    tried_providers: w.excluded_servers,
+                                };
+                                let sent = tokio::select! {
+                                    biased;
+                                    _ = wait_dynamic_abort_reads(&control, &internal_stop) => false,
+                                    r = feeder_result_tx.send(work_res) => r.is_ok(),
+                                };
+                                if !sent {
+                                    internal_stop.store(true, Ordering::SeqCst);
+                                    control.notify.notify_waiters();
+                                    break;
+                                }
+                                continue;
+                            }
+                        }
                         tracing::debug!(
                             component = "nntp",
                             has_limit_backoff = carried_limit.is_some(),
@@ -429,6 +545,19 @@ impl ProviderPool {
                     let _ = h.await;
                 }
 
+                // Immediately mark all providers in this group dead and flush any stragglers
+                // to downstream tiers (or terminal errors) BEFORE waiting on upstream groups
+                // or feeder closure so open-input streams never strand items or deadlock.
+                flush_group_stragglers(
+                    &shared,
+                    &downstream_groups,
+                    &result_tx,
+                    &control,
+                    &internal_stop,
+                    true,
+                )
+                .await;
+
                 // Wait until all upstream groups (and the feeder) have finished before closing
                 // downstream groups' input so an early-dying middle tier never cuts off later
                 // failovers routed directly past it to a healthy lower tier.
@@ -466,48 +595,18 @@ impl ProviderPool {
                     }
                 }
 
-                // Forward any straggler items that raced into this group's queue right as its
-                // providers died, before signalling downstream input closure.
-                if !is_dynamic_stop_sending(&control, &internal_stop) {
-                    let mut straggler_errors = Vec::new();
-                    {
-                        let mut st = shared.lock();
-                        let group_limit = st
-                            .group_limit_hit
-                            .clone()
-                            .or_else(|| st.temporary_unavailable.clone());
-                        let group_auth = st
-                            .group_auth_hit
-                            .clone()
-                            .or_else(|| st.auth_failure.clone());
-                        while let Some(mut item) = st.queue.pop_front() {
-                            if item.connection_limit_hit.is_none() {
-                                item.connection_limit_hit = group_limit.clone();
-                            }
-                            if !item.saw_healthy_430 && item.primary_auth_hit.is_none() {
-                                item.primary_auth_hit = group_auth.clone();
-                            }
-                            item.done_providers.fill(true);
-                            route_dynamic_after_provider_done(
-                                &mut st,
-                                item,
-                                &downstream_groups,
-                                &control,
-                                &internal_stop,
-                                &mut straggler_errors,
-                            );
-                        }
-                    }
-                    if !straggler_errors.is_empty() {
-                        let _ = emit_terminal_errors(
-                            &mut straggler_errors,
-                            &result_tx,
-                            &control,
-                            &internal_stop,
-                        )
-                        .await;
-                    }
-                }
+                // Defense-in-depth second sweep for any straggler items that raced into this
+                // group's queue before all providers were marked dead, before signalling
+                // downstream input closure.
+                flush_group_stragglers(
+                    &shared,
+                    &downstream_groups,
+                    &result_tx,
+                    &control,
+                    &internal_stop,
+                    true,
+                )
+                .await;
 
                 if let Some((ref next_st, ref next_notify, _)) = downstream_groups.first() {
                     next_st.lock().input_closed = true;
@@ -557,23 +656,34 @@ impl ProviderPool {
 }
 
 pub(super) type NextDynamicGroup = (Arc<Mutex<DynamicGroupState>>, Arc<Notify>, usize);
-pub(super) type TerminalErrorEntry = (FetchWorkItem, Option<(String, NntpError)>);
+pub(super) type TerminalErrorEntry = (FetchWorkItem, Option<(String, NntpError)>, Vec<String>);
 
 pub(super) struct DynamicQueuedItem {
     pub(super) item: FetchWorkItem,
     pub(super) group: Option<String>,
     pub(super) attempts_by_provider: Vec<usize>,
     pub(super) done_providers: Vec<bool>,
+    pub(super) tried_providers: Vec<String>,
     pub(super) last_error: Option<(String, NntpError)>,
+    pub(super) corrupt_payload_err: Option<(String, String)>,
     pub(super) connection_limit_hit: Option<TemporaryProviderUnavailable>,
     pub(super) primary_auth_hit: Option<ProviderAuthFailure>,
     pub(super) saw_healthy_430: bool,
+    pub(super) from_corrupt_failover: bool,
+}
+
+impl DynamicQueuedItem {
+    #[inline]
+    pub(super) fn has_healthy_response(&self) -> bool {
+        self.saw_healthy_430 || self.corrupt_payload_err.is_some() || self.from_corrupt_failover
+    }
 }
 
 pub(super) struct DynamicGroupState {
     pub(super) queue: VecDeque<DynamicQueuedItem>,
     pub(super) in_flight_total: usize,
     pub(super) input_closed: bool,
+    pub(super) provider_names: Vec<String>,
     pub(super) alive_providers: Vec<bool>,
     pub(super) live_workers_by_provider: Vec<usize>,
     pub(super) excess_parked_by_provider: Vec<usize>,
@@ -686,11 +796,64 @@ pub(super) enum DynamicPermitAcquire {
     Stopped,
 }
 
+/// Re-enqueue `item` at the front of this group's queue only if an untried alive provider
+/// still exists in this group; otherwise inherit any applicable group-level limit/auth
+/// provenance and immediately route via `route_dynamic_after_provider_done`.
+pub(super) fn requeue_or_route_dynamic_item(
+    st: &mut DynamicGroupState,
+    mut item: DynamicQueuedItem,
+    downstream_groups: &[NextDynamicGroup],
+    control: &StreamControl,
+    internal_stop: &AtomicBool,
+    terminal_errors: &mut Vec<TerminalErrorEntry>,
+) {
+    if st.has_untried_alive_provider(&item) {
+        st.queue.push_front(item);
+        return;
+    }
+    let group_limit = st
+        .group_limit_hit
+        .clone()
+        .or_else(|| st.temporary_unavailable.clone());
+    let group_auth = st
+        .group_auth_hit
+        .clone()
+        .or_else(|| st.auth_failure.clone());
+    if item.connection_limit_hit.is_none() {
+        item.connection_limit_hit = group_limit
+            .as_ref()
+            .filter(|tu| !item.tried_providers.iter().any(|t| t == &tu.server_name))
+            .cloned();
+    }
+    if !item.has_healthy_response() && item.primary_auth_hit.is_none() {
+        item.primary_auth_hit = group_auth
+            .as_ref()
+            .filter(|af| !item.tried_providers.iter().any(|t| t == &af.server_name))
+            .cloned();
+    }
+    // Mark all providers in this dead group done WITHOUT adding untried dead providers to
+    // `tried_providers` (untried providers aren't falsely marked as tried).
+    item.done_providers.fill(true);
+    route_dynamic_after_provider_done(
+        st,
+        item,
+        downstream_groups,
+        control,
+        internal_stop,
+        terminal_errors,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn requeue_dynamic_unsent(
     shared: &Mutex<DynamicGroupState>,
     p_idx: usize,
     to_send: &mut Vec<DynamicQueuedItem>,
     work_notify: &Notify,
+    downstream_groups: &[NextDynamicGroup],
+    control: &StreamControl,
+    internal_stop: &AtomicBool,
+    terminal_errors: &mut Vec<TerminalErrorEntry>,
 ) {
     if to_send.is_empty() {
         return;
@@ -699,9 +862,55 @@ pub(super) fn requeue_dynamic_unsent(
     st.in_flight_total = st.in_flight_total.saturating_sub(to_send.len());
     for mut q in to_send.drain(..).rev() {
         q.attempts_by_provider[p_idx] = q.attempts_by_provider[p_idx].saturating_sub(1);
-        st.queue.push_front(q);
+        requeue_or_route_dynamic_item(
+            &mut st,
+            q,
+            downstream_groups,
+            control,
+            internal_stop,
+            terminal_errors,
+        );
     }
     work_notify.notify_waiters();
+}
+
+async fn flush_group_stragglers(
+    shared: &Mutex<DynamicGroupState>,
+    downstream_groups: &[NextDynamicGroup],
+    result_tx: &mpsc::Sender<FetchWorkResult>,
+    control: &StreamControl,
+    internal_stop: &AtomicBool,
+    mark_all_dead: bool,
+) {
+    let mut straggler_errors = Vec::new();
+    {
+        let mut st = shared.lock();
+        if mark_all_dead {
+            st.alive_providers.fill(false);
+        }
+        if is_dynamic_stop_sending(control, internal_stop) {
+            return;
+        }
+        let queued: Vec<DynamicQueuedItem> = st.queue.drain(..).collect();
+        for item in queued {
+            if is_dynamic_stop_sending(control, internal_stop) {
+                st.queue.push_back(item);
+                continue;
+            }
+            requeue_or_route_dynamic_item(
+                &mut st,
+                item,
+                downstream_groups,
+                control,
+                internal_stop,
+                &mut straggler_errors,
+            );
+        }
+    }
+    if !straggler_errors.is_empty() {
+        let _ =
+            emit_terminal_errors(&mut straggler_errors, result_tx, control, internal_stop).await;
+    }
 }
 
 pub(super) async fn pop_or_wait_dynamic_work(
@@ -756,37 +965,57 @@ pub(super) fn route_dynamic_after_provider_done(
         return;
     }
 
+    let had_healthy_response = item.has_healthy_response();
     let mut carried_limit = item.connection_limit_hit;
     let mut carried_auth = item.primary_auth_hit;
     for (next_st, next_notify, next_len) in downstream_groups {
         let mut nst = next_st.lock();
-        if nst.alive_providers.iter().any(|&a| a) {
+        let done_providers: Vec<bool> = nst
+            .provider_names
+            .iter()
+            .map(|name| item.tried_providers.iter().any(|t| t == name))
+            .collect();
+        if nst
+            .alive_providers
+            .iter()
+            .zip(done_providers.iter())
+            .any(|(&alive, &done)| alive && !done)
+        {
             let forwarded = DynamicQueuedItem {
                 item: item.item,
                 group: item.group,
                 attempts_by_provider: vec![0; *next_len],
-                done_providers: vec![false; *next_len],
+                done_providers,
+                tried_providers: item.tried_providers,
                 last_error: item.last_error,
+                corrupt_payload_err: item.corrupt_payload_err,
                 connection_limit_hit: carried_limit,
                 primary_auth_hit: carried_auth,
                 saw_healthy_430: item.saw_healthy_430,
+                from_corrupt_failover: item.from_corrupt_failover,
             };
             nst.queue.push_back(forwarded);
             drop(nst);
             next_notify.notify_waiters();
             return;
         }
-        if carried_limit.is_none() {
-            carried_limit = nst
-                .group_limit_hit
-                .clone()
-                .or_else(|| nst.temporary_unavailable.clone());
-        }
-        if !item.saw_healthy_430 && carried_auth.is_none() {
-            carried_auth = nst
-                .group_auth_hit
-                .clone()
-                .or_else(|| nst.auth_failure.clone());
+        if done_providers.iter().any(|&done| !done) {
+            if carried_limit.is_none() {
+                carried_limit = nst
+                    .group_limit_hit
+                    .as_ref()
+                    .or(nst.temporary_unavailable.as_ref())
+                    .filter(|tu| !item.tried_providers.iter().any(|t| t == &tu.server_name))
+                    .cloned();
+            }
+            if !had_healthy_response && carried_auth.is_none() {
+                carried_auth = nst
+                    .group_auth_hit
+                    .as_ref()
+                    .or(nst.auth_failure.as_ref())
+                    .filter(|af| !item.tried_providers.iter().any(|t| t == &af.server_name))
+                    .cloned();
+            }
         }
     }
 
@@ -801,6 +1030,7 @@ pub(super) fn route_dynamic_after_provider_done(
             terminal_errors.push((
                 item.item,
                 Some((tu.server_name, NntpError::ProviderDeferred(tu.reason))),
+                item.tried_providers,
             ));
         } else {
             st.cancelled_out.push(item.item);
@@ -816,14 +1046,24 @@ pub(super) fn route_dynamic_after_provider_done(
         st.cancelled_out.push(item.item);
         internal_stop.store(true, Ordering::SeqCst);
         control.notify.notify_waiters();
+    } else if let Some((bad_srv, reason)) = item.corrupt_payload_err {
+        terminal_errors.push((
+            item.item,
+            Some((bad_srv, NntpError::CorruptPayload(reason))),
+            item.tried_providers,
+        ));
     } else if item.saw_healthy_430 {
         let last_430_srv = item
             .last_error
             .and_then(|(s, e)| matches!(e, NntpError::ArticleNotFound).then_some(s))
             .unwrap_or_default();
-        terminal_errors.push((item.item, Some((last_430_srv, NntpError::ArticleNotFound))));
+        terminal_errors.push((
+            item.item,
+            Some((last_430_srv, NntpError::ArticleNotFound)),
+            item.tried_providers,
+        ));
     } else {
-        terminal_errors.push((item.item, item.last_error));
+        terminal_errors.push((item.item, item.last_error, item.tried_providers));
     }
 }
 
@@ -833,7 +1073,7 @@ pub(super) async fn emit_terminal_errors(
     control: &StreamControl,
     internal_stop: &AtomicBool,
 ) -> bool {
-    for (item, last_err) in terminal_errors.drain(..) {
+    for (item, last_err, tried_providers) in terminal_errors.drain(..) {
         let (provider_id, err) =
             last_err.unwrap_or_else(|| (String::new(), NntpError::ArticleNotFound));
         let work_res = FetchWorkResult {
@@ -843,6 +1083,7 @@ pub(super) async fn emit_terminal_errors(
             outcome: Err(err),
             decoded: None,
             wire_bytes: 0,
+            tried_providers,
         };
         let sent = tokio::select! {
             biased;

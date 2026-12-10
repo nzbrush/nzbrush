@@ -1,8 +1,9 @@
 use super::dynamic_stream::{
     emit_terminal_errors, is_dynamic_abort_reads, is_dynamic_stop_sending,
-    pop_or_wait_dynamic_work, requeue_dynamic_unsent, route_dynamic_after_provider_done,
-    try_pop_dynamic_work, wait_dynamic_abort_reads, wait_dynamic_stop_sending, DynamicGroupState,
-    DynamicPermitAcquire, DynamicQueuedItem, NextDynamicGroup, TerminalErrorEntry,
+    pop_or_wait_dynamic_work, requeue_dynamic_unsent, requeue_or_route_dynamic_item,
+    route_dynamic_after_provider_done, try_pop_dynamic_work, wait_dynamic_abort_reads,
+    wait_dynamic_stop_sending, DynamicGroupState, DynamicPermitAcquire, DynamicQueuedItem,
+    NextDynamicGroup, TerminalErrorEntry,
 };
 use super::{
     safe_nntp_err, ArticleProviderContext, FetchWorkResult, ProviderAuthFailure, ProviderPool,
@@ -17,6 +18,12 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::{mpsc, Notify};
+
+fn push_tried_provider(tried: &mut Vec<String>, srv_name: &str) {
+    if !tried.iter().any(|s| s == srv_name) {
+        tried.push(srv_name.to_string());
+    }
+}
 
 impl ProviderPool {
     #[allow(clippy::too_many_arguments)]
@@ -89,6 +96,9 @@ impl ProviderPool {
                     active_group = None;
                 }
                 permit = None;
+                if !shared.lock().alive_providers[p_idx] {
+                    break;
+                }
                 tokio::select! {
                     biased;
                     _ = wait_dynamic_stop_sending(&control, &internal_stop) => break,
@@ -205,7 +215,27 @@ impl ProviderPool {
                 if permit.is_none() {
                     if !high_priority {
                         if provider.has_high_priority_waiters() {
-                            requeue_dynamic_unsent(&shared, p_idx, &mut to_send, &work_notify);
+                            requeue_dynamic_unsent(
+                                &shared,
+                                p_idx,
+                                &mut to_send,
+                                &work_notify,
+                                &downstream_groups,
+                                &control,
+                                &internal_stop,
+                                &mut terminal_errors,
+                            );
+                            if !terminal_errors.is_empty()
+                                && !emit_terminal_errors(
+                                    &mut terminal_errors,
+                                    &result_tx,
+                                    &control,
+                                    &internal_stop,
+                                )
+                                .await
+                            {
+                                break;
+                            }
                             continue;
                         }
                         let acq = tokio::select! {
@@ -220,7 +250,27 @@ impl ProviderPool {
                         match acq {
                             DynamicPermitAcquire::Acquired(p) => permit = Some(p),
                             DynamicPermitAcquire::Preempted => {
-                                requeue_dynamic_unsent(&shared, p_idx, &mut to_send, &work_notify);
+                                requeue_dynamic_unsent(
+                                    &shared,
+                                    p_idx,
+                                    &mut to_send,
+                                    &work_notify,
+                                    &downstream_groups,
+                                    &control,
+                                    &internal_stop,
+                                    &mut terminal_errors,
+                                );
+                                if !terminal_errors.is_empty()
+                                    && !emit_terminal_errors(
+                                        &mut terminal_errors,
+                                        &result_tx,
+                                        &control,
+                                        &internal_stop,
+                                    )
+                                    .await
+                                {
+                                    break;
+                                }
                                 continue;
                             }
                             DynamicPermitAcquire::Stopped => {
@@ -521,7 +571,27 @@ impl ProviderPool {
                     && !high_priority
                     && provider.has_high_priority_waiters()
                 {
-                    requeue_dynamic_unsent(&shared, p_idx, &mut to_send, &work_notify);
+                    requeue_dynamic_unsent(
+                        &shared,
+                        p_idx,
+                        &mut to_send,
+                        &work_notify,
+                        &downstream_groups,
+                        &control,
+                        &internal_stop,
+                        &mut terminal_errors,
+                    );
+                    if !terminal_errors.is_empty()
+                        && !emit_terminal_errors(
+                            &mut terminal_errors,
+                            &result_tx,
+                            &control,
+                            &internal_stop,
+                        )
+                        .await
+                    {
+                        break;
+                    }
                     continue;
                 }
 
@@ -640,6 +710,68 @@ impl ProviderPool {
             provider.on_article_tried();
 
             match outcome {
+                Ok((blen, _body, Some(Err(yenc_err)))) => {
+                    let yenc_err_str = yenc_err.to_string();
+                    provider.on_article_failed();
+                    provider.record_bytes_at(blen, Timestamp::now());
+                    self.total_bytes_downloaded
+                        .fetch_add(blen, Ordering::Relaxed);
+                    self.speed_meter.lock().record(blen);
+
+                    if !is_dynamic_stop_sending(&control, &internal_stop) {
+                        tokio::select! {
+                            biased;
+                            _ = wait_dynamic_stop_sending(&control, &internal_stop) => {}
+                            _ = self.limiter.consume(blen) => {}
+                        }
+                    }
+
+                    tracing::debug!(
+                        component = "nntp",
+                        server = %srv_name,
+                        message_id = %current.item.message_id,
+                        body_bytes = blen,
+                        wire_bytes,
+                        reason = %yenc_err_str,
+                        "Inline yEnc/CRC decode failed; failing over to remaining providers"
+                    );
+
+                    {
+                        let mut st = shared.lock();
+                        st.in_flight_total = st.in_flight_total.saturating_sub(1);
+                        if is_dynamic_stop_sending(&control, &internal_stop) {
+                            st.cancelled_out.push(current.item);
+                        } else {
+                            current.done_providers[p_idx] = true;
+                            push_tried_provider(&mut current.tried_providers, &srv_name);
+                            current.corrupt_payload_err =
+                                Some((srv_name.clone(), yenc_err_str.clone()));
+                            current.last_error =
+                                Some((srv_name.clone(), NntpError::CorruptPayload(yenc_err_str)));
+                            route_dynamic_after_provider_done(
+                                &mut st,
+                                current,
+                                &downstream_groups,
+                                &control,
+                                &internal_stop,
+                                &mut terminal_errors,
+                            );
+                        }
+                        work_notify.notify_waiters();
+                    }
+
+                    if !emit_terminal_errors(
+                        &mut terminal_errors,
+                        &result_tx,
+                        &control,
+                        &internal_stop,
+                    )
+                    .await
+                    {
+                        break;
+                    }
+                    continue;
+                }
                 Ok((blen, body, decoded)) => {
                     provider.on_article_success(blen, Timestamp::now());
                     self.total_bytes_downloaded
@@ -742,6 +874,7 @@ impl ProviderPool {
                     }
 
                     let outcome = Ok(body);
+                    push_tried_provider(&mut current.tried_providers, &srv_name);
 
                     let work_res = FetchWorkResult {
                         id: current.item.id,
@@ -750,6 +883,7 @@ impl ProviderPool {
                         outcome,
                         decoded,
                         wire_bytes,
+                        tried_providers: current.tried_providers,
                     };
                     match result_tx.try_send(work_res) {
                         Ok(()) => {}
@@ -837,6 +971,7 @@ impl ProviderPool {
                             st.cancelled_out.push(current.item);
                         } else {
                             current.done_providers[p_idx] = true;
+                            push_tried_provider(&mut current.tried_providers, &srv_name);
                             current.saw_healthy_430 = true;
                             current.last_error =
                                 Some((srv_name.clone(), NntpError::ArticleNotFound));
@@ -878,6 +1013,7 @@ impl ProviderPool {
                             st.cancelled_out.push(current.item);
                         } else {
                             current.done_providers[p_idx] = true;
+                            push_tried_provider(&mut current.tried_providers, &srv_name);
                             current.last_error = Some((srv_name.clone(), e));
                             route_dynamic_after_provider_done(
                                 &mut st,
@@ -1039,6 +1175,7 @@ impl ProviderPool {
             // worker without pausing or applying backoff.
             if err.is_connection_limit()
                 && is_connect_phase
+                && st.alive_providers[p_idx]
                 && st.live_workers_by_provider[p_idx] > 1
                 && provider.has_active_or_connecting()
             {
@@ -1056,11 +1193,25 @@ impl ProviderPool {
                 for mut item in collateral.into_iter().rev() {
                     item.attempts_by_provider[p_idx] =
                         item.attempts_by_provider[p_idx].saturating_sub(1);
-                    st.queue.push_front(item);
+                    requeue_or_route_dynamic_item(
+                        &mut st,
+                        item,
+                        downstream_groups,
+                        control,
+                        internal_stop,
+                        terminal_errors,
+                    );
                 }
                 if let Some(mut h) = head {
                     h.attempts_by_provider[p_idx] = h.attempts_by_provider[p_idx].saturating_sub(1);
-                    st.queue.push_front(h);
+                    requeue_or_route_dynamic_item(
+                        &mut st,
+                        h,
+                        downstream_groups,
+                        control,
+                        internal_stop,
+                        terminal_errors,
+                    );
                 }
                 work_notify.notify_waiters();
                 return true;
@@ -1089,6 +1240,7 @@ impl ProviderPool {
                     let mut route_skip =
                         |st: &mut DynamicGroupState, mut item: DynamicQueuedItem| {
                             item.done_providers[p_idx] = true;
+                            push_tried_provider(&mut item.tried_providers, srv_name);
                             route_dynamic_after_provider_done(
                                 st,
                                 item,
@@ -1149,6 +1301,7 @@ impl ProviderPool {
                     }
                     if let Some(mut h) = head {
                         h.done_providers[p_idx] = true;
+                        push_tried_provider(&mut h.tried_providers, srv_name);
                         if h.connection_limit_hit.is_none() {
                             h.connection_limit_hit = Some(fail_tu.clone());
                         }
@@ -1164,6 +1317,7 @@ impl ProviderPool {
                     }
                     for mut item in collateral {
                         item.done_providers[p_idx] = true;
+                        push_tried_provider(&mut item.tried_providers, srv_name);
                         if item.connection_limit_hit.is_none() {
                             item.connection_limit_hit = Some(fail_tu.clone());
                         }
@@ -1182,6 +1336,8 @@ impl ProviderPool {
                         if st.has_untried_alive_provider(&item) {
                             keep.push_back(item);
                         } else {
+                            item.done_providers[p_idx] = true;
+                            push_tried_provider(&mut item.tried_providers, srv_name);
                             if item.connection_limit_hit.is_none() {
                                 item.connection_limit_hit = Some(fail_tu.clone());
                             }
@@ -1274,6 +1430,7 @@ impl ProviderPool {
                         }
                         if let Some(mut h) = head {
                             h.done_providers[p_idx] = true;
+                            push_tried_provider(&mut h.tried_providers, srv_name);
                             if h.connection_limit_hit.is_none() {
                                 h.connection_limit_hit = Some(escalated_tu.clone());
                             }
@@ -1289,6 +1446,7 @@ impl ProviderPool {
                         let mut keep = VecDeque::with_capacity(st.queue.len());
                         while let Some(mut item) = st.queue.pop_front() {
                             item.done_providers[p_idx] = true;
+                            push_tried_provider(&mut item.tried_providers, srv_name);
                             if item.connection_limit_hit.is_none() {
                                 item.connection_limit_hit = Some(escalated_tu.clone());
                             }
@@ -1330,7 +1488,14 @@ impl ProviderPool {
                         if item.connection_limit_hit.is_none() {
                             item.connection_limit_hit = Some(fail_tu.clone());
                         }
-                        st.queue.push_front(item);
+                        requeue_or_route_dynamic_item(
+                            &mut st,
+                            item,
+                            downstream_groups,
+                            control,
+                            internal_stop,
+                            terminal_errors,
+                        );
                     }
                     if let Some(mut h) = head {
                         if h.attempts_by_provider[p_idx] >= max_tries {
@@ -1363,10 +1528,18 @@ impl ProviderPool {
                             h.connection_limit_hit = Some(fail_tu);
                         }
                         h.last_error = Some((srv_name.to_string(), err));
-                        st.queue.push_front(h);
+                        requeue_or_route_dynamic_item(
+                            &mut st,
+                            h,
+                            downstream_groups,
+                            control,
+                            internal_stop,
+                            terminal_errors,
+                        );
                     }
+                    let should_exit = !st.alive_providers[p_idx];
                     work_notify.notify_waiters();
-                    return false;
+                    return should_exit;
                 }
             }
         }
@@ -1376,14 +1549,22 @@ impl ProviderPool {
             for mut item in collateral.into_iter().rev() {
                 item.attempts_by_provider[p_idx] =
                     item.attempts_by_provider[p_idx].saturating_sub(1);
-                st.queue.push_front(item);
+                requeue_or_route_dynamic_item(
+                    &mut st,
+                    item,
+                    downstream_groups,
+                    control,
+                    internal_stop,
+                    terminal_errors,
+                );
             }
 
-            let mut should_exit = false;
+            let mut should_exit = !st.alive_providers[p_idx];
             let mut requeued_head = false;
             if let Some(mut h) = head {
                 if h.attempts_by_provider[p_idx] >= max_tries {
                     h.done_providers[p_idx] = true;
+                    push_tried_provider(&mut h.tried_providers, srv_name);
                     h.last_error = Some((srv_name.to_string(), err.clone()));
                     self.record_provider_error(
                         provider,
@@ -1421,7 +1602,14 @@ impl ProviderPool {
                 } else {
                     requeued_head = true;
                     h.last_error = Some((srv_name.to_string(), err.clone()));
-                    st.queue.push_front(h);
+                    requeue_or_route_dynamic_item(
+                        &mut st,
+                        h,
+                        downstream_groups,
+                        control,
+                        internal_stop,
+                        terminal_errors,
+                    );
                 }
             }
             if !should_exit {
@@ -1533,18 +1721,21 @@ impl ProviderPool {
         }
         let mut attach_and_route = |st: &mut DynamicGroupState, mut item: DynamicQueuedItem| {
             item.done_providers[p_idx] = true;
+            push_tried_provider(&mut item.tried_providers, srv_name);
             if is_auth_err {
                 if let Some(ref tu) = transient_sole_backup_tu {
-                    if !item.saw_healthy_430 && item.connection_limit_hit.is_none() {
+                    if !item.has_healthy_response() && item.connection_limit_hit.is_none() {
                         item.connection_limit_hit = Some(tu.clone());
                     }
                 } else if let Some(ref af) = auth_hit {
-                    if (g_idx == 0 || !item.saw_healthy_430) && item.primary_auth_hit.is_none() {
+                    if (g_idx == 0 || !item.has_healthy_response())
+                        && item.primary_auth_hit.is_none()
+                    {
                         item.primary_auth_hit = Some(af.clone());
                     }
                 }
-                // Never overwrite a healthy primary's 430 with a backup/optional server's auth failure.
-                if !item.saw_healthy_430 && !is_optional {
+                // Never overwrite a healthy primary's 430/corrupt response with a backup/optional server's auth failure.
+                if !item.has_healthy_response() && !is_optional {
                     item.last_error = Some((srv_name.to_string(), err.clone()));
                 }
             } else {

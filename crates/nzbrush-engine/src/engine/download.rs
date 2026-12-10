@@ -647,8 +647,13 @@ impl NzbEngine {
         let mut last_db_flush = Instant::now();
         let mut stats_dirty_segs = 0usize;
         let mut early_outcome: Option<DownloadPhaseOutcome> = None;
-        let mut deferred_job_only_tu: Option<TemporaryProviderUnavailable> = None;
         let mut deferred_job_only_fallback: Option<(String, String, u64)> = None;
+        const MAX_CORRUPT_WARN_LOGS: usize = 5;
+        const DOWNLOAD_STALL_WARN_SECS: u64 = 60;
+        let mut last_progress_at = Instant::now();
+        let mut last_stall_warn_at: Option<Instant> = None;
+        let mut corrupt_warn_count: usize = 0;
+        let mut corrupt_warn_suppressed: usize = 0;
         let mut poll_tick = tokio::time::interval(Duration::from_millis(250));
         poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -1072,6 +1077,8 @@ impl NzbEngine {
                             attempts: seg.attempts,
                             group: group.clone(),
                             budget_bytes,
+                            excluded_servers: Vec::new(),
+                            last_corrupt_err: None,
                         });
                         ready_to_send.push_back((
                             DynamicWorkItem {
@@ -1082,6 +1089,7 @@ impl NzbEngine {
                                         as usize,
                                 },
                                 group: group.clone(),
+                                excluded_servers: Vec::new(),
                             },
                             budget_bytes,
                         ));
@@ -1149,7 +1157,11 @@ impl NzbEngine {
                     }
                 }
 
-                if pending_files.is_empty() && ready_to_send.is_empty() {
+                if pending_files.is_empty()
+                    && ready_to_send.is_empty()
+                    && in_flight_segments == 0
+                    && decode_tasks.is_empty()
+                {
                     work_tx.take();
                 }
             }
@@ -1230,11 +1242,54 @@ impl NzbEngine {
                         }
                         last_db_flush = Instant::now();
                     }
+                    if !control.is_stop_sending()
+                        && (in_flight_segments > 0 || !decode_tasks.is_empty())
+                        && last_progress_at.elapsed()
+                            >= Duration::from_secs(DOWNLOAD_STALL_WARN_SECS)
+                        && last_stall_warn_at.is_none_or(|t| {
+                            t.elapsed() >= Duration::from_secs(DOWNLOAD_STALL_WARN_SECS)
+                        })
+                    {
+                        tracing::warn!(
+                            component = "download",
+                            nzo_id = %job.nzo_id,
+                            stalled_secs = last_progress_at.elapsed().as_secs(),
+                            in_flight_segments,
+                            ready_to_send = ready_to_send.len(),
+                            decode_tasks = decode_tasks.len(),
+                            active_files = active_files.len(),
+                            segments_ok,
+                            segments_missing,
+                            bytes_downloaded = job.bytes_downloaded,
+                            "Download stalled with no segment progress"
+                        );
+                        last_stall_warn_at = Some(Instant::now());
+                    }
                 }
                 StepEvent::Received(None) => {
                     rx_closed = true;
                 }
                 StepEvent::Received(Some(work_res)) => {
+                    last_progress_at = Instant::now();
+                    last_stall_warn_at = None;
+                    {
+                        let meta_mut = &mut dispatch_meta[work_res.id];
+                        for srv in &work_res.tried_providers {
+                            if !srv.is_empty()
+                                && !meta_mut.excluded_servers.iter().any(|s| s == srv)
+                            {
+                                meta_mut.excluded_servers.push(srv.clone());
+                            }
+                        }
+                        if !work_res.provider_id.is_empty()
+                            && !meta_mut
+                                .excluded_servers
+                                .iter()
+                                .any(|s| s == &work_res.provider_id)
+                        {
+                            meta_mut.excluded_servers.push(work_res.provider_id.clone());
+                        }
+                    }
                     let meta = &dispatch_meta[work_res.id];
                     total_bytes_tried = total_bytes_tried
                         .saturating_add(work_res.wire_bytes.max(meta.declared_bytes));
@@ -1299,9 +1354,14 @@ impl NzbEngine {
                             in_flight_segments = in_flight_segments.saturating_sub(1);
 
                             if matches!(err, NntpError::ArticleNotFound) {
-                                per_server.entry(srv_stat_key).or_default().missing += 1;
+                                if !(work_res.provider_id.is_empty()
+                                    && meta.last_corrupt_err.is_some())
+                                {
+                                    per_server.entry(srv_stat_key.clone()).or_default().missing +=
+                                        1;
+                                }
                             } else {
-                                per_server.entry(srv_stat_key).or_default().err += 1;
+                                per_server.entry(srv_stat_key.clone()).or_default().err += 1;
                             }
 
                             if err.is_temporary_provider_backoff() {
@@ -1413,12 +1473,61 @@ impl NzbEngine {
                                     1,
                                 );
                                 match err {
-                                    NntpError::ArticleNotFound => {
+                                    NntpError::CorruptPayload(ref reason) => {
                                         af.pending_db_states.push((
                                             seg_number,
-                                            SegmentState::Missing,
+                                            SegmentState::Failed,
                                             attempts,
                                         ));
+                                        job.warnings.push(format!(
+                                            "Segment {} of '{}' failed integrity check: {reason}",
+                                            seg_number, af.file.filename
+                                        ));
+                                        let log_fname = sanitize_log_filename(&af.file.filename);
+                                        if corrupt_warn_count < MAX_CORRUPT_WARN_LOGS {
+                                            corrupt_warn_count += 1;
+                                            tracing::warn!(
+                                                component = "download",
+                                                nzo_id = %job.nzo_id,
+                                                server = %srv_stat_key,
+                                                file = %log_fname,
+                                                segment = seg_number,
+                                                reason = %reason,
+                                                excluded_servers = ?meta.excluded_servers,
+                                                "Segment failed integrity check across all providers"
+                                            );
+                                        } else {
+                                            corrupt_warn_suppressed += 1;
+                                            tracing::debug!(
+                                                component = "download",
+                                                nzo_id = %job.nzo_id,
+                                                server = %srv_stat_key,
+                                                file = %log_fname,
+                                                segment = seg_number,
+                                                reason = %reason,
+                                                excluded_servers = ?meta.excluded_servers,
+                                                "Segment failed integrity check across all providers"
+                                            );
+                                        }
+                                    }
+                                    NntpError::ArticleNotFound => {
+                                        if let Some(ref prev_err) = meta.last_corrupt_err {
+                                            af.pending_db_states.push((
+                                                seg_number,
+                                                SegmentState::Failed,
+                                                attempts,
+                                            ));
+                                            job.warnings.push(format!(
+                                                "Segment {} of '{}' failed integrity check: {prev_err}",
+                                                seg_number, af.file.filename
+                                            ));
+                                        } else {
+                                            af.pending_db_states.push((
+                                                seg_number,
+                                                SegmentState::Missing,
+                                                attempts,
+                                            ));
+                                        }
                                     }
                                     other => {
                                         af.pending_db_states.push((
@@ -1542,6 +1651,8 @@ impl NzbEngine {
                     )));
                 }
                 StepEvent::Decoded(Ok(item)) => {
+                    last_progress_at = Instant::now();
+                    last_stall_warn_at = None;
                     ready_decoded = Some(item);
                 }
             }
@@ -1558,7 +1669,9 @@ impl NzbEngine {
                 let checked_decoded =
                     validate_frame_against_spec(decoded_res, current_spec.as_deref());
 
-                // On corrupt yEnc / CRC mismatch / PAR2 boundary violation, fail over ONLY this segment to remaining providers
+                // On corrupt yEnc / CRC mismatch / PAR2 boundary violation, re-inject ONLY this
+                // segment into the live dynamic stream with failed providers excluded rather than
+                // blocking the consumer loop on a separate `fetch_batch_excluding` call.
                 let final_decoded = match checked_decoded {
                     Ok(frame) => Ok(frame),
                     Err(first_err) => {
@@ -1566,196 +1679,78 @@ impl NzbEngine {
                             .get(&meta.file_index)
                             .map(|af| sanitize_log_filename(&af.file.filename))
                             .unwrap_or_else(|| "unknown".to_string());
-                        tracing::debug!(
-                            component = "download",
-                            nzo_id = %job.nzo_id,
-                            server = %first_srv,
-                            file = %failover_fname,
-                            segment = meta.seg_number,
-                            reason = %first_err,
-                            "yEnc decode/CRC/boundary check failed; failing over segment to backup provider"
-                        );
                         if !first_srv.is_empty() {
                             let entry = per_server.entry(first_srv.clone()).or_default();
                             entry.ok = entry.ok.saturating_sub(1);
                             entry.err = entry.err.saturating_add(1);
+                            if !dispatch_meta[work_id]
+                                .excluded_servers
+                                .iter()
+                                .any(|s| s == &first_srv)
+                            {
+                                dispatch_meta[work_id]
+                                    .excluded_servers
+                                    .push(first_srv.clone());
+                            }
                         }
-                        let failover_spec = current_spec.clone();
-                        let compute_par2_in_failover = cfg.par2_streaming_verify;
-                        let mut excluded_srvs = HashSet::new();
-                        let first_srv_name = first_srv.clone();
-                        if !first_srv.is_empty() {
-                            excluded_srvs.insert(first_srv);
-                        }
-                        let mut last_err = first_err;
-                        let mut recovered = None;
-                        let bid = format!(
-                            "<{}>",
-                            meta.message_id.trim_matches(|c| c == '<' || c == '>')
+                        dispatch_meta[work_id].last_corrupt_err = Some(first_err.to_string());
+                        let has_remaining_provider = self.pool.has_configured_provider_excluding(
+                            job.post_date,
+                            &dispatch_meta[work_id].excluded_servers,
                         );
-                        let mut req_fail_hit = None;
-                        let mut temp_unavail_hit = None;
-                        let mut auth_fail_hit = None;
-                        loop {
-                            if control.is_stop_sending() {
-                                break;
-                            }
-                            let fb = self
-                                .pool
-                                .fetch_batch_excluding(
-                                    std::slice::from_ref(&bid),
-                                    meta.group.as_deref(),
-                                    job.post_date,
-                                    &excluded_srvs,
-                                )
-                                .await;
-                            self.record_provider_warnings_for_job(job, &fb.provider_warnings);
-                            if let Some(rf) = fb.required_failure {
-                                req_fail_hit = Some(rf);
-                                break;
-                            }
-                            if let Some(tu) = fb.temporary_unavailable {
-                                temp_unavail_hit = Some(tu);
-                                break;
-                            }
-                            if let Some(af) = fb.auth_failure {
-                                auth_fail_hit = Some(af);
-                                break;
-                            }
-                            match fb.results.into_iter().next() {
-                                Some(Ok((backup_srv, backup_raw))) => {
-                                    let backup_raw_len = backup_raw.len() as u64;
-                                    let spec_clone = failover_spec.clone();
-                                    let full_md5 = cfg.par2_full_md5_verify;
-                                    let (dec, work) = tokio::task::spawn_blocking(move || {
-                                        let r = validate_frame_against_spec(
-                                            decode_yenc(&backup_raw),
-                                            spec_clone.as_deref(),
-                                        );
-                                        nzbrush_core::storage::release_article_buf(backup_raw);
-                                        let work = if compute_par2_in_failover {
-                                            compute_streaming_par2_work(
-                                                &r,
-                                                spec_clone.as_deref(),
-                                                full_md5,
-                                            )
-                                        } else {
-                                            StreamingPar2Work::None
-                                        };
-                                        (r, work)
-                                    })
-                                    .await
-                                    .map_err(|je| {
-                                        NzbError::Storage(format!(
-                                            "yEnc failover decode panicked: {je}"
-                                        ))
-                                    })?;
-                                    match dec {
-                                        Ok(frame) => {
-                                            {
-                                                let e = per_server
-                                                    .entry(backup_srv.clone())
-                                                    .or_default();
-                                                e.ok = e.ok.saturating_add(1);
-                                                e.bytes = e.bytes.saturating_add(backup_raw_len);
-                                            }
-                                            tracing::debug!(
-                                                component = "download",
-                                                nzo_id = %job.nzo_id,
-                                                server = %backup_srv,
-                                                failed_server = %first_srv_name,
-                                                file = %failover_fname,
-                                                segment = meta.seg_number,
-                                                "Recovered segment via backup provider failover"
-                                            );
-                                            par2_work = work;
-                                            recovered = Some(frame);
-                                            break;
-                                        }
-                                        Err(e2) => {
-                                            per_server
-                                                .entry(backup_srv.clone())
-                                                .or_default()
-                                                .err += 1;
-                                            tracing::debug!(
-                                                component = "download",
-                                                nzo_id = %job.nzo_id,
-                                                server = %backup_srv,
-                                                file = %failover_fname,
-                                                segment = meta.seg_number,
-                                                reason = %e2,
-                                                "Backup provider segment also failed yEnc/CRC validation"
-                                            );
-                                            last_err = e2;
-                                            if !excluded_srvs.insert(backup_srv) {
-                                                break;
-                                            }
-                                        }
-                                    }
-                                }
-                                _ => break,
-                            }
+                        if corrupt_warn_count < MAX_CORRUPT_WARN_LOGS {
+                            corrupt_warn_count += 1;
+                            tracing::warn!(
+                                component = "download",
+                                nzo_id = %job.nzo_id,
+                                server = %first_srv,
+                                file = %failover_fname,
+                                segment = meta.seg_number,
+                                reason = %first_err,
+                                has_remaining_provider,
+                                excluded_servers = ?dispatch_meta[work_id].excluded_servers,
+                                "yEnc decode/CRC/boundary check failed; evaluating provider failover"
+                            );
+                        } else {
+                            corrupt_warn_suppressed += 1;
+                            tracing::debug!(
+                                component = "download",
+                                nzo_id = %job.nzo_id,
+                                server = %first_srv,
+                                file = %failover_fname,
+                                segment = meta.seg_number,
+                                reason = %first_err,
+                                has_remaining_provider,
+                                excluded_servers = ?dispatch_meta[work_id].excluded_servers,
+                                "yEnc decode/CRC/boundary check failed; evaluating provider failover"
+                            );
                         }
-                        if let Some(rf) = req_fail_hit {
-                            control.request_abort();
-                            early_outcome = Some(DownloadPhaseOutcome::PausedByRequiredServer(rf));
-                            break;
-                        }
-                        if let Some(tu) = temp_unavail_hit {
-                            if tu.scope == ProviderWaitScope::JobOnly {
-                                if deferred_job_only_tu.is_none() {
-                                    deferred_job_only_tu = Some(tu);
-                                }
-                                let file_idx = meta.file_index;
-                                let mut finished_deferred_file = false;
-                                if let Some(af) = active_files.get_mut(&file_idx) {
-                                    af.deferred_segments += 1;
-                                    af.remaining_segments = af.remaining_segments.saturating_sub(1);
-                                    finished_deferred_file = af.remaining_segments == 0;
-                                }
-                                if finished_deferred_file {
-                                    if let Some(mut af) = active_files.remove(&file_idx) {
-                                        flush_segment_db_batches(
-                                            &self.store,
-                                            &job.nzo_id,
-                                            af.file.file_index,
-                                            &mut af.pending_db_verified,
-                                            &mut af.pending_delta_bytes,
-                                            &mut af.pending_db_states,
-                                            &mut af.file_meta_dirty,
-                                            af.last_total_size,
-                                            af.last_declared_crc32,
-                                        )?;
-                                        let is_par2 = af.file.is_par2;
-                                        self.save_clean_resume_state_for_file(
-                                            &job.nzo_id,
-                                            file_idx,
-                                            af,
-                                            cfg.direct_write,
-                                            cfg.article_cache_limit_bytes,
-                                        );
-                                        if is_par2 {
-                                            par2_pending_files =
-                                                par2_pending_files.saturating_sub(1);
-                                        }
-                                    }
-                                }
+                        if has_remaining_provider {
+                            if control.is_stop_sending() || work_tx.is_none() {
                                 continue;
                             }
-                            control.request_stop_sending();
-                            early_outcome =
-                                Some(DownloadPhaseOutcome::PausedByTemporaryProviderLimit(tu));
-                            break;
+                            let bid = format!(
+                                "<{}>",
+                                meta.message_id.trim_matches(|c| c == '<' || c == '>')
+                            );
+                            ready_to_send.push_front((
+                                DynamicWorkItem {
+                                    item: FetchWorkItem {
+                                        id: work_id,
+                                        message_id: bid,
+                                        expected_bytes: meta.declared_bytes.min(4 * 1024 * 1024)
+                                            as usize,
+                                    },
+                                    group: meta.group.clone(),
+                                    excluded_servers: dispatch_meta[work_id]
+                                        .excluded_servers
+                                        .clone(),
+                                },
+                                meta.budget_bytes,
+                            ));
+                            continue;
                         }
-                        if let Some(af) = auth_fail_hit {
-                            control.request_stop_sending();
-                            early_outcome = Some(DownloadPhaseOutcome::PausedByProviderAuth(af));
-                            break;
-                        }
-                        match recovered {
-                            Some(frame) => Ok(frame),
-                            None => Err(last_err),
-                        }
+                        Err(first_err)
                     }
                 };
 
@@ -2134,6 +2129,17 @@ impl NzbEngine {
         nzbrush_core::storage::clear_article_buf_pool();
         self.record_provider_warnings_for_job(job, &summary.provider_warnings);
 
+        if corrupt_warn_suppressed > 0 {
+            tracing::warn!(
+                component = "download",
+                nzo_id = %job.nzo_id,
+                logged = corrupt_warn_count,
+                suppressed = corrupt_warn_suppressed,
+                total_corrupt_events = corrupt_warn_count + corrupt_warn_suppressed,
+                "Suppressed additional per-segment corrupt payload warnings during download"
+            );
+        }
+
         if !summary.quota_alerts.is_empty() {
             let msg = format!(
                 "Provider quota exceeded: {}",
@@ -2367,27 +2373,24 @@ impl NzbEngine {
             return Ok(DownloadPhaseOutcome::PausedByRequiredServer(req_fail));
         }
 
-        let final_temp_unavail = summary
-            .temporary_unavailable
-            .or(deferred_job_only_tu)
-            .or_else(|| {
-                deferred_job_only_fallback.map(|(srv, reason, success_epoch_at_failure)| {
-                    let (retry_after_secs, manual_resume_required, wave_id) =
-                        self.pool.next_escalated_pause_for_server_name(&srv);
-                    let scope = self.pool.wait_scope_for_server_name(&srv);
-                    TemporaryProviderUnavailable {
-                        server_name: srv,
-                        reason,
-                        retry_after_secs,
-                        manual_resume_required,
-                        scope,
-                        wave_id,
-                        from_active_backoff: false,
-                        success_epoch_at_failure,
-                        single_retry_only: false,
-                    }
-                })
-            });
+        let final_temp_unavail = summary.temporary_unavailable.or_else(|| {
+            deferred_job_only_fallback.map(|(srv, reason, success_epoch_at_failure)| {
+                let (retry_after_secs, manual_resume_required, wave_id) =
+                    self.pool.next_escalated_pause_for_server_name(&srv);
+                let scope = self.pool.wait_scope_for_server_name(&srv);
+                TemporaryProviderUnavailable {
+                    server_name: srv,
+                    reason,
+                    retry_after_secs,
+                    manual_resume_required,
+                    scope,
+                    wave_id,
+                    from_active_backoff: false,
+                    success_epoch_at_failure,
+                    single_retry_only: false,
+                }
+            })
+        });
         if let Some(temp_unavail) = final_temp_unavail {
             tracing::warn!(
                 component = "download",
@@ -3245,4 +3248,6 @@ struct SegmentDispatchMeta {
     attempts: u32,
     group: Option<String>,
     budget_bytes: usize,
+    excluded_servers: Vec<String>,
+    last_corrupt_err: Option<String>,
 }

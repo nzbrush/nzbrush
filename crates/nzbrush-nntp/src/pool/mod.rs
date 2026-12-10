@@ -65,6 +65,8 @@ pub struct FetchWorkItem {
 pub struct DynamicWorkItem {
     pub item: FetchWorkItem,
     pub group: Option<String>,
+    /// Per-item provider names to skip (e.g., after post-decode validation failure).
+    pub excluded_servers: Vec<String>,
 }
 
 /// Fine-grained stop controls for streaming article fetches.
@@ -130,6 +132,8 @@ pub struct FetchWorkResult {
     /// Pre-decoded yEnc frame when [`FetchStreamOptions::decode_yenc`] is enabled.
     pub decoded: Option<nzbrush_core::error::Result<nzbrush_core::yenc::YencFrame>>,
     pub wire_bytes: u64,
+    /// Provider names already attempted or excluded for this article before emission.
+    pub tried_providers: Vec<String>,
 }
 
 /// Options controlling a [`ProviderPool::fetch_stream`] execution.
@@ -389,6 +393,22 @@ impl ProviderPool {
     ) -> bool {
         self.providers.lock().iter().any(|p| {
             p.is_eligible_for_article_other_than(exclude_name, post_date, excluded_servers)
+        })
+    }
+
+    /// Returns `true` if at least one enabled, retention-matching provider exists whose name
+    /// is not in `excluded_servers` (regardless of active backoff or auth lock so callers can
+    /// still surface temporary provider limits/auth failures through the stream).
+    pub fn has_configured_provider_excluding(
+        &self,
+        post_date: Option<i64>,
+        excluded_servers: &[String],
+    ) -> bool {
+        self.providers.lock().iter().any(|p| {
+            let cfg = p.config_snapshot();
+            cfg.enabled
+                && ProviderRuntime::retention_matches(cfg.retention_days, post_date)
+                && !excluded_servers.iter().any(|ex| ex == &cfg.name)
         })
     }
 

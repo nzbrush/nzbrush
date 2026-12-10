@@ -14,6 +14,8 @@ pub const DEFAULT_BODY_CAPACITY: usize = 780 * 1024;
 pub enum NntpError {
     #[error("Article not found (430)")]
     ArticleNotFound,
+    #[error("Corrupt article payload: {0}")]
+    CorruptPayload(String),
     #[error("Authentication failed: {0}")]
     AuthFailed(String),
     #[error("Connection/IP limit reached: {0}")]
@@ -1067,6 +1069,13 @@ mod tests {
             .classify_error();
         assert!(matches!(s482, NntpError::AuthFailed(_)));
         assert!(!s482.is_transient_reconnectable());
+
+        // CorruptPayload keeps the connection healthy and is non-transient / non-backoff
+        let corrupt = NntpError::CorruptPayload("missing =ybegin".into());
+        assert!(!corrupt.is_transient_reconnectable());
+        assert!(!corrupt.is_connection_limit());
+        assert!(!corrupt.is_temporary_provider_backoff());
+        assert!(!corrupt.breaks_connection());
     }
 
     #[tokio::test]
