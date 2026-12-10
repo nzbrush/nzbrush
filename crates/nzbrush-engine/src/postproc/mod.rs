@@ -6,7 +6,7 @@ mod tests;
 pub(crate) use fs_ops::{is_par2_file_path, sanitize_error_paths_for_config};
 
 use archive_ops::{
-    collect_rar_candidates, find_archive_entrypoints, needs_pre_unpack_rar_recovery,
+    collect_rar_candidates, find_archive_entrypoints_with_passwords, needs_pre_unpack_rar_recovery,
     record_extract_password_meta, run_extract_in_blocking, run_nested_par2_verify_and_repair,
     run_rar_recovery_in_dir, NestedPar2Outcome,
 };
@@ -1481,7 +1481,9 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                     .iter()
                     .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
                     .sum();
-                let du_nested_archives = find_archive_entrypoints(&du_rep.extracted_files).len();
+                let du_nested_archives =
+                    find_archive_entrypoints_with_passwords(&du_rep.extracted_files, &passwords)
+                        .len();
                 tracing::info!(
                     component = "unpack",
                     nzo_id = %job.nzo_id,
@@ -1543,7 +1545,8 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                 }
             }
             let mut work_files = list_non_meta_files(&job.work_dir)?;
-            let mut first_archives = find_archive_entrypoints(&work_files);
+            let mut first_archives =
+                find_archive_entrypoints_with_passwords(&work_files, &passwords);
 
             // Pre-unpack RAR recovery when `.rev` volumes can reconstruct a missing first volume
             // or a `.rar` volume has a corrupted header signature repairable via embedded RR / `.rev`.
@@ -1576,7 +1579,8 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                         actions: sanitized,
                     });
                     work_files = list_non_meta_files(&job.work_dir)?;
-                    first_archives = find_archive_entrypoints(&work_files);
+                    first_archives =
+                        find_archive_entrypoints_with_passwords(&work_files, &passwords);
                 }
                 if job.status != JobStatus::Unpacking {
                     job.status = JobStatus::Unpacking;
@@ -1741,8 +1745,11 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                                 .iter()
                                 .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
                                 .sum();
-                            let nested_archives =
-                                find_archive_entrypoints(&rep.extracted_files).len();
+                            let nested_archives = find_archive_entrypoints_with_passwords(
+                                &rep.extracted_files,
+                                &passwords,
+                            )
+                            .len();
                             tracing::info!(
                                 component = "unpack",
                                 nzo_id = %job.nzo_id,
@@ -2003,7 +2010,7 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                         .filter(|p| p.parent() == Some(ndir.as_path()))
                         .cloned()
                         .collect();
-                    let dir_eps = find_archive_entrypoints(&dir_files);
+                    let dir_eps = find_archive_entrypoints_with_passwords(&dir_files, &passwords);
                     if needs_pre_unpack_rar_recovery(&dir_files, &dir_eps) {
                         rar_recovery_attempted_dirs.insert(ndir.clone());
                         let rar_cands = collect_rar_candidates(&dir_files);
@@ -2034,10 +2041,11 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                     inner_files = collect_files_recursive(&unpack_staging)?;
                 }
 
-                let nested: Vec<PathBuf> = find_archive_entrypoints(&inner_files)
-                    .into_iter()
-                    .filter(|p| attempted_nested.insert(p.clone()))
-                    .collect();
+                let nested: Vec<PathBuf> =
+                    find_archive_entrypoints_with_passwords(&inner_files, &passwords)
+                        .into_iter()
+                        .filter(|p| attempted_nested.insert(p.clone()))
+                        .collect();
                 if nested.is_empty() {
                     break;
                 }
@@ -2171,8 +2179,11 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                                 .iter()
                                 .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
                                 .sum();
-                            let nested_archives =
-                                find_archive_entrypoints(&rep.extracted_files).len();
+                            let nested_archives = find_archive_entrypoints_with_passwords(
+                                &rep.extracted_files,
+                                &passwords,
+                            )
+                            .len();
                             tracing::info!(
                                 component = "unpack",
                                 nzo_id = %job.nzo_id,

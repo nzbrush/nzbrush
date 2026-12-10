@@ -13,8 +13,9 @@ pub use io_helpers::{
 };
 pub use rar::{create_rar4_volumes_real, create_rar5_volumes};
 pub use rar_extract::{
-    create_rar4_volumes, discover_rar_volumes, is_first_rar_volume, parse_rar_volume_name,
-    rar_volume_order, read_rar_stored_entries, sort_rar_volumes_within_sets, DirectUnpacker,
+    create_rar4_volumes, discover_rar_volumes, discover_rar_volumes_with_passwords,
+    is_first_rar_volume, parse_rar_volume_name, rar_volume_order, read_rar_stored_entries,
+    select_rar_entrypoints_with_passwords, sort_rar_volumes_within_sets, DirectUnpacker,
     ParsedRarVolume, RarVolumeScheme,
 };
 #[cfg(any(test, feature = "test-support"))]
@@ -29,7 +30,7 @@ use bzip2::read::BzDecoder;
 use flate2::read::GzDecoder;
 use formats::{extract_tar, extract_zip};
 use io_helpers::{check_cancelled, CancellableReader};
-use rar_extract::{discover_rar_volumes_cancellable, extract_rar_volumes};
+use rar_extract::extract_rar_volumes;
 use sevenz::extract_7z_volumes;
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -121,7 +122,12 @@ pub fn extract_archive_set_with_options(
             cancel,
         ),
         ArchiveFormat::Rar4 | ArchiveFormat::Rar5 => {
-            let volumes = discover_rar_volumes_cancellable(first_volume, all_dir_files, cancel)?;
+            let volumes = discover_rar_volumes_with_passwords(
+                first_volume,
+                all_dir_files,
+                passwords,
+                cancel,
+            )?;
             extract_rar_volumes(&volumes, dest_dir, options, passwords, fmt, cancel)
         }
     }

@@ -3731,3 +3731,435 @@ fn test_resolve_password_candidates_preserves_whitespace_and_nzb_meta_extract() 
         other => panic!("expected Success via trimmed fallback password, got {other:?}"),
     }
 }
+
+/// Helper to build genuine RAR5 `-hp` (encrypted headers via `RAR5_HEAD_CRYPT` + encrypted
+/// file payloads) multi-volume archives for self-contained unit testing.
+fn create_rar5_hp_test_volumes(
+    files: &[(&str, &[u8])],
+    output_dir: &Path,
+    volume_names: &[String],
+    password: &str,
+) -> Vec<PathBuf> {
+    use super::rar::{aes_cbc_encrypt, rar5_derive_keys, rar5_mac_crc32, RAR5_SIGNATURE};
+
+    fn write_vint(mut val: u64, out: &mut Vec<u8>) {
+        loop {
+            let mut b = (val & 0x7F) as u8;
+            val >>= 7;
+            if val != 0 {
+                b |= 0x80;
+                out.push(b);
+            } else {
+                out.push(b);
+                break;
+            }
+        }
+    }
+
+    fn wrap_rar5_block(body: &[u8]) -> Vec<u8> {
+        let mut size_vint = Vec::new();
+        write_vint(body.len() as u64, &mut size_vint);
+        let mut to_crc = Vec::with_capacity(size_vint.len() + body.len());
+        to_crc.extend_from_slice(&size_vint);
+        to_crc.extend_from_slice(body);
+        let crc = crc32fast::hash(&to_crc);
+        let mut out = Vec::with_capacity(4 + to_crc.len());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&to_crc);
+        out
+    }
+
+    fn encrypt_rar5_block(hdr_key: &[u8; 32], iv: &[u8; 16], body: &[u8]) -> Vec<u8> {
+        let plain = wrap_rar5_block(body);
+        let ct = aes_cbc_encrypt(hdr_key, iv, &plain);
+        let mut out = Vec::with_capacity(16 + ct.len());
+        out.extend_from_slice(iv);
+        out.extend_from_slice(&ct);
+        out
+    }
+
+    std::fs::create_dir_all(output_dir).unwrap();
+    let num_vols = volume_names.len().max(1);
+    let is_multi = num_vols > 1;
+    let lg2_count = 10u8;
+    let hdr_salt = [
+        0x41u8, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57,
+        0x58,
+    ];
+    let (hdr_aes_key, _, hdr_chk, hdr_csum) = rar5_derive_keys(password, &hdr_salt, lg2_count);
+
+    struct EncodedFile {
+        filename: String,
+        unpacked_size: u64,
+        stored_crc: u32,
+        salt: [u8; 16],
+        iv: [u8; 16],
+        pw_check: ([u8; 8], [u8; 4]),
+        payload: Vec<u8>,
+    }
+
+    let mut prepared = Vec::new();
+    for (idx, &(fname, raw)) in files.iter().enumerate() {
+        let file_crc32 = crc32fast::hash(raw);
+        let mut salt = [0u8; 16];
+        let mut iv = [0u8; 16];
+        for i in 0..16 {
+            salt[i] = ((idx * 37 + i * 19 + 11) & 0xFF) as u8;
+            iv[i] = ((idx * 53 + i * 23 + 7) & 0xFF) as u8;
+        }
+        let (fkey, fhash_key, fchk, fcsum) = rar5_derive_keys(password, &salt, lg2_count);
+        let payload = aes_cbc_encrypt(&fkey, &iv, raw);
+        let stored_crc = rar5_mac_crc32(&fhash_key, file_crc32);
+        prepared.push(EncodedFile {
+            filename: fname.to_string(),
+            unpacked_size: raw.len() as u64,
+            stored_crc,
+            salt,
+            iv,
+            pw_check: (fchk, fcsum),
+            payload,
+        });
+    }
+
+    type VolSlice<'a> = (&'a EncodedFile, usize, usize, bool, bool);
+    let mut per_vol: Vec<Vec<VolSlice<'_>>> = vec![Vec::new(); num_vols];
+    for ef in &prepared {
+        let chunk_sz = ef.payload.len().div_ceil(num_vols).max(1);
+        for (v, vol) in per_vol.iter_mut().enumerate().take(num_vols) {
+            let start = v * chunk_sz;
+            if start >= ef.payload.len() && !ef.payload.is_empty() {
+                continue;
+            }
+            let end = ((v + 1) * chunk_sz).min(ef.payload.len());
+            vol.push((ef, start, end, v > 0, end < ef.payload.len()));
+        }
+    }
+
+    let mut out_paths = Vec::new();
+    for (vidx, vname) in volume_names.iter().enumerate() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(RAR5_SIGNATURE);
+
+        // Plaintext RAR5_HEAD_CRYPT (type 4) with PSWCHECK
+        let mut crypt_body = Vec::new();
+        write_vint(4, &mut crypt_body); // RAR5_HEAD_CRYPT
+        write_vint(0, &mut crypt_body); // head_flags
+        write_vint(0, &mut crypt_body); // enc_ver = AES-256
+        write_vint(0x0001, &mut crypt_body); // RAR5_FHCRYPT_PSWCHECK
+        crypt_body.push(lg2_count);
+        crypt_body.extend_from_slice(&hdr_salt);
+        crypt_body.extend_from_slice(&hdr_chk);
+        crypt_body.extend_from_slice(&hdr_csum);
+        buf.extend_from_slice(&wrap_rar5_block(&crypt_body));
+
+        // Encrypted RAR5_HEAD_MAIN (type 1)
+        let mut main_body = Vec::new();
+        write_vint(1, &mut main_body); // RAR5_HEAD_MAIN
+        write_vint(0, &mut main_body); // head_flags
+        let mut arch_flags = 0u64;
+        if is_multi {
+            arch_flags |= 0x0001; // RAR5_MHFL_VOLUME
+            if vidx > 0 {
+                arch_flags |= 0x0002; // RAR5_MHFL_VOLNUMBER
+            }
+        }
+        write_vint(arch_flags, &mut main_body);
+        if is_multi && vidx > 0 {
+            write_vint(vidx as u64, &mut main_body);
+        }
+        let main_iv = [0x10u8.wrapping_add(vidx as u8); 16];
+        buf.extend_from_slice(&encrypt_rar5_block(&hdr_aes_key, &main_iv, &main_body));
+
+        // Encrypted RAR5_HEAD_FILE (type 2) + encrypted data slice
+        for (fidx, &(ef, start, end, split_before, split_after)) in per_vol[vidx].iter().enumerate()
+        {
+            let slice = &ef.payload[start..end];
+            let mut rec = Vec::new();
+            write_vint(0x01, &mut rec); // RAR5_FHEXTRA_CRYPT
+            write_vint(0, &mut rec); // AES-256
+            write_vint(0x0001 | 0x0002, &mut rec); // PSWCHECK | CHKSUM
+            rec.push(lg2_count);
+            rec.extend_from_slice(&ef.salt);
+            rec.extend_from_slice(&ef.iv);
+            rec.extend_from_slice(&ef.pw_check.0);
+            rec.extend_from_slice(&ef.pw_check.1);
+            let mut extra_buf = Vec::new();
+            write_vint(rec.len() as u64, &mut extra_buf);
+            extra_buf.extend_from_slice(&rec);
+
+            let mut hflags = 0x0001 | 0x0002; // HFL_EXTRA | HFL_DATA
+            if split_before {
+                hflags |= 0x0008; // HFL_SPLITBEFORE
+            }
+            if split_after {
+                hflags |= 0x0010; // HFL_SPLITAFTER
+            }
+            let mut fbody = Vec::new();
+            write_vint(2, &mut fbody); // RAR5_HEAD_FILE
+            write_vint(hflags, &mut fbody);
+            write_vint(extra_buf.len() as u64, &mut fbody);
+            write_vint(slice.len() as u64, &mut fbody);
+            let file_flags = if split_after { 0 } else { 0x0004 }; // FHFL_CRC32 on final chunk
+            write_vint(file_flags, &mut fbody);
+            write_vint(ef.unpacked_size, &mut fbody);
+            write_vint(0o644, &mut fbody);
+            if !split_after {
+                fbody.extend_from_slice(&ef.stored_crc.to_le_bytes());
+            }
+            write_vint(1u64 << 10, &mut fbody); // method 0 (store), dict 256KiB
+            write_vint(1, &mut fbody); // Unix
+            let nb = ef.filename.as_bytes();
+            write_vint(nb.len() as u64, &mut fbody);
+            fbody.extend_from_slice(nb);
+            fbody.extend_from_slice(&extra_buf);
+
+            let file_iv = [0x40u8.wrapping_add((vidx * 7 + fidx) as u8); 16];
+            buf.extend_from_slice(&encrypt_rar5_block(&hdr_aes_key, &file_iv, &fbody));
+            buf.extend_from_slice(slice);
+        }
+
+        // Encrypted RAR5_HEAD_ENDARC (type 5)
+        let mut ebody = Vec::new();
+        write_vint(5, &mut ebody); // RAR5_HEAD_ENDARC
+        write_vint(0, &mut ebody);
+        write_vint(if vidx + 1 < num_vols { 1 } else { 0 }, &mut ebody);
+        let end_iv = [0x90u8.wrapping_add(vidx as u8); 16];
+        buf.extend_from_slice(&encrypt_rar5_block(&hdr_aes_key, &end_iv, &ebody));
+
+        let p = output_dir.join(vname);
+        std::fs::write(&p, &buf).unwrap();
+        out_paths.push(p);
+    }
+
+    out_paths
+}
+
+#[test]
+fn test_obfuscated_rar5_hp_multivolume_discovery_and_extraction_without_par2() {
+    let dir = tempdir().unwrap();
+    let work = dir.path().join("rar5_obf_hp");
+    // Non-16-byte-aligned payload split across 3 volumes
+    let payload: Vec<u8> = (0..98_317usize)
+        .map(|i| ((i * 29 + 13) & 0xFF) as u8)
+        .collect();
+    let named = create_rar5_hp_test_volumes(
+        &[("secret_movie.bin", &payload)],
+        &work,
+        &[
+            "tmp.part1.rar".into(),
+            "tmp.part2.rar".into(),
+            "tmp.part3.rar".into(),
+        ],
+        "ObfHpPass#5",
+    );
+
+    // Rename all 3 volumes to shuffled extensionless obfuscated names
+    let obf_vol1 = work.join("mmm_vol1");
+    let obf_vol2 = work.join("aaa_vol2");
+    let obf_vol3 = work.join("zzz_vol3");
+    std::fs::rename(&named[0], &obf_vol1).unwrap();
+    std::fs::rename(&named[1], &obf_vol2).unwrap();
+    std::fs::rename(&named[2], &obf_vol3).unwrap();
+    let shuffled = vec![obf_vol3.clone(), obf_vol2.clone(), obf_vol1.clone()];
+
+    let good_pws = vec![
+        PasswordCandidate {
+            source: "manual".into(),
+            value: "wrong_first".into(),
+        },
+        PasswordCandidate {
+            source: "nzb_meta".into(),
+            value: "ObfHpPass#5".into(),
+        },
+    ];
+
+    // (a) Entrypoint selection with passwords returns ONLY the true first volume (`mmm_vol1`)
+    let eps = select_rar_entrypoints_with_passwords(&shuffled, &good_pws, None).unwrap();
+    assert_eq!(eps, vec![obf_vol1.clone()]);
+
+    // (b) Volume discovery returns all 3 volumes in exact volume order
+    let ordered =
+        discover_rar_volumes_with_passwords(&obf_vol1, &shuffled, &good_pws, None).unwrap();
+    assert_eq!(
+        ordered,
+        vec![obf_vol1.clone(), obf_vol2.clone(), obf_vol3.clone()]
+    );
+    // Even starting from a continuation volume discovers and orders all 3 volumes accurately
+    let ordered_from_v2 =
+        discover_rar_volumes_with_passwords(&obf_vol2, &shuffled, &good_pws, None).unwrap();
+    assert_eq!(
+        ordered_from_v2,
+        vec![obf_vol1.clone(), obf_vol2.clone(), obf_vol3.clone()]
+    );
+
+    // (c) End-to-end extraction succeeds with byte-exact payload and tracks all 3 source volumes
+    let out_good = dir.path().join("out_good");
+    match extract_archive_set_with_options(
+        &eps[0],
+        &shuffled,
+        &out_good,
+        ExtractOptions {
+            flat: false,
+            keep_broken: false,
+        },
+        &good_pws,
+        None,
+    )
+    .unwrap()
+    {
+        ExtractOutcome::Success(rep) => {
+            assert!(rep.encrypted);
+            assert_eq!(rep.used_password_source.as_deref(), Some("nzb_meta"));
+            assert_eq!(
+                rep.source_volumes,
+                vec![obf_vol1.clone(), obf_vol2.clone(), obf_vol3.clone()]
+            );
+            assert_eq!(
+                std::fs::read(out_good.join("secret_movie.bin")).unwrap(),
+                payload
+            );
+        }
+        other => panic!("expected Success for obfuscated RAR5 -hp set, got {other:?}"),
+    }
+
+    // (d) With WRONG or EMPTY passwords, entrypoint selection returns 1 representative and
+    //     extraction returns `WrongPassword { encrypted: true }` (never `"Missing first volume"`).
+    let wrong_pws = [PasswordCandidate {
+        source: "manual".into(),
+        value: "totally_wrong".into(),
+    }];
+    for (label, pws) in [("empty", &[][..]), ("wrong", &wrong_pws[..])] {
+        let locked_eps = select_rar_entrypoints_with_passwords(&shuffled, pws, None).unwrap();
+        assert_eq!(
+            locked_eps.len(),
+            1,
+            "locked obfuscated RAR5 -hp ({label}) must emit exactly 1 representative entrypoint"
+        );
+        let out_locked = dir.path().join(format!("out_locked_{label}"));
+        match extract_archive_set_with_options(
+            &locked_eps[0],
+            &shuffled,
+            &out_locked,
+            ExtractOptions {
+                flat: false,
+                keep_broken: false,
+            },
+            pws,
+            None,
+        )
+        .unwrap()
+        {
+            ExtractOutcome::WrongPassword { encrypted: true } => {}
+            other => panic!(
+                "expected WrongPassword {{ encrypted: true }} for locked RAR5 -hp ({label}), got {other:?}"
+            ),
+        }
+    }
+}
+
+#[test]
+fn test_obfuscated_rar4_hp_multivolume_discovery_and_extraction_without_par2() {
+    let dir = tempdir().unwrap();
+    let work = dir.path().join("rar4_obf_hp");
+    let payload: Vec<u8> = (0..112_345usize)
+        .map(|i| ((i * 31 + 7) & 0xFF) as u8)
+        .collect();
+    let named = create_rar4_hp_test_volumes(
+        "stream_obf_r4.bin",
+        &payload,
+        &work,
+        &[
+            "r4tmp.part1.rar".into(),
+            "r4tmp.part2.rar".into(),
+            "r4tmp.part3.rar".into(),
+        ],
+        "Rar4ObfHp#9",
+    );
+
+    // Deliberately make vol 3 alphabetically FIRST and vol 2 alphabetically LAST to prove
+    // ordering uses RAR4 first/middle/last header markers instead of filename order.
+    let obf_vol1 = work.join("mmm_vol1");
+    let obf_vol2 = work.join("zzz_vol2");
+    let obf_vol3 = work.join("aaa_vol3");
+    std::fs::rename(&named[0], &obf_vol1).unwrap();
+    std::fs::rename(&named[1], &obf_vol2).unwrap();
+    std::fs::rename(&named[2], &obf_vol3).unwrap();
+    let shuffled = vec![obf_vol3.clone(), obf_vol2.clone(), obf_vol1.clone()];
+
+    let good_pws = vec![PasswordCandidate {
+        source: "nzb_meta".into(),
+        value: "Rar4ObfHp#9".into(),
+    }];
+
+    // (a) Entrypoint selection returns ONLY vol 1
+    let eps = select_rar_entrypoints_with_passwords(&shuffled, &good_pws, None).unwrap();
+    assert_eq!(eps, vec![obf_vol1.clone()]);
+
+    // (b) Volume discovery returns [vol1, vol2, vol3] in exact order
+    let ordered =
+        discover_rar_volumes_with_passwords(&obf_vol1, &shuffled, &good_pws, None).unwrap();
+    assert_eq!(
+        ordered,
+        vec![obf_vol1.clone(), obf_vol2.clone(), obf_vol3.clone()]
+    );
+
+    // (c) Extraction succeeds byte-for-byte
+    let out_good = dir.path().join("out_r4_good");
+    match extract_archive_set_with_options(
+        &eps[0],
+        &shuffled,
+        &out_good,
+        ExtractOptions {
+            flat: false,
+            keep_broken: false,
+        },
+        &good_pws,
+        None,
+    )
+    .unwrap()
+    {
+        ExtractOutcome::Success(rep) => {
+            assert!(rep.encrypted);
+            assert_eq!(rep.used_password_source.as_deref(), Some("nzb_meta"));
+            assert_eq!(
+                rep.source_volumes,
+                vec![obf_vol1.clone(), obf_vol2.clone(), obf_vol3.clone()]
+            );
+            assert_eq!(
+                std::fs::read(out_good.join("stream_obf_r4.bin")).unwrap(),
+                payload
+            );
+        }
+        other => panic!("expected Success for obfuscated RAR4 -hp set, got {other:?}"),
+    }
+
+    // (d) With WRONG or EMPTY passwords, entrypoint selection returns 1 representative (vol 1 via
+    //     RAR4 plaintext MHD_FIRSTVOLUME) and extraction yields `WrongPassword { encrypted: true }`.
+    let wrong_pws = [PasswordCandidate {
+        source: "manual".into(),
+        value: "bad_pw".into(),
+    }];
+    for (label, pws) in [("empty", &[][..]), ("wrong", &wrong_pws[..])] {
+        let locked_eps = select_rar_entrypoints_with_passwords(&shuffled, pws, None).unwrap();
+        assert_eq!(locked_eps, vec![obf_vol1.clone()]);
+        let out_locked = dir.path().join(format!("out_r4_locked_{label}"));
+        match extract_archive_set_with_options(
+            &locked_eps[0],
+            &shuffled,
+            &out_locked,
+            ExtractOptions {
+                flat: false,
+                keep_broken: false,
+            },
+            pws,
+            None,
+        )
+        .unwrap()
+        {
+            ExtractOutcome::WrongPassword { encrypted: true } => {}
+            other => panic!(
+                "expected WrongPassword {{ encrypted: true }} for locked RAR4 -hp ({label}), got {other:?}"
+            ),
+        }
+    }
+}

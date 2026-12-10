@@ -8,9 +8,9 @@ use super::{
 };
 use crate::scripts::PostProcScriptContext;
 use nzbrush_core::archive::{
-    detect_archive_format, extract_archive_set_with_options, is_first_rar_volume,
-    parse_rar_volume_name, select_7z_entrypoints, ArchiveFormat, ExtractOptions, ExtractOutcome,
-    ExtractReport, PasswordCandidate, RarVolumeScheme,
+    detect_archive_format, extract_archive_set_with_options, parse_rar_volume_name,
+    select_7z_entrypoints, select_rar_entrypoints_with_passwords, ArchiveFormat, ExtractOptions,
+    ExtractOutcome, ExtractReport, PasswordCandidate, RarVolumeScheme,
 };
 use nzbrush_core::config::{Config, PostProcessLevel};
 use nzbrush_core::error::{NzbError, Result};
@@ -824,30 +824,48 @@ pub(super) fn needs_pre_unpack_rar_recovery(files: &[PathBuf], entrypoints: &[Pa
 
 /// Find archive entrypoints (skipping non-first RAR and split 7z volumes so each
 /// multi-volume set is unpacked once with consistent rules for outer and recursive unpack).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn find_archive_entrypoints(files: &[PathBuf]) -> Vec<PathBuf> {
-    let mut sevenz_all = Vec::new();
-    for f in files {
-        if matches!(detect_archive_format(f), Some(ArchiveFormat::SevenZ)) {
-            sevenz_all.push(f.clone());
-        }
-    }
-    let sevenz_selected: HashSet<PathBuf> =
-        select_7z_entrypoints(&sevenz_all).into_iter().collect();
+    find_archive_entrypoints_with_passwords(files, &[])
+}
 
-    let mut out = Vec::new();
-    let mut seen_rar_sets: HashSet<String> = HashSet::new();
-    let mut seen_sevenz: HashSet<PathBuf> = HashSet::new();
+/// Password-aware archive entrypoint discovery: decrypts `-hp` encrypted headers of obfuscated
+/// RAR4/RAR5 volumes using `passwords` so multi-volume sets yield only their true first volume
+/// (or a single representative entrypoint when locked so unpack reports `WrongPassword`).
+pub(super) fn find_archive_entrypoints_with_passwords(
+    files: &[PathBuf],
+    passwords: &[PasswordCandidate],
+) -> Vec<PathBuf> {
+    let mut detected: Vec<(&PathBuf, ArchiveFormat)> = Vec::with_capacity(files.len());
+    let mut rar_all = Vec::new();
+    let mut sevenz_all = Vec::new();
     for f in files {
         let Some(fmt) = detect_archive_format(f) else {
             continue;
         };
         match fmt {
+            ArchiveFormat::Rar4 | ArchiveFormat::Rar5 => rar_all.push(f.clone()),
+            ArchiveFormat::SevenZ => sevenz_all.push(f.clone()),
+            _ => {}
+        }
+        detected.push((f, fmt));
+    }
+    let rar_selected: HashSet<PathBuf> =
+        select_rar_entrypoints_with_passwords(&rar_all, passwords, None)
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+    let sevenz_selected: HashSet<PathBuf> =
+        select_7z_entrypoints(&sevenz_all).into_iter().collect();
+
+    let mut out = Vec::new();
+    let mut seen_rar: HashSet<PathBuf> = HashSet::new();
+    let mut seen_sevenz: HashSet<PathBuf> = HashSet::new();
+    for (f, fmt) in detected {
+        match fmt {
             ArchiveFormat::Rar4 | ArchiveFormat::Rar5 => {
-                if is_first_rar_volume(f) {
-                    let key = f.to_string_lossy().into_owned();
-                    if seen_rar_sets.insert(key) {
-                        out.push(f.clone());
-                    }
+                if rar_selected.contains(f) && seen_rar.insert(f.clone()) {
+                    out.push(f.clone());
                 }
             }
             ArchiveFormat::SevenZ => {

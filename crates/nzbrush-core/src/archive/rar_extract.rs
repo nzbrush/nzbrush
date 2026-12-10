@@ -132,6 +132,327 @@ pub fn create_rar4_volumes(
     create_rar4_volumes_real(files, output_dir, volume_names, false, password)
 }
 
+fn is_header_unlocked(info: &RarVolumeHeaderInfo) -> bool {
+    !info.header_encrypted || info.header_decrypted_ok || !info.chunks.is_empty()
+}
+
+fn parse_rar_volume_with_candidates(
+    path: &Path,
+    passwords: &[PasswordCandidate],
+    preferred_pw: Option<&str>,
+    cancel: Option<&AtomicBool>,
+    key_cache: &mut RarKeyCache,
+) -> Result<(RarVolumeHeaderInfo, Option<String>)> {
+    check_cancelled(cancel)?;
+    let info =
+        parse_rar_volume_headers_from_file_cached(path, None, cancel, Some(&mut *key_cache))?;
+    if !info.header_encrypted {
+        return Ok((info, None));
+    }
+
+    let mut tried: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    if let Some(pw) = preferred_pw {
+        tried.insert(pw);
+        check_cancelled(cancel)?;
+        match parse_rar_volume_headers_from_file_cached(
+            path,
+            Some(pw),
+            cancel,
+            Some(&mut *key_cache),
+        ) {
+            Ok(dec) if is_header_unlocked(&dec) => {
+                return Ok((dec, Some(pw.to_string())));
+            }
+            Err(NzbError::Cancelled) => return Err(NzbError::Cancelled),
+            _ => {}
+        }
+    }
+
+    for cand in passwords {
+        if !tried.insert(cand.value.as_str()) {
+            continue;
+        }
+        check_cancelled(cancel)?;
+        match parse_rar_volume_headers_from_file_cached(
+            path,
+            Some(&cand.value),
+            cancel,
+            Some(&mut *key_cache),
+        ) {
+            Ok(dec) if is_header_unlocked(&dec) => {
+                return Ok((dec, Some(cand.value.clone())));
+            }
+            Err(NzbError::Cancelled) => return Err(NzbError::Cancelled),
+            _ => {}
+        }
+    }
+
+    Ok((info, None))
+}
+
+struct ObfuscatedRarVolume {
+    path: PathBuf,
+    fname_lower: String,
+    info: RarVolumeHeaderInfo,
+    unlocked_pw: Option<String>,
+}
+
+fn is_obfuscated_multivolume(info: &RarVolumeHeaderInfo) -> bool {
+    info.is_multivolume || info.chunks.iter().any(|c| c.split_before || c.split_after)
+}
+
+fn is_obfuscated_first_volume(info: &RarVolumeHeaderInfo) -> bool {
+    if !is_header_unlocked(info) {
+        return false;
+    }
+    if let Some(vn) = info.volume_number {
+        return vn == 0;
+    }
+    info.is_first_volume
+        || (!info.is_multivolume && !info.chunks.is_empty())
+        || info.chunks.first().is_some_and(|c| !c.split_before)
+}
+
+fn is_obfuscated_last_volume(info: &RarVolumeHeaderInfo) -> bool {
+    is_header_unlocked(info) && info.chunks.last().is_some_and(|c| !c.split_after)
+}
+
+fn volumes_share_chunk_filename(a: &RarVolumeHeaderInfo, b: &RarVolumeHeaderInfo) -> bool {
+    a.chunks
+        .iter()
+        .any(|ca| b.chunks.iter().any(|cb| ca.filename == cb.filename))
+}
+
+fn is_split_continuation_pair(prev: &RarVolumeHeaderInfo, next: &RarVolumeHeaderInfo) -> bool {
+    let (Some(last), Some(first)) = (prev.chunks.last(), next.chunks.first()) else {
+        return false;
+    };
+    if !last.split_after || !first.split_before {
+        return false;
+    }
+    if last.filename == first.filename {
+        return true;
+    }
+    is_compatible_renamed_split_continuation(
+        last.is_rar5,
+        last.method,
+        last.encrypted,
+        last.is_solid,
+        last.unpacked_size,
+        last.unp_unknown,
+        last.rar4_salt,
+        last.rar5_crypt.as_ref(),
+        first,
+    )
+}
+
+struct DisjointSet {
+    parent: Vec<usize>,
+}
+
+impl DisjointSet {
+    fn new(n: usize) -> Self {
+        Self {
+            parent: (0..n).collect(),
+        }
+    }
+
+    fn find(&mut self, mut x: usize) -> usize {
+        while self.parent[x] != x {
+            self.parent[x] = self.parent[self.parent[x]];
+            x = self.parent[x];
+        }
+        x
+    }
+
+    fn union(&mut self, a: usize, b: usize) {
+        let ra = self.find(a);
+        let rb = self.find(b);
+        if ra != rb {
+            self.parent[rb] = ra;
+        }
+    }
+}
+
+/// Partition unlocked multi-volume obfuscated RAR entries (already sharing `(parent_dir,
+/// is_rar5, header_encrypted, unlocked_pw)`) into connected archive sets.
+fn group_obfuscated_multivolume_indices(entries: &[&ObfuscatedRarVolume]) -> Vec<Vec<usize>> {
+    let n = entries.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut dsu = DisjointSet::new(n);
+
+    // Pass 1: connect volumes that share a chunk filename or form a split continuation pair.
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let a = entries[i];
+            let b = entries[j];
+            if a.info.volume_number.is_some() && a.info.volume_number == b.info.volume_number {
+                continue;
+            }
+            if !a.info.is_rar5 && a.info.is_first_volume && b.info.is_first_volume {
+                continue;
+            }
+            if volumes_share_chunk_filename(&a.info, &b.info)
+                || is_split_continuation_pair(&a.info, &b.info)
+                || is_split_continuation_pair(&b.info, &a.info)
+            {
+                dsu.union(i, j);
+            }
+        }
+    }
+
+    // Pass 2: for RAR5 multi-volume archives whose files happen not to span volume boundaries,
+    // connect all volumes in the bucket when every volume carries a distinct `volume_number`.
+    if entries[0].info.is_rar5
+        && entries
+            .iter()
+            .all(|e| e.info.is_multivolume && e.info.volume_number.is_some())
+    {
+        let mut seen_vns = std::collections::HashSet::with_capacity(n);
+        if entries
+            .iter()
+            .all(|e| e.info.volume_number.is_some_and(|vn| seen_vns.insert(vn)))
+        {
+            for i in 1..n {
+                dsu.union(0, i);
+            }
+        }
+    }
+
+    let mut root_to_group: std::collections::HashMap<usize, usize> =
+        std::collections::HashMap::new();
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for i in 0..n {
+        let r = dsu.find(i);
+        if let Some(&gidx) = root_to_group.get(&r) {
+            groups[gidx].push(i);
+        } else {
+            let gidx = groups.len();
+            root_to_group.insert(r, gidx);
+            groups.push(vec![i]);
+        }
+    }
+    groups
+}
+
+fn cmp_obfuscated_tiebreak(
+    a: &ObfuscatedRarVolume,
+    b: &ObfuscatedRarVolume,
+    preferred_first: Option<&Path>,
+) -> std::cmp::Ordering {
+    let pref_a = preferred_first.is_some_and(|fp| a.path.as_path() != fp);
+    let pref_b = preferred_first.is_some_and(|fp| b.path.as_path() != fp);
+    a.fname_lower
+        .cmp(&b.fname_lower)
+        .then_with(|| pref_a.cmp(&pref_b))
+        .then_with(|| a.path.cmp(&b.path))
+}
+
+fn pick_next_rar4_volume(
+    prev: Option<&ObfuscatedRarVolume>,
+    pool: &[&ObfuscatedRarVolume],
+) -> usize {
+    if let Some(prev) = prev {
+        pool.iter()
+            .position(|cand| {
+                matches!(
+                    (prev.info.chunks.last(), cand.info.chunks.first()),
+                    (Some(last), Some(first))
+                        if last.split_after
+                            && first.split_before
+                            && last.filename == first.filename
+                )
+            })
+            .or_else(|| {
+                pool.iter()
+                    .position(|cand| is_split_continuation_pair(&prev.info, &cand.info))
+            })
+            .unwrap_or(0)
+    } else if pool.len() > 1 {
+        pool.iter()
+            .enumerate()
+            .position(|(idx, cand)| {
+                !pool.iter().enumerate().any(|(j, other)| {
+                    j != idx && is_split_continuation_pair(&other.info, &cand.info)
+                })
+            })
+            .unwrap_or(0)
+    } else {
+        0
+    }
+}
+
+/// Deterministically order volumes belonging to one obfuscated multi-volume RAR set.
+/// RAR5 volumes sort by exact `volume_number`; RAR4 volumes (`volume_number == None`) place the
+/// first volume first, the terminal volume (`!last.split_after`) last, and chain intermediate
+/// volumes by split-chunk continuity (`last.filename == next.first.filename`).
+fn order_obfuscated_rar_group<'a>(
+    group: &mut Vec<&'a ObfuscatedRarVolume>,
+    preferred_first: Option<&Path>,
+) {
+    group.sort_by(|a, b| cmp_obfuscated_tiebreak(a, b, preferred_first));
+    if group.len() <= 1 {
+        return;
+    }
+
+    if group.iter().any(|v| v.info.volume_number.is_some()) {
+        group.sort_by(|a, b| {
+            let ord_a = a.info.volume_number.map(|v| v as usize).unwrap_or_else(|| {
+                if is_obfuscated_first_volume(&a.info) {
+                    0
+                } else {
+                    usize::MAX / 2
+                }
+            });
+            let ord_b = b.info.volume_number.map(|v| v as usize).unwrap_or_else(|| {
+                if is_obfuscated_first_volume(&b.info) {
+                    0
+                } else {
+                    usize::MAX / 2
+                }
+            });
+            ord_a
+                .cmp(&ord_b)
+                .then_with(|| cmp_obfuscated_tiebreak(a, b, preferred_first))
+        });
+        return;
+    }
+
+    let any_marked_first = group.iter().any(|v| v.info.is_first_volume);
+    let mut first_vols: Vec<&'a ObfuscatedRarVolume> = Vec::new();
+    let mut middle_vols: Vec<&'a ObfuscatedRarVolume> = Vec::new();
+    let mut last_vols: Vec<&'a ObfuscatedRarVolume> = Vec::new();
+    for &v in group.iter() {
+        let is_first = if any_marked_first {
+            v.info.is_first_volume
+        } else {
+            v.info.chunks.first().is_some_and(|c| !c.split_before)
+        };
+        if is_first {
+            first_vols.push(v);
+        } else if is_obfuscated_last_volume(&v.info) {
+            last_vols.push(v);
+        } else {
+            middle_vols.push(v);
+        }
+    }
+
+    let mut ordered: Vec<&'a ObfuscatedRarVolume> = Vec::with_capacity(group.len());
+    ordered.extend(first_vols);
+
+    while !middle_vols.is_empty() {
+        let idx = pick_next_rar4_volume(ordered.last().copied(), &middle_vols);
+        ordered.push(middle_vols.remove(idx));
+    }
+    while !last_vols.is_empty() {
+        let idx = pick_next_rar4_volume(ordered.last().copied(), &last_vols);
+        ordered.push(last_vols.remove(idx));
+    }
+    *group = ordered;
+}
+
 /// Discover and order RAR4/RAR5 volumes belonging to the same set, including obfuscated names.
 pub fn discover_rar_volumes(first_volume: &Path, all_files: &[PathBuf]) -> Result<Vec<PathBuf>> {
     discover_rar_volumes_cancellable(first_volume, all_files, None)
@@ -142,8 +463,18 @@ pub(super) fn discover_rar_volumes_cancellable(
     all_files: &[PathBuf],
     cancel: Option<&AtomicBool>,
 ) -> Result<Vec<PathBuf>> {
+    discover_rar_volumes_with_passwords(first_volume, all_files, &[], cancel)
+}
+
+/// Discover and order RAR4/RAR5 volumes belonging to the same set, including obfuscated names
+/// and `-hp` (encrypted-header) archives using `passwords` and a shared `RarKeyCache`.
+pub fn discover_rar_volumes_with_passwords(
+    first_volume: &Path,
+    all_files: &[PathBuf],
+    passwords: &[PasswordCandidate],
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<PathBuf>> {
     check_cancelled(cancel)?;
-    let mut candidates: Vec<(usize, String, PathBuf)> = Vec::new();
     let first_name = first_volume
         .file_name()
         .map(|s| s.to_string_lossy().to_ascii_lowercase())
@@ -154,71 +485,164 @@ pub(super) fn discover_rar_volumes_cancellable(
     // same-named set in a sibling directory (`CD1/x.r00`, `CD2/x.r00`) must not be mixed in.
     let first_dir = first_volume.parent();
 
-    for p in all_files {
-        check_cancelled(cancel)?;
-        if p.parent() != first_dir || !p.exists() {
-            continue;
-        }
-        let fname = p
-            .file_name()
-            .map(|s| s.to_string_lossy().to_ascii_lowercase())
-            .unwrap_or_default();
-        let is_rar_magic = detect_archive_format(p)
-            .map(|f| matches!(f, ArchiveFormat::Rar4 | ArchiveFormat::Rar5))
-            .unwrap_or(false);
-        if !is_rar_magic {
-            continue;
-        }
-        if let Some(first) = first_parsed {
+    if let Some(first) = first_parsed {
+        let mut candidates: Vec<(usize, String, PathBuf)> = Vec::new();
+        for p in all_files {
+            check_cancelled(cancel)?;
+            if p.parent() != first_dir || !p.exists() {
+                continue;
+            }
+            let fname = p
+                .file_name()
+                .map(|s| s.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            let is_rar_magic = detect_archive_format(p)
+                .map(|f| matches!(f, ArchiveFormat::Rar4 | ArchiveFormat::Rar5))
+                .unwrap_or(false);
+            if !is_rar_magic {
+                continue;
+            }
             if let Some(cand) = parse_rar_volume_name(&fname) {
                 if cand.scheme == first.scheme && cand.stem.eq_ignore_ascii_case(first.stem) {
                     candidates.push((cand.order, fname, p.clone()));
                     continue;
                 }
             }
+            if p == first_volume {
+                candidates.push((first.order, fname, p.clone()));
+            }
         }
-        if p == first_volume {
-            let ord = first_parsed.map(|v| v.order).unwrap_or(0);
-            candidates.push((ord, fname, p.clone()));
-        } else if first_parsed.is_none() {
-            let r1 = parse_rar_volume_headers_from_file_cancellable(first_volume, None, cancel);
-            if matches!(r1, Err(NzbError::Cancelled)) {
-                return Err(NzbError::Cancelled);
-            }
-            let r2 = parse_rar_volume_headers_from_file_cancellable(p, None, cancel);
-            if matches!(r2, Err(NzbError::Cancelled)) {
-                return Err(NzbError::Cancelled);
-            }
-            if let (Ok(i1), Ok(i2)) = (r1, r2) {
-                let n1 = i1.chunks.first().map(|c| c.filename.as_str());
-                let n2 = i2.chunks.first().map(|c| c.filename.as_str());
-                if n1.is_some() && n1 == n2 {
-                    let ord = i2
-                        .volume_number
-                        .map(|v| v as usize)
-                        .unwrap_or(if i2.is_first_volume { 0 } else { 1 });
-                    candidates.push((ord, fname, p.clone()));
-                }
-            }
+
+        if candidates.is_empty() {
+            return Ok(vec![first_volume.to_path_buf()]);
+        }
+
+        // The same volume can appear twice under one lowercased name: case variants on a
+        // case-sensitive filesystem (`x.r00` and `x.R00`) or a repeated input entry. Feeding
+        // both would duplicate a volume, so keep one per (order, lowercased name), preferring
+        // the caller's first volume and then the byte-wise smallest path for determinism.
+        candidates.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| (a.2 != first_volume).cmp(&(b.2 != first_volume)))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        candidates.dedup_by(|later, kept| later.0 == kept.0 && later.1 == kept.1);
+        // If this is a lone `<random>.rar` with no same-stem `.rNN` siblings, fall through to
+        // header-based obfuscated discovery so multi-volume sets disguised as `<rand1>.rar`,
+        // `<rand2>.rar`, `<rand3>.rar` are still grouped and ordered by their RAR headers.
+        if !(candidates.len() == 1 && first.scheme == RarVolumeScheme::Legacy && first.order == 0) {
+            return Ok(candidates.into_iter().map(|(_, _, p)| p).collect());
         }
     }
 
-    if candidates.is_empty() {
+    if !first_volume.exists() {
         return Ok(vec![first_volume.to_path_buf()]);
     }
 
-    // The same volume can appear twice under one lowercased name: case variants on a
-    // case-sensitive filesystem (`x.r00` and `x.R00`) or a repeated input entry. Feeding
-    // both would duplicate a volume, so keep one per (order, lowercased name), preferring
-    // the caller's first volume and then the byte-wise smallest path for determinism.
-    candidates.sort_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then_with(|| a.1.cmp(&b.1))
-            .then_with(|| (a.2 != first_volume).cmp(&(b.2 != first_volume)))
-            .then_with(|| a.2.cmp(&b.2))
+    let mut key_cache = RarKeyCache::default();
+    let (first_info, unlocked_pw) = match parse_rar_volume_with_candidates(
+        first_volume,
+        passwords,
+        None,
+        cancel,
+        &mut key_cache,
+    ) {
+        Ok(res) => res,
+        Err(NzbError::Cancelled) => return Err(NzbError::Cancelled),
+        Err(_) => return Ok(vec![first_volume.to_path_buf()]),
+    };
+
+    // If headers remain locked or this is a standalone single-volume archive, return it alone.
+    if !is_header_unlocked(&first_info) || !is_obfuscated_multivolume(&first_info) {
+        return Ok(vec![first_volume.to_path_buf()]);
+    }
+
+    let expected_fmt = if first_info.is_rar5 {
+        ArchiveFormat::Rar5
+    } else {
+        ArchiveFormat::Rar4
+    };
+    let mut entries: Vec<ObfuscatedRarVolume> = Vec::new();
+    let mut seen_paths: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    seen_paths.insert(first_volume.to_path_buf());
+    entries.push(ObfuscatedRarVolume {
+        path: first_volume.to_path_buf(),
+        fname_lower: first_name,
+        info: first_info,
+        unlocked_pw: unlocked_pw.clone(),
     });
-    candidates.dedup_by(|later, kept| later.0 == kept.0 && later.1 == kept.1);
-    Ok(candidates.into_iter().map(|(_, _, p)| p).collect())
+
+    let legacy_cont_stems: std::collections::HashSet<String> = all_files
+        .iter()
+        .filter(|p| p.parent() == first_dir && p.exists())
+        .filter_map(|p| {
+            let fname = p.file_name()?.to_string_lossy().to_ascii_lowercase();
+            let parsed = parse_rar_volume_name(&fname)?;
+            (parsed.scheme == RarVolumeScheme::Legacy && parsed.order >= 1)
+                .then(|| parsed.stem.to_ascii_lowercase())
+        })
+        .collect();
+
+    for p in all_files {
+        check_cancelled(cancel)?;
+        if p.parent() != first_dir || !p.exists() || !seen_paths.insert(p.clone()) {
+            continue;
+        }
+        if super::rar_recovery::is_rar_rev_file(p) {
+            continue;
+        }
+        if detect_archive_format(p) != Some(expected_fmt) {
+            continue;
+        }
+        let fname = p
+            .file_name()
+            .map(|s| s.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        if let Some(parsed) = parse_rar_volume_name(&fname) {
+            let is_lone_legacy_rar = parsed.scheme == RarVolumeScheme::Legacy
+                && parsed.order == 0
+                && !legacy_cont_stems.contains(&parsed.stem.to_ascii_lowercase());
+            if !is_lone_legacy_rar {
+                continue;
+            }
+        }
+        match parse_rar_volume_with_candidates(
+            p,
+            passwords,
+            unlocked_pw.as_deref(),
+            cancel,
+            &mut key_cache,
+        ) {
+            Ok((info2, pw2)) => {
+                if is_header_unlocked(&info2)
+                    && info2.is_rar5 == entries[0].info.is_rar5
+                    && info2.header_encrypted == entries[0].info.header_encrypted
+                    && pw2 == unlocked_pw
+                    && is_obfuscated_multivolume(&info2)
+                {
+                    entries.push(ObfuscatedRarVolume {
+                        path: p.clone(),
+                        fname_lower: fname,
+                        info: info2,
+                        unlocked_pw: pw2,
+                    });
+                }
+            }
+            Err(NzbError::Cancelled) => return Err(NzbError::Cancelled),
+            Err(_) => {}
+        }
+    }
+
+    let refs: Vec<&ObfuscatedRarVolume> = entries.iter().collect();
+    let groups = group_obfuscated_multivolume_indices(&refs);
+    let mut matched: Vec<&ObfuscatedRarVolume> = groups
+        .into_iter()
+        .find(|g| g.contains(&0))
+        .map(|g| g.into_iter().map(|idx| refs[idx]).collect())
+        .unwrap_or_else(|| vec![refs[0]]);
+    order_obfuscated_rar_group(&mut matched, Some(first_volume));
+    Ok(matched.into_iter().map(|v| v.path.clone()).collect())
 }
 
 /// RAR multi-volume naming scheme recognised from a file name.
@@ -317,13 +741,18 @@ pub fn is_first_rar_volume(path: &Path) -> bool {
             // first-volume marker so a regular `.r00` continuation is never an entrypoint.
             RarVolumeScheme::Legacy if parsed.order == 1 => {
                 parse_rar_volume_headers_from_file(path, None).is_ok_and(|info| {
-                    info.is_first_volume || (!info.is_multivolume && !info.chunks.is_empty())
+                    !(info.is_rar5 && info.header_encrypted && !info.header_decrypted_ok)
+                        && (info.is_first_volume
+                            || (!info.is_multivolume && !info.chunks.is_empty()))
                 })
             }
             RarVolumeScheme::Legacy => false,
         };
     }
     if let Ok(info) = parse_rar_volume_headers_from_file(path, None) {
+        if info.is_rar5 && info.header_encrypted && !info.header_decrypted_ok {
+            return false;
+        }
         return info.is_first_volume
             || (!info.is_multivolume && !info.chunks.is_empty())
             || info
@@ -333,6 +762,229 @@ pub fn is_first_rar_volume(path: &Path) -> bool {
                 .unwrap_or(false);
     }
     false
+}
+
+/// Select one entrypoint per RAR4/RAR5 archive set, decrypting `-hp` encrypted headers of
+/// obfuscated volumes using `passwords` and a shared `RarKeyCache` so multi-volume sets yield
+/// only their true first volume (or one deterministic representative when headers remain locked).
+pub fn select_rar_entrypoints_with_passwords(
+    rar_files: &[PathBuf],
+    passwords: &[PasswordCandidate],
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<PathBuf>> {
+    check_cancelled(cancel)?;
+    let mut key_cache = RarKeyCache::default();
+
+    let mut legacy_zero_stems: std::collections::HashSet<(PathBuf, String)> =
+        std::collections::HashSet::new();
+    let mut legacy_cont_stems: std::collections::HashSet<(PathBuf, String)> =
+        std::collections::HashSet::new();
+    let mut named_entries: Vec<(&PathBuf, PathBuf, bool, RarVolumeScheme, String, usize)> =
+        Vec::new();
+    let mut obf_group_order: Vec<(PathBuf, bool)> = Vec::new();
+    let mut obf_groups: std::collections::HashMap<(PathBuf, bool), Vec<(&PathBuf, String)>> =
+        std::collections::HashMap::new();
+    let mut seen_obf_paths: std::collections::HashSet<&PathBuf> = std::collections::HashSet::new();
+
+    for p in rar_files {
+        check_cancelled(cancel)?;
+        if super::rar_recovery::is_rar_rev_file(p) {
+            continue;
+        }
+        let Some(fmt) = detect_archive_format(p) else {
+            continue;
+        };
+        let is_rar5 = match fmt {
+            ArchiveFormat::Rar5 => true,
+            ArchiveFormat::Rar4 => false,
+            _ => continue,
+        };
+        let fname = p
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let parent = p.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
+        if let Some(parsed) = parse_rar_volume_name(&fname) {
+            let stem_lower = parsed.stem.to_ascii_lowercase();
+            if parsed.scheme == RarVolumeScheme::Legacy {
+                if parsed.order == 0 {
+                    legacy_zero_stems.insert((parent.clone(), stem_lower.clone()));
+                } else {
+                    legacy_cont_stems.insert((parent.clone(), stem_lower.clone()));
+                }
+            }
+            named_entries.push((p, parent, is_rar5, parsed.scheme, stem_lower, parsed.order));
+        } else if seen_obf_paths.insert(p) {
+            let key = (parent, is_rar5);
+            if !obf_groups.contains_key(&key) {
+                obf_group_order.push(key.clone());
+            }
+            obf_groups
+                .entry(key)
+                .or_default()
+                .push((p, fname.to_ascii_lowercase()));
+        }
+    }
+
+    let mut selected: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+
+    for (p, parent, is_rar5, scheme, stem_lower, order) in named_entries {
+        check_cancelled(cancel)?;
+        let is_first = match scheme {
+            RarVolumeScheme::NewPart => order == 1,
+            RarVolumeScheme::Legacy if order == 0 => {
+                // Obfuscated multi-volume sets are frequently posted as `<rand1>.rar`,
+                // `<rand2>.rar`, `<rand3>.rar` (distinct stems, no `.rNN` siblings). When
+                // multiple RAR files exist and headers confirm multi-volume, route them through
+                // obfuscated header-based grouping so only the true first volume is an entrypoint.
+                let is_lone_legacy = rar_files.len() > 1
+                    && !legacy_cont_stems.contains(&(parent.clone(), stem_lower));
+                if is_lone_legacy {
+                    match parse_rar_volume_with_candidates(
+                        p,
+                        passwords,
+                        None,
+                        cancel,
+                        &mut key_cache,
+                    ) {
+                        Ok((info, _))
+                            if is_header_unlocked(&info) && is_obfuscated_multivolume(&info) =>
+                        {
+                            if seen_obf_paths.insert(p) {
+                                let key = (parent, is_rar5);
+                                if !obf_groups.contains_key(&key) {
+                                    obf_group_order.push(key.clone());
+                                }
+                                let fname_lower = p
+                                    .file_name()
+                                    .map(|s| s.to_string_lossy().to_ascii_lowercase())
+                                    .unwrap_or_default();
+                                obf_groups.entry(key).or_default().push((p, fname_lower));
+                            }
+                            false
+                        }
+                        Err(NzbError::Cancelled) => return Err(NzbError::Cancelled),
+                        _ => true,
+                    }
+                } else {
+                    true
+                }
+            }
+            RarVolumeScheme::Legacy if order == 1 => {
+                match parse_rar_volume_with_candidates(p, passwords, None, cancel, &mut key_cache) {
+                    Ok((info, _)) => {
+                        if is_header_unlocked(&info) {
+                            info.is_first_volume
+                                || (!info.is_multivolume && !info.chunks.is_empty())
+                        } else if !info.is_rar5 {
+                            info.is_first_volume
+                        } else {
+                            !legacy_zero_stems.contains(&(parent, stem_lower))
+                        }
+                    }
+                    Err(NzbError::Cancelled) => return Err(NzbError::Cancelled),
+                    Err(_) => false,
+                }
+            }
+            RarVolumeScheme::Legacy => false,
+        };
+        if is_first {
+            selected.insert(p.clone());
+        }
+    }
+
+    for key in obf_group_order {
+        let Some(files) = obf_groups.remove(&key) else {
+            continue;
+        };
+        let mut preferred_pw: Option<String> = None;
+        let mut locked: Vec<ObfuscatedRarVolume> = Vec::new();
+        let mut unlocked_standalone: Vec<ObfuscatedRarVolume> = Vec::new();
+        let mut unlocked_multi: Vec<ObfuscatedRarVolume> = Vec::new();
+
+        for (p, fname_lower) in files {
+            check_cancelled(cancel)?;
+            match parse_rar_volume_with_candidates(
+                p,
+                passwords,
+                preferred_pw.as_deref(),
+                cancel,
+                &mut key_cache,
+            ) {
+                Ok((info, unlocked_pw)) => {
+                    if unlocked_pw.is_some() && preferred_pw.is_none() {
+                        preferred_pw = unlocked_pw.clone();
+                    }
+                    let entry = ObfuscatedRarVolume {
+                        path: p.clone(),
+                        fname_lower,
+                        info,
+                        unlocked_pw,
+                    };
+                    if !is_header_unlocked(&entry.info) {
+                        locked.push(entry);
+                    } else if is_obfuscated_multivolume(&entry.info) {
+                        unlocked_multi.push(entry);
+                    } else {
+                        unlocked_standalone.push(entry);
+                    }
+                }
+                Err(NzbError::Cancelled) => return Err(NzbError::Cancelled),
+                Err(_) => {}
+            }
+        }
+
+        for entry in unlocked_standalone {
+            if entry.info.is_first_volume || !entry.info.chunks.is_empty() {
+                selected.insert(entry.path);
+            }
+        }
+
+        let mut bucket_order: Vec<(bool, Option<String>)> = Vec::new();
+        let mut buckets: std::collections::HashMap<(bool, Option<String>), Vec<usize>> =
+            std::collections::HashMap::new();
+        for (idx, entry) in unlocked_multi.iter().enumerate() {
+            let bkey = (entry.info.header_encrypted, entry.unlocked_pw.clone());
+            if !buckets.contains_key(&bkey) {
+                bucket_order.push(bkey.clone());
+            }
+            buckets.entry(bkey).or_default().push(idx);
+        }
+        for bkey in bucket_order {
+            let Some(idxs) = buckets.remove(&bkey) else {
+                continue;
+            };
+            let refs: Vec<&ObfuscatedRarVolume> =
+                idxs.iter().map(|&i| &unlocked_multi[i]).collect();
+            for comp in group_obfuscated_multivolume_indices(&refs) {
+                let mut group: Vec<&ObfuscatedRarVolume> =
+                    comp.into_iter().map(|i| refs[i]).collect();
+                order_obfuscated_rar_group(&mut group, None);
+                if let Some(first) = group.first() {
+                    selected.insert(first.path.clone());
+                }
+            }
+        }
+
+        if !locked.is_empty() {
+            locked.sort_by(|a, b| {
+                b.info
+                    .is_first_volume
+                    .cmp(&a.info.is_first_volume)
+                    .then_with(|| a.fname_lower.cmp(&b.fname_lower))
+                    .then_with(|| a.path.cmp(&b.path))
+            });
+            selected.insert(locked[0].path.clone());
+        }
+    }
+
+    let mut out = Vec::with_capacity(selected.len());
+    for p in rar_files {
+        if selected.remove(p) {
+            out.push(p.clone());
+        }
+    }
+    Ok(out)
 }
 
 /// Reorders recognised RAR volumes so each set appears in volume order.
