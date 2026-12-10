@@ -1134,6 +1134,14 @@ pub(super) fn handle_set_config(
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .collect();
+            for host in &hosts {
+                if let Err(err) = crate::auth::validate_xff_trusted_host_entry(host) {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        json!({ "status": false, "error": err }),
+                    );
+                }
+            }
             engine.update_config(|c| c.xff_trusted_hosts = hosts.clone());
             return (
                 StatusCode::OK,

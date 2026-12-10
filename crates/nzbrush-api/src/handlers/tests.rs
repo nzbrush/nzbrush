@@ -6,6 +6,16 @@ use reqwest::multipart;
 use serde_json::Value;
 use tempfile::TempDir;
 
+static GLOBAL_LOGGING_TEST_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
+    std::sync::OnceLock::new();
+
+async fn lock_global_logging_test() -> tokio::sync::MutexGuard<'static, ()> {
+    GLOBAL_LOGGING_TEST_LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await
+}
+
 pub(crate) fn sample_nzb() -> String {
     r#"<?xml version="1.0" encoding="UTF-8"?>
 <nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
@@ -2276,6 +2286,7 @@ async fn test_logging_config_get_and_set_api() {
 async fn test_set_loglevel_and_get_logs_filtering() {
     use nzbrush_core::config::LoggingConfig;
 
+    let _logging_lock = lock_global_logging_test().await;
     let (_tmp, engine, base, handle) = setup_test_api(false).await;
     let client = reqwest::Client::new();
 
@@ -2564,6 +2575,7 @@ async fn test_set_loglevel_and_get_logs_filtering() {
 
 #[tokio::test]
 async fn test_auth_error_log_sanitizes_mode_and_throttles_per_client_ip() {
+    let _logging_lock = lock_global_logging_test().await;
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = Config::with_base_dir(dir.path());
     cfg.api_key = "test-api-key".into();
@@ -2769,6 +2781,7 @@ fn test_auth_log_throttle_global_and_per_ip_budgets() {
 
 #[tokio::test]
 async fn test_xff_spoofed_local_ip_rejected_and_logged_with_real_client_ip() {
+    let _logging_lock = lock_global_logging_test().await;
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = Config::with_base_dir(dir.path());
     cfg.api_key = "test-api-key".into();
@@ -2837,6 +2850,7 @@ async fn test_xff_spoofed_local_ip_rejected_and_logged_with_real_client_ip() {
 
 #[tokio::test]
 async fn test_xff_non_utf8_and_malformed_rejected_under_local_only() {
+    let _logging_lock = lock_global_logging_test().await;
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = Config::with_base_dir(dir.path());
     cfg.api_key = "test-api-key".into();
@@ -2900,6 +2914,101 @@ async fn test_xff_non_utf8_and_malformed_rejected_under_local_only() {
         }),
         "expected 403 warning attributed to real client IP 198.51.100.7, got: {entries:?}"
     );
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn test_set_config_validates_xff_trusted_hosts_cidr() {
+    let (_tmp, engine, base, handle) = setup_test_api(false).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. Valid comma-separated IPs, IPv4/IPv6 CIDRs, and wildcard succeed and persist.
+    let valid_resp = client
+        .post(&base)
+        .query(&[
+            ("mode", "set_config"),
+            ("section", "misc"),
+            ("keyword", "xff_trusted_hosts"),
+            ("value", "127.0.0.1,10.0.0.0/8,fd00::/8,*"),
+            ("apikey", "test-api-key"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(valid_resp.status(), 200);
+    let valid_body: Value = valid_resp.json().await.unwrap();
+    let expected_hosts = vec![
+        "127.0.0.1".to_string(),
+        "10.0.0.0/8".to_string(),
+        "fd00::/8".to_string(),
+        "*".to_string(),
+    ];
+    assert_eq!(valid_body["status"], true);
+    assert_eq!(
+        valid_body["config"]["misc"]["xff_trusted_hosts"],
+        serde_json::json!(expected_hosts)
+    );
+    assert_eq!(engine.config_snapshot().xff_trusted_hosts, expected_hosts);
+
+    // 2. Invalid CIDRs / hostnames return HTTP 400 and leave previous config untouched.
+    for invalid in [
+        "fd00::/129",
+        "10.0.0.0/33",
+        "invalid-host",
+        "127.0.0.1,invalid-host",
+    ] {
+        let resp = client
+            .post(&base)
+            .query(&[
+                ("mode", "set_config"),
+                ("section", "misc"),
+                ("keyword", "xff_trusted_hosts"),
+                ("value", invalid),
+                ("apikey", "test-api-key"),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            400,
+            "expected HTTP 400 for invalid xff_trusted_hosts value '{invalid}'"
+        );
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["status"], false);
+        assert!(
+            body["error"].as_str().is_some_and(|e| !e.is_empty()),
+            "expected error message for '{invalid}', got: {body:?}"
+        );
+        assert_eq!(
+            engine.config_snapshot().xff_trusted_hosts,
+            expected_hosts,
+            "invalid update '{invalid}' must not mutate previous xff_trusted_hosts"
+        );
+    }
+
+    // 3. Empty string clears xff_trusted_hosts cleanly.
+    let clear_resp = client
+        .post(&base)
+        .query(&[
+            ("mode", "set_config"),
+            ("section", "misc"),
+            ("keyword", "xff_trusted_hosts"),
+            ("value", ""),
+            ("apikey", "test-api-key"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(clear_resp.status(), 200);
+    let clear_body: Value = clear_resp.json().await.unwrap();
+    assert_eq!(clear_body["status"], true);
+    assert_eq!(
+        clear_body["config"]["misc"]["xff_trusted_hosts"],
+        serde_json::json!([])
+    );
+    assert!(engine.config_snapshot().xff_trusted_hosts.is_empty());
 
     handle.abort();
 }

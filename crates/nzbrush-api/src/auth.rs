@@ -588,6 +588,30 @@ fn is_trusted_proxy_hop(ip: IpAddr, trusted: &[String]) -> bool {
     matches_trusted_proxy(ip, trusted, false)
 }
 
+/// Validate a single `xff_trusted_hosts` entry (`"*"`, bare IPv4/IPv6, or IPv4/IPv6 CIDR).
+pub fn validate_xff_trusted_host_entry(raw: &str) -> std::result::Result<(), String> {
+    let s = raw.trim();
+    if s == "*" {
+        return Ok(());
+    }
+    if let Some((net_s, bits_s)) = s.split_once('/') {
+        let (Ok(net), Ok(prefix)) = (net_s.parse::<IpAddr>(), bits_s.parse::<u8>()) else {
+            return Err(format!("Invalid CIDR entry '{s}' in xff_trusted_hosts"));
+        };
+        let valid = match net {
+            IpAddr::V4(_) => prefix <= 32,
+            IpAddr::V6(_) => prefix <= 128,
+        };
+        if valid {
+            return Ok(());
+        }
+        return Err(format!("Invalid CIDR entry '{s}' in xff_trusted_hosts"));
+    }
+    s.parse::<IpAddr>()
+        .map(|_| ())
+        .map_err(|_| format!("Invalid IP or CIDR entry '{s}' in xff_trusted_hosts"))
+}
+
 fn cidr_matches(ip: IpAddr, entry: &str) -> bool {
     let Some((net_s, bits_s)) = entry.split_once('/') else {
         return false;
@@ -991,5 +1015,28 @@ mod tests {
             authorize_api_call(&v6_cfg, "queue", KeyScope::ApiKey, &access),
             Err("Access denied from external address")
         );
+    }
+
+    #[test]
+    fn test_validate_xff_trusted_host_entry() {
+        for valid in ["*", "127.0.0.1", "::1", "10.0.0.0/8", "fd00::/8", "::/0"] {
+            assert!(
+                validate_xff_trusted_host_entry(valid).is_ok(),
+                "expected valid xff_trusted_hosts entry: {valid}"
+            );
+        }
+        for invalid in [
+            "10.0.0.0/33",
+            "fd00::/129",
+            "10.0.0.1/abc",
+            "not-an-ip",
+            "127.0.0.1/",
+            "",
+        ] {
+            assert!(
+                validate_xff_trusted_host_entry(invalid).is_err(),
+                "expected invalid xff_trusted_hosts entry: {invalid}"
+            );
+        }
     }
 }
