@@ -243,6 +243,7 @@ impl ProviderPool {
                 cancelled_out: Vec::new(),
                 required_failure: None,
                 temporary_unavailable: None,
+                group_limit_hit: None,
                 auth_failure: None,
                 provider_warnings: Vec::new(),
                 quota_alerts: Vec::new(),
@@ -332,7 +333,11 @@ impl ProviderPool {
             // any straggler items left in `st.queue` into `st.fallthrough` so none are silently
             // dropped before failing over to backup priority tiers.
             st.alive_providers.fill(false);
-            st.sweep_orphaned_items_with_limit(None, None);
+            let group_limit = st
+                .group_limit_hit
+                .clone()
+                .or_else(|| st.temporary_unavailable.clone());
+            st.sweep_orphaned_items_with_limit(group_limit.as_ref(), None);
 
             remaining = st
                 .fallthrough
@@ -875,7 +880,7 @@ impl ProviderPool {
     /// Handle a connection-level error in `run_stream_worker`.
     /// Returns `true` if this worker should exit permanently (fatal provider error or required failure).
     #[allow(clippy::too_many_arguments)]
-    fn handle_stream_conn_error(
+    pub(super) fn handle_stream_conn_error(
         &self,
         shared: &Mutex<GroupQueueState>,
         provider: &ProviderRuntime,
@@ -1021,6 +1026,9 @@ impl ProviderPool {
                         single_retry_only: false,
                     };
                     st.alive_providers[p_idx] = false;
+                    if st.group_limit_hit.is_none() {
+                        st.group_limit_hit = Some(fail_tu.clone());
+                    }
                     if let Some(mut h) = head {
                         h.done_providers[p_idx] = true;
                         if h.connection_limit_hit.is_none() {
@@ -1081,7 +1089,10 @@ impl ProviderPool {
                                 single_retry_only: false,
                             };
                             if st.temporary_unavailable.is_none() {
-                                st.temporary_unavailable = Some(escalated_tu);
+                                st.temporary_unavailable = Some(escalated_tu.clone());
+                            }
+                            if st.group_limit_hit.is_none() {
+                                st.group_limit_hit = Some(escalated_tu);
                             }
                             st.cancelled_out.push(h.item);
                             while let Some(q) = st.queue.pop_front() {
@@ -1092,11 +1103,16 @@ impl ProviderPool {
                             work_notify.notify_waiters();
                             return true;
                         }
+                        if st.group_limit_hit.is_none() {
+                            st.group_limit_hit = Some(fail_tu.clone());
+                        }
                         if h.connection_limit_hit.is_none() {
                             h.connection_limit_hit = Some(fail_tu);
                         }
                         h.last_error = Some((srv_name.to_string(), err));
                         st.queue.push_front(h);
+                    } else if st.group_limit_hit.is_none() {
+                        st.group_limit_hit = Some(fail_tu);
                     }
                     work_notify.notify_waiters();
                     return false;
@@ -1265,6 +1281,7 @@ pub(super) struct GroupQueueState {
     pub(super) cancelled_out: Vec<FetchWorkItem>,
     pub(super) required_failure: Option<RequiredServerFailure>,
     pub(super) temporary_unavailable: Option<TemporaryProviderUnavailable>,
+    pub(super) group_limit_hit: Option<TemporaryProviderUnavailable>,
     pub(super) auth_failure: Option<ProviderAuthFailure>,
     pub(super) provider_warnings: Vec<String>,
     pub(super) quota_alerts: Vec<String>,
@@ -1293,10 +1310,19 @@ impl GroupQueueState {
         }
     }
 
-    fn requeue_or_fallthrough(&mut self, item: QueuedItem) {
+    pub(super) fn requeue_or_fallthrough(&mut self, mut item: QueuedItem) {
         if self.has_untried_alive_provider(&item) {
             self.queue.push_front(item);
         } else {
+            if item.connection_limit_hit.is_none() {
+                if let Some(tu) = self
+                    .group_limit_hit
+                    .as_ref()
+                    .or(self.temporary_unavailable.as_ref())
+                {
+                    item.connection_limit_hit = Some(tu.clone());
+                }
+            }
             self.route_after_provider_done(item);
         }
     }

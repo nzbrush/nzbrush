@@ -4077,6 +4077,7 @@ async fn test_dynamic_and_static_worker_notify_on_in_flight_zero_with_nonempty_q
             cancelled_out: Vec::new(),
             required_failure: None,
             temporary_unavailable: None,
+            group_limit_hit: None,
             auth_failure: None,
             provider_warnings: Vec::new(),
             quota_alerts: Vec::new(),
@@ -4985,4 +4986,565 @@ async fn test_static_stream_transient_disconnect_after_provider_death_fails_over
 
     srv0.abort();
     srv_backup.abort();
+}
+
+#[tokio::test]
+async fn test_stream_live_worker_guard_drop_marks_exhausted_dead_and_wakes() {
+    use super::stream::GroupQueueState;
+    use std::collections::VecDeque;
+
+    let pool = Arc::new(ProviderPool::new(
+        vec![make_server_cfg("prov_a", 1, 0, 2, 2)],
+        ProxyConfig::default(),
+        2,
+        2,
+        0,
+        &[],
+    ));
+    let prov_a = pool.providers.lock()[0].clone();
+
+    let make_group = |live_workers: usize, in_flight_total: usize| {
+        Arc::new(Mutex::new(GroupQueueState {
+            queue: VecDeque::new(),
+            in_flight_total,
+            alive_providers: vec![true],
+            live_workers_by_provider: vec![live_workers],
+            fallthrough: Vec::new(),
+            cancelled_out: Vec::new(),
+            required_failure: None,
+            temporary_unavailable: None,
+            group_limit_hit: None,
+            auth_failure: None,
+            provider_warnings: Vec::new(),
+            quota_alerts: Vec::new(),
+        }))
+    };
+
+    // Subcase A: last live worker exits with empty queue and in_flight_total == 0 -> provider
+    // marked dead and work_notify fired.
+    {
+        let shared = make_group(1, 0);
+        let work_notify = Arc::new(Notify::new());
+        let woke = work_notify.notified();
+        tokio::pin!(woke);
+        woke.as_mut().enable();
+
+        let (result_tx, _result_rx) = mpsc::channel::<FetchWorkResult>(4);
+        pool.run_stream_worker(
+            Arc::clone(&prov_a),
+            0,
+            0,
+            false,
+            2,
+            None,
+            ArticleProviderContext::default(),
+            Arc::clone(&shared),
+            Arc::clone(&work_notify),
+            result_tx,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Notify::new()),
+        )
+        .await;
+
+        {
+            let st = shared.lock();
+            assert_eq!(st.live_workers_by_provider[0], 0);
+            assert!(!st.alive_providers[0]);
+        }
+        tokio::time::timeout(Duration::from_millis(200), woke)
+            .await
+            .expect("guard drop must wake work_notify when provider is exhausted");
+    }
+
+    // Subcase B: non-last live worker exits with empty queue and in_flight_total == 0 -> provider
+    // stays alive and work_notify still fires.
+    {
+        let shared = make_group(2, 0);
+        let work_notify = Arc::new(Notify::new());
+        let woke = work_notify.notified();
+        tokio::pin!(woke);
+        woke.as_mut().enable();
+
+        let (result_tx, _result_rx) = mpsc::channel::<FetchWorkResult>(4);
+        pool.run_stream_worker(
+            Arc::clone(&prov_a),
+            0,
+            0,
+            false,
+            2,
+            None,
+            ArticleProviderContext::default(),
+            Arc::clone(&shared),
+            Arc::clone(&work_notify),
+            result_tx,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Notify::new()),
+        )
+        .await;
+
+        {
+            let st = shared.lock();
+            assert_eq!(st.live_workers_by_provider[0], 1);
+            assert!(st.alive_providers[0]);
+        }
+        tokio::time::timeout(Duration::from_millis(200), woke)
+            .await
+            .expect("guard drop must still wake work_notify when in_flight_total == 0");
+    }
+
+    // Subcase C: last live worker exits while in_flight_total > 0 -> provider_exhausted alone
+    // must mark provider dead and wake work_notify.
+    {
+        let shared = make_group(1, 1);
+        let work_notify = Arc::new(Notify::new());
+        let woke = work_notify.notified();
+        tokio::pin!(woke);
+        woke.as_mut().enable();
+
+        let (result_tx, _result_rx) = mpsc::channel::<FetchWorkResult>(4);
+        pool.run_stream_worker(
+            prov_a,
+            0,
+            0,
+            false,
+            2,
+            None,
+            ArticleProviderContext::default(),
+            Arc::clone(&shared),
+            Arc::clone(&work_notify),
+            result_tx,
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Notify::new()),
+        )
+        .await;
+
+        {
+            let st = shared.lock();
+            assert_eq!(st.live_workers_by_provider[0], 0);
+            assert!(!st.alive_providers[0]);
+        }
+        tokio::time::timeout(Duration::from_millis(200), woke)
+            .await
+            .expect("guard drop must wake work_notify on provider_exhausted even when in_flight_total > 0");
+    }
+}
+
+#[tokio::test]
+async fn test_handle_stream_conn_error_dead_provider_connect_limit_exits_and_preserves_limit() {
+    use super::stream::{GroupQueueState, QueuedItem};
+    use std::collections::VecDeque;
+
+    let pool = Arc::new(ProviderPool::new(
+        vec![
+            make_server_cfg("prov_a", 1, 0, 2, 2),
+            make_server_cfg("backup", 2, 1, 2, 2),
+        ],
+        ProxyConfig::default(),
+        2,
+        2,
+        0,
+        &[],
+    ));
+    let prov_a = pool
+        .providers
+        .lock()
+        .iter()
+        .find(|p| p.name() == "prov_a")
+        .expect("prov_a must exist")
+        .clone();
+
+    // Mark an active sibling connection so `prov_a.has_active_or_connecting() == true`
+    // (ensures S4 would falsely enter excess-worker drop if `st.alive_providers[p_idx]` were removed).
+    prov_a.on_connect_success();
+    assert!(prov_a.has_active_or_connecting());
+
+    let group_tu = TemporaryProviderUnavailable {
+        server_name: "prov_a".to_string(),
+        reason: "502 Too many connections".to_string(),
+        retry_after_secs: 30,
+        manual_resume_required: false,
+        scope: ProviderWaitScope::GlobalQueue,
+        wave_id: 0,
+        from_active_backoff: false,
+        success_epoch_at_failure: 0,
+        single_retry_only: false,
+    };
+
+    {
+        let shared = Mutex::new(GroupQueueState {
+            queue: VecDeque::new(),
+            in_flight_total: 1,
+            alive_providers: vec![false],
+            live_workers_by_provider: vec![2],
+            fallthrough: Vec::new(),
+            cancelled_out: Vec::new(),
+            required_failure: None,
+            temporary_unavailable: None,
+            group_limit_hit: Some(group_tu.clone()),
+            auth_failure: None,
+            provider_warnings: Vec::new(),
+            quota_alerts: Vec::new(),
+        });
+
+        let item = QueuedItem {
+            item: FetchWorkItem {
+                id: 11,
+                message_id: "<s3-s4-dead-limit@test>".to_string(),
+                expected_bytes: 0,
+            },
+            attempts_by_provider: vec![1],
+            done_providers: vec![false],
+            last_error: None,
+            connection_limit_hit: None,
+            primary_auth_hit: None,
+            saw_healthy_430: false,
+        };
+
+        let mut local_in_flight = VecDeque::new();
+        let mut to_send = Vec::new();
+        let work_notify = Notify::new();
+        let internal_stop = AtomicBool::new(false);
+        let stop_notify = Notify::new();
+
+        let should_exit = pool.handle_stream_conn_error(
+            &shared,
+            &prov_a,
+            &ArticleProviderContext::default(),
+            0,
+            0,
+            true,
+            "prov_a",
+            false,
+            false,
+            2,
+            true,
+            NntpError::ConnectionLimit("502 Too many connections".into()),
+            Some(item),
+            &mut local_in_flight,
+            &mut to_send,
+            &work_notify,
+            &internal_stop,
+            &stop_notify,
+        );
+
+        assert!(
+            should_exit,
+            "dead provider connect-phase ConnectionLimit must exit worker cleanly"
+        );
+        assert!(
+            prov_a.remaining_backoff().is_none(),
+            "dead provider connect-phase ConnectionLimit must not fall through into FailoverCarryingLimit backoff"
+        );
+        let st = shared.lock();
+        assert_eq!(st.live_workers_by_provider[0], 1);
+        assert_eq!(st.in_flight_total, 0);
+        assert!(st.queue.is_empty());
+        assert_eq!(st.fallthrough.len(), 1);
+        assert_eq!(
+            st.fallthrough[0]
+                .connection_limit_hit
+                .as_ref()
+                .map(|tu| tu.server_name.as_str()),
+            Some("prov_a"),
+            "fallthrough item must inherit group_limit_hit from GroupQueueState"
+        );
+        assert_eq!(st.fallthrough[0].attempts_by_provider[0], 0);
+    }
+
+    // Also verify the alive-provider excess-worker drop branch routes already-done items via
+    // `requeue_or_fallthrough` (rather than blindly pushing back onto `st.queue`).
+    {
+        let shared = Mutex::new(GroupQueueState {
+            queue: VecDeque::new(),
+            in_flight_total: 2,
+            alive_providers: vec![true],
+            live_workers_by_provider: vec![2],
+            fallthrough: Vec::new(),
+            cancelled_out: Vec::new(),
+            required_failure: None,
+            temporary_unavailable: None,
+            group_limit_hit: Some(group_tu),
+            auth_failure: None,
+            provider_warnings: Vec::new(),
+            quota_alerts: Vec::new(),
+        });
+
+        let head_item = QueuedItem {
+            item: FetchWorkItem {
+                id: 12,
+                message_id: "<s4-excess-head@test>".to_string(),
+                expected_bytes: 0,
+            },
+            attempts_by_provider: vec![1],
+            done_providers: vec![true],
+            last_error: None,
+            connection_limit_hit: None,
+            primary_auth_hit: None,
+            saw_healthy_430: false,
+        };
+        let collateral_item = QueuedItem {
+            item: FetchWorkItem {
+                id: 13,
+                message_id: "<s4-excess-collateral@test>".to_string(),
+                expected_bytes: 0,
+            },
+            attempts_by_provider: vec![1],
+            done_providers: vec![true],
+            last_error: None,
+            connection_limit_hit: None,
+            primary_auth_hit: None,
+            saw_healthy_430: false,
+        };
+
+        let mut local_in_flight = VecDeque::from([collateral_item]);
+        let mut to_send = Vec::new();
+        let work_notify = Notify::new();
+        let internal_stop = AtomicBool::new(false);
+        let stop_notify = Notify::new();
+
+        let should_exit = pool.handle_stream_conn_error(
+            &shared,
+            &prov_a,
+            &ArticleProviderContext::default(),
+            0,
+            0,
+            true,
+            "prov_a",
+            false,
+            false,
+            2,
+            true,
+            NntpError::ConnectionLimit("502 Too many connections".into()),
+            Some(head_item),
+            &mut local_in_flight,
+            &mut to_send,
+            &work_notify,
+            &internal_stop,
+            &stop_notify,
+        );
+
+        assert!(should_exit);
+        assert!(prov_a.remaining_backoff().is_none());
+        let st = shared.lock();
+        assert_eq!(st.live_workers_by_provider[0], 1);
+        assert_eq!(st.in_flight_total, 0);
+        assert!(st.queue.is_empty());
+        assert_eq!(st.fallthrough.len(), 2);
+        assert!(st.fallthrough.iter().all(|q| {
+            q.attempts_by_provider[0] == 0
+                && q.connection_limit_hit
+                    .as_ref()
+                    .map(|tu| tu.server_name.as_str())
+                    == Some("prov_a")
+        }));
+    }
+
+    prov_a.record_conn_closed();
+}
+
+#[test]
+fn test_stream_requeue_or_fallthrough_routes_and_inherits_group_limit_when_dead() {
+    use super::stream::{GroupQueueState, QueuedItem};
+    use std::collections::VecDeque;
+
+    let group_tu = TemporaryProviderUnavailable {
+        server_name: "prov_a".to_string(),
+        reason: "502 Too many connections".to_string(),
+        retry_after_secs: 30,
+        manual_resume_required: false,
+        scope: ProviderWaitScope::GlobalQueue,
+        wave_id: 0,
+        from_active_backoff: false,
+        success_epoch_at_failure: 0,
+        single_retry_only: false,
+    };
+
+    // Dead provider: item must route to `fallthrough` and inherit `group_limit_hit`.
+    {
+        let mut st = GroupQueueState {
+            queue: VecDeque::new(),
+            in_flight_total: 0,
+            alive_providers: vec![false],
+            live_workers_by_provider: vec![0],
+            fallthrough: Vec::new(),
+            cancelled_out: Vec::new(),
+            required_failure: None,
+            temporary_unavailable: None,
+            group_limit_hit: Some(group_tu),
+            auth_failure: None,
+            provider_warnings: Vec::new(),
+            quota_alerts: Vec::new(),
+        };
+        let item = QueuedItem {
+            item: FetchWorkItem {
+                id: 21,
+                message_id: "<s5-dead-requeue@test>".to_string(),
+                expected_bytes: 0,
+            },
+            attempts_by_provider: vec![0],
+            done_providers: vec![false],
+            last_error: None,
+            connection_limit_hit: None,
+            primary_auth_hit: None,
+            saw_healthy_430: false,
+        };
+
+        st.requeue_or_fallthrough(item);
+
+        assert!(st.queue.is_empty());
+        assert_eq!(st.fallthrough.len(), 1);
+        assert_eq!(st.fallthrough[0].item.id, 21);
+        assert_eq!(
+            st.fallthrough[0]
+                .connection_limit_hit
+                .as_ref()
+                .map(|tu| tu.server_name.as_str()),
+            Some("prov_a")
+        );
+    }
+
+    // Alive untried provider: item must be pushed to the front of `st.queue`, leaving `fallthrough` empty.
+    {
+        let existing = QueuedItem {
+            item: FetchWorkItem {
+                id: 99,
+                message_id: "<s5-existing@test>".to_string(),
+                expected_bytes: 0,
+            },
+            attempts_by_provider: vec![0],
+            done_providers: vec![false],
+            last_error: None,
+            connection_limit_hit: None,
+            primary_auth_hit: None,
+            saw_healthy_430: false,
+        };
+        let mut st = GroupQueueState {
+            queue: VecDeque::from([existing]),
+            in_flight_total: 0,
+            alive_providers: vec![true],
+            live_workers_by_provider: vec![1],
+            fallthrough: Vec::new(),
+            cancelled_out: Vec::new(),
+            required_failure: None,
+            temporary_unavailable: None,
+            group_limit_hit: None,
+            auth_failure: None,
+            provider_warnings: Vec::new(),
+            quota_alerts: Vec::new(),
+        };
+        let item = QueuedItem {
+            item: FetchWorkItem {
+                id: 22,
+                message_id: "<s5-alive-requeue@test>".to_string(),
+                expected_bytes: 0,
+            },
+            attempts_by_provider: vec![1],
+            done_providers: vec![false],
+            last_error: None,
+            connection_limit_hit: None,
+            primary_auth_hit: None,
+            saw_healthy_430: false,
+        };
+
+        st.requeue_or_fallthrough(item);
+
+        assert_eq!(st.queue.len(), 2);
+        assert_eq!(st.queue[0].item.id, 22);
+        assert_eq!(st.queue[1].item.id, 99);
+        assert!(st.fallthrough.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn test_handle_stream_conn_error_transient_exits_when_provider_dead() {
+    use super::stream::{GroupQueueState, QueuedItem};
+    use std::collections::VecDeque;
+
+    let pool = Arc::new(ProviderPool::new(
+        vec![
+            make_server_cfg("prov_a", 1, 0, 2, 2),
+            make_server_cfg("backup", 2, 1, 2, 2),
+        ],
+        ProxyConfig::default(),
+        2,
+        2,
+        0,
+        &[],
+    ));
+    let prov_a = pool
+        .providers
+        .lock()
+        .iter()
+        .find(|p| p.name() == "prov_a")
+        .expect("prov_a must exist")
+        .clone();
+
+    let shared = Mutex::new(GroupQueueState {
+        queue: VecDeque::new(),
+        in_flight_total: 1,
+        alive_providers: vec![false],
+        live_workers_by_provider: vec![2],
+        fallthrough: Vec::new(),
+        cancelled_out: Vec::new(),
+        required_failure: None,
+        temporary_unavailable: None,
+        group_limit_hit: None,
+        auth_failure: None,
+        provider_warnings: Vec::new(),
+        quota_alerts: Vec::new(),
+    });
+
+    let item_with_attempts_1 = QueuedItem {
+        item: FetchWorkItem {
+            id: 31,
+            message_id: "<s6-transient-dead@test>".to_string(),
+            expected_bytes: 0,
+        },
+        attempts_by_provider: vec![1],
+        done_providers: vec![false],
+        last_error: None,
+        connection_limit_hit: None,
+        primary_auth_hit: None,
+        saw_healthy_430: false,
+    };
+
+    let mut local_in_flight = VecDeque::new();
+    let mut to_send = Vec::new();
+    let work_notify = Notify::new();
+    let internal_stop = AtomicBool::new(false);
+    let stop_notify = Notify::new();
+
+    let should_exit = pool.handle_stream_conn_error(
+        &shared,
+        &prov_a,
+        &ArticleProviderContext::default(),
+        0,
+        0,
+        true,
+        "prov_a",
+        false,
+        false,
+        2,
+        false,
+        NntpError::ConnectionClosed,
+        Some(item_with_attempts_1),
+        &mut local_in_flight,
+        &mut to_send,
+        &work_notify,
+        &internal_stop,
+        &stop_notify,
+    );
+
+    assert!(
+        should_exit,
+        "transient disconnect on already-dead provider must exit worker immediately"
+    );
+    let st = shared.lock();
+    assert_eq!(st.in_flight_total, 0);
+    assert!(st.queue.is_empty());
+    assert_eq!(st.fallthrough.len(), 1);
+    assert_eq!(st.fallthrough[0].item.id, 31);
 }
