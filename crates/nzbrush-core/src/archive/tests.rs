@@ -5413,3 +5413,513 @@ fn test_obfuscated_rar4_legacy_multifile_continuation_before_closing() {
         "after a clean file boundary, new-file volume zzz_v2 must precede continuation aaa_v3"
     );
 }
+
+#[derive(Clone, Copy)]
+enum LegacyMultiMode<'a> {
+    Plain,
+    FileEncrypted(&'a str),
+    HeaderEncrypted(&'a str),
+}
+
+fn build_multifile_legacy_rar4_volumes(
+    files: &[(&str, &[u8], u8)],
+    vol_names: &[&str],
+    vol_plan: &[&[(usize, Option<usize>)]],
+    output_dir: &Path,
+    mode: LegacyMultiMode<'_>,
+) -> Vec<PathBuf> {
+    use super::rar::{
+        aes_cbc_encrypt, lz::compress_rar29_stream, parse_rar_volume_headers_from_file,
+        rar4_derive_aes128_key_iv, RAR4_SIGNATURE,
+    };
+
+    assert_eq!(vol_names.len(), vol_plan.len());
+    std::fs::create_dir_all(output_dir).unwrap();
+
+    let pw_opt = match mode {
+        LegacyMultiMode::Plain => None,
+        LegacyMultiMode::FileEncrypted(pw) | LegacyMultiMode::HeaderEncrypted(pw) => Some(pw),
+    };
+    let encrypt_headers = matches!(mode, LegacyMultiMode::HeaderEncrypted(_));
+
+    struct EncodedEntry<'a> {
+        name: &'a str,
+        method: u8,
+        unp_size: u32,
+        file_crc: u32,
+        file_salt: Option<[u8; 8]>,
+        payload: Vec<u8>,
+        offset: usize,
+    }
+
+    let mut entries: Vec<EncodedEntry<'_>> = files
+        .iter()
+        .enumerate()
+        .map(|(idx, &(name, raw, method))| {
+            let file_crc = crc32fast::hash(raw);
+            let encoded = if method == 0x33 {
+                compress_rar29_stream(raw)
+            } else {
+                raw.to_vec()
+            };
+            let (file_salt, payload) = if let Some(pw) = pw_opt {
+                let salt = [
+                    0x21u8.wrapping_add((idx as u8).wrapping_mul(0x13)),
+                    0x32,
+                    0x43,
+                    0x54,
+                    0x65,
+                    0x76,
+                    0x87,
+                    0x98,
+                ];
+                let (fkey, fiv) = rar4_derive_aes128_key_iv(pw, Some(&salt));
+                (Some(salt), aes_cbc_encrypt(&fkey, &fiv, &encoded))
+            } else {
+                (None, encoded)
+            };
+            EncodedEntry {
+                name,
+                method,
+                unp_size: raw.len() as u32,
+                file_crc,
+                file_salt,
+                payload,
+                offset: 0,
+            }
+        })
+        .collect();
+
+    // Reuse one header salt (distinct from every per-file salt) so real RAR4 AES-128-CBC + SHA-1
+    // header derivation is exercised while keeping debug-build RarKeyCache hit rate high.
+    let hdr_salt: [u8; 8] = [0x90, 0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6, 0x07];
+    let hdr_key_iv: Option<([u8; 16], [u8; 16])> = match mode {
+        LegacyMultiMode::HeaderEncrypted(pw) => {
+            Some(rar4_derive_aes128_key_iv(pw, Some(&hdr_salt)))
+        }
+        LegacyMultiMode::Plain | LegacyMultiMode::FileEncrypted(_) => None,
+    };
+
+    let num_vols = vol_names.len();
+    let mut out_paths = Vec::with_capacity(num_vols);
+    for (vidx, (&vname, plan)) in vol_names.iter().zip(vol_plan.iter()).enumerate() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(RAR4_SIGNATURE);
+
+        let mut mflags: u16 = 0x0001; // MHD_VOLUME
+        if vidx == 0 {
+            mflags |= 0x0100; // MHD_FIRSTVOLUME
+        }
+        if encrypt_headers {
+            mflags |= 0x0080; // MHD_PASSWORD
+        }
+        let mut mhdr = vec![0u8, 0, 0x73];
+        mhdr.extend_from_slice(&mflags.to_le_bytes());
+        mhdr.extend_from_slice(&13u16.to_le_bytes());
+        mhdr.extend_from_slice(&[0u8; 6]);
+        let mcrc = (crc32fast::hash(&mhdr[2..]) & 0xFFFF) as u16;
+        mhdr[0..2].copy_from_slice(&mcrc.to_le_bytes());
+        buf.extend_from_slice(&mhdr);
+
+        for &(file_idx, len_opt) in *plan {
+            let entry = &mut entries[file_idx];
+            let start = entry.offset;
+            let end = match len_opt {
+                Some(n) => (start + n).min(entry.payload.len()),
+                None => entry.payload.len(),
+            };
+            assert!(
+                end > start,
+                "empty chunk slice for file {file_idx} in {vname}"
+            );
+            let slice = &entry.payload[start..end];
+            let split_before = start > 0;
+            let split_after = end < entry.payload.len();
+            entry.offset = end;
+
+            let nb = entry.name.as_bytes();
+            let salt_len = if entry.file_salt.is_some() { 8 } else { 0 };
+            let head_size = (32 + nb.len() + salt_len) as u16;
+            let mut flags: u16 = 0x8000; // LHD_LONG_BLOCK
+            if split_before {
+                flags |= 0x0001;
+            }
+            if split_after {
+                flags |= 0x0002;
+            }
+            if entry.file_salt.is_some() {
+                flags |= 0x0004 | 0x0400; // LHD_PASSWORD | LHD_SALT
+            }
+            let chunk_crc = if split_after {
+                crc32fast::hash(slice)
+            } else {
+                entry.file_crc
+            };
+
+            let mut fhdr = Vec::with_capacity(head_size as usize);
+            fhdr.extend_from_slice(&[0u8, 0, 0x74]);
+            fhdr.extend_from_slice(&flags.to_le_bytes());
+            fhdr.extend_from_slice(&head_size.to_le_bytes());
+            fhdr.extend_from_slice(&(slice.len() as u32).to_le_bytes());
+            fhdr.extend_from_slice(&entry.unp_size.to_le_bytes());
+            fhdr.push(3); // Unix
+            fhdr.extend_from_slice(&chunk_crc.to_le_bytes());
+            fhdr.extend_from_slice(&0u32.to_le_bytes());
+            fhdr.push(29);
+            fhdr.push(entry.method);
+            fhdr.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+            fhdr.extend_from_slice(&0o100644u32.to_le_bytes());
+            fhdr.extend_from_slice(nb);
+            if let Some(salt) = entry.file_salt {
+                fhdr.extend_from_slice(&salt);
+            }
+            let fcrc = (crc32fast::hash(&fhdr[2..]) & 0xFFFF) as u16;
+            fhdr[0..2].copy_from_slice(&fcrc.to_le_bytes());
+
+            if let Some((ref hkey, ref hiv)) = hdr_key_iv {
+                buf.extend_from_slice(&hdr_salt);
+                buf.extend_from_slice(&aes_cbc_encrypt(hkey, hiv, &fhdr));
+            } else {
+                buf.extend_from_slice(&fhdr);
+            }
+            buf.extend_from_slice(slice);
+        }
+
+        // Legacy minimal HEAD_ENDARC (no EARC_VOLNUMBER)
+        let eflags: u16 = if vidx + 1 < num_vols { 0x0001 } else { 0x0000 };
+        let mut ehdr = vec![0u8, 0, 0x7B];
+        ehdr.extend_from_slice(&eflags.to_le_bytes());
+        ehdr.extend_from_slice(&7u16.to_le_bytes());
+        let ecrc = (crc32fast::hash(&ehdr[2..]) & 0xFFFF) as u16;
+        ehdr[0..2].copy_from_slice(&ecrc.to_le_bytes());
+        if let Some((ref hkey, ref hiv)) = hdr_key_iv {
+            buf.extend_from_slice(&hdr_salt);
+            buf.extend_from_slice(&aes_cbc_encrypt(hkey, hiv, &ehdr));
+        } else {
+            buf.extend_from_slice(&ehdr);
+        }
+
+        let path = output_dir.join(vname);
+        std::fs::write(&path, &buf).unwrap();
+        let hp_pw = match mode {
+            LegacyMultiMode::HeaderEncrypted(pw) => Some(pw),
+            LegacyMultiMode::Plain | LegacyMultiMode::FileEncrypted(_) => None,
+        };
+        let hdr = parse_rar_volume_headers_from_file(&path, hp_pw).unwrap();
+        assert_eq!(
+            hdr.volume_number, None,
+            "legacy volume {vname} must lack EARC_VOLNUMBER"
+        );
+        out_paths.push(path);
+    }
+
+    for entry in &entries {
+        assert_eq!(
+            entry.offset,
+            entry.payload.len(),
+            "file {} was not completely consumed across volumes",
+            entry.name
+        );
+    }
+    out_paths
+}
+
+fn assert_multifile_legacy_rar4_shape(
+    dir: &Path,
+    shape_label: &str,
+    files: &[(&str, &[u8], u8)],
+    vol_names: &[&str],
+    vol_plan: &[&[(usize, Option<usize>)]],
+    mid_probe_idx: usize,
+) {
+    for (mode_label, mode) in [
+        ("plain", LegacyMultiMode::Plain),
+        ("p", LegacyMultiMode::FileEncrypted("MultiSpanP#Pass")),
+        ("hp", LegacyMultiMode::HeaderEncrypted("MultiSpanHp#Pass")),
+    ] {
+        let label = format!("{shape_label}_{mode_label}");
+        let work = dir.join(format!("work_{label}"));
+        let expected_order =
+            build_multifile_legacy_rar4_volumes(files, vol_names, vol_plan, &work, mode);
+
+        // Present volumes in alphabetical filename order (maximally breaking reverse-named spans).
+        let mut shuffled = expected_order.clone();
+        shuffled.sort();
+
+        let pws: Vec<PasswordCandidate> = match mode {
+            LegacyMultiMode::Plain => Vec::new(),
+            LegacyMultiMode::FileEncrypted(pw) | LegacyMultiMode::HeaderEncrypted(pw) => vec![
+                PasswordCandidate {
+                    source: "password_file:1".into(),
+                    value: "wrong_pw_first".into(),
+                },
+                PasswordCandidate {
+                    source: "nzb_meta".into(),
+                    value: pw.to_string(),
+                },
+            ],
+        };
+
+        let eps = select_rar_entrypoints_with_passwords(&shuffled, &pws, None).unwrap();
+        assert_eq!(
+            eps,
+            vec![expected_order[0].clone()],
+            "case={label}: entrypoint must be only vol 0"
+        );
+
+        let discovered =
+            discover_rar_volumes_with_passwords(&expected_order[0], &shuffled, &pws, None).unwrap();
+        assert_eq!(
+            discovered, expected_order,
+            "case={label}: discovery from vol 0 must recover exact multi-span order"
+        );
+
+        let discovered_from_mid = discover_rar_volumes_with_passwords(
+            &expected_order[mid_probe_idx],
+            &shuffled,
+            &pws,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            discovered_from_mid, expected_order,
+            "case={label}: discovery from middle volume must recover exact multi-span order"
+        );
+
+        let out_dir = dir.join(format!("out_{label}"));
+        match extract_archive_set_with_options(
+            &eps[0],
+            &shuffled,
+            &out_dir,
+            ExtractOptions {
+                flat: false,
+                keep_broken: false,
+            },
+            &pws,
+            None,
+        )
+        .unwrap()
+        {
+            ExtractOutcome::Success(rep) => {
+                assert_eq!(
+                    rep.source_volumes, expected_order,
+                    "case={label}: source_volumes mismatch"
+                );
+                for &(fname, expected_bytes, _) in files {
+                    assert_eq!(
+                        std::fs::read(out_dir.join(fname)).unwrap(),
+                        expected_bytes,
+                        "case={label}: extracted {fname} mismatch"
+                    );
+                }
+            }
+            other => panic!(
+                "case={label}: expected Success (never Corrupt or false WrongPassword), got {other:?}"
+            ),
+        }
+    }
+}
+
+#[test]
+fn test_obfuscated_rar4_legacy_multifile_crc_reorder_spans() {
+    let dir = tempdir().unwrap();
+
+    // Non-16-byte-aligned payloads so AES-128-CBC spans exercise cross-volume phase transitions.
+    let file_a: Vec<u8> = (0..11_117usize)
+        .map(|i| ((i.wrapping_mul(31) ^ (i >> 4) ^ 0x11) & 0xFF) as u8)
+        .collect();
+    let file_b: Vec<u8> = (0..9_509usize)
+        .map(|i| ((i.wrapping_mul(43) ^ (i >> 3) ^ 0x22) & 0xFF) as u8)
+        .collect();
+    let file_c: Vec<u8> = (0..1_237usize)
+        .map(|i| ((i.wrapping_mul(59) ^ (i >> 5) ^ 0x33) & 0xFF) as u8)
+        .collect();
+    let file_mid3: Vec<u8> = (0..14_117usize)
+        .map(|i| ((i.wrapping_mul(67) ^ (i >> 5) ^ 0x44) & 0xFF) as u8)
+        .collect();
+
+    // 1. multi3_n7: 3 files, 7 volumes, two independent stored spans each with 2 pure middles:
+    //    - a_first.bin: vols [0, 1, 2, 3] (middles zzz_v2 & bbb_v3 deliberately reverse-sorted)
+    //    - b_second.bin: vols [3, 4, 5, 6] (middles yyy_v5 & ccc_v6 deliberately reverse-sorted)
+    //    - c_third.bin: complete in vol 6 (aaa_v7)
+    let multi3_n7_files: [(&str, &[u8], u8); 3] = [
+        ("a_first.bin", &file_a, 0x30),
+        ("b_second.bin", &file_b, 0x30),
+        ("c_third.bin", &file_c, 0x30),
+    ];
+    let multi3_n7_names = [
+        "mmm_v1", "zzz_v2", "bbb_v3", "kkk_v4", "yyy_v5", "ccc_v6", "aaa_v7",
+    ];
+    let multi3_n7_plan: [&[(usize, Option<usize>)]; 7] = [
+        &[(0, Some(3_003))],
+        &[(0, Some(3_005))],
+        &[(0, Some(3_007))],
+        &[(0, None), (1, Some(2_503))],
+        &[(1, Some(2_505))],
+        &[(1, Some(2_507))],
+        &[(1, None), (2, None)],
+    ];
+    assert_multifile_legacy_rar4_shape(
+        dir.path(),
+        "multi3_n7",
+        &multi3_n7_files,
+        &multi3_n7_names,
+        &multi3_n7_plan,
+        4,
+    );
+
+    // 2. c9_mid3: 3 files, 6 volumes, file1 spans 3 pure continuation middles [v1, v2, v3]:
+    //    - alpha.bin: vols [0, 1, 2, 3, 4] (middles zzz_v2, ddd_v3, bbb_v4 reverse-sorted)
+    //    - beta.bin: vols [4, 5]
+    //    - gamma.bin: complete in vol 5 (aaa_v6)
+    let c9_mid3_files: [(&str, &[u8], u8); 3] = [
+        ("alpha.bin", &file_mid3, 0x30),
+        ("beta.bin", &file_b, 0x30),
+        ("gamma.bin", &file_c, 0x30),
+    ];
+    let c9_mid3_names = ["mmm_v1", "zzz_v2", "ddd_v3", "bbb_v4", "kkk_v5", "aaa_v6"];
+    let c9_mid3_plan: [&[(usize, Option<usize>)]; 6] = [
+        &[(0, Some(3_003))],
+        &[(0, Some(3_005))],
+        &[(0, Some(3_007))],
+        &[(0, Some(3_009))],
+        &[(0, None), (1, Some(4_503))],
+        &[(1, None), (2, None)],
+    ];
+    assert_multifile_legacy_rar4_shape(
+        dir.path(),
+        "c9_mid3",
+        &c9_mid3_files,
+        &c9_mid3_names,
+        &c9_mid3_plan,
+        2,
+    );
+
+    // 3. Edge case: span1 with >6 pure middles (7) is skipped cleanly without hang while span2
+    //    with 2 pure middles in the same archive is still CRC-reordered.
+    let file_gt6: Vec<u8> = (0..25_000usize)
+        .map(|i| ((i.wrapping_mul(83) ^ (i >> 4) ^ 0x66) & 0xFF) as u8)
+        .collect();
+    let gt6_files: [(&str, &[u8], u8); 2] = [
+        ("over_cap.bin", &file_gt6, 0x30),
+        ("resolvable.bin", &file_b, 0x30),
+    ];
+    let gt6_names = [
+        "mmm_v01", "v_m7", "v_m6", "v_m5", "v_m4", "v_m3", "v_m2", "v_m1", "kkk_v09", "yyy_v10",
+        "ccc_v11", "aaa_v12",
+    ];
+    let gt6_plan: [&[(usize, Option<usize>)]; 12] = [
+        &[(0, Some(2_700))],
+        &[(0, Some(2_700))],
+        &[(0, Some(2_700))],
+        &[(0, Some(2_700))],
+        &[(0, Some(2_700))],
+        &[(0, Some(2_700))],
+        &[(0, Some(2_700))],
+        &[(0, Some(2_700))],
+        &[(0, None), (1, Some(2_503))],
+        &[(1, Some(2_505))],
+        &[(1, Some(2_507))],
+        &[(1, None)],
+    ];
+    let gt6_work = dir.path().join("work_gt6_then_mid2");
+    let gt6_vols = build_multifile_legacy_rar4_volumes(
+        &gt6_files,
+        &gt6_names,
+        &gt6_plan,
+        &gt6_work,
+        LegacyMultiMode::Plain,
+    );
+    let mut gt6_shuffled = gt6_vols.clone();
+    gt6_shuffled.sort();
+    let gt6_discovered =
+        discover_rar_volumes_with_passwords(&gt6_vols[0], &gt6_shuffled, &[], None).unwrap();
+    assert_eq!(
+        &gt6_discovered[8..12],
+        &gt6_vols[8..12],
+        "2-middle span following a 7-middle over-cap span must still be CRC-reordered"
+    );
+
+    // 4. Edge case: compressed file1 (-m3, method 0x33) with 2 middles is skipped cleanly while
+    //    stored file2 (-m0, method 0x30) with 2 reverse-named middles in the same archive is resolved.
+    let file_comp: Vec<u8> = (0..12_000usize)
+        .map(|i| ((i / 7).wrapping_mul(19) ^ (i % 13)) as u8)
+        .collect();
+    let mixed_files: [(&str, &[u8], u8); 2] = [
+        ("compressed.bin", &file_comp, 0x33),
+        ("stored.bin", &file_b, 0x30),
+    ];
+    let mixed_names = [
+        "mmm_v1", "zzz_v2", "bbb_v3", "kkk_v4", "yyy_v5", "ccc_v6", "aaa_v7",
+    ];
+    let mixed_plan: [&[(usize, Option<usize>)]; 7] = [
+        &[(0, Some(800))],
+        &[(0, Some(800))],
+        &[(0, Some(800))],
+        &[(0, None), (1, Some(2_503))],
+        &[(1, Some(2_505))],
+        &[(1, Some(2_507))],
+        &[(1, None)],
+    ];
+    let mixed_work = dir.path().join("work_mixed_comp_then_stored");
+    let mixed_vols = build_multifile_legacy_rar4_volumes(
+        &mixed_files,
+        &mixed_names,
+        &mixed_plan,
+        &mixed_work,
+        LegacyMultiMode::Plain,
+    );
+    let mut mixed_shuffled = mixed_vols.clone();
+    mixed_shuffled.sort();
+    let mixed_discovered =
+        discover_rar_volumes_with_passwords(&mixed_vols[0], &mixed_shuffled, &[], None).unwrap();
+    assert_eq!(
+        &mixed_discovered[3..7],
+        &mixed_vols[3..7],
+        "stored span following a compressed span must still be CRC-reordered"
+    );
+}
+
+#[test]
+fn test_obfuscated_rar4_legacy_multifile_crc_reorder_eq6_cap() {
+    let dir = tempdir().unwrap();
+
+    let file_eq6: Vec<u8> = (0..22_117usize)
+        .map(|i| ((i.wrapping_mul(73) ^ (i >> 6) ^ 0x55) & 0xFF) as u8)
+        .collect();
+    let file_b: Vec<u8> = (0..9_509usize)
+        .map(|i| ((i.wrapping_mul(43) ^ (i >> 3) ^ 0x22) & 0xFF) as u8)
+        .collect();
+    let file_c: Vec<u8> = (0..1_237usize)
+        .map(|i| ((i.wrapping_mul(59) ^ (i >> 5) ^ 0x33) & 0xFF) as u8)
+        .collect();
+
+    // c9_eq6: 3 files, 9 volumes, file1 spans 6 pure continuation middles [v1..=v6] (exact cap):
+    let c9_eq6_files: [(&str, &[u8], u8); 3] = [
+        ("big6.bin", &file_eq6, 0x30),
+        ("next.bin", &file_b, 0x30),
+        ("tail.bin", &file_c, 0x30),
+    ];
+    let c9_eq6_names = [
+        "mmm_v1", "zzz_v2", "www_v3", "ttt_v4", "qqq_v5", "ddd_v6", "bbb_v7", "kkk_v8", "aaa_v9",
+    ];
+    let c9_eq6_plan: [&[(usize, Option<usize>)]; 9] = [
+        &[(0, Some(2_701))],
+        &[(0, Some(2_703))],
+        &[(0, Some(2_705))],
+        &[(0, Some(2_707))],
+        &[(0, Some(2_709))],
+        &[(0, Some(2_711))],
+        &[(0, Some(2_713))],
+        &[(0, None), (1, Some(4_503))],
+        &[(1, None), (2, None)],
+    ];
+    assert_multifile_legacy_rar4_shape(
+        dir.path(),
+        "c9_eq6",
+        &c9_eq6_files,
+        &c9_eq6_names,
+        &c9_eq6_plan,
+        3,
+    );
+}

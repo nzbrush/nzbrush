@@ -965,32 +965,69 @@ impl EncPermSearch<'_> {
     }
 }
 
-/// Fallback ordering for legacy pre-RAR3.6 obfuscated multi-volume RAR4 sets that lack
-/// `EARC_VOLNUMBER` (`volume_number == None` on all volumes) and have `2..=6` ambiguous middle
-/// volumes carrying chunks of the same stored (`method == 0x30`) split file.
+fn rar4_split_chunks_compatible(a: &RarChunkHeaderRef, b: &RarChunkHeaderRef) -> bool {
+    a.filename == b.filename
+        || is_compatible_renamed_split_continuation(
+            a.is_rar5,
+            a.method,
+            a.encrypted,
+            a.is_solid,
+            a.unpacked_size,
+            a.unp_unknown,
+            a.rar4_salt,
+            a.rar5_crypt.as_ref(),
+            b,
+        )
+}
+
+struct Rar4SpanMatch {
+    perm: Vec<usize>,
+    matched_pw: Option<String>,
+}
+
+struct Rar4SpanResolveOutcome {
+    matched: Option<Rar4SpanMatch>,
+    used_bytes: u64,
+}
+
+impl Rar4SpanResolveOutcome {
+    fn none(used_bytes: u64) -> Self {
+        Self {
+            matched: None,
+            used_bytes,
+        }
+    }
+}
+
+/// Resolve the middle-volume permutation for a single stored (`method == 0x30`) legacy RAR4
+/// split-file span (`first_vol`, `2..=6` single-chunk continuation `middle_vols`, `last_vol`).
 ///
-/// Streams each volume once (plain or AES-128-CBC decrypted across arbitrary split boundaries)
-/// and tests all middle-volume permutations via `crc32fast::Hasher::combine`. Returns `Some` only
-/// when a unique permutation reproduces the terminal chunk's whole-file CRC32.
-fn resolve_ambiguous_rar4_middle_order<'a>(
-    group: &[&'a ObfuscatedRarVolume],
+/// Streams each chunk once (plain or AES-128-CBC decrypted across arbitrary split boundaries) and
+/// tests all middle-volume permutations via `crc32fast::Hasher::combine`. Returns `matched: Some`
+/// only when a unique permutation reproduces `last_chunk.file_crc32`, with `used_bytes == 0` when
+/// rejected cheaply before disk I/O.
+#[allow(clippy::too_many_arguments)]
+fn resolve_stored_rar4_span_middle_perm(
+    first_vol: &ObfuscatedRarVolume,
+    middle_vols: &[&ObfuscatedRarVolume],
+    last_vol: &ObfuscatedRarVolume,
     passwords: &[PasswordCandidate],
-    unlocked_pw: Option<&str>,
+    preferred_pw: Option<&str>,
+    confirmed_rar350_mode: Option<bool>,
+    max_bytes: u64,
     cancel: Option<&AtomicBool>,
     key_cache: &mut RarKeyCache,
-) -> Result<Option<Vec<&'a ObfuscatedRarVolume>>> {
+) -> Result<Rar4SpanResolveOutcome> {
     check_cancelled(cancel)?;
-    let (first_vols, middle_vols, last_vols) = partition_obfuscated_rar4_volumes(group);
-    if first_vols.len() != 1 || last_vols.len() != 1 || !(2..=6).contains(&middle_vols.len()) {
-        return Ok(None);
+    let k = middle_vols.len();
+    if !(2..=6).contains(&k) {
+        return Ok(Rar4SpanResolveOutcome::none(0));
     }
 
-    let first_vol = first_vols[0];
-    let last_vol = last_vols[0];
     let (Some(first_chunk), Some(last_chunk)) =
         (first_vol.info.chunks.last(), last_vol.info.chunks.first())
     else {
-        return Ok(None);
+        return Ok(Rar4SpanResolveOutcome::none(0));
     };
     if first_chunk.is_rar5
         || last_chunk.is_rar5
@@ -1003,29 +1040,12 @@ fn resolve_ambiguous_rar4_middle_order<'a>(
         || !last_chunk.has_crc32
         || first_chunk.encrypted != last_chunk.encrypted
         || first_chunk.rar4_salt != last_chunk.rar4_salt
+        || !rar4_split_chunks_compatible(first_chunk, last_chunk)
     {
-        return Ok(None);
+        return Ok(Rar4SpanResolveOutcome::none(0));
     }
 
-    let chunks_compatible = |a: &RarChunkHeaderRef, b: &RarChunkHeaderRef| -> bool {
-        a.filename == b.filename
-            || is_compatible_renamed_split_continuation(
-                a.is_rar5,
-                a.method,
-                a.encrypted,
-                a.is_solid,
-                a.unpacked_size,
-                a.unp_unknown,
-                a.rar4_salt,
-                a.rar5_crypt.as_ref(),
-                b,
-            )
-    };
-    if !chunks_compatible(first_chunk, last_chunk) {
-        return Ok(None);
-    }
-
-    let mut middle_chunks: Vec<&RarChunkHeaderRef> = Vec::with_capacity(middle_vols.len());
+    let mut middle_chunks: Vec<&RarChunkHeaderRef> = Vec::with_capacity(k);
     let mut middle_total_packed: u64 = 0;
     let mut unpacked_size: u64 = 0;
     if !first_chunk.unp_unknown {
@@ -1034,9 +1054,9 @@ fn resolve_ambiguous_rar4_middle_order<'a>(
     if !last_chunk.unp_unknown {
         unpacked_size = unpacked_size.max(last_chunk.unpacked_size);
     }
-    for mv in &middle_vols {
+    for mv in middle_vols {
         if mv.info.chunks.len() != 1 {
-            return Ok(None);
+            return Ok(Rar4SpanResolveOutcome::none(0));
         }
         let mc = &mv.info.chunks[0];
         if mc.is_rar5
@@ -1045,28 +1065,28 @@ fn resolve_ambiguous_rar4_middle_order<'a>(
             || mc.method != 0x30
             || mc.encrypted != first_chunk.encrypted
             || mc.rar4_salt != first_chunk.rar4_salt
-            || !chunks_compatible(first_chunk, mc)
+            || !rar4_split_chunks_compatible(first_chunk, mc)
         {
-            return Ok(None);
+            return Ok(Rar4SpanResolveOutcome::none(0));
         }
         if !mc.unp_unknown {
             unpacked_size = unpacked_size.max(mc.unpacked_size);
         }
         let Some(next_mid) = middle_total_packed.checked_add(mc.pack_size) else {
-            return Ok(None);
+            return Ok(Rar4SpanResolveOutcome::none(0));
         };
         middle_total_packed = next_mid;
         middle_chunks.push(mc);
     }
 
     if unpacked_size == 0 {
-        return Ok(None);
+        return Ok(Rar4SpanResolveOutcome::none(0));
     }
     let Some(last_offset) = first_chunk.pack_size.checked_add(middle_total_packed) else {
-        return Ok(None);
+        return Ok(Rar4SpanResolveOutcome::none(0));
     };
     let Some(total_packed) = last_offset.checked_add(last_chunk.pack_size) else {
-        return Ok(None);
+        return Ok(Rar4SpanResolveOutcome::none(0));
     };
     let last_offset_ok = if first_chunk.encrypted {
         // An encrypted stored RAR4 split may put only trailing AES-128-CBC padding bytes
@@ -1079,25 +1099,11 @@ fn resolve_ambiguous_rar4_middle_order<'a>(
     } else {
         last_offset <= unpacked_size
     };
-    if total_packed > MAX_OBFUSCATED_RAR4_CRC_REORDER_BYTES
-        || total_packed < unpacked_size
-        || !last_offset_ok
-    {
-        return Ok(None);
+    if total_packed > max_bytes || total_packed < unpacked_size || !last_offset_ok {
+        return Ok(Rar4SpanResolveOutcome::none(0));
     }
 
     let expected_crc32 = last_chunk.file_crc32;
-    let k = middle_vols.len();
-
-    let build_resolved = |perm: &[usize]| -> Vec<&'a ObfuscatedRarVolume> {
-        let mut out = Vec::with_capacity(k + 2);
-        out.push(first_vol);
-        for &idx in perm {
-            out.push(middle_vols[idx]);
-        }
-        out.push(last_vol);
-        out
-    };
 
     if !first_chunk.encrypted {
         let Some(first_hasher) = stream_hash_disk_slice(
@@ -1107,14 +1113,14 @@ fn resolve_ambiguous_rar4_middle_order<'a>(
             cancel,
         )?
         else {
-            return Ok(None);
+            return Ok(Rar4SpanResolveOutcome::none(total_packed));
         };
         let mut middle_hashers = Vec::with_capacity(k);
         for mc in &middle_chunks {
             let Some(h) =
                 stream_hash_disk_slice(&mc.volume_path, mc.data_offset, mc.pack_size, cancel)?
             else {
-                return Ok(None);
+                return Ok(Rar4SpanResolveOutcome::none(total_packed));
             };
             middle_hashers.push(h);
         }
@@ -1126,7 +1132,7 @@ fn resolve_ambiguous_rar4_middle_order<'a>(
             cancel,
         )?
         else {
-            return Ok(None);
+            return Ok(Rar4SpanResolveOutcome::none(total_packed));
         };
 
         let mut search = PlainPermSearch {
@@ -1142,33 +1148,39 @@ fn resolve_ambiguous_rar4_middle_order<'a>(
         search.dfs(0, first_hasher)?;
         if search.matches == 1 {
             if let Some(perm) = search.found {
-                return Ok(Some(build_resolved(&perm)));
+                return Ok(Rar4SpanResolveOutcome {
+                    matched: Some(Rar4SpanMatch {
+                        perm,
+                        matched_pw: None,
+                    }),
+                    used_bytes: total_packed,
+                });
             }
         }
-        return Ok(None);
+        return Ok(Rar4SpanResolveOutcome::none(total_packed));
     }
 
     let full_block_bytes = (total_packed / 16) * 16;
     if full_block_bytes < unpacked_size || total_packed - unpacked_size > 16 {
-        return Ok(None);
+        return Ok(Rar4SpanResolveOutcome::none(0));
     }
 
     let mut candidate_pws: Vec<&str> = Vec::new();
-    if let Some(pw) = unlocked_pw {
-        candidate_pws.push(pw);
-    } else {
-        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        for cand in passwords {
-            if seen.insert(cand.value.as_str()) {
-                candidate_pws.push(cand.value.as_str());
-            }
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    if let Some(pw) = preferred_pw {
+        if seen.insert(pw) {
+            candidate_pws.push(pw);
+        }
+    }
+    for cand in passwords {
+        if seen.insert(cand.value.as_str()) {
+            candidate_pws.push(cand.value.as_str());
         }
     }
     if candidate_pws.is_empty() {
-        return Ok(None);
+        return Ok(Rar4SpanResolveOutcome::none(0));
     }
 
-    let confirmed_rar350_mode = group.iter().find_map(|v| v.info.confirmed_rar350_mode);
     let p0 = (first_chunk.pack_size % 16) as usize;
     let mut phase_masks: Vec<u16> = Vec::with_capacity(k);
     for i in 0..k {
@@ -1186,6 +1198,7 @@ fn resolve_ambiguous_rar4_middle_order<'a>(
     let last_s = (16 - last_phase) % 16;
     let last_max_tail = unpacked_size.saturating_sub(last_offset + last_s as u64 + 16);
 
+    let mut disk_budget_used = 0u64;
     for pw in candidate_pws {
         let pw_long = pw.encode_utf16().count() >= 28;
         let modes: &[bool] = if let Some(m) = confirmed_rar350_mode {
@@ -1209,6 +1222,7 @@ fn resolve_ambiguous_rar4_middle_order<'a>(
                 cancel,
                 Some(&mut *key_cache),
             )?;
+            disk_budget_used = total_packed;
             let Some(mut first_arr) = precompute_encrypted_phase_chunks(
                 &first_chunk.volume_path,
                 first_chunk.data_offset,
@@ -1219,7 +1233,7 @@ fn resolve_ambiguous_rar4_middle_order<'a>(
                 cancel,
             )?
             else {
-                return Ok(None);
+                return Ok(Rar4SpanResolveOutcome::none(disk_budget_used));
             };
             let first_phase_chunk = first_arr[0].take().expect("phase 0 precomputed");
 
@@ -1235,7 +1249,7 @@ fn resolve_ambiguous_rar4_middle_order<'a>(
                     cancel,
                 )?
                 else {
-                    return Ok(None);
+                    return Ok(Rar4SpanResolveOutcome::none(disk_budget_used));
                 };
                 middle_phases.push(arr);
             }
@@ -1250,7 +1264,7 @@ fn resolve_ambiguous_rar4_middle_order<'a>(
                 cancel,
             )?
             else {
-                return Ok(None);
+                return Ok(Rar4SpanResolveOutcome::none(disk_budget_used));
             };
             let last_phase_chunk = last_arr[last_phase]
                 .take()
@@ -1286,13 +1300,131 @@ fn resolve_ambiguous_rar4_middle_order<'a>(
             search.dfs(0, init_state)?;
             if search.matches == 1 {
                 if let Some(perm) = search.found {
-                    return Ok(Some(build_resolved(&perm)));
+                    return Ok(Rar4SpanResolveOutcome {
+                        matched: Some(Rar4SpanMatch {
+                            perm,
+                            matched_pw: Some(pw.to_string()),
+                        }),
+                        used_bytes: total_packed,
+                    });
                 }
             }
         }
     }
 
-    Ok(None)
+    Ok(Rar4SpanResolveOutcome::none(disk_budget_used))
+}
+
+/// Fallback ordering for legacy pre-RAR3.6 obfuscated multi-volume RAR4 sets that lack
+/// `EARC_VOLNUMBER` (`volume_number == None` on all volumes).
+///
+/// Expects `group` to have already been chain-ordered by [`order_obfuscated_rar_group`], so every
+/// split file `F` spanning `2..=6` pure continuation-only middle volumes occupies a contiguous
+/// slice `[start_idx ..= end_idx]`. Scans every stored (`method == 0x30`) split-file span in the
+/// group and reorders its middle volumes in place whenever a unique permutation reproduces `F`'s
+/// whole-file CRC32.
+fn resolve_ambiguous_rar4_group_order<'a>(
+    group: &mut [&'a ObfuscatedRarVolume],
+    passwords: &[PasswordCandidate],
+    unlocked_pw: Option<&str>,
+    cancel: Option<&AtomicBool>,
+    key_cache: &mut RarKeyCache,
+) -> Result<()> {
+    check_cancelled(cancel)?;
+    if group.len() < 4 {
+        return Ok(());
+    }
+
+    let confirmed_rar350_mode = group.iter().find_map(|v| v.info.confirmed_rar350_mode);
+    // For `-hp` archives whose headers were already unlocked, only try `unlocked_pw` rather than
+    // spending KDF rounds on unrelated candidates if a span is corrupt or ambiguous.
+    let span_passwords: &[PasswordCandidate] = if unlocked_pw.is_some() {
+        &[]
+    } else {
+        passwords
+    };
+    let mut remaining_budget = MAX_OBFUSCATED_RAR4_CRC_REORDER_BYTES;
+    let mut known_pw: Option<String> = unlocked_pw.map(str::to_string);
+
+    let mut i = 0usize;
+    while i + 3 < group.len() {
+        check_cancelled(cancel)?;
+        let Some(start_chunk) = group[i].info.chunks.last() else {
+            i += 1;
+            continue;
+        };
+        if start_chunk.is_rar5
+            || start_chunk.split_before
+            || !start_chunk.split_after
+            || start_chunk.method != 0x30
+        {
+            i += 1;
+            continue;
+        }
+
+        let mut j = i + 1;
+        while j < group.len() {
+            let mv = group[j];
+            if mv.info.chunks.len() != 1 {
+                break;
+            }
+            let mc = &mv.info.chunks[0];
+            if mc.is_rar5
+                || !mc.split_before
+                || !mc.split_after
+                || mc.method != 0x30
+                || mc.encrypted != start_chunk.encrypted
+                || mc.rar4_salt != start_chunk.rar4_salt
+                || !rar4_split_chunks_compatible(start_chunk, mc)
+            {
+                break;
+            }
+            j += 1;
+        }
+
+        let mid_len = j - (i + 1);
+        if j < group.len() && (2..=6).contains(&mid_len) && remaining_budget > 0 {
+            let closes_span = group[j].info.chunks.first().is_some_and(|end_chunk| {
+                !end_chunk.is_rar5
+                    && end_chunk.split_before
+                    && !end_chunk.split_after
+                    && end_chunk.method == 0x30
+                    && end_chunk.has_crc32
+                    && end_chunk.encrypted == start_chunk.encrypted
+                    && end_chunk.rar4_salt == start_chunk.rar4_salt
+                    && rar4_split_chunks_compatible(start_chunk, end_chunk)
+            });
+            if closes_span {
+                let outcome = resolve_stored_rar4_span_middle_perm(
+                    group[i],
+                    &group[i + 1..j],
+                    group[j],
+                    span_passwords,
+                    known_pw.as_deref(),
+                    confirmed_rar350_mode,
+                    remaining_budget,
+                    cancel,
+                    key_cache,
+                )?;
+                remaining_budget = remaining_budget.saturating_sub(outcome.used_bytes);
+                if let Some(m) = outcome.matched {
+                    let reordered: Vec<&'a ObfuscatedRarVolume> =
+                        m.perm.iter().map(|&idx| group[i + 1 + idx]).collect();
+                    group[i + 1..j].copy_from_slice(&reordered);
+                    if known_pw.is_none() {
+                        known_pw = m.matched_pw;
+                    }
+                }
+            }
+        }
+
+        // Advance to `j` (not `j + 1`): `group[j]` may close this file in `chunks[0]` and start
+        // the next split file in `chunks.last()`, while `group[i + 1..j]` were single-chunk
+        // `split_before && split_after` continuations that cannot start a span.
+        i = j;
+    }
+
+    Ok(())
 }
 
 /// Discover and order RAR4/RAR5 volumes belonging to the same set, including obfuscated names.
@@ -1485,15 +1617,13 @@ pub fn discover_rar_volumes_with_passwords(
         .unwrap_or_else(|| vec![refs[0]]);
     order_obfuscated_rar_group(&mut matched, Some(first_volume));
     if !matched[0].info.is_rar5 && matched.iter().all(|v| v.info.volume_number.is_none()) {
-        if let Some(resolved) = resolve_ambiguous_rar4_middle_order(
-            &matched,
+        resolve_ambiguous_rar4_group_order(
+            &mut matched,
             passwords,
             unlocked_pw.as_deref(),
             cancel,
             &mut key_cache,
-        )? {
-            matched = resolved;
-        }
+        )?;
     }
     Ok(matched.into_iter().map(|v| v.path.clone()).collect())
 }
