@@ -266,6 +266,30 @@ fn wire_event_type(event: NotifyEvent) -> &'static str {
     }
 }
 
+const INVALID_TGRAM_TOKEN_ERR: &str =
+    "Invalid Telegram bot token format in tgram:// URL (expected <digits>:<token>)";
+
+fn percent_decode_utf8(input: &str) -> Result<String, ()> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(());
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16).ok_or(())? as u8;
+            let lo = (bytes[i + 2] as char).to_digit(16).ok_or(())? as u8;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| ())
+}
+
 /// Parse a Telegram Apprise URL (`tgram://<bot_token>/<chat_id>[/<chat_id>...]`) without going
 /// through `url::Url::parse`, because real Telegram Bot API tokens contain a colon
 /// (`<bot_id>:<secret>`) that generic URL parsers reject as an invalid port number.
@@ -292,23 +316,38 @@ fn parse_tgram_apprise_url(raw: &str) -> Result<(String, Vec<String>), String> {
         "tgram URL missing bot token (expected tgram://<bot_token>/<chat_id>)".to_string()
     })?;
 
-    // Strip an optional lowercase `bot` prefix only when followed by `<digits>:<secret>`.
-    let token = match raw_token.strip_prefix("bot") {
-        Some(rest)
-            if rest.split_once(':').is_some_and(|(id, secret)| {
-                !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) && !secret.is_empty()
-            }) =>
+    let decoded_token =
+        percent_decode_utf8(raw_token).map_err(|()| INVALID_TGRAM_TOKEN_ERR.to_string())?;
+
+    // Strip an optional case-insensitive `bot` prefix when followed by `<digits>:`.
+    let token = if decoded_token
+        .as_bytes()
+        .get(..3)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"bot"))
+    {
+        let rest = &decoded_token[3..];
+        if rest
+            .split_once(':')
+            .is_some_and(|(id, _)| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
         {
             rest
+        } else {
+            decoded_token.as_str()
         }
-        _ => raw_token,
+    } else {
+        decoded_token.as_str()
     };
 
-    if token.is_empty() || token.chars().any(char::is_whitespace) {
-        return Err(
-            "tgram URL has an invalid bot token (expected tgram://<bot_token>/<chat_id>)"
-                .to_string(),
-        );
+    let Some((bot_id, secret)) = token.split_once(':') else {
+        return Err(INVALID_TGRAM_TOKEN_ERR.to_string());
+    };
+    let valid_bot_id = !bot_id.is_empty() && bot_id.bytes().all(|b| b.is_ascii_digit());
+    let valid_secret = !secret.is_empty()
+        && secret
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if !valid_bot_id || !valid_secret {
+        return Err(INVALID_TGRAM_TOKEN_ERR.to_string());
     }
 
     let mut chat_ids: Vec<String> = segments.map(str::to_string).collect();
@@ -355,8 +394,10 @@ async fn send_apprise_url(
         let target = format!("https://api.telegram.org/bot{token}/sendMessage");
         let client = build_http_client(&cfg.proxy, &target, 15).map_err(|e| e.to_string())?;
         let text = format!("{title}\n{message}");
+        let mut errors = Vec::new();
+        let multi = chat_ids.len() > 1;
         for chat_id in &chat_ids {
-            let resp = client
+            let err_msg = match client
                 .post(&target)
                 .json(&serde_json::json!({
                     "chat_id": chat_id,
@@ -364,12 +405,23 @@ async fn send_apprise_url(
                 }))
                 .send()
                 .await
-                .map_err(|e| e.to_string())?;
-            if !resp.status().is_success() {
-                return Err(format!("Telegram API returned HTTP {}", resp.status()));
+            {
+                Ok(resp) if resp.status().is_success() => None,
+                Ok(resp) => Some(format!("Telegram API returned HTTP {}", resp.status())),
+                Err(e) => Some(e.without_url().to_string()),
+            };
+            if let Some(msg) = err_msg {
+                if multi {
+                    errors.push(format!("chat_id {chat_id}: {msg}"));
+                } else {
+                    errors.push(msg);
+                }
             }
         }
-        return Ok(());
+        if errors.is_empty() {
+            return Ok(());
+        }
+        return Err(errors.join("; "));
     }
 
     let parsed = Url::parse(trimmed).map_err(|e| format!("Invalid Apprise URL: {e}"))?;
@@ -413,7 +465,7 @@ async fn send_apprise_url(
                 ])
                 .send()
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| e.without_url().to_string())?;
             if resp.status().is_success() {
                 Ok(())
             } else {
@@ -433,7 +485,7 @@ async fn send_apprise_url(
                 .json(&serde_json::json!({ "title": title, "message": message, "priority": 5 }))
                 .send()
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| e.without_url().to_string())?;
             if resp.status().is_success() {
                 Ok(())
             } else {
@@ -453,7 +505,7 @@ async fn send_apprise_url(
                 .json(&serde_json::json!({ "device_key": key, "title": title, "body": message }))
                 .send()
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| e.without_url().to_string())?;
             if resp.status().is_success() {
                 Ok(())
             } else {
@@ -471,7 +523,7 @@ async fn send_apprise_url(
                 .json(&serde_json::json!({ "type": "note", "title": title, "body": message }))
                 .send()
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| e.without_url().to_string())?;
             if resp.status().is_success() {
                 Ok(())
             } else {
@@ -490,7 +542,7 @@ async fn send_apprise_url(
                 .body(message.to_string())
                 .send()
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| e.without_url().to_string())?;
             if resp.status().is_success() {
                 Ok(())
             } else {
@@ -507,7 +559,7 @@ async fn send_apprise_url(
                 .json(&serde_json::json!({ "content": format!("**{title}**\n{message}") }))
                 .send()
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| e.without_url().to_string())?;
             if resp.status().is_success() {
                 Ok(())
             } else {
@@ -524,7 +576,7 @@ async fn send_apprise_url(
                 .json(&serde_json::json!({ "text": format!("*{title}*\n{message}") }))
                 .send()
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| e.without_url().to_string())?;
             if resp.status().is_success() {
                 Ok(())
             } else {
@@ -666,7 +718,7 @@ async fn send_webhook(
     for (k, v) in headers {
         req = req.header(k, v);
     }
-    let resp = req.send().await.map_err(|e| e.to_string())?;
+    let resp = req.send().await.map_err(|e| e.without_url().to_string())?;
     if resp.status().is_success() {
         Ok(())
     } else {
@@ -1543,11 +1595,50 @@ mod tests {
         assert_eq!(tok, "123456789:AAH_RealBotToken");
         assert_eq!(chats, vec!["987654321"]);
 
-        // Uppercase `BOT` prefix is preserved (stripping is case-sensitive).
-        let (tok, chats) =
-            parse_tgram_apprise_url("tgram://BOT123456789:AAH_RealBotToken/987654321").unwrap();
-        assert_eq!(tok, "BOT123456789:AAH_RealBotToken");
-        assert_eq!(chats, vec!["987654321"]);
+        // Case-insensitive `bot` prefix stripping and percent-decoded `%3A`/`%3a` colons.
+        for raw in [
+            "tgram://BOT123456789:AAH_SecretToken-1/987654321",
+            "tgram://Bot123456789:AAH_SecretToken-1/987654321",
+            "tgram://123456789%3AAAH_SecretToken-1/987654321",
+            "tgram://123456789%3aAAH_SecretToken-1/987654321",
+            "tgram://BOT123456789%3AAAH_SecretToken-1/987654321",
+            "tgram://Bot123456789%3aAAH_SecretToken-1/987654321",
+        ] {
+            let (tok, chats) = parse_tgram_apprise_url(raw).unwrap_or_else(|e| {
+                panic!("expected valid tgram URL '{raw}' to parse, got error: {e}")
+            });
+            assert_eq!(tok, "123456789:AAH_SecretToken-1", "for input {raw}");
+            assert_eq!(chats, vec!["987654321"], "for input {raw}");
+        }
+
+        // Malformed tokens return a descriptive error that never echoes the raw token.
+        let err = parse_tgram_apprise_url("tgram://bad_secret_token_999/987654321").unwrap_err();
+        assert!(
+            !err.contains("bad_secret_token_999"),
+            "malformed bot token leaked in parse error: {err}"
+        );
+        for (bad_url, secret_marker) in [
+            (
+                "tgram://123456789:AAH_ExtraColon:99/987654321",
+                "AAH_ExtraColon",
+            ),
+            (
+                "tgram://123456789:AAH_Slash%2FInject/987654321",
+                "AAH_Slash",
+            ),
+            ("tgram://123456789%3/987654321", "123456789"),
+            ("tgram://notdigits:AAH_BadBotId/987654321", "AAH_BadBotId"),
+            (
+                "tgram://bot:AAH_MissingDigits/987654321",
+                "AAH_MissingDigits",
+            ),
+        ] {
+            let err = parse_tgram_apprise_url(bad_url).unwrap_err();
+            assert!(
+                !err.contains(secret_marker),
+                "secret marker '{secret_marker}' leaked for '{bad_url}': {err}"
+            );
+        }
 
         // Missing chat_id returns a descriptive error without leaking the bot token.
         let err = parse_tgram_apprise_url("tgram://123456789:AAH_RealBotToken").unwrap_err();
@@ -1594,43 +1685,90 @@ mod tests {
             "Telegram bot token leaked in delivery error: {err}"
         );
 
-        // 2. Valid `tgram://<id>:<secret>/<chat_id>` routed to a closed local proxy (no external
-        //    network) must pass URL parsing and redact the Telegram bot token on transport error.
+        // 2. Valid `tgram://` variants routed to a closed local loopback `https_proxy`
+        //    (no external network) must pass URL parsing and strip the URL/token from
+        //    reqwest transport errors.
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let closed_port = listener.local_addr().unwrap().port();
         drop(listener);
 
-        let mut cfg_proxy = Config::with_base_dir(tmp.path().join("tgram_valid_proxy"));
-        cfg_proxy.proxy.https_proxy = Some(format!("http://127.0.0.1:{closed_port}"));
-        cfg_proxy
+        let variants = [
+            "tgram://123456789:AAH_SecretToken-1/987654321",
+            "tgram://BOT123456789:AAH_SecretToken-1/987654321",
+            "tgram://Bot123456789:AAH_SecretToken-1/987654321",
+            "tgram://123456789%3AAAH_SecretToken-1/987654321",
+            "tgram://BOT123456789%3AAAH_SecretToken-1/987654321",
+        ];
+
+        for (idx, url) in variants.iter().enumerate() {
+            let mut cfg_proxy =
+                Config::with_base_dir(tmp.path().join(format!("tgram_proxy_{idx}")));
+            cfg_proxy.proxy.https_proxy = Some(format!("http://127.0.0.1:{closed_port}"));
+            cfg_proxy
+                .notifications
+                .push(nzbrush_core::config::NotificationChannel {
+                    name: format!("tg-valid-{idx}"),
+                    enabled: true,
+                    events: vec![NotifyEvent::Warning],
+                    categories: Vec::new(),
+                    kind: NotificationChannelKind::Apprise {
+                        urls: vec![(*url).into()],
+                    },
+                });
+
+            let records = notifier
+                .deliver(&cfg_proxy, NotifyEvent::Warning, "Warn", "Body", None, None)
+                .await;
+            assert_eq!(records.len(), 1, "for variant {url}");
+            assert!(!records[0].success, "for variant {url}");
+            let err = records[0].error.as_deref().unwrap_or("");
+            assert!(!err.is_empty(), "expected transport error for {url}");
+            assert!(
+                !err.to_ascii_lowercase().contains("invalid port"),
+                "valid tgram URL failed with port parse error ({url}): {err}"
+            );
+            assert!(
+                !err.contains("Invalid Telegram"),
+                "valid tgram URL failed token validation ({url}): {err}"
+            );
+            assert!(
+                !err.contains("AAH_SecretToken"),
+                "Telegram bot token leaked in transport error ({url}): {err}"
+            );
+            assert!(
+                !err.contains("api.telegram.org/bot"),
+                "Telegram bot URL leaked in transport error ({url}): {err}"
+            );
+        }
+
+        // 3. Multiple chat_ids attempt delivery to ALL targets and report every failure
+        //    without leaking the bot URL or token.
+        let mut cfg_multi = Config::with_base_dir(tmp.path().join("tgram_multi_chat"));
+        cfg_multi.proxy.https_proxy = Some(format!("http://127.0.0.1:{closed_port}"));
+        cfg_multi
             .notifications
             .push(nzbrush_core::config::NotificationChannel {
-                name: "tg-valid".into(),
+                name: "tg-multi".into(),
                 enabled: true,
                 events: vec![NotifyEvent::Warning],
                 categories: Vec::new(),
                 kind: NotificationChannelKind::Apprise {
-                    urls: vec!["tgram://123456789:AAH_RealBotToken/987654321".into()],
+                    urls: vec!["tgram://BOT123456789%3AAAH_SecretToken-1/111111/222222".into()],
                 },
             });
-
         let records = notifier
-            .deliver(&cfg_proxy, NotifyEvent::Warning, "Warn", "Body", None, None)
+            .deliver(&cfg_multi, NotifyEvent::Warning, "Warn", "Body", None, None)
             .await;
         assert_eq!(records.len(), 1);
         assert!(!records[0].success);
         let err = records[0].error.as_deref().unwrap_or("");
         assert!(
-            !err.to_ascii_lowercase().contains("invalid port"),
-            "valid tgram URL failed with port parse error: {err}"
+            err.contains("111111") && err.contains("222222"),
+            "expected delivery attempts for all chat_ids, got: {err}"
         );
         assert!(
-            !err.contains("AAH_RealBotToken"),
-            "Telegram bot token leaked in transport error: {err}"
-        );
-        assert!(
-            err.contains("api.telegram.org"),
-            "expected Telegram API delivery attempt through local proxy, got: {err}"
+            !err.contains("AAH_SecretToken") && !err.contains("api.telegram.org/bot"),
+            "Telegram secret or bot URL leaked in multi-chat error: {err}"
         );
     }
 }

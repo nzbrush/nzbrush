@@ -1378,6 +1378,7 @@ impl NzbEngine {
             let mut last_fired_key: Option<(i16, i16, i8, i8)> = None;
             let mut last_expiry_check_key: Option<(i16, i16, i8, i8)> = None;
             let expiry_dispatch_in_flight = Arc::new(AtomicBool::new(false));
+            let mut expiry_tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
             loop {
                 if sch_eng.is_shutdown_requested() {
                     break;
@@ -1396,6 +1397,7 @@ impl NzbEngine {
                     last_fired_key = Some(key);
                     let _ = sch_eng.run_schedules_at(now).await;
                 }
+                while expiry_tasks.try_join_next().is_some() {}
                 if last_expiry_check_key != Some(key)
                     && !sch_eng.is_shutdown_requested()
                     && expiry_dispatch_in_flight
@@ -1404,9 +1406,9 @@ impl NzbEngine {
                 {
                     last_expiry_check_key = Some(key);
                     let expiry_eng = sch_eng.clone();
-                    let in_flight = Arc::clone(&expiry_dispatch_in_flight);
-                    tokio::spawn(async move {
-                        let _guard = ExpiryDispatchGuard(in_flight);
+                    let guard = ExpiryDispatchGuard(Arc::clone(&expiry_dispatch_in_flight));
+                    expiry_tasks.spawn(async move {
+                        let _guard = guard;
                         let alerts = expiry_eng.check_and_notify_server_expiries().await;
                         for w in alerts {
                             tracing::warn!(component = "nntp", "{w}");
