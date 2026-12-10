@@ -323,6 +323,101 @@ fn par2_detection_sniffs_split_volume_extensions_but_skips_named_media() {
 }
 
 #[test]
+fn par2_detection_scans_zero_prefixed_extensionless_files_but_skips_named_and_non_par2() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let make_par2_pkt = |pkt_len: u64, pkt_type: &[u8; 16]| -> Vec<u8> {
+        let mut pkt = vec![0u8; pkt_len.max(64) as usize];
+        pkt[0..8].copy_from_slice(b"PAR2\0PKT");
+        pkt[8..16].copy_from_slice(&pkt_len.to_le_bytes());
+        pkt[48..64].copy_from_slice(pkt_type);
+        pkt
+    };
+    let valid_pkt = make_par2_pkt(128, b"PAR 2.0\0Main\0\0\0\0");
+
+    // (a) Extensionless zero-prefixed PAR2 file with valid `PAR2\0PKT` + `PAR 2.0\0` after a
+    // multi-chunk zero hole (exercises the 64 KiB all-zero fast skip).
+    let mut multi_chunk = vec![0u8; 128 * 1024 + 32];
+    multi_chunk.extend_from_slice(&valid_pkt);
+    let p_multi = dir.path().join("m5n6b7v8");
+    std::fs::write(&p_multi, &multi_chunk).unwrap();
+    assert!(
+        is_par2_file_path(&p_multi),
+        "zero-prefixed extensionless PAR2 file with valid packet after zero hole must be detected"
+    );
+
+    // (a2) Header straddling a 64 KiB read boundary (8-byte prefix + 64 KiB chunk - 10 bytes).
+    let mut boundary = vec![0u8; 8 + 64 * 1024 - 10];
+    boundary.extend_from_slice(&valid_pkt);
+    let p_boundary = dir.path().join("a9b8c7d6");
+    std::fs::write(&p_boundary, &boundary).unwrap();
+    assert!(
+        is_par2_file_path(&p_boundary),
+        "zero-prefixed extensionless PAR2 header straddling 64 KiB chunk boundary must be detected"
+    );
+
+    // (a3) Exact 64-byte packet ending right at EOF.
+    let mut at_eof = vec![0u8; 4096];
+    at_eof.extend_from_slice(&make_par2_pkt(64, b"PAR 2.0\0Creator\0"));
+    let p_eof = dir.path().join("e0f1a2b3");
+    std::fs::write(&p_eof, &at_eof).unwrap();
+    assert!(is_par2_file_path(&p_eof));
+
+    // (a4) Bogus `PAR2\0PKT` candidates (unaligned length, out-of-bounds length, wrong type prefix)
+    // must be rejected, unless followed by a genuine valid packet.
+    let mut bogus_only = vec![0u8; 4096];
+    let mut unaligned = vec![0u8; 68];
+    unaligned[0..8].copy_from_slice(b"PAR2\0PKT");
+    unaligned[8..16].copy_from_slice(&65u64.to_le_bytes());
+    unaligned[48..64].copy_from_slice(b"PAR 2.0\0Main\0\0\0\0");
+    bogus_only.extend_from_slice(&unaligned);
+    let mut oob = vec![0u8; 64];
+    oob[0..8].copy_from_slice(b"PAR2\0PKT");
+    oob[8..16].copy_from_slice(&4096u64.to_le_bytes());
+    oob[48..64].copy_from_slice(b"PAR 2.0\0RecvSlic");
+    bogus_only.extend_from_slice(&oob);
+    let wrong_type = make_par2_pkt(64, b"NOTPAR20Main\0\0\0\0");
+    bogus_only.extend_from_slice(&wrong_type);
+    let p_bogus = dir.path().join("boguspar2");
+    std::fs::write(&p_bogus, &bogus_only).unwrap();
+    assert!(
+        !is_par2_file_path(&p_bogus),
+        "malformed zero-prefixed PAR2 magic headers must not trigger false positive"
+    );
+
+    bogus_only.extend_from_slice(&valid_pkt);
+    std::fs::write(&p_bogus, &bogus_only).unwrap();
+    assert!(
+        is_par2_file_path(&p_bogus),
+        "valid PAR2 packet following bogus magic bytes must still be detected"
+    );
+
+    // (b) Extensionless zero-prefixed RAR/random data and all-zeros files -> false.
+    let mut zero_rar = vec![0u8; 16 * 1024];
+    zero_rar.extend_from_slice(b"Rar!\x1a\x07\x01\x00");
+    for i in 0..8192u32 {
+        zero_rar.push(((i.wrapping_mul(2654435761) >> 24) & 0xff) as u8);
+    }
+    let p_zero_rar = dir.path().join("c1d2e3f4");
+    std::fs::write(&p_zero_rar, &zero_rar).unwrap();
+    assert!(!is_par2_file_path(&p_zero_rar));
+
+    let p_all_zeros = dir.path().join("00000000");
+    std::fs::write(&p_all_zeros, vec![0u8; 96 * 1024]).unwrap();
+    assert!(!is_par2_file_path(&p_all_zeros));
+
+    // (c) Named `.rar` / `.mkv` zero-prefixed files are rejected by extension without scanning.
+    for named in ["release.part1.rar", "movie.mkv"] {
+        let p_named = dir.path().join(named);
+        std::fs::write(&p_named, &multi_chunk).unwrap();
+        assert!(
+            !is_par2_file_path(&p_named),
+            "{named} must be excluded by known non-PAR2 extension without scanning"
+        );
+    }
+}
+
+#[test]
 fn legacy_rar_rollover_candidates_entrypoints_and_pre_unpack_recovery() {
     use super::archive_ops::{
         collect_rar_candidates, find_archive_entrypoints, needs_pre_unpack_rar_recovery,

@@ -546,6 +546,78 @@ fn has_known_non_par2_extension(lower_name: &str) -> bool {
     )
 }
 
+fn is_all_zero(slice: &[u8]) -> bool {
+    let (chunks, remainder) = slice.as_chunks::<8>();
+    chunks.iter().all(|c| u64::from_ne_bytes(*c) == 0) && remainder.iter().all(|&b| b == 0)
+}
+
+/// Stream-scan a zero-prefixed file (starting at offset 8) in overlapping 64 KiB chunks for a
+/// valid 64-byte PAR2 packet header (`PAR2\0PKT`, `PAR 2.0\0` type prefix, aligned in-bounds len).
+/// All-zero chunks are skipped without scanning or copying.
+fn scan_zero_prefixed_par2_file(f: &mut std::fs::File, file_len: u64) -> bool {
+    use std::io::Read;
+
+    const PAR2_MAGIC: &[u8; 8] = b"PAR2\0PKT";
+    const PAR2_TYPE_PREFIX: &[u8; 8] = b"PAR 2.0\0";
+    const PAR2_HDR_LEN: usize = 64;
+    const CHUNK_LEN: usize = 64 * 1024;
+
+    if file_len < 8 + PAR2_HDR_LEN as u64 {
+        return false;
+    }
+
+    let mut buf = vec![0u8; CHUNK_LEN + PAR2_HDR_LEN - 1];
+    let mut buf_start = 8u64;
+    let mut carry = 0usize;
+
+    loop {
+        let n = match f.read(&mut buf[carry..carry + CHUNK_LEN]) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => return false,
+        };
+        let valid = carry + n;
+        if is_all_zero(&buf[..valid]) {
+            buf_start += valid as u64;
+            carry = 0;
+            continue;
+        }
+        if valid >= PAR2_HDR_LEN {
+            let limit = valid - PAR2_HDR_LEN + 1;
+            let mut rel = 0usize;
+            while rel < limit {
+                let Some(off) = buf[rel..limit].iter().position(|&b| b == b'P') else {
+                    break;
+                };
+                let cand = rel + off;
+                let hdr = &buf[cand..cand + PAR2_HDR_LEN];
+                if &hdr[0..8] == PAR2_MAGIC && &hdr[48..56] == PAR2_TYPE_PREFIX {
+                    let pkt_len = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+                    let pkt_off = buf_start + cand as u64;
+                    if pkt_len >= 64
+                        && pkt_len % 4 == 0
+                        && pkt_off
+                            .checked_add(pkt_len)
+                            .is_some_and(|end| end <= file_len)
+                    {
+                        return true;
+                    }
+                }
+                rel = cand + 1;
+            }
+        }
+        let keep = valid.min(PAR2_HDR_LEN - 1);
+        let advance = valid - keep;
+        if advance > 0 {
+            buf.copy_within(advance..valid, 0);
+            buf_start += advance as u64;
+        }
+        carry = keep;
+    }
+
+    false
+}
+
 pub(crate) fn is_par2_file_path(path: &Path) -> bool {
     let lower = path
         .file_name()
@@ -560,11 +632,27 @@ pub(crate) fn is_par2_file_path(path: &Path) -> bool {
     let Ok(mut f) = std::fs::File::open(path) else {
         return false;
     };
-    if f.metadata().map(|m| m.len() < 64).unwrap_or(true) {
+    let Ok(meta) = f.metadata() else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    let file_len = meta.len();
+    if file_len < 64 {
         return false;
     }
     let mut magic = [0u8; 8];
-    std::io::Read::read_exact(&mut f, &mut magic).is_ok() && &magic == b"PAR2\0PKT"
+    if std::io::Read::read_exact(&mut f, &mut magic).is_err() {
+        return false;
+    }
+    if &magic == b"PAR2\0PKT" {
+        return true;
+    }
+    if magic == [0u8; 8] {
+        return scan_zero_prefixed_par2_file(&mut f, file_len);
+    }
+    false
 }
 
 pub(super) fn find_par2_files(dir: &Path) -> Result<Vec<PathBuf>> {

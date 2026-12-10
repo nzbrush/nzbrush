@@ -4559,3 +4559,400 @@ async fn test_rar5_embedded_rr_repairs_missing_article_without_par2() {
         srv_b.abort();
     }
 }
+
+#[tokio::test]
+async fn test_extensionless_par2_missing_seg0_with_intact_data_completes() {
+    use nzbrush_core::archive::create_rar4_volumes_real;
+    use nzbrush_core::par2::create_par2_set;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let src_dir = tmp.path().join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+
+    let payload = test_deterministic_payload(0x0BF6_0001, 48 * 1024);
+    let vol_names = vec![
+        "release.part1.rar".to_string(),
+        "release.part2.rar".to_string(),
+    ];
+    let vol_paths = create_rar4_volumes_real(
+        &[("movie.mkv", payload.as_slice())],
+        &src_dir,
+        &vol_names,
+        false,
+        None,
+    )
+    .unwrap();
+    let par2_paths = create_par2_set(&vol_paths, &src_dir, "release", 4096, &[(0, 8)]).unwrap();
+    assert_eq!(par2_paths.len(), 2);
+
+    let par2_idx_bytes = std::fs::read(&par2_paths[0]).unwrap();
+    let par2_rec_bytes = std::fs::read(&par2_paths[1]).unwrap();
+    let vol1_bytes = std::fs::read(&vol_paths[0]).unwrap();
+    let vol2_bytes = std::fs::read(&vol_paths[1]).unwrap();
+
+    // Variant A: extensionless PAR2 recovery volume missing segment 0 while data is 100% intact,
+    // across serial/parallel and direct_write on/off modes.
+    for (label, serial, direct_write) in [
+        ("serial_dw_on", true, true),
+        ("parallel_dw_on", false, true),
+        ("serial_dw_off", true, false),
+    ] {
+        let (nzb_xml, mut bodies, file_mids) = build_multi_seg_nzb_fixture(
+            &format!("extless_par2_seg0_intact_{label}"),
+            &[
+                ("a1b2c3d4", vol1_bytes.as_slice(), 8192),
+                ("b2c3d4e5", vol2_bytes.as_slice(), 8192),
+                ("e5f60718", par2_idx_bytes.as_slice(), 16 * 1024),
+                ("m5n6b7v8", par2_rec_bytes.as_slice(), 8192),
+            ],
+        );
+        assert!(
+            file_mids[3].len() >= 3,
+            "recovery volume must span multiple segments"
+        );
+        // Drop ONLY segment 0 of the extensionless PAR2 recovery volume (datadrop=0).
+        assert!(bodies.remove(&file_mids[3][0]).is_some());
+
+        let (port, _requested, srv) = spawn_obf_par2_mock_nntp(bodies).await;
+        let mut cfg =
+            make_obf_par2_test_config(&tmp.path().join(format!("data_{label}")), port, serial);
+        cfg.direct_write = direct_write;
+        let engine = NzbEngine::new(cfg).unwrap();
+
+        let nzo_id = engine
+            .add_nzb_bytes(
+                &format!("intact_{label}.nzb"),
+                nzb_xml.as_bytes(),
+                AddJobOptions {
+                    name: Some(format!("ExtlessPar2Seg0Intact_{label}")),
+                    pp: Some(PostProcessLevel::Delete),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .nzo_ids[0]
+            .clone();
+
+        engine.run_until_idle().await.unwrap();
+
+        let done = engine.get_job(&nzo_id).unwrap().unwrap();
+        assert_eq!(
+            done.status,
+            JobStatus::Completed,
+            "{label}: intact data + extensionless PAR2 missing seg 0 must complete: fail_message={:?}, stage_log={:?}",
+            done.fail_message,
+            done.stage_log
+        );
+        assert!(done.fail_message.is_empty());
+        assert!(done.published);
+        let final_dir = done.final_dir.unwrap();
+        assert_eq!(std::fs::read(final_dir.join("movie.mkv")).unwrap(), payload);
+        assert!(
+            !final_dir.join("m5n6b7v8").exists(),
+            "{label}: damaged extensionless PAR2 volume must be cleaned up under Delete PP"
+        );
+        srv.abort();
+    }
+
+    // Variant B: index-only extensionless PAR2 (ZERO recovery slices anywhere in the job!)
+    // missing segment 0 while all data volumes are 100% intact must NOT falsely count as
+    // `missing_data_segments` and fail the intact download.
+    let mut doubled_idx = par2_idx_bytes.clone();
+    doubled_idx.extend_from_slice(&par2_idx_bytes);
+    let idx_seg_sz = par2_idx_bytes.len();
+    let (nzb_xml, mut bodies, file_mids) = build_multi_seg_nzb_fixture(
+        "extless_par2_idxonly_seg0_intact",
+        &[
+            ("a1b2c3d4", vol1_bytes.as_slice(), 8192),
+            ("b2c3d4e5", vol2_bytes.as_slice(), 8192),
+            ("m5n6b7v8", doubled_idx.as_slice(), idx_seg_sz),
+        ],
+    );
+    assert_eq!(file_mids[2].len(), 2);
+    // Drop segment 0 of the index-only extensionless PAR2 (segment 1 holds intact metadata packets
+    // with 0 recovery slices).
+    assert!(bodies.remove(&file_mids[2][0]).is_some());
+
+    let (port, _requested, srv) = spawn_obf_par2_mock_nntp(bodies).await;
+    let engine = NzbEngine::new(make_obf_par2_test_config(
+        &tmp.path().join("data_idxonly"),
+        port,
+        true,
+    ))
+    .unwrap();
+    let nzo_id = engine
+        .add_nzb_bytes(
+            "idxonly_seg0_intact.nzb",
+            nzb_xml.as_bytes(),
+            AddJobOptions {
+                name: Some("ExtlessIndexOnlyPar2Seg0Intact".into()),
+                pp: Some(PostProcessLevel::Delete),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .nzo_ids[0]
+        .clone();
+
+    engine.run_until_idle().await.unwrap();
+
+    let done = engine.get_job(&nzo_id).unwrap().unwrap();
+    assert_eq!(
+        done.status,
+        JobStatus::Completed,
+        "index-only extensionless PAR2 missing seg 0 must not fail a 100% intact download: fail_message={:?}, stage_log={:?}",
+        done.fail_message,
+        done.stage_log
+    );
+    assert!(done.fail_message.is_empty());
+    assert!(done.published);
+    let final_dir = done.final_dir.unwrap();
+    assert_eq!(std::fs::read(final_dir.join("movie.mkv")).unwrap(), payload);
+    srv.abort();
+}
+
+#[tokio::test]
+async fn test_extensionless_par2_missing_seg0_repairs_damaged_data_all_orderings() {
+    use nzbrush_core::archive::create_rar4_volumes_real;
+    use nzbrush_core::par2::create_par2_set;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let src_dir = tmp.path().join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+
+    let payload = test_deterministic_payload(0x0BF6_0002, 48 * 1024);
+    let vol_names = vec![
+        "release.part1.rar".to_string(),
+        "release.part2.rar".to_string(),
+    ];
+    let vol_paths = create_rar4_volumes_real(
+        &[("movie.mkv", payload.as_slice())],
+        &src_dir,
+        &vol_names,
+        false,
+        None,
+    )
+    .unwrap();
+    // 8 recovery blocks at 4 KiB slice size -> ~34 KiB recovery volume; at 8 KiB segments,
+    // dropping segment 0 wipes <= 2 blocks, leaving >= 5 intact recovery blocks to repair 2
+    // damaged data slices from one missing 8 KiB data segment.
+    let par2_paths = create_par2_set(&vol_paths, &src_dir, "release", 4096, &[(0, 8)]).unwrap();
+    assert_eq!(par2_paths.len(), 2);
+
+    let par2_idx_bytes = std::fs::read(&par2_paths[0]).unwrap();
+    let par2_rec_bytes = std::fs::read(&par2_paths[1]).unwrap();
+    let vol1_bytes = std::fs::read(&vol_paths[0]).unwrap();
+    let vol2_bytes = std::fs::read(&vol_paths[1]).unwrap();
+
+    #[derive(Clone, Copy)]
+    enum OrderingCase {
+        RecBeforeExtlessIndex,
+        ExtlessIndexBeforeRec,
+        NamedIndexBeforeRec,
+        NamedIndexBeforeRecDirectWriteOff,
+    }
+
+    let cases = [
+        (
+            "rec_first_serial",
+            OrderingCase::RecBeforeExtlessIndex,
+            true,
+        ),
+        (
+            "rec_first_parallel",
+            OrderingCase::RecBeforeExtlessIndex,
+            false,
+        ),
+        ("rec_last_serial", OrderingCase::ExtlessIndexBeforeRec, true),
+        (
+            "rec_last_parallel",
+            OrderingCase::ExtlessIndexBeforeRec,
+            false,
+        ),
+        ("named_idx_serial", OrderingCase::NamedIndexBeforeRec, true),
+        (
+            "named_idx_parallel",
+            OrderingCase::NamedIndexBeforeRec,
+            false,
+        ),
+        (
+            "named_idx_serial_dw_off",
+            OrderingCase::NamedIndexBeforeRecDirectWriteOff,
+            true,
+        ),
+    ];
+
+    for (label, ordering, serial) in cases {
+        let (files, data_idx, rec_idx) = match ordering {
+            OrderingCase::RecBeforeExtlessIndex => (
+                [
+                    ("m5n6b7v8", par2_rec_bytes.as_slice(), 8192),
+                    ("e5f60718", par2_idx_bytes.as_slice(), 16 * 1024),
+                    ("a1b2c3d4", vol1_bytes.as_slice(), 8192),
+                    ("b2c3d4e5", vol2_bytes.as_slice(), 8192),
+                ],
+                2,
+                0,
+            ),
+            OrderingCase::ExtlessIndexBeforeRec => (
+                [
+                    ("a1b2c3d4", vol1_bytes.as_slice(), 8192),
+                    ("b2c3d4e5", vol2_bytes.as_slice(), 8192),
+                    ("e5f60718", par2_idx_bytes.as_slice(), 16 * 1024),
+                    ("m5n6b7v8", par2_rec_bytes.as_slice(), 8192),
+                ],
+                0,
+                3,
+            ),
+            OrderingCase::NamedIndexBeforeRec | OrderingCase::NamedIndexBeforeRecDirectWriteOff => {
+                (
+                    [
+                        ("m5n6b7v8", par2_rec_bytes.as_slice(), 8192),
+                        ("set.par2", par2_idx_bytes.as_slice(), 16 * 1024),
+                        ("a1b2c3d4", vol1_bytes.as_slice(), 8192),
+                        ("b2c3d4e5", vol2_bytes.as_slice(), 8192),
+                    ],
+                    2,
+                    0,
+                )
+            }
+        };
+
+        let (nzb_xml, mut bodies, file_mids) =
+            build_multi_seg_nzb_fixture(&format!("extless_par2_seg0_repair_{label}"), &files);
+        assert!(file_mids[rec_idx].len() >= 3);
+        assert!(file_mids[data_idx].len() >= 3);
+        // Drop segment 0 of the extensionless PAR2 recovery volume AND segment 2 of vol1.
+        assert!(bodies.remove(&file_mids[rec_idx][0]).is_some());
+        assert!(bodies.remove(&file_mids[data_idx][1]).is_some());
+
+        let (port, _requested, srv) = spawn_obf_par2_mock_nntp(bodies).await;
+        let mut cfg =
+            make_obf_par2_test_config(&tmp.path().join(format!("data_{label}")), port, serial);
+        if matches!(ordering, OrderingCase::NamedIndexBeforeRecDirectWriteOff) {
+            cfg.direct_write = false;
+        }
+        let engine = NzbEngine::new(cfg).unwrap();
+
+        let nzo_id = engine
+            .add_nzb_bytes(
+                &format!("repair_{label}.nzb"),
+                nzb_xml.as_bytes(),
+                AddJobOptions {
+                    name: Some(format!("ExtlessPar2Seg0Repair_{label}")),
+                    pp: Some(PostProcessLevel::Delete),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .nzo_ids[0]
+            .clone();
+
+        engine.run_until_idle().await.unwrap();
+
+        let done = engine.get_job(&nzo_id).unwrap().unwrap();
+        assert_eq!(
+            done.status,
+            JobStatus::Completed,
+            "{label}: extensionless PAR2 recovery volume missing seg 0 must still repair damaged data using remaining recovery blocks: fail_message={:?}, stage_log={:?}",
+            done.fail_message,
+            done.stage_log
+        );
+        assert!(done.fail_message.is_empty());
+        assert!(done.published);
+        let final_dir = done.final_dir.unwrap();
+        assert_eq!(std::fs::read(final_dir.join("movie.mkv")).unwrap(), payload);
+        assert!(
+            !final_dir.join("m5n6b7v8").exists(),
+            "{label}: damaged extensionless PAR2 volume must be cleaned up under Delete PP"
+        );
+        srv.abort();
+    }
+}
+
+#[tokio::test]
+async fn test_extensionless_non_par2_missing_seg0_with_index_only_par2_still_fails() {
+    use nzbrush_core::archive::create_rar4_volumes_real;
+    use nzbrush_core::par2::create_par2_set;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let src_dir = tmp.path().join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+
+    let payload = test_deterministic_payload(0x0BF6_0003, 48 * 1024);
+    let vol_names = vec![
+        "release.part1.rar".to_string(),
+        "release.part2.rar".to_string(),
+    ];
+    let vol_paths = create_rar4_volumes_real(
+        &[("movie.mkv", payload.as_slice())],
+        &src_dir,
+        &vol_names,
+        false,
+        None,
+    )
+    .unwrap();
+    // Index-only PAR2 set with ZERO recovery blocks.
+    let par2_paths = create_par2_set(&vol_paths, &src_dir, "release", 4096, &[]).unwrap();
+    assert_eq!(par2_paths.len(), 1);
+
+    let par2_idx_bytes = std::fs::read(&par2_paths[0]).unwrap();
+    let vol1_bytes = std::fs::read(&vol_paths[0]).unwrap();
+    let vol2_bytes = std::fs::read(&vol_paths[1]).unwrap();
+
+    for (label, serial) in [("serial", true), ("parallel", false)] {
+        let (nzb_xml, mut bodies, file_mids) = build_multi_seg_nzb_fixture(
+            &format!("ctrl_extless_data_seg0_{label}"),
+            &[
+                ("set.par2", par2_idx_bytes.as_slice(), 16 * 1024),
+                ("a1b2c3d4", vol1_bytes.as_slice(), 8192),
+                ("b2c3d4e5", vol2_bytes.as_slice(), 8192),
+            ],
+        );
+        // Drop segment 0 of the extensionless non-PAR2 data volume (leaving zeros at offset 0).
+        assert!(bodies.remove(&file_mids[1][0]).is_some());
+
+        let (port, _requested, srv) = spawn_obf_par2_mock_nntp(bodies).await;
+        let engine = NzbEngine::new(make_obf_par2_test_config(
+            &tmp.path().join(format!("data_{label}")),
+            port,
+            serial,
+        ))
+        .unwrap();
+
+        let nzo_id = engine
+            .add_nzb_bytes(
+                &format!("ctrl_extless_seg0_{label}.nzb"),
+                nzb_xml.as_bytes(),
+                AddJobOptions {
+                    name: Some(format!("CtrlExtlessNonPar2Seg0_{label}")),
+                    pp: Some(PostProcessLevel::Delete),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .nzo_ids[0]
+            .clone();
+
+        engine.run_until_idle().await.unwrap();
+
+        let failed = engine.get_job(&nzo_id).unwrap().unwrap();
+        assert_eq!(
+            failed.status,
+            JobStatus::Failed,
+            "{label}: extensionless non-PAR2 data file missing seg 0 with 0 recovery blocks must fail"
+        );
+        assert_eq!(
+            failed.fail_message,
+            "Download failed - Not on your server(s)"
+        );
+        let hist = engine.store.get_history_item(&nzo_id).unwrap().unwrap();
+        assert_eq!(hist.status, "Failed");
+        assert_eq!(hist.fail_message, "Download failed - Not on your server(s)");
+        srv.abort();
+    }
+}

@@ -22,6 +22,9 @@ pub(super) struct ActiveFileState {
     pub(super) last_bind_attempt_gen: Option<u64>,
     /// Set once leading bytes confirm this file itself begins with `PAR2\0PKT`.
     pub(super) detected_par2_payload: bool,
+    /// Number of missing/failed segments of this file added to `missing_data_segments`
+    /// (refunded if on-disk inspection later identifies this obfuscated file as PAR2).
+    pub(super) counted_missing_data_segs: usize,
     /// Number of segments rejected due to overlapping byte ranges (resolved at file finalization).
     pub(super) overlap_reject_count: usize,
 }
@@ -2841,39 +2844,74 @@ pub(super) async fn finalize_or_defer_active_file(
     )?;
 
     // Flush pending bytes so we can detect obfuscated PAR2 magic or perform a final `hash_16k` check.
-    if let Err(NzbError::DiskFull(msg)) = af.assembler.flush_all() {
-        return Ok(Some(DownloadPhaseOutcome::PausedByDiskFull(msg)));
-    }
-    let is_par2_on_disk =
-        af.detected_par2_payload || is_par2_file_on_disk(af.file.is_par2, &af.fpath);
+    let pre_flush_ok = match af.assembler.flush_all() {
+        Ok(()) => true,
+        Err(NzbError::DiskFull(msg)) => {
+            return Ok(Some(DownloadPhaseOutcome::PausedByDiskFull(msg)));
+        }
+        Err(_) => false,
+    };
+    let pre_check_file_len = af
+        .fpath
+        .metadata()
+        .ok()
+        .filter(|m| m.is_file())
+        .map(|m| m.len());
 
-    // Parse PAR2 metadata packets AT MOST ONCE off the async worker thread (skipping multi-MB
+    // Detect PAR2 files (including zero-prefixed obfuscated PAR2 files missing segment 0) and
+    // parse PAR2 metadata packets AT MOST ONCE off the async worker thread (skipping multi-MB
     // `RecvSlic` bodies via `seek`), reusing `loaded_par2_sets` for both conflict resolution and
     // registration, and simultaneously detecting whether this file contains PAR2 recovery slices
     // (critical for obfuscated `<random>.par2` or extensionless PAR2 recovery volumes).
-    let (loaded_par2_sets, file_has_recovery_slices) = if is_par2_on_disk && af.fpath.is_file() {
-        let p = af.fpath.clone();
-        let declared_is_par2 = af.file.is_par2;
-        let span = tracing::error_span!("checkpoint", nzo_id = %job.nzo_id);
-        tokio::task::spawn_blocking(move || {
-            let _enter = span.enter();
-            let sets = load_par2_metadata_files(std::slice::from_ref(&p)).ok();
-            let has_recovery = sets
-                .as_ref()
-                .is_some_and(|s| s.values().any(|set| !set.recovery_slices.is_empty()))
-                || file_has_par2_recovery_slices_with_scan(&p, declared_is_par2);
-            (sets, has_recovery)
-        })
-        .await
-        .unwrap_or((None, false))
-    } else {
-        (None, false)
-    };
+    let (mut is_par2_on_disk, mut loaded_par2_sets, file_has_recovery_slices) =
+        if af.detected_par2_payload || af.file.is_par2 {
+            if pre_check_file_len.is_some() {
+                let p = af.fpath.clone();
+                let span = tracing::error_span!("checkpoint", nzo_id = %job.nzo_id);
+                let (sets, has_recovery) = tokio::task::spawn_blocking(move || {
+                    let _enter = span.enter();
+                    let sets = load_par2_metadata_files(std::slice::from_ref(&p)).ok();
+                    let has_recovery = sets
+                        .as_ref()
+                        .is_some_and(|s| s.values().any(|set| !set.recovery_slices.is_empty()))
+                        || file_has_par2_recovery_slices_with_scan(&p, true);
+                    (sets, has_recovery)
+                })
+                .await
+                .unwrap_or((None, false));
+                (true, sets, has_recovery)
+            } else {
+                (true, None, false)
+            }
+        } else if pre_check_file_len.is_some() {
+            let p = af.fpath.clone();
+            let span = tracing::error_span!("checkpoint", nzo_id = %job.nzo_id);
+            tokio::task::spawn_blocking(move || {
+                let _enter = span.enter();
+                if !is_par2_file_on_disk(false, &p) {
+                    return (false, None, false);
+                }
+                let sets = load_par2_metadata_files(std::slice::from_ref(&p)).ok();
+                let has_recovery = sets
+                    .as_ref()
+                    .is_some_and(|s| s.values().any(|set| !set.recovery_slices.is_empty()))
+                    || file_has_par2_recovery_slices_with_scan(&p, true);
+                (true, sets, has_recovery)
+            })
+            .await
+            .unwrap_or((false, None, false))
+        } else {
+            (false, None, false)
+        };
+    if is_par2_on_disk && af.counted_missing_data_segs > 0 {
+        *missing_data_segments = missing_data_segments.saturating_sub(af.counted_missing_data_segs);
+        af.counted_missing_data_segs = 0;
+    }
     if file_has_recovery_slices {
         *has_confirmed_recovery = true;
     }
     uninspected_recovery_candidates.remove(&af.file.file_index);
-    let effective_has_recovery =
+    let mut effective_has_recovery =
         *has_confirmed_recovery || !uninspected_recovery_candidates.is_empty();
 
     if is_par2_on_disk
@@ -2937,41 +2975,44 @@ pub(super) async fn finalize_or_defer_active_file(
 
     // Even if a `.par2` volume had a missing middle segment (gap) or tentative size conflict,
     // register any valid MD5-authenticated metadata packets present on disk!
-    let register_loaded_par2 = async |streaming_par2: &mut StreamingPar2Verifier,
-                                      job: &mut JobRecord,
-                                      active_files: &mut HashMap<usize, ActiveFileState>,
-                                      deferred_tentative: &mut Vec<DeferredTentativeFile>,
-                                      direct_unpacker: &mut Option<DirectUnpacker>,
-                                      completed_for_du: &mut BTreeMap<usize, Option<PathBuf>>,
-                                      next_du_order: &mut usize,
-                                      missing_data_segments: &mut usize|
-           -> Result<Option<DownloadPhaseOutcome>> {
-        if let Some(ref sets) = loaded_par2_sets {
-            let mut registered_any = false;
-            for set in sets.values() {
-                streaming_par2.register_set(set);
-                registered_any = true;
+    let register_loaded_par2 =
+        async |sets_opt: Option<&HashMap<[u8; 16], nzbrush_core::par2::Par2Set>>,
+               effective_has_recovery: bool,
+               streaming_par2: &mut StreamingPar2Verifier,
+               job: &mut JobRecord,
+               active_files: &mut HashMap<usize, ActiveFileState>,
+               deferred_tentative: &mut Vec<DeferredTentativeFile>,
+               direct_unpacker: &mut Option<DirectUnpacker>,
+               completed_for_du: &mut BTreeMap<usize, Option<PathBuf>>,
+               next_du_order: &mut usize,
+               missing_data_segments: &mut usize|
+               -> Result<Option<DownloadPhaseOutcome>> {
+            if let Some(sets) = sets_opt {
+                let mut registered_any = false;
+                for set in sets.values() {
+                    streaming_par2.register_set(set);
+                    registered_any = true;
+                }
+                if registered_any {
+                    return reconcile_newly_registered_par2(
+                        store,
+                        job,
+                        cfg,
+                        active_files,
+                        deferred_tentative,
+                        streaming_par2,
+                        direct_unpacker,
+                        completed_for_du,
+                        next_du_order,
+                        missing_data_segments,
+                        metrics,
+                        effective_has_recovery,
+                    )
+                    .await;
+                }
             }
-            if registered_any {
-                return reconcile_newly_registered_par2(
-                    store,
-                    job,
-                    cfg,
-                    active_files,
-                    deferred_tentative,
-                    streaming_par2,
-                    direct_unpacker,
-                    completed_for_du,
-                    next_du_order,
-                    missing_data_segments,
-                    metrics,
-                    effective_has_recovery,
-                )
-                .await;
-            }
-        }
-        Ok(None)
-    };
+            Ok(None)
+        };
 
     match af.assembler.finalize() {
         Ok(_fin) => {
@@ -2984,6 +3025,8 @@ pub(super) async fn finalize_or_defer_active_file(
             )?;
             if is_par2_on_disk {
                 if let Some(fail_out) = register_loaded_par2(
+                    loaded_par2_sets.as_ref(),
+                    effective_has_recovery,
                     streaming_par2,
                     job,
                     active_files,
@@ -3011,17 +3054,67 @@ pub(super) async fn finalize_or_defer_active_file(
         Err(e) => {
             let had_tentative_conflict = af.assembler.has_tentative_size_conflict();
             let had_overlap_conflict = af.assembler.overlap_conflict().is_some();
+            let had_pending_before_err_flush = af.assembler.cached_bytes() > 0;
+            let _ = af.assembler.flush_all();
+            let _ = af.assembler.flush_available();
+            af.assembler.close_open_file();
+
+            let post_flush_file_len = af
+                .fpath
+                .metadata()
+                .ok()
+                .filter(|m| m.is_file())
+                .map(|m| m.len());
+            if !is_par2_on_disk
+                && post_flush_file_len.is_some()
+                && (!pre_flush_ok
+                    || had_pending_before_err_flush
+                    || post_flush_file_len != pre_check_file_len)
+            {
+                let p = af.fpath.clone();
+                let declared_is_par2 = af.file.is_par2;
+                let span = tracing::error_span!("checkpoint", nzo_id = %job.nzo_id);
+                let (detected_now, sets_now, has_rec_now) =
+                    tokio::task::spawn_blocking(move || {
+                        let _enter = span.enter();
+                        if !is_par2_file_on_disk(declared_is_par2, &p) {
+                            return (false, None, false);
+                        }
+                        let sets = load_par2_metadata_files(std::slice::from_ref(&p)).ok();
+                        let has_recovery = sets
+                            .as_ref()
+                            .is_some_and(|s| s.values().any(|set| !set.recovery_slices.is_empty()))
+                            || file_has_par2_recovery_slices_with_scan(&p, true);
+                        (true, sets, has_recovery)
+                    })
+                    .await
+                    .unwrap_or((false, None, false));
+                if detected_now {
+                    is_par2_on_disk = true;
+                    loaded_par2_sets = sets_now;
+                    if has_rec_now {
+                        *has_confirmed_recovery = true;
+                        effective_has_recovery = true;
+                    }
+                    if af.counted_missing_data_segs > 0 {
+                        *missing_data_segments =
+                            missing_data_segments.saturating_sub(af.counted_missing_data_segs);
+                        af.counted_missing_data_segs = 0;
+                    }
+                }
+            }
+
             if (had_tentative_conflict || had_overlap_conflict) && !is_par2_on_disk {
                 job.warnings.push(format!(
                     "File '{}' failed assembly verification: {e}",
                     af.file.filename
                 ));
             }
-            let _ = af.assembler.flush_available();
-            af.assembler.close_open_file();
 
             if is_par2_on_disk {
                 if let Some(fail_out) = register_loaded_par2(
+                    loaded_par2_sets.as_ref(),
+                    effective_has_recovery,
                     streaming_par2,
                     job,
                     active_files,
@@ -3064,8 +3157,10 @@ pub(super) async fn finalize_or_defer_active_file(
                     }
                 }
             }
-            if let Some(ref mut du) = direct_unpacker {
-                du.abort("Incomplete/corrupt volume requires PAR2 repair");
+            if !is_par2_on_disk {
+                if let Some(ref mut du) = direct_unpacker {
+                    du.abort("Incomplete/corrupt volume requires PAR2 repair");
+                }
             }
             completed_for_du.insert(af.order_idx, None);
             drain_direct_unpack_ordered(

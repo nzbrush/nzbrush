@@ -1023,6 +1023,7 @@ impl NzbEngine {
                             cached_prefix_16k_md5: None,
                             last_bind_attempt_gen: None,
                             detected_par2_payload: false,
+                            counted_missing_data_segs: 0,
                             overlap_reject_count: 0,
                         };
                         let has_more_files = !pending_files.is_empty() || !active_files.is_empty();
@@ -1151,6 +1152,7 @@ impl NzbEngine {
                             cached_prefix_16k_md5: None,
                             last_bind_attempt_gen: None,
                             detected_par2_payload: false,
+                            counted_missing_data_segs: 0,
                             overlap_reject_count: 0,
                         },
                     );
@@ -1489,7 +1491,6 @@ impl NzbEngine {
                                 break;
                             }
 
-                            missing_data_segments += 1;
                             segments_missing = segments_missing.saturating_add(1);
 
                             let file_idx = meta.file_index;
@@ -1497,6 +1498,13 @@ impl NzbEngine {
                             let attempts = meta.attempts + 1;
                             let mut finished_file = false;
                             if let Some(af) = active_files.get_mut(&file_idx) {
+                                if !(af.file.is_par2
+                                    || af.file.is_par2_recovery
+                                    || af.detected_par2_payload)
+                                {
+                                    missing_data_segments += 1;
+                                    af.counted_missing_data_segs += 1;
+                                }
                                 record_file_missing(
                                     &mut file_missing_segs,
                                     &file_total_segs,
@@ -1573,6 +1581,8 @@ impl NzbEngine {
                                 }
                                 af.remaining_segments = af.remaining_segments.saturating_sub(1);
                                 finished_file = af.remaining_segments == 0;
+                            } else {
+                                missing_data_segments += 1;
                             }
                             if finished_file {
                                 if let Some(mut af) = active_files.remove(&file_idx) {
@@ -1794,6 +1804,9 @@ impl NzbEngine {
                             let frame_offset = frame.offset;
                             let frame_crc32 = frame.actual_crc32;
                             let single_part_exact_len = frame.part.is_none().then_some(decoded_len);
+                            let starts_with_par2_magic = frame_offset == 0
+                                && frame.data.len() >= 8
+                                && &frame.data[..8] == b"PAR2\0PKT";
                             // If PAR2 metadata arrived while this segment was decoding in parallel,
                             // compute slice verification against the current authoritative boundary.
                             if cfg.par2_streaming_verify
@@ -1820,6 +1833,14 @@ impl NzbEngine {
                                 frame.declared_file_crc32,
                             ) {
                                 Ok(accepted_new) => {
+                                    if starts_with_par2_magic && !af.detected_par2_payload {
+                                        af.detected_par2_payload = true;
+                                        if af.counted_missing_data_segs > 0 {
+                                            missing_data_segments = missing_data_segments
+                                                .saturating_sub(af.counted_missing_data_segs);
+                                            af.counted_missing_data_segs = 0;
+                                        }
+                                    }
                                     // Only accepted, non-conflicting ranges count toward verified PAR2 slices.
                                     if accepted_new && cfg.par2_streaming_verify && !af.file.is_par2
                                     {
@@ -1978,7 +1999,13 @@ impl NzbEngine {
                                     if is_overlap_err {
                                         af.overlap_reject_count += 1;
                                     } else {
-                                        missing_data_segments += 1;
+                                        if !(af.file.is_par2
+                                            || af.file.is_par2_recovery
+                                            || af.detected_par2_payload)
+                                        {
+                                            missing_data_segments += 1;
+                                            af.counted_missing_data_segs += 1;
+                                        }
                                         segments_missing = segments_missing.saturating_add(1);
                                         record_file_missing(
                                             &mut file_missing_segs,
@@ -2014,7 +2041,13 @@ impl NzbEngine {
                                 "Segment {} of '{}' failed integrity check: {e}",
                                 meta.seg_number, af.file.filename
                             ));
-                            missing_data_segments += 1;
+                            if !(af.file.is_par2
+                                || af.file.is_par2_recovery
+                                || af.detected_par2_payload)
+                            {
+                                missing_data_segments += 1;
+                                af.counted_missing_data_segs += 1;
+                            }
                             segments_missing = segments_missing.saturating_add(1);
                             record_file_missing(
                                 &mut file_missing_segs,
@@ -2732,11 +2765,15 @@ impl NzbEngine {
                         return true;
                     }
                 }
-                !incomplete_names.is_empty()
-                    && incomplete_names.iter().all(|fname| {
-                        let p = work_dir_scan.join(fname);
+                let non_par2_incomplete: Vec<PathBuf> = incomplete_names
+                    .iter()
+                    .map(|fname| work_dir_scan.join(fname))
+                    .filter(|p| !crate::postproc::is_par2_file_path(p))
+                    .collect();
+                !non_par2_incomplete.is_empty()
+                    && non_par2_incomplete.iter().all(|p| {
                         p.is_file()
-                            && nzbrush_core::rar_recovery::file_has_embedded_rar_recovery_record(&p)
+                            && nzbrush_core::rar_recovery::file_has_embedded_rar_recovery_record(p)
                     })
             })
             .await
