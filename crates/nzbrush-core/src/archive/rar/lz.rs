@@ -1,6 +1,8 @@
 //! Pure-Rust RAR 2.9 / RAR 3.x / RAR 4.x (`UnpVer == 29`) and RAR 2.0 / RAR 2.6 (`UnpVer == 20/26`)
 //! streaming LZ77 + Canonical Huffman decompressors, RAR4 `LHD_UNICODE` filename decoder, and RAR 2.9 encoder.
 
+use super::ppmd::ModelPpm;
+use super::vm::{RarVmEngine, VM_MEMSIZE};
 use crate::error::{NzbError, Result};
 use std::io::{Cursor, Read, Write};
 
@@ -12,6 +14,8 @@ const RAR29_WINDOW_SIZE: usize = 1 << 22; // 4 MiB max RAR 2.9 / 3.x / 4.x dicti
 /// Common MSB-first bit source abstraction for slice and streaming readers.
 pub(crate) trait BitSource {
     fn read_bits(&mut self, n: usize) -> Result<u32>;
+    /// Read 8 bits, returning `(0, true)` on clean EOF instead of error (required by PPMd range coder).
+    fn read_byte_or_zero(&mut self) -> Result<(u8, bool)>;
     fn align_byte(&mut self) -> Result<()>;
     /// Current 64-bit register holding `bit_cnt()` unread bits left-aligned at the MSB
     /// (lower bits zeroed on EOF).
@@ -150,6 +154,27 @@ impl BitSource for MsbBitReader<'_> {
         self.bit_pos += n;
         Ok(val)
     }
+
+    #[inline(always)]
+    fn read_byte_or_zero(&mut self) -> Result<(u8, bool)> {
+        if self.bit_cnt < 8 {
+            self.refill_slice();
+            if self.bit_cnt < 8 {
+                let rem = self.bit_cnt as usize;
+                if rem > 0 {
+                    self.bit_buf = 0;
+                    self.bit_cnt = 0;
+                    self.bit_pos += rem;
+                }
+                return Ok((0, true));
+            }
+        }
+        let val = (self.bit_buf >> 56) as u8;
+        self.bit_buf <<= 8;
+        self.bit_cnt -= 8;
+        self.bit_pos += 8;
+        Ok((val, false))
+    }
 }
 
 /// Buffered streaming MSB-first 64-bit register bitstream reader over any `std::io::Read` (64 KiB buffer).
@@ -281,6 +306,22 @@ impl<R: Read> BitSource for StreamingBitReader<R> {
         self.bit_buf <<= n;
         self.bit_cnt -= n as u32;
         Ok(val)
+    }
+
+    #[inline(always)]
+    fn read_byte_or_zero(&mut self) -> Result<(u8, bool)> {
+        if self.bit_cnt < 8 {
+            self.refill_inner()?;
+            if self.bit_cnt < 8 {
+                self.bit_buf = 0;
+                self.bit_cnt = 0;
+                return Ok((0, true));
+            }
+        }
+        let val = (self.bit_buf >> 56) as u8;
+        self.bit_buf <<= 8;
+        self.bit_cnt -= 8;
+        Ok((val, false))
     }
 }
 
@@ -463,7 +504,7 @@ impl CanonHuff {
             }
         }
         Err(NzbError::Archive(
-            "Invalid canonical Huffman code in RAR4 stream".into(),
+            "Invalid canonical Huffman code in RAR stream".into(),
         ))
     }
 
@@ -605,20 +646,94 @@ impl SlidingWindow {
         }
         Ok(count as u64)
     }
+    /// Copy a single chunk of up to `n` bytes from `dist` bytes back inside the circular window
+    /// without flushing. Caller must ensure `dist` is valid and `n <= self.size - self.write_pos`.
+    #[inline]
+    fn copy_match_chunk_raw(&mut self, dist: usize, n: usize) {
+        let start = self.write_pos;
+        let src = (start + self.size - dist) & self.mask;
+        if dist == 1 {
+            let value = self.buf[src];
+            self.buf[start..start + n].fill(value);
+        } else if dist >= n && src + n <= self.size {
+            if n <= 16 {
+                for i in 0..n {
+                    self.buf[start + i] = self.buf[src + i];
+                }
+            } else {
+                self.buf.copy_within(src..src + n, start);
+            }
+        } else {
+            let mut written = n.min(dist);
+            let first = written.min(self.size - src);
+            self.buf.copy_within(src..src + first, start);
+            if written > first {
+                self.buf.copy_within(..written - first, start + first);
+            }
+            while written < n {
+                let more = written.min(n - written);
+                self.buf.copy_within(start..start + more, start + written);
+                written += more;
+            }
+        }
+        self.write_pos = (start + n) & self.mask;
+        self.pending += n;
+        self.total_written += n as u64;
+    }
+
+    #[inline]
+    fn write_area_to<W: Write>(&self, start: usize, len: usize, out: &mut W) -> Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        if start + len <= self.size {
+            out.write_all(&self.buf[start..start + len])?;
+        } else {
+            let first = self.size - start;
+            out.write_all(&self.buf[start..self.size])?;
+            out.write_all(&self.buf[..len - first])?;
+        }
+        Ok(())
+    }
+}
+
+/// Decode a legacy non-Unicode RAR4 filename: accept valid UTF-8 directly, otherwise decode
+/// single-byte Windows-1252 / Latin-1 without U+FFFD replacement corruption.
+fn decode_rar4_legacy_name(raw: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(raw) {
+        return s.replace('\\', "/");
+    }
+    const CP1252_80_9F: [char; 32] = [
+        '\u{20AC}', '\u{0081}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}',
+        '\u{2021}', '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{008D}',
+        '\u{017D}', '\u{008F}', '\u{0090}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}',
+        '\u{2022}', '\u{2013}', '\u{2014}', '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}',
+        '\u{0153}', '\u{009D}', '\u{017E}', '\u{0178}',
+    ];
+    let mut out = String::with_capacity(raw.len());
+    for &b in raw {
+        let ch = match b {
+            b'\\' => '/',
+            0x80..=0x9F => CP1252_80_9F[(b - 0x80) as usize],
+            _ => b as char,
+        };
+        out.push(ch);
+    }
+    out
 }
 
 /// Decode RAR4 `LHD_UNICODE` (flag `0x0200`) packed filename (`ascii\0encoded`).
 pub fn decode_rar4_unicode_name(raw_name: &[u8], is_unicode_flag: bool) -> String {
     if !is_unicode_flag {
-        return String::from_utf8_lossy(raw_name).replace('\\', "/");
+        return decode_rar4_legacy_name(raw_name);
     }
     let Some(nul_pos) = raw_name.iter().position(|&b| b == 0) else {
-        return String::from_utf8_lossy(raw_name).replace('\\', "/");
+        return decode_rar4_legacy_name(raw_name);
     };
     let ascii = &raw_name[..nul_pos];
     let enc = &raw_name[nul_pos + 1..];
     if enc.is_empty() {
-        return String::from_utf8_lossy(ascii).replace('\\', "/");
+        return decode_rar4_legacy_name(ascii);
     }
 
     let high_byte = (enc[0] as u16) << 8;
@@ -696,7 +811,7 @@ pub fn decode_rar4_unicode_name(raw_name: &[u8], is_unicode_flag: bool) -> Strin
     }
 
     if utf16.is_empty() {
-        String::from_utf8_lossy(ascii).replace('\\', "/")
+        decode_rar4_legacy_name(ascii)
     } else {
         String::from_utf16_lossy(&utf16).replace('\\', "/")
     }
@@ -746,8 +861,9 @@ const DBITS20: [usize; 48] = [
     13, 14, 14, 15, 15, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
 ];
 
-/// Stateful streaming RAR 2.9 / RAR 3.x / RAR 4.x (`UnpVer == 29`) LZ77 + Canonical Huffman decoder
-/// with a fixed 4 MiB circular sliding window supporting solid archives across consecutive files.
+/// Stateful streaming RAR 2.9 / RAR 3.x / RAR 4.x (`UnpVer == 29`) LZ77, Canonical Huffman,
+/// PPMd-H, and RarVM filter decoder with a fixed 4 MiB circular sliding window supporting solid
+/// archives across consecutive files.
 pub struct Rar29Decoder {
     window: SlidingWindow,
     old_table: [u8; 404],
@@ -761,6 +877,11 @@ pub struct Rar29Decoder {
     last_length: usize,
     low_dist_rep_count: usize,
     prev_low_dist: usize,
+    ppm_mode: bool,
+    ppm_esc_char: u8,
+    ppm: ModelPpm,
+    vm: RarVmEngine,
+    written_file_size: u64,
 }
 
 impl Default for Rar29Decoder {
@@ -776,8 +897,9 @@ impl Rar29Decoder {
 
     pub(crate) fn with_window_size(window_size: usize) -> Self {
         let size = window_size
+            .saturating_add(1024)
             .next_power_of_two()
-            .clamp(WINDOW_FLUSH_THRESHOLD * 2, RAR29_WINDOW_SIZE);
+            .clamp(512 * 1024, RAR29_WINDOW_SIZE);
         Self {
             window: SlidingWindow::new(size),
             old_table: [0u8; 404],
@@ -791,6 +913,11 @@ impl Rar29Decoder {
             last_length: 0,
             low_dist_rep_count: 0,
             prev_low_dist: 0,
+            ppm_mode: false,
+            ppm_esc_char: 2,
+            ppm: ModelPpm::new(),
+            vm: RarVmEngine::new(),
+            written_file_size: 0,
         }
     }
 
@@ -819,6 +946,274 @@ impl Rar29Decoder {
         self.decode_from_bits(&mut br, unpacked_size, solid, out)
     }
 
+    #[inline]
+    fn flush_threshold(&self) -> usize {
+        if self.vm.has_pending_filters() {
+            self.window.size - 512
+        } else {
+            WINDOW_FLUSH_THRESHOLD
+        }
+    }
+
+    /// Returns how many more bytes must enter the sliding window before the next active
+    /// (non-`next_window`) pending VM filter block is completely decoded and ready to execute.
+    /// Returns `Some(0)` if it is already ready, or `None` if no active pending filter exists.
+    fn bytes_until_first_pending_filter_end(&self) -> Option<usize> {
+        let win_size = self.window.size;
+        let win_mask = self.window.mask;
+        let wr_ptr = (self.window.write_pos + win_size - self.window.pending) & win_mask;
+        let write_size = self.window.pending;
+        for slot in &self.vm.prg_stack {
+            let Some(flt) = slot.as_ref() else {
+                continue;
+            };
+            if flt.next_window {
+                continue;
+            }
+            let block_start = flt.block_start & win_mask;
+            let dist = block_start.wrapping_sub(wr_ptr) & win_mask;
+            let needed = dist.saturating_add(flt.block_length);
+            return Some(needed.saturating_sub(write_size));
+        }
+        None
+    }
+
+    #[inline]
+    fn has_ready_pending_filter(&self) -> bool {
+        self.bytes_until_first_pending_filter_end() == Some(0)
+    }
+
+    #[inline]
+    fn flush_output<W: Write>(&mut self, out: &mut W, final_flush: bool) -> Result<()> {
+        if !self.vm.has_pending_filters() {
+            let pending = self.window.pending as u64;
+            self.window.flush_to(out)?;
+            self.written_file_size += pending;
+            return Ok(());
+        }
+        self.flush_with_filters(out, final_flush)
+    }
+
+    fn flush_with_filters<W: Write>(&mut self, out: &mut W, final_flush: bool) -> Result<()> {
+        let win_size = self.window.size;
+        let win_mask = self.window.mask;
+        let mut wr_ptr = (self.window.write_pos + win_size - self.window.pending) & win_mask;
+        let mut write_size = self.window.pending;
+
+        if write_size == 0 {
+            if final_flush {
+                self.vm.reset_prg_stack();
+            }
+            return Ok(());
+        }
+
+        let stack_len = self.vm.prg_stack.len();
+        let mut i = 0usize;
+        while i < stack_len {
+            let Some(flt_ref) = self.vm.prg_stack[i].as_mut() else {
+                i += 1;
+                continue;
+            };
+            if flt_ref.next_window {
+                flt_ref.next_window = false;
+                i += 1;
+                continue;
+            }
+            let block_start = flt_ref.block_start & win_mask;
+            let block_length = flt_ref.block_length;
+            let dist_to_block = block_start.wrapping_sub(wr_ptr) & win_mask;
+            if dist_to_block < write_size {
+                if dist_to_block > 0 {
+                    self.window.write_area_to(wr_ptr, dist_to_block, out)?;
+                    self.written_file_size += dist_to_block as u64;
+                    wr_ptr = block_start;
+                    write_size -= dist_to_block;
+                }
+                if block_length <= write_size {
+                    let mut flt = self.vm.prg_stack[i].take().unwrap();
+                    self.vm.set_memory_from_circular(
+                        &self.window.buf,
+                        block_start,
+                        block_length,
+                        win_size,
+                    );
+                    let (mut filt_off, mut filt_len) = self
+                        .vm
+                        .execute_stack_filter(&mut flt, self.written_file_size)?;
+
+                    // Execute any chained filters targeting the exact same block_start and output size.
+                    while i + 1 < stack_len {
+                        let should_chain = matches!(
+                            &self.vm.prg_stack[i + 1],
+                            Some(next)
+                                if (next.block_start & win_mask) == block_start
+                                    && next.block_length == filt_len
+                                    && !next.next_window
+                        );
+                        if !should_chain {
+                            break;
+                        }
+                        i += 1;
+                        let mut next_flt = self.vm.prg_stack[i].take().unwrap();
+                        self.vm.copy_within_mem(filt_off, 0, filt_len);
+                        let (off, len) = self
+                            .vm
+                            .execute_stack_filter(&mut next_flt, self.written_file_size)?;
+                        filt_off = off;
+                        filt_len = len;
+                    }
+
+                    if filt_len > 0 {
+                        out.write_all(&self.vm.mem[filt_off..filt_off + filt_len])?;
+                        self.written_file_size += filt_len as u64;
+                    }
+                    wr_ptr = (block_start + block_length) & win_mask;
+                    write_size -= block_length;
+                } else if final_flush {
+                    // End of file reached before the declared filter block completed; flush remaining
+                    // decoded bytes unfiltered and let the caller's length/CRC check validate.
+                    break;
+                } else {
+                    if block_length > win_size - 512 {
+                        return Err(NzbError::Archive(
+                            "RAR4 VM filter block length exceeds sliding window capacity".into(),
+                        ));
+                    }
+                    for slot in &mut self.vm.prg_stack[i..stack_len] {
+                        if let Some(f) = slot.as_mut() {
+                            f.next_window = false;
+                        }
+                    }
+                    self.vm.prg_stack.retain(|slot| slot.is_some());
+                    self.window.pending = write_size;
+                    return Ok(());
+                }
+            }
+            i += 1;
+        }
+
+        if write_size > 0 {
+            self.window.write_area_to(wr_ptr, write_size, out)?;
+            self.written_file_size += write_size as u64;
+        }
+        self.window.pending = 0;
+        if final_flush {
+            self.vm.reset_prg_stack();
+        } else {
+            self.vm.prg_stack.retain(|slot| slot.is_some());
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn push_byte_29<W: Write>(&mut self, b: u8, out: &mut W) -> Result<()> {
+        if self.window.pending >= self.flush_threshold() {
+            self.flush_output(out, false)?;
+        }
+        let wp = self.window.write_pos;
+        self.window.buf[wp] = b;
+        self.window.write_pos = (wp + 1) & self.window.mask;
+        self.window.pending += 1;
+        self.window.total_written += 1;
+        if self.window.pending >= self.flush_threshold() {
+            self.flush_output(out, false)?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn copy_match_29<W: Write>(&mut self, dist: usize, length: usize, out: &mut W) -> Result<u64> {
+        if dist == 0 || dist > self.window.size || (dist as u64) > self.window.total_written {
+            return Err(NzbError::Archive(format!(
+                "Invalid RAR4 LZ distance {dist} at window pos {}",
+                self.window.total_written
+            )));
+        }
+        let mut left = length;
+        while left != 0 {
+            if self.window.pending >= self.flush_threshold() {
+                self.flush_output(out, false)?;
+            }
+            let avail = self.flush_threshold() - self.window.pending;
+            let n = left
+                .min(self.window.size - self.window.write_pos)
+                .min(avail);
+            self.window.copy_match_chunk_raw(dist, n);
+            left -= n;
+            if self.window.pending >= self.flush_threshold() {
+                self.flush_output(out, false)?;
+            }
+        }
+        Ok(length as u64)
+    }
+
+    fn read_vm_code<B: BitSource>(&mut self, br: &mut B) -> Result<()> {
+        let first_byte = br.read_bits(8)? as u8;
+        let mut length = ((first_byte & 7) as usize) + 1;
+        if length == 7 {
+            length = (br.read_bits(8)? as usize) + 7;
+        } else if length == 8 {
+            length = br.read_bits(16)? as usize;
+        }
+        if length == 0 {
+            return Err(NzbError::Archive("Empty RAR4 VM filter block".into()));
+        }
+        let mut vm_code = vec![0u8; length];
+        for b in &mut vm_code {
+            *b = br.read_bits(8)? as u8;
+        }
+        self.vm.add_vm_code(
+            first_byte,
+            &vm_code,
+            self.window.write_pos,
+            self.window.pending,
+            self.window.size,
+            self.window.mask,
+        )
+    }
+
+    fn read_vm_code_ppm<B: BitSource>(&mut self, br: &mut B) -> Result<()> {
+        let fb = self.ppm.decode_char(br)?;
+        if fb < 0 {
+            return Err(NzbError::Archive("Truncated RAR4 PPMd VM header".into()));
+        }
+        let first_byte = fb as u8;
+        let mut length = ((first_byte & 7) as usize) + 1;
+        if length == 7 {
+            let b1 = self.ppm.decode_char(br)?;
+            if b1 < 0 {
+                return Err(NzbError::Archive("Truncated RAR4 PPMd VM length".into()));
+            }
+            length = (b1 as usize) + 7;
+        } else if length == 8 {
+            let b1 = self.ppm.decode_char(br)?;
+            let b2 = self.ppm.decode_char(br)?;
+            if b1 < 0 || b2 < 0 {
+                return Err(NzbError::Archive("Truncated RAR4 PPMd VM length".into()));
+            }
+            length = ((b1 as usize) << 8) | (b2 as usize);
+        }
+        if length == 0 {
+            return Err(NzbError::Archive("Empty RAR4 PPMd VM filter block".into()));
+        }
+        let mut vm_code = vec![0u8; length];
+        for b in &mut vm_code {
+            let ch = self.ppm.decode_char(br)?;
+            if ch < 0 {
+                return Err(NzbError::Archive("Truncated RAR4 PPMd VM payload".into()));
+            }
+            *b = ch as u8;
+        }
+        self.vm.add_vm_code(
+            first_byte,
+            &vm_code,
+            self.window.write_pos,
+            self.window.pending,
+            self.window.size,
+            self.window.mask,
+        )
+    }
+
     fn decode_from_bits<B: BitSource, W: Write>(
         &mut self,
         br: &mut B,
@@ -826,10 +1221,8 @@ impl Rar29Decoder {
         solid: bool,
         out: &mut W,
     ) -> Result<u64> {
-        if unpacked_size == 0 {
-            return Ok(0);
-        }
         self.window.ensure_allocated();
+        self.written_file_size = 0;
         if !solid {
             self.window.reset();
             self.old_table = [0u8; 404];
@@ -839,21 +1232,162 @@ impl Rar29Decoder {
             self.last_length = 0;
             self.low_dist_rep_count = 0;
             self.prev_low_dist = 0;
+            self.ppm_mode = false;
+            self.ppm_esc_char = 2;
+            self.vm.init_filters();
+        } else {
+            self.vm.reset_prg_stack();
+        }
+        if unpacked_size == 0 {
+            return Ok(0);
         }
 
         let (ref ddecode, ref dbits) = RAR29_DIST_TABLES;
-        let mut produced = 0u64;
+        let max_decoded_guard = unpacked_size
+            .saturating_mul(2)
+            .saturating_add((VM_MEMSIZE as u64) * 2);
+        let mut decoded_in_file = 0u64;
 
         if !self.tables_ready {
             self.read_tables29(br)?;
         }
 
-        while produced < unpacked_size {
+        loop {
+            if self.vm.has_pending_filters()
+                && self.written_file_size + (self.window.pending as u64) >= unpacked_size
+                && self.has_ready_pending_filter()
+            {
+                self.flush_output(out, false)?;
+            }
+            if self.written_file_size > unpacked_size || decoded_in_file > max_decoded_guard {
+                return Err(NzbError::Archive(format!(
+                    "RAR 2.9 decompressed stream exceeded expected size {unpacked_size}"
+                )));
+            }
+            let at_expected_no_filters = !self.vm.has_pending_filters()
+                && self.written_file_size + (self.window.pending as u64) >= unpacked_size;
+
+            if self.ppm_mode {
+                if at_expected_no_filters {
+                    // Already produced all `unpacked_size` bytes with no pending VM filters.
+                    // Consume an optional trailing `Esc 2` EOF marker (keeping solid PPMd model
+                    // state aligned), but stop cleanly on EOF or AES-128-CBC padding bytes.
+                    if let Ok(ch) = self.ppm.decode_char(br) {
+                        if ch == self.ppm_esc_char as i32 {
+                            let _ = self.ppm.decode_char(br);
+                        }
+                    }
+                    break;
+                }
+                let ch = self.ppm.decode_char(br)?;
+                if ch < 0 {
+                    self.ppm.cleanup();
+                    self.ppm_mode = false;
+                    return Err(NzbError::Archive("Invalid RAR 2.9 PPMd symbol".into()));
+                }
+                let ch_u8 = ch as u8;
+                if ch_u8 == self.ppm_esc_char {
+                    let next_ch = self.ppm.decode_char(br)?;
+                    match next_ch {
+                        0 => {
+                            self.read_tables29(br)?;
+                            continue;
+                        }
+                        2 => break,
+                        -1 => {
+                            self.ppm.cleanup();
+                            self.ppm_mode = false;
+                            return Err(NzbError::Archive(
+                                "Truncated RAR 2.9 PPMd escape sequence".into(),
+                            ));
+                        }
+                        3 => {
+                            self.read_vm_code_ppm(br)?;
+                            continue;
+                        }
+                        4 => {
+                            let mut dist = 0usize;
+                            for _ in 0..3 {
+                                let b = self.ppm.decode_char(br)?;
+                                if b < 0 {
+                                    return Err(NzbError::Archive(
+                                        "Truncated RAR 2.9 PPMd LZ distance".into(),
+                                    ));
+                                }
+                                dist = (dist << 8) | (b as usize);
+                            }
+                            let len_b = self.ppm.decode_char(br)?;
+                            if len_b < 0 {
+                                return Err(NzbError::Archive(
+                                    "Truncated RAR 2.9 PPMd LZ length".into(),
+                                ));
+                            }
+                            let length =
+                                self.clamp_match_len((len_b as usize) + 32, unpacked_size)?;
+                            decoded_in_file += self.copy_match_29(dist + 2, length, out)?;
+                            continue;
+                        }
+                        5 => {
+                            let len_b = self.ppm.decode_char(br)?;
+                            if len_b < 0 {
+                                return Err(NzbError::Archive(
+                                    "Truncated RAR 2.9 PPMd RLE length".into(),
+                                ));
+                            }
+                            let length =
+                                self.clamp_match_len((len_b as usize) + 4, unpacked_size)?;
+                            decoded_in_file += self.copy_match_29(1, length, out)?;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+                self.push_byte_29(ch_u8, out)?;
+                decoded_in_file += 1;
+                continue;
+            }
+
+            // LZ mode
+            if at_expected_no_filters {
+                // Already produced all `unpacked_size` bytes with no pending VM filters.
+                // Consume an optional trailing `sym == 256` end-of-block marker (preserving
+                // `tables_ready` for solid archives), but stop cleanly on EOF, trailing zero
+                // bits in the final byte, or AES-128-CBC padding bytes (matching UNRAR).
+                if let Ok(256) = self.main_tbl.decode(br) {
+                    if let Ok(0) = br.read_bits(1) {
+                        if let Ok(bit1) = br.read_bits(1) {
+                            self.tables_ready = bit1 == 0;
+                        }
+                    }
+                }
+                break;
+            }
             let mut sym = self.main_tbl.decode(br)? as usize;
             if sym < 256 {
+                if self.window.pending >= self.flush_threshold() {
+                    self.flush_output(out, false)?;
+                }
+                let flush_thresh = self.flush_threshold();
+                let max_bytes = if self.vm.has_pending_filters() {
+                    let guard_rem = max_decoded_guard.saturating_sub(decoded_in_file);
+                    match self.bytes_until_first_pending_filter_end() {
+                        Some(n) if n > 0 => guard_rem.min(n as u64),
+                        _ => guard_rem,
+                    }
+                } else {
+                    unpacked_size
+                        .saturating_sub(self.written_file_size + (self.window.pending as u64))
+                };
+                if max_bytes == 0 {
+                    // Already at exact unpacked_size without pending filters, yet stream emitted
+                    // an extra literal instead of EOF marker (sym 256).
+                    return Err(NzbError::Archive(format!(
+                        "RAR 2.9 decompressed length overflow beyond {unpacked_size}"
+                    )));
+                }
                 let win = &mut self.window;
-                let max_run = (unpacked_size - produced)
-                    .min((WINDOW_FLUSH_THRESHOLD - win.pending) as u64)
+                let max_run = max_bytes
+                    .min((flush_thresh - win.pending) as u64)
                     .min((win.size - win.write_pos) as u64) as usize;
                 let mut wp = win.write_pos;
                 let end_wp = wp + max_run;
@@ -887,9 +1421,9 @@ impl Rar29Decoder {
                 win.write_pos = wp & win.mask;
                 win.pending += written;
                 win.total_written += written as u64;
-                produced += written as u64;
-                if win.pending >= WINDOW_FLUSH_THRESHOLD {
-                    win.flush_to(out)?;
+                decoded_in_file += written as u64;
+                if self.window.pending >= self.flush_threshold() {
+                    self.flush_output(out, false)?;
                 }
                 if let Some(s) = next_sym {
                     sym = s;
@@ -901,26 +1435,19 @@ impl Rar29Decoder {
                 // End-of-block / table switch (ReadEndOfBlock)
                 let bit0 = br.read_bits(1)?;
                 if bit0 == 1 {
+                    self.tables_ready = false;
                     self.read_tables29(br)?;
                 } else {
                     let bit1 = br.read_bits(1)?;
-                    if bit1 != 0 {
-                        self.tables_ready = false;
-                    }
+                    self.tables_ready = bit1 == 0;
                     break;
                 }
             } else if sym == 257 {
-                return Err(NzbError::Archive(
-                    "RAR4 VM filter bytecode block encountered".into(),
-                ));
+                self.read_vm_code(br)?;
             } else if sym == 258 {
                 if self.last_length != 0 {
-                    produced += self.window.copy_match(
-                        self.last_dist,
-                        self.last_length,
-                        unpacked_size - produced,
-                        out,
-                    )?;
+                    let len = self.clamp_match_len(self.last_length, unpacked_size)?;
+                    decoded_in_file += self.copy_match_29(self.last_dist, len, out)?;
                 }
             } else if (259..263).contains(&sym) {
                 let idx = sym - 259; // 0 = most recent, 1 = 2nd, 2 = 3rd, 3 = 4th
@@ -938,9 +1465,8 @@ impl Rar29Decoder {
                 }
                 self.last_dist = dist;
                 self.last_length = length;
-                produced += self
-                    .window
-                    .copy_match(dist, length, unpacked_size - produced, out)?;
+                let len = self.clamp_match_len(length, unpacked_size)?;
+                decoded_in_file += self.copy_match_29(dist, len, out)?;
             } else if (263..271).contains(&sym) {
                 let sd_idx = sym - 263;
                 let mut dist = SDDECODE[sd_idx] + 1;
@@ -951,9 +1477,8 @@ impl Rar29Decoder {
                 self.insert_old_dist(dist);
                 self.last_dist = dist;
                 self.last_length = 2;
-                produced += self
-                    .window
-                    .copy_match(dist, 2, unpacked_size - produced, out)?;
+                let len = self.clamp_match_len(2, unpacked_size)?;
+                decoded_in_file += self.copy_match_29(dist, len, out)?;
             } else if (271..299).contains(&sym) {
                 let len_slot = sym - 271;
                 let mut length = LDECODE[len_slot] + 3;
@@ -995,9 +1520,8 @@ impl Rar29Decoder {
                 self.insert_old_dist(dist);
                 self.last_dist = dist;
                 self.last_length = length;
-                produced += self
-                    .window
-                    .copy_match(dist, length, unpacked_size - produced, out)?;
+                let len = self.clamp_match_len(length, unpacked_size)?;
+                decoded_in_file += self.copy_match_29(dist, len, out)?;
             } else {
                 return Err(NzbError::Archive(format!(
                     "Invalid RAR 2.9 main symbol {sym}"
@@ -1005,13 +1529,31 @@ impl Rar29Decoder {
             }
         }
 
-        self.window.flush_to(out)?;
-        if produced != unpacked_size {
+        self.flush_output(out, true)?;
+        if self.written_file_size != unpacked_size {
             return Err(NzbError::Archive(format!(
-                "RAR 2.9 decompressed length mismatch: expected {unpacked_size}, got {produced}"
+                "RAR 2.9 decompressed length mismatch: expected {unpacked_size}, got {}",
+                self.written_file_size
             )));
         }
-        Ok(produced)
+        Ok(self.written_file_size)
+    }
+
+    #[inline]
+    fn clamp_match_len(&self, length: usize, unpacked_size: u64) -> Result<usize> {
+        if self.vm.has_pending_filters() {
+            Ok(length)
+        } else {
+            let rem =
+                unpacked_size.saturating_sub(self.written_file_size + (self.window.pending as u64));
+            let clamped = (length as u64).min(rem) as usize;
+            if length > 0 && clamped == 0 {
+                return Err(NzbError::Archive(format!(
+                    "RAR 2.9 decompressed length overflow beyond {unpacked_size}"
+                )));
+            }
+            Ok(clamped)
+        }
     }
 
     fn insert_old_dist(&mut self, dist: usize) {
@@ -1032,11 +1574,18 @@ impl Rar29Decoder {
         br.align_byte()?;
         let is_ppmd = br.read_bits(1)? != 0;
         if is_ppmd {
-            return Err(NzbError::Archive(
-                "RAR 2.9 PPMd sub-block not supported in pure-Rust LZ decoder".into(),
-            ));
+            let lo7 = br.read_bits(7)? as u8;
+            let max_order_byte = 0x80 | lo7;
+            self.ppm
+                .decode_init(br, max_order_byte, &mut self.ppm_esc_char)?;
+            self.ppm_mode = true;
+            // Leave tables_ready = false so the next solid file calls read_tables29 to
+            // re-initialize the PPMd range coder (or switch back to LZ).
+            self.tables_ready = false;
+            return Ok(());
         }
 
+        self.ppm_mode = false;
         self.low_dist_rep_count = 0;
         self.prev_low_dist = 0;
         let keep_old = br.read_bits(1)? != 0;

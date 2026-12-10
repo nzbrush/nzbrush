@@ -7,8 +7,10 @@ mod crypto;
 mod decode;
 mod headers;
 pub mod lz;
+mod ppmd;
 #[cfg(test)]
 mod tests;
+mod vm;
 
 pub use blake2sp::Blake2spHasher;
 pub use codec::{
