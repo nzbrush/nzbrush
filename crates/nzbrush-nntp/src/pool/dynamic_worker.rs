@@ -140,6 +140,8 @@ impl ProviderPool {
                                     biased;
                                     _ = provider.wait_high_priority_start() => {
                                         hp_preempted = true;
+                                        #[cfg(test)]
+                                        provider.notify_test_hp_preempt_fired().await;
                                         None
                                     }
                                     res = pop_or_wait_dynamic_work(

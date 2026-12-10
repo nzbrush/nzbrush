@@ -11,6 +11,63 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::OwnedSemaphorePermit;
 
+#[cfg(test)]
+pub(super) struct HpPreemptTestHook {
+    hit_flag: std::sync::atomic::AtomicBool,
+    hit_notify: tokio::sync::Notify,
+    release_flag: std::sync::atomic::AtomicBool,
+    release_notify: tokio::sync::Notify,
+}
+
+#[cfg(test)]
+impl HpPreemptTestHook {
+    pub(super) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            hit_flag: std::sync::atomic::AtomicBool::new(false),
+            hit_notify: tokio::sync::Notify::new(),
+            release_flag: std::sync::atomic::AtomicBool::new(false),
+            release_notify: tokio::sync::Notify::new(),
+        })
+    }
+
+    pub(super) async fn wait_hit(&self) {
+        loop {
+            let notified = self.hit_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.hit_flag.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    pub(super) fn release(&self) {
+        self.release_flag
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.release_notify.notify_waiters();
+    }
+
+    pub(super) async fn on_preempt_fired(&self) {
+        if self
+            .hit_flag
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return;
+        }
+        self.hit_notify.notify_waiters();
+        loop {
+            let notified = self.release_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.release_flag.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
 /// Live runtime state for one configured NNTP provider, composing its configuration,
 /// health/backoff state machine, traffic statistics, and connection slots.
 pub struct ProviderRuntime {
@@ -18,6 +75,8 @@ pub struct ProviderRuntime {
     health: ProviderHealth,
     stats: ProviderStats,
     slots: Arc<ConnSlots>,
+    #[cfg(test)]
+    hp_preempt_hook: Mutex<Option<Arc<HpPreemptTestHook>>>,
 }
 
 impl ProviderRuntime {
@@ -28,6 +87,8 @@ impl ProviderRuntime {
             health: ProviderHealth::new(initial_stats.and_then(|s| s.last_error.clone())),
             stats: ProviderStats::new(initial_stats),
             slots: Arc::new(ConnSlots::new(max_conns)),
+            #[cfg(test)]
+            hp_preempt_hook: Mutex::new(None),
         }
     }
 
@@ -347,6 +408,19 @@ impl ProviderRuntime {
 
     pub(super) fn enter_high_priority(&self) -> HighPriorityGuard {
         self.slots.enter_high_priority()
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_hp_preempt_hook(&self, hook: Option<Arc<HpPreemptTestHook>>) {
+        *self.hp_preempt_hook.lock() = hook;
+    }
+
+    #[cfg(test)]
+    pub(super) async fn notify_test_hp_preempt_fired(&self) {
+        let hook = { self.hp_preempt_hook.lock().clone() };
+        if let Some(hook) = hook {
+            hook.on_preempt_fired().await;
+        }
     }
 
     pub(super) async fn with_limit_probe<F, Fut, T>(&self, f: F) -> T
