@@ -1372,3 +1372,338 @@ fn zero_slice_donor_not_claimed_as_matched_source_or_deleted_on_repair() {
         );
     }
 }
+
+#[test]
+fn step2a_hash16k_zero_prefix_does_not_claim_or_delete_unrelated_donor() {
+    let mut seed: u64 = 0x517C_C1B7_2722_0A95;
+    let mut next_bytes = |len: usize| -> Vec<u8> {
+        (0..len)
+            .map(|_| {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ((seed >> 33) as u8) | 1
+            })
+            .collect()
+    };
+
+    // 8 KiB slices -> 2 zero slices = 16 KiB, matching `hash_16k == MD5([0u8; 16384])`.
+    let slice_size = 8192usize;
+    let mut target_bytes = vec![0u8; 2 * slice_size];
+    target_bytes.extend(next_bytes(2 * slice_size));
+
+    let mut u_same_len = vec![0u8; 2 * slice_size];
+    u_same_len.extend(next_bytes(2 * slice_size));
+    assert_ne!(
+        &u_same_len[2 * slice_size..],
+        &target_bytes[2 * slice_size..]
+    );
+
+    let mut u_larger = vec![0u8; 2 * slice_size];
+    u_larger.extend(next_bytes(4 * slice_size));
+
+    // Case 1: Target `t.img` (2 zero slices + 2 non-zero slices) is absent; unrelated `u.img`
+    // (same zero prefix + different non-zero tail) exists in both same-length and larger-length
+    // subcases -> Step 2a must NOT claim `u.img` as `matched_source_path`, and `u.img` must
+    // survive `repair_par2_set` untouched.
+    for (label, u_bytes) in [("same_len", &u_same_len), ("larger_len", &u_larger)] {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("t.img");
+        std::fs::write(&target, &target_bytes).unwrap();
+        let par2_files = create_par2_set(
+            std::slice::from_ref(&target),
+            dir.path(),
+            "case1",
+            slice_size as u64,
+            &[(0, 4)],
+        )
+        .unwrap();
+        let sets = load_par2_files(&par2_files).unwrap();
+        let set = sets.values().next().unwrap();
+
+        std::fs::remove_file(&target).unwrap();
+        let unrelated = dir.path().join("u.img");
+        std::fs::write(&unrelated, u_bytes).unwrap();
+
+        let vrep = verify_par2_set(set, dir.path(), None).unwrap();
+        assert_eq!(vrep.missing_or_damaged_slices, 2, "case1/{label}");
+        let st = &vrep.files[0];
+        assert!(!st.present, "case1/{label}");
+        assert_eq!(
+            st.relocated_slices.get(&0).map(|l| &l.source_path),
+            Some(&unrelated),
+            "case1/{label}: zero slice 0 may be borrowed read-only"
+        );
+        assert_eq!(
+            st.relocated_slices.get(&1).map(|l| &l.source_path),
+            Some(&unrelated),
+            "case1/{label}: zero slice 1 may be borrowed read-only"
+        );
+        assert_eq!(
+            st.matched_source_path, None,
+            "case1/{label}: unrelated zero-prefix donor must never be claimed as matched_source_path"
+        );
+
+        let rrep = repair_par2_set(set, dir.path(), &vrep, true).unwrap();
+        assert_eq!(rrep.repaired_slices, 2, "case1/{label}");
+        assert!(rrep.verified_after_repair, "case1/{label}");
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            target_bytes,
+            "case1/{label}"
+        );
+        assert_eq!(
+            std::fs::read(&unrelated).unwrap(),
+            *u_bytes,
+            "case1/{label}: unrelated zero-prefix donor must survive repair untouched"
+        );
+    }
+
+    // Case 2a: Target `t.img` is obfuscated intact as `zz_real_t` while unrelated same-length
+    // `aa_fake_u` (sorting alphabetically before `zz_real_t`, same 16 KiB zero prefix) also exists.
+    // Step 2a must skip claiming `aa_fake_u`, inspect and claim `zz_real_t`, zero-copy rename
+    // `zz_real_t -> t.img`, and leave `aa_fake_u` intact.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("t.img");
+        std::fs::write(&target, &target_bytes).unwrap();
+        let par2_files = create_par2_set(
+            std::slice::from_ref(&target),
+            dir.path(),
+            "case2a",
+            slice_size as u64,
+            &[(0, 4)],
+        )
+        .unwrap();
+        let sets = load_par2_files(&par2_files).unwrap();
+        let set = sets.values().next().unwrap();
+
+        let real_obf = dir.path().join("zz_real_t");
+        std::fs::rename(&target, &real_obf).unwrap();
+        let fake_u = dir.path().join("aa_fake_u");
+        std::fs::write(&fake_u, &u_same_len).unwrap();
+
+        let vrep = verify_par2_set(set, dir.path(), None).unwrap();
+        assert_eq!(vrep.missing_or_damaged_slices, 0);
+        let st = &vrep.files[0];
+        assert!(!st.present);
+        assert_eq!(
+            st.matched_source_path.as_ref(),
+            Some(&real_obf),
+            "Step 2a must continue past zero-only donor aa_fake_u and claim zz_real_t"
+        );
+        for sidx in 0..4 {
+            assert_eq!(
+                st.relocated_slices.get(&sidx).map(|l| &l.source_path),
+                Some(&real_obf),
+                "claimed source zz_real_t should consolidate slice {sidx} for zero-copy rename"
+            );
+        }
+
+        let rrep = repair_par2_set(set, dir.path(), &vrep, true).unwrap();
+        assert_eq!(rrep.repaired_slices, 0);
+        assert_eq!(
+            rrep.disk_read_bytes, 0,
+            "intact obfuscated target should use zero-copy rename"
+        );
+        assert!(rrep.verified_after_repair);
+        assert_eq!(std::fs::read(&target).unwrap(), target_bytes);
+        assert!(!real_obf.exists(), "zz_real_t should be renamed to t.img");
+        assert_eq!(
+            std::fs::read(&fake_u).unwrap(),
+            u_same_len,
+            "unrelated aa_fake_u must remain intact on disk"
+        );
+    }
+
+    // Case 2b: Obfuscated `zz_real_t` has slice 3 damaged (1 non-zero slice intact) while
+    // `aa_fake_u` sorts before it -> Step 2a still claims `zz_real_t`, RS repairs slice 3,
+    // removes `zz_real_t`, and preserves `aa_fake_u`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("t.img");
+        std::fs::write(&target, &target_bytes).unwrap();
+        let par2_files = create_par2_set(
+            std::slice::from_ref(&target),
+            dir.path(),
+            "case2b",
+            slice_size as u64,
+            &[(0, 4)],
+        )
+        .unwrap();
+        let sets = load_par2_files(&par2_files).unwrap();
+        let set = sets.values().next().unwrap();
+
+        std::fs::remove_file(&target).unwrap();
+        let mut damaged_t = target_bytes.clone();
+        damaged_t[3 * slice_size..4 * slice_size].fill(0xEE);
+        let real_obf = dir.path().join("zz_real_t");
+        std::fs::write(&real_obf, &damaged_t).unwrap();
+        let fake_u = dir.path().join("aa_fake_u");
+        std::fs::write(&fake_u, &u_same_len).unwrap();
+
+        let vrep = verify_par2_set(set, dir.path(), None).unwrap();
+        assert_eq!(vrep.missing_or_damaged_slices, 1);
+        let st = &vrep.files[0];
+        assert_eq!(st.matched_source_path.as_ref(), Some(&real_obf));
+
+        let rrep = repair_par2_set(set, dir.path(), &vrep, true).unwrap();
+        assert_eq!(rrep.repaired_slices, 1);
+        assert!(rrep.verified_after_repair);
+        assert_eq!(std::fs::read(&target).unwrap(), target_bytes);
+        assert!(
+            !real_obf.exists(),
+            "consumed damaged zz_real_t should be removed"
+        );
+        assert_eq!(
+            std::fs::read(&fake_u).unwrap(),
+            u_same_len,
+            "unrelated aa_fake_u must remain intact after RS repair"
+        );
+    }
+
+    // Case 3: Target `z.bin` is 100% all-zero (1 MiB, 4 x 256 KiB slices); unrelated 3 MiB
+    // `aa_notes0.img` starts with 1 MiB of zeros.
+    let z_slice_size = 256 * 1024usize;
+    let z_bytes = vec![0u8; 4 * z_slice_size];
+    let mut notes0_bytes = vec![0u8; 4 * z_slice_size];
+    notes0_bytes.extend(next_bytes(8 * z_slice_size));
+
+    // Case 3a: Only `aa_notes0.img` (3 MiB) exists (`zz_obf_z` absent) -> `aa_notes0.img` must
+    // NEVER be claimed or deleted; `z.bin` is reconstructed cleanly.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let z_path = dir.path().join("z.bin");
+        std::fs::write(&z_path, &z_bytes).unwrap();
+        let par2_files = create_par2_set(
+            std::slice::from_ref(&z_path),
+            dir.path(),
+            "case3a",
+            z_slice_size as u64,
+            &[(0, 2)],
+        )
+        .unwrap();
+        let sets = load_par2_files(&par2_files).unwrap();
+        let set = sets.values().next().unwrap();
+
+        std::fs::remove_file(&z_path).unwrap();
+        let notes0 = dir.path().join("aa_notes0.img");
+        std::fs::write(&notes0, &notes0_bytes).unwrap();
+
+        let vrep = verify_par2_set(set, dir.path(), None).unwrap();
+        assert_eq!(vrep.missing_or_damaged_slices, 0);
+        assert!(vrep.needs_repair);
+        let st = &vrep.files[0];
+        assert!(!st.present);
+        assert_eq!(
+            st.matched_source_path, None,
+            "larger 3 MiB unrelated donor must never be claimed for 1 MiB all-zero z.bin"
+        );
+
+        let rrep = repair_par2_set(set, dir.path(), &vrep, true).unwrap();
+        assert_eq!(rrep.repaired_slices, 0);
+        assert!(rrep.verified_after_repair);
+        assert_eq!(std::fs::read(&z_path).unwrap(), z_bytes);
+        assert_eq!(
+            std::fs::read(&notes0).unwrap(),
+            notes0_bytes,
+            "aa_notes0.img must remain intact on disk"
+        );
+    }
+
+    // Case 3b: Both `aa_notes0.img` (3 MiB) and exact-length all-zero `zz_obf_z` (1 MiB) exist ->
+    // exact-length candidates run first, claiming and zero-copy renaming `zz_obf_z -> z.bin` while
+    // preserving `aa_notes0.img`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let z_path = dir.path().join("z.bin");
+        std::fs::write(&z_path, &z_bytes).unwrap();
+        let par2_files = create_par2_set(
+            std::slice::from_ref(&z_path),
+            dir.path(),
+            "case3b",
+            z_slice_size as u64,
+            &[(0, 2)],
+        )
+        .unwrap();
+        let sets = load_par2_files(&par2_files).unwrap();
+        let set = sets.values().next().unwrap();
+
+        let obf_z = dir.path().join("zz_obf_z");
+        std::fs::rename(&z_path, &obf_z).unwrap();
+        let notes0 = dir.path().join("aa_notes0.img");
+        std::fs::write(&notes0, &notes0_bytes).unwrap();
+
+        let vrep = verify_par2_set(set, dir.path(), None).unwrap();
+        assert_eq!(vrep.missing_or_damaged_slices, 0);
+        assert!(vrep.needs_repair);
+        let st = &vrep.files[0];
+        assert!(!st.present);
+        assert_eq!(
+            st.matched_source_path.as_ref(),
+            Some(&obf_z),
+            "exact-length all-zero obfuscated zz_obf_z must be claimed over 3 MiB aa_notes0.img"
+        );
+
+        let rrep = repair_par2_set(set, dir.path(), &vrep, true).unwrap();
+        assert_eq!(rrep.repaired_slices, 0);
+        assert_eq!(
+            rrep.disk_read_bytes, 0,
+            "zz_obf_z should use zero-copy rename"
+        );
+        assert!(rrep.verified_after_repair);
+        assert_eq!(std::fs::read(&z_path).unwrap(), z_bytes);
+        assert!(!obf_z.exists(), "zz_obf_z should be renamed to z.bin");
+        assert_eq!(
+            std::fs::read(&notes0).unwrap(),
+            notes0_bytes,
+            "aa_notes0.img must remain intact on disk"
+        );
+    }
+
+    // Case 3c: Same-length partial-zero `aa_half_zero.img` (1 MiB: 512 KiB zeros + 512 KiB
+    // non-zero) sorts before `zz_obf_z` (1 MiB all-zero), alongside 3 MiB `aa_notes0.img` ->
+    // Step 2a must still claim `zz_obf_z` and preserve both unrelated files.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let z_path = dir.path().join("z.bin");
+        std::fs::write(&z_path, &z_bytes).unwrap();
+        let par2_files = create_par2_set(
+            std::slice::from_ref(&z_path),
+            dir.path(),
+            "case3c",
+            z_slice_size as u64,
+            &[(0, 2)],
+        )
+        .unwrap();
+        let sets = load_par2_files(&par2_files).unwrap();
+        let set = sets.values().next().unwrap();
+
+        let obf_z = dir.path().join("zz_obf_z");
+        std::fs::rename(&z_path, &obf_z).unwrap();
+        let mut half_zero_bytes = vec![0u8; 2 * z_slice_size];
+        half_zero_bytes.extend(next_bytes(2 * z_slice_size));
+        let half_zero = dir.path().join("aa_half_zero.img");
+        std::fs::write(&half_zero, &half_zero_bytes).unwrap();
+        let notes0 = dir.path().join("aa_notes0.img");
+        std::fs::write(&notes0, &notes0_bytes).unwrap();
+
+        let vrep = verify_par2_set(set, dir.path(), None).unwrap();
+        assert_eq!(vrep.missing_or_damaged_slices, 0);
+        let st = &vrep.files[0];
+        assert_eq!(
+            st.matched_source_path.as_ref(),
+            Some(&obf_z),
+            "partial-zero same-length donor must not block claiming full all-zero zz_obf_z"
+        );
+
+        let rrep = repair_par2_set(set, dir.path(), &vrep, true).unwrap();
+        assert_eq!(rrep.repaired_slices, 0);
+        assert_eq!(rrep.disk_read_bytes, 0);
+        assert!(rrep.verified_after_repair);
+        assert_eq!(std::fs::read(&z_path).unwrap(), z_bytes);
+        assert!(!obf_z.exists());
+        assert_eq!(std::fs::read(&half_zero).unwrap(), half_zero_bytes);
+        assert_eq!(std::fs::read(&notes0).unwrap(), notes0_bytes);
+    }
+}
