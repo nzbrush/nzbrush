@@ -1874,6 +1874,194 @@ fn par2_detection_enforces_consistent_recovery_set_id_and_caps_unaligned_flood()
 }
 
 #[test]
+fn par2_detection_rejects_ext4_gpt_btrfs_disk_images() {
+    use super::fs_ops::is_primary_par2_file_path;
+    use std::io::{Seek, SeekFrom, Write};
+
+    let dir = tempfile::tempdir().unwrap();
+
+    let make_pkt = |pkt_len: usize, pkt_type: &[u8; 16]| -> Vec<u8> {
+        let mut pkt = vec![0x33u8; pkt_len];
+        pkt[0..8].copy_from_slice(b"PAR2\0PKT");
+        pkt[8..16].copy_from_slice(&(pkt_len as u64).to_le_bytes());
+        pkt[16..32].fill(0x44);
+        pkt[32..48].fill(0x55);
+        pkt[48..64].copy_from_slice(pkt_type);
+        pkt
+    };
+    let pkt1 = make_pkt(128, b"PAR 2.0\0Main\0\0\0\0");
+    let pkt2 = make_pkt(256, b"PAR 2.0\0RecvSlic");
+
+    let build_zero_prefixed_with_par2 = |name: &str, patch: &dyn Fn(&mut [u8])| -> PathBuf {
+        let mut data = vec![0u8; 0x20000];
+        patch(&mut data);
+        data.extend_from_slice(&pkt1);
+        data.extend_from_slice(&pkt2);
+        let p = dir.path().join(name);
+        std::fs::write(&p, &data).unwrap();
+        p
+    };
+
+    // Control: pure zero-prefixed file with valid PAR2 chain at 0x20000 is detected as PAR2
+    // by `is_par2_file_path`, and rejected by `is_primary_par2_file_path`.
+    let p_ctrl = build_zero_prefixed_with_par2("real_zero_par2", &|_| {});
+    assert!(
+        is_par2_file_path(&p_ctrl),
+        "control zero-prefixed PAR2 must return true"
+    );
+    assert!(
+        !is_primary_par2_file_path(&p_ctrl),
+        "zero-prefixed PAR2 must NOT match is_primary_par2_file_path"
+    );
+
+    // Primary PAR2 check accepts explicit `.par2` and offset-0 `PAR2\0PKT` extensionless files,
+    // while rejecting known non-PAR2 extensions even with offset-0 magic.
+    let p_primary_extless = dir.path().join("obf_primary_par2");
+    {
+        let mut f = std::fs::File::create(&p_primary_extless).unwrap();
+        f.write_all(&pkt1).unwrap();
+        f.write_all(&pkt2).unwrap();
+    }
+    assert!(is_primary_par2_file_path(&p_primary_extless));
+    let p_img_ext = dir.path().join("disk.img");
+    std::fs::write(&p_img_ext, &pkt1).unwrap();
+    assert!(!is_primary_par2_file_path(&p_img_ext));
+    let p_dot_par2 = dir.path().join("explicit.PAR2");
+    std::fs::write(&p_dot_par2, [0u8; 64]).unwrap();
+    assert!(is_primary_par2_file_path(&p_dot_par2));
+
+    // (1) ext2/3/4 superblock at 0x400 with valid geometry -> rejected in O(1).
+    let p_ext4 = build_zero_prefixed_with_par2("ext4_image_noext", &|buf| {
+        let sb = &mut buf[0x400..0x460];
+        sb[0x00..0x04].copy_from_slice(&1024u32.to_le_bytes()); // s_inodes_count
+        sb[0x04..0x08].copy_from_slice(&4096u32.to_le_bytes()); // s_blocks_count_lo
+        sb[0x18..0x1C].copy_from_slice(&2u32.to_le_bytes()); // s_log_block_size (4 KiB)
+        sb[0x20..0x24].copy_from_slice(&8192u32.to_le_bytes()); // s_blocks_per_group
+        sb[0x28..0x2C].copy_from_slice(&1024u32.to_le_bytes()); // s_inodes_per_group
+        sb[0x38..0x3A].copy_from_slice(&0xEF53u16.to_le_bytes()); // s_magic
+    });
+    assert!(
+        !is_par2_file_path(&p_ext4),
+        "zero-prefixed ext4 disk image containing valid PAR2 packets must be rejected"
+    );
+
+    // Collision guard: stray 0xEF53 at 0x438 without valid ext4 geometry must NOT reject real PAR2.
+    let p_ext4_bogus_geom = build_zero_prefixed_with_par2("par2_stray_ef53", &|buf| {
+        let sb = &mut buf[0x400..0x460];
+        sb[0x00..0x04].copy_from_slice(&1024u32.to_le_bytes());
+        sb[0x04..0x08].copy_from_slice(&4096u32.to_le_bytes());
+        sb[0x18..0x1C].copy_from_slice(&99u32.to_le_bytes()); // invalid s_log_block_size > 6
+        sb[0x20..0x24].copy_from_slice(&8192u32.to_le_bytes());
+        sb[0x28..0x2C].copy_from_slice(&1024u32.to_le_bytes());
+        sb[0x38..0x3A].copy_from_slice(&0xEF53u16.to_le_bytes());
+    });
+    assert!(
+        is_par2_file_path(&p_ext4_bogus_geom),
+        "stray 0xEF53 with invalid ext4 geometry must still allow real zero-prefixed PAR2"
+    );
+
+    // (2) GPT headers at 0x200 (512B LBA1) and 0x1000 (4096B LBA1) -> rejected in O(1).
+    for (tag, gpt_off) in [("gpt_512", 0x200usize), ("gpt_4096", 0x1000usize)] {
+        let p_gpt = build_zero_prefixed_with_par2(tag, &|buf| {
+            buf[gpt_off..gpt_off + 8].copy_from_slice(b"EFI PART");
+            buf[gpt_off + 8..gpt_off + 12].copy_from_slice(b"\x00\x00\x01\x00");
+        });
+        assert!(
+            !is_par2_file_path(&p_gpt),
+            "{tag}: zero-prefixed GPT disk image containing valid PAR2 packets must be rejected"
+        );
+    }
+
+    // (3) Btrfs superblock magic at 0x10040 -> rejected in O(1).
+    let p_btrfs = build_zero_prefixed_with_par2("btrfs_image_noext", &|buf| {
+        buf[0x10040..0x10048].copy_from_slice(b"_BHRfS_M");
+    });
+    assert!(
+        !is_par2_file_path(&p_btrfs),
+        "zero-prefixed Btrfs image containing valid PAR2 packets must be rejected"
+    );
+
+    // Ensure seek-back works properly even when file is shorter than 0x10048.
+    let p_short_real = dir.path().join("short_real_zero_par2");
+    {
+        let mut f = std::fs::File::create(&p_short_real).unwrap();
+        f.seek(SeekFrom::Start(64)).unwrap();
+        f.write_all(&pkt1).unwrap();
+        f.write_all(&pkt2).unwrap();
+    }
+    assert!(is_par2_file_path(&p_short_real));
+}
+
+#[test]
+fn par2_detection_bounds_over_2m_chained_packets_linear_time() {
+    use std::io::{Seek, SeekFrom, Write};
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let p_2m = dir.path().join("dc_2m_plus_60000");
+
+    const PKT_LEN: usize = 64;
+    const PKT_COUNT: usize = 2_060_000;
+    const BATCH_PKTS: usize = 16_384; // 1 MiB write batch
+
+    let mut pkt = [0u8; PKT_LEN];
+    pkt[0..8].copy_from_slice(b"PAR2\0PKT");
+    pkt[8..16].copy_from_slice(&(PKT_LEN as u64).to_le_bytes());
+    pkt[16..32].fill(0x2B);
+    pkt[32..48].fill(0x91);
+    pkt[48..64].copy_from_slice(b"PAR 2.0\0Main\0\0\0\0");
+
+    let mut batch = Vec::with_capacity(PKT_LEN * BATCH_PKTS);
+    for _ in 0..BATCH_PKTS {
+        batch.extend_from_slice(&pkt);
+    }
+
+    let valid_end_len: u64 = 4096 + (PKT_COUNT as u64) * (PKT_LEN as u64);
+    {
+        let mut f = std::fs::File::create(&p_2m).unwrap();
+        f.seek(SeekFrom::Start(4096)).unwrap();
+        let mut remaining = PKT_COUNT;
+        while remaining > 0 {
+            let n = remaining.min(BATCH_PKTS);
+            f.write_all(&batch[..n * PKT_LEN]).unwrap();
+            remaining -= n;
+        }
+        // Non-PAR2 garbage at EOF invalidates the entire 2,060,000-packet chain.
+        f.write_all(&[0xDEu8; 64]).unwrap();
+    }
+
+    let start_dead = Instant::now();
+    let detected_dead = is_par2_file_path(&p_2m);
+    let elapsed_dead = start_dead.elapsed();
+    assert!(
+        !detected_dead,
+        "2,060,000 chained 64-byte PAR2 packets ending in garbage must be rejected"
+    );
+    assert!(
+        elapsed_dead < Duration::from_secs(3),
+        "2,060,000-packet dead chain must reject in linear time (< 3s debug), took {elapsed_dead:?}"
+    );
+
+    // Truncate off the trailing garbage: a valid 2,060,000-packet chain must still be accepted
+    // cleanly within the `file_len / 32` step budget.
+    {
+        let f = std::fs::OpenOptions::new().write(true).open(&p_2m).unwrap();
+        f.set_len(valid_end_len).unwrap();
+    }
+    let start_valid = Instant::now();
+    let detected_valid = is_par2_file_path(&p_2m);
+    let elapsed_valid = start_valid.elapsed();
+    assert!(
+        detected_valid,
+        "valid 2,060,000-packet zero-prefixed PAR2 chain must still be accepted"
+    );
+    assert!(
+        elapsed_valid < Duration::from_secs(3),
+        "valid 2,060,000-packet PAR2 chain must complete in < 3s (debug), took {elapsed_valid:?}"
+    );
+}
+
+#[test]
 fn legacy_rar_rollover_candidates_entrypoints_and_pre_unpack_recovery() {
     use super::archive_ops::{
         collect_rar_candidates, find_archive_entrypoints, needs_pre_unpack_rar_recovery,

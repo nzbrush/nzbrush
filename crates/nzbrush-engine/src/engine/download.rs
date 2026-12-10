@@ -1,12 +1,13 @@
 use super::checkpoint::{
     apply_par2_spec_to_active_file, backfill_par2_for_assembler_async, cached_resume_matches_disk,
     compute_streaming_par2_slice_work, compute_streaming_par2_work, disk_signature_matches,
-    drain_direct_unpack_ordered, file_has_par2_recovery_slices, finalize_or_defer_active_file,
-    finalize_unmatched_deferred_files, flush_segment_db_batches, may_hide_obfuscated_recovery,
-    probe_disk_prefix, reconcile_legacy_par2_renamed_files, register_existing_par2_in_dir_async,
-    resolve_par2_spec_for_assembler, resolve_par2_spec_from_probe,
-    resolve_par2_spec_with_gen_cache, validate_frame_against_spec, ActiveFileState,
-    DeferredTentativeFile, DiskPrefixProbe, DownloadPhaseOutcome, StreamingPar2Work,
+    drain_direct_unpack_ordered, file_has_par2_recovery_slices_intact,
+    finalize_or_defer_active_file, finalize_unmatched_deferred_files, flush_segment_db_batches,
+    may_hide_obfuscated_recovery, probe_disk_prefix, reconcile_legacy_par2_renamed_files,
+    register_existing_par2_in_dir_async, resolve_par2_spec_for_assembler,
+    resolve_par2_spec_from_probe, resolve_par2_spec_with_gen_cache, validate_frame_against_spec,
+    ActiveFileState, DeferredTentativeFile, DiskPrefixProbe, DownloadPhaseOutcome,
+    StreamingPar2Work,
 };
 use super::ingest::{extract_braced_password_after_cat_prefix, sanitize_log_filename};
 use super::*;
@@ -203,8 +204,20 @@ impl NzbEngine {
 
         // Always register any `.par2` metadata packets already present in `work_dir` once off-thread
         // (skipping `RecvSlic` bodies via `seek`) before inspecting or admitting data files.
-        register_existing_par2_in_dir_async(&job.nzo_id, job.work_dir.clone(), &mut streaming_par2)
-            .await;
+        let intact_existing_paths = crate::postproc::collect_intact_prefix_paths_for_files(
+            &self.store,
+            &job.nzo_id,
+            &job.work_dir,
+            &ordered_files,
+            false,
+        );
+        register_existing_par2_in_dir_async(
+            &job.nzo_id,
+            job.work_dir.clone(),
+            intact_existing_paths,
+            &mut streaming_par2,
+        )
+        .await;
 
         // Safety net for resumed jobs whose files were already renamed on disk by PAR2 or
         // captured in a post-processing checkpoint: when a persisted postproc checkpoint exists
@@ -603,7 +616,7 @@ impl NzbEngine {
                 completed_recovery_candidates.into_iter().any(|p| {
                     p.is_file()
                         && (nzbrush_core::rar_recovery::is_rar_rev_file(&p)
-                            || file_has_par2_recovery_slices(&p))
+                            || file_has_par2_recovery_slices_intact(&p, true))
                 })
             })
             .await
@@ -2750,6 +2763,12 @@ impl NzbEngine {
             } else {
                 Vec::new()
             };
+            let intact_paths = crate::postproc::collect_intact_prefix_paths(
+                &self.store,
+                &job.nzo_id,
+                &job.work_dir,
+                true,
+            );
             let span = tracing::error_span!("download", nzo_id = %job.nzo_id);
             has_confirmed_recovery = tokio::task::spawn_blocking(move || {
                 let _enter = span.enter();
@@ -2760,7 +2779,7 @@ impl NzbEngine {
                     let p = entry.path();
                     if p.is_file()
                         && (nzbrush_core::rar_recovery::is_rar_rev_file(&p)
-                            || file_has_par2_recovery_slices(&p))
+                            || file_has_par2_recovery_slices_intact(&p, intact_paths.contains(&p)))
                     {
                         return true;
                     }
@@ -2768,7 +2787,13 @@ impl NzbEngine {
                 let non_par2_incomplete: Vec<PathBuf> = incomplete_names
                     .iter()
                     .map(|fname| work_dir_scan.join(fname))
-                    .filter(|p| !crate::postproc::is_par2_file_path(p))
+                    .filter(|p| {
+                        if intact_paths.contains(p) {
+                            !crate::postproc::is_primary_par2_file_path(p)
+                        } else {
+                            !crate::postproc::is_par2_file_path(p)
+                        }
+                    })
                     .collect();
                 !non_par2_incomplete.is_empty()
                     && non_par2_incomplete.iter().all(|p| {

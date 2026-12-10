@@ -3,6 +3,7 @@ use nzbrush_core::config::Config;
 use nzbrush_core::error::{NzbError, Result};
 use nzbrush_core::par2::Par2VerifyReport;
 use nzbrush_core::sorting::collect_files_recursive;
+use nzbrush_core::state::{JobFileRecord, SegmentState, StateStore};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -813,12 +814,56 @@ fn is_preceded_by_container_header(
     false
 }
 
-/// Return `true` when a zero-prefixed file carries an ISO 9660 or UDF / ECMA-167 Volume
-/// Descriptor signature at standard 2048-byte sector offsets (`0x8000`..=`0x9800`) or raw
-/// 2352-byte CD sector offsets (`0x9310`/`0x9318`).
-fn has_iso_or_udf_signature(f: &mut std::fs::File, file_len: u64) -> bool {
+/// Return `true` when a zero-prefixed file carries a known disk-image or filesystem superblock
+/// signature:
+/// - GPT header (`EFI PART` + revision 1.0) at `0x200` (512B LBA1) or `0x1000` (4096B LBA1),
+/// - ext2/3/4 superblock (`0xEF53` + valid non-zero inode/block/group geometry) at `0x400`,
+/// - ISO 9660 or UDF / ECMA-167 Volume Descriptor at standard 2048-byte (`0x8000`..=`0x9800`)
+///   or raw 2352-byte CD (`0x9310`/`0x9318`) sector offsets,
+/// - Btrfs primary superblock (`_BHRfS_M`) at `0x10040`.
+///
+/// Restores the file cursor to offset `8` when returning `false`.
+fn has_disk_image_or_fs_signature(f: &mut std::fs::File, file_len: u64) -> bool {
     use std::io::{Read, Seek, SeekFrom};
 
+    // 1) GPT header at LBA 1 (512-byte or 4096-byte sectors).
+    for off in [0x200u64, 0x1000u64] {
+        if file_len < off + 12 {
+            continue;
+        }
+        let mut g = [0u8; 12];
+        if f.seek(SeekFrom::Start(off)).is_ok()
+            && f.read_exact(&mut g).is_ok()
+            && &g[..8] == b"EFI PART"
+            && &g[8..12] == b"\x00\x00\x01\x00"
+        {
+            return true;
+        }
+    }
+
+    // 2) ext2/3/4 superblock at byte offset 0x400 (validating 6 fields to prevent 16-bit collisions).
+    if file_len >= 0x460 {
+        let mut sb = [0u8; 0x60];
+        if f.seek(SeekFrom::Start(0x400)).is_ok() && f.read_exact(&mut sb).is_ok() {
+            let s_magic = u16::from_le_bytes([sb[0x38], sb[0x39]]);
+            let s_inodes_count = u32::from_le_bytes([sb[0x00], sb[0x01], sb[0x02], sb[0x03]]);
+            let s_blocks_count_lo = u32::from_le_bytes([sb[0x04], sb[0x05], sb[0x06], sb[0x07]]);
+            let s_log_block_size = u32::from_le_bytes([sb[0x18], sb[0x19], sb[0x1A], sb[0x1B]]);
+            let s_blocks_per_group = u32::from_le_bytes([sb[0x20], sb[0x21], sb[0x22], sb[0x23]]);
+            let s_inodes_per_group = u32::from_le_bytes([sb[0x28], sb[0x29], sb[0x2A], sb[0x2B]]);
+            if s_magic == 0xEF53
+                && s_inodes_count > 0
+                && s_blocks_count_lo > 0
+                && s_log_block_size <= 6
+                && s_blocks_per_group > 0
+                && s_inodes_per_group > 0
+            {
+                return true;
+            }
+        }
+    }
+
+    // 3) ISO 9660 & UDF / ECMA-167 volume descriptors.
     const OFFSETS: [u64; 6] = [0x8000, 0x8800, 0x9000, 0x9800, 0x9310, 0x9318];
     let mut d = [0u8; 7];
     for off in OFFSETS {
@@ -839,6 +884,19 @@ fn has_iso_or_udf_signature(f: &mut std::fs::File, file_len: u64) -> bool {
             return true;
         }
     }
+
+    // 4) Btrfs primary superblock magic at 0x10040 (64 KiB + 0x40).
+    if file_len >= 0x10048 {
+        let mut b = [0u8; 8];
+        if f.seek(SeekFrom::Start(0x10040)).is_ok()
+            && f.read_exact(&mut b).is_ok()
+            && &b == b"_BHRfS_M"
+        {
+            return true;
+        }
+    }
+
+    let _ = f.seek(SeekFrom::Start(8));
     false
 }
 
@@ -855,46 +913,133 @@ struct Par2ScanState {
     remaining_wasted_resync_budget: u64,
     remaining_total_resync_budget: u64,
     remaining_container_probe_budget: u64,
+    remaining_chain_steps: u64,
     dead_chain_offsets: HashSet<u64>,
     chain_buf: Vec<u8>,
+    chain_win_start: u64,
+    chain_win_len: usize,
     container_win_buf: Vec<u8>,
     hole_buf: Vec<u8>,
     hole_work: Vec<u8>,
 }
 
+/// Bounded checkpoint collector for failed packet chains. Uses power-of-2 thinning so even a
+/// multi-million-packet chain never allocates more than `cap` entries while still preserving
+/// uniformly spaced checkpoints spanning the entire chain plus the final visited offset.
+struct VisitedCheckpoints {
+    offsets: Vec<u64>,
+    stride: usize,
+    count: usize,
+    last: Option<u64>,
+    cap: usize,
+}
+
+impl VisitedCheckpoints {
+    fn new(cap: usize) -> Self {
+        Self {
+            offsets: Vec::new(),
+            stride: 1,
+            count: 0,
+            last: None,
+            cap,
+        }
+    }
+
+    fn record(&mut self, offset: u64) {
+        self.last = Some(offset);
+        if self.cap == 0 {
+            self.count += 1;
+            return;
+        }
+        if self.count.is_multiple_of(self.stride) {
+            if self.offsets.len() >= self.cap {
+                let mut write = 0usize;
+                for read in (0..self.offsets.len()).step_by(2) {
+                    self.offsets[write] = self.offsets[read];
+                    write += 1;
+                }
+                self.offsets.truncate(write);
+                self.stride = self.stride.saturating_mul(2);
+            }
+            if self.count.is_multiple_of(self.stride) {
+                self.offsets.push(offset);
+            }
+        }
+        self.count += 1;
+    }
+
+    fn commit_into(self, dead: &mut HashSet<u64>, max_entries: usize) {
+        let avail = max_entries.saturating_sub(dead.len());
+        if avail == 0 {
+            return;
+        }
+        if self.offsets.len() < avail {
+            dead.extend(self.offsets);
+            if let Some(last) = self.last {
+                dead.insert(last);
+            }
+        } else if avail == 1 {
+            if let Some(last) = self.last.or_else(|| self.offsets.last().copied()) {
+                dead.insert(last);
+            }
+        } else {
+            let budget = avail - 1;
+            let step = (self.offsets.len() / budget).max(1);
+            for &off in self.offsets.iter().step_by(step).take(budget) {
+                dead.insert(off);
+            }
+            if let Some(last) = self.last {
+                dead.insert(last);
+            }
+        }
+    }
+}
+
 /// Lightweight 64 KiB buffered sequential forward reader for packet headers and tiny EOF tails.
-/// Serves reads within the buffered window without syscalls; any direct `File` access via
-/// `file_mut()` invalidates the window automatically.
+/// Persists its buffered window in `Par2ScanState` across candidate verifications so adjacent
+/// candidates are served from memory with zero syscalls; any direct `File` access via `file_mut()`
+/// invalidates the window and marks `touched_file = true`.
 struct ChainReader<'a> {
     file: &'a mut std::fs::File,
     file_len: u64,
     buf: &'a mut Vec<u8>,
-    win_start: u64,
-    win_len: usize,
+    win_start: &'a mut u64,
+    win_len: &'a mut usize,
+    touched_file: bool,
 }
 
 impl<'a> ChainReader<'a> {
     const BUF_LEN: usize = 64 * 1024;
 
-    fn new(file: &'a mut std::fs::File, file_len: u64, buf: &'a mut Vec<u8>) -> Self {
+    fn new(
+        file: &'a mut std::fs::File,
+        file_len: u64,
+        buf: &'a mut Vec<u8>,
+        win_start: &'a mut u64,
+        win_len: &'a mut usize,
+    ) -> Self {
         if buf.len() != Self::BUF_LEN {
             buf.resize(Self::BUF_LEN, 0);
+            *win_start = 0;
+            *win_len = 0;
         }
         Self {
             file,
             file_len,
             buf,
-            win_start: 0,
-            win_len: 0,
+            win_start,
+            win_len,
+            touched_file: false,
         }
     }
 
     fn invalidate(&mut self) {
-        self.win_start = 0;
-        self.win_len = 0;
+        *self.win_start = 0;
+        *self.win_len = 0;
     }
 
     fn file_mut(&mut self) -> &mut std::fs::File {
+        self.touched_file = true;
         self.invalidate();
         self.file
     }
@@ -908,11 +1053,11 @@ impl<'a> ChainReader<'a> {
         if out.len() > self.buf.len() {
             return false;
         }
-        if offset >= self.win_start {
-            let rel = offset - self.win_start;
-            if rel <= self.win_len as u64 {
+        if offset >= *self.win_start {
+            let rel = offset - *self.win_start;
+            if rel <= *self.win_len as u64 {
                 let rel = rel as usize;
-                if self.win_len - rel >= out.len() {
+                if *self.win_len - rel >= out.len() {
                     out.copy_from_slice(&self.buf[rel..rel + out.len()]);
                     return true;
                 }
@@ -926,6 +1071,7 @@ impl<'a> ChainReader<'a> {
         if want < out.len() {
             return false;
         }
+        self.touched_file = true;
         if self.file.seek(SeekFrom::Start(offset)).is_err() {
             return false;
         }
@@ -941,8 +1087,8 @@ impl<'a> ChainReader<'a> {
         if filled < out.len() {
             return false;
         }
-        self.win_start = offset;
-        self.win_len = filled;
+        *self.win_start = offset;
+        *self.win_len = filled;
         out.copy_from_slice(&self.buf[..out.len()]);
         true
     }
@@ -955,33 +1101,47 @@ impl<'a> ChainReader<'a> {
 /// contain an embedded `.par2` file.
 ///
 /// Assumes the caller already handled container lookback for `start_off` (or will check on
-/// `Valid`). Uses separated wasted-resync (256 MiB) and total-resync (2 GiB) budgets in `state`,
-/// and unconditionally records failed chain packet offsets in `dead_chain_offsets` (up to a safe
-/// cap) so chained candidates are never re-verified.
+/// `Valid`). Uses separated wasted-resync (256 MiB), total-resync (2 GiB), and total packet-step
+/// (`max(file_len / 32, 262_144)`) budgets in `state`, and records strided failed-chain
+/// checkpoints in `dead_chain_offsets` (bounded to 262,144 entries / ~4 MiB) so chained candidates
+/// never cause quadratic blowups regardless of chain length.
+///
+/// Returns `(result, touched_file)` where `touched_file` is `true` iff the underlying `File`
+/// cursor was moved (allowing callers to skip redundant re-seeks on cache hits).
 fn verify_par2_packet_chain_to_eof(
     f: &mut std::fs::File,
     file_len: u64,
     start_off: u64,
     state: &mut Par2ScanState,
-) -> ChainVerifyResult {
+) -> (ChainVerifyResult, bool) {
     use std::io::{Read, Seek, SeekFrom};
 
     const HOLE_SCAN_CHUNK: usize = 64 * 1024;
     const MAX_PER_HOLE_RESYNC_NONZERO: u64 = 256 * 1024 * 1024;
-    const MAX_DEAD_CHAIN_OFFSETS: usize = 2_000_000;
+    const MAX_DEAD_CHAIN_OFFSETS: usize = 262_144;
 
-    let mut reader = ChainReader::new(f, file_len, &mut state.chain_buf);
+    let mut reader = ChainReader::new(
+        f,
+        file_len,
+        &mut state.chain_buf,
+        &mut state.chain_win_start,
+        &mut state.chain_win_len,
+    );
     let mut pos = start_off;
     let mut hdr = [0u8; PAR2_HDR_LEN];
     let mut packets_seen = 0usize;
     let mut expected_set_id = [0u8; 16];
-    let mut visited: Vec<u64> = Vec::new();
+    let mut visited = VisitedCheckpoints::new(MAX_DEAD_CHAIN_OFFSETS);
 
     let result = 'verify: {
         while pos < file_len {
             if state.dead_chain_offsets.contains(&pos) {
                 break 'verify ChainVerifyResult::Invalid;
             }
+            if state.remaining_chain_steps == 0 {
+                break 'verify ChainVerifyResult::BudgetExhausted;
+            }
+            state.remaining_chain_steps -= 1;
             if file_len - pos < PAR2_HDR_LEN as u64 {
                 if packets_seen == 0 {
                     break 'verify ChainVerifyResult::Invalid;
@@ -1020,9 +1180,7 @@ fn verify_par2_packet_chain_to_eof(
                     break 'verify ChainVerifyResult::SetIdMismatch;
                 }
                 if next_pos <= file_len {
-                    if state.dead_chain_offsets.len() + visited.len() < MAX_DEAD_CHAIN_OFFSETS {
-                        visited.push(pos);
-                    }
+                    visited.record(pos);
                     pos = next_pos;
                     packets_seen += 1;
                     continue;
@@ -1037,9 +1195,7 @@ fn verify_par2_packet_chain_to_eof(
                 if hdr[16..32] != [0u8; 16] && hdr[32..48] != [0u8; 16] {
                     break 'verify ChainVerifyResult::Valid;
                 }
-                if state.dead_chain_offsets.len() + visited.len() < MAX_DEAD_CHAIN_OFFSETS {
-                    visited.push(pos);
-                }
+                visited.record(pos);
                 break 'verify ChainVerifyResult::Invalid;
             }
             // Tolerate an interior missing segment ending 1..=7 bytes into a PAR2 packet header once
@@ -1053,9 +1209,7 @@ fn verify_par2_packet_chain_to_eof(
                         break 'verify ChainVerifyResult::Invalid;
                     };
                     if next_pos <= file_len {
-                        if state.dead_chain_offsets.len() + visited.len() < MAX_DEAD_CHAIN_OFFSETS {
-                            visited.push(pos);
-                        }
+                        visited.record(pos);
                         pos = next_pos;
                         packets_seen += 1;
                         continue;
@@ -1243,10 +1397,12 @@ fn verify_par2_packet_chain_to_eof(
         }
     };
 
+    let touched_file = reader.touched_file;
+
     if result == ChainVerifyResult::Invalid {
-        state.dead_chain_offsets.extend(visited);
+        visited.commit_into(&mut state.dead_chain_offsets, MAX_DEAD_CHAIN_OFFSETS);
     }
-    result
+    (result, touched_file)
 }
 
 /// Stream-scan a zero-prefixed file (starting at offset 8) in overlapping 64 KiB chunks for a
@@ -1258,6 +1414,8 @@ fn verify_par2_packet_chain_to_eof(
 /// - Wasted hole resyncs: 256 MiB non-zero bytes (only charged when a hole resync fails).
 /// - Total hole resyncs: 2 GiB hard linear safety ceiling across all holes (including successful
 ///   multi-hole large-slice volumes).
+/// - Total chain verification steps: `max(file_len / 32, 262_144)` (2x the theoretical maximum
+///   number of 64-byte packets in `file_len`).
 /// - Container header lookback: 16 MiB total lookback bytes with buffer reuse, plus a single
 ///   final guard before accepting any candidate whose pre-probe was skipped.
 fn scan_zero_prefixed_par2_file(f: &mut std::fs::File, file_len: u64) -> bool {
@@ -1273,7 +1431,7 @@ fn scan_zero_prefixed_par2_file(f: &mut std::fs::File, file_len: u64) -> bool {
         return false;
     }
 
-    if has_iso_or_udf_signature(f, file_len) {
+    if has_disk_image_or_fs_signature(f, file_len) {
         return false;
     }
     if f.seek(SeekFrom::Start(8)).is_err() {
@@ -1289,8 +1447,11 @@ fn scan_zero_prefixed_par2_file(f: &mut std::fs::File, file_len: u64) -> bool {
         remaining_wasted_resync_budget: MAX_WASTED_RESYNC_NONZERO,
         remaining_total_resync_budget: MAX_TOTAL_RESYNC_NONZERO,
         remaining_container_probe_budget: MAX_CONTAINER_PROBE_BYTES,
+        remaining_chain_steps: (file_len / 32).max(262_144),
         dead_chain_offsets: HashSet::new(),
         chain_buf: Vec::new(),
+        chain_win_start: 0,
+        chain_win_len: 0,
         container_win_buf: Vec::new(),
         hole_buf: Vec::new(),
         hole_work: Vec::new(),
@@ -1349,9 +1510,12 @@ fn scan_zero_prefixed_par2_file(f: &mut std::fs::File, file_len: u64) -> bool {
                             }
                         }
                         if pkt_off.is_multiple_of(4) {
-                            need_reseek = true;
-                            match verify_par2_packet_chain_to_eof(f, file_len, pkt_off, &mut state)
-                            {
+                            let (verify_res, chain_touched_file) =
+                                verify_par2_packet_chain_to_eof(f, file_len, pkt_off, &mut state);
+                            if chain_touched_file {
+                                need_reseek = true;
+                            }
+                            match verify_res {
                                 ChainVerifyResult::Valid => {
                                     if !probed
                                         && win_len >= 15
@@ -1399,6 +1563,33 @@ fn scan_zero_prefixed_par2_file(f: &mut std::fs::File, file_len: u64) -> bool {
     false
 }
 
+/// Returns `true` iff `path` is a primary PAR2 file: explicit `.par2` extension (case-insensitive)
+/// OR a regular file (without a known non-PAR2 extension) whose leading 8 bytes at offset 0 match
+/// exact `PAR2\0PKT`. Never runs zero-prefixed heuristic scanning.
+pub(crate) fn is_primary_par2_file_path(path: &Path) -> bool {
+    let lower = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if lower.ends_with(".par2") {
+        return true;
+    }
+    if has_known_non_par2_extension(&lower) {
+        return false;
+    }
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Ok(meta) = f.metadata() else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() < 64 {
+        return false;
+    }
+    let mut magic = [0u8; 8];
+    std::io::Read::read_exact(&mut f, &mut magic).is_ok() && &magic == PAR2_MAGIC
+}
+
 pub(crate) fn is_par2_file_path(path: &Path) -> bool {
     let lower = path
         .file_name()
@@ -1427,7 +1618,7 @@ pub(crate) fn is_par2_file_path(path: &Path) -> bool {
     if std::io::Read::read_exact(&mut f, &mut magic).is_err() {
         return false;
     }
-    if &magic == b"PAR2\0PKT" {
+    if &magic == PAR2_MAGIC {
         return true;
     }
     if magic == [0u8; 8] {
@@ -1436,19 +1627,111 @@ pub(crate) fn is_par2_file_path(path: &Path) -> bool {
     false
 }
 
-pub(super) fn find_par2_files(dir: &Path) -> Result<Vec<PathBuf>> {
+/// Collect paths of active job files in `work_dir` whose leading bytes `[0..8)` are known to be
+/// authentically downloaded and intact on disk (either the file finalized completely with zero
+/// missing segments, or — when `allow_partial_verified_prefix` is true after clean download flush
+/// — a verified segment covering `[0..8)` was committed). A real Usenet PAR2 file with an intact
+/// segment 0 always starts with `PAR2\0PKT`, never `[0u8; 8]`, so zero-prefixed heuristic PAR2
+/// scanning must never run on these paths.
+pub(crate) fn collect_intact_prefix_paths_for_files(
+    store: &StateStore,
+    nzo_id: &str,
+    work_dir: &Path,
+    files: &[JobFileRecord],
+    allow_partial_verified_prefix: bool,
+) -> HashSet<PathBuf> {
+    let mut out = HashSet::new();
+    for f in files {
+        if f.deleted {
+            continue;
+        }
+        let path = work_dir.join(&f.filename);
+        if f.completed {
+            if !allow_partial_verified_prefix {
+                let expected_len = f.actual_total_size;
+                let disk_ok = std::fs::metadata(&path)
+                    .map(|m| m.is_file() && expected_len.map_or(m.len() > 0, |sz| m.len() == sz))
+                    .unwrap_or(false);
+                if !disk_ok {
+                    continue;
+                }
+            }
+            let segs_ok = match store.get_file_segments(nzo_id, f.file_index) {
+                Ok(segs) if !segs.is_empty() => {
+                    segs.iter().all(|s| s.state == SegmentState::Verified)
+                        || segs.iter().any(|s| {
+                            s.state == SegmentState::Verified
+                                && s.offset == Some(0)
+                                && s.decoded_len.is_some_and(|l| l >= 8)
+                        })
+                }
+                _ => true,
+            };
+            if segs_ok {
+                out.insert(path);
+            }
+        } else if allow_partial_verified_prefix {
+            if let Ok(segs) = store.get_file_segments(nzo_id, f.file_index) {
+                if segs.iter().any(|s| {
+                    s.state == SegmentState::Verified
+                        && s.offset == Some(0)
+                        && s.decoded_len.is_some_and(|l| l >= 8)
+                }) {
+                    out.insert(path);
+                }
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn collect_intact_prefix_paths(
+    store: &StateStore,
+    nzo_id: &str,
+    work_dir: &Path,
+    allow_partial_verified_prefix: bool,
+) -> HashSet<PathBuf> {
+    let Ok(files) = store.get_job_files(nzo_id) else {
+        return HashSet::new();
+    };
+    collect_intact_prefix_paths_for_files(
+        store,
+        nzo_id,
+        work_dir,
+        &files,
+        allow_partial_verified_prefix,
+    )
+}
+
+pub(super) fn find_par2_files_with_intact(
+    dir: &Path,
+    intact_downloaded_paths: &HashSet<PathBuf>,
+) -> Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     if !dir.exists() {
         return Ok(out);
     }
     for entry in std::fs::read_dir(dir)? {
         let p = entry?.path();
-        if p.is_file() && is_par2_file_path(&p) {
+        if !p.is_file() {
+            continue;
+        }
+        let is_par2 = if intact_downloaded_paths.contains(&p) {
+            is_primary_par2_file_path(&p)
+        } else {
+            is_par2_file_path(&p)
+        };
+        if is_par2 {
             out.push(p);
         }
     }
     out.sort();
     Ok(out)
+}
+
+#[allow(dead_code)]
+pub(super) fn find_par2_files(dir: &Path) -> Result<Vec<PathBuf>> {
+    find_par2_files_with_intact(dir, &HashSet::new())
 }
 
 pub(super) fn find_sfv_files(dir: &Path) -> Result<Vec<PathBuf>> {

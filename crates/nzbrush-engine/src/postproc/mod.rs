@@ -3,7 +3,10 @@ mod fs_ops;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use fs_ops::{is_par2_file_path, sanitize_error_paths_for_config};
+pub(crate) use fs_ops::{
+    collect_intact_prefix_paths, collect_intact_prefix_paths_for_files, is_par2_file_path,
+    is_primary_par2_file_path, sanitize_error_paths_for_config,
+};
 
 use archive_ops::{
     collect_rar_candidates, find_archive_entrypoints_with_passwords, needs_pre_unpack_rar_recovery,
@@ -11,7 +14,7 @@ use archive_ops::{
     run_rar_recovery_in_dir, NestedPar2Outcome,
 };
 use fs_ops::{
-    append_broken_suffix, collect_damaged_par2_paths, find_par2_files, find_sfv_files,
+    append_broken_suffix, collect_damaged_par2_paths, find_par2_files_with_intact, find_sfv_files,
     list_non_meta_files, move_dir_contents, publish_directory, resolve_job_target_dir,
     stage_file_hardlink_or_copy, unique_dir_path, unique_file_path, verify_sfv_files,
 };
@@ -97,25 +100,6 @@ pub(super) fn map_par2_index_files(par2_paths: &[PathBuf]) -> HashMap<[u8; 16], 
         }
     }
     map
-}
-
-/// Returns `true` iff `path` is a primary PAR2 file (explicit `.par2` extension or exact
-/// `PAR2\0PKT` magic at byte offset 0). Zero-prefixed heuristic PAR2 files return `false`.
-fn is_primary_par2_file(path: &Path) -> bool {
-    use std::io::Read;
-
-    if path
-        .file_name()
-        .map(|s| s.to_string_lossy().to_ascii_lowercase().ends_with(".par2"))
-        .unwrap_or(false)
-    {
-        return true;
-    }
-    let Ok(mut f) = std::fs::File::open(path) else {
-        return false;
-    };
-    let mut magic = [0u8; 8];
-    f.read_exact(&mut magic).is_ok() && &magic == b"PAR2\0PKT"
 }
 
 fn merge_par2_sets(target: &mut HashMap<[u8; 16], Par2Set>, incoming: HashMap<[u8; 16], Par2Set>) {
@@ -889,7 +873,9 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
     // Step 1: Verification & Repair (Level >= 1)
     if job.pp_level.as_i32() >= PostProcessLevel::Repair.as_i32() {
         let mut verify_actions = Vec::new();
-        let par2_paths = find_par2_files(&job.work_dir)?;
+        let intact_downloaded_paths =
+            collect_intact_prefix_paths(store, &job.nzo_id, &job.work_dir, true);
+        let par2_paths = find_par2_files_with_intact(&job.work_dir, &intact_downloaded_paths)?;
 
         if !par2_paths.is_empty() {
             let par2_file_count = par2_paths.len();
@@ -901,7 +887,7 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                     let mut primary_par2_paths = Vec::with_capacity(par2_paths.len());
                     let mut heuristic_par2_paths = Vec::new();
                     for p in &par2_paths {
-                        if is_primary_par2_file(p) {
+                        if is_primary_par2_file_path(p) {
                             primary_par2_paths.push(p.clone());
                         } else {
                             heuristic_par2_paths.push(p.clone());
@@ -2828,9 +2814,16 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
         }
     }
 
+    let intact_downloaded_paths =
+        collect_intact_prefix_paths(store, &job.nzo_id, &job.work_dir, true);
     let work_files = list_non_meta_files(&job.work_dir)?;
     for f in work_files {
-        let is_par2 = !claimed_protected_paths.contains(&f) && fs_ops::is_par2_file_path(&f);
+        let is_par2 = !claimed_protected_paths.contains(&f)
+            && if intact_downloaded_paths.contains(&f) {
+                fs_ops::is_primary_par2_file_path(&f)
+            } else {
+                fs_ops::is_par2_file_path(&f)
+            };
         let is_rev = is_rar_rev_file(&f);
         let is_archive = archive_source_files.contains(&f);
 

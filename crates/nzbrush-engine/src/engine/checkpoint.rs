@@ -44,8 +44,25 @@ pub(super) struct DeferredTentativeFile {
     pub(super) overlap_reject_count: usize,
 }
 
-pub(super) fn is_par2_file_on_disk(declared_is_par2: bool, path: &Path) -> bool {
-    declared_is_par2 || crate::postproc::is_par2_file_path(path)
+pub(super) fn is_par2_file_on_disk(
+    declared_is_par2: bool,
+    path: &Path,
+    has_verified_prefix: bool,
+) -> bool {
+    declared_is_par2
+        || if has_verified_prefix {
+            crate::postproc::is_primary_par2_file_path(path)
+        } else {
+            crate::postproc::is_par2_file_path(path)
+        }
+}
+
+fn assembler_has_flushed_verified_prefix(assembler: &FileAssembler) -> bool {
+    assembler.contiguous_verified_prefix() >= 8
+        && assembler
+            .resume_checkpoint()
+            .and_then(|cp| cp.ranges.first().copied())
+            .is_some_and(|(start, len)| start == 0 && len >= 8)
 }
 
 const PAR2_MAGIC: &[u8; 8] = b"PAR2\0PKT";
@@ -56,15 +73,26 @@ const PAR2_TYPE_RECV_SLIC: &[u8; 16] = b"PAR 2.0\0RecvSlic";
 /// Walks 64-byte packet headers using `seek` (skipping multi-MB slice bodies), returning `true`
 /// on the first in-bounds `RecvSlic` header (`pkt_len >= 68`). Falls back to `load_par2_files`
 /// only when a partial/damaged PAR2 file needs interior magic rescanning.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn file_has_par2_recovery_slices(path: &Path) -> bool {
+    file_has_par2_recovery_slices_intact(path, false)
+}
+
+/// Same as `file_has_par2_recovery_slices`, except when `is_intact` is `true` (segment 0 was
+/// verified and flushed on disk), zero-prefixed files are never rescanned via `load_par2_files`.
+pub(super) fn file_has_par2_recovery_slices_intact(path: &Path, is_intact: bool) -> bool {
     let has_par2_ext = path
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("par2"));
-    file_has_par2_recovery_slices_with_scan(path, has_par2_ext)
+    file_has_par2_recovery_slices_with_scan(path, has_par2_ext, !is_intact)
 }
 
-fn file_has_par2_recovery_slices_with_scan(path: &Path, allow_interior_scan: bool) -> bool {
+fn file_has_par2_recovery_slices_with_scan(
+    path: &Path,
+    allow_interior_scan: bool,
+    allow_zero_prefix_scan: bool,
+) -> bool {
     use std::io::{Read, Seek, SeekFrom};
 
     let Ok(mut f) = std::fs::File::open(path) else {
@@ -94,9 +122,11 @@ fn file_has_par2_recovery_slices_with_scan(path: &Path, allow_interior_scan: boo
         if &hdr[0..8] != PAR2_MAGIC {
             // An obfuscated/extensionless PAR2 recovery volume whose first segment was missing
             // (430) starts with zero-filled bytes at offset 0 while later segments still hold
-            // intact `PAR2\0PKT` + `RecvSlic` packets; allow interior scanning in that case too.
-            needs_fallback =
-                saw_par2_magic || allow_interior_scan || (pos == 0 && hdr[0..8] == [0u8; 8]);
+            // intact `PAR2\0PKT` + `RecvSlic` packets; allow interior scanning in that case only
+            // when segment 0 is NOT known to be intact.
+            needs_fallback = saw_par2_magic
+                || allow_interior_scan
+                || (allow_zero_prefix_scan && pos == 0 && hdr[0..8] == [0u8; 8]);
             break;
         }
         saw_par2_magic = true;
@@ -459,7 +489,10 @@ impl VerifiedPar2DiskFile {
     }
 }
 
-fn collect_par2_files_in_dir(work_dir: &Path) -> Vec<PathBuf> {
+fn collect_par2_files_in_dir(
+    work_dir: &Path,
+    intact_downloaded_paths: &HashSet<PathBuf>,
+) -> Vec<PathBuf> {
     let mut par2_paths = Vec::new();
     let mut stack = vec![work_dir.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -486,7 +519,13 @@ fn collect_par2_files_in_dir(work_dir: &Path) -> Vec<PathBuf> {
                 if !name.starts_with('.') {
                     stack.push(p);
                 }
-            } else if ft.is_file() && crate::postproc::is_par2_file_path(&p) {
+            } else if ft.is_file()
+                && if intact_downloaded_paths.contains(&p) {
+                    crate::postproc::is_primary_par2_file_path(&p)
+                } else {
+                    crate::postproc::is_par2_file_path(&p)
+                }
+            {
                 par2_paths.push(p);
             }
         }
@@ -552,7 +591,14 @@ fn verify_legacy_par2_postproc_resumable(
         .copied()
         .filter(|f| f.is_par2)
         .collect();
-    let par2_paths = collect_par2_files_in_dir(work_dir);
+    let intact_paths = crate::postproc::collect_intact_prefix_paths_for_files(
+        store,
+        &job.nzo_id,
+        work_dir,
+        job_files,
+        false,
+    );
+    let par2_paths = collect_par2_files_in_dir(work_dir, &intact_paths);
 
     if !required_par2_files.is_empty() && par2_paths.is_empty() {
         let missing_par2: Vec<&str> = required_par2_files
@@ -1106,7 +1152,14 @@ pub(super) fn reconcile_legacy_par2_renamed_files(
     if !work_dir.is_dir() {
         return Vec::new();
     }
-    let par2_paths = collect_par2_files_in_dir(work_dir);
+    let intact_paths = crate::postproc::collect_intact_prefix_paths_for_files(
+        store,
+        nzo_id,
+        work_dir,
+        ordered_files,
+        false,
+    );
+    let par2_paths = collect_par2_files_in_dir(work_dir, &intact_paths);
     if par2_paths.is_empty() {
         return Vec::new();
     }
@@ -1216,6 +1269,7 @@ pub(super) fn reconcile_legacy_par2_renamed_files(
 pub(super) async fn register_existing_par2_in_dir_async(
     nzo_id: &str,
     work_dir: PathBuf,
+    intact_downloaded_paths: HashSet<PathBuf>,
     streaming_par2: &mut StreamingPar2Verifier,
 ) {
     let span = tracing::error_span!("checkpoint", nzo_id = %nzo_id);
@@ -1227,7 +1281,13 @@ pub(super) async fn register_existing_par2_in_dir_async(
         let mut par2_paths = Vec::new();
         for entry in entries.flatten() {
             let p = entry.path();
-            if p.is_file() && crate::postproc::is_par2_file_path(&p) {
+            let is_par2 = p.is_file()
+                && if intact_downloaded_paths.contains(&p) {
+                    crate::postproc::is_primary_par2_file_path(&p)
+                } else {
+                    crate::postproc::is_par2_file_path(&p)
+                };
+            if is_par2 {
                 par2_paths.push(p);
             }
         }
@@ -2874,7 +2934,7 @@ pub(super) async fn finalize_or_defer_active_file(
                     let has_recovery = sets
                         .as_ref()
                         .is_some_and(|s| s.values().any(|set| !set.recovery_slices.is_empty()))
-                        || file_has_par2_recovery_slices_with_scan(&p, true);
+                        || file_has_par2_recovery_slices_with_scan(&p, true, true);
                     (sets, has_recovery)
                 })
                 .await
@@ -2885,17 +2945,18 @@ pub(super) async fn finalize_or_defer_active_file(
             }
         } else if pre_check_file_len.is_some() {
             let p = af.fpath.clone();
+            let has_verified_prefix = assembler_has_flushed_verified_prefix(&af.assembler);
             let span = tracing::error_span!("checkpoint", nzo_id = %job.nzo_id);
             tokio::task::spawn_blocking(move || {
                 let _enter = span.enter();
-                if !is_par2_file_on_disk(false, &p) {
+                if !is_par2_file_on_disk(false, &p, has_verified_prefix) {
                     return (false, None, false);
                 }
                 let sets = load_par2_metadata_files(std::slice::from_ref(&p)).ok();
                 let has_recovery = sets
                     .as_ref()
                     .is_some_and(|s| s.values().any(|set| !set.recovery_slices.is_empty()))
-                    || file_has_par2_recovery_slices_with_scan(&p, true);
+                    || file_has_par2_recovery_slices_with_scan(&p, true, !has_verified_prefix);
                 (true, sets, has_recovery)
             })
             .await
@@ -3073,18 +3134,23 @@ pub(super) async fn finalize_or_defer_active_file(
             {
                 let p = af.fpath.clone();
                 let declared_is_par2 = af.file.is_par2;
+                let has_verified_prefix = assembler_has_flushed_verified_prefix(&af.assembler);
                 let span = tracing::error_span!("checkpoint", nzo_id = %job.nzo_id);
                 let (detected_now, sets_now, has_rec_now) =
                     tokio::task::spawn_blocking(move || {
                         let _enter = span.enter();
-                        if !is_par2_file_on_disk(declared_is_par2, &p) {
+                        if !is_par2_file_on_disk(declared_is_par2, &p, has_verified_prefix) {
                             return (false, None, false);
                         }
                         let sets = load_par2_metadata_files(std::slice::from_ref(&p)).ok();
                         let has_recovery = sets
                             .as_ref()
                             .is_some_and(|s| s.values().any(|set| !set.recovery_slices.is_empty()))
-                            || file_has_par2_recovery_slices_with_scan(&p, true);
+                            || file_has_par2_recovery_slices_with_scan(
+                                &p,
+                                true,
+                                !has_verified_prefix,
+                            );
                         (true, sets, has_recovery)
                     })
                     .await

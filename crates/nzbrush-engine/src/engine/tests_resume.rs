@@ -6374,3 +6374,213 @@ async fn test_primary_set_zero_slice_donor_does_not_prune_heuristic_set() {
         srv.abort();
     }
 }
+
+#[tokio::test]
+async fn test_intact_extensionless_zero_prefixed_non_fs_image_with_embedded_par2_published_intact()
+{
+    use nzbrush_core::par2::create_par2_set;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let inner_dir = tmp.path().join("inner_par2");
+    std::fs::create_dir_all(&inner_dir).unwrap();
+
+    // Build an embedded PAR2 set for an unrelated dummy file inside the disk image.
+    let dummy_payload = test_deterministic_payload(0x0E4E_1001, 8192);
+    let dummy_path = inner_dir.join("inner_secret.bin");
+    std::fs::write(&dummy_path, &dummy_payload).unwrap();
+    let inner_par2_paths = create_par2_set(
+        std::slice::from_ref(&dummy_path),
+        &inner_dir,
+        "inner_embed",
+        4096,
+        &[(0, 2)],
+    )
+    .unwrap();
+    let embedded_par2 = std::fs::read(&inner_par2_paths[1]).unwrap();
+
+    // Construct an extensionless binary image with:
+    // - 64 KiB leading zeros (NO ext4 / GPT / Btrfs / ISO / UDF signature!),
+    // - 8 KiB arbitrary non-FS binary data (4-byte aligned),
+    // - embedded valid PAR2 recovery volume bytes,
+    // - 4 KiB trailing zero padding.
+    // Standalone `is_par2_file_path` WILL classify this as heuristic PAR2 (proving the architectural
+    // intact-download bypass is what protects it!), while `is_primary_par2_file_path` returns false.
+    let mut raw_image = vec![0u8; 64 * 1024];
+    raw_image.extend_from_slice(&test_deterministic_payload(0x0E4E_2002, 8192));
+    raw_image.extend_from_slice(&embedded_par2);
+    raw_image.extend_from_slice(&vec![0u8; 4096]);
+
+    let probe_path = tmp.path().join("raw_disk_blob_probe");
+    std::fs::write(&probe_path, &raw_image).unwrap();
+    assert!(
+        crate::postproc::is_par2_file_path(&probe_path),
+        "standalone heuristic is_par2_file_path must match raw_image so this test proves the intact-download guard"
+    );
+    assert!(
+        !crate::postproc::is_primary_par2_file_path(&probe_path),
+        "is_primary_par2_file_path must reject zero-prefixed raw_image"
+    );
+
+    // =========================================================================
+    // Part A: 100%-intact extensionless zero-prefixed image with embedded PAR2
+    // and NO outer PAR2 set at all. Must complete with ZERO PAR2 verify/repair
+    // triggered and be published byte-for-byte intact under Delete PP.
+    // =========================================================================
+    {
+        let (nzb_xml, bodies, _file_mids) = build_multi_seg_nzb_fixture(
+            "intact_extless_zero_img",
+            &[("raw_disk_blob", raw_image.as_slice(), 16 * 1024)],
+        );
+
+        let (port, _requested, srv) = spawn_obf_par2_mock_nntp(bodies).await;
+        let engine = NzbEngine::new(make_obf_par2_test_config(
+            &tmp.path().join("data_part_a"),
+            port,
+            true,
+        ))
+        .unwrap();
+        let nzo_id = engine
+            .add_nzb_bytes(
+                "intact_extless_zero_img.nzb",
+                nzb_xml.as_bytes(),
+                AddJobOptions {
+                    name: Some("IntactExtlessZeroImg".into()),
+                    pp: Some(PostProcessLevel::Delete),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .nzo_ids[0]
+            .clone();
+
+        engine.run_until_idle().await.unwrap();
+
+        let done = engine.get_job(&nzo_id).unwrap().unwrap();
+        assert_eq!(
+            done.status,
+            JobStatus::Completed,
+            "Part A: intact extensionless zero-prefixed image must complete: fail_message={:?}, stage_log={:?}",
+            done.fail_message,
+            done.stage_log
+        );
+        assert!(done.fail_message.is_empty());
+        assert!(done.published);
+        assert!(
+            !done
+                .stage_log
+                .iter()
+                .any(|s| matches!(s.name.as_str(), "Verify" | "Repair")),
+            "Part A: ZERO PAR2 verify/repair must be triggered on an intact zero-prefixed image without outer PAR2, stage_log={:?}",
+            done.stage_log
+        );
+        let final_dir = done.final_dir.unwrap();
+        assert_eq!(
+            std::fs::read(final_dir.join("raw_disk_blob")).unwrap(),
+            raw_image,
+            "Part A: intact extensionless zero-prefixed image must be published byte-for-byte intact under Delete PP"
+        );
+        assert!(
+            !final_dir.join("inner_secret.bin").exists(),
+            "Part A: embedded PAR2 must never be run to fabricate inner_secret.bin"
+        );
+        srv.abort();
+    }
+
+    // =========================================================================
+    // Part B: Same intact extensionless image alongside a REAL damaged data file
+    // (`real_data.bin`, missing 1 segment) AND a REAL extensionless PAR2 recovery
+    // volume (`extless_rec`, missing seg 0 -> zero-prefixed on disk!).
+    // Verifies that:
+    // 1. `extless_rec` (missing seg 0) IS still detected, repairs `real_data.bin`,
+    //    and is deleted under Delete PP.
+    // 2. `raw_disk_blob` (intact, 0 missing segs) is NOT misclassified as PAR2
+    //    and is published byte-for-byte intact alongside `real_data.bin`.
+    // =========================================================================
+    {
+        let outer_dir = tmp.path().join("outer_real_par2");
+        std::fs::create_dir_all(&outer_dir).unwrap();
+        let real_data = test_deterministic_payload(0x0E4E_3003, 16 * 1024);
+        let real_data_path = outer_dir.join("real_data.bin");
+        std::fs::write(&real_data_path, &real_data).unwrap();
+        let real_par2 = create_par2_set(
+            std::slice::from_ref(&real_data_path),
+            &outer_dir,
+            "real_set",
+            4096,
+            &[(0, 8)],
+        )
+        .unwrap();
+        let extless_rec_bytes = std::fs::read(&real_par2[1]).unwrap();
+        assert!(extless_rec_bytes.len() > 16 * 1024);
+
+        let (nzb_xml, mut bodies, file_mids) = build_multi_seg_nzb_fixture(
+            "mixed_intact_img_and_missing_seg0_par2",
+            &[
+                ("raw_disk_blob", raw_image.as_slice(), 16 * 1024),
+                ("real_data.bin", real_data.as_slice(), 4096),
+                ("extless_rec", extless_rec_bytes.as_slice(), 4096),
+            ],
+        );
+
+        // Drop 1 segment of `real_data.bin` (requiring PAR2 repair).
+        assert!(bodies.remove(&file_mids[1][1]).is_some());
+        // Drop segment 0 of `extless_rec` (so it starts with 4 KiB zeros on disk).
+        assert!(bodies.remove(&file_mids[2][0]).is_some());
+
+        let (port, _requested, srv) = spawn_obf_par2_mock_nntp(bodies).await;
+        let engine = NzbEngine::new(make_obf_par2_test_config(
+            &tmp.path().join("data_part_b"),
+            port,
+            true,
+        ))
+        .unwrap();
+        let nzo_id = engine
+            .add_nzb_bytes(
+                "mixed_intact_img_and_missing_seg0_par2.nzb",
+                nzb_xml.as_bytes(),
+                AddJobOptions {
+                    name: Some("MixedIntactImgAndMissingSeg0Par2".into()),
+                    pp: Some(PostProcessLevel::Delete),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .nzo_ids[0]
+            .clone();
+
+        engine.run_until_idle().await.unwrap();
+
+        let done = engine.get_job(&nzo_id).unwrap().unwrap();
+        assert_eq!(
+            done.status,
+            JobStatus::Completed,
+            "Part B: job with intact zero-prefixed image + damaged data + extensionless PAR2 missing seg 0 must complete: fail_message={:?}, stage_log={:?}",
+            done.fail_message,
+            done.stage_log
+        );
+        assert!(done.fail_message.is_empty());
+        assert!(done.published);
+        let final_dir = done.final_dir.unwrap();
+        assert_eq!(
+            std::fs::read(final_dir.join("real_data.bin")).unwrap(),
+            real_data,
+            "Part B: real_data.bin must be repaired by extensionless PAR2 missing seg 0"
+        );
+        assert_eq!(
+            std::fs::read(final_dir.join("raw_disk_blob")).unwrap(),
+            raw_image,
+            "Part B: intact raw_disk_blob must still be published byte-for-byte intact"
+        );
+        assert!(
+            !final_dir.join("extless_rec").exists(),
+            "Part B: real extensionless PAR2 recovery volume must be deleted under Delete PP"
+        );
+        assert!(
+            !final_dir.join("inner_secret.bin").exists(),
+            "Part B: embedded PAR2 inside intact raw_disk_blob must never run"
+        );
+        srv.abort();
+    }
+}
