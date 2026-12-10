@@ -457,7 +457,7 @@ async fn fetch_nzb_url_with_limit(
                             .and_then(|u| u.path_segments()?.next_back().map(String::from))
                             .filter(|s| !s.is_empty())
                     });
-                    if dnzb_rcode.as_deref().is_some_and(|c| c != "200") || dnzb_rtext.is_some() {
+                    if is_dnzb_error_header(dnzb_rcode.as_deref(), dnzb_rtext.as_deref()) {
                         tracing::warn!(
                             component = "http",
                             url = %safe_url,
@@ -617,6 +617,13 @@ fn sanitize_reqwest_error(e: reqwest::Error, raw_url: &str, safe_url: &str) -> S
         }
     }
     msg
+}
+
+fn is_dnzb_error_header(dnzb_rcode: Option<&str>, dnzb_rtext: Option<&str>) -> bool {
+    match dnzb_rcode.map(str::trim).filter(|c| !c.is_empty()) {
+        Some(code) => code != "200",
+        None => dnzb_rtext.is_some_and(|text| !text.trim().is_empty()),
+    }
 }
 
 fn header_str(headers: &reqwest::header::HeaderMap, name: &str) -> Option<String> {
@@ -1003,5 +1010,37 @@ mod tests {
             fetched_fallback.category_header_candidates(),
             vec!["tv", "movies"]
         );
+    }
+
+    #[test]
+    fn dnzb_error_header_detection_handles_success_and_error_cases() {
+        // 1. X-DNZB-RCode == 200 (even with whitespace or X-DNZB-RText) is success, not an error.
+        assert!(!is_dnzb_error_header(
+            Some("200"),
+            Some("OK, NZB content follows")
+        ));
+        assert!(!is_dnzb_error_header(Some("200"), None));
+        assert!(!is_dnzb_error_header(Some(" 200 "), Some("OK")));
+
+        // 2. X-DNZB-RCode present (non-empty) and != 200 is an error.
+        assert!(is_dnzb_error_header(Some("400"), None));
+        assert!(is_dnzb_error_header(Some("429"), Some("Rate limit")));
+        assert!(is_dnzb_error_header(Some("500"), Some("Internal error")));
+
+        // 3. Blank X-DNZB-RCode behaves identically to None (matching `header_str` normalization):
+        //    an error only when X-DNZB-RText is non-empty.
+        assert!(!is_dnzb_error_header(Some(""), None));
+        assert!(!is_dnzb_error_header(Some("   "), None));
+        assert!(!is_dnzb_error_header(Some(""), Some("   ")));
+        assert!(is_dnzb_error_header(Some(""), Some("msg")));
+        assert!(is_dnzb_error_header(Some("   "), Some("msg")));
+
+        // 4. X-DNZB-RCode absent with non-empty X-DNZB-RText is an error; blank text is not.
+        assert!(is_dnzb_error_header(None, Some("error")));
+        assert!(!is_dnzb_error_header(None, Some("")));
+        assert!(!is_dnzb_error_header(None, Some("   ")));
+
+        // 5. Both absent is not an error.
+        assert!(!is_dnzb_error_header(None, None));
     }
 }
