@@ -1692,4 +1692,21 @@ fn streaming_cache_isolated_across_sets_sharing_filename_or_alias() {
         "set2 verification must NOT falsely trust set1's cached slices on same.bin"
     );
     assert_eq!(rep2.missing_or_damaged_slices, 2);
+
+    // 3) Snapshot-only restore (no `register_set`, matching `restore_postproc_par2` restart):
+    //    `verified_file_ids` preserves `reread=0B` for `fid1` while still rejecting `fid2`.
+    let snap = sv.export_snapshot(false);
+    let mut sv_restart = StreamingPar2Verifier::default();
+    sv_restart.restore_snapshot(&snap);
+    assert!(sv_restart
+        .get_cached_slice_status_for_file("same.bin", &fid1)
+        .is_some());
+    assert!(sv_restart
+        .get_cached_slice_status_for_file("same.bin", &fid2)
+        .is_none());
+    let rep1_restart = verify_par2_set(set1, &d1, Some(&sv_restart)).unwrap();
+    assert_eq!(rep1_restart.disk_reread_bytes, 0);
+    assert_eq!(rep1_restart.valid_slices, 2);
+    let rep2_restart = verify_par2_set(set2, &d1, Some(&sv_restart)).unwrap();
+    assert_eq!(rep2_restart.valid_slices, 0);
 }

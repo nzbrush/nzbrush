@@ -667,6 +667,10 @@ pub struct StreamingPar2Snapshot {
     /// Bound obfuscated job filenames mapped to hex PAR2 `file_id`.
     #[serde(default)]
     pub aliases: HashMap<String, String>,
+    /// PAR2 `file_id` (hex) that each `verified` entry was validated against, preserving
+    /// `reread=0B` across snapshot-only restarts while preventing cross-set cache bleed.
+    #[serde(default)]
+    pub verified_file_ids: HashMap<String, String>,
 }
 
 impl StreamingPar2Snapshot {
@@ -708,6 +712,9 @@ pub struct StreamingPar2Verifier {
     alias_specs: HashMap<String, ([u8; 16], Arc<Par2FileSpec>)>,
     /// Aliases restored from snapshot awaiting `register_set` (`job_filename -> file_id`).
     pending_aliases: HashMap<String, [u8; 16]>,
+    /// `file_id` bindings restored from `StreamingPar2Snapshot::verified_file_ids` for
+    /// snapshot-only verifiers that skip `register_set` (e.g. `pending_postproc` restart).
+    restored_verified_fids: HashMap<String, [u8; 16]>,
     /// Verified slices per filename: slice_index -> valid (bool)
     verified: HashMap<String, BTreeMap<usize, bool>>,
     /// Per-file partial slice CRC32 accumulators for multi-article / unaligned slices.
@@ -1084,18 +1091,25 @@ impl StreamingPar2Verifier {
                 self.streaming_verified_slices.saturating_sub(removed.len());
         }
         self.partial_crcs.remove(filename);
+        self.restored_verified_fids.remove(filename);
     }
 
     /// Export all verified slice conclusions and in-progress partial CRC32 runs for clean-shutdown
     /// persistence across restarts.
     pub fn export_snapshot(&self, full_md5_verified: bool) -> StreamingPar2Snapshot {
         let mut verified = HashMap::new();
+        let mut verified_file_ids = HashMap::new();
         for (fname, slices) in &self.verified {
             if !slices.is_empty() {
                 verified.insert(
                     fname.clone(),
                     slices.iter().map(|(&idx, &ok)| (idx, ok)).collect(),
                 );
+                if let Some(spec) = self.file_spec(fname) {
+                    verified_file_ids.insert(fname.clone(), hex::encode(spec.file_id));
+                } else if let Some(fid) = self.restored_verified_fids.get(fname) {
+                    verified_file_ids.insert(fname.clone(), hex::encode(fid));
+                }
             }
         }
         let mut partial_runs = HashMap::new();
@@ -1134,6 +1148,7 @@ impl StreamingPar2Verifier {
             partial_runs,
             uncombinable,
             aliases,
+            verified_file_ids,
         }
     }
 
@@ -1168,6 +1183,13 @@ impl StreamingPar2Verifier {
             let file_partials = self.partial_crcs.entry(fname.clone()).or_default();
             for &sidx in uncomb {
                 file_partials.insert(sidx, PartialSliceCrc::Uncombinable);
+            }
+        }
+        for (fname, fid_hex) in &snap.verified_file_ids {
+            if let Ok(bytes) = hex::decode(fid_hex) {
+                if let Ok(fid) = <[u8; 16]>::try_from(bytes.as_slice()) {
+                    self.restored_verified_fids.insert(fname.clone(), fid);
+                }
             }
         }
         let mut snap_fid_counts: HashMap<[u8; 16], usize> = HashMap::new();
@@ -1466,9 +1488,24 @@ impl StreamingPar2Verifier {
         filename: &str,
         file_id: &[u8; 16],
     ) -> Option<&BTreeMap<usize, bool>> {
-        let spec = self.file_spec(filename)?;
-        if &spec.file_id != file_id {
-            return None;
+        if !self.specs_by_id.is_empty() {
+            let spec = self.file_spec(filename)?;
+            if &spec.file_id != file_id {
+                return None;
+            }
+            return self.verified.get(filename);
+        }
+        if let Some(restored_fid) = self.restored_verified_fids.get(filename) {
+            if restored_fid != file_id {
+                return None;
+            }
+            return self.verified.get(filename);
+        }
+        if let Some(pending_fid) = self.pending_aliases.get(filename) {
+            if pending_fid != file_id {
+                return None;
+            }
+            return self.verified.get(filename);
         }
         self.verified.get(filename)
     }
