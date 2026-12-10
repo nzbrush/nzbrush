@@ -4697,3 +4697,356 @@ fn test_rar4_earc_volnumber_parsing_and_partial_volnumber_ordering() {
         discover_rar_volumes_with_passwords(&pass2_paths[0], &shuffled_ns, &[], None).unwrap();
     assert_eq!(disc_ns, pass2_paths);
 }
+
+#[test]
+fn test_obfuscated_rar4_legacy_encrypted_padding_only_last_volume() {
+    use super::rar::{
+        aes_cbc_encrypt, parse_rar_volume_headers_from_file, rar4_derive_aes128_key_iv,
+        RAR4_SIGNATURE,
+    };
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_custom_split_legacy_rar4_encrypted(
+        filename: &str,
+        plain: &[u8],
+        extra_padding_block: bool,
+        split_sizes: &[usize],
+        output_dir: &Path,
+        volume_names: &[&str],
+        password: &str,
+        encrypt_headers: bool,
+    ) -> Vec<PathBuf> {
+        assert_eq!(split_sizes.len(), volume_names.len());
+        std::fs::create_dir_all(output_dir).unwrap();
+
+        let file_crc = crc32fast::hash(plain);
+        let file_salt = [0x21u8, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98];
+        let (fkey, fiv) = rar4_derive_aes128_key_iv(password, Some(&file_salt));
+        let encrypted_payload = if extra_padding_block {
+            let mut padded = Vec::with_capacity(plain.len() + 16);
+            padded.extend_from_slice(plain);
+            padded.extend_from_slice(&[0u8; 16]);
+            aes_cbc_encrypt(&fkey, &fiv, &padded)
+        } else {
+            aes_cbc_encrypt(&fkey, &fiv, plain)
+        };
+        assert_eq!(
+            split_sizes.iter().sum::<usize>(),
+            encrypted_payload.len(),
+            "split_sizes must sum to encrypted ciphertext length"
+        );
+
+        let num_vols = volume_names.len();
+        let hdr_salts: [[u8; 8]; 2] = [
+            [0x90, 0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6, 0x07],
+            [0x91, 0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6, 0x07],
+        ];
+        let end_salts: [[u8; 8]; 2] = [
+            [0x40, 0x51, 0x62, 0x73, 0x84, 0x95, 0xA6, 0xB7],
+            [0x41, 0x51, 0x62, 0x73, 0x84, 0x95, 0xA6, 0xB7],
+        ];
+        let hdr_keys: Option<[([u8; 16], [u8; 16]); 2]> = encrypt_headers.then(|| {
+            [
+                rar4_derive_aes128_key_iv(password, Some(&hdr_salts[0])),
+                rar4_derive_aes128_key_iv(password, Some(&hdr_salts[1])),
+            ]
+        });
+        let end_keys: Option<[([u8; 16], [u8; 16]); 2]> = encrypt_headers.then(|| {
+            [
+                rar4_derive_aes128_key_iv(password, Some(&end_salts[0])),
+                rar4_derive_aes128_key_iv(password, Some(&end_salts[1])),
+            ]
+        });
+        let mut offset = 0usize;
+        let mut out_paths = Vec::with_capacity(num_vols);
+        for (vidx, (&vname, &sz)) in volume_names.iter().zip(split_sizes.iter()).enumerate() {
+            let slice = &encrypted_payload[offset..offset + sz];
+            offset += sz;
+            let split_before = vidx > 0;
+            let split_after = vidx + 1 < num_vols;
+
+            let mut buf = Vec::new();
+            buf.extend_from_slice(RAR4_SIGNATURE);
+
+            let mut mflags: u16 = 0x0001; // MHD_VOLUME
+            if vidx == 0 {
+                mflags |= 0x0100; // MHD_FIRSTVOLUME
+            }
+            if encrypt_headers {
+                mflags |= 0x0080; // MHD_PASSWORD
+            }
+            let mut main_hdr = vec![0u8, 0, 0x73];
+            main_hdr.extend_from_slice(&mflags.to_le_bytes());
+            main_hdr.extend_from_slice(&13u16.to_le_bytes());
+            main_hdr.extend_from_slice(&[0u8; 6]);
+            let mcrc = (crc32fast::hash(&main_hdr[2..]) & 0xFFFF) as u16;
+            main_hdr[0..2].copy_from_slice(&mcrc.to_le_bytes());
+            buf.extend_from_slice(&main_hdr);
+
+            let nb = filename.as_bytes();
+            let head_size = (32 + nb.len() + 8) as u16;
+            let mut flags: u16 = 0x8000 | 0x0004 | 0x0400; // LONG_BLOCK | PASSWORD | SALT
+            if split_before {
+                flags |= 0x0001;
+            }
+            if split_after {
+                flags |= 0x0002;
+            }
+            let chunk_crc = if split_after {
+                crc32fast::hash(slice)
+            } else {
+                file_crc
+            };
+            let mut fhdr = Vec::with_capacity(head_size as usize);
+            fhdr.extend_from_slice(&[0u8, 0, 0x74]);
+            fhdr.extend_from_slice(&flags.to_le_bytes());
+            fhdr.extend_from_slice(&head_size.to_le_bytes());
+            fhdr.extend_from_slice(&(slice.len() as u32).to_le_bytes());
+            fhdr.extend_from_slice(&(plain.len() as u32).to_le_bytes());
+            fhdr.push(3);
+            fhdr.extend_from_slice(&chunk_crc.to_le_bytes());
+            fhdr.extend_from_slice(&0u32.to_le_bytes());
+            fhdr.push(29);
+            fhdr.push(0x30); // Stored
+            fhdr.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+            fhdr.extend_from_slice(&0o100644u32.to_le_bytes());
+            fhdr.extend_from_slice(nb);
+            fhdr.extend_from_slice(&file_salt);
+            let fcrc = (crc32fast::hash(&fhdr[2..]) & 0xFFFF) as u16;
+            fhdr[0..2].copy_from_slice(&fcrc.to_le_bytes());
+
+            if let Some(ref hkeys) = hdr_keys {
+                let (ref hkey, ref hiv) = hkeys[vidx & 1];
+                buf.extend_from_slice(&hdr_salts[vidx & 1]);
+                buf.extend_from_slice(&aes_cbc_encrypt(hkey, hiv, &fhdr));
+            } else {
+                buf.extend_from_slice(&fhdr);
+            }
+            buf.extend_from_slice(slice);
+
+            // Legacy pre-RAR3.6 minimal HEAD_ENDARC (no EARC_VOLNUMBER)
+            let eflags: u16 = if split_after { 0x0001 } else { 0x0000 };
+            let mut ehdr = vec![0u8, 0, 0x7B];
+            ehdr.extend_from_slice(&eflags.to_le_bytes());
+            ehdr.extend_from_slice(&7u16.to_le_bytes());
+            let ecrc = (crc32fast::hash(&ehdr[2..]) & 0xFFFF) as u16;
+            ehdr[0..2].copy_from_slice(&ecrc.to_le_bytes());
+            if let Some(ref ekeys) = end_keys {
+                let (ref ekey, ref eiv) = ekeys[vidx & 1];
+                buf.extend_from_slice(&end_salts[vidx & 1]);
+                buf.extend_from_slice(&aes_cbc_encrypt(ekey, eiv, &ehdr));
+            } else {
+                buf.extend_from_slice(&ehdr);
+            }
+
+            let p = output_dir.join(vname);
+            std::fs::write(&p, &buf).unwrap();
+            out_paths.push(p);
+        }
+        out_paths
+    }
+
+    let dir = tempdir().unwrap();
+    let obf_names = ["mmm_v1", "zzz_v2", "bbb_v3", "kkk_v4", "aaa_v5"];
+
+    struct PaddingOnlyCase<'a> {
+        label: &'a str,
+        unpacked_len: usize,
+        extra_pad: bool,
+        split_sizes: [usize; 5],
+        pw: &'a str,
+        encrypt_headers: bool,
+    }
+
+    // Case 1: unpacked_size % 16 != 0 (200_005 -> total_packed = 200_016, last_vol = 8 -> last_offset = 200_008 > 200_005)
+    // Case 2: unpacked_size % 16 == 0 with full 16-byte padding block split across vol4 + vol5
+    //         (200_000 -> total_packed = 200_016, last_vol = 6 -> last_offset = 200_010 > 200_000)
+    let cases = [
+        PaddingOnlyCase {
+            label: "unaligned_p",
+            unpacked_len: 200_005,
+            extra_pad: false,
+            split_sizes: [50_003, 50_001, 50_005, 49_999, 8],
+            pw: "PadOnlyP#Unaligned",
+            encrypt_headers: false,
+        },
+        PaddingOnlyCase {
+            label: "unaligned_hp",
+            unpacked_len: 200_005,
+            extra_pad: false,
+            split_sizes: [50_003, 50_001, 50_005, 49_999, 8],
+            pw: "PadOnlyHP#Unaligned",
+            encrypt_headers: true,
+        },
+        PaddingOnlyCase {
+            label: "aligned16_fullpad_p",
+            unpacked_len: 200_000,
+            extra_pad: true,
+            split_sizes: [50_003, 50_001, 50_005, 50_001, 6],
+            pw: "PadOnlyP#Aligned16",
+            encrypt_headers: false,
+        },
+        PaddingOnlyCase {
+            label: "aligned16_fullpad_hp",
+            unpacked_len: 200_000,
+            extra_pad: true,
+            split_sizes: [50_003, 50_001, 50_005, 50_001, 6],
+            pw: "PadOnlyHP#Aligned16",
+            encrypt_headers: true,
+        },
+    ];
+
+    for PaddingOnlyCase {
+        label,
+        unpacked_len,
+        extra_pad,
+        split_sizes,
+        pw,
+        encrypt_headers,
+    } in cases
+    {
+        let payload: Vec<u8> = (0..unpacked_len)
+            .map(|i| ((i.wrapping_mul(53) ^ (i >> 5) ^ 0x5C) & 0xFF) as u8)
+            .collect();
+        let last_offset: usize = split_sizes[..4].iter().sum();
+        assert!(
+            last_offset > unpacked_len,
+            "case={label}: last_offset ({last_offset}) must exceed unpacked_size ({unpacked_len})"
+        );
+
+        let work = dir.path().join(format!("work_{label}"));
+        let expected_order = build_custom_split_legacy_rar4_encrypted(
+            "pad_only_last.bin",
+            &payload,
+            extra_pad,
+            &split_sizes,
+            &work,
+            &obf_names,
+            pw,
+            encrypt_headers,
+        );
+        let hdr_pw = encrypt_headers.then_some(pw);
+        for (i, p) in expected_order.iter().enumerate() {
+            let hdr = parse_rar_volume_headers_from_file(p, hdr_pw).unwrap();
+            assert_eq!(
+                hdr.volume_number, None,
+                "case={label}: legacy volume {i} must lack EARC_VOLNUMBER"
+            );
+            assert_eq!(
+                hdr.chunks[0].pack_size, split_sizes[i] as u64,
+                "case={label}: volume {i} pack_size mismatch"
+            );
+        }
+
+        let shuffled = vec![
+            expected_order[4].clone(),
+            expected_order[2].clone(),
+            expected_order[3].clone(),
+            expected_order[1].clone(),
+            expected_order[0].clone(),
+        ];
+        let pws = vec![
+            PasswordCandidate {
+                source: "password_file:1".into(),
+                value: "wrong_pw_first".into(),
+            },
+            PasswordCandidate {
+                source: "nzb_meta".into(),
+                value: pw.to_string(),
+            },
+        ];
+
+        let eps = select_rar_entrypoints_with_passwords(&shuffled, &pws, None).unwrap();
+        assert_eq!(
+            eps,
+            vec![expected_order[0].clone()],
+            "case={label}: entrypoint must be mmm_v1 only"
+        );
+
+        let discovered =
+            discover_rar_volumes_with_passwords(&expected_order[0], &shuffled, &pws, None).unwrap();
+        assert_eq!(
+            discovered, expected_order,
+            "case={label}: CRC fallback must recover exact [mmm_v1, zzz_v2, bbb_v3, kkk_v4, aaa_v5]"
+        );
+
+        let discovered_from_mid =
+            discover_rar_volumes_with_passwords(&expected_order[2], &shuffled, &pws, None).unwrap();
+        assert_eq!(
+            discovered_from_mid, expected_order,
+            "case={label}: CRC fallback from middle volume must recover exact order"
+        );
+
+        let out_dir = dir.path().join(format!("out_{label}"));
+        match extract_archive_set_with_options(
+            &eps[0],
+            &shuffled,
+            &out_dir,
+            ExtractOptions {
+                flat: false,
+                keep_broken: false,
+            },
+            &pws,
+            None,
+        )
+        .unwrap()
+        {
+            ExtractOutcome::Success(rep) => {
+                assert_eq!(
+                    rep.source_volumes, expected_order,
+                    "case={label}: source_volumes mismatch"
+                );
+                assert_eq!(
+                    std::fs::read(out_dir.join("pad_only_last.bin")).unwrap(),
+                    payload,
+                    "case={label}: extracted payload mismatch"
+                );
+            }
+            other => panic!("case={label}: expected Success, got {other:?}"),
+        }
+    }
+
+    // Safety guard: when `last_vol.pack_size == 0` pushes a full padded AES block (`200_016`)
+    // into the middle chunks (`(last_offset / 16) * 16 > unpacked_size`), CRC reordering must
+    // cleanly bail out (`Ok(None)`) instead of over-hashing padding bytes in `tail_hasher`.
+    let guard_payload: Vec<u8> = (0..200_005usize)
+        .map(|i| ((i.wrapping_mul(17) ^ 0x3A) & 0xFF) as u8)
+        .collect();
+    let guard_pw = "GuardZeroLast#Pass";
+    let guard_work = dir.path().join("work_zero_last_guard");
+    let guard_vols = build_custom_split_legacy_rar4_encrypted(
+        "zero_last_guard.bin",
+        &guard_payload,
+        false,
+        &[50_003, 50_001, 50_005, 50_007, 0],
+        &guard_work,
+        &obf_names,
+        guard_pw,
+        false,
+    );
+    let guard_shuffled = vec![
+        guard_vols[4].clone(),
+        guard_vols[2].clone(),
+        guard_vols[3].clone(),
+        guard_vols[1].clone(),
+        guard_vols[0].clone(),
+    ];
+    let guard_pws = vec![PasswordCandidate {
+        source: "nzb_meta".into(),
+        value: guard_pw.to_string(),
+    }];
+    let guard_discovered =
+        discover_rar_volumes_with_passwords(&guard_vols[0], &guard_shuffled, &guard_pws, None)
+            .unwrap();
+    // Falls back to lexical middle ordering (`bbb_v3`, `kkk_v4`, `zzz_v2`) without panic.
+    assert_eq!(
+        guard_discovered,
+        vec![
+            guard_vols[0].clone(),
+            guard_vols[2].clone(),
+            guard_vols[3].clone(),
+            guard_vols[1].clone(),
+            guard_vols[4].clone(),
+        ]
+    );
+}

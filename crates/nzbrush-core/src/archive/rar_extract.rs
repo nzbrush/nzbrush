@@ -871,6 +871,7 @@ fn apply_encrypted_phase_chunk(
                 }
             }
             if *tail_pt_len > 0 {
+                debug_assert!(state.pt_offset + *tail_pt_len <= unpacked_size);
                 state.hasher.combine(tail_hasher);
                 state.pt_offset += *tail_pt_len;
             }
@@ -1048,9 +1049,20 @@ fn resolve_ambiguous_rar4_middle_order<'a>(
     let Some(total_packed) = last_offset.checked_add(last_chunk.pack_size) else {
         return Ok(None);
     };
+    let last_offset_ok = if first_chunk.encrypted {
+        // An encrypted stored RAR4 split may put only trailing AES-128-CBC padding bytes
+        // (`1..=15`) into the final volume (`last_offset > unpacked_size`). Requiring
+        // `(last_offset / 16) * 16 <= unpacked_size` guarantees every complete 16-byte AES
+        // block inside `first` or any `middle` chunk lies strictly within `unpacked_size`,
+        // so middle `tail_hasher`s never hash past `unpacked_size`.
+        (last_offset / 16) * 16 <= unpacked_size
+            && !(last_offset > unpacked_size && last_chunk.pack_size == 0)
+    } else {
+        last_offset <= unpacked_size
+    };
     if total_packed > MAX_OBFUSCATED_RAR4_CRC_REORDER_BYTES
         || total_packed < unpacked_size
-        || last_offset > unpacked_size
+        || !last_offset_ok
     {
         return Ok(None);
     }
