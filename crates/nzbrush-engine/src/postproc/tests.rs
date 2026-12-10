@@ -415,6 +415,51 @@ fn par2_detection_scans_zero_prefixed_extensionless_files_but_skips_named_and_no
             "{named} must be excluded by known non-PAR2 extension without scanning"
         );
     }
+
+    // (d) Extensionless zero-prefixed `-m0` stored RAR archive containing an uncompressed `.par2`
+    // file inside it: embedded `PAR2\0PKT` is followed by RAR HEAD_ENDARC (not PAR2/EOF), so
+    // `is_par2_file_path` MUST reject it and never misclassify a damaged RAR volume as PAR2.
+    {
+        let mut inner_par2 = Vec::new();
+        inner_par2.extend_from_slice(&valid_pkt);
+        inner_par2.extend_from_slice(&make_par2_pkt(256, b"PAR 2.0\0RecvSlic"));
+        let rar_vols = nzbrush_core::archive::create_rar5_volumes(
+            &[("nested.par2", inner_par2.as_slice())],
+            dir.path(),
+            &["stored_rar_with_par2".to_string()],
+            false,
+            None,
+        )
+        .unwrap();
+        let mut rar_bytes = std::fs::read(&rar_vols[0]).unwrap();
+        // Zero-fill segment 0 prefix (wiping RAR5 signature & HEAD_MAIN while leaving nested.par2 intact).
+        for b in &mut rar_bytes[..16] {
+            *b = 0;
+        }
+        let obf_rar = dir.path().join("obfrar_m0_nested_par2");
+        std::fs::write(&obf_rar, &rar_bytes).unwrap();
+        assert!(
+            !is_par2_file_path(&obf_rar),
+            "zero-prefixed stored RAR containing an embedded .par2 must NOT be misclassified as PAR2"
+        );
+    }
+
+    // (e) Zero-prefixed extensionless PAR2 file with an interior missing-segment hole AND with a
+    // trailing missing-segment hole still chains cleanly and returns `true`.
+    let mut two_holes = vec![0u8; 4096];
+    two_holes.extend_from_slice(&valid_pkt);
+    two_holes.extend_from_slice(&vec![0u8; 8192]); // interior missing segment
+    two_holes.extend_from_slice(&make_par2_pkt(192, b"PAR 2.0\0RecvSlic"));
+    let p_two_holes = dir.path().join("par2_two_holes");
+    std::fs::write(&p_two_holes, &two_holes).unwrap();
+    assert!(is_par2_file_path(&p_two_holes));
+
+    let mut trailing_hole = vec![0u8; 4096];
+    trailing_hole.extend_from_slice(&valid_pkt);
+    trailing_hole.extend_from_slice(&vec![0u8; 4096]); // missing final segment
+    let p_trailing = dir.path().join("par2_trailing_hole");
+    std::fs::write(&p_trailing, &trailing_hole).unwrap();
+    assert!(is_par2_file_path(&p_trailing));
 }
 
 #[test]

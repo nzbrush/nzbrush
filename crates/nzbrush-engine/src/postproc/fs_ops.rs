@@ -551,16 +551,143 @@ fn is_all_zero(slice: &[u8]) -> bool {
     chunks.iter().all(|c| u64::from_ne_bytes(*c) == 0) && remainder.iter().all(|&b| b == 0)
 }
 
+/// Verify that valid `PAR2\0PKT` packets starting at `start_off` chain contiguously all the way
+/// to `file_len` (tolerating interior/trailing all-zero missing-segment holes, where a resumed
+/// `PAR2\0PKT` or exact EOF must follow). Rejects uncompressed `-m0` RAR/TAR/ZIP archives that
+/// happen to contain an embedded `.par2` file followed by non-PAR2 archive headers/trailers.
+fn verify_par2_packet_chain_to_eof(f: &mut std::fs::File, file_len: u64, start_off: u64) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+
+    const PAR2_MAGIC: &[u8; 8] = b"PAR2\0PKT";
+    const PAR2_TYPE_PREFIX: &[u8; 8] = b"PAR 2.0\0";
+    const PAR2_HDR_LEN: usize = 64;
+    const HOLE_SCAN_CHUNK: usize = 64 * 1024;
+    const MAX_CHAIN_PACKETS: usize = 131_072;
+
+    let mut pos = start_off;
+    let mut hdr = [0u8; PAR2_HDR_LEN];
+    let mut packets_seen = 0usize;
+
+    while pos < file_len && packets_seen < MAX_CHAIN_PACKETS {
+        if file_len - pos < PAR2_HDR_LEN as u64 {
+            // Only tolerate an all-zero trailing hole (missing final segment), never non-PAR2 tail.
+            if f.seek(SeekFrom::Start(pos)).is_err() {
+                return false;
+            }
+            let rem = (file_len - pos) as usize;
+            let mut tail = [0u8; PAR2_HDR_LEN];
+            return f.read_exact(&mut tail[..rem]).is_ok() && is_all_zero(&tail[..rem]);
+        }
+        if f.seek(SeekFrom::Start(pos)).is_err() || f.read_exact(&mut hdr).is_err() {
+            return false;
+        }
+        if &hdr[0..8] == PAR2_MAGIC && &hdr[48..56] == PAR2_TYPE_PREFIX {
+            let pkt_len = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+            let Some(next_pos) = pos.checked_add(pkt_len) else {
+                return false;
+            };
+            if pkt_len < PAR2_HDR_LEN as u64 || pkt_len % 4 != 0 || next_pos > file_len {
+                return false;
+            }
+            pos = next_pos;
+            packets_seen += 1;
+            continue;
+        }
+        if hdr[0..8] != [0u8; 8] {
+            // Non-zero non-PAR2 data (e.g., RAR HEAD_ENDARC or next archive entry) immediately
+            // follows the embedded PAR2 packet: this file is a container, not a PAR2 volume.
+            return false;
+        }
+        // Tolerate an interior or trailing zero-filled missing-segment hole: skip zeros and
+        // confirm either EOF or another valid `PAR2\0PKT` packet resuming after the hole.
+        if f.seek(SeekFrom::Start(pos)).is_err() {
+            return false;
+        }
+        let mut scan_pos = pos;
+        let mut buf = vec![0u8; HOLE_SCAN_CHUNK];
+        let mut found_next_pkt: Option<u64> = None;
+        let mut nonzero_after_hole = 0usize;
+        const MAX_HOLE_RESYNC_NONZERO: usize = 4 * 1024 * 1024;
+        let mut carry = 0usize;
+        let mut work = vec![0u8; HOLE_SCAN_CHUNK + PAR2_HDR_LEN - 1];
+        let mut work_start = scan_pos;
+
+        while scan_pos < file_len {
+            let to_read = ((file_len - scan_pos) as usize).min(HOLE_SCAN_CHUNK);
+            let n = match f.read(&mut buf[..to_read]) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(_) => return false,
+            };
+            if carry == 0 && is_all_zero(&buf[..n]) {
+                scan_pos += n as u64;
+                work_start = scan_pos;
+                continue;
+            }
+            work[carry..carry + n].copy_from_slice(&buf[..n]);
+            let valid = carry + n;
+            nonzero_after_hole += n;
+            if valid >= PAR2_HDR_LEN {
+                let limit = valid - PAR2_HDR_LEN + 1;
+                let mut rel = 0usize;
+                while rel < limit {
+                    let Some(off) = work[rel..limit].iter().position(|&b| b == b'P') else {
+                        break;
+                    };
+                    let cand = rel + off;
+                    let h = &work[cand..cand + PAR2_HDR_LEN];
+                    if &h[0..8] == PAR2_MAGIC && &h[48..56] == PAR2_TYPE_PREFIX {
+                        let plen = u64::from_le_bytes(h[8..16].try_into().unwrap());
+                        let poff = work_start + cand as u64;
+                        if plen >= PAR2_HDR_LEN as u64
+                            && plen % 4 == 0
+                            && poff.checked_add(plen).is_some_and(|end| end <= file_len)
+                        {
+                            found_next_pkt = Some(poff);
+                            break;
+                        }
+                    }
+                    rel = cand + 1;
+                }
+                if found_next_pkt.is_some() {
+                    break;
+                }
+            }
+            if nonzero_after_hole >= MAX_HOLE_RESYNC_NONZERO {
+                return false;
+            }
+            let keep = valid.min(PAR2_HDR_LEN - 1);
+            let advance = valid - keep;
+            if advance > 0 {
+                work.copy_within(advance..valid, 0);
+                work_start += advance as u64;
+            }
+            carry = keep;
+            scan_pos += n as u64;
+        }
+        if let Some(next_pkt) = found_next_pkt {
+            pos = next_pkt;
+            continue;
+        }
+        // Reached EOF through pure zeros (missing trailing segment) after >= 1 valid PAR2 packet.
+        return nonzero_after_hole == 0 && packets_seen > 0;
+    }
+
+    packets_seen > 0 && pos == file_len
+}
+
 /// Stream-scan a zero-prefixed file (starting at offset 8) in overlapping 64 KiB chunks for a
-/// valid 64-byte PAR2 packet header (`PAR2\0PKT`, `PAR 2.0\0` type prefix, aligned in-bounds len).
-/// All-zero chunks are skipped without scanning or copying.
+/// valid 64-byte PAR2 packet header (`PAR2\0PKT`, `PAR 2.0\0` type prefix, aligned in-bounds len)
+/// that chains contiguously to EOF. All-zero chunks are skipped without scanning or copying, and
+/// non-zero scanning is bounded to 32 MiB so huge damaged non-PAR2 files never incur full-file I/O.
 fn scan_zero_prefixed_par2_file(f: &mut std::fs::File, file_len: u64) -> bool {
-    use std::io::Read;
+    use std::io::{Read, Seek, SeekFrom};
 
     const PAR2_MAGIC: &[u8; 8] = b"PAR2\0PKT";
     const PAR2_TYPE_PREFIX: &[u8; 8] = b"PAR 2.0\0";
     const PAR2_HDR_LEN: usize = 64;
     const CHUNK_LEN: usize = 64 * 1024;
+    const MAX_NONZERO_SCAN_BYTES: usize = 32 * 1024 * 1024;
 
     if file_len < 8 + PAR2_HDR_LEN as u64 {
         return false;
@@ -568,7 +695,9 @@ fn scan_zero_prefixed_par2_file(f: &mut std::fs::File, file_len: u64) -> bool {
 
     let mut buf = vec![0u8; CHUNK_LEN + PAR2_HDR_LEN - 1];
     let mut buf_start = 8u64;
+    let mut read_pos = 8u64;
     let mut carry = 0usize;
+    let mut nonzero_scanned = 0usize;
 
     loop {
         let n = match f.read(&mut buf[carry..carry + CHUNK_LEN]) {
@@ -576,12 +705,14 @@ fn scan_zero_prefixed_par2_file(f: &mut std::fs::File, file_len: u64) -> bool {
             Ok(n) => n,
             Err(_) => return false,
         };
+        read_pos += n as u64;
         let valid = carry + n;
         if is_all_zero(&buf[..valid]) {
             buf_start += valid as u64;
             carry = 0;
             continue;
         }
+        nonzero_scanned += n;
         if valid >= PAR2_HDR_LEN {
             let limit = valid - PAR2_HDR_LEN + 1;
             let mut rel = 0usize;
@@ -600,11 +731,19 @@ fn scan_zero_prefixed_par2_file(f: &mut std::fs::File, file_len: u64) -> bool {
                             .checked_add(pkt_len)
                             .is_some_and(|end| end <= file_len)
                     {
-                        return true;
+                        if verify_par2_packet_chain_to_eof(f, file_len, pkt_off) {
+                            return true;
+                        }
+                        if f.seek(SeekFrom::Start(read_pos)).is_err() {
+                            return false;
+                        }
                     }
                 }
                 rel = cand + 1;
             }
+        }
+        if nonzero_scanned >= MAX_NONZERO_SCAN_BYTES {
+            return false;
         }
         let keep = valid.min(PAR2_HDR_LEN - 1);
         let advance = valid - keep;
