@@ -5050,3 +5050,366 @@ fn test_obfuscated_rar4_legacy_encrypted_padding_only_last_volume() {
         ]
     );
 }
+
+#[test]
+fn test_obfuscated_rar4_legacy_multifile_continuation_before_closing() {
+    use super::rar::{parse_rar_volume_headers_from_file, RAR4_SIGNATURE};
+
+    type LegacyChunkSpec<'a> = (&'a str, &'a [u8], u32, u32, bool, bool);
+
+    fn build_legacy_rar4_volume(
+        is_first: bool,
+        has_next_volume: bool,
+        chunks: &[LegacyChunkSpec<'_>],
+    ) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(RAR4_SIGNATURE);
+
+        // MHD_VOLUME (0x0001) | optional MHD_FIRSTVOLUME (0x0100), legacy (no EARC_VOLNUMBER)
+        let mut mflags: u16 = 0x0001;
+        if is_first {
+            mflags |= 0x0100;
+        }
+        let mut mhdr = vec![0u8, 0, 0x73];
+        mhdr.extend_from_slice(&mflags.to_le_bytes());
+        mhdr.extend_from_slice(&13u16.to_le_bytes());
+        mhdr.extend_from_slice(&[0u8; 6]);
+        let mcrc = (crc32fast::hash(&mhdr[2..]) & 0xFFFF) as u16;
+        mhdr[0..2].copy_from_slice(&mcrc.to_le_bytes());
+        buf.extend_from_slice(&mhdr);
+
+        for &(name, slice, unp_size, crc, split_before, split_after) in chunks {
+            let nb = name.as_bytes();
+            let head_size = (32 + nb.len()) as u16;
+            let mut flags: u16 = 0x8000; // LHD_LONG_BLOCK
+            if split_before {
+                flags |= 0x0001;
+            }
+            if split_after {
+                flags |= 0x0002;
+            }
+            let mut fhdr = Vec::with_capacity(head_size as usize);
+            fhdr.extend_from_slice(&[0u8, 0, 0x74]);
+            fhdr.extend_from_slice(&flags.to_le_bytes());
+            fhdr.extend_from_slice(&head_size.to_le_bytes());
+            fhdr.extend_from_slice(&(slice.len() as u32).to_le_bytes());
+            fhdr.extend_from_slice(&unp_size.to_le_bytes());
+            fhdr.push(3); // Unix
+            fhdr.extend_from_slice(&crc.to_le_bytes());
+            fhdr.extend_from_slice(&0u32.to_le_bytes());
+            fhdr.push(29);
+            fhdr.push(0x30); // Stored
+            fhdr.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+            fhdr.extend_from_slice(&0o100644u32.to_le_bytes());
+            fhdr.extend_from_slice(nb);
+            let fcrc = (crc32fast::hash(&fhdr[2..]) & 0xFFFF) as u16;
+            fhdr[0..2].copy_from_slice(&fcrc.to_le_bytes());
+            buf.extend_from_slice(&fhdr);
+            buf.extend_from_slice(slice);
+        }
+
+        // Legacy minimal HEAD_ENDARC (no EARC_VOLNUMBER)
+        let eflags: u16 = if has_next_volume { 0x0001 } else { 0x0000 };
+        let mut ehdr = vec![0u8, 0, 0x7B];
+        ehdr.extend_from_slice(&eflags.to_le_bytes());
+        ehdr.extend_from_slice(&7u16.to_le_bytes());
+        let ecrc = (crc32fast::hash(&ehdr[2..]) & 0xFFFF) as u16;
+        ehdr[0..2].copy_from_slice(&ecrc.to_le_bytes());
+        buf.extend_from_slice(&ehdr);
+        buf
+    }
+
+    let dir = tempdir().unwrap();
+
+    let file1: Vec<u8> = (0..10_000usize)
+        .map(|i| ((i.wrapping_mul(31) ^ (i >> 4) ^ 0x11) & 0xFF) as u8)
+        .collect();
+    let file2: Vec<u8> = (0..7_000usize)
+        .map(|i| ((i.wrapping_mul(43) ^ (i >> 3) ^ 0x22) & 0xFF) as u8)
+        .collect();
+    let file3: Vec<u8> = (0..6_000usize)
+        .map(|i| ((i.wrapping_mul(59) ^ (i >> 5) ^ 0x33) & 0xFF) as u8)
+        .collect();
+    let crc1 = crc32fast::hash(&file1);
+    let crc2 = crc32fast::hash(&file2);
+    let crc3 = crc32fast::hash(&file3);
+
+    // 1. Exact-filename and renamed-first-volume 3-file, 5-volume obfuscated legacy RAR4 sets:
+    //    - mmm_v1: file1 part 1 (first volume)
+    //    - zzz_v2: file1 part 2 (continuation-only middle; sorts AFTER aaa_v3!)
+    //    - aaa_v3: file1 part 3 (closing) + file2 part 1 (sorts BEFORE zzz_v2!)
+    //    - kkk_v4: file2 part 2 (closing) + file3 part 1
+    //    - bbb_v5: file3 part 2 (terminal volume)
+    for (label, f1_first_name, f1_cont_name) in [
+        ("exact_name", "alpha.bin", "alpha.bin"),
+        ("renamed_first", "alpha_renamed.bin", "alpha_orig.bin"),
+    ] {
+        let work = dir.path().join(format!("work_{label}"));
+        std::fs::create_dir_all(&work).unwrap();
+
+        let vol_specs: [(&str, Vec<u8>); 5] = [
+            (
+                "mmm_v1",
+                build_legacy_rar4_volume(
+                    true,
+                    true,
+                    &[(
+                        f1_first_name,
+                        &file1[0..4_000],
+                        file1.len() as u32,
+                        crc32fast::hash(&file1[0..4_000]),
+                        false,
+                        true,
+                    )],
+                ),
+            ),
+            (
+                "zzz_v2",
+                build_legacy_rar4_volume(
+                    false,
+                    true,
+                    &[(
+                        f1_cont_name,
+                        &file1[4_000..8_000],
+                        file1.len() as u32,
+                        crc32fast::hash(&file1[4_000..8_000]),
+                        true,
+                        true,
+                    )],
+                ),
+            ),
+            (
+                "aaa_v3",
+                build_legacy_rar4_volume(
+                    false,
+                    true,
+                    &[
+                        (
+                            f1_cont_name,
+                            &file1[8_000..],
+                            file1.len() as u32,
+                            crc1,
+                            true,
+                            false,
+                        ),
+                        (
+                            "beta.bin",
+                            &file2[0..3_000],
+                            file2.len() as u32,
+                            crc32fast::hash(&file2[0..3_000]),
+                            false,
+                            true,
+                        ),
+                    ],
+                ),
+            ),
+            (
+                "kkk_v4",
+                build_legacy_rar4_volume(
+                    false,
+                    true,
+                    &[
+                        (
+                            "beta.bin",
+                            &file2[3_000..],
+                            file2.len() as u32,
+                            crc2,
+                            true,
+                            false,
+                        ),
+                        (
+                            "gamma.bin",
+                            &file3[0..2_500],
+                            file3.len() as u32,
+                            crc32fast::hash(&file3[0..2_500]),
+                            false,
+                            true,
+                        ),
+                    ],
+                ),
+            ),
+            (
+                "bbb_v5",
+                build_legacy_rar4_volume(
+                    false,
+                    false,
+                    &[(
+                        "gamma.bin",
+                        &file3[2_500..],
+                        file3.len() as u32,
+                        crc3,
+                        true,
+                        false,
+                    )],
+                ),
+            ),
+        ];
+
+        let mut expected_order = Vec::with_capacity(5);
+        for (name, bytes) in vol_specs {
+            let path = work.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            let hdr = parse_rar_volume_headers_from_file(&path, None).unwrap();
+            assert_eq!(
+                hdr.volume_number, None,
+                "case={label}: legacy volume {name} must lack EARC_VOLNUMBER"
+            );
+            expected_order.push(path);
+        }
+
+        // Deliberately present in alphabetical order (`aaa_v3`, `bbb_v5`, `kkk_v4`, `mmm_v1`, `zzz_v2`)
+        let shuffled = vec![
+            expected_order[2].clone(),
+            expected_order[4].clone(),
+            expected_order[3].clone(),
+            expected_order[0].clone(),
+            expected_order[1].clone(),
+        ];
+
+        let eps = select_rar_entrypoints_with_passwords(&shuffled, &[], None).unwrap();
+        assert_eq!(
+            eps,
+            vec![expected_order[0].clone()],
+            "case={label}: entrypoint must be mmm_v1 only"
+        );
+
+        let discovered =
+            discover_rar_volumes_with_passwords(&expected_order[0], &shuffled, &[], None).unwrap();
+        assert_eq!(
+            discovered, expected_order,
+            "case={label}: continuation-only zzz_v2 must precede closing aaa_v3"
+        );
+
+        let discovered_from_closing =
+            discover_rar_volumes_with_passwords(&expected_order[2], &shuffled, &[], None).unwrap();
+        assert_eq!(
+            discovered_from_closing, expected_order,
+            "case={label}: discovery starting from aaa_v3 must still recover exact order"
+        );
+
+        let out_dir = dir.path().join(format!("out_{label}"));
+        match extract_archive_set_with_options(
+            &eps[0],
+            &shuffled,
+            &out_dir,
+            ExtractOptions {
+                flat: false,
+                keep_broken: false,
+            },
+            &[],
+            None,
+        )
+        .unwrap()
+        {
+            ExtractOutcome::Success(rep) => {
+                assert_eq!(
+                    rep.source_volumes, expected_order,
+                    "case={label}: source_volumes mismatch"
+                );
+                assert_eq!(
+                    std::fs::read(out_dir.join(f1_first_name)).unwrap(),
+                    file1,
+                    "case={label}: extracted file1 mismatch"
+                );
+                assert_eq!(
+                    std::fs::read(out_dir.join("beta.bin")).unwrap(),
+                    file2,
+                    "case={label}: extracted beta.bin mismatch"
+                );
+                assert_eq!(
+                    std::fs::read(out_dir.join("gamma.bin")).unwrap(),
+                    file3,
+                    "case={label}: extracted gamma.bin mismatch"
+                );
+            }
+            other => panic!("case={label}: expected Success, got {other:?}"),
+        }
+    }
+
+    // 2. Clean file-boundary fallback (`!last.split_after`): when volume 1 ends cleanly at a file
+    //    boundary, prefer a middle volume starting a new file (`!first.split_before`, `zzz_v2`)
+    //    ahead of an alphabetically earlier continuation volume (`first.split_before`, `aaa_v3`).
+    let clean_work = dir.path().join("work_clean_boundary");
+    std::fs::create_dir_all(&clean_work).unwrap();
+    let clean_specs: [(&str, Vec<u8>); 4] = [
+        (
+            "mmm_v1",
+            build_legacy_rar4_volume(
+                true,
+                true,
+                &[(
+                    "series.bin",
+                    &file3[0..1_000],
+                    1_000,
+                    crc32fast::hash(&file3[0..1_000]),
+                    false,
+                    false,
+                )],
+            ),
+        ),
+        (
+            "zzz_v2",
+            build_legacy_rar4_volume(
+                false,
+                true,
+                &[(
+                    "series.bin",
+                    &file2[0..2_000],
+                    file2.len() as u32,
+                    crc32fast::hash(&file2[0..2_000]),
+                    false,
+                    true,
+                )],
+            ),
+        ),
+        (
+            "aaa_v3",
+            build_legacy_rar4_volume(
+                false,
+                true,
+                &[(
+                    "series.bin",
+                    &file2[2_000..4_500],
+                    file2.len() as u32,
+                    crc32fast::hash(&file2[2_000..4_500]),
+                    true,
+                    true,
+                )],
+            ),
+        ),
+        (
+            "bbb_v4",
+            build_legacy_rar4_volume(
+                false,
+                false,
+                &[(
+                    "series.bin",
+                    &file2[4_500..],
+                    file2.len() as u32,
+                    crc2,
+                    true,
+                    false,
+                )],
+            ),
+        ),
+    ];
+    let mut clean_expected = Vec::with_capacity(4);
+    for (name, bytes) in clean_specs {
+        let path = clean_work.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        clean_expected.push(path);
+    }
+    let clean_shuffled = vec![
+        clean_expected[2].clone(),
+        clean_expected[3].clone(),
+        clean_expected[0].clone(),
+        clean_expected[1].clone(),
+    ];
+    let clean_discovered =
+        discover_rar_volumes_with_passwords(&clean_expected[0], &clean_shuffled, &[], None)
+            .unwrap();
+    assert_eq!(
+        clean_discovered, clean_expected,
+        "after a clean file boundary, new-file volume zzz_v2 must precede continuation aaa_v3"
+    );
+}

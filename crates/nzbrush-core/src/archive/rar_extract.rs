@@ -355,21 +355,40 @@ fn pick_next_rar4_volume(
     pool: &[&ObfuscatedRarVolume],
 ) -> usize {
     if let Some(prev) = prev {
-        pool.iter()
-            .position(|cand| {
-                matches!(
-                    (prev.info.chunks.last(), cand.info.chunks.first()),
-                    (Some(last), Some(first))
-                        if last.split_after
-                            && first.split_before
-                            && last.filename == first.filename
-                )
-            })
-            .or_else(|| {
-                pool.iter()
-                    .position(|cand| is_split_continuation_pair(&prev.info, &cand.info))
-            })
-            .unwrap_or(0)
+        if let Some(last) = prev.info.chunks.last().filter(|last| last.split_after) {
+            pool.iter()
+                .position(|cand| {
+                    matches!(
+                        cand.info.chunks.as_slice(),
+                        [first]
+                            if first.split_before
+                                && first.split_after
+                                && first.filename == last.filename
+                    )
+                })
+                .or_else(|| {
+                    pool.iter().position(|cand| {
+                        cand.info.chunks.first().is_some_and(|first| {
+                            first.split_before && first.filename == last.filename
+                        })
+                    })
+                })
+                .or_else(|| {
+                    pool.iter().position(|cand| {
+                        matches!(cand.info.chunks.as_slice(), [first] if first.split_after)
+                            && is_split_continuation_pair(&prev.info, &cand.info)
+                    })
+                })
+                .or_else(|| {
+                    pool.iter()
+                        .position(|cand| is_split_continuation_pair(&prev.info, &cand.info))
+                })
+                .unwrap_or(0)
+        } else {
+            pool.iter()
+                .position(|cand| cand.info.chunks.first().is_some_and(|c| !c.split_before))
+                .unwrap_or(0)
+        }
     } else if pool.len() > 1 {
         pool.iter()
             .enumerate()
