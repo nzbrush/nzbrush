@@ -505,6 +505,7 @@ fn classify_sensitive_kv_key(key_lower: &str) -> SensitiveKeyKind {
         "signing-key",
         "encryption_key",
         "encryption-key",
+        "sessionkey",
         "session_key",
         "session-key",
     ];
@@ -537,6 +538,8 @@ fn classify_sensitive_kv_key(key_lower: &str) -> SensitiveKeyKind {
         "-signing-key",
         "_encryption_key",
         "-encryption-key",
+        "_sessionkey",
+        "-sessionkey",
         "_session_key",
         "-session-key",
         "_token",
@@ -2066,7 +2069,7 @@ impl LoggingRuntime {
             let was_writable = self.file_writable.swap(true, Ordering::Relaxed);
             *self.warned_unwritable_dir.lock() = None;
             *self.last_dir_probe.lock() = None;
-            if !was_writable {
+            if !was_writable && self.level.load(Ordering::Relaxed) >= 1 {
                 let now_ts = Timestamp::now();
                 self.write_entry_to_sinks(
                     RuntimeLogEntry {
@@ -3719,5 +3722,230 @@ mod tests {
             "{scrubbed}"
         );
         assert_eq!(redact_log_message(embedded), scrubbed);
+    }
+
+    #[test]
+    fn redact_p2_1_malformed_and_encoded_telegram_urls() {
+        use crate::config::redact_url_secrets;
+
+        let variants = [
+            (
+                "https://api.telegram.org/botBOT123456789:SECRET/sendMessage",
+                "https://api.telegram.org/bot**********/sendMessage",
+            ),
+            (
+                "https://api.telegram.org/botBot123456789:SECRET/sendMessage",
+                "https://api.telegram.org/bot**********/sendMessage",
+            ),
+            (
+                "https://api.telegram.org/bot123456789%3ASECRET/sendMessage",
+                "https://api.telegram.org/bot**********/sendMessage",
+            ),
+            (
+                "https://API.TELEGRAM.ORG/BOTcustomTokenNoColon/sendMessage",
+                "https://API.TELEGRAM.ORG/bot**********/sendMessage",
+            ),
+            // Custom Telegram reverse proxy hosts
+            (
+                "https://tg-proxy.example.com/botBOT123456789:SECRET/sendMessage",
+                "https://tg-proxy.example.com/bot**********/sendMessage",
+            ),
+            (
+                "https://tg-proxy.example.com/botBot123456789:SECRET/sendMessage",
+                "https://tg-proxy.example.com/bot**********/sendMessage",
+            ),
+            (
+                "https://tg-proxy.example.com/bot123456789%3ASECRET/sendMessage",
+                "https://tg-proxy.example.com/bot**********/sendMessage",
+            ),
+            (
+                "https://tg-proxy.example.com/BOT123456789%3asecret/sendMessage",
+                "https://tg-proxy.example.com/bot**********/sendMessage",
+            ),
+        ];
+
+        for (raw, expected) in variants {
+            let redacted = redact_url_secrets(raw);
+            assert_eq!(redacted, expected, "raw={raw}");
+            assert!(!redacted.contains("SECRET"), "raw={raw} -> {redacted}");
+            assert!(!redacted.contains("secret"), "raw={raw} -> {redacted}");
+            assert!(!redacted.contains("123456789"), "raw={raw} -> {redacted}");
+            assert!(
+                !redacted.contains("customTokenNoColon"),
+                "raw={raw} -> {redacted}"
+            );
+        }
+
+        // Non-secret paths remain untouched
+        assert_eq!(
+            redact_url_secrets("https://api.telegram.org/bot/status"),
+            "https://api.telegram.org/bot/status"
+        );
+        assert_eq!(
+            redact_url_secrets("https://example.com/bot/status"),
+            "https://example.com/bot/status"
+        );
+        assert_eq!(
+            redact_url_secrets("https://example.com/bottles/123"),
+            "https://example.com/bottles/123"
+        );
+
+        let embedded = concat!(
+            "telegram failed: ",
+            "(https://api.telegram.org/botBOT123456789:SECRET1/sendMessage), ",
+            "https://api.telegram.org/botBot123456789:SECRET2/sendMessage, ",
+            "https://api.telegram.org/bot123456789%3ASECRET3/sendMessage, ",
+            "https://tg-proxy.example.com/bot123456789%3aSECRET4/sendMessage",
+        );
+        let scrubbed = redact_urls_in_text(embedded);
+        for leaked in ["SECRET1", "SECRET2", "SECRET3", "SECRET4", "123456789"] {
+            assert!(
+                !scrubbed.contains(leaked),
+                "Telegram secret `{leaked}` leaked in: {scrubbed}"
+            );
+        }
+        assert!(
+            scrubbed.contains("(https://api.telegram.org/bot**********/sendMessage),"),
+            "{scrubbed}"
+        );
+        assert!(
+            scrubbed.contains("https://tg-proxy.example.com/bot**********/sendMessage"),
+            "{scrubbed}"
+        );
+        assert_eq!(redact_log_message(embedded), scrubbed);
+    }
+
+    #[test]
+    fn unwritable_log_dir_auto_recovers_silently_at_log_level_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let target_log_dir = dir.path().join("delayed_nas_logs_lvl0");
+        fs::write(&target_log_dir, b"blocking file").unwrap();
+
+        let cfg = LoggingConfig {
+            log_level: 0,
+            log_to_file: true,
+            ..LoggingConfig::default()
+        };
+        let runtime = LoggingRuntime {
+            level: AtomicU8::new(0),
+            format: AtomicU8::new(LoggingRuntime::encode_format(LogFormat::Text)),
+            console_sink: AtomicU8::new(ConsoleSink::None.encode()),
+            file_enabled: AtomicBool::new(false),
+            file_writable: AtomicBool::new(true),
+            max_file_line_bytes: AtomicU64::new(cfg.clamped_max_log_size()),
+            log_dir: Mutex::new(dir.path().to_path_buf()),
+            log_file_path: Mutex::new(dir.path().join(LOG_FILE_NAME)),
+            last_dir_probe: Mutex::new(None),
+            warned_unwritable_dir: Mutex::new(None),
+            ring: Mutex::new(LogRing::default()),
+            file_sink: AsyncRotatingFileSink::spawn(FileSinkSettings::from_config(
+                &LoggingConfig {
+                    log_level: 0,
+                    log_to_file: false,
+                    ..LoggingConfig::default()
+                },
+                dir.path().to_path_buf(),
+            )),
+            reload_handle: Mutex::new(None),
+            custom_env_filter: None,
+        };
+
+        runtime.apply_config(&cfg, target_log_dir.clone(), false);
+        assert_eq!(runtime.level(), 0);
+        assert!(!runtime.file_writable.load(Ordering::Relaxed));
+        assert!(runtime.warned_unwritable_dir.lock().is_some());
+        assert!(runtime.last_dir_probe.lock().is_some());
+
+        // Replace blocking file with a writable directory and recover after retry interval.
+        fs::remove_file(&target_log_dir).unwrap();
+        fs::create_dir_all(&target_log_dir).unwrap();
+
+        assert!(runtime.try_recover_file_sink_at(
+            std::time::Instant::now() + std::time::Duration::from_secs(31),
+        ));
+        assert!(runtime.file_writable.load(Ordering::Relaxed));
+        assert!(runtime.warned_unwritable_dir.lock().is_none());
+        assert!(runtime.last_dir_probe.lock().is_none());
+        assert!(
+            runtime.output_mode_label().contains("rotating file")
+                && !runtime.output_mode_label().contains("(unavailable)"),
+            "expected recovered label: {}",
+            runtime.output_mode_label()
+        );
+
+        let now = Timestamp::now();
+        runtime.ingest_entry(RuntimeLogEntry {
+            time: now.as_second(),
+            time_ms: now.as_millisecond(),
+            level: 0,
+            level_name: "WARNING".into(),
+            component: "test".into(),
+            nzo_id: None,
+            server: None,
+            message: "warning-after-level0-recovery".into(),
+        });
+        runtime.flush();
+
+        let log_file = target_log_dir.join(LOG_FILE_NAME);
+        assert!(
+            log_file.is_file(),
+            "expected {} to exist",
+            log_file.display()
+        );
+        let content = fs::read_to_string(&log_file).unwrap();
+        assert!(
+            content.contains("warning-after-level0-recovery"),
+            "expected post-recovery warning in file: {content}"
+        );
+        assert!(
+            !content.contains("INFO") && !content.contains("resumed rotating file output"),
+            "unexpected INFO recovery entry in file at log_level=0: {content}"
+        );
+
+        let all_ring_entries = runtime.query_logs(&LogQuery {
+            max_level: 3,
+            limit: 50,
+            ..Default::default()
+        });
+        let info_entries: Vec<&RuntimeLogEntry> = all_ring_entries
+            .iter()
+            .filter(|e| e.level == 1 || e.level_name == "INFO")
+            .collect();
+        assert!(
+            info_entries.is_empty(),
+            "expected zero INFO entries in ring at log_level=0, got: {info_entries:?}"
+        );
+    }
+
+    #[test]
+    fn redact_p3_7_camelcase_session_key() {
+        let sensitive = concat!(
+            "sessionKey=MySessionSecret99 ",
+            "\"sessionKey\":\"MySessionSecret88\" ",
+            "user_sessionKey=MySessionSecret77 ",
+            "x-sessionKey: MySessionSecret66 ",
+            "has_sessionKey=MySessionSecret55",
+        );
+        let clean = redact_log_message(sensitive);
+        for leaked in [
+            "MySessionSecret99",
+            "MySessionSecret88",
+            "MySessionSecret77",
+            "MySessionSecret66",
+            "MySessionSecret55",
+        ] {
+            assert!(
+                !clean.contains(leaked),
+                "sessionKey secret `{leaked}` leaked in: {clean}"
+            );
+        }
+        assert!(clean.contains("sessionKey=**********"), "{clean}");
+        assert!(clean.contains("\"sessionKey\":\"**********\""), "{clean}");
+        assert!(clean.contains("user_sessionKey=**********"), "{clean}");
+        assert!(clean.contains("x-sessionKey: **********"), "{clean}");
+        assert!(clean.contains("has_sessionKey=**********"), "{clean}");
+
+        let benign = "hasSessionKey=true has_sessionKey=true has_session_key=false";
+        assert_eq!(redact_log_message(benign), benign);
     }
 }

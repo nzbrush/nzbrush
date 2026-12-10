@@ -421,16 +421,31 @@ fn is_slack_id_segment(seg: &str, prefixes: &[u8]) -> bool {
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
 }
 
-fn is_telegram_bot_segment(seg: &str) -> bool {
-    if seg.len() <= 4 || !seg.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("bot")) {
+fn is_telegram_bot_segment(seg: &str, is_telegram_host: bool) -> bool {
+    if seg.len() <= 3 || !seg.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("bot")) {
         return false;
     }
-    let rest = &seg[3..];
-    match rest.split_once(':') {
-        Some((id, tok)) => {
-            !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) && !tok.is_empty()
-        }
-        None => false,
+    if is_telegram_host {
+        return true;
+    }
+    let mut rest = &seg[3..];
+    if rest.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("bot")) {
+        rest = &rest[3..];
+    }
+    let digit_end = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digit_end == 0 {
+        return false;
+    }
+    let after_digits = &rest[digit_end..];
+    if let Some(tok) = after_digits.strip_prefix(':') {
+        !tok.is_empty()
+    } else if after_digits
+        .get(..3)
+        .is_some_and(|p| p.eq_ignore_ascii_case("%3a"))
+    {
+        after_digits.len() > 3
+    } else {
+        false
     }
 }
 
@@ -539,11 +554,13 @@ fn redact_webhook_path(path: &str, host_lower: &str) -> String {
         path.split('/').map(std::borrow::Cow::Borrowed).collect();
     let mut changed = false;
 
-    // 1. Telegram Bot API (`.../bot<id>:<token>/...`) and Slack OAuth/Bot tokens (`xox*-...`, `xapp-...`)
+    // 1. Telegram Bot API (`.../bot<id>:<token>/...`, plus malformed/percent-encoded variants
+    //    and any `bot<non-empty>` segment on `api.telegram.org`) and Slack OAuth/Bot tokens
+    //    (`xox*-...`, `xapp-...`)
+    let is_telegram_host = host_lower.trim_end_matches('.') == "api.telegram.org";
     for seg in &mut segs {
-        if is_telegram_bot_segment(seg) {
-            let prefix = &seg[..3];
-            *seg = std::borrow::Cow::Owned(format!("{prefix}{SECRET_MASK}"));
+        if is_telegram_bot_segment(seg, is_telegram_host) {
+            *seg = std::borrow::Cow::Owned(format!("bot{SECRET_MASK}"));
             changed = true;
         } else if is_slack_token_segment(seg) {
             *seg = std::borrow::Cow::Borrowed(SECRET_MASK);
