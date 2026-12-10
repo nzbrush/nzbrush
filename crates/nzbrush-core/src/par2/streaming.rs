@@ -767,6 +767,9 @@ impl StreamingPar2Verifier {
                     Some(prev) if prev.file_id != *fid => {
                         self.file_specs.remove(&desc.filename);
                         self.ambiguous_names.insert(desc.filename.clone());
+                        if !self.alias_specs.contains_key(&desc.filename) {
+                            self.clear_file_state(&desc.filename);
+                        }
                     }
                     Some(_) => {}
                     None => {
@@ -1452,6 +1455,21 @@ impl StreamingPar2Verifier {
     }
 
     pub fn get_cached_slice_status(&self, filename: &str) -> Option<&BTreeMap<usize, bool>> {
+        self.verified.get(filename)
+    }
+
+    /// Return cached streaming slice statuses for `filename` only when `filename` is currently
+    /// bound (canonically or via verified alias) to `file_id`, preventing cross-set cache
+    /// bleed when two PAR2 sets share a filename or an alias collides with another set's name.
+    pub fn get_cached_slice_status_for_file(
+        &self,
+        filename: &str,
+        file_id: &[u8; 16],
+    ) -> Option<&BTreeMap<usize, bool>> {
+        let spec = self.file_spec(filename)?;
+        if &spec.file_id != file_id {
+            return None;
+        }
         self.verified.get(filename)
     }
 }

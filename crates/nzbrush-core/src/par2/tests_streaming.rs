@@ -1621,3 +1621,75 @@ fn test_register_set_revokes_colliding_alias_and_rejects_poisoned_snapshot_alias
         );
     }
 }
+
+#[test]
+fn streaming_cache_isolated_across_sets_sharing_filename_or_alias() {
+    let dir = tempfile::tempdir().unwrap();
+    let d1 = dir.path().join("set1");
+    let d2 = dir.path().join("set2");
+    std::fs::create_dir_all(&d1).unwrap();
+    std::fs::create_dir_all(&d2).unwrap();
+
+    // Two distinct PAR2 sets both protect a file named `same.bin` of identical length (32 KiB)
+    // but completely different contents.
+    let bytes1: Vec<u8> = (0..32_768usize)
+        .map(|i| ((i.wrapping_mul(31) ^ 0x5A) & 0xFF) as u8)
+        .collect();
+    let bytes2: Vec<u8> = (0..32_768usize)
+        .map(|i| ((i.wrapping_mul(73) ^ 0xA5) & 0xFF) as u8)
+        .collect();
+    let p1 = d1.join("same.bin");
+    let p2 = d2.join("same.bin");
+    std::fs::write(&p1, &bytes1).unwrap();
+    std::fs::write(&p2, &bytes2).unwrap();
+
+    let par1 = create_par2_set(&[p1], &d1, "s1", 16_384, &[]).unwrap();
+    let par2 = create_par2_set(&[p2], &d2, "s2", 16_384, &[]).unwrap();
+    let sets1 = load_par2_files(&par1).unwrap();
+    let sets2 = load_par2_files(&par2).unwrap();
+    let set1 = sets1.values().next().unwrap();
+    let set2 = sets2.values().next().unwrap();
+    let fid1 = set1.recovery_file_ids[0];
+    let fid2 = set2.recovery_file_ids[0];
+    assert_ne!(fid1, fid2);
+
+    // 1) Set1 registers first, streaming verifies `same.bin` against set1, then set2 arrives
+    //    making `same.bin` ambiguous. Neither set may reuse stale un-bound cache, and verify on
+    //    set2 against d1 (which contains set1's bytes!) MUST fail disk check.
+    let mut sv = StreamingPar2Verifier::default();
+    sv.register_set(set1);
+    sv.feed_contiguous_range("same.bin", 0, &bytes1, bytes1.len() as u64);
+    assert_eq!(
+        sv.get_cached_slice_status_for_file("same.bin", &fid1)
+            .map(|m| m.len()),
+        Some(2)
+    );
+    sv.register_set(set2);
+    assert!(sv.file_spec("same.bin").is_none());
+    assert!(sv
+        .get_cached_slice_status_for_file("same.bin", &fid1)
+        .is_none());
+    assert!(sv
+        .get_cached_slice_status_for_file("same.bin", &fid2)
+        .is_none());
+
+    // 2) Explicitly disambiguating `same.bin` to `fid1` via `hash_16k` caches ONLY for `fid1`.
+    let bound = sv.try_bind_by_prefix("same.bin", &bytes1, None).unwrap();
+    assert_eq!(bound.file_id, fid1);
+    sv.feed_contiguous_range("same.bin", 0, &bytes1, bytes1.len() as u64);
+    assert!(sv
+        .get_cached_slice_status_for_file("same.bin", &fid1)
+        .is_some());
+    assert!(
+        sv.get_cached_slice_status_for_file("same.bin", &fid2)
+            .is_none(),
+        "cached slices for fid1 must never be returned when verifying fid2"
+    );
+
+    let rep2 = verify_par2_set(set2, &d1, Some(&sv)).unwrap();
+    assert_eq!(
+        rep2.valid_slices, 0,
+        "set2 verification must NOT falsely trust set1's cached slices on same.bin"
+    );
+    assert_eq!(rep2.missing_or_damaged_slices, 2);
+}

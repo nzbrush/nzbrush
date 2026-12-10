@@ -733,7 +733,7 @@ impl FileAssembler {
         if full_md5_verify {
             for sidx in 0..spec.checksums.len() {
                 if verifier
-                    .get_cached_slice_status(filename)
+                    .get_cached_slice_status_for_file(filename, &spec.file_id)
                     .is_some_and(|m| m.contains_key(&sidx))
                 {
                     continue;
