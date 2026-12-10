@@ -1169,3 +1169,126 @@ fn test_par2_metadata_only_loader_rescans_metadata_hidden_by_bogus_recvslic_leng
         assert_eq!(desc.filename, "hidden.bin", "{label}");
     }
 }
+
+#[test]
+fn test_par2_phase2_sliding_window_8mib_slice_linear_time() {
+    use std::time::{Duration, Instant};
+
+    // Fast deterministic non-repeating byte generator (8 bytes/iter).
+    fn gen_bytes(len: usize, mut state: u64) -> Vec<u8> {
+        let mut out = vec![0u8; len];
+        for chunk in out.chunks_mut(8) {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let bytes = state.to_le_bytes();
+            chunk.copy_from_slice(&bytes[..chunk.len()]);
+        }
+        out
+    }
+
+    // 1. Regression test for `slice_size >= 8 MiB`: previously `buf_cap` collapsed to `w`,
+    //    forcing 1-byte refills with O(N * w) memmoves + CRC32 resets (hours on a 17 MiB file).
+    let dir = tempdir().unwrap();
+    let slice_size = 8 * 1024 * 1024u64; // 8 MiB
+    let slice_usize = slice_size as usize;
+    let f1 = dir.path().join("remux_8mib.bin");
+
+    let original = gen_bytes(2 * slice_usize, 0x9E37_79B9_7F4A_7C15);
+    std::fs::write(&f1, &original).unwrap();
+
+    let par2_paths = create_par2_set(
+        std::slice::from_ref(&f1),
+        dir.path(),
+        "slide_8mib",
+        slice_size,
+        &[],
+    )
+    .unwrap();
+    let sets = load_par2_files(&par2_paths).unwrap();
+    let set = sets.values().next().unwrap();
+
+    // Replace slice 0 with `8 MiB + shift` unaligned junk bytes followed by intact slice 1,
+    // creating a ~17 MiB file so Phase 2 must scan > 9 MiB byte-by-byte across multiple refill
+    // boundaries before matching slice 1 at unaligned offset `8 MiB + 1 MiB + 37`.
+    let shift = 1024 * 1024 + 37usize; // 1 MiB + 37 bytes
+    let expected_off = slice_usize + shift;
+    let mut shifted = gen_bytes(expected_off, 0xD1B5_4A32_D192_ED03);
+    shifted.extend_from_slice(&original[slice_usize..2 * slice_usize]);
+    assert_eq!(shifted.len(), 2 * slice_usize + shift);
+    std::fs::write(&f1, &shifted).unwrap();
+
+    let mut vrep = verify_par2_set_phase1_cancellable(set, dir.path(), None, false, None).unwrap();
+    assert!(vrep.needs_repair);
+    assert_eq!(vrep.valid_slices, 0);
+    assert_eq!(vrep.files[0].damaged_slices, vec![0, 1]);
+
+    let reread_before_p2 = vrep.disk_reread_bytes;
+    let started = Instant::now();
+    verify_par2_set_phase2_cancellable(set, dir.path(), &mut vrep, &HashSet::new(), None).unwrap();
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "Phase 2 8 MiB sliding-window scan took {elapsed:?} (expected linear time < 5s)"
+    );
+    assert_eq!(vrep.valid_slices, 1);
+    assert_eq!(vrep.missing_or_damaged_slices, 1);
+    assert_eq!(vrep.files[0].valid_slices, 1);
+    assert_eq!(vrep.files[0].damaged_slices, vec![0]);
+    assert!(vrep.files[0].needs_reconstruction);
+
+    let loc = vrep.files[0]
+        .relocated_slices
+        .get(&1)
+        .expect("unaligned shifted 8 MiB slice 1 must be recovered");
+    assert_eq!(loc.source_path, f1);
+    assert_eq!(loc.byte_offset, expected_off as u64);
+    assert_eq!(loc.byte_len, slice_usize);
+
+    let p2_reread = vrep.disk_reread_bytes - reread_before_p2;
+    assert_eq!(
+        p2_reread,
+        shifted.len() as u64,
+        "Phase 2 must read the ~17 MiB file in a single linear pass (got {p2_reread} bytes)"
+    );
+
+    // 2. Boundary precision check: verify exact rolling-CRC32 recovery right across buffer refill
+    //    boundaries (first byte after `need_refill_roll`, exact end-of-buffer match, and first
+    //    byte after post-match refill).
+    let bdir = tempdir().unwrap();
+    let bw = 1024usize;
+    let bf = bdir.path().join("boundary.bin");
+    let borig = gen_bytes(4 * bw, 0xA5A5_1234_5678_9ABC);
+    std::fs::write(&bf, &borig).unwrap();
+    let bpar2 = create_par2_set(
+        std::slice::from_ref(&bf),
+        bdir.path(),
+        "refill_boundary",
+        bw as u64,
+        &[],
+    )
+    .unwrap();
+    let bsets = load_par2_files(&bpar2).unwrap();
+    let bset = bsets.values().next().unwrap();
+
+    // For `w = 1024`, `headroom = 256 KiB` and `buf_cap = 256 KiB + 1024`:
+    // - `off1 = 256 KiB + 1`: first offset evaluated immediately after `need_refill_roll`
+    // - `off2 = 512 KiB`: last offset of Fill 2 (`cursor + w == valid_len` on match)
+    // - `off3 = 512 KiB + 1024`: first offset immediately after post-match refill
+    let off1 = 256 * 1024 + 1;
+    let off2 = 512 * 1024;
+    let off3 = 512 * 1024 + bw;
+    let mut bshifted = gen_bytes(off3 + bw + 64, 0x517C_C1B7_2722_0A95);
+    bshifted[off1..off1 + bw].copy_from_slice(&borig[bw..2 * bw]);
+    bshifted[off2..off2 + bw].copy_from_slice(&borig[2 * bw..3 * bw]);
+    bshifted[off3..off3 + bw].copy_from_slice(&borig[3 * bw..4 * bw]);
+    std::fs::write(&bf, &bshifted).unwrap();
+
+    let bvrep = verify_par2_set(bset, bdir.path(), None).unwrap();
+    assert_eq!(bvrep.valid_slices, 3);
+    assert_eq!(bvrep.files[0].damaged_slices, vec![0]);
+    assert_eq!(bvrep.files[0].relocated_slices[&1].byte_offset, off1 as u64);
+    assert_eq!(bvrep.files[0].relocated_slices[&2].byte_offset, off2 as u64);
+    assert_eq!(bvrep.files[0].relocated_slices[&3].byte_offset, off3 as u64);
+}

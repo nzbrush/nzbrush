@@ -459,17 +459,20 @@ pub(super) fn scan_file_range_sliding_window(
         return Err(NzbError::Cancelled);
     }
     let w = ctx.slice_size;
-    if range_end.saturating_sub(range_start) < w as u64
-        || ctx.still_damaged.is_empty()
-        || ctx.full_crc_map.is_empty()
-    {
+    let range_len = range_end.saturating_sub(range_start);
+    if range_len < w as u64 || ctx.still_damaged.is_empty() || ctx.full_crc_map.is_empty() {
         return Ok(());
     }
 
-    let buf_cap = w
+    // Always allocate bounded refill headroom beyond a single slice window `w`,
+    // otherwise `w >= 8 MiB` collapses `buf_cap == w` and degenerates into
+    // 1-byte refills with O(N * w) memmoves and full CRC32 re-hashing.
+    let headroom = w.clamp(256 * 1024, 4 * 1024 * 1024);
+    let target_cap = w
         .saturating_mul(4)
         .clamp(256 * 1024, 8 * 1024 * 1024)
-        .max(w);
+        .max(w.saturating_add(headroom));
+    let buf_cap = target_cap.min(range_len.min(usize::MAX as u64) as usize);
     if buf.len() < buf_cap {
         buf.resize(buf_cap, 0);
     }
@@ -482,36 +485,45 @@ pub(super) fn scan_file_range_sliding_window(
     let mut valid_len = 0usize;
     let mut cursor = 0usize;
     let mut seeded = false;
+    let mut need_refill_roll = false;
     let mut bytes_since_cancel = 0usize;
 
     loop {
         if ctx.still_damaged.is_empty() {
             break;
         }
-        if cursor + w > valid_len {
+        if need_refill_roll || cursor + w > valid_len {
             if next_read_off >= range_end {
                 break;
             }
-            if cursor < valid_len {
+            if need_refill_roll {
+                // Keep the trailing `w` bytes and preserve `roller`'s state so we can roll
+                // straight across the refill boundary without recomputing an O(w) CRC32 reset.
+                debug_assert!(seeded && cursor + w == valid_len);
+                buf.copy_within(cursor..valid_len, 0);
+                buf_file_off += cursor as u64;
+                valid_len = w;
+                cursor = 0;
+            } else if cursor < valid_len {
                 let carry = valid_len - cursor;
                 buf.copy_within(cursor..valid_len, 0);
                 buf_file_off += cursor as u64;
                 valid_len = carry;
                 cursor = 0;
+                seeded = false;
             } else {
                 buf_file_off = next_read_off;
                 valid_len = 0;
                 cursor = 0;
+                seeded = false;
             }
-            seeded = false;
 
             while valid_len < buf_cap && next_read_off < range_end {
                 if ctx.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                     return Err(NzbError::Cancelled);
                 }
-                let want = (buf_cap - valid_len)
-                    .min((range_end - next_read_off) as usize)
-                    .min(256 * 1024);
+                let rem = (range_end - next_read_off).min(256 * 1024) as usize;
+                let want = (buf_cap - valid_len).min(rem);
                 let n = file.read(&mut buf[valid_len..valid_len + want])?;
                 if n == 0 {
                     next_read_off = range_end;
@@ -522,7 +534,15 @@ pub(super) fn scan_file_range_sliding_window(
                 *disk_reread_bytes += n as u64;
             }
 
-            if cursor + w > valid_len {
+            if need_refill_roll {
+                need_refill_roll = false;
+                if valid_len <= w {
+                    break;
+                }
+                roller.roll(buf[0], buf[w]);
+                cursor = 1;
+                bytes_since_cancel += 1;
+            } else if cursor + w > valid_len {
                 break;
             }
         }
@@ -596,9 +616,8 @@ pub(super) fn scan_file_range_sliding_window(
                 cursor += 1;
                 bytes_since_cancel += 1;
             } else {
-                // Keep the trailing `w - 1` bytes so windows spanning the refill boundary are checked.
-                cursor += 1;
-                seeded = false;
+                // Keep the trailing `w` bytes so windows spanning the refill boundary roll in O(1).
+                need_refill_roll = true;
                 break;
             }
         }
