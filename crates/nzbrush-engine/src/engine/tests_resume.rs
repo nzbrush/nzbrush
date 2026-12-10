@@ -4956,3 +4956,633 @@ async fn test_extensionless_non_par2_missing_seg0_with_index_only_par2_still_fai
         srv.abort();
     }
 }
+
+async fn spawn_gated_obf_par2_mock_nntp(
+    bodies: HashMap<String, Vec<u8>>,
+    gate_mid: String,
+    gate_hit: Arc<AtomicBool>,
+    gate_open: Arc<AtomicBool>,
+) -> (u16, tokio::task::JoinHandle<()>) {
+    use nzbrush_nntp::protocol::dot_stuff_body;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv_bodies = Arc::new(bodies);
+    let srv_gate_mid = Arc::new(gate_mid);
+
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((socket, _)) = listener.accept().await else {
+                break;
+            };
+            let bmap = Arc::clone(&srv_bodies);
+            let gmid = Arc::clone(&srv_gate_mid);
+            let ghit = Arc::clone(&gate_hit);
+            let gopen = Arc::clone(&gate_open);
+            tokio::spawn(async move {
+                let (r, mut w) = socket.into_split();
+                let mut br = BufReader::new(r);
+                let _ = w.write_all(b"200 ready\r\n").await;
+                let _ = w.flush().await;
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    let Ok(n) = br.read_line(&mut line).await else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    let trimmed = line.trim();
+                    let upper = trimmed.to_ascii_uppercase();
+                    if upper == "QUIT" {
+                        let _ = w.write_all(b"205 bye\r\n").await;
+                        let _ = w.flush().await;
+                        break;
+                    } else if upper.starts_with("GROUP ") {
+                        let _ = w.write_all(b"211 1 1 1 alt.binaries.test\r\n").await;
+                        let _ = w.flush().await;
+                    } else if upper.starts_with("BODY ") || upper.starts_with("ARTICLE ") {
+                        let mid = trimmed.split_whitespace().nth(1).unwrap_or("").to_string();
+                        if mid == *gmid {
+                            ghit.store(true, Ordering::Release);
+                            while !gopen.load(Ordering::Acquire) {
+                                tokio::time::sleep(Duration::from_millis(10)).await;
+                            }
+                        }
+                        if let Some(raw) = bmap.get(&mid) {
+                            let mut resp = format!("222 0 {mid}\r\n").into_bytes();
+                            resp.extend_from_slice(&dot_stuff_body(raw));
+                            let _ = w.write_all(&resp).await;
+                        } else {
+                            let _ = w.write_all(b"430 no such article\r\n").await;
+                        }
+                        let _ = w.flush().await;
+                    } else {
+                        let _ = w.write_all(b"500 unknown\r\n").await;
+                        let _ = w.flush().await;
+                    }
+                }
+            });
+        }
+    });
+
+    (port, handle)
+}
+
+#[tokio::test]
+async fn test_extensionless_par2_missing_seg0_and_last_completes_and_repairs() {
+    use nzbrush_core::archive::create_rar4_volumes_real;
+    use nzbrush_core::par2::create_par2_set;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let src_dir = tmp.path().join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+
+    let payload = test_deterministic_payload(0x0BF7_0001, 48 * 1024);
+    let vol_names = vec![
+        "release.part1.rar".to_string(),
+        "release.part2.rar".to_string(),
+    ];
+    let vol_paths = create_rar4_volumes_real(
+        &[("movie.mkv", payload.as_slice())],
+        &src_dir,
+        &vol_names,
+        false,
+        None,
+    )
+    .unwrap();
+    // 12 recovery blocks at 4 KiB slice size -> ~50 KiB recovery volume (>= 6 segments of 8 KiB),
+    // so dropping BOTH segment 0 AND segment last leaves >= 6 intact recovery blocks.
+    let par2_paths = create_par2_set(&vol_paths, &src_dir, "release", 4096, &[(0, 12)]).unwrap();
+    assert_eq!(par2_paths.len(), 2);
+
+    let par2_idx_bytes = std::fs::read(&par2_paths[0]).unwrap();
+    let par2_rec_bytes = std::fs::read(&par2_paths[1]).unwrap();
+    let vol1_bytes = std::fs::read(&vol_paths[0]).unwrap();
+    let vol2_bytes = std::fs::read(&vol_paths[1]).unwrap();
+
+    // Part 1: Direct runs across intact data (`datadrop=0`) and damaged data (`datadrop=1`),
+    // serial & parallel, and `direct_write` on/off.
+    for (label, datadrop, serial, direct_write) in [
+        ("du0_dd0_serial_dw_on", false, true, true),
+        ("du0_dd0_parallel_dw_on", false, false, true),
+        ("du0_dd0_serial_dw_off", false, true, false),
+        ("du0_dd1_serial_dw_on", true, true, true),
+        ("du0_dd1_parallel_dw_on", true, false, true),
+    ] {
+        let (nzb_xml, mut bodies, file_mids) = build_multi_seg_nzb_fixture(
+            &format!("extless_par2_s0last_{label}"),
+            &[
+                ("m5n6b7v8", par2_rec_bytes.as_slice(), 8192),
+                ("e5f60718", par2_idx_bytes.as_slice(), 16 * 1024),
+                ("a1b2c3d4", vol1_bytes.as_slice(), 8192),
+                ("b2c3d4e5", vol2_bytes.as_slice(), 8192),
+            ],
+        );
+        assert!(file_mids[0].len() >= 5);
+        assert!(file_mids[2].len() >= 3);
+        // Drop BOTH segment 0 AND the final segment of the extensionless PAR2 recovery volume.
+        assert!(bodies.remove(&file_mids[0][0]).is_some());
+        assert!(bodies.remove(file_mids[0].last().unwrap()).is_some());
+        if datadrop {
+            assert!(bodies.remove(&file_mids[2][1]).is_some());
+        }
+
+        let (port, _requested, srv) = spawn_obf_par2_mock_nntp(bodies).await;
+        let mut cfg =
+            make_obf_par2_test_config(&tmp.path().join(format!("data_{label}")), port, serial);
+        cfg.direct_write = direct_write;
+        cfg.direct_unpack = false;
+        let engine = NzbEngine::new(cfg).unwrap();
+
+        let nzo_id = engine
+            .add_nzb_bytes(
+                &format!("s0last_{label}.nzb"),
+                nzb_xml.as_bytes(),
+                AddJobOptions {
+                    name: Some(format!("ExtlessPar2S0Last_{label}")),
+                    pp: Some(PostProcessLevel::Delete),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .nzo_ids[0]
+            .clone();
+
+        engine.run_until_idle().await.unwrap();
+
+        let done = engine.get_job(&nzo_id).unwrap().unwrap();
+        assert_eq!(
+            done.status,
+            JobStatus::Completed,
+            "{label}: extensionless PAR2 missing seg 0 + last must complete: fail_message={:?}, stage_log={:?}",
+            done.fail_message,
+            done.stage_log
+        );
+        assert!(done.fail_message.is_empty());
+        assert!(done.published);
+        let final_dir = done.final_dir.unwrap();
+        assert_eq!(std::fs::read(final_dir.join("movie.mkv")).unwrap(), payload);
+        assert!(
+            !final_dir.join("m5n6b7v8").exists(),
+            "{label}: damaged extensionless PAR2 volume must be cleaned up under Delete PP"
+        );
+        srv.abort();
+    }
+
+    // Part 2: Pause/Resume AND Pause/Restart with `direct_unpack = false` (`du=0`), both when
+    // gating mid-download of the seg0+last-damaged extensionless PAR2 (truncated on disk) AND when
+    // gating after that PAR2 volume has already been finalized on disk.
+    for (label, restart_engine, datadrop, gate_after_par2) in [
+        ("pause_resume_dd0", false, false, false),
+        ("pause_restart_dd0", true, false, false),
+        ("pause_restart_dd1", true, true, false),
+        ("pause_restart_after_par2_dd0", true, false, true),
+    ] {
+        let (nzb_xml, mut bodies, file_mids) = build_multi_seg_nzb_fixture(
+            &format!("extless_par2_s0last_{label}"),
+            &[
+                ("m5n6b7v8", par2_rec_bytes.as_slice(), 8192),
+                ("e5f60718", par2_idx_bytes.as_slice(), 16 * 1024),
+                ("a1b2c3d4", vol1_bytes.as_slice(), 8192),
+                ("b2c3d4e5", vol2_bytes.as_slice(), 8192),
+            ],
+        );
+        assert!(file_mids[0].len() >= 5);
+        // Drop seg 0 AND seg last of extensionless PAR2 recovery volume.
+        assert!(bodies.remove(&file_mids[0][0]).is_some());
+        assert!(bodies.remove(file_mids[0].last().unwrap()).is_some());
+        if datadrop {
+            assert!(bodies.remove(&file_mids[2][1]).is_some());
+        }
+        // Either gate on segment 3 (index 2) of `m5n6b7v8` (leaving it zero-prefixed & truncated
+        // mid-packet on disk at pause), or gate on `b2c3d4e5` seg 2 after `m5n6b7v8` is finalized.
+        let gate_mid = if gate_after_par2 {
+            file_mids[3][1].clone()
+        } else {
+            file_mids[0][2].clone()
+        };
+        let gate_hit = Arc::new(AtomicBool::new(false));
+        let gate_open = Arc::new(AtomicBool::new(false));
+
+        let (port, srv) = spawn_gated_obf_par2_mock_nntp(
+            bodies,
+            gate_mid,
+            Arc::clone(&gate_hit),
+            Arc::clone(&gate_open),
+        )
+        .await;
+
+        let data_dir = tmp.path().join(format!("data_{label}"));
+        let make_cfg = || {
+            let mut cfg = make_obf_par2_test_config(&data_dir, port, true);
+            cfg.direct_unpack = false;
+            cfg.direct_write = true;
+            cfg
+        };
+        let eng = NzbEngine::new(make_cfg()).unwrap();
+        let nzo_id = eng
+            .add_nzb_bytes(
+                &format!("{label}.nzb"),
+                nzb_xml.as_bytes(),
+                AddJobOptions {
+                    name: Some(format!("ExtlessPar2S0Last_{label}")),
+                    pp: Some(PostProcessLevel::Delete),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .nzo_ids[0]
+            .clone();
+
+        let loops = eng.spawn_background_loops();
+
+        let wait_gate = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < wait_gate && !gate_hit.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            gate_hit.load(Ordering::Acquire),
+            "{label}: download must reach gated segment"
+        );
+
+        assert!(eng.pause_job(&nzo_id).unwrap());
+        gate_open.store(true, Ordering::Release);
+
+        let wait_pause = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < wait_pause {
+            if let Ok(Some(j)) = eng.store.get_job(&nzo_id) {
+                if j.status == JobStatus::Paused
+                    && !eng.active_download_ids.lock().contains(&nzo_id)
+                {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let paused_job = eng.store.get_job(&nzo_id).unwrap().unwrap();
+        assert_eq!(
+            paused_job.status,
+            JobStatus::Paused,
+            "{label}: job must settle into Paused"
+        );
+
+        let done = if restart_engine {
+            eng.request_shutdown();
+            eng.wait_for_active_flush(Duration::from_secs(5)).await;
+            loops.abort_all();
+            drop(eng);
+
+            let eng2 = NzbEngine::new(make_cfg()).unwrap();
+            assert!(eng2.resume_job(&nzo_id).unwrap());
+            eng2.run_until_idle().await.unwrap();
+            eng2.get_job(&nzo_id).unwrap().unwrap()
+        } else {
+            assert!(eng.resume_job(&nzo_id).unwrap());
+            let wait_done = Instant::now() + Duration::from_secs(15);
+            while Instant::now() < wait_done {
+                if let Ok(Some(j)) = eng.get_job(&nzo_id) {
+                    if matches!(j.status, JobStatus::Completed | JobStatus::Failed) {
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            let j = eng.get_job(&nzo_id).unwrap().unwrap();
+            eng.request_shutdown();
+            eng.wait_for_active_flush(Duration::from_secs(5)).await;
+            loops.abort_all();
+            j
+        };
+
+        assert_eq!(
+            done.status,
+            JobStatus::Completed,
+            "{label}: resumed/restarted job with seg0+last-damaged extensionless PAR2 must complete: fail_message={:?}, stage_log={:?}",
+            done.fail_message,
+            done.stage_log
+        );
+        assert!(done.fail_message.is_empty());
+        assert!(done.published);
+        let final_dir = done.final_dir.unwrap();
+        assert_eq!(std::fs::read(final_dir.join("movie.mkv")).unwrap(), payload);
+        assert!(
+            !final_dir.join("m5n6b7v8").exists(),
+            "{label}: damaged extensionless PAR2 volume must be cleaned up under Delete PP"
+        );
+        srv.abort();
+    }
+}
+
+fn build_ustar_fixture(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for &(name, data) in entries {
+        let mut hdr = [0u8; 512];
+        let nb = name.as_bytes();
+        hdr[..nb.len()].copy_from_slice(nb);
+        hdr[100..108].copy_from_slice(b"0000644\0");
+        hdr[108..116].copy_from_slice(b"0000000\0");
+        hdr[116..124].copy_from_slice(b"0000000\0");
+        let size_oct = format!("{:011o}\0", data.len());
+        hdr[124..136].copy_from_slice(size_oct.as_bytes());
+        hdr[136..148].copy_from_slice(b"14530000000\0");
+        hdr[148..156].fill(b' ');
+        hdr[156] = b'0';
+        hdr[257..263].copy_from_slice(b"ustar\0");
+        hdr[263..265].copy_from_slice(b"00");
+        let csum: u32 = hdr.iter().map(|&b| b as u32).sum();
+        let csum_oct = format!("{csum:06o}\0 ");
+        hdr[148..156].copy_from_slice(csum_oct.as_bytes());
+        out.extend_from_slice(&hdr);
+        out.extend_from_slice(data);
+        let pad = (512 - (data.len() % 512)) % 512;
+        out.resize(out.len() + pad, 0);
+    }
+    out.resize(out.len() + 1024, 0);
+    out
+}
+
+#[tokio::test]
+async fn test_extensionless_containers_with_nested_par2_missing_seg0_not_misclassified() {
+    use nzbrush_core::archive::create_rar5_volumes;
+    use nzbrush_core::par2::create_par2_set;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let inner_dir = tmp.path().join("inner");
+    let outer_dir = tmp.path().join("outer");
+    std::fs::create_dir_all(&inner_dir).unwrap();
+    std::fs::create_dir_all(&outer_dir).unwrap();
+
+    // Build a real multi-packet inner PAR2 volume covering `movie.mkv`, then align `movie.mkv` so
+    // `nested.par2` sits at a 4-byte-aligned offset inside the `-m0` RAR5 archive.
+    let base_movie = test_deterministic_payload(0x0EC7_0001, 20 * 1024);
+    let base_movie_path = inner_dir.join("movie.mkv");
+    std::fs::write(&base_movie_path, &base_movie).unwrap();
+    let probe_par2 = create_par2_set(
+        std::slice::from_ref(&base_movie_path),
+        &inner_dir,
+        "probe",
+        4096,
+        &[(0, 4)],
+    )
+    .unwrap();
+    let probe_rec = std::fs::read(&probe_par2[1]).unwrap();
+    let probe_rar_vols = create_rar5_volumes(
+        &[
+            ("movie.mkv", base_movie.as_slice()),
+            ("nested.par2", probe_rec.as_slice()),
+        ],
+        &inner_dir,
+        &["probe_align.rar".to_string()],
+        false,
+        None,
+    )
+    .unwrap();
+    let probe_rar = std::fs::read(&probe_rar_vols[0]).unwrap();
+    let probe_off = probe_rar
+        .windows(8)
+        .position(|w| w == b"PAR2\0PKT")
+        .unwrap();
+    let align_pad = (4 - (probe_off % 4)) % 4;
+    let movie = test_deterministic_payload(0x0EC7_0001, 20 * 1024 + align_pad);
+    std::fs::write(&base_movie_path, &movie).unwrap();
+    let inner_par2_paths = create_par2_set(
+        std::slice::from_ref(&base_movie_path),
+        &inner_dir,
+        "inner",
+        4096,
+        &[(0, 4)],
+    )
+    .unwrap();
+    let inner_par2_rec = std::fs::read(&inner_par2_paths[1]).unwrap();
+
+    // (1) Extensionless `.tar` containing `[movie.mkv, nested.par2]` missing seg 0 (and seg 0 + last)
+    // WITH outer PAR2 -> outer PAR2 must repair & rename to `release.tar` without misclassifying it
+    // as a PAR2 file.
+    let tar_bytes = build_ustar_fixture(&[
+        ("movie.mkv", movie.as_slice()),
+        ("nested.par2", inner_par2_rec.as_slice()),
+    ]);
+    let tar_path = outer_dir.join("release.tar");
+    std::fs::write(&tar_path, &tar_bytes).unwrap();
+    let outer_tar_par2 = create_par2_set(
+        std::slice::from_ref(&tar_path),
+        &outer_dir,
+        "outer_tar",
+        4096,
+        &[(0, 10)],
+    )
+    .unwrap();
+    let outer_tar_idx = std::fs::read(&outer_tar_par2[0]).unwrap();
+    let outer_tar_rec = std::fs::read(&outer_tar_par2[1]).unwrap();
+
+    for (label, drop_last, serial) in [
+        ("tar_seg0_serial", false, true),
+        ("tar_seg0_last_parallel", true, false),
+    ] {
+        let (nzb_xml, mut bodies, file_mids) = build_multi_seg_nzb_fixture(
+            &format!("ec_container_{label}"),
+            &[
+                ("t0a1r2b3", tar_bytes.as_slice(), 8192),
+                ("outer_tar.par2", outer_tar_idx.as_slice(), 16 * 1024),
+                (
+                    "outer_tar.vol00+10.par2",
+                    outer_tar_rec.as_slice(),
+                    16 * 1024,
+                ),
+            ],
+        );
+        assert!(file_mids[0].len() >= 4);
+        assert!(bodies.remove(&file_mids[0][0]).is_some());
+        if drop_last {
+            assert!(bodies.remove(file_mids[0].last().unwrap()).is_some());
+        }
+
+        let (port, _requested, srv) = spawn_obf_par2_mock_nntp(bodies).await;
+        let engine = NzbEngine::new(make_obf_par2_test_config(
+            &tmp.path().join(format!("data_{label}")),
+            port,
+            serial,
+        ))
+        .unwrap();
+        let nzo_id = engine
+            .add_nzb_bytes(
+                &format!("{label}.nzb"),
+                nzb_xml.as_bytes(),
+                AddJobOptions {
+                    name: Some(format!("EcContainer_{label}")),
+                    pp: Some(PostProcessLevel::Delete),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .nzo_ids[0]
+            .clone();
+
+        engine.run_until_idle().await.unwrap();
+
+        let done = engine.get_job(&nzo_id).unwrap().unwrap();
+        assert_eq!(
+            done.status,
+            JobStatus::Completed,
+            "{label}: outer PAR2 must repair damaged extensionless .tar containing nested .par2: fail_message={:?}, stage_log={:?}",
+            done.fail_message,
+            done.stage_log
+        );
+        assert!(done.fail_message.is_empty());
+        let final_dir = done.final_dir.unwrap();
+        assert_eq!(std::fs::read(final_dir.join("movie.mkv")).unwrap(), movie);
+        assert!(!final_dir.join("t0a1r2b3").exists());
+        assert!(!final_dir.join("release.tar").exists());
+        assert!(!final_dir.join("nested.par2").exists());
+        srv.abort();
+    }
+
+    // (2) Extensionless `.tar` containing nested `.par2` missing seg 0 with NO outer PAR2 recovery
+    // MUST fail with `"Download failed - Not on your server(s)"`.
+    {
+        let (nzb_xml, mut bodies, file_mids) = build_multi_seg_nzb_fixture(
+            "ec_tar_seg0_no_par2",
+            &[("t0a1r2b3", tar_bytes.as_slice(), 8192)],
+        );
+        assert!(bodies.remove(&file_mids[0][0]).is_some());
+
+        let (port, _requested, srv) = spawn_obf_par2_mock_nntp(bodies).await;
+        let engine = NzbEngine::new(make_obf_par2_test_config(
+            &tmp.path().join("data_tar_no_par2"),
+            port,
+            true,
+        ))
+        .unwrap();
+        let nzo_id = engine
+            .add_nzb_bytes(
+                "ec_tar_seg0_no_par2.nzb",
+                nzb_xml.as_bytes(),
+                AddJobOptions {
+                    name: Some("EcTarSeg0NoPar2".into()),
+                    pp: Some(PostProcessLevel::Delete),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .nzo_ids[0]
+            .clone();
+
+        engine.run_until_idle().await.unwrap();
+
+        let failed = engine.get_job(&nzo_id).unwrap().unwrap();
+        assert_eq!(
+            failed.status,
+            JobStatus::Failed,
+            "extensionless .tar containing nested .par2 missing seg 0 without outer PAR2 must fail"
+        );
+        assert_eq!(
+            failed.fail_message,
+            "Download failed - Not on your server(s)"
+        );
+        srv.abort();
+    }
+
+    // (3) Extensionless `-m0` stored RAR5 archive containing 4-byte-aligned `[movie.mkv, nested.par2]`
+    // missing BOTH seg 0 AND seg last (wiping HEAD_ENDARC and truncating nested.par2!) with outer
+    // PAR2 -> outer PAR2 must repair & rename `release.rar`, unpack cleanly, and deliver `movie.mkv`.
+    let rar_vols = create_rar5_volumes(
+        &[
+            ("movie.mkv", movie.as_slice()),
+            ("nested.par2", inner_par2_rec.as_slice()),
+        ],
+        &outer_dir,
+        &["release.rar".to_string()],
+        false,
+        None,
+    )
+    .unwrap();
+    let rar_bytes = std::fs::read(&rar_vols[0]).unwrap();
+    let nested_off = rar_bytes
+        .windows(8)
+        .position(|w| w == b"PAR2\0PKT")
+        .unwrap();
+    assert_eq!(
+        nested_off % 4,
+        0,
+        "nested.par2 inside -m0 RAR5 must be 4-byte aligned to test container header guard"
+    );
+
+    let outer_rar_par2 = create_par2_set(
+        std::slice::from_ref(&rar_vols[0]),
+        &outer_dir,
+        "outer_rar",
+        4096,
+        &[(0, 10)],
+    )
+    .unwrap();
+    let outer_rar_idx = std::fs::read(&outer_rar_par2[0]).unwrap();
+    let outer_rar_rec = std::fs::read(&outer_rar_par2[1]).unwrap();
+
+    for (label, serial) in [
+        ("m0_rar5_seg0_last_serial", true),
+        ("m0_rar5_seg0_last_parallel", false),
+    ] {
+        let (nzb_xml, mut bodies, file_mids) = build_multi_seg_nzb_fixture(
+            &format!("ec_{label}"),
+            &[
+                ("r0a1r2m0", rar_bytes.as_slice(), 8192),
+                ("outer_rar.par2", outer_rar_idx.as_slice(), 16 * 1024),
+                (
+                    "outer_rar.vol00+10.par2",
+                    outer_rar_rec.as_slice(),
+                    16 * 1024,
+                ),
+            ],
+        );
+        assert!(file_mids[0].len() >= 4);
+        // Drop BOTH seg 0 AND seg last of the extensionless `-m0` RAR5 archive.
+        assert!(bodies.remove(&file_mids[0][0]).is_some());
+        assert!(bodies.remove(file_mids[0].last().unwrap()).is_some());
+
+        let (port, _requested, srv) = spawn_obf_par2_mock_nntp(bodies).await;
+        let engine = NzbEngine::new(make_obf_par2_test_config(
+            &tmp.path().join(format!("data_{label}")),
+            port,
+            serial,
+        ))
+        .unwrap();
+        let nzo_id = engine
+            .add_nzb_bytes(
+                &format!("{label}.nzb"),
+                nzb_xml.as_bytes(),
+                AddJobOptions {
+                    name: Some(format!("Ec_{label}")),
+                    pp: Some(PostProcessLevel::Delete),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .nzo_ids[0]
+            .clone();
+
+        engine.run_until_idle().await.unwrap();
+
+        let done = engine.get_job(&nzo_id).unwrap().unwrap();
+        assert_eq!(
+            done.status,
+            JobStatus::Completed,
+            "{label}: outer PAR2 must repair extensionless -m0 RAR5 missing seg 0 + last and unpack movie.mkv: fail_message={:?}, stage_log={:?}",
+            done.fail_message,
+            done.stage_log
+        );
+        assert!(done.fail_message.is_empty());
+        let final_dir = done.final_dir.unwrap();
+        assert_eq!(std::fs::read(final_dir.join("movie.mkv")).unwrap(), movie);
+        assert!(!final_dir.join("r0a1r2m0").exists());
+        srv.abort();
+    }
+}
