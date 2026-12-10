@@ -92,11 +92,22 @@ impl NzbEngine {
                     .as_deref()
                     .and_then(extract_braced_password_after_cat_prefix)
             });
-            let idx_pw = self.indexer_passwords.lock().get(&job.nzo_id).cloned();
+            let idx_pw = self
+                .indexer_passwords
+                .lock()
+                .get(&job.nzo_id)
+                .cloned()
+                .or_else(|| {
+                    self.store
+                        .get_job_indexer_password(&job.nzo_id)
+                        .ok()
+                        .flatten()
+                });
+            let nzb_meta_pw = crate::postproc::load_job_nzb_meta_password(&self.store, job);
             let candidates = resolve_password_candidates(
                 job.password.as_deref(),
                 name_pw.as_deref(),
-                None,
+                nzb_meta_pw.as_deref(),
                 idx_pw.as_deref(),
                 cfg.password_file.as_deref(),
             );

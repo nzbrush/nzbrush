@@ -323,6 +323,20 @@ fn summarize_password_sources(passwords: &[PasswordCandidate]) -> String {
     out.join(",")
 }
 
+/// Load the NZB `<meta type="password">` value for `job`, checking the stored NZB XML in SQLite
+/// first and falling back to `__nzbrush_job.nzb` in `job.work_dir`.
+pub(crate) fn load_job_nzb_meta_password(store: &StateStore, job: &JobRecord) -> Option<String> {
+    if let Ok(Some(xml)) = store.get_job_nzb_xml(&job.nzo_id) {
+        if let Some(pw) = nzbrush_core::nzb::extract_nzb_meta_password(&xml) {
+            return Some(pw);
+        }
+    }
+    if let Ok(xml) = std::fs::read_to_string(job.work_dir.join("__nzbrush_job.nzb")) {
+        return nzbrush_core::nzb::extract_nzb_meta_password(&xml);
+    }
+    None
+}
+
 fn archive_format_label(fmt: Option<ArchiveFormat>) -> &'static str {
     match fmt {
         Some(ArchiveFormat::Rar4) => "RAR4",
@@ -1438,10 +1452,11 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                     .as_deref()
                     .and_then(crate::engine::extract_braced_password_after_cat_prefix)
             });
+        let nzb_meta_pw = load_job_nzb_meta_password(store, job);
         let passwords = resolve_password_candidates(
             job.password.as_deref(),
             name_pw.as_deref(),
-            None, // NZB meta password already populated into job.password if not overridden
+            nzb_meta_pw.as_deref(),
             indexer_header_pw,
             cfg.password_file.as_deref(),
         );

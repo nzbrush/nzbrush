@@ -712,7 +712,17 @@ impl NzbEngine {
             )
             .await;
 
-        let idx_pw = self.indexer_passwords.lock().get(&job.nzo_id).cloned();
+        let idx_pw = self
+            .indexer_passwords
+            .lock()
+            .get(&job.nzo_id)
+            .cloned()
+            .or_else(|| {
+                self.store
+                    .get_job_indexer_password(&job.nzo_id)
+                    .ok()
+                    .flatten()
+            });
         // Refresh config in case category or settings changed during download
         let pp_cfg = self.config_snapshot();
         let fetcher = EnginePar2Fetcher {

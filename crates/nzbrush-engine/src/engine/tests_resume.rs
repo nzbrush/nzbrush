@@ -3210,3 +3210,563 @@ async fn legacy_resume_re_fetches_missing_par2_index_and_allows_same_set_substit
     run_case(MissingPar2Case::MissingIndexWithCorruptFile).await;
     run_case(MissingPar2Case::SubstitutedBySameSetRecoveryVolume).await;
 }
+
+fn test_deterministic_payload(seed: u64, len: usize) -> Vec<u8> {
+    let mut s = seed;
+    (0..len)
+        .map(|_| {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (s >> 33) as u8
+        })
+        .collect()
+}
+
+fn make_7z_test_config(
+    data_dir: &Path,
+    port: u16,
+    pause_on_pwrar: nzbrush_core::config::EncryptedArchivePolicy,
+) -> Config {
+    let mut cfg = Config::with_base_dir(data_dir);
+    cfg.pause_on_pwrar = pause_on_pwrar;
+    cfg.default_pp = PostProcessLevel::Delete;
+    cfg.servers = vec![ServerConfig {
+        name: "sim".into(),
+        display_name: "sim".into(),
+        host: "127.0.0.1".into(),
+        port,
+        connections: 2,
+        priority: 0,
+        enabled: true,
+        timeout_secs: 10,
+        ..Default::default()
+    }];
+    cfg
+}
+
+async fn spawn_7z_password_fixture(
+    src_dir: &Path,
+    stem: &str,
+    entries: &[(&str, &[u8])],
+    volume_size: usize,
+    password: Option<&str>,
+    encrypt_header: bool,
+    meta_password: Option<&str>,
+) -> (Vec<PathBuf>, String, u16, tokio::task::JoinHandle<()>) {
+    use nzbrush_core::archive::create_7z_volumes;
+    use nzbrush_core::yenc::encode_yenc;
+    use nzbrush_nntp::protocol::dot_stuff_body;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    let vols = create_7z_volumes(
+        entries,
+        src_dir,
+        stem,
+        volume_size,
+        password,
+        encrypt_header,
+    )
+    .unwrap();
+
+    let mut bodies: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut files_xml = String::new();
+    for (idx, p) in vols.iter().enumerate() {
+        let raw = std::fs::read(p).unwrap();
+        let fname = p.file_name().unwrap().to_str().unwrap();
+        let mid = format!("{stem}_{idx}@pw7z.test");
+        let yenc = encode_yenc(
+            &raw,
+            fname,
+            128,
+            Some((
+                1,
+                1,
+                1,
+                raw.len() as u64,
+                raw.len() as u64,
+                Some(crc32fast::hash(&raw)),
+            )),
+        );
+        bodies.insert(format!("<{mid}>"), yenc);
+        files_xml.push_str(&format!(
+            "  <file poster=\"t@pw7z.test\" date=\"1700000000\" subject=\"{stem} - &quot;{fname}&quot; yEnc (1/1)\">\n\
+             <groups><group>alt.binaries.test</group></groups>\n\
+             <segments><segment bytes=\"{}\" number=\"1\">{mid}</segment></segments>\n\
+             </file>\n",
+            raw.len()
+        ));
+    }
+    let head_xml = match meta_password {
+        Some(mpw) => format!("  <head>\n    <meta type=\"password\">{mpw}</meta>\n  </head>\n"),
+        None => String::new(),
+    };
+    let nzb_xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n{head_xml}{files_xml}</nzb>"
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv_bodies = Arc::new(bodies);
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((socket, _)) = listener.accept().await else {
+                break;
+            };
+            let srv_bodies = Arc::clone(&srv_bodies);
+            tokio::spawn(async move {
+                let (r, mut w) = socket.into_split();
+                let mut br = BufReader::new(r);
+                let _ = w.write_all(b"200 ready\r\n").await;
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    let Ok(n) = br.read_line(&mut line).await else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    let trimmed = line.trim();
+                    let upper = trimmed.to_ascii_uppercase();
+                    if upper == "QUIT" {
+                        let _ = w.write_all(b"205 bye\r\n").await;
+                        break;
+                    } else if upper.starts_with("GROUP ") {
+                        let _ = w.write_all(b"211 1 1 1 alt.binaries.test\r\n").await;
+                    } else if upper.starts_with("BODY ") || upper.starts_with("ARTICLE ") {
+                        let mid = trimmed.split_whitespace().nth(1).unwrap_or("").to_string();
+                        if let Some(raw) = srv_bodies.get(&mid) {
+                            let mut resp = format!("222 0 {mid}\r\n").into_bytes();
+                            resp.extend_from_slice(&dot_stuff_body(raw));
+                            let _ = w.write_all(&resp).await;
+                        } else {
+                            let _ = w.write_all(b"430 no such article\r\n").await;
+                        }
+                        let _ = w.flush().await;
+                    } else {
+                        let _ = w.write_all(b"500 unknown\r\n").await;
+                    }
+                }
+            });
+        }
+    });
+
+    (vols, nzb_xml, port, srv)
+}
+
+#[tokio::test]
+async fn test_password_fallback_to_nzb_meta_when_filename_password_is_wrong() {
+    use nzbrush_core::config::EncryptedArchivePolicy;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let payload = test_deterministic_payload(0x7001_0001, 10_240);
+    let real_pw = "RealMetaPass#7";
+    let (_, nzb_xml, port, srv) = spawn_7z_password_fixture(
+        &tmp.path().join("src"),
+        "metafb",
+        &[("movie.mkv", &payload)],
+        4096,
+        Some(real_pw),
+        true,
+        Some(real_pw),
+    )
+    .await;
+
+    let cfg = make_7z_test_config(
+        &tmp.path().join("data"),
+        port,
+        EncryptedArchivePolicy::Pause,
+    );
+    let eng = NzbEngine::new(cfg).unwrap();
+    let add = eng
+        .add_nzb_bytes(
+            "Release{{WrongFilenamePass}}.nzb",
+            nzb_xml.as_bytes(),
+            AddJobOptions {
+                pp: Some(PostProcessLevel::Delete),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let nzo_id = add.nzo_ids[0].clone();
+    let initial = eng.get_job(&nzo_id).unwrap().unwrap();
+    assert_eq!(
+        initial.password.as_deref(),
+        Some("WrongFilenamePass"),
+        "higher-precedence filename password should populate job.password initially"
+    );
+
+    eng.run_until_idle().await.unwrap();
+
+    let done = eng.get_job(&nzo_id).unwrap().unwrap();
+    assert_eq!(
+        done.status,
+        JobStatus::Completed,
+        "fail_message={:?}, stage_log={:?}",
+        done.fail_message,
+        done.stage_log
+    );
+    assert!(done.published);
+    let final_dir = done.final_dir.unwrap();
+    assert_eq!(std::fs::read(final_dir.join("movie.mkv")).unwrap(), payload);
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn test_indexer_header_password_persists_across_restart_and_falls_back() {
+    use nzbrush_core::config::EncryptedArchivePolicy;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let payload = test_deterministic_payload(0x7002_0002, 10_240);
+    let header_pw = "HeaderSurvivesRestart#9";
+    let (_, nzb_xml, port, srv) = spawn_7z_password_fixture(
+        &tmp.path().join("src"),
+        "hdrpw",
+        &[("movie.mkv", &payload)],
+        4096,
+        Some(header_pw),
+        true,
+        None,
+    )
+    .await;
+
+    let data_dir = tmp.path().join("data");
+    let nzo_id = {
+        let eng1 = NzbEngine::new(make_7z_test_config(
+            &data_dir,
+            port,
+            EncryptedArchivePolicy::Pause,
+        ))
+        .unwrap();
+        let add = eng1
+            .add_nzb_bytes(
+                "Release{{WrongFilenamePass}}.nzb",
+                nzb_xml.as_bytes(),
+                AddJobOptions {
+                    indexer_header_pw: Some(header_pw.into()),
+                    priority: Some(Priority::Paused),
+                    pp: Some(PostProcessLevel::Delete),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let nzo_id = add.nzo_ids[0].clone();
+        let initial = eng1.get_job(&nzo_id).unwrap().unwrap();
+        assert_eq!(initial.status, JobStatus::Paused);
+        assert_eq!(initial.password.as_deref(), Some("WrongFilenamePass"));
+        assert_eq!(
+            eng1.store
+                .get_job_indexer_password(&nzo_id)
+                .unwrap()
+                .as_deref(),
+            Some(header_pw)
+        );
+        nzo_id
+    };
+
+    // Brand-new engine instance backed by the same StateStore (empty in-memory HashMap).
+    let eng2 = NzbEngine::new(make_7z_test_config(
+        &data_dir,
+        port,
+        EncryptedArchivePolicy::Pause,
+    ))
+    .unwrap();
+    let _ = eng2.queue_repair();
+    assert!(
+        eng2.indexer_passwords.lock().is_empty(),
+        "restarted engine must start with an empty in-memory indexer_passwords map"
+    );
+    eng2.change_job_priority(&nzo_id, Priority::Normal).unwrap();
+    assert!(eng2.resume_job_async(&nzo_id).await.unwrap());
+    eng2.run_until_idle().await.unwrap();
+
+    let done = eng2.get_job(&nzo_id).unwrap().unwrap();
+    assert_eq!(
+        done.status,
+        JobStatus::Completed,
+        "fail_message={:?}, stage_log={:?}",
+        done.fail_message,
+        done.stage_log
+    );
+    assert!(done.published);
+    let final_dir = done.final_dir.unwrap();
+    assert_eq!(std::fs::read(final_dir.join("movie.mkv")).unwrap(), payload);
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn test_whitespace_padded_password_extracts_end_to_end() {
+    use nzbrush_core::config::EncryptedArchivePolicy;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let padded_pw = " pad secret ";
+
+    // 1. Whitespace-padded password delivered via NZB `<meta type="password">`.
+    let payload_meta = test_deterministic_payload(0x7003_0001, 10_240);
+    let (_, nzb_meta, port_meta, srv_meta) = spawn_7z_password_fixture(
+        &tmp.path().join("src_meta"),
+        "padmeta",
+        &[("movie.mkv", &payload_meta)],
+        4096,
+        Some(padded_pw),
+        true,
+        Some(padded_pw),
+    )
+    .await;
+    let eng_meta = NzbEngine::new(make_7z_test_config(
+        &tmp.path().join("data_meta"),
+        port_meta,
+        EncryptedArchivePolicy::Pause,
+    ))
+    .unwrap();
+    let nzo_meta = eng_meta
+        .add_nzb_bytes(
+            "PaddedMeta.nzb",
+            nzb_meta.as_bytes(),
+            AddJobOptions {
+                pp: Some(PostProcessLevel::Delete),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .nzo_ids[0]
+        .clone();
+    eng_meta.run_until_idle().await.unwrap();
+    let done_meta = eng_meta.get_job(&nzo_meta).unwrap().unwrap();
+    assert_eq!(
+        done_meta.status,
+        JobStatus::Completed,
+        "meta padded pw failed: fail_message={:?}, stage_log={:?}",
+        done_meta.fail_message,
+        done_meta.stage_log
+    );
+    assert!(done_meta.published);
+    assert_eq!(
+        std::fs::read(done_meta.final_dir.unwrap().join("movie.mkv")).unwrap(),
+        payload_meta
+    );
+    srv_meta.abort();
+
+    // 2. Whitespace-padded password delivered via manual `AddJobOptions.password`.
+    let payload_manual = test_deterministic_payload(0x7003_0002, 10_240);
+    let (_, nzb_manual, port_manual, srv_manual) = spawn_7z_password_fixture(
+        &tmp.path().join("src_manual"),
+        "padmanual",
+        &[("movie.mkv", &payload_manual)],
+        4096,
+        Some(padded_pw),
+        true,
+        None,
+    )
+    .await;
+    let eng_manual = NzbEngine::new(make_7z_test_config(
+        &tmp.path().join("data_manual"),
+        port_manual,
+        EncryptedArchivePolicy::Pause,
+    ))
+    .unwrap();
+    let nzo_manual = eng_manual
+        .add_nzb_bytes(
+            "PaddedManual.nzb",
+            nzb_manual.as_bytes(),
+            AddJobOptions {
+                password: Some(padded_pw.into()),
+                pp: Some(PostProcessLevel::Delete),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .nzo_ids[0]
+        .clone();
+    eng_manual.run_until_idle().await.unwrap();
+    let done_manual = eng_manual.get_job(&nzo_manual).unwrap().unwrap();
+    assert_eq!(
+        done_manual.status,
+        JobStatus::Completed,
+        "manual padded pw failed: fail_message={:?}, stage_log={:?}",
+        done_manual.fail_message,
+        done_manual.stage_log
+    );
+    assert!(done_manual.published);
+    assert_eq!(
+        std::fs::read(done_manual.final_dir.unwrap().join("movie.mkv")).unwrap(),
+        payload_manual
+    );
+    srv_manual.abort();
+}
+
+#[tokio::test]
+async fn test_7z_wrong_password_delete_mode_does_not_publish_or_delete_archives() {
+    use nzbrush_core::config::EncryptedArchivePolicy;
+
+    let real_pw = "DeleteSafeReal#42";
+    let wrong_pw = "DeleteSafeWrong#00";
+
+    for encrypt_header in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let payload = test_deterministic_payload(
+            if encrypt_header {
+                0x7004_0002
+            } else {
+                0x7004_0001
+            },
+            10_240,
+        );
+        let stem = if encrypt_header {
+            "delsafe_enc_hdr"
+        } else {
+            "delsafe_plain_hdr"
+        };
+        let (vols, nzb_xml, port, srv) = spawn_7z_password_fixture(
+            &tmp.path().join("src"),
+            stem,
+            &[("movie.mkv", &payload)],
+            4096,
+            Some(real_pw),
+            encrypt_header,
+            None,
+        )
+        .await;
+        let orig_vols: Vec<(std::ffi::OsString, Vec<u8>)> = vols
+            .iter()
+            .map(|p| {
+                (
+                    p.file_name().unwrap().to_os_string(),
+                    std::fs::read(p).unwrap(),
+                )
+            })
+            .collect();
+
+        // 1. Delete mode + Ignore policy + keep_broken_archives=true with wrong password:
+        //    must FAIL without publishing anything or deleting source `.7z.*` archives.
+        let data_ignore = tmp.path().join("data_ignore");
+        let mut cfg_ignore =
+            make_7z_test_config(&data_ignore, port, EncryptedArchivePolicy::Ignore);
+        cfg_ignore.keep_broken_archives = true;
+        let complete_ignore = cfg_ignore.complete_dir.clone();
+        let eng_ignore = NzbEngine::new(cfg_ignore).unwrap();
+        let id_ignore = eng_ignore
+            .add_nzb_bytes(
+                &format!("{stem}_ignore.nzb"),
+                nzb_xml.as_bytes(),
+                AddJobOptions {
+                    password: Some(wrong_pw.into()),
+                    pp: Some(PostProcessLevel::Delete),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .nzo_ids[0]
+            .clone();
+        eng_ignore.run_until_idle().await.unwrap();
+        let failed = eng_ignore.get_job(&id_ignore).unwrap().unwrap();
+        assert_eq!(
+            failed.status,
+            JobStatus::Failed,
+            "encrypt_header={encrypt_header}: wrong password must fail under Ignore policy"
+        );
+        assert!(!failed.published);
+        assert!(failed.final_dir.is_none());
+        assert!(
+            std::fs::read_dir(&complete_ignore)
+                .unwrap()
+                .next()
+                .is_none(),
+            "complete_dir must stay empty on wrong-password failure"
+        );
+        assert!(
+            !failed
+                .work_dir
+                .join(format!("_UNPACK_{id_ignore}"))
+                .exists(),
+            "_UNPACK_ staging dir must be removed on wrong-password failure"
+        );
+        for (name, bytes) in &orig_vols {
+            let work_vol = failed.work_dir.join(name);
+            assert!(
+                work_vol.is_file(),
+                "Delete mode must not delete source volume {} on wrong password",
+                name.to_string_lossy()
+            );
+            assert_eq!(std::fs::read(&work_vol).unwrap(), *bytes);
+        }
+
+        // 2. Delete mode + Pause policy with wrong password:
+        //    must PAUSE with all source volumes intact, then recover cleanly once given real_pw.
+        let data_pause = tmp.path().join("data_pause");
+        let cfg_pause = make_7z_test_config(&data_pause, port, EncryptedArchivePolicy::Pause);
+        let complete_pause = cfg_pause.complete_dir.clone();
+        let eng_pause = NzbEngine::new(cfg_pause).unwrap();
+        let id_pause = eng_pause
+            .add_nzb_bytes(
+                &format!("{stem}_pause.nzb"),
+                nzb_xml.as_bytes(),
+                AddJobOptions {
+                    password: Some(wrong_pw.into()),
+                    pp: Some(PostProcessLevel::Delete),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .nzo_ids[0]
+            .clone();
+        eng_pause.run_until_idle().await.unwrap();
+        let paused = eng_pause.get_job(&id_pause).unwrap().unwrap();
+        assert_eq!(
+            paused.status,
+            JobStatus::Paused,
+            "encrypt_header={encrypt_header}: wrong password must pause under Pause policy"
+        );
+        assert!(!paused.published);
+        assert!(paused.final_dir.is_none());
+        assert!(
+            std::fs::read_dir(&complete_pause).unwrap().next().is_none(),
+            "complete_dir must stay empty while paused on wrong password"
+        );
+        for (name, bytes) in &orig_vols {
+            let work_vol = paused.work_dir.join(name);
+            assert!(
+                work_vol.is_file(),
+                "Delete mode must keep source volume {} intact while paused",
+                name.to_string_lossy()
+            );
+            assert_eq!(std::fs::read(&work_vol).unwrap(), *bytes);
+        }
+
+        eng_pause
+            .change_job_options(&id_pause, None, None, None, Some(real_pw.into()))
+            .unwrap();
+        assert!(eng_pause.resume_job_async(&id_pause).await.unwrap());
+        eng_pause.run_until_idle().await.unwrap();
+        let done = eng_pause.get_job(&id_pause).unwrap().unwrap();
+        assert_eq!(
+            done.status,
+            JobStatus::Completed,
+            "encrypt_header={encrypt_header}: resume with real_pw failed: fail_message={:?}",
+            done.fail_message
+        );
+        assert!(done.published);
+        let final_dir = done.final_dir.unwrap();
+        assert_eq!(std::fs::read(final_dir.join("movie.mkv")).unwrap(), payload);
+        for (name, _) in &orig_vols {
+            assert!(
+                !final_dir.join(name).exists(),
+                "Delete mode must omit source volume {} after successful unpack",
+                name.to_string_lossy()
+            );
+        }
+
+        srv.abort();
+    }
+}

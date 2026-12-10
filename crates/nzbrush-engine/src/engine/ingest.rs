@@ -1130,12 +1130,19 @@ impl NzbEngine {
             let _ = std::fs::write(bdir.join(format!("{nzo_id}.nzb")), &nzb_xml);
         }
 
-        if let Some(hpw) = opts.indexer_header_pw {
-            self.indexer_passwords.lock().insert(nzo_id.clone(), hpw);
-        }
-
         if placeholder.is_none() {
             self.store.insert_job(&job, &nzb)?;
+        }
+        if let Some(hpw) = opts.indexer_header_pw {
+            if let Err(e) = self.store.set_job_indexer_password(&nzo_id, &hpw) {
+                tracing::warn!(
+                    component = "ingest",
+                    nzo_id = %nzo_id,
+                    error = %e,
+                    "Failed to persist indexer header password"
+                );
+            }
+            self.indexer_passwords.lock().insert(nzo_id.clone(), hpw);
         }
 
         if let Some(ref pa) = pre_script_audit {
