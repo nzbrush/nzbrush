@@ -1,3 +1,11 @@
+mod pool;
+mod range_set;
+
+#[cfg(test)]
+use pool::{ARTICLE_BUF_MIN_CAP, ARTICLE_BUF_POOL, ARTICLE_BUF_POOL_MAX_COUNT};
+pub use pool::{acquire_article_buf, clear_article_buf_pool, release_article_buf};
+pub use range_set::{ByteRange, RangeSet};
+
 use crate::error::{NzbError, Result};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -7,301 +15,6 @@ use std::io::{IoSlice, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-
-const ARTICLE_BUF_POOL_MAX_COUNT: usize = 36;
-const ARTICLE_BUF_MIN_CAP: usize = 64 * 1024;
-const ARTICLE_BUF_MAX_CAP: usize = 2 * 1024 * 1024;
-
-static ARTICLE_BUF_POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
-
-/// Acquire a cleared reusable article buffer with capacity at least `min_cap`.
-///
-/// Buffers sized in `64 KiB ..= 2 MiB` are served from a bounded global pool (up to 36 buffers)
-/// to avoid repeated large-allocation page faults across article fetches and yEnc decodes.
-pub fn acquire_article_buf(min_cap: usize) -> Vec<u8> {
-    if !(ARTICLE_BUF_MIN_CAP..=ARTICLE_BUF_MAX_CAP).contains(&min_cap) {
-        return Vec::with_capacity(min_cap);
-    }
-
-    let popped = {
-        let mut pool = ARTICLE_BUF_POOL.lock();
-        let mut best_fit: Option<(usize, usize)> = None;
-        let mut largest_within_2x: Option<(usize, usize)> = None;
-
-        // Scan in reverse so equal-capacity ties prefer the most recently released (cache-warm) buffer.
-        for (idx, buf) in pool.iter().enumerate().rev() {
-            let cap = buf.capacity();
-            if cap >= min_cap {
-                if best_fit.is_none_or(|(_, best_cap)| cap < best_cap) {
-                    best_fit = Some((idx, cap));
-                    if cap == min_cap {
-                        break;
-                    }
-                }
-            } else if cap.saturating_mul(2) >= min_cap
-                && largest_within_2x.is_none_or(|(_, max_cap)| cap > max_cap)
-            {
-                largest_within_2x = Some((idx, cap));
-            }
-        }
-
-        best_fit
-            .or(largest_within_2x)
-            .map(|(idx, _)| pool.swap_remove(idx))
-    };
-
-    if let Some(mut buf) = popped {
-        buf.clear();
-        if buf.capacity() < min_cap {
-            buf.reserve_exact(min_cap);
-        }
-        buf
-    } else {
-        Vec::with_capacity(min_cap)
-    }
-}
-
-/// Return a finished article buffer to the bounded global pool if its capacity is within
-/// `64 KiB ..= 2 MiB` and the pool has fewer than 36 buffers; otherwise drop it outside the lock.
-pub fn release_article_buf(mut buf: Vec<u8>) {
-    let cap = buf.capacity();
-    if (ARTICLE_BUF_MIN_CAP..=ARTICLE_BUF_MAX_CAP).contains(&cap) {
-        buf.clear();
-        let mut pool = ARTICLE_BUF_POOL.lock();
-        if pool.len() < ARTICLE_BUF_POOL_MAX_COUNT {
-            pool.push(buf);
-            return;
-        }
-        drop(pool);
-    }
-    drop(buf);
-}
-
-/// Drain all cached article buffers from the global pool (e.g. when a download phase ends)
-/// so memory is returned to the allocator before post-processing or idle periods.
-pub fn clear_article_buf_pool() {
-    let drained = {
-        let mut pool = ARTICLE_BUF_POOL.lock();
-        std::mem::take(&mut *pool)
-    };
-    drop(drained);
-}
-
-/// Half-open byte range `[start, end)` representing verified data written or cached.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ByteRange {
-    pub start: u64,
-    pub end: u64,
-}
-
-/// Set of merged non-overlapping half-open byte intervals `[start, end)`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct RangeSet {
-    /// Sorted, disjoint, non-adjacent intervals: start -> end.
-    intervals: BTreeMap<u64, u64>,
-}
-
-impl RangeSet {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Insert `[start, end)`, merging any overlapping or adjacent intervals in `O(log N + k)` time
-    /// without full-tree walks or heap allocations.
-    /// Returns the number of *newly* covered bytes (`0` if completely duplicate).
-    pub fn insert(&mut self, start: u64, end: u64) -> u64 {
-        use std::ops::Bound::{Excluded, Included};
-        if end <= start {
-            return 0;
-        }
-
-        let prev = self
-            .intervals
-            .range(..=start)
-            .next_back()
-            .map(|(&s, &e)| (s, e));
-        if let Some((s_prev, e_prev)) = prev {
-            if e_prev >= end {
-                return 0;
-            }
-            if e_prev >= start {
-                let mut new_end = end;
-                let mut removed_bytes = e_prev - s_prev;
-                let mut stack_keys = [0u64; 16];
-                let mut stack_len = 0usize;
-                let mut overflow_keys: Vec<u64> = Vec::new();
-
-                for (&s, &e) in self.intervals.range((Excluded(start), Included(end))) {
-                    removed_bytes += e - s;
-                    if e > new_end {
-                        new_end = e;
-                    }
-                    if stack_len < stack_keys.len() {
-                        stack_keys[stack_len] = s;
-                        stack_len += 1;
-                    } else {
-                        overflow_keys.push(s);
-                    }
-                }
-                for &k in &stack_keys[..stack_len] {
-                    self.intervals.remove(&k);
-                }
-                for k in overflow_keys {
-                    self.intervals.remove(&k);
-                }
-                if let Some(slot) = self.intervals.get_mut(&s_prev) {
-                    *slot = new_end;
-                }
-                return (new_end - s_prev) - removed_bytes;
-            }
-        }
-
-        let mut new_end = end;
-        let mut removed_bytes = 0u64;
-        let mut stack_keys = [0u64; 16];
-        let mut stack_len = 0usize;
-        let mut overflow_keys: Vec<u64> = Vec::new();
-
-        for (&s, &e) in self.intervals.range(start..=end) {
-            removed_bytes += e - s;
-            if e > new_end {
-                new_end = e;
-            }
-            if stack_len < stack_keys.len() {
-                stack_keys[stack_len] = s;
-                stack_len += 1;
-            } else {
-                overflow_keys.push(s);
-            }
-        }
-        for &k in &stack_keys[..stack_len] {
-            self.intervals.remove(&k);
-        }
-        for k in overflow_keys {
-            self.intervals.remove(&k);
-        }
-        self.intervals.insert(start, new_end);
-        (new_end - start) - removed_bytes
-    }
-
-    pub fn remove_range(&mut self, start: u64, end: u64) {
-        use std::ops::Bound::Excluded;
-        if end <= start {
-            return;
-        }
-        let mut overlapping: Vec<(u64, u64)> = Vec::new();
-        if let Some((&s, &e)) = self.intervals.range(..=start).next_back() {
-            if e > start {
-                overlapping.push((s, e));
-            }
-        }
-        for (&s, &e) in self.intervals.range((Excluded(start), Excluded(end))) {
-            overlapping.push((s, e));
-        }
-
-        for (s, e) in overlapping {
-            self.intervals.remove(&s);
-            if s < start {
-                self.intervals.insert(s, start);
-            }
-            if e > end {
-                self.intervals.insert(end, e);
-            }
-        }
-    }
-
-    pub fn contains_range(&self, start: u64, end: u64) -> bool {
-        if end <= start {
-            return true;
-        }
-        self.intervals
-            .range(..=start)
-            .next_back()
-            .is_some_and(|(_, &e)| e >= end)
-    }
-
-    pub fn overlaps(&self, start: u64, end: u64) -> bool {
-        if end <= start {
-            return false;
-        }
-        if self
-            .intervals
-            .range(..=start)
-            .next_back()
-            .is_some_and(|(_, &e)| e > start)
-        {
-            return true;
-        }
-        self.intervals.range(start..end).next().is_some()
-    }
-
-    pub fn max_end(&self) -> u64 {
-        self.intervals.values().next_back().copied().unwrap_or(0)
-    }
-
-    pub fn covered_bytes(&self) -> u64 {
-        self.intervals.iter().map(|(&s, &e)| e - s).sum()
-    }
-
-    pub fn is_complete(&self, total_size: u64) -> bool {
-        if total_size == 0 {
-            return true;
-        }
-        self.intervals.len() == 1
-            && self
-                .intervals
-                .get(&0)
-                .map(|&e| e >= total_size)
-                .unwrap_or(false)
-    }
-
-    /// Returns contiguous prefix length starting at byte 0.
-    pub fn contiguous_prefix(&self) -> u64 {
-        self.intervals.get(&0).copied().unwrap_or(0)
-    }
-
-    /// If `pos` lies inside or at the start of a covered interval `[s, e)`, returns `e`;
-    /// otherwise returns `pos`.
-    pub fn advance_over_covered(&self, pos: u64) -> u64 {
-        if let Some((&s, &e)) = self.intervals.range(..=pos).next_back() {
-            if s <= pos && e > pos {
-                return e;
-            }
-        }
-        pos
-    }
-
-    pub fn missing_ranges(&self, total_size: u64) -> Vec<ByteRange> {
-        let mut missing = Vec::new();
-        let mut cursor = 0u64;
-        for (&s, &e) in &self.intervals {
-            if s >= total_size {
-                break;
-            }
-            if s > cursor {
-                missing.push(ByteRange {
-                    start: cursor,
-                    end: s.min(total_size),
-                });
-            }
-            cursor = cursor.max(e);
-        }
-        if cursor < total_size {
-            missing.push(ByteRange {
-                start: cursor,
-                end: total_size,
-            });
-        }
-        missing
-    }
-
-    pub fn intervals(&self) -> Vec<ByteRange> {
-        self.intervals
-            .iter()
-            .map(|(&start, &end)| ByteRange { start, end })
-            .collect()
-    }
-}
 
 /// Verified segment record stored for crash recovery & reconciliation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -765,7 +478,7 @@ impl FileAssembler {
                             None,
                             true,
                         );
-                        verifier.record_verified_slices(filename, &hits);
+                        verifier.record_verified_slices_with_mode(filename, &hits, true);
                         continue;
                     }
                 }
@@ -842,7 +555,7 @@ impl FileAssembler {
                     pre_crc,
                     true,
                 );
-                verifier.record_verified_slices(filename, &hits);
+                verifier.record_verified_slices_with_mode(filename, &hits, true);
             } else {
                 let frags = crate::par2::compute_par2_range_crc_fragments(
                     spec,
@@ -936,7 +649,45 @@ impl FileAssembler {
             declared_crc32: self.declared_file_crc32,
             has_unverified_part_crc: self.has_unverified_part_crc,
             declared_file_crc_conflicted: self.declared_file_crc_conflicted,
+            tentative_size_conflict: self.tentative_size_conflict.clone(),
+            overlap_conflict: self.overlap_conflict.clone(),
+            yenc_headers_conflicted: self.yenc_headers_conflicted,
         })
+    }
+
+    /// Alias for [`Self::resume_checkpoint`] exporting flushed resume state and conflict flags.
+    pub fn export_resume_checkpoint(&self) -> Option<FileResumeCheckpoint> {
+        self.resume_checkpoint()
+    }
+
+    /// Restore flushed on-disk ranges, expected size/CRC metadata, and persisted conflict flags
+    /// from a [`FileResumeCheckpoint`].
+    pub fn restore_from_checkpoint(&mut self, checkpoint: &FileResumeCheckpoint) {
+        self.mark_preexisting_ranges(&checkpoint.ranges);
+        self.set_expected_meta(checkpoint.total_size, checkpoint.declared_crc32);
+        self.restore_crc_flags(
+            checkpoint.has_unverified_part_crc,
+            checkpoint.declared_file_crc_conflicted,
+        );
+        if self.authoritative_size.is_none() {
+            if let Some(ref conflict) = checkpoint.tentative_size_conflict {
+                if self.tentative_size_conflict.is_none() {
+                    self.tentative_size_conflict = Some(conflict.clone());
+                }
+            }
+        }
+        if let Some(ref conflict) = checkpoint.overlap_conflict {
+            if self.overlap_conflict.is_none() {
+                self.overlap_conflict = Some(conflict.clone());
+            }
+        }
+        if checkpoint.yenc_headers_conflicted {
+            self.yenc_headers_conflicted = true;
+        }
+    }
+
+    pub fn yenc_headers_conflicted(&self) -> bool {
+        self.yenc_headers_conflicted
     }
 
     #[cfg(test)]
@@ -1014,6 +765,38 @@ impl FileAssembler {
             return Err(NzbError::Integrity("Segment offset overflow".into()));
         };
 
+        // Check idempotent duplicate / conflicting duplicate segment number and conflicting 0-byte
+        // segments BEFORE mutating tentative size or whole-file CRC metadata so a rejected bogus
+        // 0-byte segment cannot poison `tentative_size_conflict` or `declared_file_crc32`.
+        if let Some(existing) = self.verified_segments.get(&seg_number) {
+            if existing.offset == offset && existing.len == len && existing.crc32 == seg_crc32 {
+                release_article_buf(data);
+                return Ok(false);
+            }
+            let msg = format!(
+                "Conflicting duplicate segment #{seg_number}: existing [{}, {}) crc={:08x} vs [{offset}, {end}) crc={seg_crc32:08x}",
+                existing.offset,
+                existing.offset.saturating_add(existing.len),
+                existing.crc32
+            );
+            self.overlap_conflict = Some(msg.clone());
+            release_article_buf(data);
+            return Err(NzbError::Integrity(msg));
+        }
+
+        if len == 0
+            && (offset > 0
+                || !self.verified_segments.is_empty()
+                || self.verified_ranges.max_end() > 0
+                || !self.pending_cache.is_empty()
+                || self.authoritative_size.is_some_and(|a| a > 0))
+        {
+            release_article_buf(data);
+            return Err(NzbError::Integrity(format!(
+                "Conflicting 0-byte segment #{seg_number} at offset {offset} on non-empty file"
+            )));
+        }
+
         if end > total_size {
             self.yenc_headers_conflicted = true;
         }
@@ -1026,6 +809,9 @@ impl FileAssembler {
         }
 
         if let Some(auth_len) = self.authoritative_size {
+            if total_size != auth_len {
+                self.yenc_headers_conflicted = true;
+            }
             self.total_size = Some(auth_len);
             if end > auth_len {
                 release_article_buf(data);
@@ -1069,23 +855,6 @@ impl FileAssembler {
             self.declared_file_crc32 = Some(fcrc);
         }
 
-        // Idempotent duplicate vs conflicting overlap check
-        if let Some(existing) = self.verified_segments.get(&seg_number) {
-            if existing.offset == offset && existing.len == len && existing.crc32 == seg_crc32 {
-                release_article_buf(data);
-                return Ok(false);
-            }
-            let msg = format!(
-                "Conflicting duplicate segment #{seg_number}: existing [{}, {}) crc={:08x} vs [{offset}, {end}) crc={seg_crc32:08x}",
-                existing.offset,
-                existing.offset.saturating_add(existing.len),
-                existing.crc32
-            );
-            self.overlap_conflict = Some(msg.clone());
-            release_article_buf(data);
-            return Err(NzbError::Integrity(msg));
-        }
-
         if len > 0 && self.verified_ranges.overlaps(offset, end) {
             let exact_seg_match = self
                 .verified_segments
@@ -1124,9 +893,14 @@ impl FileAssembler {
             crc32: seg_crc32,
         };
 
-        // Insert into article cache
+        // Insert into article cache (defensively accounting for any replaced entry).
         let chunk_len = data.len();
-        self.pending_cache.insert(offset, data);
+        if let Some(prev) = self.pending_cache.insert(offset, data) {
+            let prev_len = prev.len();
+            self.cached_bytes = self.cached_bytes.saturating_sub(prev_len);
+            self.metrics.record_cache_sub(prev_len);
+            release_article_buf(prev);
+        }
         self.cached_bytes += chunk_len;
         self.metrics.record_cache_add(chunk_len);
 
@@ -1330,11 +1104,21 @@ impl FileAssembler {
             if let Err(e) = write_res {
                 // Restore this failed run and any remaining unattempted runs so callers can retry.
                 for (seg_off, buf) in run_segs {
-                    self.pending_cache.insert(seg_off, buf);
+                    if let Some(prev) = self.pending_cache.insert(seg_off, buf) {
+                        let prev_len = prev.len();
+                        self.cached_bytes = self.cached_bytes.saturating_sub(prev_len);
+                        self.metrics.record_cache_sub(prev_len);
+                        release_article_buf(prev);
+                    }
                 }
                 for rem in run_iter {
                     for (seg_off, buf) in rem.segs {
-                        self.pending_cache.insert(seg_off, buf);
+                        if let Some(prev) = self.pending_cache.insert(seg_off, buf) {
+                            let prev_len = prev.len();
+                            self.cached_bytes = self.cached_bytes.saturating_sub(prev_len);
+                            self.metrics.record_cache_sub(prev_len);
+                            release_article_buf(prev);
+                        }
                     }
                 }
                 if flushed_bytes > 0 {
@@ -1613,6 +1397,26 @@ impl FileAssembler {
             self.yenc_headers_conflicted = size_mismatch_with_par2;
         }
 
+        if let (Some(spec), Some(expected_crc)) = (par2_spec, self.declared_file_crc32) {
+            if !self.yenc_headers_conflicted
+                && file_len >= spec.length
+                && self.written_ranges.is_complete(spec.length)
+                && crate::par2::StreamingPar2Verifier::verify_all_slices_from_fragments(
+                    spec,
+                    &par2_fragments,
+                )
+            {
+                let actual_crc = match self.try_combine_segment_crc32(spec.length) {
+                    Some(c) => Some(c),
+                    None if spec.length == 0 => Some(0),
+                    None => compute_file_crc32(&self.path, &self.metrics).ok(),
+                };
+                if actual_crc.is_some_and(|crc| crc != expected_crc) {
+                    self.yenc_headers_conflicted = true;
+                }
+            }
+        }
+
         self.seq_cursor = self.written_ranges.contiguous_prefix();
 
         Ok(ReconcileReport {
@@ -1650,13 +1454,19 @@ impl FileAssembler {
 }
 
 /// Flushed on-disk byte-range checkpoint exported by `FileAssembler` for clean resume/restart.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileResumeCheckpoint {
     pub ranges: Vec<(u64, u64)>,
     pub total_size: Option<u64>,
     pub declared_crc32: Option<u32>,
     pub has_unverified_part_crc: bool,
     pub declared_file_crc_conflicted: bool,
+    #[serde(default)]
+    pub tentative_size_conflict: Option<String>,
+    #[serde(default)]
+    pub overlap_conflict: Option<String>,
+    #[serde(default)]
+    pub yenc_headers_conflicted: bool,
 }
 
 impl Drop for FileAssembler {

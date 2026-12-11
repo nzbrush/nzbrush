@@ -943,3 +943,158 @@ fn test_crc_flags_preserved_across_clean_checkpoint_and_reconcile_and_cleared_on
         assert_eq!(fin2.computed_crc32, Some(whole_crc));
     }
 }
+
+#[test]
+fn test_early_par2_yenc_headers_conflicted_checkpoint_persistence_and_0byte_cache_guard() {
+    use crate::par2::{create_par2_set, load_par2_files, StreamingPar2Verifier};
+
+    let dir = tempdir().unwrap();
+
+    // 1. Early `apply_authoritative_size` BEFORE any segments arrive must still mark
+    //    `yenc_headers_conflicted` when segments arrive with obfuscated `total_size != auth_len`,
+    //    allowing `finalize()` to succeed despite missing `pcrc32=` + bogus `crc32=`.
+    {
+        let path = dir.path().join("early_par2_bogus_crc.bin");
+        let metrics = Arc::new(StorageMetrics::default());
+        let payload: Vec<u8> = (0..2048).map(|i| ((i * 19 + 7) & 0xFF) as u8).collect();
+        let mut asm = FileAssembler::new(path.clone(), true, 64 * 1024, metrics);
+        asm.apply_authoritative_size(2048).unwrap();
+        let s1 = payload[0..1024].to_vec();
+        let s2 = payload[1024..2048].to_vec();
+        assert!(asm
+            .write_segment(1, 0, s1.clone(), crc32fast::hash(&s1), 9_999_999, None)
+            .unwrap());
+        asm.mark_missing_part_crc();
+        assert!(asm
+            .write_segment(
+                2,
+                1024,
+                s2.clone(),
+                crc32fast::hash(&s2),
+                9_999_999,
+                Some(0xDEAD_BEEF),
+            )
+            .unwrap());
+        assert!(asm.yenc_headers_conflicted());
+        let fin = asm.finalize().unwrap();
+        assert_eq!(fin.total_size, 2048);
+        assert_eq!(std::fs::read(&path).unwrap(), payload);
+    }
+
+    // 2. 0-byte single-part segment must NOT overwrite an unflushed chunk at `pending_cache[0]`
+    //    or corrupt `cached_bytes`.
+    {
+        let path = dir.path().join("no_0byte_overwrite.bin");
+        let metrics = Arc::new(StorageMetrics::default());
+        let mut asm = FileAssembler::new(path.clone(), true, 1024 * 1024, metrics.clone());
+        let chunk0 = vec![0x5Au8; 64 * 1024];
+        assert!(asm
+            .write_segment(1, 0, chunk0.clone(), crc32fast::hash(&chunk0), 64 * 1024, None)
+            .unwrap());
+        assert_eq!(asm.cached_bytes(), 64 * 1024);
+
+        // Conflicting 0-byte segment #2 at offset 0 must fail with Integrity error and leave cache intact!
+        let err = asm
+            .write_segment(2, 0, Vec::new(), 0, 0, Some(0))
+            .unwrap_err();
+        assert!(matches!(err, NzbError::Integrity(_)), "got {err:?}");
+        assert_eq!(asm.cached_bytes(), 64 * 1024);
+        assert_eq!(
+            metrics.current_cache_bytes.load(Ordering::Relaxed),
+            64 * 1024
+        );
+        let fin = asm.finalize().unwrap();
+        assert_eq!(fin.total_size, 64 * 1024);
+        assert_eq!(std::fs::read(&path).unwrap(), chunk0);
+    }
+
+    // 3. `FileResumeCheckpoint` serde + `export_resume_checkpoint` / `restore_from_checkpoint`
+    //    preserve `tentative_size_conflict`, `overlap_conflict`, and `yenc_headers_conflicted`.
+    {
+        let path = dir.path().join("checkpoint_conflicts.bin");
+        let metrics = Arc::new(StorageMetrics::default());
+        let mut asm = FileAssembler::new(path.clone(), true, 64 * 1024, metrics.clone());
+        let s1 = vec![0x11u8; 1024];
+        let s2 = vec![0x22u8; 1024];
+        assert!(asm
+            .write_segment(1, 0, s1.clone(), crc32fast::hash(&s1), 3072, None)
+            .unwrap());
+        assert!(asm
+            .write_segment(2, 1024, s2.clone(), crc32fast::hash(&s2), 4096, None)
+            .unwrap());
+        // Trigger overlap_conflict
+        assert!(asm
+            .write_segment(99, 512, vec![0x33u8; 1024], 0x1234_5678, 3072, None)
+            .is_err());
+        asm.flush_all().unwrap();
+
+        let cp = asm.export_resume_checkpoint().unwrap();
+        assert!(cp.tentative_size_conflict.is_some());
+        assert!(cp.overlap_conflict.is_some());
+        assert!(cp.yenc_headers_conflicted);
+
+        // Serde JSON roundtrip + backwards-compat deserialization without new fields
+        let json = serde_json::to_string(&cp).unwrap();
+        let decoded: FileResumeCheckpoint = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, cp);
+
+        let mut restored = FileAssembler::new(path, true, 64 * 1024, metrics);
+        restored.restore_from_checkpoint(&decoded);
+        assert!(restored.has_tentative_size_conflict());
+        assert!(restored.overlap_conflict().is_some());
+        assert!(restored.yenc_headers_conflicted());
+    }
+
+    // 4. `reconcile_from_disk_with_par2` marks `yenc_headers_conflicted = true` when PAR2 verifies
+    //    every slice covering `[0, spec.length)` on disk while persisted `declared_crc32` is bogus.
+    {
+        let path = dir.path().join("par2_reconcile_bogus_crc.bin");
+        let payload: Vec<u8> = (0..4096).map(|i| ((i * 37 + 5) & 0xFF) as u8).collect();
+        std::fs::write(&path, &payload).unwrap();
+
+        let par2_paths = create_par2_set(
+            std::slice::from_ref(&path),
+            dir.path(),
+            "rec_bogus_crc",
+            2048,
+            &[(0, 1)],
+        )
+        .unwrap();
+        let sets = load_par2_files(&par2_paths).unwrap();
+        let set = sets.values().next().unwrap();
+        let mut sv = StreamingPar2Verifier::default();
+        sv.register_set(set);
+        let spec = sv.file_spec("par2_reconcile_bogus_crc.bin").unwrap();
+
+        let persisted = vec![
+            VerifiedSegmentRecord {
+                seg_number: 1,
+                offset: 0,
+                len: 2048,
+                crc32: crc32fast::hash(&payload[0..2048]),
+            },
+            VerifiedSegmentRecord {
+                seg_number: 2,
+                offset: 2048,
+                len: 2048,
+                crc32: crc32fast::hash(&payload[2048..4096]),
+            },
+        ];
+
+        let metrics = Arc::new(StorageMetrics::default());
+        let mut asm = FileAssembler::new(path.clone(), true, 64 * 1024, metrics);
+        asm.restore_crc_flags(true, false);
+        let rep = asm
+            .reconcile_from_disk_with_par2(
+                Some(4096),
+                Some(0xBAD0_C0DE),
+                persisted,
+                Some(&spec),
+            )
+            .unwrap();
+        assert_eq!(rep.kept_segments, vec![1, 2]);
+        assert!(asm.yenc_headers_conflicted());
+        let fin = asm.finalize().unwrap();
+        assert_eq!(fin.total_size, 4096);
+    }
+}
