@@ -75,10 +75,82 @@ fn is_rolled_over_rar_extension(ext: &str) -> bool {
         && b[2].is_ascii_digit()
 }
 
+fn file_starts_with_pk_zip_magic(path: &Path) -> bool {
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let mut hdr = [0u8; 4];
+    let Ok(n) = f.read(&mut hdr) else {
+        return false;
+    };
+    n >= 4 && (&hdr == b"PK\x07\x08" || &hdr == b"PK\x03\x04" || &hdr == b"PK\x05\x06")
+}
+
+fn is_pkware_z_split_volume(path: &Path) -> bool {
+    let Some((stem, _, dedup_opt)) = crate::archive::parse_z_split_volume_path(path) else {
+        return false;
+    };
+    if dedup_opt.is_some() || !path.exists() || file_starts_with_pk_zip_magic(path) {
+        return true;
+    }
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    if parent.join(format!("{stem}.zip")).is_file() {
+        return true;
+    }
+    let z01 = parent.join(format!("{stem}.z01"));
+    if z01 != path && z01.is_file() && file_starts_with_pk_zip_magic(&z01) {
+        return true;
+    }
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return false;
+    };
+    let want_zip = format!("{}.zip", stem.to_ascii_lowercase());
+    let want_z01 = format!("{}.z01", stem.to_ascii_lowercase());
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        if lower == want_zip && p.is_file() {
+            return true;
+        }
+        if lower == want_z01 && p != path && p.is_file() && file_starts_with_pk_zip_magic(&p) {
+            return true;
+        }
+        if let Some((base, _)) = crate::archive::strip_dedup_numeric_suffix(&lower) {
+            if base == want_zip && p.is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Archive or auxiliary file by extension. Rolled-over RAR extensions share their shape with
 /// real formats (`.w64` audio, `.z80` snapshots, `.s19` S-records), so those count only when
-/// the file carries a RAR signature.
+/// the file carries a RAR signature (or belongs to a PKWARE `.z01`..`.zip` split archive).
 fn is_archive_or_aux_file(path: &Path, ext: &str) -> bool {
+    if crate::archive::parse_zip_volume_path(path).is_some()
+        || crate::archive::parse_7z_volume_path(path).is_some()
+        || is_pkware_z_split_volume(path)
+    {
+        return true;
+    }
+    if let Some(fname) = path.file_name().and_then(|s| s.to_str()) {
+        if crate::archive::strip_split_volume_dedup_suffix(fname).is_some() {
+            return true;
+        }
+        if let Some((stripped, _)) = crate::archive::strip_dedup_numeric_suffix(fname) {
+            if let Some((_, stripped_ext)) = stripped.rsplit_once('.') {
+                if is_archive_or_aux_extension(stripped_ext) {
+                    return true;
+                }
+            }
+        }
+    }
     !ext.is_empty()
         && (is_archive_or_aux_extension(ext)
             || (is_rolled_over_rar_extension(ext)
@@ -458,9 +530,71 @@ pub fn detect_extension_by_magic(path: &Path) -> Option<&'static str> {
     None
 }
 
-/// Apply naming normalization flags (`replace_spaces`, `replace_dots`, `replace_illegal`).
+/// Maximum UTF-8 byte length for any single sorted/deobfuscated path component or filename
+/// (leaving headroom under 255-byte `NAME_MAX` for `.broken` / collision suffixes during publish).
+const MAX_SORT_COMPONENT_BYTES: usize = 245;
+
+fn floor_utf8_boundary(s: &str, max_bytes: usize) -> usize {
+    if max_bytes >= s.len() {
+        return s.len();
+    }
+    let mut idx = max_bytes;
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn sanitize_path_separators(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '/' | '\\' | '\0' => '_',
+            _ => c,
+        })
+        .collect()
+}
+
+fn guard_dot_component(s: String) -> String {
+    match s.as_str() {
+        "." => "_".to_string(),
+        ".." => "__".to_string(),
+        _ => s,
+    }
+}
+
+/// Truncate a single filename or directory component to at most `max_bytes` UTF-8 bytes on a
+/// valid character boundary while preserving a trailing `.{ext}` suffix whenever possible.
+fn cap_component_utf8_bytes(name: &str, max_bytes: usize) -> String {
+    if name.len() <= max_bytes {
+        return name.to_string();
+    }
+    if let Some(dot_pos) = name.rfind('.') {
+        if dot_pos > 0 {
+            let suffix = &name[dot_pos..];
+            if suffix.len() > 1 && suffix.len() <= 64 && suffix.len() < max_bytes {
+                let stem_budget = max_bytes - suffix.len();
+                let cut = floor_utf8_boundary(&name[..dot_pos], stem_budget);
+                if cut > 0 {
+                    return format!("{}{}", &name[..cut], suffix);
+                }
+            }
+        }
+    }
+    let cut = floor_utf8_boundary(name, max_bytes);
+    name[..cut].to_string()
+}
+
+fn sanitize_single_component(name: &str) -> String {
+    let clean = sanitize_path_separators(name);
+    let capped = cap_component_utf8_bytes(&clean, MAX_SORT_COMPONENT_BYTES);
+    guard_dot_component(capped)
+}
+
+/// Apply naming normalization flags (`replace_spaces`, `replace_dots`, `replace_illegal`)
+/// while unconditionally stripping path separators (`/`, `\`, `\0`), guarding `.` / `..`,
+/// and capping the resulting component to `<= 245` UTF-8 bytes (preserving `.{ext}`).
 pub fn normalize_name(name: &str, cfg: &Config) -> String {
-    let mut s = name.to_string();
+    let mut s = sanitize_path_separators(name);
     if cfg.replace_illegal {
         s = s
             .chars()
@@ -482,7 +616,8 @@ pub fn normalize_name(name: &str, cfg: &Config) -> String {
     if cfg.replace_spaces {
         s = s.replace(' ', "_");
     }
-    s
+    let capped = cap_component_utf8_bytes(&s, MAX_SORT_COMPONENT_BYTES);
+    guard_dot_component(capped)
 }
 
 /// Parsed media title metadata for sorting templates.
@@ -664,7 +799,8 @@ pub fn plan_file_sort_in_root(
     }
 
     let mut deobfuscated = false;
-    let candidate_stem = job_name.trim();
+    let raw_trimmed_job = job_name.trim();
+    let candidate_stem = guard_dot_component(sanitize_path_separators(raw_trimmed_job));
     let should_rename_file = match deobfuscate_override {
         Some(true) => {
             !is_in_auxiliary_dir(file_path)
@@ -672,13 +808,13 @@ pub fn plan_file_sort_in_root(
                 && !is_archive_or_aux_file(file_path, &ext)
                 && (is_obfuscated_filename(&stem)
                     || (file_size >= SINGLE_FILE_DEOBF_MIN_BYTES
-                        && is_meaningless_single_word(&stem, job_name)))
+                        && is_meaningless_single_word(&stem, &candidate_stem)))
         }
         Some(false) => false,
         None => {
             let is_in_nested_subdir = rel_parent_dir.is_some();
             let allow_single_file_deobf = !is_in_nested_subdir
-                && should_deobfuscate_single_file(job_name, &stem, &ext, file_path, file_size);
+                && should_deobfuscate_single_file(&candidate_stem, &stem, &ext, file_path, file_size);
             !is_in_auxiliary_dir(file_path)
                 && (is_obfuscated_filename(&stem) || allow_single_file_deobf)
         }
@@ -686,13 +822,25 @@ pub fn plan_file_sort_in_root(
 
     if cfg.deobfuscate_final_filenames
         && !skip_deobfuscate
+        && !raw_trimmed_job.is_empty()
         && !candidate_stem.is_empty()
         && should_rename_file
     {
-        let candidate_name = if ext.is_empty() {
-            candidate_stem.to_string()
+        let raw_candidate_name = if ext.is_empty() {
+            candidate_stem.clone()
         } else {
             format!("{candidate_stem}.{ext}")
+        };
+        let candidate_name =
+            guard_dot_component(cap_component_utf8_bytes(&raw_candidate_name, MAX_SORT_COMPONENT_BYTES));
+        let capped_stem = if !ext.is_empty() {
+            let suffix = format!(".{ext}");
+            candidate_name
+                .strip_suffix(&suffix)
+                .unwrap_or(&candidate_name)
+                .to_string()
+        } else {
+            candidate_name.clone()
         };
         let dest_already_exists = file_path
             .parent()
@@ -701,21 +849,35 @@ pub fn plan_file_sort_in_root(
                 !candidate_name.eq_ignore_ascii_case(&orig_name) && p.join(&candidate_name).exists()
             })
             .unwrap_or(false);
-        if !dest_already_exists {
-            stem = candidate_stem.to_string();
+        if !dest_already_exists && !capped_stem.is_empty() {
+            stem = capped_stem;
             deobfuscated = true;
         }
     }
 
-    let effective_filename = if ext.is_empty() {
+    stem = guard_dot_component(sanitize_path_separators(&stem));
+    ext = sanitize_path_separators(&ext);
+
+    let raw_effective = if ext.is_empty() {
         stem.clone()
     } else {
         format!("{stem}.{ext}")
     };
+    let effective_filename = sanitize_single_component(&raw_effective);
+    if !ext.is_empty() {
+        let suffix = format!(".{ext}");
+        if let Some(s) = effective_filename.strip_suffix(&suffix) {
+            if !s.is_empty() {
+                stem = s.to_string();
+            }
+        }
+    } else {
+        stem = effective_filename.clone();
+    }
 
-    // Prefer parsing individual episode filename first (for season packs), falling back to job name
+    // Prefer parsing individual episode filename first (for season packs), falling back to sanitized job name
     let parsed_from_file = parse_media_name(&effective_filename);
-    let parsed_from_job = parse_media_name(job_name);
+    let parsed_from_job = parse_media_name(&candidate_stem);
     let parsed = match (parsed_from_file, parsed_from_job) {
         (
             p @ Some(ParsedMedia::Tv {
@@ -741,14 +903,22 @@ pub fn plan_file_sort_in_root(
         {
             continue;
         }
-        if let Some(rendered) = render_sort_rule(rule, parsed.as_ref(), job_name, &stem, &ext) {
+        if let Some(rendered) =
+            render_sort_rule(rule, parsed.as_ref(), &candidate_stem, &stem, &ext)
+        {
             let norm_path: PathBuf = rendered
                 .split('/')
                 .filter(|seg| !seg.is_empty() && *seg != "." && *seg != "..")
                 .map(|seg| normalize_name(seg, cfg))
+                .filter(|seg| !seg.is_empty() && seg != "." && seg != "..")
                 .collect();
+            let safe_path = if norm_path.as_os_str().is_empty() {
+                PathBuf::from(normalize_name(&effective_filename, cfg))
+            } else {
+                norm_path
+            };
             return SortPlan {
-                relative_output_path: norm_path,
+                relative_output_path: safe_path,
                 matched_rule: Some(rule.name.clone()),
                 deobfuscated,
                 recovered_extension,
@@ -764,7 +934,17 @@ pub fn plan_file_sort_in_root(
     let relative_output_path = if !cfg.flat_unpack {
         if let Some(parent_rel) = rel_parent_dir {
             if skip_deobfuscate {
-                parent_rel.join(&final_name)
+                let safe_parent: PathBuf = parent_rel
+                    .components()
+                    .filter_map(|c| match c {
+                        std::path::Component::Normal(s) => {
+                            Some(sanitize_single_component(&s.to_string_lossy()))
+                        }
+                        _ => None,
+                    })
+                    .filter(|seg| !seg.is_empty() && seg != "." && seg != "..")
+                    .collect();
+                safe_parent.join(&final_name)
             } else {
                 let norm_parent: PathBuf = parent_rel
                     .components()
@@ -774,6 +954,7 @@ pub fn plan_file_sort_in_root(
                         }
                         _ => None,
                     })
+                    .filter(|seg| !seg.is_empty() && seg != "." && seg != "..")
                     .collect();
                 norm_parent.join(&final_name)
             }
@@ -1328,5 +1509,131 @@ mod tests {
                 "{ext:?} is not an archive extension"
             );
         }
+    }
+
+    #[test]
+    fn test_split_zip_7z_dedup_and_pkware_z01_are_auxiliary_not_deobf_payloads() {
+        let dir = tempdir().unwrap();
+        let cfg = Config::with_base_dir(dir.path());
+        let job_dir = dir.path().join("unpack_keep_archives");
+        std::fs::create_dir_all(&job_dir).unwrap();
+
+        let big_payload = vec![0xAAu8; 128 * 1024];
+        let real_ep = job_dir.join("0123456789abcdef0123456789abcdef.mkv");
+        std::fs::write(&real_ep, &big_payload).unwrap();
+
+        let archive_names = [
+            "0123456789abcdef0123456789abcdef.zip.01",
+            "0123456789abcdef0123456789abcdef.zip.02",
+            "0123456789abcdef0123456789abcdef.zip.1.001",
+            "0123456789abcdef0123456789abcdef.7z.001",
+            "0123456789abcdef0123456789abcdef.7z.1.002",
+            "0123456789abcdef0123456789abcdef.z01",
+            "0123456789abcdef0123456789abcdef.z02",
+            "0123456789abcdef0123456789abcdef.1.z01",
+            "0123456789abcdef0123456789abcdef.zip",
+        ];
+        let mut candidates = vec![(job_dir.clone(), real_ep.clone())];
+        for name in archive_names {
+            let p = job_dir.join(name);
+            let body: &[u8] = if name.ends_with(".z01") {
+                b"PK\x07\x08split"
+            } else {
+                &big_payload
+            };
+            std::fs::write(&p, body).unwrap();
+            assert!(
+                !is_payload_file(&p),
+                "split archive volume '{name}' must not be counted as a payload file"
+            );
+            candidates.push((job_dir.clone(), p));
+        }
+
+        let target =
+            select_deobfuscation_target("Clean.Release.2026", &candidates, false, &cfg);
+        assert_eq!(
+            target.as_deref(),
+            Some(real_ep.as_path()),
+            "sole extracted payload must be chosen even when raw split ZIP/7z/.z01 volumes remain"
+        );
+    }
+
+    #[test]
+    fn test_job_name_and_normalize_name_path_traversal_separators_and_245_byte_utf8_cap() {
+        let dir = tempdir().unwrap();
+        let mut cfg = Config::with_base_dir(dir.path());
+        cfg.replace_illegal = false;
+
+        // 1. `/`, `\`, and `\0` are replaced with `_` unconditionally, even when `replace_illegal == false`.
+        assert_eq!(normalize_name("AC/DC\\Back\0In", &cfg), "AC_DC_Back_In");
+        assert_eq!(normalize_name(".", &cfg), "_");
+        assert_eq!(normalize_name("..", &cfg), "__");
+
+        let hex_file = dir.path().join("deadbeef01234567deadbeef01234567.mkv");
+        std::fs::write(&hex_file, vec![0x11u8; 80 * 1024]).unwrap();
+
+        // 2. Traversal and slash-bearing job titles never escape or split unintended subdirectories.
+        for dangerous_title in [
+            "../../escaped",
+            "..\\..\\escaped",
+            "AC/DC - Live\0At\0River/Plate",
+            "..",
+            ".",
+        ] {
+            let plan = plan_file_sort(dangerous_title, "*", &hex_file, 80 * 1024, &cfg);
+            let comps: Vec<_> = plan.relative_output_path.components().collect();
+            assert_eq!(
+                comps.len(),
+                1,
+                "title {dangerous_title:?} produced multi-segment path {:?}",
+                plan.relative_output_path
+            );
+            let s = plan.relative_output_path.to_str().unwrap();
+            assert!(!s.contains('/') && !s.contains('\\') && !s.contains('\0'));
+            assert!(s != "." && s != "..");
+        }
+
+        // 3. Even with a sorting rule using `%dn`, `/` and `..` inside `job_name` cannot inject subdirectories.
+        let mut rule_cfg = cfg.clone();
+        rule_cfg.sorting.push(SortingRule {
+            name: "generic_dn".into(),
+            enabled: true,
+            categories: vec!["*".into()],
+            sort_type: SortType::Generic,
+            template: "Movies/%dn/%fn%ext".into(),
+            min_size_bytes: 0,
+            multipart_label: String::new(),
+        });
+        let rule_plan = plan_file_sort("../../AC/DC", "*", &hex_file, 80 * 1024, &rule_cfg);
+        assert_eq!(rule_plan.matched_rule.as_deref(), Some("generic_dn"));
+        let segs: Vec<String> = rule_plan
+            .relative_output_path
+            .components()
+            .map(|c| {
+                assert!(matches!(c, std::path::Component::Normal(_)));
+                c.as_os_str().to_string_lossy().into_owned()
+            })
+            .collect();
+        assert_eq!(segs.len(), 3, "expected Movies/<safe_dn>/<safe_fn>, got {segs:?}");
+        assert_eq!(segs[0], "Movies");
+        assert!(!segs[1].contains('/') && segs[1] != ".." && segs[1] != ".");
+
+        // 4. `> 255`-byte ASCII and multi-byte UTF-8 job titles cap every component to `<= 245` UTF-8
+        //    bytes on a valid char boundary while preserving `.mkv`!
+        let long_ascii = "A".repeat(320);
+        let plan_ascii = plan_file_sort(&long_ascii, "*", &hex_file, 80 * 1024, &cfg);
+        let out_ascii = plan_ascii.relative_output_path.to_str().unwrap();
+        assert!(out_ascii.len() <= 245, "len={} > 245", out_ascii.len());
+        assert!(out_ascii.ends_with(".mkv"), "lost extension: {out_ascii}");
+
+        let long_utf8 = "日本語🎬".repeat(50); // 13 bytes * 50 = 650 UTF-8 bytes
+        let plan_utf8 = plan_file_sort(&long_utf8, "*", &hex_file, 80 * 1024, &cfg);
+        let out_utf8 = plan_utf8.relative_output_path.to_str().unwrap();
+        assert!(
+            out_utf8.len() <= 245,
+            "UTF-8 component len={} > 245",
+            out_utf8.len()
+        );
+        assert!(out_utf8.ends_with(".mkv"), "lost extension: {out_utf8}");
     }
 }
