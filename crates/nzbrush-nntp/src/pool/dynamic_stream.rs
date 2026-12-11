@@ -23,14 +23,40 @@ impl ProviderPool {
     ///   in flight on each socket so zero articles are lost or re-requested on resume.
     pub async fn fetch_stream_dynamic(
         self: &Arc<Self>,
-        mut work_rx: mpsc::Receiver<DynamicWorkItem>,
+        work_rx: mpsc::Receiver<DynamicWorkItem>,
         options: FetchStreamOptions,
         result_tx: mpsc::Sender<FetchWorkResult>,
         control: StreamControl,
     ) -> FetchStreamSummary {
+        self.fetch_dynamic_inner(work_rx, options, result_tx, control, |w| (w, None))
+            .await
+    }
+
+    /// Share connections across files of different ages. The stream date selects the
+    /// union of eligible providers; each article then carries its own retention cutoff.
+    pub async fn fetch_stream_by_file(
+        self: &Arc<Self>,
+        work_rx: mpsc::Receiver<(DynamicWorkItem, Option<i64>)>,
+        options: FetchStreamOptions,
+        result_tx: mpsc::Sender<FetchWorkResult>,
+        control: StreamControl,
+    ) -> FetchStreamSummary {
+        self.fetch_dynamic_inner(work_rx, options, result_tx, control, std::convert::identity)
+            .await
+    }
+
+    async fn fetch_dynamic_inner<W: Send + 'static>(
+        self: &Arc<Self>,
+        mut work_rx: mpsc::Receiver<W>,
+        options: FetchStreamOptions,
+        result_tx: mpsc::Sender<FetchWorkResult>,
+        control: StreamControl,
+        split: fn(W) -> (DynamicWorkItem, Option<i64>),
+    ) -> FetchStreamSummary {
         let mut summary = FetchStreamSummary::default();
         if control.is_stop_sending() {
             while let Ok(w) = work_rx.try_recv() {
+                let (w, _) = split(w);
                 summary.cancelled_items.push(w.item);
             }
             return summary;
@@ -65,6 +91,7 @@ impl ProviderPool {
                 );
                 summary.temporary_unavailable = Some(tu);
                 while let Ok(w) = work_rx.try_recv() {
+                    let (w, _) = split(w);
                     summary.cancelled_items.push(w.item);
                 }
                 return summary;
@@ -82,6 +109,7 @@ impl ProviderPool {
                 );
                 summary.auth_failure = Some(af);
                 while let Ok(w) = work_rx.try_recv() {
+                    let (w, _) = split(w);
                     summary.cancelled_items.push(w.item);
                 }
                 return summary;
@@ -92,6 +120,7 @@ impl ProviderPool {
             );
             let err = NntpError::ConnectFailed("No enabled/available NNTP servers".into());
             while let Some(w) = work_rx.recv().await {
+                let (w, _) = split(w);
                 if control.is_stop_sending() {
                     summary.cancelled_items.push(w.item);
                     continue;
@@ -179,6 +208,14 @@ impl ProviderPool {
             let control = control.clone();
             let internal_stop = Arc::clone(&internal_stop);
             let feeder_done = Arc::clone(&feeder_done);
+            let retention: Vec<_> = self
+                .providers
+                .lock()
+                .iter()
+                .map(|p| p.config_snapshot())
+                .filter(|cfg| cfg.enabled && cfg.retention_days > 0)
+                .map(|cfg| (cfg.name, cfg.retention_days))
+                .collect();
             let init_limit_hit = skipped_limit_tu;
             let init_auth_hit = skipped_primary_auth;
             async move {
@@ -191,11 +228,23 @@ impl ProviderPool {
                     let Some(w) = next_item else {
                         break;
                     };
+                    let (mut w, date) = split(w);
                     if is_dynamic_stop_sending(&control, &internal_stop) {
                         all_states[0].lock().cancelled_out.push(w.item);
                         break;
                     }
                     let is_corrupt_failover = !w.excluded_servers.is_empty();
+                    // Apply after detecting corrupt retries: a retention exclusion
+                    // must not suppress real auth failures on the remaining providers.
+                    if date != options.post_date {
+                        for (name, days) in &retention {
+                            if !ProviderRuntime::retention_matches(*days, date)
+                                && !w.excluded_servers.contains(name)
+                            {
+                                w.excluded_servers.push(name.clone());
+                            }
+                        }
+                    }
                     let mut carried_limit = init_limit_hit
                         .as_ref()
                         .filter(|tu| !w.excluded_servers.iter().any(|ex| ex == &tu.server_name))
@@ -262,7 +311,13 @@ impl ProviderPool {
                         }
                     }
                     if let Some(w) = pending {
-                        if is_corrupt_failover {
+                        // A file outside every retention window must not stop
+                        // unrelated files in the same stream.
+                        if is_corrupt_failover
+                            || (!w.excluded_servers.is_empty()
+                                && carried_auth.is_none()
+                                && carried_limit.is_none())
+                        {
                             if let Some(tu) = carried_limit {
                                 if tu.scope == ProviderWaitScope::JobOnly {
                                     {
@@ -376,6 +431,7 @@ impl ProviderPool {
                 {
                     let mut st = all_states[0].lock();
                     while let Ok(w) = work_rx.try_recv() {
+                        let (w, _) = split(w);
                         st.cancelled_out.push(w.item);
                     }
                     st.input_closed = true;

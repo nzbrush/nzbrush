@@ -1255,3 +1255,62 @@ async fn test_healthy_job_b_completes_promptly_behind_degraded_backup_jobs_with_
     primary.shutdown();
     backup.shutdown();
 }
+
+#[tokio::test]
+async fn mixed_age_files_use_independent_retention_for_stat_and_body() {
+    let now = Timestamp::now().as_second();
+    let (xml, articles) = build_nzb_for_files(
+        "season",
+        &[("ep1.mkv", &[12; 128]), ("ep2.mkv", &[42; 128])],
+        64,
+        NzbMeta::default(),
+        "alt.test",
+        now - 86400,
+    );
+    let mut doc = parse_nzb(xml.as_bytes(), false).unwrap().document;
+    doc.files[0].date = now - 100 * 86400;
+    for pre_check in [false, true] {
+        let dir = TempDir::new().unwrap();
+        let short = MockNntpServer::start_plain(Arc::new(MockNntpState::default())).await;
+        let long = MockNntpServer::start_plain(Arc::new(MockNntpState::default())).await;
+        for (file, server) in doc.files.iter().zip([&long, &short]) {
+            for seg in &file.segments {
+                let id = &seg.message_id;
+                server
+                    .state
+                    .articles
+                    .lock()
+                    .insert(id.clone(), articles[id].clone());
+            }
+        }
+        let mut cfg = Config::with_base_dir(dir.path());
+        cfg.pre_check = pre_check;
+        let mut primary = local_srv("short", short.addr.port(), 1, 0);
+        primary.retention_days = 30;
+        cfg.servers = vec![primary, local_srv("long", long.addr.port(), 1, 1)];
+        let engine = NzbEngine::new(cfg).unwrap();
+        let add = engine
+            .add_nzb_bytes(
+                "season.nzb",
+                doc.to_xml().as_bytes(),
+                AddJobOptions::default(),
+            )
+            .await
+            .unwrap();
+        engine.run_until_idle().await.unwrap();
+        let job = engine.get_job(&add.nzo_ids[0]).unwrap().unwrap();
+        assert_eq!(job.status, JobStatus::Completed, "{}", job.fail_message);
+        assert_eq!(job.post_date, Some(doc.files[0].date));
+        for (server, excluded) in [(&short, &doc.files[0]), (&long, &doc.files[1])] {
+            let log = server.state.commands_log.lock();
+            for seg in &excluded.segments {
+                assert!(
+                    !log.iter().any(|cmd| cmd.contains(&seg.message_id)),
+                    "{log:?}"
+                );
+            }
+        }
+        short.shutdown();
+        long.shutdown();
+    }
+}

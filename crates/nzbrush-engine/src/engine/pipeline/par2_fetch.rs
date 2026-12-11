@@ -16,7 +16,6 @@ pub(super) struct EnginePar2Fetcher {
     progress: Arc<Par2FetchProgress>,
     nzo_id: String,
     work_dir: PathBuf,
-    post_date: Option<i64>,
     paused_outcome: Mutex<Option<Par2FetchPause>>,
     provider_warnings: Mutex<Vec<String>>,
 }
@@ -32,7 +31,6 @@ impl EnginePar2Fetcher {
         progress: Arc<Par2FetchProgress>,
         nzo_id: String,
         work_dir: PathBuf,
-        post_date: Option<i64>,
     ) -> Self {
         Self {
             cfg,
@@ -43,7 +41,6 @@ impl EnginePar2Fetcher {
             progress,
             nzo_id,
             work_dir,
-            post_date,
             paused_outcome: Mutex::new(None),
             provider_warnings: Mutex::new(Vec::new()),
         }
@@ -164,7 +161,7 @@ impl EnginePar2Fetcher {
         let mut vol_segs_err: Vec<usize> = vec![0usize; batch_vols.len()];
         let mut vol_per_server: Vec<BTreeMap<String, Par2ServerSegCounts>> =
             vec![BTreeMap::new(); batch_vols.len()];
-        let mut work_items: Vec<DynamicWorkItem> = Vec::new();
+        let mut work_items: Vec<(DynamicWorkItem, Option<i64>)> = Vec::new();
         let mut work_meta: Vec<RecoverySegMeta> = Vec::new();
         let mut default_group: Option<String> = None;
 
@@ -258,15 +255,18 @@ impl EnginePar2Fetcher {
                     seg_number: seg.seg_number,
                     declared_bytes: seg.declared_bytes,
                 });
-                work_items.push(DynamicWorkItem {
-                    item: FetchWorkItem {
-                        id,
-                        message_id: mid,
-                        expected_bytes: seg.declared_bytes as usize,
+                work_items.push((
+                    DynamicWorkItem {
+                        item: FetchWorkItem {
+                            id,
+                            message_id: mid,
+                            expected_bytes: seg.declared_bytes as usize,
+                        },
+                        group: grp.clone(),
+                        excluded_servers: Vec::new(),
                     },
-                    group: grp.clone(),
-                    excluded_servers: Vec::new(),
-                });
+                    vol.article_date(),
+                ));
             }
         }
 
@@ -296,7 +296,7 @@ impl EnginePar2Fetcher {
             }
             let total_items = work_items.len();
             let chan_cap = total_items.clamp(32, 512);
-            let (work_tx, work_rx) = mpsc::channel::<DynamicWorkItem>(chan_cap);
+            let (work_tx, work_rx) = mpsc::channel::<(DynamicWorkItem, Option<i64>)>(chan_cap);
             let (res_tx, mut res_rx) = mpsc::channel::<FetchWorkResult>(chan_cap);
             let control = StreamControl::new();
 
@@ -325,7 +325,7 @@ impl EnginePar2Fetcher {
 
             let stream_opts = FetchStreamOptions {
                 group: default_group,
-                post_date: self.post_date,
+                post_date: JobFileRecord::stream_date(batch_vols.iter()),
                 excluded_servers: HashSet::new(),
                 max_connections: total_items.max(1),
                 decode_yenc: true,
@@ -334,7 +334,7 @@ impl EnginePar2Fetcher {
             let pool = Arc::clone(&self.pool);
             let stream_ctrl = control.clone();
             let stream_handle = tokio::spawn(async move {
-                pool.fetch_stream_dynamic(work_rx, stream_opts, res_tx, stream_ctrl)
+                pool.fetch_stream_by_file(work_rx, stream_opts, res_tx, stream_ctrl)
                     .await
             });
 

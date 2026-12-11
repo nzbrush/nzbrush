@@ -149,7 +149,7 @@ impl NzbEngine {
                     "<{}>",
                     first.message_id.trim_matches(|c| c == '<' || c == '>')
                 );
-                match self.pool.stat_article(&bid, group, job.post_date).await {
+                match self.pool.stat_article(&bid, group, f.article_date()).await {
                     Ok(true) => {}
                     Ok(false) => {
                         missing += 1;
@@ -841,7 +841,6 @@ impl NzbEngine {
             Arc::clone(&pp_cancel.fetch),
             job.nzo_id.clone(),
             job.work_dir.clone(),
-            job.post_date,
         );
         let primary_group = self
             .store

@@ -859,6 +859,7 @@ impl DirectUnpackTracker {
 
 #[derive(Clone)]
 struct SegmentDispatchMeta {
+    post_date: Option<i64>,
     file_index: usize,
     seg_number: u32,
     message_id: String,

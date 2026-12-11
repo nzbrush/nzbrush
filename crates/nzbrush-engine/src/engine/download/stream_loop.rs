@@ -231,13 +231,14 @@ impl NzbEngine {
 
         let mut par2_pending_files: usize = pending_files.iter().filter(|(_, f)| f.is_par2).count();
 
-        let (work_tx_inner, work_rx) = mpsc::channel::<DynamicWorkItem>(pipeline_limits.work_cap);
-        let mut work_tx: Option<mpsc::Sender<DynamicWorkItem>> = Some(work_tx_inner);
+        let (work_tx_inner, work_rx) =
+            mpsc::channel::<(DynamicWorkItem, Option<i64>)>(pipeline_limits.work_cap);
+        let mut work_tx: Option<mpsc::Sender<(DynamicWorkItem, Option<i64>)>> = Some(work_tx_inner);
         let (res_tx, mut rx) = mpsc::channel::<FetchWorkResult>(pipeline_limits.result_cap);
 
         let stream_opts = FetchStreamOptions {
             group: None,
-            post_date: job.post_date,
+            post_date: JobFileRecord::stream_date(pending_files.iter().map(|(_, f)| f)),
             excluded_servers: HashSet::new(),
             max_connections: effective_max_conns,
             decode_yenc: effective_depth >= 2,
@@ -247,7 +248,7 @@ impl NzbEngine {
         let control_for_stream = control.clone();
         let stream_handle = tokio::spawn(async move {
             pool_clone
-                .fetch_stream_dynamic(work_rx, stream_opts, res_tx, control_for_stream)
+                .fetch_stream_by_file(work_rx, stream_opts, res_tx, control_for_stream)
                 .await
         });
 
@@ -361,7 +362,8 @@ impl NzbEngine {
                             break;
                         }
                         let (work, budget) = ready_to_send.pop_front().unwrap();
-                        match tx.try_send(work) {
+                        let date = dispatch_meta[work.item.id].post_date;
+                        match tx.try_send((work, date)) {
                             Ok(()) => {
                                 in_flight_budget_bytes =
                                     in_flight_budget_bytes.saturating_add(budget);
@@ -371,7 +373,7 @@ impl NzbEngine {
                                     in_flight_budget_bytes,
                                 ));
                             }
-                            Err(mpsc::error::TrySendError::Full(work)) => {
+                            Err(mpsc::error::TrySendError::Full((work, _))) => {
                                 telemetry.record(TelemetryEvent::WorkChanFullHit);
                                 ready_to_send.push_front((work, budget));
                                 break;
@@ -962,7 +964,7 @@ impl NzbEngine {
                         }
                         dispatch_meta[work_id].last_corrupt_err = Some(first_err.to_string());
                         let has_remaining_provider = self.pool.has_configured_provider_excluding(
-                            job.post_date,
+                            meta.post_date,
                             &dispatch_meta[work_id].excluded_servers,
                         );
                         if corrupt_warns.allow_warn() {

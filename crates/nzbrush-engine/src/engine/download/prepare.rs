@@ -1118,6 +1118,7 @@ impl NzbEngine {
                 seg.message_id.trim_matches(|c| c == '<' || c == '>')
             );
             dispatch_meta.push(SegmentDispatchMeta {
+                post_date: file.article_date(),
                 file_index: file.file_index,
                 seg_number: seg.seg_number,
                 message_id: seg.message_id,

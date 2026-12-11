@@ -180,6 +180,21 @@ pub struct JobFileRecord {
     pub deleted: bool,
 }
 
+impl JobFileRecord {
+    pub fn article_date(&self) -> Option<i64> {
+        (self.post_date > 0).then_some(self.post_date)
+    }
+
+    /// Unknown dates impose no retention constraint on the shared stream.
+    pub fn stream_date<'a>(files: impl Iterator<Item = &'a Self>) -> Option<i64> {
+        let mut newest = None;
+        for file in files {
+            newest = newest.max(Some(file.article_date()?));
+        }
+        newest
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JobSegmentRecord {
     pub nzo_id: String,
