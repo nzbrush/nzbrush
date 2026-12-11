@@ -2716,18 +2716,35 @@ fn collect_allowed_target_dirs(cfg: &Config) -> Vec<PathBuf> {
     dirs
 }
 
-/// Sweep orphaned `.nzbrush_unpack_<id>` and `.nzbrush_publish_<id>` staging directories left
-/// behind in configured target/category directories after a hard crash (`SIGKILL` / power loss),
-/// skipping any directory belonging to an active job in `busy_nzo_ids` and never following
-/// symlinks or deleting non-directory entries.
-pub(crate) fn sweep_orphaned_target_fs_staging_dirs(
+/// Sweep orphaned `.nzbrush_unpack_<id>`, `.nzbrush_publish_<id>`, and `.nzbrush_trash_<id>.__*`
+/// staging directories left behind in configured target/category directories after a hard crash
+/// (`SIGKILL` / power loss).
+///
+/// Safety guarantees:
+/// - **Instance ownership**: Only sweeps staging directories whose sanitized job ID exists in
+///   `known_job_ids` (`sanitized_nzo_id -> raw_nzo_id`) from this instance's `StateStore`.
+///   Directories belonging to another NZBrush instance sharing the same NAS/target mount are
+///   never touched.
+/// - **Zero-TOCTOU**: For live `.nzbrush_unpack_*` / `.nzbrush_publish_*` directories, invokes
+///   `claim_trash_if_not_busy(raw_nzo_id, src_path, trash_path)` which atomically re-checks
+///   liveness under the engine's active-job locks and renames `src_path -> trash_path` before
+///   releasing the locks; recursive deletion runs strictly outside all locks.
+/// - Never follows symlinks and never deletes regular files or paths outside `allowed_root_dirs`.
+pub(crate) fn sweep_orphaned_target_fs_staging_dirs<F>(
     cfg: &Config,
-    busy_nzo_ids: &HashSet<String>,
-) -> usize {
-    let busy_sanitized: HashSet<String> = busy_nzo_ids
-        .iter()
-        .map(|id| nzbrush_core::nzb::sanitize_filename(id))
-        .collect();
+    known_job_ids: &HashMap<String, String>,
+    mut claim_trash_if_not_busy: F,
+) -> usize
+where
+    F: FnMut(&str, &Path, &Path) -> bool,
+{
+    use std::sync::atomic::AtomicU64;
+    static SWEEP_NONCE: AtomicU64 = AtomicU64::new(1);
+
+    if known_job_ids.is_empty() {
+        return 0;
+    }
+
     let mut removed = 0usize;
     for dir in collect_allowed_target_dirs(cfg) {
         let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -2742,16 +2759,45 @@ pub(crate) fn sweep_orphaned_target_fs_staging_dirs(
             }
             let os_name = entry.file_name();
             let name = os_name.to_string_lossy();
-            let Some(suffix) = name
+            let (is_trash, suffix) = if let Some(s) = name
                 .strip_prefix(".nzbrush_unpack_")
                 .or_else(|| name.strip_prefix(".nzbrush_publish_"))
-            else {
+            {
+                (false, s)
+            } else if let Some(s) = name
+                .strip_prefix(".nzbrush_trash_")
+                .and_then(|rest| rest.split_once(".__").map(|(id, _)| id))
+            {
+                (true, s)
+            } else {
                 continue;
             };
-            if suffix.is_empty() || busy_sanitized.contains(suffix) {
+            if suffix.is_empty() {
                 continue;
             }
-            if std::fs::remove_dir_all(entry.path()).is_ok() {
+            let Some(raw_nzo_id) = known_job_ids.get(suffix) else {
+                // Unknown job ID (e.g. owned by another NZBrush instance sharing this mount).
+                continue;
+            };
+            let entry_path = entry.path();
+            if is_trash {
+                // Already isolated under a unique trash name; verify still a real dir and delete.
+                if std::fs::symlink_metadata(&entry_path)
+                    .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+                    && std::fs::remove_dir_all(&entry_path).is_ok()
+                {
+                    removed += 1;
+                }
+                continue;
+            }
+            let nonce = SWEEP_NONCE.fetch_add(1, Ordering::Relaxed);
+            let trash_path = dir.join(format!(
+                ".nzbrush_trash_{suffix}.__{}_{nonce}",
+                std::process::id()
+            ));
+            if claim_trash_if_not_busy(raw_nzo_id, &entry_path, &trash_path)
+                && std::fs::remove_dir_all(&trash_path).is_ok()
+            {
                 removed += 1;
             }
         }
@@ -2759,21 +2805,23 @@ pub(crate) fn sweep_orphaned_target_fs_staging_dirs(
     removed
 }
 
-/// Remove any leftover `.nzbrush_unpack_<id>` / `.nzbrush_publish_<id>` staging directory for a
-/// specific job across allowed target directories (e.g., when a job is deleted after a crash).
+/// Remove any leftover `.nzbrush_unpack_<id>` / `.nzbrush_publish_<id>` staging directory (plus
+/// any `.nzbrush_trash_<id>.__*` leftovers) for a specific job across allowed target directories
+/// (e.g., when a job or history item is deleted after a crash).
 /// Never follows symlinks and never touches non-directory entries.
 pub(crate) fn cleanup_target_fs_staging_dirs_for_job(cfg: &Config, nzo_id: &str) -> usize {
     let safe_id = nzbrush_core::nzb::sanitize_filename(nzo_id);
     if safe_id.is_empty() {
         return 0;
     }
-    let names = [
+    let exact_names = [
         format!(".nzbrush_unpack_{safe_id}"),
         format!(".nzbrush_publish_{safe_id}"),
     ];
+    let trash_prefix = format!(".nzbrush_trash_{safe_id}.__");
     let mut removed = 0usize;
     for dir in collect_allowed_target_dirs(cfg) {
-        for name in &names {
+        for name in &exact_names {
             let candidate = dir.join(name);
             let Ok(meta) = std::fs::symlink_metadata(&candidate) else {
                 continue;
@@ -2783,6 +2831,24 @@ pub(crate) fn cleanup_target_fs_staging_dirs_for_job(cfg: &Config, nzo_id: &str)
             }
             if std::fs::remove_dir_all(&candidate).is_ok() {
                 removed += 1;
+            }
+        }
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() || !ft.is_dir() {
+                    continue;
+                }
+                if entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(&trash_prefix)
+                    && std::fs::remove_dir_all(entry.path()).is_ok()
+                {
+                    removed += 1;
+                }
             }
         }
     }

@@ -494,6 +494,11 @@ impl NzbEngine {
                     }
                 }
             }
+            let is_busy = self.active_download_ids.lock().contains(nzo_id)
+                || self.active_postproc_ids.lock().contains(nzo_id);
+            if !is_busy {
+                let _ = crate::postproc::cleanup_target_fs_staging_dirs_for_job(&cfg, nzo_id);
+            }
         }
 
         if let Some(ref err) = file_error {
@@ -1967,15 +1972,6 @@ impl NzbEngine {
         // Jobs a worker holds right now are not interrupted; leave them to it.
         let mut busy = self.active_download_ids.lock().clone();
         busy.extend(self.active_postproc_ids.lock().iter().cloned());
-        let swept_target_staging =
-            crate::postproc::sweep_orphaned_target_fs_staging_dirs(&cfg, &busy);
-        if swept_target_staging > 0 {
-            tracing::info!(
-                component = "admin",
-                swept_target_staging,
-                "Swept orphaned target-filesystem post-processing staging directories"
-            );
-        }
         let report = self
             .store
             .queue_repair_with(&dl_dir, &busy, script_can_fail)?;
@@ -1984,6 +1980,50 @@ impl NzbEngine {
             if let Ok(Some(job)) = self.store.get_job(nzo_id) {
                 let _ = self.record_history_entry(&job, 0, 0);
             }
+        }
+        // Only sweep orphaned target-FS staging dirs belonging to jobs known to THIS instance's
+        // StateStore (protecting other instances sharing the same NAS/target mount), and atomically
+        // re-check busy status + rename to a private trash path while holding the active-job locks
+        // so a concurrent worker claiming a job can never experience a TOCTOU deletion.
+        let mut known_job_ids: HashMap<String, String> = HashMap::new();
+        if let Ok(jobs) = self.store.list_work_dir_owner_jobs() {
+            for j in jobs {
+                known_job_ids.insert(nzbrush_core::nzb::sanitize_filename(&j.nzo_id), j.nzo_id);
+            }
+        }
+        for archived in [false, true] {
+            if let Ok(hist) = self.store.list_history(archived, false, None, None) {
+                for h in hist {
+                    known_job_ids
+                        .entry(nzbrush_core::nzb::sanitize_filename(&h.nzo_id))
+                        .or_insert(h.nzo_id);
+                }
+            }
+        }
+        let swept_target_staging = crate::postproc::sweep_orphaned_target_fs_staging_dirs(
+            &cfg,
+            &known_job_ids,
+            |raw_nzo_id, src_path, trash_path| {
+                let active_dl = self.active_download_ids.lock();
+                let active_pp = self.active_postproc_ids.lock();
+                if active_dl.contains(raw_nzo_id) || active_pp.contains(raw_nzo_id) {
+                    return false;
+                }
+                let Ok(meta) = std::fs::symlink_metadata(src_path) else {
+                    return false;
+                };
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return false;
+                }
+                std::fs::rename(src_path, trash_path).is_ok()
+            },
+        );
+        if swept_target_staging > 0 {
+            tracing::info!(
+                component = "admin",
+                swept_target_staging,
+                "Swept orphaned target-filesystem post-processing staging directories"
+            );
         }
         let repaired_anything = report.reset_jobs > 0
             || report.finalized_published_jobs > 0

@@ -11341,7 +11341,7 @@ async fn opt4_cross_fs_direct_unpack_and_publish_negative_e2e() {
 }
 
 #[test]
-fn sweep_orphaned_target_fs_staging_dirs_protects_busy_symlinks_and_files() {
+fn sweep_orphaned_target_fs_staging_dirs_protects_busy_unknown_instances_symlinks_and_files() {
     use nzbrush_core::config::CategoryConfig;
 
     let tmp = tempfile::tempdir().unwrap();
@@ -11364,31 +11364,48 @@ fn sweep_orphaned_target_fs_staging_dirs_protects_busy_symlinks_and_files() {
         ..Default::default()
     });
 
-    // Orphaned directories in complete_dir and tv_dir (must be swept).
+    // Orphaned directories owned by THIS instance (must be swept via atomic trash rename).
     let orphan_unpack = cfg.complete_dir.join(".nzbrush_unpack_NZBrush_nzo_old1");
     let orphan_publish = tv_dir.join(".nzbrush_publish_NZBrush_nzo_old2");
+    let orphan_trash = tv_dir.join(".nzbrush_trash_NZBrush_nzo_old1.__999_1");
     std::fs::create_dir_all(&orphan_unpack).unwrap();
     std::fs::write(orphan_unpack.join("partial.mkv"), b"junk").unwrap();
     std::fs::create_dir_all(&orphan_publish).unwrap();
     std::fs::write(orphan_publish.join("partial.mkv"), b"junk").unwrap();
+    std::fs::create_dir_all(&orphan_trash).unwrap();
+    std::fs::write(orphan_trash.join("partial.mkv"), b"junk").unwrap();
 
-    // Busy job staging directories (must be preserved).
+    // Unknown job IDs owned by ANOTHER NZBrush instance sharing the NAS mount (must NEVER be touched).
+    let foreign_unpack = tv_dir.join(".nzbrush_unpack_NZBrush_nzo_foreign_instance");
+    let foreign_publish = cfg
+        .complete_dir
+        .join(".nzbrush_publish_NZBrush_nzo_foreign_instance");
+    let foreign_trash = tv_dir.join(".nzbrush_trash_NZBrush_nzo_foreign_instance.__777_1");
+    std::fs::create_dir_all(&foreign_unpack).unwrap();
+    std::fs::write(foreign_unpack.join("active.mkv"), b"live-data").unwrap();
+    std::fs::create_dir_all(&foreign_publish).unwrap();
+    std::fs::write(foreign_publish.join("active.mkv"), b"live-data").unwrap();
+    std::fs::create_dir_all(&foreign_trash).unwrap();
+
+    // Busy job staging directories owned by this instance (claim closure rejects -> preserved).
     let busy_unpack = cfg.complete_dir.join(".nzbrush_unpack_NZBrush_nzo_busy");
     let busy_publish = tv_dir.join(".nzbrush_publish_NZBrush_nzo_busy");
     std::fs::create_dir_all(&busy_unpack).unwrap();
     std::fs::create_dir_all(&busy_publish).unwrap();
 
     // Regular file and unrelated hidden dir (must be preserved).
-    let reg_file = cfg.complete_dir.join(".nzbrush_unpack_regular_file");
+    let reg_file = cfg
+        .complete_dir
+        .join(".nzbrush_unpack_NZBrush_nzo_old1_file");
     std::fs::write(&reg_file, b"keep-user-file").unwrap();
     let other_hidden = cfg.complete_dir.join(".other_hidden");
     std::fs::create_dir_all(&other_hidden).unwrap();
 
-    // Outside allowed_root_dirs (must never be touched).
-    let outside_orphan = outside_dir.join(".nzbrush_unpack_NZBrush_nzo_outside");
+    // Outside allowed_root_dirs (must never be touched even if ID is known).
+    let outside_orphan = outside_dir.join(".nzbrush_unpack_NZBrush_nzo_old1");
     std::fs::create_dir_all(&outside_orphan).unwrap();
 
-    // Symlink named like an orphan staging dir pointing to external dir (must never be followed/removed).
+    // Symlink named like a known orphan staging dir pointing to external dir (must never be followed/removed).
     #[cfg(unix)]
     let ext_target = {
         let ext = tmp.path().join("external_user_data");
@@ -11398,13 +11415,48 @@ fn sweep_orphaned_target_fs_staging_dirs_protects_busy_symlinks_and_files() {
         ext
     };
 
+    let mut known: HashMap<String, String> = HashMap::new();
+    for id in [
+        "NZBrush_nzo_old1",
+        "NZBrush_nzo_old2",
+        "NZBrush_nzo_busy",
+        "NZBrush_nzo_sym",
+    ] {
+        known.insert(nzbrush_core::nzb::sanitize_filename(id), id.to_string());
+    }
     let mut busy = HashSet::new();
     busy.insert("NZBrush_nzo_busy".to_string());
 
-    let swept = sweep_orphaned_target_fs_staging_dirs(&cfg, &busy);
-    assert_eq!(swept, 2);
+    let mut claimed_ids: Vec<String> = Vec::new();
+    let swept = sweep_orphaned_target_fs_staging_dirs(&cfg, &known, |raw_id, src, trash| {
+        if busy.contains(raw_id) {
+            return false;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(src) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return false;
+        }
+        claimed_ids.push(raw_id.to_string());
+        std::fs::rename(src, trash).is_ok()
+    });
+    assert_eq!(swept, 3);
+    assert_eq!(claimed_ids.len(), 2);
     assert!(!orphan_unpack.exists());
     assert!(!orphan_publish.exists());
+    assert!(!orphan_trash.exists());
+    // Foreign instance directories must stay 100% untouched.
+    assert_eq!(
+        std::fs::read(foreign_unpack.join("active.mkv")).unwrap(),
+        b"live-data"
+    );
+    assert_eq!(
+        std::fs::read(foreign_publish.join("active.mkv")).unwrap(),
+        b"live-data"
+    );
+    assert!(foreign_trash.is_dir());
+    // Busy directories, regular files, unrelated hidden dirs, outside dirs, symlinks preserved.
     assert!(busy_unpack.is_dir());
     assert!(busy_publish.is_dir());
     assert_eq!(std::fs::read(&reg_file).unwrap(), b"keep-user-file");
@@ -11419,12 +11471,19 @@ fn sweep_orphaned_target_fs_staging_dirs_protects_busy_symlinks_and_files() {
         );
     }
 
-    // Per-job cleanup removes ONLY the specified job's directories (and skips symlinks/files).
+    // Per-job cleanup removes ONLY the specified job's directories (including trash leftovers)
+    // and skips symlinks/files.
+    let busy_trash = tv_dir.join(".nzbrush_trash_NZBrush_nzo_busy.__123_1");
+    std::fs::create_dir_all(&busy_trash).unwrap();
     let cleaned = cleanup_target_fs_staging_dirs_for_job(&cfg, "NZBrush_nzo_busy");
-    assert_eq!(cleaned, 2);
+    assert_eq!(cleaned, 3);
     assert!(!busy_unpack.exists());
     assert!(!busy_publish.exists());
-    assert_eq!(std::fs::read(&reg_file).unwrap(), b"keep-user-file");
+    assert!(!busy_trash.exists());
+    assert_eq!(
+        std::fs::read(foreign_unpack.join("active.mkv")).unwrap(),
+        b"live-data"
+    );
     #[cfg(unix)]
     {
         assert_eq!(
@@ -11435,5 +11494,226 @@ fn sweep_orphaned_target_fs_staging_dirs_protects_busy_symlinks_and_files() {
             std::fs::read(ext_target.join("precious.txt")).unwrap(),
             b"do-not-delete"
         );
+    }
+}
+
+#[tokio::test]
+async fn vanished_extracted_or_staging_dir_aborts_instead_of_silent_data_loss() {
+    use nzbrush_core::archive::create_rar5_volumes;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let payload_a: Vec<u8> = (0..(64 * 1024))
+        .map(|i| ((i * 37 + 11) & 0xff) as u8)
+        .collect();
+    let payload_b: Vec<u8> = (0..(64 * 1024))
+        .map(|i| ((i * 59 + 23) & 0xff) as u8)
+        .collect();
+
+    // Case 1: Deleting an extracted file while unpack is still running MUST abort with
+    // `Err(NzbError::Storage(_))` (NEVER silently `Completed`) and keep RAR sources intact.
+    {
+        let tag = "vanished_mid_unpack_no_silent_loss";
+        let nzb_files = ["rel.part1.rar", "rel.part2.rar"];
+        let (mut cfg, store, mut job) =
+            make_postproc_test_env(&tmp.path().join(tag), tag, &nzb_files);
+        cfg.deobfuscate_final_filenames = false;
+        job.pp_level = PostProcessLevel::Delete;
+        store.update_job(&job).unwrap();
+
+        let entries_data: Vec<(String, Vec<u8>)> = (0..160)
+            .map(|idx| {
+                let data = if idx % 2 == 0 {
+                    payload_a.clone()
+                } else {
+                    payload_b.clone()
+                };
+                (format!("ep_{idx:03}.bin"), data)
+            })
+            .collect();
+        let entry_refs: Vec<(&str, &[u8])> = entries_data
+            .iter()
+            .map(|(n, d)| (n.as_str(), d.as_slice()))
+            .collect();
+        create_rar5_volumes(
+            &entry_refs,
+            &job.work_dir,
+            &["rel.part1.rar".to_string(), "rel.part2.rar".to_string()],
+            false,
+            None,
+        )
+        .unwrap();
+        mark_all_nzb_files_completed(&store, &job.nzo_id, &job.work_dir, &nzb_files);
+
+        let safe_id = nzbrush_core::nzb::sanitize_filename(&job.nzo_id);
+        let target_unpack = cfg.complete_dir.join(format!(".nzbrush_unpack_{safe_id}"));
+        let target_publish = cfg.complete_dir.join(format!(".nzbrush_publish_{safe_id}"));
+        let final_dest = cfg.complete_dir.join(tag);
+        let stop_watcher = Arc::new(AtomicBool::new(false));
+        let deleted_mid_unpack = Arc::new(AtomicBool::new(false));
+        let stop_c = Arc::clone(&stop_watcher);
+        let deleted_c = Arc::clone(&deleted_mid_unpack);
+        let watch_target = target_unpack.clone();
+
+        let watcher = std::thread::spawn(move || {
+            let ep0 = watch_target.join("ep_000.bin");
+            let ep10 = watch_target.join("ep_010.bin");
+            let ep_last = watch_target.join("ep_159.bin");
+            while !stop_c.load(Ordering::Relaxed) {
+                if ep0.is_file()
+                    && ep10.is_file()
+                    && !ep_last.exists()
+                    && !target_publish.exists()
+                    && !final_dest.exists()
+                    && std::fs::remove_file(&ep0).is_ok()
+                {
+                    // Confirm removal actually occurred BEFORE extraction reached the last entry.
+                    if !ep_last.exists() && !target_publish.exists() && !final_dest.exists() {
+                        deleted_c.store(true, Ordering::SeqCst);
+                    }
+                    break;
+                }
+                std::thread::yield_now();
+            }
+        });
+
+        let faults = FaultInjector::new();
+        faults
+            .simulate_different_target_fs
+            .store(true, Ordering::SeqCst);
+
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            10,
+            (payload_a.len() * 160) as u64,
+            None,
+            None,
+            None,
+            &NoopPar2Fetcher,
+            &faults,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await;
+
+        stop_watcher.store(true, Ordering::Relaxed);
+        let _ = watcher.join();
+
+        assert!(
+            deleted_mid_unpack.load(Ordering::SeqCst),
+            "watcher must observe and delete ep_000.bin strictly mid-unpack"
+        );
+        assert!(
+            matches!(res, Err(NzbError::Storage(_))),
+            "deleting an extracted file mid-unpack must abort with Storage error, got {res:?}"
+        );
+        assert!(
+            job.work_dir.join("rel.part1.rar").is_file()
+                && job.work_dir.join("rel.part2.rar").is_file(),
+            "RAR sources must remain intact in work_dir when extracted file vanishes"
+        );
+        assert_no_hidden_nzbrush_staging_dirs(&cfg.complete_dir);
+    }
+
+    // Case 2: Deleting a staged file inside `.nzbrush_publish_*` before Step 5 publish finishes
+    // MUST abort (NEVER silently return Completed with missing output) and keep RAR sources intact.
+    {
+        let tag = "vanished_mid_publish_no_silent_loss";
+        let nzb_files = ["rel.part1.rar", "rel.part2.rar"];
+        let (mut cfg, store, mut job) =
+            make_postproc_test_env(&tmp.path().join(tag), tag, &nzb_files);
+        cfg.deobfuscate_final_filenames = false;
+        job.pp_level = PostProcessLevel::Delete;
+        store.update_job(&job).unwrap();
+
+        let entries_data: Vec<(String, Vec<u8>)> = (0..160)
+            .map(|idx| {
+                let data = if idx % 2 == 0 {
+                    payload_a.clone()
+                } else {
+                    payload_b.clone()
+                };
+                (format!("pub_{idx:03}.bin"), data)
+            })
+            .collect();
+        let entry_refs: Vec<(&str, &[u8])> = entries_data
+            .iter()
+            .map(|(n, d)| (n.as_str(), d.as_slice()))
+            .collect();
+        create_rar5_volumes(
+            &entry_refs,
+            &job.work_dir,
+            &["rel.part1.rar".to_string(), "rel.part2.rar".to_string()],
+            false,
+            None,
+        )
+        .unwrap();
+        mark_all_nzb_files_completed(&store, &job.nzo_id, &job.work_dir, &nzb_files);
+
+        let safe_id = nzbrush_core::nzb::sanitize_filename(&job.nzo_id);
+        let target_publish = cfg.complete_dir.join(format!(".nzbrush_publish_{safe_id}"));
+        let stop_watcher = Arc::new(AtomicBool::new(false));
+        let deleted_in_publish = Arc::new(AtomicBool::new(false));
+        let stop_c = Arc::clone(&stop_watcher);
+        let deleted_c = Arc::clone(&deleted_in_publish);
+        let watch_pub = target_publish.clone();
+
+        let watcher = std::thread::spawn(move || {
+            let p0 = watch_pub.join("pub_000.bin");
+            while !stop_c.load(Ordering::Relaxed) {
+                if p0.is_file() && std::fs::remove_file(&p0).is_ok() {
+                    deleted_c.store(true, Ordering::SeqCst);
+                    break;
+                }
+                std::thread::yield_now();
+            }
+        });
+
+        let faults = FaultInjector::new();
+        faults
+            .simulate_different_target_fs
+            .store(true, Ordering::SeqCst);
+
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            10,
+            (payload_a.len() * 160) as u64,
+            None,
+            None,
+            None,
+            &NoopPar2Fetcher,
+            &faults,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await;
+
+        stop_watcher.store(true, Ordering::Relaxed);
+        let _ = watcher.join();
+
+        if deleted_in_publish.load(Ordering::SeqCst) {
+            assert!(
+                matches!(res, Err(NzbError::Storage(_))),
+                "deleting a file inside publish staging must abort with Storage error, got {res:?}"
+            );
+            assert!(
+                job.work_dir.join("rel.part1.rar").is_file()
+                    && job.work_dir.join("rel.part2.rar").is_file(),
+                "RAR sources must stay intact when publish staging loses a file"
+            );
+            assert_no_hidden_nzbrush_staging_dirs(&cfg.complete_dir);
+        } else {
+            match res.unwrap() {
+                PostProcResult::Completed { final_files, .. } => {
+                    assert_eq!(final_files.len(), 160);
+                }
+                other => panic!("unexpected result: {other:?}"),
+            }
+        }
     }
 }

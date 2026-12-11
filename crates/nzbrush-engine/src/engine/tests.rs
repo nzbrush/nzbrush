@@ -2934,3 +2934,70 @@ async fn high_concurrency_download_and_single_inflight_complete_with_telemetry()
     );
     srv_one.abort();
 }
+
+#[tokio::test]
+async fn queue_repair_target_fs_sweep_isolates_foreign_instances_and_busy_jobs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let shared_complete = tmp.path().join("shared_nas_complete");
+    std::fs::create_dir_all(&shared_complete).unwrap();
+
+    let mut cfg_a = Config::with_base_dir(tmp.path().join("instance_a"));
+    cfg_a.complete_dir = shared_complete.clone();
+    cfg_a.allowed_root_dirs.push(shared_complete.clone());
+    let eng_a = NzbEngine::new(cfg_a).unwrap();
+
+    let mut cfg_b = Config::with_base_dir(tmp.path().join("instance_b"));
+    cfg_b.complete_dir = shared_complete.clone();
+    cfg_b.allowed_root_dirs.push(shared_complete.clone());
+    let eng_b = NzbEngine::new(cfg_b).unwrap();
+
+    // Create a job in Instance A's StateStore and a staging dir on the shared NAS mount.
+    let nzb = br#"<?xml version="1.0" encoding="UTF-8"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+  <file poster="p" date="1700000000" subject="sample.bin (1/1)">
+    <groups><group>alt.binaries.test</group></groups>
+    <segments><segment bytes="100" number="1">seg1@test</segment></segments>
+  </file>
+</nzb>"#;
+    let nzo_a = eng_a
+        .add_nzb_bytes("shared_job_a.nzb", nzb, AddJobOptions::default())
+        .await
+        .unwrap()
+        .nzo_ids[0]
+        .clone();
+    let safe_a = nzbrush_core::nzb::sanitize_filename(&nzo_a);
+    let unpack_a = shared_complete.join(format!(".nzbrush_unpack_{safe_a}"));
+    let publish_a = shared_complete.join(format!(".nzbrush_publish_{safe_a}"));
+    std::fs::create_dir_all(&unpack_a).unwrap();
+    std::fs::write(unpack_a.join("movie.mkv"), b"instance-a-live").unwrap();
+    std::fs::create_dir_all(&publish_a).unwrap();
+    std::fs::write(publish_a.join("movie.mkv"), b"instance-a-live").unwrap();
+
+    // 1. Instance B sharing the same complete_dir runs queue_repair() -> MUST NOT touch Instance A's dirs!
+    eng_b.queue_repair().unwrap();
+    assert_eq!(
+        std::fs::read(unpack_a.join("movie.mkv")).unwrap(),
+        b"instance-a-live",
+        "foreign instance B must never sweep instance A's unpack staging dir"
+    );
+    assert_eq!(
+        std::fs::read(publish_a.join("movie.mkv")).unwrap(),
+        b"instance-a-live",
+        "foreign instance B must never sweep instance A's publish staging dir"
+    );
+
+    // 2. While Instance A's job is actively in PostProc, Instance A's queue_repair() MUST NOT touch it!
+    eng_a.active_postproc_ids.lock().insert(nzo_a.clone());
+    eng_a.queue_repair().unwrap();
+    assert!(
+        unpack_a.is_dir() && publish_a.is_dir(),
+        "queue_repair must protect jobs in active_postproc_ids"
+    );
+    eng_a.active_postproc_ids.lock().remove(&nzo_a);
+
+    // 3. Once Instance A's job is NOT busy (simulating restart after hard crash), Instance A's
+    //    queue_repair() sweeps both orphaned staging dirs cleanly!
+    eng_a.queue_repair().unwrap();
+    assert!(!unpack_a.exists());
+    assert!(!publish_a.exists());
+}

@@ -3724,6 +3724,7 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
     let mut remote_staging_guard = StagingDirGuard::new();
     let mut used_direct_unpack = false;
     let mut archive_source_files: HashSet<PathBuf> = HashSet::new();
+    let mut expected_extracted_files: Vec<PathBuf> = Vec::new();
     let mut extracted_any = false;
 
     if !skip_unpack && job.pp_level.as_i32() >= PostProcessLevel::Unpack.as_i32() {
@@ -3766,6 +3767,7 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                 } => {
                     used_direct_unpack = true;
                     extracted_any = true;
+                    expected_extracted_files.extend(du_rep.extracted_files.iter().cloned());
                     record_extract_password_meta(
                         &du_rep,
                         &passwords,
@@ -4062,7 +4064,18 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                     let extract_elapsed_ms = extract_start.elapsed().as_millis() as u64;
                     match outcome {
                         ExtractOutcome::Success(rep) => {
+                            for ef in &rep.extracted_files {
+                                if !ef.is_file() {
+                                    return Err(NzbError::Storage(format!(
+                                        "Extracted file disappeared during unpack: {}",
+                                        ef.file_name()
+                                            .map(|s| s.to_string_lossy().into_owned())
+                                            .unwrap_or_else(|| "unknown".into())
+                                    )));
+                                }
+                            }
                             extracted_any = true;
+                            expected_extracted_files.extend(rep.extracted_files.iter().cloned());
                             record_extract_password_meta(
                                 &rep,
                                 &passwords,
@@ -4111,7 +4124,18 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                             }
                         }
                         ExtractOutcome::PartialCorrupt { report, reason } => {
+                            for ef in &report.extracted_files {
+                                if !ef.is_file() {
+                                    return Err(NzbError::Storage(format!(
+                                        "Extracted file disappeared during partial unpack: {}",
+                                        ef.file_name()
+                                            .map(|s| s.to_string_lossy().into_owned())
+                                            .unwrap_or_else(|| "unknown".into())
+                                    )));
+                                }
+                            }
                             extracted_any = true;
+                            expected_extracted_files.extend(report.extracted_files.iter().cloned());
                             record_extract_password_meta(
                                 &report,
                                 &passwords,
@@ -4265,6 +4289,7 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
         // Nested PAR2 verification & repair inside `_UNPACK_` (before recursive unpack or publish).
         let mut processed_inner_par2_sets: HashSet<(PathBuf, [u8; 16])> = HashSet::new();
         if extracted_any && unpack_staging.exists() {
+            let repairs_before_nested = par2_repair_reports.len();
             match run_nested_par2_verify_and_repair(
                 cfg,
                 store,
@@ -4281,7 +4306,12 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
             )
             .await
             {
-                Ok(NestedPar2Outcome::Ok) => {}
+                Ok(NestedPar2Outcome::Ok) => {
+                    if par2_repair_reports.len() > repairs_before_nested && unpack_staging.is_dir()
+                    {
+                        expected_extracted_files = collect_files_recursive(&unpack_staging)?;
+                    }
+                }
                 Ok(NestedPar2Outcome::Failed(msg)) => {
                     let _ = std::fs::remove_dir_all(&unpack_staging);
                     if !unpack_actions.is_empty() {
@@ -4502,10 +4532,27 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                     let extract_elapsed_ms = extract_start.elapsed().as_millis() as u64;
                     match outcome {
                         ExtractOutcome::Success(rep) => {
+                            for ef in &rep.extracted_files {
+                                if !ef.is_file() {
+                                    return Err(NzbError::Storage(format!(
+                                        "Nested extracted file disappeared during unpack: {}",
+                                        ef.file_name()
+                                            .map(|s| s.to_string_lossy().into_owned())
+                                            .unwrap_or_else(|| "unknown".into())
+                                    )));
+                                }
+                            }
                             unpacked_round = true;
+                            let mut removed_inner_sources: HashSet<PathBuf> = HashSet::new();
+                            for src in &rep.source_volumes {
+                                insert_normalized_path(&mut removed_inner_sources, src.clone());
+                            }
+                            expected_extracted_files
+                                .retain(|p| !path_matches_path_set(&removed_inner_sources, p));
                             for src in &rep.source_volumes {
                                 let _ = std::fs::remove_file(src);
                             }
+                            expected_extracted_files.extend(rep.extracted_files.iter().cloned());
                             let extracted_bytes: u64 = rep
                                 .extracted_files
                                 .iter()
@@ -4545,10 +4592,27 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                             }
                         }
                         ExtractOutcome::PartialCorrupt { report, reason } => {
+                            for ef in &report.extracted_files {
+                                if !ef.is_file() {
+                                    return Err(NzbError::Storage(format!(
+                                        "Nested extracted file disappeared during partial unpack: {}",
+                                        ef.file_name()
+                                            .map(|s| s.to_string_lossy().into_owned())
+                                            .unwrap_or_else(|| "unknown".into())
+                                    )));
+                                }
+                            }
                             unpacked_round = true;
+                            let mut removed_inner_sources: HashSet<PathBuf> = HashSet::new();
+                            for src in &report.source_volumes {
+                                insert_normalized_path(&mut removed_inner_sources, src.clone());
+                            }
+                            expected_extracted_files
+                                .retain(|p| !path_matches_path_set(&removed_inner_sources, p));
                             for src in &report.source_volumes {
                                 let _ = std::fs::remove_file(src);
                             }
+                            expected_extracted_files.extend(report.extracted_files.iter().cloned());
                             for cf in &report.corrupt_files {
                                 broken_output_files.insert(cf.clone());
                             }
@@ -4742,6 +4806,7 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                 }
 
                 // Verify and repair any newly extracted inner PAR2 sets before the next unpack depth.
+                let repairs_before_round = par2_repair_reports.len();
                 match run_nested_par2_verify_and_repair(
                     cfg,
                     store,
@@ -4758,7 +4823,13 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                 )
                 .await
                 {
-                    Ok(NestedPar2Outcome::Ok) => {}
+                    Ok(NestedPar2Outcome::Ok) => {
+                        if par2_repair_reports.len() > repairs_before_round
+                            && unpack_staging.is_dir()
+                        {
+                            expected_extracted_files = collect_files_recursive(&unpack_staging)?;
+                        }
+                    }
                     Ok(NestedPar2Outcome::Failed(msg)) => {
                         let _ = std::fs::remove_dir_all(&unpack_staging);
                         if !unpack_actions.is_empty() {
@@ -5430,7 +5501,25 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
     // Gather files to publish alongside their source root so relative subdirectory structure
     // is preserved whenever `flat_unpack == false`.
     let mut candidate_files: Vec<(PathBuf, PathBuf)> = Vec::new();
-    if extracted_any && unpack_staging.exists() {
+    if extracted_any {
+        if !unpack_staging.is_dir() {
+            return Err(NzbError::Storage(
+                "Unpack staging directory disappeared before publish".into(),
+            ));
+        }
+        for ef in &expected_extracted_files {
+            if job.pp_level.as_i32() >= PostProcessLevel::Unpack.as_i32() && is_rar_rev_file(ef) {
+                continue;
+            }
+            if !ef.is_file() {
+                return Err(NzbError::Storage(format!(
+                    "Extracted file disappeared from unpack staging before publish: {}",
+                    ef.file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "unknown".into())
+                )));
+            }
+        }
         for f in collect_files_recursive(&unpack_staging)? {
             if job.pp_level.as_i32() >= PostProcessLevel::Unpack.as_i32() && is_rar_rev_file(&f) {
                 continue;
@@ -5486,7 +5575,12 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
     let mut deobf_renames: Vec<String> = Vec::new();
     for (root_dir, src) in candidate_files {
         if !src.is_file() {
-            continue;
+            return Err(NzbError::Storage(format!(
+                "Staged candidate file disappeared before publish: {}",
+                src.file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "unknown".into())
+            )));
         }
         let fsize = std::fs::metadata(&src).map(|m| m.len()).unwrap_or(0);
         let allow_deobf = deobf_target.as_deref() == Some(src.as_path());
@@ -5541,6 +5635,17 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
 
     // Step 4: Cleanup & Unwanted Extensions Check on Final Files
     let cleanup = run_cleanup_and_checks(&publish_staging, cfg)?;
+    let expected_after_cleanup = staged_files
+        .len()
+        .saturating_sub(cleanup.removed_files.len());
+    if cleanup.retained_files.len() + cleanup.errors.len() < expected_after_cleanup {
+        let _ = std::fs::remove_dir_all(&publish_staging);
+        return Err(NzbError::Storage(format!(
+            "Publish staging lost file(s) before cleanup ({} retained vs {} expected)",
+            cleanup.retained_files.len(),
+            expected_after_cleanup
+        )));
+    }
     let samples_removed = cleanup
         .removed_files
         .iter()
@@ -5725,6 +5830,7 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
         job_snap.warnings.push(reason.clone());
     }
     let pre_publish_stages = std::mem::take(&mut stages);
+    let expected_publish_count = cleanup.retained_files.len();
     let publish_start = Instant::now();
     let span = tracing::Span::current();
 
@@ -5771,6 +5877,16 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
             Some(files) => files,
             None => collect_files_recursive(&dest_c)?,
         };
+        if final_files.len() < expected_publish_count {
+            if !omit_subdir {
+                let _ = std::fs::remove_dir_all(&dest_c);
+            }
+            return Err(NzbError::Storage(format!(
+                "Published file count ({}) fell short of staged files ({}); aborting before source cleanup",
+                final_files.len(),
+                expected_publish_count
+            )));
+        }
         let mut all_stages = pre_publish_stages;
         all_stages.push(StageLogEntry {
             name: "Move".into(),
