@@ -984,3 +984,52 @@ async fn exhausted_proxy_setup_reports_transport_instead_of_missing_articles() {
         job.fail_message
     );
 }
+
+#[tokio::test]
+async fn proxy_auth_challenge_keeps_articles_retryable_until_settings_change() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let dir = tempdir().unwrap();
+    let fixture = build_three_part_fixture();
+    let state = Arc::new(MockNntpState::default());
+    state.insert_articles(fixture.articles.clone());
+    let srv = MockNntpServer::start_plain(state).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut cfg = Config::with_base_dir(dir.path());
+    cfg.proxy.nntp_over_http_connect = true;
+    cfg.proxy.http_proxy = Some(format!("http://{}", listener.local_addr().unwrap()));
+    cfg.proxy.no_proxy.clear();
+    cfg.servers.push(make_server_cfg("local", srv.addr, 0, 1));
+    let proxy = tokio::spawn(async move {
+        let (sock, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(sock);
+        let mut line = String::new();
+        while reader.read_line(&mut line).await.unwrap() != 0 && line != "\r\n" {
+            line.clear();
+        }
+        reader
+            .get_mut()
+            .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
+            .await
+            .unwrap();
+    });
+    let engine = NzbEngine::new(cfg).unwrap();
+    let add = engine
+        .add_nzb_bytes("auth.nzb", fixture.nzb_xml.as_bytes(), Default::default())
+        .await
+        .unwrap();
+    let id = &add.nzo_ids[0];
+    engine.download_next_job().await.unwrap();
+    proxy.await.unwrap();
+    let job = engine.get_job(id).unwrap().unwrap();
+    assert!(engine.is_global_paused());
+    assert_eq!(job.status, JobStatus::Queued);
+    assert!(job.fail_message.contains("407"), "{}", job.fail_message);
+    engine.update_config(|cfg| cfg.proxy.nntp_over_http_connect = false);
+    engine.resume_global().await;
+    engine.run_until_idle().await.unwrap();
+    assert_eq!(
+        engine.get_job(id).unwrap().unwrap().status,
+        JobStatus::Completed
+    );
+    srv.shutdown();
+}

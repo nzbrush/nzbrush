@@ -159,6 +159,8 @@ async fn outbound_socks5_http_connect_tls_and_inbound_reverse_proxy() {
         );
         let h = engine.get_history_item(&add.nzo_ids[0]).unwrap().unwrap();
         assert_eq!(h.status, "Failed");
+        assert!(h.fail_message.contains("SOCKS5"), "{}", h.fail_message);
+        assert!(!h.fail_message.contains("WRONG"));
         direct_srv.shutdown();
     }
 

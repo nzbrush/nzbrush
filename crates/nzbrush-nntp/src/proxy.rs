@@ -402,6 +402,11 @@ async fn connect_via_http_connect(
         .nth(1)
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
+    if code == 407 {
+        return Err(NntpError::AuthFailed(
+            "HTTP CONNECT proxy authentication required (407)".into(),
+        ));
+    }
     if matches!(code, 408 | 502 | 503 | 504) {
         return Err(NntpError::ConnectFailed(format!(
             "HTTP CONNECT temporarily unavailable: {status_line}"
