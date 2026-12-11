@@ -100,7 +100,7 @@ pub(super) fn looks_like_plain_nzb_xml(data: &[u8]) -> bool {
         match reader.read_event() {
             Ok(Event::Decl(_) | Event::Comment(_) | Event::PI(_) | Event::DocType(_)) => continue,
             Ok(Event::Start(root) | Event::Empty(root)) => {
-                return root.name().as_ref().eq_ignore_ascii_case(b"nzb");
+                return root.local_name().as_ref().eq_ignore_ascii_case(b"nzb");
             }
             _ => return false,
         }

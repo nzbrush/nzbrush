@@ -665,6 +665,13 @@ fn test_plain_nzb_xml_with_compressed_extension_not_double_decompressed() {
   </file>
 </nzb>"#;
 
+    let prefixed = br#"<?xml version="1.0"?>
+<x:nzb xmlns:x="http://www.newzbin.com/DTD/2003/nzb">
+  <x:file poster="p" date="1700000000" subject="test.bin">
+    <x:groups><x:group>alt.test</x:group></x:groups>
+    <x:segments><x:segment bytes="100" number="1">p@test</x:segment></x:segments>
+  </x:file>
+</x:nzb>"#;
     let cases: &[(&str, &[u8], &str)] = &[
         ("release.nzb.gz", base_xml, "release.nzb"),
         ("release.nzb.gzip", base_xml, "release.nzb"),
@@ -672,6 +679,8 @@ fn test_plain_nzb_xml_with_compressed_extension_not_double_decompressed() {
         ("测试.gz", root_only_xml, "测试"),
         (".gz", doctype_xml, "archive.nzb"),
         ("release.nzb.bz2", base_xml, "release.nzb"),
+        ("prefixed.nzb.gz", prefixed, "prefixed.nzb"),
+        ("prefixed.nzb.bz2", prefixed, "prefixed.nzb"),
         ("comment.nzb.gz", &commented, "comment.nzb"),
         ("comment.nzb.bz2", &commented, "comment.nzb"),
     ];
