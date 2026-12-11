@@ -1380,7 +1380,13 @@ pub fn select_rar_entrypoints_with_passwords(
 
     let mut selected: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
 
+    // Keep a representative even if an NZB omits the first volume entirely.
+    // The extractor must inspect the first available header rather than silently
+    // publishing continuation volumes as ordinary files.
+    let mut named_first = std::collections::HashSet::new();
+    let mut lowest = std::collections::HashMap::new();
     for (p, parent, is_rar5, scheme, stem_lower, order) in named_entries {
+        let key = (parent.clone(), scheme, stem_lower.clone());
         check_cancelled(cancel)?;
         let is_first = match scheme {
             RarVolumeScheme::NewPart => order == 1,
@@ -1441,7 +1447,16 @@ pub fn select_rar_entrypoints_with_passwords(
             RarVolumeScheme::Legacy => false,
         };
         if is_first {
+            named_first.insert(key);
             selected.insert(p.clone());
+        } else if order > 0 {
+            let candidate = lowest.entry(key).or_insert((order, p));
+            *candidate = (*candidate).min((order, p));
+        }
+    }
+    for (key, (_, path)) in lowest {
+        if !named_first.contains(&key) {
+            selected.insert(path.clone());
         }
     }
 

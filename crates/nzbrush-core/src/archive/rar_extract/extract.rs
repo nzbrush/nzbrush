@@ -601,6 +601,22 @@ fn extract_rar_volumes(
         }
     }
 
+    // A missing leading volume may end on a file boundary. In that case
+    // the split-before check below has no continuation member to flag.
+    if parsed_vols.first().is_some_and(|v| {
+        !v.is_first_volume
+            && v.is_multivolume
+            && v.volume_number.is_some_and(|n| n > 0)
+            && !v.chunks.first().is_some_and(|c| c.split_before)
+    }) {
+        let msg = "Missing first volume of multi-volume RAR set".to_string();
+        if options.keep_broken {
+            initial_error.get_or_insert(msg);
+        } else {
+            return Ok(ExtractOutcome::Corrupt(msg));
+        }
+    }
+
     let mut file_order: Vec<String> = Vec::new();
     let mut file_entries: std::collections::HashMap<String, StreamableRarFile> =
         std::collections::HashMap::new();

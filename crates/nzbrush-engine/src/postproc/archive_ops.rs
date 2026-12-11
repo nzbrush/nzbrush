@@ -889,6 +889,9 @@ pub(super) fn needs_pre_unpack_rar_recovery(files: &[PathBuf], entrypoints: &[Pa
     // 2. Any `.rev` volume whose archive set is missing its first `.rar` entrypoint.
     let ep_stems: HashSet<String> = entrypoints
         .iter()
+        // An orphan continuation selected to report a missing first volume
+        // must not block recovery from a sibling .rev set.
+        .filter(|p| nzbrush_core::archive::is_first_rar_volume(p))
         .filter(|p| {
             matches!(
                 detect_archive_format(p),

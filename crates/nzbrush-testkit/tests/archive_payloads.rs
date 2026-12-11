@@ -61,3 +61,44 @@ async fn recursive_unpack_ignores_appledouble_zip_sidecar() {
         b"contents"
     );
 }
+
+#[tokio::test]
+async fn rar_without_first_volume_does_not_publish_continuations() {
+    use nzbrush_core::archive::{create_rar4_volumes, create_rar5_volumes};
+    use nzbrush_core::state::JobStatus;
+    let src = tempdir().unwrap();
+    let payload = vec![42; 16384];
+    let files = [("movie.mkv", payload.as_slice())];
+    let modern = create_rar5_volumes(
+        &files,
+        src.path(),
+        &["movie.part1.rar".into(), "movie.part2.rar".into()],
+        false,
+        None,
+    )
+    .unwrap();
+    let legacy = create_rar4_volumes(
+        &files,
+        src.path(),
+        &["film.rar".into(), "film.r00".into()],
+        None,
+    )
+    .unwrap();
+    for vols in [modern, legacy] {
+        let name = vols[1].file_name().unwrap().to_str().unwrap();
+        let last = std::fs::read(&vols[1]).unwrap();
+        let (_root, job) = download(&[(name, &last)]).await;
+        assert_eq!(
+            job.status,
+            JobStatus::Failed,
+            "{name}: {}",
+            job.fail_message
+        );
+        assert!(
+            job.fail_message.contains("Missing first volume"),
+            "{}",
+            job.fail_message
+        );
+        assert!(job.final_dir.is_none());
+    }
+}
