@@ -780,7 +780,7 @@ impl NzbEngine {
                     &category,
                     &script,
                     priority,
-                    nzb.total_declared_bytes(),
+                    nzbrush_core::state::nzb_deduplicated_declared_bytes(&nzb),
                     &groups,
                     &opts.source_origin,
                     &[&cfg.api_key, &cfg.nzb_key],
@@ -1089,7 +1089,7 @@ impl NzbEngine {
             } else {
                 None
             },
-            bytes_total: nzb.total_declared_bytes(),
+            bytes_total: nzbrush_core::state::nzb_deduplicated_declared_bytes(&nzb),
             bytes_downloaded: 0,
             post_date: nzb.oldest_post_date(),
             retry_count: 0,
