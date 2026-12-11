@@ -547,6 +547,41 @@ fn handle_set_proxy(engine: &NzbEngine, params: &HashMap<String, String>) -> (St
         next_proxy.nntp_over_http_connect = nntp_conn;
     }
 
+    // Match NNTP routing precedence. HTTPS proxies are still valid for HTTP
+    // downloads when NNTP uses SOCKS5 or CONNECT is disabled.
+    let socks_scheme = next_proxy
+        .socks5_url
+        .as_deref()
+        .and_then(|raw| url::Url::parse(raw.trim()).ok());
+    match socks_scheme.as_ref().map(url::Url::scheme) {
+        Some("socks4" | "socks4a") => {
+            return (
+                StatusCode::BAD_REQUEST,
+                json!({"status":false, "error":"NNTP requires SOCKS5 or SOCKS5h, SOCKS4 is unsupported"}),
+            )
+        }
+        Some("socks5" | "socks5h") => {}
+        _ if next_proxy.nntp_over_http_connect => {
+            let selected = [
+                next_proxy.https_proxy.as_deref(),
+                next_proxy.http_proxy.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .find(|s| !s.trim().is_empty());
+            if selected.is_some_and(|s| {
+                !url::Url::parse(s.trim())
+                    .is_ok_and(|u| u.scheme() == "http" && u.host_str().is_some())
+            }) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    json!({"status":false, "error":"NNTP HTTP CONNECT requires an http:// proxy URL"}),
+                );
+            }
+        }
+        _ => {}
+    }
+
     engine.update_config(|cfg| {
         cfg.proxy = next_proxy;
     });

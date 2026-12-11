@@ -1783,3 +1783,30 @@ async fn test_set_proxy_atomic_and_test_server_tls_downgrade_guard() {
 
     handle.abort();
 }
+
+#[tokio::test]
+async fn set_proxy_validates_only_the_active_nntp_tunnel_before_saving() {
+    let (_tmp, engine, base, handle) = setup_test_api(false).await;
+    let client = reqwest::Client::new();
+    let url = format!("{base}?mode=set_proxy&apikey=test-api-key");
+    let https = "https://127.0.0.1:8443";
+    let res = client
+        .post(&url)
+        .form(&[("https_proxy", https), ("nntp_over_http_connect", "0")])
+        .send()
+        .await
+        .unwrap();
+    assert!(res.status().is_success());
+    for field in [
+        ("nntp_over_http_connect", "1"),
+        ("socks5_url", "socks4://localhost:1080"),
+    ] {
+        let res = client.post(&url).form(&[field]).send().await.unwrap();
+        assert_eq!(res.status(), reqwest::StatusCode::BAD_REQUEST);
+        let cfg = engine.config_snapshot();
+        assert_eq!(cfg.proxy.https_proxy.as_deref(), Some(https));
+        assert!(!cfg.proxy.nntp_over_http_connect);
+        assert!(cfg.proxy.socks5_url.is_none());
+    }
+    handle.abort();
+}
