@@ -1,11 +1,9 @@
 use super::archive_ops::{
     find_archive_entrypoints_with_passwords, needs_pre_unpack_rar_recovery, NestedPar2Mutations,
 };
-#[cfg(target_os = "macos")]
-use super::fs_ops::nearest_existing_ancestor;
 use super::fs_ops::{
-    insert_normalized_path, list_non_meta_files, normalize_lexical_path, path_matches_path_set,
-    paths_on_different_filesystems, paths_overlap, paths_refer_to_same_file,
+    insert_normalized_path, list_non_meta_files, nearest_existing_ancestor, normalize_lexical_path,
+    path_matches_path_set, paths_on_different_filesystems, paths_overlap, paths_refer_to_same_file,
     resolve_job_target_dir, sanitize_error_paths_for_config,
 };
 use crate::fault::FaultInjector;
