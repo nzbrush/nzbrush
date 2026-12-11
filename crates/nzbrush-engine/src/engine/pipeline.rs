@@ -1602,17 +1602,28 @@ fn count_par2_sets_in_dir(work_dir: &Path) -> usize {
 
 /// Inspect already-downloaded `.par2` files in `work_dir` to find all base stems belonging to
 /// any set ID in `target_set_ids` (enabling targeted multi-set recovery & missing-index fetches).
-fn find_par2_stems_for_sets(
+struct DiscoveredPar2Coverage {
+    stems: HashSet<String>,
+    obfuscated_par2_names: HashSet<String>,
+    protected_filenames_lower: HashSet<String>,
+}
+
+fn inspect_discovered_par2_coverage(
     work_dir: &Path,
     target_set_ids: &HashSet<[u8; 16]>,
-) -> HashSet<String> {
+    collect_protected_names: bool,
+) -> DiscoveredPar2Coverage {
     use std::io::Read;
-    let mut stems = HashSet::new();
+    let mut out = DiscoveredPar2Coverage {
+        stems: HashSet::new(),
+        obfuscated_par2_names: HashSet::new(),
+        protected_filenames_lower: HashSet::new(),
+    };
     if target_set_ids.is_empty() {
-        return stems;
+        return out;
     }
     let Ok(rd) = std::fs::read_dir(work_dir) else {
-        return stems;
+        return out;
     };
     for entry in rd.flatten() {
         let p = entry.path();
@@ -1622,31 +1633,61 @@ fn find_par2_stems_for_sets(
         let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        let Some(stem) = par2_base_stem(fname) else {
-            continue;
-        };
+        let stem = par2_base_stem(fname);
         if let Ok(mut f) = std::fs::File::open(&p) {
             let mut hdr = [0u8; 48];
             if f.read_exact(&mut hdr).is_ok() {
+                let mut matched_via_header = false;
                 if &hdr[0..8] == b"PAR2\0PKT" {
                     let sid: [u8; 16] = hdr[32..48].try_into().unwrap();
                     if target_set_ids.contains(&sid) {
-                        stems.insert(stem);
+                        matched_via_header = true;
+                        if let Some(ref s) = stem {
+                            out.stems.insert(s.clone());
+                        } else {
+                            out.obfuscated_par2_names.insert(fname.to_ascii_lowercase());
+                        }
                     }
-                } else if hdr[0..8] == [0u8; 8] {
-                    // Zero-prefixed partial `.par2` (missing segment 0): inspect metadata packets
-                    // past the hole so its stem is still attributed to any matching set ID.
-                    if load_par2_metadata_files(std::slice::from_ref(&p))
-                        .ok()
-                        .is_some_and(|sets| sets.keys().any(|sid| target_set_ids.contains(sid)))
-                    {
-                        stems.insert(stem);
+                } else if hdr[0..8] == [0u8; 8] && stem.is_some() {
+                    if let Ok(sets) = load_par2_metadata_files(std::slice::from_ref(&p)) {
+                        for (sid, set) in sets {
+                            if target_set_ids.contains(&sid) {
+                                if let Some(ref s) = stem {
+                                    out.stems.insert(s.clone());
+                                }
+                                if collect_protected_names {
+                                    for desc in set.files.values() {
+                                        out.protected_filenames_lower
+                                            .insert(desc.filename.to_ascii_lowercase());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if matched_via_header && collect_protected_names {
+                    if let Ok(sets) = load_par2_metadata_files(std::slice::from_ref(&p)) {
+                        for (sid, set) in sets {
+                            if target_set_ids.contains(&sid) {
+                                for desc in set.files.values() {
+                                    out.protected_filenames_lower
+                                        .insert(desc.filename.to_ascii_lowercase());
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
     }
-    stems
+    out
+}
+
+fn find_par2_stems_for_sets(
+    work_dir: &Path,
+    target_set_ids: &HashSet<[u8; 16]>,
+) -> HashSet<String> {
+    inspect_discovered_par2_coverage(work_dir, target_set_ids, false).stems
 }
 
 /// Inspect already-downloaded `.par2` files in `work_dir` to find the base stem(s) belonging to
@@ -2726,23 +2767,58 @@ impl Par2VolumeFetcher for EnginePar2Fetcher {
             return Ok(Par2RecoveryFetchReport::default());
         }
 
-        let covered_stems: HashSet<String> = if discovered_set_ids.is_empty() {
-            HashSet::new()
+        let coverage = if discovered_set_ids.is_empty() {
+            DiscoveredPar2Coverage {
+                stems: HashSet::new(),
+                obfuscated_par2_names: HashSet::new(),
+                protected_filenames_lower: HashSet::new(),
+            }
         } else {
             let work_dir_stems = self.work_dir.clone();
             let set_ids_owned = discovered_set_ids.clone();
             tokio::task::spawn_blocking(move || {
-                find_par2_stems_for_sets(&work_dir_stems, &set_ids_owned)
+                inspect_discovered_par2_coverage(&work_dir_stems, &set_ids_owned, true)
             })
             .await
-            .unwrap_or_default()
+            .unwrap_or(DiscoveredPar2Coverage {
+                stems: HashSet::new(),
+                obfuscated_par2_names: HashSet::new(),
+                protected_filenames_lower: HashSet::new(),
+            })
         };
+
+        // Base `.par2` stems declared in the NZB: if one failed to produce a discovered set
+        // (i.e. not in `coverage.stems`), always bootstrap from its deferred `.vol` files.
+        let base_par2_stems: HashSet<String> = files
+            .iter()
+            .filter(|f| !f.deleted && f.is_par2 && !f.is_par2_recovery)
+            .filter_map(|f| par2_base_stem(&f.filename))
+            .collect();
+
+        // When an index file had an obfuscated non-`.par2` name (e.g. `idx_blob.bin` alongside
+        // deferred `volume.vol00+04.par2`), `coverage.stems` will not contain `"volume"`, yet all
+        // job data files are already covered by the loaded obfuscated PAR2 set. Only bootstrap
+        // stemless/no-base-par2 recovery groups when no sets were discovered yet or when at least
+        // one non-PAR2 data file is still uncovered by the discovered obfuscated PAR2 set(s).
+        let has_uncovered_data_file = discovered_set_ids.is_empty()
+            || coverage.obfuscated_par2_names.is_empty()
+            || files.iter().any(|f| {
+                if f.deleted || f.is_par2 || f.is_par2_recovery {
+                    return false;
+                }
+                let lower = f.filename.to_ascii_lowercase();
+                !coverage.obfuscated_par2_names.contains(&lower)
+                    && !coverage.protected_filenames_lower.contains(&lower)
+            });
 
         let mut uncovered_groups: BTreeMap<String, Vec<JobFileRecord>> = BTreeMap::new();
         for vol in all_remaining {
             let stem = par2_base_stem(&vol.filename)
                 .unwrap_or_else(|| vol.filename.trim().to_ascii_lowercase());
-            if covered_stems.contains(&stem) {
+            if coverage.stems.contains(&stem) {
+                continue;
+            }
+            if !base_par2_stems.contains(&stem) && !has_uncovered_data_file {
                 continue;
             }
             uncovered_groups.entry(stem).or_default().push(vol);
