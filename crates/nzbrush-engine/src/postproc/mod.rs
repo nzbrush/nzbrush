@@ -32,7 +32,8 @@ use nzbrush_core::par2::{
     apply_quick_check_ext_ignore, compute_file_prefix_16k_md5, disambiguate_par2_target_filenames,
     is_quick_check_ignored_file, load_par2_files, par2_report_owned_paths, refresh_recovery_slices,
     repair_par2_set_cancellable, safe_par2_target_path, update_report_recovery_slices,
-    verify_par2_set_phase1_with_threads_cancellable, verify_par2_set_phase2_cancellable,
+    verify_par2_set_phase1_with_threads_cancellable,
+    verify_par2_set_phase2_with_streaming_cancellable,
     verify_par2_set_with_exclusions_and_threads_cancellable,
     verify_par2_set_with_threads_cancellable, Par2RecoverySliceData, Par2RepairReport, Par2Set,
     Par2VerifyReport, StreamingPar2Verifier,
@@ -1536,6 +1537,396 @@ fn sync_par2_renamed_job_files(
     }
 }
 
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !matches!(
+                    out.components().next_back(),
+                    Some(Component::RootDir | Component::Prefix(_))
+                ) {
+                    out.push(comp.as_os_str());
+                }
+            }
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
+                out.push(comp.as_os_str());
+            }
+        }
+    }
+    out
+}
+
+#[cfg(any(target_os = "macos", windows))]
+type LogicalComp = String;
+#[cfg(not(any(target_os = "macos", windows)))]
+type LogicalComp = std::ffi::OsString;
+
+fn path_to_logical_comps(path: &Path) -> Vec<LogicalComp> {
+    path.components()
+        .filter_map(|c| match c {
+            std::path::Component::CurDir => None,
+            other => {
+                #[cfg(any(target_os = "macos", windows))]
+                {
+                    Some(other.as_os_str().to_string_lossy().to_lowercase())
+                }
+                #[cfg(not(any(target_os = "macos", windows)))]
+                {
+                    Some(other.as_os_str().to_os_string())
+                }
+            }
+        })
+        .collect()
+}
+
+fn strip_logical_prefix(comps: &[LogicalComp], prefix: &[LogicalComp]) -> Option<Vec<LogicalComp>> {
+    if !prefix.is_empty() && comps.len() >= prefix.len() && comps[..prefix.len()] == *prefix {
+        Some(comps[prefix.len()..].to_vec())
+    } else {
+        None
+    }
+}
+
+fn resolve_existing_ancestor_path(clean_p: &Path) -> Option<PathBuf> {
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = clean_p;
+    loop {
+        if let Ok(canon) = std::fs::canonicalize(cur) {
+            let mut resolved = canon;
+            for part in tail.into_iter().rev() {
+                resolved.push(part);
+            }
+            return Some(resolved);
+        }
+        let name = cur.file_name()?;
+        tail.push(name.to_os_string());
+        cur = cur.parent()?;
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LogicalPathKey {
+    InWorkDir(Vec<LogicalComp>),
+    External(Vec<LogicalComp>),
+}
+
+impl LogicalPathKey {
+    fn starts_with(&self, dir: &Self) -> bool {
+        match (self, dir) {
+            (Self::InWorkDir(p), Self::InWorkDir(d)) => p.len() >= d.len() && p[..d.len()] == d[..],
+            (Self::External(p), Self::External(d)) => {
+                !d.is_empty() && p.len() >= d.len() && p[..d.len()] == d[..]
+            }
+            _ => false,
+        }
+    }
+}
+
+struct WorkDirPathNormalizer {
+    clean_work: PathBuf,
+    work_comps: Vec<LogicalComp>,
+    canon_work_comps: Option<Vec<LogicalComp>>,
+}
+
+impl WorkDirPathNormalizer {
+    fn new(work_dir: &Path) -> Self {
+        let clean_work = normalize_lexical_path(work_dir);
+        let work_comps = path_to_logical_comps(&clean_work);
+        let canon_work_comps = std::fs::canonicalize(&clean_work)
+            .ok()
+            .map(|p| path_to_logical_comps(&normalize_lexical_path(&p)));
+        Self {
+            clean_work,
+            work_comps,
+            canon_work_comps,
+        }
+    }
+
+    fn key(&self, path: &Path) -> LogicalPathKey {
+        let joined = if path.is_relative() {
+            self.clean_work.join(path)
+        } else {
+            path.to_path_buf()
+        };
+        let clean_p = normalize_lexical_path(&joined);
+        let p_comps = path_to_logical_comps(&clean_p);
+
+        if let Some(rel) = strip_logical_prefix(&p_comps, &self.work_comps) {
+            return LogicalPathKey::InWorkDir(rel);
+        }
+        if let Some(ref cw_comps) = self.canon_work_comps {
+            if let Some(rel) = strip_logical_prefix(&p_comps, cw_comps) {
+                return LogicalPathKey::InWorkDir(rel);
+            }
+        }
+        if let Some(resolved) = resolve_existing_ancestor_path(&clean_p) {
+            let resolved_comps = path_to_logical_comps(&normalize_lexical_path(&resolved));
+            if let Some(ref cw_comps) = self.canon_work_comps {
+                if let Some(rel) = strip_logical_prefix(&resolved_comps, cw_comps) {
+                    return LogicalPathKey::InWorkDir(rel);
+                }
+            }
+            if let Some(rel) = strip_logical_prefix(&resolved_comps, &self.work_comps) {
+                return LogicalPathKey::InWorkDir(rel);
+            }
+            return LogicalPathKey::External(resolved_comps);
+        }
+        LogicalPathKey::External(p_comps)
+    }
+}
+
+/// Compare two paths logically relative to `work_dir` even when one or both paths no longer
+/// exist on disk (e.g. a pre-rename obfuscated source volume after atomic `fs::rename`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn logical_path_eq(work_dir: &Path, a: &Path, b: &Path) -> bool {
+    let norm = WorkDirPathNormalizer::new(work_dir);
+    norm.key(a) == norm.key(b)
+}
+
+/// Returns `true` if `path` looks like an archive or split archive volume by magic bytes OR
+/// filename extension (including `.rar`, `.partN.rar`, `.r00`..`.z99`, `.zip`, `.7z`, `.7z.NNN`,
+/// `.tar`, `.gz`, `.tgz`, `.bz2`, `.tbz2`, `.xz`, `.txz`, and `.001`..`.999`).
+pub(super) fn is_archive_or_volume_path(path: &Path) -> bool {
+    if detect_archive_format(path).is_some() || parse_7z_volume_path(path).is_some() {
+        return true;
+    }
+    let Some(leaf) = path.file_name().map(|s| s.to_string_lossy()) else {
+        return false;
+    };
+    let lower = leaf.to_ascii_lowercase();
+    let check_name = |name: &str| -> bool {
+        if parse_rar_volume_name(name).is_some() {
+            return true;
+        }
+        let Some((_, ext)) = name.rsplit_once('.') else {
+            return false;
+        };
+        if matches!(
+            ext,
+            "rar" | "zip" | "7z" | "tar" | "gz" | "tgz" | "bz2" | "tbz2" | "xz" | "txz"
+        ) {
+            return true;
+        }
+        let ext_bytes = ext.as_bytes();
+        // Split archive volumes `.r00`..`.z99` (covers `.r00`..`.r99`, `.s00`..`.s99`, `.z01`..`.z99`).
+        if ext_bytes.len() == 3
+            && (b'r'..=b'z').contains(&ext_bytes[0])
+            && ext_bytes[1].is_ascii_digit()
+            && ext_bytes[2].is_ascii_digit()
+        {
+            return true;
+        }
+        // Numeric split volumes `.001`..`.999`.
+        if ext_bytes.len() == 3
+            && ext_bytes.iter().all(|b| b.is_ascii_digit())
+            && ext.parse::<u32>().is_ok_and(|n| n >= 1)
+        {
+            return true;
+        }
+        false
+    };
+    if check_name(&lower) {
+        return true;
+    }
+    if let Some((base, _)) = strip_dedup_numeric_suffix(&lower) {
+        if check_name(&base) {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum DirectUnpackReuseDecision {
+    Reuse {
+        remapped_sources: Vec<PathBuf>,
+        renamed_volumes: usize,
+    },
+    Fallback {
+        reason: &'static str,
+    },
+}
+
+/// Determine whether a completed Direct Unpack report can be safely reused, including after pure
+/// zero-copy PAR2 atomic renames (`repaired_slices == 0`, `all_zero_copy_renames == true`,
+/// `verified_after_repair == true`).
+pub(super) fn evaluate_direct_unpack_reuse(
+    work_dir: &Path,
+    unpack_staging: &Path,
+    du_rep: &ExtractReport,
+    par2_repair_reports: &[Par2RepairReport],
+    had_rar_repair: bool,
+    partial_broken_pp_status: i32,
+    passwords: &[PasswordCandidate],
+) -> Result<DirectUnpackReuseDecision> {
+    if had_rar_repair {
+        return Ok(DirectUnpackReuseDecision::Fallback {
+            reason: "rar_repair_occurred",
+        });
+    }
+    if partial_broken_pp_status != 0 {
+        return Ok(DirectUnpackReuseDecision::Fallback {
+            reason: "par2_or_partial_failure",
+        });
+    }
+    if par2_repair_reports.iter().any(|rrep| {
+        rrep.repaired_slices > 0 || !rrep.all_zero_copy_renames || !rrep.verified_after_repair
+    }) {
+        return Ok(DirectUnpackReuseDecision::Fallback {
+            reason: "par2_byte_repair_occurred",
+        });
+    }
+    if !unpack_staging.is_dir()
+        || du_rep.extracted_files.is_empty()
+        || !du_rep.corrupt_files.is_empty()
+        || du_rep.extracted_files.iter().any(|ef| !ef.is_file())
+    {
+        return Ok(DirectUnpackReuseDecision::Fallback {
+            reason: "direct_unpack_output_missing",
+        });
+    }
+    if du_rep.source_volumes.is_empty() {
+        return Ok(DirectUnpackReuseDecision::Fallback {
+            reason: "direct_unpack_sources_empty",
+        });
+    }
+
+    struct NormalizedRename<'a> {
+        src_key: LogicalPathKey,
+        dst_key: LogicalPathKey,
+        dst: &'a Path,
+    }
+
+    let norm = WorkDirPathNormalizer::new(work_dir);
+    let unpack_staging_key = norm.key(unpack_staging);
+    let mut ordered_renames: Vec<NormalizedRename<'_>> = Vec::new();
+    for rrep in par2_repair_reports {
+        for (src, dst) in &rrep.zero_copy_renames {
+            let src_key = norm.key(src);
+            let dst_key = norm.key(dst);
+            if dst.starts_with(unpack_staging)
+                || src.starts_with(unpack_staging)
+                || dst_key.starts_with(&unpack_staging_key)
+                || src_key.starts_with(&unpack_staging_key)
+            {
+                return Ok(DirectUnpackReuseDecision::Fallback {
+                    reason: "rename_touched_unpack_staging",
+                });
+            }
+            ordered_renames.push(NormalizedRename {
+                src_key,
+                dst_key,
+                dst: dst.as_path(),
+            });
+        }
+    }
+
+    let mut remapped_sources: Vec<PathBuf> = Vec::with_capacity(du_rep.source_volumes.len());
+    let mut remapped_entries: Vec<(LogicalPathKey, LogicalPathKey, PathBuf)> =
+        Vec::with_capacity(du_rep.source_volumes.len());
+    let mut renamed_volumes = 0usize;
+
+    for orig_src in &du_rep.source_volumes {
+        let orig_key = norm.key(orig_src);
+        let mut cur_path = orig_src.clone();
+        let mut cur_key = orig_key.clone();
+        let mut was_renamed = false;
+
+        for ren in &ordered_renames {
+            if cur_key == ren.src_key {
+                if ren.src_key != ren.dst_key {
+                    was_renamed = true;
+                }
+                cur_path = ren.dst.to_path_buf();
+                cur_key = ren.dst_key.clone();
+            } else if cur_key == ren.dst_key && ren.src_key != ren.dst_key {
+                return Ok(DirectUnpackReuseDecision::Fallback {
+                    reason: "direct_unpack_source_overwritten",
+                });
+            }
+        }
+
+        if !cur_path.is_file() {
+            return Ok(DirectUnpackReuseDecision::Fallback {
+                reason: "direct_unpack_source_missing",
+            });
+        }
+
+        let mut duplicate_exact_orig = false;
+        for (prev_orig_key, prev_cur_key, prev_cur_path) in &remapped_entries {
+            let same_remapped =
+                cur_key == *prev_cur_key || paths_refer_to_same_file(&cur_path, prev_cur_path);
+            if same_remapped {
+                if orig_key != *prev_orig_key {
+                    return Ok(DirectUnpackReuseDecision::Fallback {
+                        reason: "direct_unpack_source_collision",
+                    });
+                }
+                duplicate_exact_orig = true;
+                break;
+            }
+        }
+        if duplicate_exact_orig {
+            continue;
+        }
+
+        if was_renamed {
+            renamed_volumes += 1;
+        }
+        remapped_entries.push((orig_key, cur_key, cur_path.clone()));
+        remapped_sources.push(cur_path);
+    }
+
+    if !par2_repair_reports.is_empty() {
+        let post_rename_work_files = list_non_meta_files(work_dir)?;
+        let post_rename_entrypoints =
+            find_archive_entrypoints_with_passwords(&post_rename_work_files, passwords);
+        let mut remapped_set: HashSet<PathBuf> = HashSet::with_capacity(remapped_sources.len() * 2);
+        for src in &remapped_sources {
+            insert_normalized_path(&mut remapped_set, src.clone());
+        }
+
+        for arch in &post_rename_entrypoints {
+            if !path_matches_path_set(&remapped_set, arch) {
+                return Ok(DirectUnpackReuseDecision::Fallback {
+                    reason: "unextracted_archive_revealed",
+                });
+            }
+        }
+
+        for (idx, ren) in ordered_renames.iter().enumerate() {
+            if ordered_renames[idx + 1..]
+                .iter()
+                .any(|later| later.src_key == ren.dst_key)
+            {
+                continue;
+            }
+            if !path_matches_path_set(&remapped_set, ren.dst) && is_archive_or_volume_path(ren.dst)
+            {
+                return Ok(DirectUnpackReuseDecision::Fallback {
+                    reason: "renamed_archive_not_in_direct_unpack",
+                });
+            }
+        }
+
+        if needs_pre_unpack_rar_recovery(&post_rename_work_files, &post_rename_entrypoints) {
+            return Ok(DirectUnpackReuseDecision::Fallback {
+                reason: "pre_unpack_rar_recovery_needed",
+            });
+        }
+    }
+
+    Ok(DirectUnpackReuseDecision::Reuse {
+        remapped_sources,
+        renamed_volumes,
+    })
+}
+
 /// Persist a durable post-processing checkpoint recording the actual on-disk files in
 /// `work_dir` alongside their lengths and leading-16 KiB MD5 digests.
 async fn persist_postproc_checkpoint(
@@ -2003,7 +2394,15 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                         }
                         let mut set = sets.remove(&sid).unwrap();
                         let work_dir_v = job.work_dir.clone();
-                        let sv_v = streaming_par2.clone();
+                        let prior_byte_repair =
+                            par2_repair_reports.iter().any(|r: &Par2RepairReport| {
+                                r.repaired_slices > 0 || !r.all_zero_copy_renames
+                            });
+                        let sv_v = if prior_byte_repair {
+                            None
+                        } else {
+                            streaming_par2.clone()
+                        };
                         let cancel_v = Arc::clone(&cancel);
                         let should_prune =
                             has_heuristic_files || !claimed_protected_paths.is_empty();
@@ -2086,15 +2485,25 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                             }
                         }
                         let work_dir_v = job.work_dir.clone();
+                        let prior_byte_repair =
+                            par2_repair_reports.iter().any(|r: &Par2RepairReport| {
+                                r.repaired_slices > 0 || !r.all_zero_copy_renames
+                            });
+                        let sv_v = if prior_byte_repair {
+                            None
+                        } else {
+                            streaming_par2.clone()
+                        };
                         let cancel_v = Arc::clone(&cancel);
                         let phase2_start = Instant::now();
                         let span = tracing::Span::current();
                         let (s2, v2) = tokio::task::spawn_blocking(move || {
                             let _enter = span.enter();
-                            verify_par2_set_phase2_cancellable(
+                            verify_par2_set_phase2_with_streaming_cancellable(
                                 &set,
                                 &work_dir_v,
                                 &mut vrep,
+                                sv_v.as_deref(),
                                 &exclude_extra,
                                 Some(&cancel_v),
                             )?;
@@ -3003,74 +3412,108 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
             cfg.password_file.as_deref(),
         );
 
-        let had_repair = !par2_repair_reports.is_empty() || had_rar_repair;
-        // Reuse Direct Unpack results ONLY if no PAR2 repair occurred and Direct Unpack succeeded cleanly
-        if !had_repair {
-            if let Some(du_rep) = direct_unpack_report {
-                used_direct_unpack = true;
-                extracted_any = true;
-                record_extract_password_meta(
-                    &du_rep,
-                    &passwords,
-                    job.password.as_deref(),
-                    &mut script_ctx,
-                );
-                for src in &du_rep.source_volumes {
-                    archive_source_files.insert(src.clone());
+        // Reuse Direct Unpack results when no byte-level repair occurred (including pure zero-copy
+        // PAR2 atomic renames where every archive volume is remapped and no new archive appeared).
+        if let Some(du_rep) = direct_unpack_report {
+            match evaluate_direct_unpack_reuse(
+                &job.work_dir,
+                &unpack_staging,
+                &du_rep,
+                &par2_repair_reports,
+                had_rar_repair,
+                partial_broken_pp_status,
+                &passwords,
+            )? {
+                DirectUnpackReuseDecision::Reuse {
+                    remapped_sources,
+                    renamed_volumes,
+                } => {
+                    used_direct_unpack = true;
+                    extracted_any = true;
+                    record_extract_password_meta(
+                        &du_rep,
+                        &passwords,
+                        job.password.as_deref(),
+                        &mut script_ctx,
+                    );
+                    for src in remapped_sources {
+                        insert_normalized_path(&mut archive_source_files, src);
+                    }
+                    let du_extracted_bytes: u64 = du_rep
+                        .extracted_files
+                        .iter()
+                        .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
+                        .sum();
+                    let du_nested_archives = find_archive_entrypoints_with_passwords(
+                        &du_rep.extracted_files,
+                        &passwords,
+                    )
+                    .len();
+                    let direct_unpack_mode = if renamed_volumes > 0 {
+                        "reused_after_zero_copy_rename"
+                    } else {
+                        "reused"
+                    };
+                    tracing::info!(
+                        component = "unpack",
+                        nzo_id = %job.nzo_id,
+                        direct_unpack = direct_unpack_mode,
+                        renamed_volumes,
+                        format = archive_format_label(Some(du_rep.format)),
+                        volumes = du_rep.source_volumes.len(),
+                        extracted_files = du_rep.extracted_files.len(),
+                        extracted_bytes = du_extracted_bytes,
+                        nested_archives = du_nested_archives,
+                        collision_renames = du_rep.collision_renames,
+                        encrypted = du_rep.encrypted,
+                        password_source = %du_rep.used_password_source.as_deref().unwrap_or("none"),
+                        "Reused Direct Unpack output"
+                    );
+                    if renamed_volumes > 0 {
+                        unpack_actions.push(format!(
+                            "Direct Unpack completed ({} file(s) extracted; reused after {} zero-copy PAR2 rename(s))",
+                            du_rep.extracted_files.len(),
+                            renamed_volumes
+                        ));
+                    } else {
+                        unpack_actions.push(format!(
+                            "Direct Unpack completed ({} file(s) extracted)",
+                            du_rep.extracted_files.len()
+                        ));
+                    }
+                    if du_rep.collision_renames > 0 {
+                        unpack_actions.push(format!(
+                            "Renamed {} colliding archive member(s)",
+                            du_rep.collision_renames
+                        ));
+                    }
                 }
-                let du_extracted_bytes: u64 = du_rep
-                    .extracted_files
-                    .iter()
-                    .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
-                    .sum();
-                let du_nested_archives =
-                    find_archive_entrypoints_with_passwords(&du_rep.extracted_files, &passwords)
-                        .len();
-                tracing::info!(
-                    component = "unpack",
-                    nzo_id = %job.nzo_id,
-                    direct_unpack = "reused",
-                    format = archive_format_label(Some(du_rep.format)),
-                    volumes = du_rep.source_volumes.len(),
-                    extracted_files = du_rep.extracted_files.len(),
-                    extracted_bytes = du_extracted_bytes,
-                    nested_archives = du_nested_archives,
-                    collision_renames = du_rep.collision_renames,
-                    encrypted = du_rep.encrypted,
-                    password_source = %du_rep.used_password_source.as_deref().unwrap_or("none"),
-                    "Reused Direct Unpack output"
-                );
-                unpack_actions.push(format!(
-                    "Direct Unpack completed ({} file(s) extracted)",
-                    du_rep.extracted_files.len()
-                ));
-                if du_rep.collision_renames > 0 {
+                DirectUnpackReuseDecision::Fallback { reason } => {
+                    tracing::info!(
+                        component = "unpack",
+                        nzo_id = %job.nzo_id,
+                        direct_unpack = "fallback",
+                        reason = reason,
+                        "Falling back from Direct Unpack to full extraction"
+                    );
+                    // Clean up any stale _UNPACK_ from pre-repair Direct Unpack
+                    if unpack_staging.exists() {
+                        if let Err(e) = std::fs::remove_dir_all(&unpack_staging) {
+                            let warn_msg = sanitize_error_paths_for_config(
+                                &format!(
+                                    "Failed to clean pre-repair unpack staging directory: {e}"
+                                ),
+                                cfg,
+                            );
+                            unpack_actions.push(warn_msg.clone());
+                            let _ = store.record_warning("WARNING", &warn_msg);
+                        }
+                    }
                     unpack_actions.push(format!(
-                        "Renamed {} colliding archive member(s)",
-                        du_rep.collision_renames
+                        "Fell back from Direct Unpack to full extraction ({reason})"
                     ));
                 }
             }
-        } else if direct_unpack_report.is_some() {
-            tracing::info!(
-                component = "unpack",
-                nzo_id = %job.nzo_id,
-                direct_unpack = "fallback",
-                reason = "par2_or_rar_repair_occurred",
-                "Falling back from Direct Unpack to full extraction after repair"
-            );
-            // Clean up any stale _UNPACK_ from pre-repair Direct Unpack
-            if unpack_staging.exists() {
-                if let Err(e) = std::fs::remove_dir_all(&unpack_staging) {
-                    let warn_msg = sanitize_error_paths_for_config(
-                        &format!("Failed to clean pre-repair unpack staging directory: {e}"),
-                        cfg,
-                    );
-                    unpack_actions.push(warn_msg.clone());
-                    let _ = store.record_warning("WARNING", &warn_msg);
-                }
-            }
-            unpack_actions.push("Fell back from Direct Unpack after PAR2 repair".into());
         }
 
         if !used_direct_unpack {
@@ -4647,7 +5090,7 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                 fs_ops::is_par2_file_path(&f)
             };
         let is_rev = is_rar_rev_file(&f);
-        let is_archive = archive_source_files.contains(&f);
+        let is_archive = path_matches_path_set(&archive_source_files, &f);
 
         if job.pp_level == PostProcessLevel::Delete {
             if is_par2 || is_rev || is_archive {
