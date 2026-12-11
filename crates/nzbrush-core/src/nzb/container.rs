@@ -82,12 +82,6 @@ fn has_container_magic(data: &[u8]) -> bool {
         || data.starts_with(RAR_MAGIC)
 }
 
-fn starts_with_ascii_ignore_case(haystack: &[u8], prefix: &[u8]) -> bool {
-    haystack
-        .get(..prefix.len())
-        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
-}
-
 /// Returns true if `data` appears to already be plain NZB XML rather than compressed bytes.
 pub(super) fn looks_like_plain_nzb_xml(data: &[u8]) -> bool {
     const HEADER_SCAN_LIMIT: usize = 64 * 1024;
@@ -98,18 +92,19 @@ pub(super) fn looks_like_plain_nzb_xml(data: &[u8]) -> bool {
     if header.contains(&0u8) {
         return false;
     }
-    let after_bom = data.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(data);
-    let scan_end = after_bom.len().min(HEADER_SCAN_LIMIT);
-    let Some(start) = after_bom[..scan_end]
-        .iter()
-        .position(|&b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
-    else {
-        return false;
-    };
-    let rest = &after_bom[start..];
-    starts_with_ascii_ignore_case(rest, b"<?xml")
-        || starts_with_ascii_ignore_case(rest, b"<nzb")
-        || starts_with_ascii_ignore_case(rest, b"<!doctype nzb")
+    // Inspect only the bounded prolog and root name, without copying the payload.
+    use quick_xml::events::Event;
+    let mut reader = quick_xml::Reader::from_reader(header);
+    reader.config_mut().trim_text(true);
+    loop {
+        match reader.read_event() {
+            Ok(Event::Decl(_) | Event::Comment(_) | Event::PI(_) | Event::DocType(_)) => continue,
+            Ok(Event::Start(root) | Event::Empty(root)) => {
+                return root.name().as_ref().eq_ignore_ascii_case(b"nzb");
+            }
+            _ => return false,
+        }
+    }
 }
 
 /// Strip an ASCII suffix case-insensitively without slicing across UTF-8 character boundaries.
