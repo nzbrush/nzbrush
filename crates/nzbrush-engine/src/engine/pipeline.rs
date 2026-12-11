@@ -1600,11 +1600,17 @@ fn count_par2_sets_in_dir(work_dir: &Path) -> usize {
     set_ids.len()
 }
 
-/// Inspect the first 48 bytes of already-downloaded `.par2` files in `work_dir` to find the
-/// base stem(s) belonging to `target_set_id` (enabling targeted multi-set recovery fetches).
-fn find_par2_stems_for_set(work_dir: &Path, target_set_id: [u8; 16]) -> HashSet<String> {
+/// Inspect already-downloaded `.par2` files in `work_dir` to find all base stems belonging to
+/// any set ID in `target_set_ids` (enabling targeted multi-set recovery & missing-index fetches).
+fn find_par2_stems_for_sets(
+    work_dir: &Path,
+    target_set_ids: &HashSet<[u8; 16]>,
+) -> HashSet<String> {
     use std::io::Read;
     let mut stems = HashSet::new();
+    if target_set_ids.is_empty() {
+        return stems;
+    }
     let Ok(rd) = std::fs::read_dir(work_dir) else {
         return stems;
     };
@@ -1621,15 +1627,103 @@ fn find_par2_stems_for_set(work_dir: &Path, target_set_id: [u8; 16]) -> HashSet<
         };
         if let Ok(mut f) = std::fs::File::open(&p) {
             let mut hdr = [0u8; 48];
-            if f.read_exact(&mut hdr).is_ok()
-                && &hdr[0..8] == b"PAR2\0PKT"
-                && hdr[32..48] == target_set_id
-            {
-                stems.insert(stem);
+            if f.read_exact(&mut hdr).is_ok() {
+                if &hdr[0..8] == b"PAR2\0PKT" {
+                    let sid: [u8; 16] = hdr[32..48].try_into().unwrap();
+                    if target_set_ids.contains(&sid) {
+                        stems.insert(stem);
+                    }
+                } else if hdr[0..8] == [0u8; 8] {
+                    // Zero-prefixed partial `.par2` (missing segment 0): inspect metadata packets
+                    // past the hole so its stem is still attributed to any matching set ID.
+                    if load_par2_metadata_files(std::slice::from_ref(&p))
+                        .ok()
+                        .is_some_and(|sets| sets.keys().any(|sid| target_set_ids.contains(sid)))
+                    {
+                        stems.insert(stem);
+                    }
+                }
             }
         }
     }
     stems
+}
+
+/// Inspect already-downloaded `.par2` files in `work_dir` to find the base stem(s) belonging to
+/// `target_set_id` (enabling targeted multi-set recovery fetches).
+fn find_par2_stems_for_set(work_dir: &Path, target_set_id: [u8; 16]) -> HashSet<String> {
+    find_par2_stems_for_sets(work_dir, &HashSet::from([target_set_id]))
+}
+
+/// Return any existing `.par2` files in `work_dir` whose normalized `par2_base_stem` matches `stem`.
+fn find_existing_par2_files_for_stem(work_dir: &Path, stem: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(work_dir) else {
+        return out;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let key = par2_base_stem(fname).unwrap_or_else(|| fname.trim().to_ascii_lowercase());
+        if key == stem {
+            out.push(p);
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Expose on-demand PAR2 recovery transfers to the Queue for as long as articles are in flight.
+/// The job leaves History meanwhile, so both edges move the History update marker.
+struct FetchActiveGuard<'a>(&'a Par2FetchProgress, &'a StateStore);
+impl Drop for FetchActiveGuard<'_> {
+    fn drop(&mut self) {
+        if self.0.active.swap(false, Ordering::AcqRel) {
+            let _ = self.1.bump_history_update();
+        }
+    }
+}
+
+struct Par2VolLogMeta {
+    filename: String,
+    status: &'static str,
+    segments_ok: usize,
+    segments_missing: usize,
+    segments_err: usize,
+    segments_total: usize,
+    bytes_written: u64,
+    expected_bytes: u64,
+    per_server: String,
+}
+
+struct Par2FetchBatchResult {
+    vol_log_metas: Vec<Par2VolLogMeta>,
+    disk_targets: Vec<(usize, PathBuf, bool)>,
+}
+
+#[derive(Default)]
+struct Par2FetchAccum {
+    complete_volumes: usize,
+    partial_volumes: usize,
+    failed_volumes: usize,
+    total_fetched_bytes: u64,
+    fetched_slices: usize,
+    overall_per_server: BTreeMap<String, Par2ServerSegCounts>,
+}
+
+struct Par2FetchBatchCtx<'a> {
+    cfg: &'a Config,
+    set_id_short: &'a str,
+    batch_round: usize,
+    want_slices: usize,
+    candidate_vols_now: usize,
+    candidate_slices_now: usize,
+    fetch_start: Instant,
 }
 
 #[derive(Default, Clone)]
@@ -1682,31 +1776,9 @@ fn describe_par2_pause(pause: &Par2FetchPause) -> String {
     }
 }
 
-impl Par2VolumeFetcher for EnginePar2Fetcher {
-    async fn fetch_recovery_volumes(
-        &self,
-        target_set_id: [u8; 16],
-        needed_slices: usize,
-    ) -> Result<Par2RecoveryFetchReport> {
-        let fetch_start = Instant::now();
-        let set_id_short = format!(
-            "{:02x}{:02x}{:02x}{:02x}",
-            target_set_id[0], target_set_id[1], target_set_id[2], target_set_id[3]
-        );
-        let cfg = self.cfg.clone();
-        let files = self.store.get_job_files(&self.nzo_id)?;
-        // Expose the transfer to the Queue for as long as recovery articles are in flight.
-        // The job leaves History meanwhile, so both edges move the History update marker.
-        struct FetchActiveGuard<'a>(&'a Par2FetchProgress, &'a StateStore);
-        impl Drop for FetchActiveGuard<'_> {
-            fn drop(&mut self) {
-                if self.0.active.swap(false, Ordering::AcqRel) {
-                    let _ = self.1.bump_history_update();
-                }
-            }
-        }
+impl EnginePar2Fetcher {
+    fn init_fetch_progress(&self, files: &[JobFileRecord]) -> Result<()> {
         let progress = &*self.progress;
-        let _fetch_active = FetchActiveGuard(progress, &self.store);
         let mut missing_bytes = 0u64;
         for f in files.iter().filter(|f| !f.deleted && !f.is_par2_recovery) {
             for seg in self.store.get_file_segments(&self.nzo_id, f.file_index)? {
@@ -1722,6 +1794,718 @@ impl Par2VolumeFetcher for EnginePar2Fetcher {
         );
         progress.selected_bytes.store(0, Ordering::Relaxed);
         progress.done_bytes.store(0, Ordering::Relaxed);
+        Ok(())
+    }
+
+    async fn fetch_volume_batch(
+        &self,
+        batch_vols: Vec<JobFileRecord>,
+        ctx: &Par2FetchBatchCtx<'_>,
+        acc: &mut Par2FetchAccum,
+    ) -> Result<Par2FetchBatchResult> {
+        struct RecoverySegMeta {
+            vol_idx: usize,
+            seg_number: u32,
+            declared_bytes: u64,
+        }
+
+        let cfg = ctx.cfg;
+        let progress = &*self.progress;
+        let mut assemblers: Vec<FileAssembler> = Vec::with_capacity(batch_vols.len());
+        let mut verified_batches: Vec<Vec<(u32, u64, u64, u32)>> =
+            Vec::with_capacity(batch_vols.len());
+        let mut vol_bytes: Vec<u64> = vec![0u64; batch_vols.len()];
+        let mut vol_expected_segs: Vec<usize> = vec![0usize; batch_vols.len()];
+        let mut vol_prior_verified: Vec<usize> = vec![0usize; batch_vols.len()];
+        let mut vol_paths: Vec<PathBuf> = Vec::with_capacity(batch_vols.len());
+        let mut vol_segs_ok: Vec<usize> = vec![0usize; batch_vols.len()];
+        let mut vol_segs_missing: Vec<usize> = vec![0usize; batch_vols.len()];
+        let mut vol_segs_err: Vec<usize> = vec![0usize; batch_vols.len()];
+        let mut vol_per_server: Vec<BTreeMap<String, Par2ServerSegCounts>> =
+            vec![BTreeMap::new(); batch_vols.len()];
+        let mut work_items: Vec<DynamicWorkItem> = Vec::new();
+        let mut work_meta: Vec<RecoverySegMeta> = Vec::new();
+        let mut default_group: Option<String> = None;
+
+        for (vol_idx, vol) in batch_vols.iter().enumerate() {
+            let segs = self.store.get_file_segments(&self.nzo_id, vol.file_index)?;
+            let grp = vol.groups.first().cloned();
+            if default_group.is_none() {
+                default_group = grp.clone();
+            }
+            let fpath = self.work_dir.join(&vol.filename);
+            let mut asm = FileAssembler::new(
+                fpath.clone(),
+                cfg.direct_write,
+                cfg.article_cache_limit_bytes,
+                self.limiter.metrics.clone(),
+            );
+            let persisted_verified = self
+                .store
+                .get_verified_segments_for_file(&self.nzo_id, vol.file_index)?;
+            let mut kept_segs: HashSet<u32> = HashSet::new();
+            if !persisted_verified.is_empty() {
+                let file_total_size = vol.actual_total_size;
+                let file_declared_crc32 = vol.declared_crc32;
+                let span = tracing::Span::current();
+                let (reconciled_asm, rep) = tokio::task::spawn_blocking(move || {
+                    let _enter = span.enter();
+                    let rep = asm.reconcile_from_disk(
+                        file_total_size,
+                        file_declared_crc32,
+                        persisted_verified,
+                    );
+                    rep.map(|r| (asm, r))
+                })
+                .await
+                .map_err(|je| {
+                    NzbError::Storage(format!("PAR2 disk reconcile worker panicked: {je}"))
+                })??;
+                asm = reconciled_asm;
+                for seg_num in rep.kept_segments {
+                    kept_segs.insert(seg_num);
+                }
+                if !rep.invalidated_segments.is_empty() {
+                    let reset_batch: Vec<(u32, SegmentState, u32)> = rep
+                        .invalidated_segments
+                        .into_iter()
+                        .map(|bad_seg| (bad_seg, SegmentState::Pending, 0))
+                        .collect();
+                    self.store.mark_segments_state_batch(
+                        &self.nzo_id,
+                        vol.file_index,
+                        &reset_batch,
+                    )?;
+                }
+            }
+            vol_prior_verified[vol_idx] = kept_segs.len();
+            assemblers.push(asm);
+            verified_batches.push(Vec::with_capacity(segs.len()));
+            vol_paths.push(fpath);
+            vol_expected_segs[vol_idx] = segs.len();
+
+            for seg in segs {
+                if kept_segs.contains(&seg.seg_number) {
+                    continue;
+                }
+                let mid = format!(
+                    "<{}>",
+                    seg.message_id.trim_matches(|c| c == '<' || c == '>')
+                );
+                let id = work_meta.len();
+                work_meta.push(RecoverySegMeta {
+                    vol_idx,
+                    seg_number: seg.seg_number,
+                    declared_bytes: seg.declared_bytes,
+                });
+                work_items.push(DynamicWorkItem {
+                    item: FetchWorkItem {
+                        id,
+                        message_id: mid,
+                        expected_bytes: seg.declared_bytes as usize,
+                    },
+                    group: grp.clone(),
+                    excluded_servers: Vec::new(),
+                });
+            }
+        }
+
+        let selected_segments = work_items.len();
+        let selected_bytes: u64 = work_meta.iter().map(|m| m.declared_bytes).sum();
+        tracing::info!(
+            component = "par2",
+            nzo_id = %self.nzo_id,
+            set_id = %ctx.set_id_short,
+            round = ctx.batch_round,
+            needed_slices = ctx.want_slices,
+            candidate_vols = ctx.candidate_vols_now,
+            candidate_slices_total = ctx.candidate_slices_now,
+            selected_vols = %format_selected_par2_vols(&batch_vols),
+            selected_segments,
+            selected_bytes,
+            "PAR2 recovery fetch started"
+        );
+
+        if !work_items.is_empty() {
+            let batch_bytes = selected_bytes;
+            progress
+                .selected_bytes
+                .fetch_add(batch_bytes, Ordering::Relaxed);
+            if !progress.active.swap(true, Ordering::AcqRel) {
+                let _ = self.store.bump_history_update();
+            }
+            let total_items = work_items.len();
+            let chan_cap = total_items.clamp(32, 512);
+            let (work_tx, work_rx) = mpsc::channel::<DynamicWorkItem>(chan_cap);
+            let (res_tx, mut res_rx) = mpsc::channel::<FetchWorkResult>(chan_cap);
+            let control = StreamControl::new();
+
+            let shutdown_flag = Arc::clone(&self.shutdown_requested);
+            let shutdown_ctrl = control.clone();
+            let shutdown_watcher = tokio::spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_millis(10));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    interval.tick().await;
+                    if shutdown_flag.load(Ordering::Acquire) {
+                        shutdown_ctrl.request_abort();
+                        break;
+                    }
+                }
+            });
+
+            let feeder_ctrl = control.clone();
+            let feeder = tokio::spawn(async move {
+                for w in work_items {
+                    if feeder_ctrl.is_stop_sending() || work_tx.send(w).await.is_err() {
+                        break;
+                    }
+                }
+            });
+
+            let stream_opts = FetchStreamOptions {
+                group: default_group,
+                post_date: self.post_date,
+                excluded_servers: HashSet::new(),
+                max_connections: total_items.max(1),
+                decode_yenc: true,
+                high_priority: true,
+            };
+            let pool = Arc::clone(&self.pool);
+            let stream_ctrl = control.clone();
+            let stream_handle = tokio::spawn(async move {
+                pool.fetch_stream_dynamic(work_rx, stream_opts, res_tx, stream_ctrl)
+                    .await
+            });
+
+            let mut stream_pause: Option<Par2FetchPause> = None;
+            let mut deferred_par2_fallback: Option<(String, String, u64)> = None;
+            let mut stream_summary = nzbrush_nntp::pool::FetchStreamSummary::default();
+
+            while let Some(res) = res_rx.recv().await {
+                if self.shutdown_requested.load(Ordering::Acquire) {
+                    control.request_abort();
+                    break;
+                }
+                let Some(meta) = work_meta.get(res.id) else {
+                    continue;
+                };
+                let vol_name = batch_vols[meta.vol_idx].filename.as_str();
+                let wire_bytes = res.wire_bytes;
+
+                if let Err(
+                    NntpError::ConnectionLimit(ref reason)
+                    | NntpError::TemporaryAuthUnavailable(ref reason)
+                    | NntpError::ProviderDeferred(ref reason),
+                ) = res.outcome
+                {
+                    let srv = if res.provider_id.is_empty() {
+                        "NNTP provider".to_string()
+                    } else {
+                        res.provider_id.clone()
+                    };
+                    vol_segs_err[meta.vol_idx] += 1;
+                    vol_per_server[meta.vol_idx]
+                        .entry(srv.clone())
+                        .or_default()
+                        .err += 1;
+                    acc.overall_per_server.entry(srv.clone()).or_default().err += 1;
+                    tracing::trace!(
+                        component = "par2",
+                        nzo_id = %self.nzo_id,
+                        server = %srv,
+                        volume = %vol_name,
+                        seg = meta.seg_number,
+                        outcome = "provider_limit",
+                        reason = %reason,
+                        "PAR2 recovery segment deferred/limited"
+                    );
+                    let scope = self.pool.wait_scope_for_server_name(&srv);
+                    if scope == ProviderWaitScope::JobOnly {
+                        if deferred_par2_fallback.is_none() {
+                            let epoch = self.pool.provider_success_epoch(&srv);
+                            deferred_par2_fallback = Some((srv, reason.clone(), epoch));
+                        }
+                        continue;
+                    }
+                    let success_epoch_at_failure = self.pool.provider_success_epoch(&srv);
+                    let (retry_after_secs, manual_resume_required, wave_id) =
+                        self.pool.next_escalated_pause_for_server_name(&srv);
+                    stream_pause = Some(Par2FetchPause::TemporaryLimit(
+                        TemporaryProviderUnavailable {
+                            server_name: srv,
+                            reason: reason.clone(),
+                            retry_after_secs,
+                            manual_resume_required,
+                            scope,
+                            wave_id,
+                            from_active_backoff: false,
+                            success_epoch_at_failure,
+                            single_retry_only: false,
+                        },
+                    ));
+                    control.request_stop_sending();
+                    break;
+                }
+                if let Err(NntpError::AuthFailed(ref reason)) = res.outcome {
+                    let srv = if res.provider_id.is_empty() {
+                        "NNTP provider".to_string()
+                    } else {
+                        res.provider_id.clone()
+                    };
+                    vol_segs_err[meta.vol_idx] += 1;
+                    vol_per_server[meta.vol_idx]
+                        .entry(srv.clone())
+                        .or_default()
+                        .err += 1;
+                    acc.overall_per_server.entry(srv.clone()).or_default().err += 1;
+                    tracing::trace!(
+                        component = "par2",
+                        nzo_id = %self.nzo_id,
+                        server = %srv,
+                        volume = %vol_name,
+                        seg = meta.seg_number,
+                        outcome = "auth_failed",
+                        reason = %reason,
+                        "PAR2 recovery segment auth failed"
+                    );
+                    stream_pause = Some(Par2FetchPause::AuthFailure(ProviderAuthFailure {
+                        server_name: srv,
+                        reason: reason.clone(),
+                    }));
+                    control.request_stop_sending();
+                    break;
+                }
+
+                let primary_srv = res.provider_id.clone();
+                let decoded_frame: Option<YencFrame> = match (res.outcome, res.decoded) {
+                    (Ok(_), Some(Ok(frame))) => {
+                        let srv = if primary_srv.is_empty() {
+                            "unknown".to_string()
+                        } else {
+                            primary_srv
+                        };
+                        vol_segs_ok[meta.vol_idx] += 1;
+                        let v_entry = vol_per_server[meta.vol_idx].entry(srv.clone()).or_default();
+                        v_entry.ok += 1;
+                        v_entry.wire_bytes = v_entry.wire_bytes.saturating_add(wire_bytes);
+                        let o_entry = acc.overall_per_server.entry(srv.clone()).or_default();
+                        o_entry.ok += 1;
+                        o_entry.wire_bytes = o_entry.wire_bytes.saturating_add(wire_bytes);
+                        tracing::trace!(
+                            component = "par2",
+                            nzo_id = %self.nzo_id,
+                            server = %srv,
+                            volume = %vol_name,
+                            seg = meta.seg_number,
+                            decoded_bytes = frame.data.len(),
+                            wire_bytes,
+                            outcome = "ok",
+                            "PAR2 recovery segment fetched"
+                        );
+                        Some(frame)
+                    }
+                    (Ok(raw), None) => {
+                        let srv = if primary_srv.is_empty() {
+                            "unknown".to_string()
+                        } else {
+                            primary_srv
+                        };
+                        match decode_yenc(&raw) {
+                            Ok(frame) => {
+                                vol_segs_ok[meta.vol_idx] += 1;
+                                let v_entry =
+                                    vol_per_server[meta.vol_idx].entry(srv.clone()).or_default();
+                                v_entry.ok += 1;
+                                v_entry.wire_bytes = v_entry.wire_bytes.saturating_add(wire_bytes);
+                                let o_entry =
+                                    acc.overall_per_server.entry(srv.clone()).or_default();
+                                o_entry.ok += 1;
+                                o_entry.wire_bytes = o_entry.wire_bytes.saturating_add(wire_bytes);
+                                tracing::trace!(
+                                    component = "par2",
+                                    nzo_id = %self.nzo_id,
+                                    server = %srv,
+                                    volume = %vol_name,
+                                    seg = meta.seg_number,
+                                    decoded_bytes = frame.data.len(),
+                                    wire_bytes,
+                                    outcome = "ok",
+                                    "PAR2 recovery segment fetched"
+                                );
+                                Some(frame)
+                            }
+                            Err(e) => {
+                                vol_segs_err[meta.vol_idx] += 1;
+                                let v_entry =
+                                    vol_per_server[meta.vol_idx].entry(srv.clone()).or_default();
+                                v_entry.err += 1;
+                                v_entry.wire_bytes = v_entry.wire_bytes.saturating_add(wire_bytes);
+                                let o_entry =
+                                    acc.overall_per_server.entry(srv.clone()).or_default();
+                                o_entry.err += 1;
+                                o_entry.wire_bytes = o_entry.wire_bytes.saturating_add(wire_bytes);
+                                tracing::trace!(
+                                    component = "par2",
+                                    nzo_id = %self.nzo_id,
+                                    server = %srv,
+                                    volume = %vol_name,
+                                    seg = meta.seg_number,
+                                    outcome = "yenc_error",
+                                    reason = %e,
+                                    "PAR2 recovery segment yEnc decode failed"
+                                );
+                                None
+                            }
+                        }
+                    }
+                    (Ok(_), Some(Err(e))) => {
+                        let srv = if primary_srv.is_empty() {
+                            "unknown".to_string()
+                        } else {
+                            primary_srv
+                        };
+                        vol_segs_err[meta.vol_idx] += 1;
+                        let v_entry = vol_per_server[meta.vol_idx].entry(srv.clone()).or_default();
+                        v_entry.err += 1;
+                        v_entry.wire_bytes = v_entry.wire_bytes.saturating_add(wire_bytes);
+                        let o_entry = acc.overall_per_server.entry(srv.clone()).or_default();
+                        o_entry.err += 1;
+                        o_entry.wire_bytes = o_entry.wire_bytes.saturating_add(wire_bytes);
+                        tracing::debug!(
+                            component = "par2",
+                            nzo_id = %self.nzo_id,
+                            server = %srv,
+                            volume = %vol_name,
+                            seg = meta.seg_number,
+                            outcome = "yenc_error",
+                            reason = %e,
+                            "PAR2 recovery segment yEnc decode failed"
+                        );
+                        None
+                    }
+                    (Err(NntpError::CorruptPayload(reason)), _) => {
+                        let srv = if primary_srv.is_empty() {
+                            "unknown".to_string()
+                        } else {
+                            primary_srv
+                        };
+                        vol_segs_err[meta.vol_idx] += 1;
+                        let v_entry = vol_per_server[meta.vol_idx].entry(srv.clone()).or_default();
+                        v_entry.err += 1;
+                        v_entry.wire_bytes = v_entry.wire_bytes.saturating_add(wire_bytes);
+                        let o_entry = acc.overall_per_server.entry(srv.clone()).or_default();
+                        o_entry.err += 1;
+                        o_entry.wire_bytes = o_entry.wire_bytes.saturating_add(wire_bytes);
+                        tracing::debug!(
+                            component = "par2",
+                            nzo_id = %self.nzo_id,
+                            server = %srv,
+                            volume = %vol_name,
+                            seg = meta.seg_number,
+                            outcome = "corrupt_payload",
+                            reason = %reason,
+                            "PAR2 recovery segment corrupt across all providers"
+                        );
+                        None
+                    }
+                    (Err(NntpError::ArticleNotFound), _) => {
+                        let srv = if primary_srv.is_empty() {
+                            "all_servers".to_string()
+                        } else {
+                            primary_srv
+                        };
+                        vol_segs_missing[meta.vol_idx] += 1;
+                        vol_per_server[meta.vol_idx]
+                            .entry(srv.clone())
+                            .or_default()
+                            .missing += 1;
+                        acc.overall_per_server
+                            .entry(srv.clone())
+                            .or_default()
+                            .missing += 1;
+                        tracing::trace!(
+                            component = "par2",
+                            nzo_id = %self.nzo_id,
+                            server = %srv,
+                            volume = %vol_name,
+                            seg = meta.seg_number,
+                            outcome = "missing_430",
+                            "PAR2 recovery segment missing (430)"
+                        );
+                        None
+                    }
+                    (Err(err), _) => {
+                        let srv = if primary_srv.is_empty() {
+                            "unknown".to_string()
+                        } else {
+                            primary_srv
+                        };
+                        vol_segs_err[meta.vol_idx] += 1;
+                        let v_entry = vol_per_server[meta.vol_idx].entry(srv.clone()).or_default();
+                        v_entry.err += 1;
+                        v_entry.wire_bytes = v_entry.wire_bytes.saturating_add(wire_bytes);
+                        let o_entry = acc.overall_per_server.entry(srv.clone()).or_default();
+                        o_entry.err += 1;
+                        o_entry.wire_bytes = o_entry.wire_bytes.saturating_add(wire_bytes);
+                        tracing::trace!(
+                            component = "par2",
+                            nzo_id = %self.nzo_id,
+                            server = %srv,
+                            volume = %vol_name,
+                            seg = meta.seg_number,
+                            outcome = "error",
+                            reason = %err,
+                            "PAR2 recovery segment fetch error"
+                        );
+                        None
+                    }
+                };
+                progress
+                    .done_bytes
+                    .fetch_add(meta.declared_bytes, Ordering::Relaxed);
+                if decoded_frame.is_none() {
+                    progress
+                        .missing_bytes
+                        .fetch_add(meta.declared_bytes, Ordering::Relaxed);
+                    progress
+                        .failed_recovery_bytes
+                        .fetch_add(meta.declared_bytes, Ordering::Relaxed);
+                }
+
+                if let Some(frame) = decoded_frame {
+                    let decoded_len = frame.data.len() as u64;
+                    if let Ok(accepted_new) = assemblers[meta.vol_idx].write_segment(
+                        meta.seg_number,
+                        frame.offset,
+                        frame.data,
+                        frame.actual_crc32,
+                        frame.total_size,
+                        frame.declared_file_crc32,
+                    ) {
+                        verified_batches[meta.vol_idx].push((
+                            meta.seg_number,
+                            frame.offset,
+                            decoded_len,
+                            frame.actual_crc32,
+                        ));
+                        if accepted_new {
+                            vol_bytes[meta.vol_idx] =
+                                vol_bytes[meta.vol_idx].saturating_add(decoded_len);
+                        }
+                    }
+                }
+            }
+
+            drop(res_rx);
+            let _ = feeder.await;
+            if let Ok(summary) = stream_handle.await {
+                self.push_provider_warnings(&summary.provider_warnings);
+                if stream_pause.is_none() {
+                    if let Some(rf) = summary.required_failure.clone() {
+                        stream_pause = Some(Par2FetchPause::RequiredServer(rf));
+                    } else if let Some(tu) = summary.temporary_unavailable.clone().or_else(|| {
+                        deferred_par2_fallback.map(|(srv, reason, success_epoch_at_failure)| {
+                            let (retry_after_secs, manual_resume_required, wave_id) =
+                                self.pool.next_escalated_pause_for_server_name(&srv);
+                            let scope = self.pool.wait_scope_for_server_name(&srv);
+                            TemporaryProviderUnavailable {
+                                server_name: srv,
+                                reason,
+                                retry_after_secs,
+                                manual_resume_required,
+                                scope,
+                                wave_id,
+                                from_active_backoff: false,
+                                success_epoch_at_failure,
+                                single_retry_only: false,
+                            }
+                        })
+                    }) {
+                        stream_pause = Some(Par2FetchPause::TemporaryLimit(tu));
+                    } else if let Some(af) = summary.auth_failure.clone() {
+                        stream_pause = Some(Par2FetchPause::AuthFailure(af));
+                    }
+                }
+                stream_summary = summary;
+            }
+            shutdown_watcher.abort();
+
+            if self.shutdown_requested.load(Ordering::Acquire) {
+                tracing::info!(
+                    component = "par2",
+                    nzo_id = %self.nzo_id,
+                    set_id = %ctx.set_id_short,
+                    complete_volumes = acc.complete_volumes,
+                    partial_volumes = acc.partial_volumes,
+                    failed_volumes = acc.failed_volumes,
+                    fetched_slices = acc.fetched_slices,
+                    bytes_downloaded = acc.total_fetched_bytes,
+                    elapsed_ms = ctx.fetch_start.elapsed().as_millis() as u64,
+                    per_server = %format_par2_server_counts(&acc.overall_per_server),
+                    pause_reason = "shutdown_or_cancelled",
+                    "PAR2 recovery fetch aborted"
+                );
+                return Err(NzbError::Cancelled);
+            }
+
+            if let Some(pause) = stream_pause {
+                let pause_desc = describe_par2_pause(&pause);
+                // Persist any verified segments already fetched, but do NOT mark incomplete
+                // volumes completed so they resume cleanly once the provider recovers.
+                for (vol_idx, (vol, mut asm)) in batch_vols.into_iter().zip(assemblers).enumerate()
+                {
+                    let vbatch = &verified_batches[vol_idx];
+                    let vbytes = vol_bytes[vol_idx];
+                    if !vbatch.is_empty() || vbytes > 0 {
+                        let _ = self.store.mark_segments_verified_batch(
+                            &self.nzo_id,
+                            vol.file_index,
+                            vbatch,
+                            vbytes,
+                        );
+                    }
+                    let total_verified = vol_prior_verified[vol_idx] + vbatch.len();
+                    if total_verified >= vol_expected_segs[vol_idx]
+                        && vol_expected_segs[vol_idx] > 0
+                        && asm.finalize().is_ok()
+                    {
+                        let _ = self.store.update_job_file_meta(
+                            &self.nzo_id,
+                            vol.file_index,
+                            asm.total_size(),
+                            asm.declared_file_crc32(),
+                            true,
+                        );
+                    } else if !vbatch.is_empty() {
+                        let _ = asm.flush_all();
+                        let _ = self.store.update_job_file_meta(
+                            &self.nzo_id,
+                            vol.file_index,
+                            asm.total_size(),
+                            asm.declared_file_crc32(),
+                            false,
+                        );
+                    }
+                }
+                tracing::warn!(
+                    component = "par2",
+                    nzo_id = %self.nzo_id,
+                    set_id = %ctx.set_id_short,
+                    complete_volumes = acc.complete_volumes,
+                    partial_volumes = acc.partial_volumes,
+                    failed_volumes = acc.failed_volumes,
+                    fetched_slices = acc.fetched_slices,
+                    bytes_downloaded = acc.total_fetched_bytes,
+                    elapsed_ms = ctx.fetch_start.elapsed().as_millis() as u64,
+                    per_server = %format_par2_server_counts(&acc.overall_per_server),
+                    pause_reason = %pause_desc,
+                    "PAR2 recovery fetch paused/deferred"
+                );
+                *self.paused_outcome.lock() = Some(pause);
+                return Err(NzbError::Cancelled);
+            }
+            let _ = stream_summary;
+        }
+
+        let mut vol_log_metas: Vec<Par2VolLogMeta> = Vec::with_capacity(batch_vols.len());
+        let mut disk_targets: Vec<(usize, PathBuf, bool)> = Vec::with_capacity(batch_vols.len());
+
+        for (vol_idx, (vol, mut asm)) in batch_vols.into_iter().zip(assemblers).enumerate() {
+            let vbatch = &verified_batches[vol_idx];
+            let vbytes = vol_bytes[vol_idx];
+            if !vbatch.is_empty() || vbytes > 0 {
+                let _ = self.store.mark_segments_verified_batch(
+                    &self.nzo_id,
+                    vol.file_index,
+                    vbatch,
+                    vbytes,
+                );
+                acc.total_fetched_bytes = acc.total_fetched_bytes.saturating_add(vbytes);
+            }
+
+            let segments_ok = vol_prior_verified[vol_idx] + vol_segs_ok[vol_idx];
+            let segments_missing = vol_segs_missing[vol_idx];
+            let segments_err = vol_segs_err[vol_idx];
+            let segments_total = vol_expected_segs[vol_idx];
+            let expected_bytes = asm.total_size().unwrap_or(vol.declared_bytes);
+            let per_server = format_par2_server_counts(&vol_per_server[vol_idx]);
+
+            let (status, bytes_written) = if asm.finalize().is_ok() {
+                let _ = self.store.update_job_file_meta(
+                    &self.nzo_id,
+                    vol.file_index,
+                    asm.total_size(),
+                    asm.declared_file_crc32(),
+                    true,
+                );
+                let disk_bytes = std::fs::metadata(&vol_paths[vol_idx])
+                    .map(|m| m.len())
+                    .unwrap_or(vbytes);
+                disk_targets.push((vol_idx, vol_paths[vol_idx].clone(), true));
+                acc.complete_volumes += 1;
+                ("complete", disk_bytes)
+            } else {
+                let _ = asm.flush_all();
+                asm.close_open_file();
+                let disk_bytes = std::fs::metadata(&vol_paths[vol_idx])
+                    .ok()
+                    .filter(|m| m.is_file())
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+                if disk_bytes > 0 {
+                    if !vbatch.is_empty() {
+                        let _ = self.store.update_job_file_meta(
+                            &self.nzo_id,
+                            vol.file_index,
+                            asm.total_size(),
+                            asm.declared_file_crc32(),
+                            false,
+                        );
+                    }
+                    disk_targets.push((vol_idx, vol_paths[vol_idx].clone(), false));
+                    acc.partial_volumes += 1;
+                    ("partial", disk_bytes)
+                } else {
+                    acc.failed_volumes += 1;
+                    ("failed", 0)
+                }
+            };
+            vol_log_metas.push(Par2VolLogMeta {
+                filename: vol.filename,
+                status,
+                segments_ok,
+                segments_missing,
+                segments_err,
+                segments_total,
+                bytes_written,
+                expected_bytes,
+                per_server,
+            });
+        }
+
+        Ok(Par2FetchBatchResult {
+            vol_log_metas,
+            disk_targets,
+        })
+    }
+}
+
+impl Par2VolumeFetcher for EnginePar2Fetcher {
+    async fn fetch_recovery_volumes(
+        &self,
+        target_set_id: [u8; 16],
+        needed_slices: usize,
+    ) -> Result<Par2RecoveryFetchReport> {
+        let fetch_start = Instant::now();
+        let set_id_short = format!(
+            "{:02x}{:02x}{:02x}{:02x}",
+            target_set_id[0], target_set_id[1], target_set_id[2], target_set_id[3]
+        );
+        let cfg = self.cfg.clone();
+        let files = self.store.get_job_files(&self.nzo_id)?;
+        let _fetch_active = FetchActiveGuard(&self.progress, &self.store);
+        self.init_fetch_progress(&files)?;
         let all_remaining: Vec<JobFileRecord> = files
             .into_iter()
             .filter(|f| !f.deleted && f.is_par2_recovery && !f.completed)
@@ -1729,7 +2513,12 @@ impl Par2VolumeFetcher for EnginePar2Fetcher {
 
         // Prioritize recovery volumes whose base stem matches an already-downloaded `.par2`
         // file belonging to `target_set_id` so multi-set jobs fetch only the needed set first.
-        let target_stems = find_par2_stems_for_set(&self.work_dir, target_set_id);
+        let work_dir_stems = self.work_dir.clone();
+        let target_stems = tokio::task::spawn_blocking(move || {
+            find_par2_stems_for_set(&work_dir_stems, target_set_id)
+        })
+        .await
+        .unwrap_or_default();
         let mut matching_vols: Vec<JobFileRecord> = Vec::new();
         let mut fallback_vols: Vec<JobFileRecord> = Vec::new();
         for vol in all_remaining {
@@ -1759,17 +2548,12 @@ impl Par2VolumeFetcher for EnginePar2Fetcher {
             );
         }
 
-        let mut complete_volumes = 0usize;
-        let mut partial_volumes = 0usize;
-        let mut failed_volumes = 0usize;
-        let mut total_fetched_bytes = 0u64;
-        let mut fetched_slices_for_target = 0usize;
-        let mut overall_per_server: BTreeMap<String, Par2ServerSegCounts> = BTreeMap::new();
+        let mut acc = Par2FetchAccum::default();
         let mut batch_round = 0usize;
 
         while !matching_vols.is_empty() || !fallback_vols.is_empty() {
-            if fetched_slices_for_target >= needed_slices
-                && (complete_volumes > 0 || partial_volumes > 0)
+            if acc.fetched_slices >= needed_slices
+                && (acc.complete_volumes > 0 || acc.partial_volumes > 0)
             {
                 break;
             }
@@ -1778,13 +2562,13 @@ impl Par2VolumeFetcher for EnginePar2Fetcher {
                     component = "par2",
                     nzo_id = %self.nzo_id,
                     set_id = %set_id_short,
-                    complete_volumes,
-                    partial_volumes,
-                    failed_volumes,
-                    fetched_slices = fetched_slices_for_target,
-                    bytes_downloaded = total_fetched_bytes,
+                    complete_volumes = acc.complete_volumes,
+                    partial_volumes = acc.partial_volumes,
+                    failed_volumes = acc.failed_volumes,
+                    fetched_slices = acc.fetched_slices,
+                    bytes_downloaded = acc.total_fetched_bytes,
                     elapsed_ms = fetch_start.elapsed().as_millis() as u64,
-                    per_server = %format_par2_server_counts(&overall_per_server),
+                    per_server = %format_par2_server_counts(&acc.overall_per_server),
                     pause_reason = "shutdown_or_cancelled",
                     "PAR2 recovery fetch aborted"
                 );
@@ -1797,9 +2581,7 @@ impl Par2VolumeFetcher for EnginePar2Fetcher {
                 .chain(fallback_vols.iter())
                 .filter_map(|v| parse_par2_volume_slice_count(&v.filename))
                 .sum();
-            let want_slices = needed_slices
-                .saturating_sub(fetched_slices_for_target)
-                .max(1);
+            let want_slices = needed_slices.saturating_sub(acc.fetched_slices).max(1);
             let active_pool = if !matching_vols.is_empty() {
                 &mut matching_vols
             } else {
@@ -1811,706 +2593,20 @@ impl Par2VolumeFetcher for EnginePar2Fetcher {
             }
             batch_round += 1;
 
-            struct RecoverySegMeta {
-                vol_idx: usize,
-                seg_number: u32,
-                declared_bytes: u64,
-            }
-
-            let mut assemblers: Vec<FileAssembler> = Vec::with_capacity(batch_vols.len());
-            let mut verified_batches: Vec<Vec<(u32, u64, u64, u32)>> =
-                Vec::with_capacity(batch_vols.len());
-            let mut vol_bytes: Vec<u64> = vec![0u64; batch_vols.len()];
-            let mut vol_expected_segs: Vec<usize> = vec![0usize; batch_vols.len()];
-            let mut vol_prior_verified: Vec<usize> = vec![0usize; batch_vols.len()];
-            let mut vol_paths: Vec<PathBuf> = Vec::with_capacity(batch_vols.len());
-            let mut vol_segs_ok: Vec<usize> = vec![0usize; batch_vols.len()];
-            let mut vol_segs_missing: Vec<usize> = vec![0usize; batch_vols.len()];
-            let mut vol_segs_err: Vec<usize> = vec![0usize; batch_vols.len()];
-            let mut vol_per_server: Vec<BTreeMap<String, Par2ServerSegCounts>> =
-                vec![BTreeMap::new(); batch_vols.len()];
-            let mut work_items: Vec<DynamicWorkItem> = Vec::new();
-            let mut work_meta: Vec<RecoverySegMeta> = Vec::new();
-            let mut default_group: Option<String> = None;
-
-            for (vol_idx, vol) in batch_vols.iter().enumerate() {
-                let segs = self.store.get_file_segments(&self.nzo_id, vol.file_index)?;
-                let grp = vol.groups.first().cloned();
-                if default_group.is_none() {
-                    default_group = grp.clone();
-                }
-                let fpath = self.work_dir.join(&vol.filename);
-                let mut asm = FileAssembler::new(
-                    fpath.clone(),
-                    cfg.direct_write,
-                    cfg.article_cache_limit_bytes,
-                    self.limiter.metrics.clone(),
-                );
-                let persisted_verified = self
-                    .store
-                    .get_verified_segments_for_file(&self.nzo_id, vol.file_index)?;
-                let mut kept_segs: HashSet<u32> = HashSet::new();
-                if !persisted_verified.is_empty() {
-                    let file_total_size = vol.actual_total_size;
-                    let file_declared_crc32 = vol.declared_crc32;
-                    let span = tracing::Span::current();
-                    let (reconciled_asm, rep) = tokio::task::spawn_blocking(move || {
-                        let _enter = span.enter();
-                        let rep = asm.reconcile_from_disk(
-                            file_total_size,
-                            file_declared_crc32,
-                            persisted_verified,
-                        );
-                        rep.map(|r| (asm, r))
-                    })
-                    .await
-                    .map_err(|je| {
-                        NzbError::Storage(format!("PAR2 disk reconcile worker panicked: {je}"))
-                    })??;
-                    asm = reconciled_asm;
-                    for seg_num in rep.kept_segments {
-                        kept_segs.insert(seg_num);
-                    }
-                    if !rep.invalidated_segments.is_empty() {
-                        let reset_batch: Vec<(u32, SegmentState, u32)> = rep
-                            .invalidated_segments
-                            .into_iter()
-                            .map(|bad_seg| (bad_seg, SegmentState::Pending, 0))
-                            .collect();
-                        self.store.mark_segments_state_batch(
-                            &self.nzo_id,
-                            vol.file_index,
-                            &reset_batch,
-                        )?;
-                    }
-                }
-                vol_prior_verified[vol_idx] = kept_segs.len();
-                assemblers.push(asm);
-                verified_batches.push(Vec::with_capacity(segs.len()));
-                vol_paths.push(fpath);
-                vol_expected_segs[vol_idx] = segs.len();
-
-                for seg in segs {
-                    if kept_segs.contains(&seg.seg_number) {
-                        continue;
-                    }
-                    let mid = format!(
-                        "<{}>",
-                        seg.message_id.trim_matches(|c| c == '<' || c == '>')
-                    );
-                    let id = work_meta.len();
-                    work_meta.push(RecoverySegMeta {
-                        vol_idx,
-                        seg_number: seg.seg_number,
-                        declared_bytes: seg.declared_bytes,
-                    });
-                    work_items.push(DynamicWorkItem {
-                        item: FetchWorkItem {
-                            id,
-                            message_id: mid,
-                            expected_bytes: seg.declared_bytes as usize,
-                        },
-                        group: grp.clone(),
-                        excluded_servers: Vec::new(),
-                    });
-                }
-            }
-
-            let selected_segments = work_items.len();
-            let selected_bytes: u64 = work_meta.iter().map(|m| m.declared_bytes).sum();
-            tracing::info!(
-                component = "par2",
-                nzo_id = %self.nzo_id,
-                set_id = %set_id_short,
-                round = batch_round,
-                needed_slices = want_slices,
-                candidate_vols = candidate_vols_now,
-                candidate_slices_total = candidate_slices_now,
-                selected_vols = %format_selected_par2_vols(&batch_vols),
-                selected_segments,
-                selected_bytes,
-                "PAR2 recovery fetch started"
-            );
-
-            if !work_items.is_empty() {
-                let batch_bytes = selected_bytes;
-                progress
-                    .selected_bytes
-                    .fetch_add(batch_bytes, Ordering::Relaxed);
-                if !progress.active.swap(true, Ordering::AcqRel) {
-                    let _ = self.store.bump_history_update();
-                }
-                let total_items = work_items.len();
-                let chan_cap = total_items.clamp(32, 512);
-                let (work_tx, work_rx) = mpsc::channel::<DynamicWorkItem>(chan_cap);
-                let (res_tx, mut res_rx) = mpsc::channel::<FetchWorkResult>(chan_cap);
-                let control = StreamControl::new();
-
-                let shutdown_flag = Arc::clone(&self.shutdown_requested);
-                let shutdown_ctrl = control.clone();
-                let shutdown_watcher = tokio::spawn(async move {
-                    let mut interval = tokio::time::interval(Duration::from_millis(10));
-                    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                    loop {
-                        interval.tick().await;
-                        if shutdown_flag.load(Ordering::Acquire) {
-                            shutdown_ctrl.request_abort();
-                            break;
-                        }
-                    }
-                });
-
-                let feeder_ctrl = control.clone();
-                let feeder = tokio::spawn(async move {
-                    for w in work_items {
-                        if feeder_ctrl.is_stop_sending() || work_tx.send(w).await.is_err() {
-                            break;
-                        }
-                    }
-                });
-
-                let stream_opts = FetchStreamOptions {
-                    group: default_group,
-                    post_date: self.post_date,
-                    excluded_servers: HashSet::new(),
-                    max_connections: total_items.max(1),
-                    decode_yenc: true,
-                    high_priority: true,
-                };
-                let pool = Arc::clone(&self.pool);
-                let stream_ctrl = control.clone();
-                let stream_handle = tokio::spawn(async move {
-                    pool.fetch_stream_dynamic(work_rx, stream_opts, res_tx, stream_ctrl)
-                        .await
-                });
-
-                let mut stream_pause: Option<Par2FetchPause> = None;
-                let mut deferred_par2_fallback: Option<(String, String, u64)> = None;
-                let mut stream_summary = nzbrush_nntp::pool::FetchStreamSummary::default();
-
-                while let Some(res) = res_rx.recv().await {
-                    if self.shutdown_requested.load(Ordering::Acquire) {
-                        control.request_abort();
-                        break;
-                    }
-                    let Some(meta) = work_meta.get(res.id) else {
-                        continue;
-                    };
-                    let vol_name = batch_vols[meta.vol_idx].filename.as_str();
-                    let wire_bytes = res.wire_bytes;
-
-                    if let Err(
-                        NntpError::ConnectionLimit(ref reason)
-                        | NntpError::TemporaryAuthUnavailable(ref reason)
-                        | NntpError::ProviderDeferred(ref reason),
-                    ) = res.outcome
-                    {
-                        let srv = if res.provider_id.is_empty() {
-                            "NNTP provider".to_string()
-                        } else {
-                            res.provider_id.clone()
-                        };
-                        vol_segs_err[meta.vol_idx] += 1;
-                        vol_per_server[meta.vol_idx]
-                            .entry(srv.clone())
-                            .or_default()
-                            .err += 1;
-                        overall_per_server.entry(srv.clone()).or_default().err += 1;
-                        tracing::trace!(
-                            component = "par2",
-                            nzo_id = %self.nzo_id,
-                            server = %srv,
-                            volume = %vol_name,
-                            seg = meta.seg_number,
-                            outcome = "provider_limit",
-                            reason = %reason,
-                            "PAR2 recovery segment deferred/limited"
-                        );
-                        let scope = self.pool.wait_scope_for_server_name(&srv);
-                        if scope == ProviderWaitScope::JobOnly {
-                            if deferred_par2_fallback.is_none() {
-                                let epoch = self.pool.provider_success_epoch(&srv);
-                                deferred_par2_fallback = Some((srv, reason.clone(), epoch));
-                            }
-                            continue;
-                        }
-                        let success_epoch_at_failure = self.pool.provider_success_epoch(&srv);
-                        let (retry_after_secs, manual_resume_required, wave_id) =
-                            self.pool.next_escalated_pause_for_server_name(&srv);
-                        stream_pause = Some(Par2FetchPause::TemporaryLimit(
-                            TemporaryProviderUnavailable {
-                                server_name: srv,
-                                reason: reason.clone(),
-                                retry_after_secs,
-                                manual_resume_required,
-                                scope,
-                                wave_id,
-                                from_active_backoff: false,
-                                success_epoch_at_failure,
-                                single_retry_only: false,
-                            },
-                        ));
-                        control.request_stop_sending();
-                        break;
-                    }
-                    if let Err(NntpError::AuthFailed(ref reason)) = res.outcome {
-                        let srv = if res.provider_id.is_empty() {
-                            "NNTP provider".to_string()
-                        } else {
-                            res.provider_id.clone()
-                        };
-                        vol_segs_err[meta.vol_idx] += 1;
-                        vol_per_server[meta.vol_idx]
-                            .entry(srv.clone())
-                            .or_default()
-                            .err += 1;
-                        overall_per_server.entry(srv.clone()).or_default().err += 1;
-                        tracing::trace!(
-                            component = "par2",
-                            nzo_id = %self.nzo_id,
-                            server = %srv,
-                            volume = %vol_name,
-                            seg = meta.seg_number,
-                            outcome = "auth_failed",
-                            reason = %reason,
-                            "PAR2 recovery segment auth failed"
-                        );
-                        stream_pause = Some(Par2FetchPause::AuthFailure(ProviderAuthFailure {
-                            server_name: srv,
-                            reason: reason.clone(),
-                        }));
-                        control.request_stop_sending();
-                        break;
-                    }
-
-                    let primary_srv = res.provider_id.clone();
-                    let decoded_frame: Option<YencFrame> = match (res.outcome, res.decoded) {
-                        (Ok(_), Some(Ok(frame))) => {
-                            let srv = if primary_srv.is_empty() {
-                                "unknown".to_string()
-                            } else {
-                                primary_srv
-                            };
-                            vol_segs_ok[meta.vol_idx] += 1;
-                            let v_entry =
-                                vol_per_server[meta.vol_idx].entry(srv.clone()).or_default();
-                            v_entry.ok += 1;
-                            v_entry.wire_bytes = v_entry.wire_bytes.saturating_add(wire_bytes);
-                            let o_entry = overall_per_server.entry(srv.clone()).or_default();
-                            o_entry.ok += 1;
-                            o_entry.wire_bytes = o_entry.wire_bytes.saturating_add(wire_bytes);
-                            tracing::trace!(
-                                component = "par2",
-                                nzo_id = %self.nzo_id,
-                                server = %srv,
-                                volume = %vol_name,
-                                seg = meta.seg_number,
-                                decoded_bytes = frame.data.len(),
-                                wire_bytes,
-                                outcome = "ok",
-                                "PAR2 recovery segment fetched"
-                            );
-                            Some(frame)
-                        }
-                        (Ok(raw), None) => {
-                            let srv = if primary_srv.is_empty() {
-                                "unknown".to_string()
-                            } else {
-                                primary_srv
-                            };
-                            match decode_yenc(&raw) {
-                                Ok(frame) => {
-                                    vol_segs_ok[meta.vol_idx] += 1;
-                                    let v_entry = vol_per_server[meta.vol_idx]
-                                        .entry(srv.clone())
-                                        .or_default();
-                                    v_entry.ok += 1;
-                                    v_entry.wire_bytes =
-                                        v_entry.wire_bytes.saturating_add(wire_bytes);
-                                    let o_entry =
-                                        overall_per_server.entry(srv.clone()).or_default();
-                                    o_entry.ok += 1;
-                                    o_entry.wire_bytes =
-                                        o_entry.wire_bytes.saturating_add(wire_bytes);
-                                    tracing::trace!(
-                                        component = "par2",
-                                        nzo_id = %self.nzo_id,
-                                        server = %srv,
-                                        volume = %vol_name,
-                                        seg = meta.seg_number,
-                                        decoded_bytes = frame.data.len(),
-                                        wire_bytes,
-                                        outcome = "ok",
-                                        "PAR2 recovery segment fetched"
-                                    );
-                                    Some(frame)
-                                }
-                                Err(e) => {
-                                    vol_segs_err[meta.vol_idx] += 1;
-                                    let v_entry = vol_per_server[meta.vol_idx]
-                                        .entry(srv.clone())
-                                        .or_default();
-                                    v_entry.err += 1;
-                                    v_entry.wire_bytes =
-                                        v_entry.wire_bytes.saturating_add(wire_bytes);
-                                    let o_entry =
-                                        overall_per_server.entry(srv.clone()).or_default();
-                                    o_entry.err += 1;
-                                    o_entry.wire_bytes =
-                                        o_entry.wire_bytes.saturating_add(wire_bytes);
-                                    tracing::trace!(
-                                        component = "par2",
-                                        nzo_id = %self.nzo_id,
-                                        server = %srv,
-                                        volume = %vol_name,
-                                        seg = meta.seg_number,
-                                        outcome = "yenc_error",
-                                        reason = %e,
-                                        "PAR2 recovery segment yEnc decode failed"
-                                    );
-                                    None
-                                }
-                            }
-                        }
-                        (Ok(_), Some(Err(e))) => {
-                            let srv = if primary_srv.is_empty() {
-                                "unknown".to_string()
-                            } else {
-                                primary_srv
-                            };
-                            vol_segs_err[meta.vol_idx] += 1;
-                            let v_entry =
-                                vol_per_server[meta.vol_idx].entry(srv.clone()).or_default();
-                            v_entry.err += 1;
-                            v_entry.wire_bytes = v_entry.wire_bytes.saturating_add(wire_bytes);
-                            let o_entry = overall_per_server.entry(srv.clone()).or_default();
-                            o_entry.err += 1;
-                            o_entry.wire_bytes = o_entry.wire_bytes.saturating_add(wire_bytes);
-                            tracing::debug!(
-                                component = "par2",
-                                nzo_id = %self.nzo_id,
-                                server = %srv,
-                                volume = %vol_name,
-                                seg = meta.seg_number,
-                                outcome = "yenc_error",
-                                reason = %e,
-                                "PAR2 recovery segment yEnc decode failed"
-                            );
-                            None
-                        }
-                        (Err(NntpError::CorruptPayload(reason)), _) => {
-                            let srv = if primary_srv.is_empty() {
-                                "unknown".to_string()
-                            } else {
-                                primary_srv
-                            };
-                            vol_segs_err[meta.vol_idx] += 1;
-                            let v_entry =
-                                vol_per_server[meta.vol_idx].entry(srv.clone()).or_default();
-                            v_entry.err += 1;
-                            v_entry.wire_bytes = v_entry.wire_bytes.saturating_add(wire_bytes);
-                            let o_entry = overall_per_server.entry(srv.clone()).or_default();
-                            o_entry.err += 1;
-                            o_entry.wire_bytes = o_entry.wire_bytes.saturating_add(wire_bytes);
-                            tracing::debug!(
-                                component = "par2",
-                                nzo_id = %self.nzo_id,
-                                server = %srv,
-                                volume = %vol_name,
-                                seg = meta.seg_number,
-                                outcome = "corrupt_payload",
-                                reason = %reason,
-                                "PAR2 recovery segment corrupt across all providers"
-                            );
-                            None
-                        }
-                        (Err(NntpError::ArticleNotFound), _) => {
-                            let srv = if primary_srv.is_empty() {
-                                "all_servers".to_string()
-                            } else {
-                                primary_srv
-                            };
-                            vol_segs_missing[meta.vol_idx] += 1;
-                            vol_per_server[meta.vol_idx]
-                                .entry(srv.clone())
-                                .or_default()
-                                .missing += 1;
-                            overall_per_server.entry(srv.clone()).or_default().missing += 1;
-                            tracing::trace!(
-                                component = "par2",
-                                nzo_id = %self.nzo_id,
-                                server = %srv,
-                                volume = %vol_name,
-                                seg = meta.seg_number,
-                                outcome = "missing_430",
-                                "PAR2 recovery segment missing (430)"
-                            );
-                            None
-                        }
-                        (Err(err), _) => {
-                            let srv = if primary_srv.is_empty() {
-                                "unknown".to_string()
-                            } else {
-                                primary_srv
-                            };
-                            vol_segs_err[meta.vol_idx] += 1;
-                            vol_per_server[meta.vol_idx]
-                                .entry(srv.clone())
-                                .or_default()
-                                .err += 1;
-                            overall_per_server.entry(srv.clone()).or_default().err += 1;
-                            tracing::trace!(
-                                component = "par2",
-                                nzo_id = %self.nzo_id,
-                                server = %srv,
-                                volume = %vol_name,
-                                seg = meta.seg_number,
-                                outcome = "error",
-                                reason = %err,
-                                "PAR2 recovery segment fetch error"
-                            );
-                            None
-                        }
-                    };
-                    progress
-                        .done_bytes
-                        .fetch_add(meta.declared_bytes, Ordering::Relaxed);
-                    if decoded_frame.is_none() {
-                        progress
-                            .missing_bytes
-                            .fetch_add(meta.declared_bytes, Ordering::Relaxed);
-                        progress
-                            .failed_recovery_bytes
-                            .fetch_add(meta.declared_bytes, Ordering::Relaxed);
-                    }
-
-                    if let Some(frame) = decoded_frame {
-                        let decoded_len = frame.data.len() as u64;
-                        if let Ok(accepted_new) = assemblers[meta.vol_idx].write_segment(
-                            meta.seg_number,
-                            frame.offset,
-                            frame.data,
-                            frame.actual_crc32,
-                            frame.total_size,
-                            frame.declared_file_crc32,
-                        ) {
-                            verified_batches[meta.vol_idx].push((
-                                meta.seg_number,
-                                frame.offset,
-                                decoded_len,
-                                frame.actual_crc32,
-                            ));
-                            if accepted_new {
-                                vol_bytes[meta.vol_idx] =
-                                    vol_bytes[meta.vol_idx].saturating_add(decoded_len);
-                            }
-                        }
-                    }
-                }
-
-                drop(res_rx);
-                let _ = feeder.await;
-                if let Ok(summary) = stream_handle.await {
-                    self.push_provider_warnings(&summary.provider_warnings);
-                    if stream_pause.is_none() {
-                        if let Some(rf) = summary.required_failure.clone() {
-                            stream_pause = Some(Par2FetchPause::RequiredServer(rf));
-                        } else if let Some(tu) =
-                            summary.temporary_unavailable.clone().or_else(|| {
-                                deferred_par2_fallback.map(
-                                    |(srv, reason, success_epoch_at_failure)| {
-                                        let (retry_after_secs, manual_resume_required, wave_id) =
-                                            self.pool.next_escalated_pause_for_server_name(&srv);
-                                        let scope = self.pool.wait_scope_for_server_name(&srv);
-                                        TemporaryProviderUnavailable {
-                                            server_name: srv,
-                                            reason,
-                                            retry_after_secs,
-                                            manual_resume_required,
-                                            scope,
-                                            wave_id,
-                                            from_active_backoff: false,
-                                            success_epoch_at_failure,
-                                            single_retry_only: false,
-                                        }
-                                    },
-                                )
-                            })
-                        {
-                            stream_pause = Some(Par2FetchPause::TemporaryLimit(tu));
-                        } else if let Some(af) = summary.auth_failure.clone() {
-                            stream_pause = Some(Par2FetchPause::AuthFailure(af));
-                        }
-                    }
-                    stream_summary = summary;
-                }
-                shutdown_watcher.abort();
-
-                if self.shutdown_requested.load(Ordering::Acquire) {
-                    tracing::info!(
-                        component = "par2",
-                        nzo_id = %self.nzo_id,
-                        set_id = %set_id_short,
-                        complete_volumes,
-                        partial_volumes,
-                        failed_volumes,
-                        fetched_slices = fetched_slices_for_target,
-                        bytes_downloaded = total_fetched_bytes,
-                        elapsed_ms = fetch_start.elapsed().as_millis() as u64,
-                        per_server = %format_par2_server_counts(&overall_per_server),
-                        pause_reason = "shutdown_or_cancelled",
-                        "PAR2 recovery fetch aborted"
-                    );
-                    return Err(NzbError::Cancelled);
-                }
-
-                if let Some(pause) = stream_pause {
-                    let pause_desc = describe_par2_pause(&pause);
-                    // Persist any verified segments already fetched, but do NOT mark incomplete
-                    // volumes completed so they resume cleanly once the provider recovers.
-                    for (vol_idx, (vol, mut asm)) in
-                        batch_vols.into_iter().zip(assemblers).enumerate()
-                    {
-                        let vbatch = &verified_batches[vol_idx];
-                        let vbytes = vol_bytes[vol_idx];
-                        if !vbatch.is_empty() || vbytes > 0 {
-                            let _ = self.store.mark_segments_verified_batch(
-                                &self.nzo_id,
-                                vol.file_index,
-                                vbatch,
-                                vbytes,
-                            );
-                        }
-                        let total_verified = vol_prior_verified[vol_idx] + vbatch.len();
-                        if total_verified >= vol_expected_segs[vol_idx]
-                            && vol_expected_segs[vol_idx] > 0
-                            && asm.finalize().is_ok()
-                        {
-                            let _ = self.store.update_job_file_meta(
-                                &self.nzo_id,
-                                vol.file_index,
-                                asm.total_size(),
-                                asm.declared_file_crc32(),
-                                true,
-                            );
-                        } else if !vbatch.is_empty() {
-                            let _ = asm.flush_all();
-                            let _ = self.store.update_job_file_meta(
-                                &self.nzo_id,
-                                vol.file_index,
-                                asm.total_size(),
-                                asm.declared_file_crc32(),
-                                false,
-                            );
-                        }
-                    }
-                    tracing::warn!(
-                        component = "par2",
-                        nzo_id = %self.nzo_id,
-                        set_id = %set_id_short,
-                        complete_volumes,
-                        partial_volumes,
-                        failed_volumes,
-                        fetched_slices = fetched_slices_for_target,
-                        bytes_downloaded = total_fetched_bytes,
-                        elapsed_ms = fetch_start.elapsed().as_millis() as u64,
-                        per_server = %format_par2_server_counts(&overall_per_server),
-                        pause_reason = %pause_desc,
-                        "PAR2 recovery fetch paused/deferred"
-                    );
-                    *self.paused_outcome.lock() = Some(pause);
-                    return Err(NzbError::Cancelled);
-                }
-                let _ = stream_summary;
-            }
-
-            struct VolLogMeta {
-                filename: String,
-                status: &'static str,
-                segments_ok: usize,
-                segments_missing: usize,
-                segments_err: usize,
-                segments_total: usize,
-                bytes_written: u64,
-                expected_bytes: u64,
-                per_server: String,
-            }
-            let mut vol_log_metas: Vec<VolLogMeta> = Vec::with_capacity(batch_vols.len());
-            let mut slice_count_targets: Vec<(usize, PathBuf, bool)> =
-                Vec::with_capacity(batch_vols.len());
-
-            for (vol_idx, (vol, mut asm)) in batch_vols.into_iter().zip(assemblers).enumerate() {
-                let vbatch = &verified_batches[vol_idx];
-                let vbytes = vol_bytes[vol_idx];
-                if !vbatch.is_empty() || vbytes > 0 {
-                    let _ = self.store.mark_segments_verified_batch(
-                        &self.nzo_id,
-                        vol.file_index,
-                        vbatch,
-                        vbytes,
-                    );
-                    total_fetched_bytes = total_fetched_bytes.saturating_add(vbytes);
-                }
-
-                let segments_ok = vol_prior_verified[vol_idx] + vol_segs_ok[vol_idx];
-                let segments_missing = vol_segs_missing[vol_idx];
-                let segments_err = vol_segs_err[vol_idx];
-                let segments_total = vol_expected_segs[vol_idx];
-                let expected_bytes = asm.total_size().unwrap_or(vol.declared_bytes);
-                let per_server = format_par2_server_counts(&vol_per_server[vol_idx]);
-
-                let (status, bytes_written) = if asm.finalize().is_ok() {
-                    let _ = self.store.update_job_file_meta(
-                        &self.nzo_id,
-                        vol.file_index,
-                        asm.total_size(),
-                        asm.declared_file_crc32(),
-                        true,
-                    );
-                    let disk_bytes = std::fs::metadata(&vol_paths[vol_idx])
-                        .map(|m| m.len())
-                        .unwrap_or(vbytes);
-                    slice_count_targets.push((vol_idx, vol_paths[vol_idx].clone(), true));
-                    complete_volumes += 1;
-                    ("complete", disk_bytes)
-                } else {
-                    let _ = asm.flush_all();
-                    asm.close_open_file();
-                    let disk_bytes = std::fs::metadata(&vol_paths[vol_idx])
-                        .ok()
-                        .filter(|m| m.is_file())
-                        .map(|m| m.len())
-                        .unwrap_or(0);
-                    if disk_bytes > 0 {
-                        if !vbatch.is_empty() {
-                            let _ = self.store.update_job_file_meta(
-                                &self.nzo_id,
-                                vol.file_index,
-                                asm.total_size(),
-                                asm.declared_file_crc32(),
-                                false,
-                            );
-                        }
-                        slice_count_targets.push((vol_idx, vol_paths[vol_idx].clone(), false));
-                        partial_volumes += 1;
-                        ("partial", disk_bytes)
-                    } else {
-                        failed_volumes += 1;
-                        ("failed", 0)
-                    }
-                };
-                vol_log_metas.push(VolLogMeta {
-                    filename: vol.filename,
-                    status,
-                    segments_ok,
-                    segments_missing,
-                    segments_err,
-                    segments_total,
-                    bytes_written,
-                    expected_bytes,
-                    per_server,
-                });
-            }
+            let batch_ctx = Par2FetchBatchCtx {
+                cfg: &cfg,
+                set_id_short: &set_id_short,
+                batch_round,
+                want_slices,
+                candidate_vols_now,
+                candidate_slices_now,
+                fetch_start,
+            };
+            let batch_res = self
+                .fetch_volume_batch(batch_vols, &batch_ctx, &mut acc)
+                .await?;
+            let vol_log_metas = batch_res.vol_log_metas;
+            let slice_count_targets = batch_res.disk_targets;
 
             // Count ONLY recovery slices belonging to `target_set_id` (multi-set PAR2 support)
             // off the Tokio async worker thread: finalized complete volumes use the fast
@@ -2548,7 +2644,7 @@ impl Par2VolumeFetcher for EnginePar2Fetcher {
                     }
                     batch_counted = batch_counted.saturating_add(slices);
                 }
-                fetched_slices_for_target = fetched_slices_for_target.saturating_add(batch_counted);
+                acc.fetched_slices = acc.fetched_slices.saturating_add(batch_counted);
             }
 
             for (vol_idx, meta) in vol_log_metas.iter().enumerate() {
@@ -2597,22 +2693,205 @@ impl Par2VolumeFetcher for EnginePar2Fetcher {
                 nzo_id = %self.nzo_id,
                 set_id = %set_id_short,
                 needed_slices,
-                complete_volumes,
-                partial_volumes,
-                failed_volumes,
-                fetched_slices = fetched_slices_for_target,
-                bytes_downloaded = total_fetched_bytes,
+                complete_volumes = acc.complete_volumes,
+                partial_volumes = acc.partial_volumes,
+                failed_volumes = acc.failed_volumes,
+                fetched_slices = acc.fetched_slices,
+                bytes_downloaded = acc.total_fetched_bytes,
                 elapsed_ms = fetch_start.elapsed().as_millis() as u64,
-                per_server = %format_par2_server_counts(&overall_per_server),
+                per_server = %format_par2_server_counts(&acc.overall_per_server),
                 "PAR2 recovery fetch finished"
             );
         }
 
         Ok(Par2RecoveryFetchReport {
-            complete_volumes,
-            partial_volumes,
-            failed_volumes,
-            bytes_downloaded: total_fetched_bytes,
+            complete_volumes: acc.complete_volumes,
+            partial_volumes: acc.partial_volumes,
+            failed_volumes: acc.failed_volumes,
+            bytes_downloaded: acc.total_fetched_bytes,
+        })
+    }
+
+    async fn fetch_missing_index_volumes(
+        &self,
+        discovered_set_ids: &HashSet<[u8; 16]>,
+    ) -> Result<Par2RecoveryFetchReport> {
+        let files = self.store.get_job_files(&self.nzo_id)?;
+        let all_remaining: Vec<JobFileRecord> = files
+            .iter()
+            .filter(|f| !f.deleted && f.is_par2_recovery && !f.completed)
+            .cloned()
+            .collect();
+        if all_remaining.is_empty() {
+            return Ok(Par2RecoveryFetchReport::default());
+        }
+
+        let covered_stems: HashSet<String> = if discovered_set_ids.is_empty() {
+            HashSet::new()
+        } else {
+            let work_dir_stems = self.work_dir.clone();
+            let set_ids_owned = discovered_set_ids.clone();
+            tokio::task::spawn_blocking(move || {
+                find_par2_stems_for_sets(&work_dir_stems, &set_ids_owned)
+            })
+            .await
+            .unwrap_or_default()
+        };
+
+        let mut uncovered_groups: BTreeMap<String, Vec<JobFileRecord>> = BTreeMap::new();
+        for vol in all_remaining {
+            let stem = par2_base_stem(&vol.filename)
+                .unwrap_or_else(|| vol.filename.trim().to_ascii_lowercase());
+            if covered_stems.contains(&stem) {
+                continue;
+            }
+            uncovered_groups.entry(stem).or_default().push(vol);
+        }
+        if uncovered_groups.is_empty() {
+            return Ok(Par2RecoveryFetchReport::default());
+        }
+        for group in uncovered_groups.values_mut() {
+            group.sort_by_key(|f| (f.declared_bytes, f.file_index));
+        }
+
+        let fetch_start = Instant::now();
+        let cfg = self.cfg.clone();
+        let _fetch_active = FetchActiveGuard(&self.progress, &self.store);
+        self.init_fetch_progress(&files)?;
+
+        let stem_count = uncovered_groups.len();
+        let mut acc = Par2FetchAccum::default();
+        let mut batch_round = 0usize;
+
+        for (stem, group) in uncovered_groups {
+            let mut stem_disk_paths = find_existing_par2_files_for_stem(&self.work_dir, &stem);
+            let total_group_vols = group.len();
+            let total_group_slices: usize = group
+                .iter()
+                .filter_map(|v| parse_par2_volume_slice_count(&v.filename))
+                .sum();
+            let ctx_label = format!("bootstrap:{stem}");
+
+            for (idx, vol) in group.into_iter().enumerate() {
+                if self.shutdown_requested.load(Ordering::Acquire) {
+                    tracing::info!(
+                        component = "par2",
+                        nzo_id = %self.nzo_id,
+                        set_id = %ctx_label,
+                        complete_volumes = acc.complete_volumes,
+                        partial_volumes = acc.partial_volumes,
+                        failed_volumes = acc.failed_volumes,
+                        bytes_downloaded = acc.total_fetched_bytes,
+                        elapsed_ms = fetch_start.elapsed().as_millis() as u64,
+                        per_server = %format_par2_server_counts(&acc.overall_per_server),
+                        pause_reason = "shutdown_or_cancelled",
+                        "PAR2 missing-index bootstrap aborted"
+                    );
+                    return Err(NzbError::Cancelled);
+                }
+
+                batch_round += 1;
+                let batch_ctx = Par2FetchBatchCtx {
+                    cfg: &cfg,
+                    set_id_short: &ctx_label,
+                    batch_round,
+                    want_slices: 1,
+                    candidate_vols_now: total_group_vols.saturating_sub(idx),
+                    candidate_slices_now: total_group_slices,
+                    fetch_start,
+                };
+                let batch_res = self
+                    .fetch_volume_batch(vec![vol], &batch_ctx, &mut acc)
+                    .await?;
+
+                let mut discovered_complete = false;
+                if let Some((_, path, _)) = batch_res.disk_targets.first() {
+                    if !stem_disk_paths.contains(path) {
+                        stem_disk_paths.push(path.clone());
+                    }
+                    let check_paths = stem_disk_paths.clone();
+                    let span = tracing::Span::current();
+                    discovered_complete = tokio::task::spawn_blocking(move || {
+                        let _enter = span.enter();
+                        load_par2_metadata_files(&check_paths)
+                            .ok()
+                            .is_some_and(|sets| {
+                                sets.values()
+                                    .any(crate::postproc::par2_set_has_complete_index)
+                            })
+                    })
+                    .await
+                    .unwrap_or(false);
+                }
+
+                for meta in &batch_res.vol_log_metas {
+                    if meta.status == "complete" {
+                        tracing::debug!(
+                            component = "par2",
+                            nzo_id = %self.nzo_id,
+                            set_id = %ctx_label,
+                            filename = %meta.filename,
+                            status = meta.status,
+                            segments_ok = meta.segments_ok,
+                            segments_missing = meta.segments_missing,
+                            segments_err = meta.segments_err,
+                            segments_total = meta.segments_total,
+                            bytes_written = meta.bytes_written,
+                            expected_bytes = meta.expected_bytes,
+                            discovered_complete,
+                            per_server = %meta.per_server,
+                            "PAR2 missing-index bootstrap volume fetched"
+                        );
+                    } else {
+                        tracing::warn!(
+                            component = "par2",
+                            nzo_id = %self.nzo_id,
+                            set_id = %ctx_label,
+                            filename = %meta.filename,
+                            status = meta.status,
+                            segments_ok = meta.segments_ok,
+                            segments_missing = meta.segments_missing,
+                            segments_err = meta.segments_err,
+                            segments_total = meta.segments_total,
+                            bytes_written = meta.bytes_written,
+                            expected_bytes = meta.expected_bytes,
+                            discovered_complete,
+                            per_server = %meta.per_server,
+                            "PAR2 missing-index bootstrap volume incomplete or failed"
+                        );
+                    }
+                }
+
+                if discovered_complete {
+                    tracing::info!(
+                        component = "par2",
+                        nzo_id = %self.nzo_id,
+                        stem = %stem,
+                        "PAR2 missing-index bootstrap discovered complete PAR2 index for stem"
+                    );
+                    break;
+                }
+            }
+        }
+
+        tracing::info!(
+            component = "par2",
+            nzo_id = %self.nzo_id,
+            uncovered_stems = stem_count,
+            complete_volumes = acc.complete_volumes,
+            partial_volumes = acc.partial_volumes,
+            failed_volumes = acc.failed_volumes,
+            bytes_downloaded = acc.total_fetched_bytes,
+            elapsed_ms = fetch_start.elapsed().as_millis() as u64,
+            per_server = %format_par2_server_counts(&acc.overall_per_server),
+            "PAR2 missing-index bootstrap finished"
+        );
+
+        Ok(Par2RecoveryFetchReport {
+            complete_volumes: acc.complete_volumes,
+            partial_volumes: acc.partial_volumes,
+            failed_volumes: acc.failed_volumes,
+            bytes_downloaded: acc.total_fetched_bytes,
         })
     }
 }

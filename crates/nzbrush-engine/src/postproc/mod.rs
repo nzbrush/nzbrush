@@ -45,7 +45,7 @@ use nzbrush_core::sorting::{
 };
 use nzbrush_core::state::{
     JobRecord, JobStatus, PostProcCheckpoint, PostProcCheckpointFile, ScriptLogRecord,
-    StageLogEntry, StateStore,
+    SegmentState, StageLogEntry, StateStore,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -135,6 +135,123 @@ fn merge_par2_sets(target: &mut HashMap<[u8; 16], Par2Set>, incoming: HashMap<[u
             }
         }
     }
+}
+
+/// Returns `true` when `set` contains usable PAR2 index metadata (`Main` packet with non-zero
+/// `slice_size`, at least one recovery file ID, and `FileDesc` packets for all recovery files).
+pub(crate) fn par2_set_has_complete_index(set: &Par2Set) -> bool {
+    set.slice_size > 0
+        && !set.recovery_file_ids.is_empty()
+        && set
+            .recovery_file_ids
+            .iter()
+            .all(|fid| set.files.contains_key(fid))
+}
+
+fn insert_normalized_path(set: &mut HashSet<PathBuf>, path: PathBuf) {
+    if let Ok(canon) = std::fs::canonicalize(&path) {
+        set.insert(canon);
+    }
+    set.insert(path);
+}
+
+fn path_matches_path_set(set: &HashSet<PathBuf>, path: &Path) -> bool {
+    if set.contains(path) {
+        return true;
+    }
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        if set.contains(&canon) {
+            return true;
+        }
+    }
+    if path.is_file() {
+        for candidate in set {
+            if candidate.is_file() && paths_refer_to_same_file(path, candidate) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Record every source and canonical target path verified or repaired by `vrep` / `rrep` so the
+/// pre-publish completeness gate recognizes PAR2-remediated files (both before and after rename).
+fn record_par2_covered_paths(
+    work_dir: &Path,
+    vrep: &Par2VerifyReport,
+    rrep: Option<&Par2RepairReport>,
+    covered: &mut HashSet<PathBuf>,
+    reconstructed_from_scratch: &mut HashSet<String>,
+) {
+    for f in &vrep.files {
+        if let Some(ref src) = f.matched_source_path {
+            insert_normalized_path(covered, src.clone());
+        }
+        if !f.unsafe_path {
+            if let Ok(target_path) = safe_par2_target_path(work_dir, &f.filename) {
+                insert_normalized_path(covered, target_path);
+            }
+            if !f.present && f.matched_source_path.is_none() && !f.ignored {
+                reconstructed_from_scratch.insert(f.filename.clone());
+            }
+        }
+    }
+    if let Some(rep) = rrep {
+        for repaired_name in &rep.repaired_files {
+            if let Ok(target_path) = safe_par2_target_path(work_dir, repaired_name) {
+                insert_normalized_path(covered, target_path);
+            }
+        }
+    }
+}
+
+type LoadedPar2Sets = (
+    HashMap<[u8; 16], Par2Set>,
+    HashSet<[u8; 16]>,
+    HashMap<[u8; 16], Vec<PathBuf>>,
+);
+
+async fn load_discovered_par2_sets(par2_paths: Vec<PathBuf>) -> Result<LoadedPar2Sets> {
+    let span = tracing::Span::current();
+    tokio::task::spawn_blocking(move || {
+        let _enter = span.enter();
+        let mut primary_par2_paths = Vec::with_capacity(par2_paths.len());
+        let mut heuristic_par2_paths = Vec::new();
+        for p in &par2_paths {
+            if is_primary_par2_file_path(p) {
+                primary_par2_paths.push(p.clone());
+            } else {
+                heuristic_par2_paths.push(p.clone());
+            }
+        }
+
+        if heuristic_par2_paths.is_empty() {
+            let sets = load_par2_files(&par2_paths)?;
+            let primary_set_ids: HashSet<[u8; 16]> = sets.keys().copied().collect();
+            return Ok::<_, NzbError>((sets, primary_set_ids, HashMap::new()));
+        }
+
+        let mut sets = if primary_par2_paths.is_empty() {
+            HashMap::new()
+        } else {
+            load_par2_files(&primary_par2_paths)?
+        };
+        let primary_set_ids: HashSet<[u8; 16]> = sets.keys().copied().collect();
+        let mut heuristic_sources_by_set: HashMap<[u8; 16], Vec<PathBuf>> = HashMap::new();
+        for hp in &heuristic_par2_paths {
+            let h_sets = load_par2_files(std::slice::from_ref(hp))?;
+            for &sid in h_sets.keys() {
+                heuristic_sources_by_set
+                    .entry(sid)
+                    .or_default()
+                    .push(hp.clone());
+            }
+            merge_par2_sets(&mut sets, h_sets);
+        }
+        Ok::<_, NzbError>((sets, primary_set_ids, heuristic_sources_by_set))
+    })
+    .await
+    .map_err(|je| NzbError::Par2(format!("PAR2 loader worker panicked: {je}")))?
 }
 
 /// Remove file-backed recovery slices pointing to a path already claimed as a protected target
@@ -789,6 +906,20 @@ pub(crate) fn format_par2_recovery_fetch_action(
     )
 }
 
+fn format_par2_bootstrap_action(report: &Par2RecoveryFetchReport) -> String {
+    let mut parts = vec![format!("{} complete volume(s)", report.complete_volumes)];
+    if report.partial_volumes > 0 {
+        parts.push(format!(
+            "{} partial volume(s) on disk",
+            report.partial_volumes
+        ));
+    }
+    if report.failed_volumes > 0 {
+        parts.push(format!("{} failed volume(s)", report.failed_volumes));
+    }
+    format!("PAR2 missing-index bootstrap: {}", parts.join(", "))
+}
+
 /// Callback interface allowing post-processing to request extra PAR2 recovery volumes on demand.
 #[allow(async_fn_in_trait)]
 pub trait Par2VolumeFetcher {
@@ -798,6 +929,16 @@ pub trait Par2VolumeFetcher {
         target_set_id: [u8; 16],
         needed_slices: usize,
     ) -> Result<Par2RecoveryFetchReport>;
+
+    /// Fetch the smallest undownloaded `.volNN+MM.par2` recovery volume for each PAR2 stem
+    /// that has no already-discovered primary PAR2 set on disk (e.g. when the base `.par2`
+    /// index file was missing/corrupted on the news server or absent from the NZB).
+    fn fetch_missing_index_volumes(
+        &self,
+        _discovered_set_ids: &HashSet<[u8; 16]>,
+    ) -> impl std::future::Future<Output = Result<Par2RecoveryFetchReport>> + Send {
+        async { Ok(Par2RecoveryFetchReport::default()) }
+    }
 }
 
 /// Run the complete post-processing pipeline for a job.
@@ -863,6 +1004,11 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
     let mut partial_broken_pp_status: i32 = 0;
     let mut broken_output_files: HashSet<PathBuf> = HashSet::new();
     let mut claimed_protected_paths: HashSet<PathBuf> = HashSet::new();
+    let mut par2_covered_paths: HashSet<PathBuf> = HashSet::new();
+    let mut par2_broken_covered_paths: HashSet<PathBuf> = HashSet::new();
+    let mut par2_detected_paths: HashSet<PathBuf> = HashSet::new();
+    let mut par2_reconstructed_from_scratch_names: HashSet<String> = HashSet::new();
+    let mut par2_has_non_par2_ext_file = false;
     let mut script_ctx = PostProcScriptContext {
         download_time,
         download_duration_ms,
@@ -873,55 +1019,63 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
     // Step 1: Verification & Repair (Level >= 1)
     if job.pp_level.as_i32() >= PostProcessLevel::Repair.as_i32() {
         let mut verify_actions = Vec::new();
-        let intact_downloaded_paths =
+        let mut intact_downloaded_paths =
             collect_intact_prefix_paths(store, &job.nzo_id, &job.work_dir, true);
-        let par2_paths = find_par2_files_with_intact(&job.work_dir, &intact_downloaded_paths)?;
+        let mut par2_paths = find_par2_files_with_intact(&job.work_dir, &intact_downloaded_paths)?;
+
+        let (mut sets, mut primary_set_ids, mut heuristic_sources_by_set) = if par2_paths.is_empty()
+        {
+            (HashMap::new(), HashSet::new(), HashMap::new())
+        } else {
+            load_discovered_par2_sets(par2_paths.clone()).await?
+        };
+
+        if cancel.load(Ordering::Relaxed) {
+            return Err(NzbError::Cancelled);
+        }
+
+        // Bootstrap the smallest deferred `.volNN+MM.par2` volume for any PAR2 stem that has
+        // no complete primary PAR2 index on disk (e.g. when the base `.par2` index file was
+        // missing/430 on the server or absent from the NZB).
+        let initial_discovered_set_ids: HashSet<[u8; 16]> = sets
+            .iter()
+            .filter(|(sid, set)| primary_set_ids.contains(*sid) && par2_set_has_complete_index(set))
+            .map(|(sid, _)| *sid)
+            .collect();
+        let bootstrap_report = fetcher
+            .fetch_missing_index_volumes(&initial_discovered_set_ids)
+            .await?;
+        if bootstrap_report.bytes_downloaded > 0 {
+            job.bytes_downloaded = job
+                .bytes_downloaded
+                .saturating_add(bootstrap_report.bytes_downloaded);
+            script_ctx.bytes_tried = script_ctx
+                .bytes_tried
+                .saturating_add(bootstrap_report.bytes_downloaded);
+        }
+        if bootstrap_report.attempted_volumes() > 0 {
+            verify_actions.push(format_par2_bootstrap_action(&bootstrap_report));
+        }
+        if bootstrap_report.has_disk_volumes() {
+            intact_downloaded_paths =
+                collect_intact_prefix_paths(store, &job.nzo_id, &job.work_dir, true);
+            par2_paths = find_par2_files_with_intact(&job.work_dir, &intact_downloaded_paths)?;
+            if !par2_paths.is_empty() {
+                let (reloaded_sets, reloaded_primary, reloaded_heuristic) =
+                    load_discovered_par2_sets(par2_paths.clone()).await?;
+                sets = reloaded_sets;
+                primary_set_ids = reloaded_primary;
+                heuristic_sources_by_set = reloaded_heuristic;
+            }
+        }
+
+        for p in &par2_paths {
+            insert_normalized_path(&mut par2_detected_paths, p.clone());
+        }
 
         if !par2_paths.is_empty() {
             let par2_file_count = par2_paths.len();
             let index_file_map = map_par2_index_files(&par2_paths);
-            let span = tracing::Span::current();
-            let (mut sets, primary_set_ids, heuristic_sources_by_set) =
-                tokio::task::spawn_blocking(move || {
-                    let _enter = span.enter();
-                    let mut primary_par2_paths = Vec::with_capacity(par2_paths.len());
-                    let mut heuristic_par2_paths = Vec::new();
-                    for p in &par2_paths {
-                        if is_primary_par2_file_path(p) {
-                            primary_par2_paths.push(p.clone());
-                        } else {
-                            heuristic_par2_paths.push(p.clone());
-                        }
-                    }
-
-                    if heuristic_par2_paths.is_empty() {
-                        let sets = load_par2_files(&par2_paths)?;
-                        let primary_set_ids: HashSet<[u8; 16]> = sets.keys().copied().collect();
-                        return Ok::<_, NzbError>((sets, primary_set_ids, HashMap::new()));
-                    }
-
-                    let mut sets = if primary_par2_paths.is_empty() {
-                        HashMap::new()
-                    } else {
-                        load_par2_files(&primary_par2_paths)?
-                    };
-                    let primary_set_ids: HashSet<[u8; 16]> = sets.keys().copied().collect();
-                    let mut heuristic_sources_by_set: HashMap<[u8; 16], Vec<PathBuf>> =
-                        HashMap::new();
-                    for hp in &heuristic_par2_paths {
-                        let h_sets = load_par2_files(std::slice::from_ref(hp))?;
-                        for &sid in h_sets.keys() {
-                            heuristic_sources_by_set
-                                .entry(sid)
-                                .or_default()
-                                .push(hp.clone());
-                        }
-                        merge_par2_sets(&mut sets, h_sets);
-                    }
-                    Ok::<_, NzbError>((sets, primary_set_ids, heuristic_sources_by_set))
-                })
-                .await
-                .map_err(|je| NzbError::Par2(format!("PAR2 loader worker panicked: {je}")))??;
 
             let mut primary_set_ids_ordered: Vec<[u8; 16]> = sets
                 .keys()
@@ -1462,6 +1616,13 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                                 None,
                                 &mut claimed_protected_paths,
                             );
+                            record_par2_covered_paths(
+                                &job.work_dir,
+                                &vrep,
+                                None,
+                                &mut par2_covered_paths,
+                                &mut par2_reconstructed_from_scratch_names,
+                            );
                             par2_verify_reports.push(vrep);
                             all_sets_ok &= true;
                             continue;
@@ -1535,6 +1696,14 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                                     &vrep,
                                     None,
                                     &mut claimed_protected_paths,
+                                );
+                                let mut ignored_scratch = HashSet::new();
+                                record_par2_covered_paths(
+                                    &job.work_dir,
+                                    &vrep,
+                                    None,
+                                    &mut par2_broken_covered_paths,
+                                    &mut ignored_scratch,
                                 );
                                 par2_verify_reports.push(vrep);
                                 all_sets_ok = false;
@@ -1621,6 +1790,13 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                         );
                         if rrep.verified_after_repair {
                             sync_par2_renamed_job_files(store, &job.nzo_id, &job.work_dir, &vrep);
+                            record_par2_covered_paths(
+                                &job.work_dir,
+                                &vrep,
+                                Some(&rrep),
+                                &mut par2_covered_paths,
+                                &mut par2_reconstructed_from_scratch_names,
+                            );
                         }
                         let total_read_bytes =
                             vrep.disk_reread_bytes.saturating_add(rrep.disk_read_bytes);
@@ -1655,90 +1831,114 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                             None,
                             &mut claimed_protected_paths,
                         );
+                        record_par2_covered_paths(
+                            &job.work_dir,
+                            &vrep,
+                            None,
+                            &mut par2_covered_paths,
+                            &mut par2_reconstructed_from_scratch_names,
+                        );
                     }
 
                     par2_verify_reports.push(vrep);
                     all_sets_ok &= true;
                 }
             }
+            par2_has_non_par2_ext_file = par2_paths.iter().any(|p| {
+                !claimed_protected_paths.contains(p)
+                    && !p
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("par2"))
+            });
             verified_ok = all_sets_ok;
             stages.push(StageLogEntry {
                 name: "Repair".into(),
                 actions: verify_actions,
             });
-        } else if cfg.sfv_check {
-            // SFV fallback when no PAR2 files are present
-            let sfv_files = find_sfv_files(&job.work_dir)?;
-            if !sfv_files.is_empty() {
-                let sfv_names: Vec<String> = sfv_files
-                    .iter()
-                    .filter_map(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
-                    .collect();
-                let work_dir_sfv = job.work_dir.clone();
-                let sfv_start = Instant::now();
-                let span = tracing::Span::current();
-                let sfv_res = tokio::task::spawn_blocking(move || {
-                    let _enter = span.enter();
-                    verify_sfv_files(&work_dir_sfv, &sfv_files)
-                })
-                .await
-                .map_err(|je| NzbError::Par2(format!("SFV worker panicked: {je}")))?;
-                let sfv_elapsed_ms = sfv_start.elapsed().as_millis() as u64;
-                match sfv_res {
-                    Ok(count) => {
-                        verified_ok = true;
-                        tracing::info!(
-                            component = "postproc",
-                            nzo_id = %job.nzo_id,
-                            sfv_files = %format_capped_list(&sfv_names, 10),
-                            checked_files = count,
-                            elapsed_ms = sfv_elapsed_ms,
-                            "SFV verification passed"
-                        );
-                        verify_actions.push(format!("SFV verified {count} file(s)"));
-                        stages.push(StageLogEntry {
-                            name: "Verify".into(),
-                            actions: verify_actions,
-                        });
-                    }
-                    Err(e) => {
-                        let reason = sanitize_error_paths_for_config(
-                            &format!("SFV verification failed: {e}"),
-                            cfg,
-                        );
-                        tracing::warn!(
-                            component = "postproc",
-                            nzo_id = %job.nzo_id,
-                            sfv_files = %format_capped_list(&sfv_names, 10),
-                            reason = %reason,
-                            elapsed_ms = sfv_elapsed_ms,
-                            "SFV verification failed"
-                        );
-                        verify_actions.push(reason.clone());
-                        stages.push(StageLogEntry {
-                            name: "Verify".into(),
-                            actions: verify_actions,
-                        });
-                        job.fail_message = reason.clone();
-                        let script_log = maybe_run_pp_script(
-                            cfg,
-                            job,
-                            &job.work_dir,
-                            1,
-                            false,
-                            &[],
-                            primary_group,
-                            &script_ctx,
-                            faults,
-                        )
-                        .await;
-                        return Ok(PostProcResult::Failed {
-                            reason,
-                            stages,
-                            script_log,
-                        });
+        } else {
+            let mut consumed_verify_actions = false;
+            if cfg.sfv_check {
+                // SFV fallback when no PAR2 files are present
+                let sfv_files = find_sfv_files(&job.work_dir)?;
+                if !sfv_files.is_empty() {
+                    consumed_verify_actions = true;
+                    let sfv_names: Vec<String> = sfv_files
+                        .iter()
+                        .filter_map(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
+                        .collect();
+                    let work_dir_sfv = job.work_dir.clone();
+                    let sfv_start = Instant::now();
+                    let span = tracing::Span::current();
+                    let sfv_res = tokio::task::spawn_blocking(move || {
+                        let _enter = span.enter();
+                        verify_sfv_files(&work_dir_sfv, &sfv_files)
+                    })
+                    .await
+                    .map_err(|je| NzbError::Par2(format!("SFV worker panicked: {je}")))?;
+                    let sfv_elapsed_ms = sfv_start.elapsed().as_millis() as u64;
+                    match sfv_res {
+                        Ok(count) => {
+                            verified_ok = true;
+                            tracing::info!(
+                                component = "postproc",
+                                nzo_id = %job.nzo_id,
+                                sfv_files = %format_capped_list(&sfv_names, 10),
+                                checked_files = count,
+                                elapsed_ms = sfv_elapsed_ms,
+                                "SFV verification passed"
+                            );
+                            verify_actions.push(format!("SFV verified {count} file(s)"));
+                            stages.push(StageLogEntry {
+                                name: "Verify".into(),
+                                actions: verify_actions.clone(),
+                            });
+                        }
+                        Err(e) => {
+                            let reason = sanitize_error_paths_for_config(
+                                &format!("SFV verification failed: {e}"),
+                                cfg,
+                            );
+                            tracing::warn!(
+                                component = "postproc",
+                                nzo_id = %job.nzo_id,
+                                sfv_files = %format_capped_list(&sfv_names, 10),
+                                reason = %reason,
+                                elapsed_ms = sfv_elapsed_ms,
+                                "SFV verification failed"
+                            );
+                            verify_actions.push(reason.clone());
+                            stages.push(StageLogEntry {
+                                name: "Verify".into(),
+                                actions: verify_actions,
+                            });
+                            job.fail_message = reason.clone();
+                            let script_log = maybe_run_pp_script(
+                                cfg,
+                                job,
+                                &job.work_dir,
+                                1,
+                                false,
+                                &[],
+                                primary_group,
+                                &script_ctx,
+                                faults,
+                            )
+                            .await;
+                            return Ok(PostProcResult::Failed {
+                                reason,
+                                stages,
+                                script_log,
+                            });
+                        }
                     }
                 }
+            }
+            if !consumed_verify_actions && !verify_actions.is_empty() {
+                stages.push(StageLogEntry {
+                    name: "Repair".into(),
+                    actions: verify_actions,
+                });
             }
         }
     }
@@ -2791,6 +2991,142 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
             stages.push(StageLogEntry {
                 name: "Unpack".into(),
                 actions: unpack_actions,
+            });
+        }
+    }
+
+    // Completeness Gate: refuse to publish any downloaded non-PAR2 file that suffered missing or
+    // failed articles unless it was verified/repaired by PAR2, unpacked cleanly (e.g. RAR RR/.rev),
+    // explicitly ignored via `quick_check_ext_ignore`, or already accounted for under
+    // `keep_broken_archives`.
+    if job.pp_level.as_i32() >= PostProcessLevel::Repair.as_i32() {
+        let job_files = store.get_job_files(&job.nzo_id)?;
+        let non_par2_data_count = job_files
+            .iter()
+            .filter(|f| {
+                !f.deleted
+                    && !f.is_par2
+                    && !f.is_par2_recovery
+                    && !is_rar_rev_file(Path::new(&f.filename))
+                    && !is_quick_check_ignored_file(&f.filename, &cfg.quick_check_ext_ignore)
+            })
+            .count();
+        let active_job_file_names: HashSet<&str> = job_files
+            .iter()
+            .filter(|f| !f.deleted)
+            .map(|f| f.filename.as_str())
+            .collect();
+        let mut remaining_reconstructed_obf_budget = par2_reconstructed_from_scratch_names
+            .iter()
+            .filter(|name| !active_job_file_names.contains(name.as_str()))
+            .count();
+
+        let mut uncovered_incomplete_files: Vec<String> = Vec::new();
+        for f in &job_files {
+            if f.deleted || f.is_par2 || f.is_par2_recovery {
+                continue;
+            }
+            if is_rar_rev_file(Path::new(&f.filename)) {
+                continue;
+            }
+            let segs = store.get_file_segments(&job.nzo_id, f.file_index)?;
+            let missing_or_failed = segs
+                .iter()
+                .filter(|s| matches!(s.state, SegmentState::Missing | SegmentState::Failed))
+                .count();
+            let has_verified = segs.iter().any(|s| s.state == SegmentState::Verified);
+            let pending_count = segs
+                .iter()
+                .filter(|s| s.state == SegmentState::Pending)
+                .count();
+            let incomplete_segs = missing_or_failed
+                + if has_verified && pending_count > 0 {
+                    pending_count
+                } else {
+                    0
+                };
+            if incomplete_segs == 0 {
+                continue;
+            }
+
+            let fpath = job.work_dir.join(&f.filename);
+            if path_matches_path_set(&par2_covered_paths, &fpath)
+                || path_matches_path_set(&archive_source_files, &fpath)
+                || path_matches_path_set(&broken_output_files, &fpath)
+                || path_matches_path_set(&par2_broken_covered_paths, &fpath)
+            {
+                continue;
+            }
+            if is_quick_check_ignored_file(&f.filename, &cfg.quick_check_ext_ignore)
+                && non_par2_data_count > 0
+            {
+                continue;
+            }
+            if fpath.is_file() {
+                // Obfuscated PAR2 files on disk (lacking `.par2` extension in the NZB, e.g.
+                // zero-prefixed extensionless recovery volumes) are excluded unless claimed as a
+                // protected data target.
+                if path_matches_path_set(&par2_detected_paths, &fpath)
+                    && !path_matches_path_set(&claimed_protected_paths, &fpath)
+                {
+                    continue;
+                }
+            } else if !fpath.exists() && verified_ok && !par2_verify_reports.is_empty() {
+                // Absent extensionless obfuscated PAR2 index/recovery file (e.g. single-segment
+                // 430 index whose companion obfuscated PAR2 volume verified/repaired the job).
+                if par2_has_non_par2_ext_file && Path::new(&f.filename).extension().is_none() {
+                    continue;
+                }
+                // Absent obfuscated data file reconstructed from scratch under its canonical PAR2
+                // filename using recovery blocks.
+                if remaining_reconstructed_obf_budget > 0 {
+                    remaining_reconstructed_obf_budget -= 1;
+                    continue;
+                }
+            }
+
+            uncovered_incomplete_files.push(format!(
+                "{} ({}/{} segments missing)",
+                f.filename,
+                incomplete_segs,
+                segs.len()
+            ));
+        }
+
+        if !uncovered_incomplete_files.is_empty() {
+            let _ = std::fs::remove_dir_all(&unpack_staging);
+            let reason = format!(
+                "Download failed - Not on your server(s): incomplete file(s) not covered by PAR2: {}",
+                format_capped_list(&uncovered_incomplete_files, 15)
+            );
+            tracing::warn!(
+                component = "postproc",
+                nzo_id = %job.nzo_id,
+                incomplete_files = uncovered_incomplete_files.len(),
+                files = %format_capped_list(&uncovered_incomplete_files, 15),
+                "Failing job before publish due to incomplete file(s) not covered by PAR2 or archive repair"
+            );
+            stages.push(StageLogEntry {
+                name: "Verify".into(),
+                actions: vec![reason.clone()],
+            });
+            job.fail_message = reason.clone();
+            let script_log = maybe_run_pp_script(
+                cfg,
+                job,
+                &job.work_dir,
+                1,
+                false,
+                &[],
+                primary_group,
+                &script_ctx,
+                faults,
+            )
+            .await;
+            return Ok(PostProcResult::Failed {
+                reason,
+                stages,
+                script_log,
             });
         }
     }

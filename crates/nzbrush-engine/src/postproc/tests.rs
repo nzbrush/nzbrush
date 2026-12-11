@@ -3110,3 +3110,233 @@ async fn par2_recovery_fetch_log_distinguishes_partial_volumes_and_usable_blocks
         other => panic!("expected Failed, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn completeness_gate_fails_uncovered_incomplete_file_and_respects_quick_check_ext_ignore() {
+    use nzbrush_core::par2::create_par2_set;
+    use nzbrush_core::state::SegmentState;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let x_bytes = vec![0x5Au8; 8192];
+    let y_bytes = vec![0xA5u8; 8192];
+
+    // (a) Uncovered `y.bin` with a missing segment fails post-processing even when `x.par2` passes.
+    {
+        let (cfg, store, mut job) = make_postproc_test_env(
+            &tmp.path().join("uncovered_bin"),
+            "uncovered_bin",
+            &["x.bin", "y.bin", "x.par2"],
+        );
+        let x_path = job.work_dir.join("x.bin");
+        let y_path = job.work_dir.join("y.bin");
+        std::fs::write(&x_path, &x_bytes).unwrap();
+        std::fs::write(&y_path, &y_bytes).unwrap();
+        create_par2_set(std::slice::from_ref(&x_path), &job.work_dir, "x", 2048, &[]).unwrap();
+        // Mark `x.bin` verified and `y.bin` missing its segment.
+        store
+            .mark_segments_verified_batch(&job.nzo_id, 0, &[(1, 0, 8192, 0)], 8192)
+            .unwrap();
+        store
+            .mark_segments_state_batch(&job.nzo_id, 1, &[(1, SegmentState::Missing, 1)])
+            .unwrap();
+
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            10,
+            16_384,
+            None,
+            None,
+            None,
+            &NoopPar2Fetcher,
+            &FaultInjector::new(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+        match res {
+            PostProcResult::Failed { reason, .. } => {
+                assert!(
+                    reason.contains("y.bin") && reason.contains("not covered by PAR2"),
+                    "unexpected failure reason: {reason}"
+                );
+            }
+            other => panic!("expected Failed for uncovered incomplete y.bin, got {other:?}"),
+        }
+    }
+
+    // (b) Missing `.nfo` (ignored by default `quick_check_ext_ignore`) alongside intact `x.bin`
+    //     completes when `quick_check_ext_ignore` includes `nfo`, and fails when cleared.
+    for (tag, clear_ignore, expect_completed) in [
+        ("nfo_ignored", false, true),
+        ("nfo_not_ignored", true, false),
+    ] {
+        let (mut cfg, store, mut job) = make_postproc_test_env(
+            &tmp.path().join(tag),
+            tag,
+            &["x.bin", "notes.nfo", "x.par2"],
+        );
+        if clear_ignore {
+            cfg.quick_check_ext_ignore.clear();
+        }
+        let x_path = job.work_dir.join("x.bin");
+        std::fs::write(&x_path, &x_bytes).unwrap();
+        create_par2_set(std::slice::from_ref(&x_path), &job.work_dir, "x", 2048, &[]).unwrap();
+        store
+            .mark_segments_verified_batch(&job.nzo_id, 0, &[(1, 0, 8192, 0)], 8192)
+            .unwrap();
+        store
+            .mark_segments_state_batch(&job.nzo_id, 1, &[(1, SegmentState::Missing, 1)])
+            .unwrap();
+
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            10,
+            8192,
+            None,
+            None,
+            None,
+            &NoopPar2Fetcher,
+            &FaultInjector::new(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+        if expect_completed {
+            match res {
+                PostProcResult::Completed { final_dir, .. } => {
+                    assert_eq!(std::fs::read(final_dir.join("x.bin")).unwrap(), x_bytes);
+                }
+                other => panic!("{tag}: expected Completed, got {other:?}"),
+            }
+        } else {
+            match res {
+                PostProcResult::Failed { reason, .. } => {
+                    assert!(reason.contains("notes.nfo"), "{tag}: {reason}");
+                }
+                other => panic!("{tag}: expected Failed when ignore cleared, got {other:?}"),
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn missing_index_bootstrap_invokes_fetcher_and_repairs_when_initial_par2_missing() {
+    use nzbrush_core::par2::create_par2_set;
+    use nzbrush_core::state::SegmentState;
+    use std::sync::atomic::AtomicUsize;
+
+    struct BootstrapMockFetcher {
+        work_dir: PathBuf,
+        vol_name: String,
+        vol_bytes: Vec<u8>,
+        bootstrap_calls: AtomicUsize,
+    }
+    impl Par2VolumeFetcher for BootstrapMockFetcher {
+        async fn fetch_recovery_volumes(
+            &self,
+            _target_set_id: [u8; 16],
+            _needed_slices: usize,
+        ) -> Result<Par2RecoveryFetchReport> {
+            Ok(Par2RecoveryFetchReport::default())
+        }
+
+        async fn fetch_missing_index_volumes(
+            &self,
+            discovered_set_ids: &HashSet<[u8; 16]>,
+        ) -> Result<Par2RecoveryFetchReport> {
+            assert!(
+                discovered_set_ids.is_empty(),
+                "no PAR2 sets should be discovered before bootstrap"
+            );
+            self.bootstrap_calls.fetch_add(1, Ordering::SeqCst);
+            std::fs::write(self.work_dir.join(&self.vol_name), &self.vol_bytes).unwrap();
+            Ok(Par2RecoveryFetchReport {
+                complete_volumes: 1,
+                partial_volumes: 0,
+                failed_volumes: 0,
+                bytes_downloaded: self.vol_bytes.len() as u64,
+            })
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, store, mut job) = make_postproc_test_env(
+        &tmp.path().join("bootstrap_unit"),
+        "bootstrap_unit",
+        &["y.bin", "y.par2", "y.vol0+4.par2"],
+    );
+    let orig: Vec<u8> = (0..16_384).map(|i| ((i * 73 + 11) & 0xFF) as u8).collect();
+    let y_path = job.work_dir.join("y.bin");
+    std::fs::write(&y_path, &orig).unwrap();
+
+    let stage = tmp.path().join("par2_stage");
+    std::fs::create_dir_all(&stage).unwrap();
+    let created =
+        create_par2_set(std::slice::from_ref(&y_path), &stage, "y", 2048, &[(0, 4)]).unwrap();
+    let vol_src = created
+        .iter()
+        .find(|p| p.file_name().unwrap().to_string_lossy().contains(".vol"))
+        .unwrap();
+    let vol_bytes = std::fs::read(vol_src).unwrap();
+
+    // Corrupt 1 slice of `y.bin` and mark its segment missing in DB; leave ZERO `.par2` in work_dir.
+    let mut damaged = orig.clone();
+    damaged[2048..4096].fill(0);
+    std::fs::write(&y_path, &damaged).unwrap();
+    store
+        .mark_segments_state_batch(&job.nzo_id, 0, &[(1, SegmentState::Missing, 1)])
+        .unwrap();
+
+    let fetcher = BootstrapMockFetcher {
+        work_dir: job.work_dir.clone(),
+        vol_name: "y.vol0+4.par2".into(),
+        vol_bytes,
+        bootstrap_calls: AtomicUsize::new(0),
+    };
+    let res = run_post_processing(
+        &cfg,
+        &store,
+        &mut job,
+        "alt.binaries.test",
+        1,
+        10,
+        orig.len() as u64,
+        None,
+        None,
+        None,
+        &fetcher,
+        &FaultInjector::new(),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(fetcher.bootstrap_calls.load(Ordering::SeqCst), 1);
+    match res {
+        PostProcResult::Completed {
+            final_dir,
+            par2_repair,
+            ..
+        } => {
+            assert_eq!(par2_repair.len(), 1);
+            assert_eq!(std::fs::read(final_dir.join("y.bin")).unwrap(), orig);
+            assert!(!final_dir.join("y.vol0+4.par2").exists());
+            let slog = serde_json::to_string(&job.stage_log).unwrap();
+            assert!(
+                slog.contains("PAR2 missing-index bootstrap: 1 complete volume(s)"),
+                "stage log should record bootstrap fetch: {slog}"
+            );
+        }
+        other => panic!("expected Completed after missing-index bootstrap, got {other:?}"),
+    }
+}
