@@ -156,6 +156,15 @@ pub struct Par2RepairReport {
     /// Total bytes read from disk during repair (and any fallback post-repair verification).
     #[serde(default)]
     pub disk_read_bytes: u64,
+    /// Exact `(old_source_path, new_target_path)` pairs moved via zero-copy atomic rename
+    /// without modifying file contents.
+    #[serde(default)]
+    pub zero_copy_renames: Vec<(PathBuf, PathBuf)>,
+    /// `true` iff this repair performed zero slice repairs, zero byte-copy/shift reconstructions,
+    /// zero extra-file deletions, and overwrote zero distinct pre-existing target files (i.e. only
+    /// pure zero-copy atomic renames, if any, were executed).
+    #[serde(default)]
+    pub all_zero_copy_renames: bool,
 }
 
 /// Verify a file's length and full MD5 using a bounded streaming 256 KiB buffer (never loads whole file).
@@ -738,6 +747,7 @@ fn verify_par2_set_phase2_inner(
     set: &Par2Set,
     work_dir: &Path,
     vrep: &mut Par2VerifyReport,
+    streaming: Option<&StreamingPar2Verifier>,
     exclude_extra_files: &HashSet<PathBuf>,
     phase1_damaged_cache: &Phase1DamagedCache,
     cancel: Option<&AtomicBool>,
@@ -895,114 +905,215 @@ fn verify_par2_set_phase2_inner(
                 }
 
                 if let Some(csums) = set.checksums.get(&fid) {
-                    let Ok(mut ef) = File::open(extra_path) else {
-                        continue;
-                    };
                     let mut matched_slices: Vec<(usize, u64, usize)> =
                         Vec::with_capacity(num_slices);
+                    let mut verified_all_from_streaming = false;
 
                     if extra_len == desc.length {
-                        // Single sequential read pass verifying all slices (and full MD5 when enabled).
-                        let mut all_slices_ok = csums.len() >= num_slices;
-                        let mut full_hasher = if full_md5_verify {
-                            Some(Md5::new())
-                        } else {
-                            None
-                        };
-                        let mut read_aborted = false;
-                        let mut next_slice = 0usize;
+                        let mut used_streaming_fast_path = false;
+                        if !full_md5_verify
+                            && !target_is_all_zero
+                            && num_slices > 0
+                            && csums.len() >= num_slices
+                        {
+                            let extra_rel_name = extra_path
+                                .strip_prefix(work_dir)
+                                .ok()
+                                .map(|p| p.to_string_lossy().replace('\\', "/"));
+                            let cached_map = streaming.and_then(|sv| {
+                                extra_rel_name.as_deref().and_then(|name| {
+                                    sv.get_cached_slice_status_for_verified_alias(
+                                        name,
+                                        &fid,
+                                        desc.length,
+                                        set.slice_size,
+                                        desc.hash_16k,
+                                        csums,
+                                    )
+                                })
+                            });
+                            if let Some(cached) = cached_map {
+                                let has_any_hit =
+                                    (0..num_slices).any(|sidx| cached.get(&sidx) == Some(&true));
+                                let has_no_fail =
+                                    (0..num_slices).all(|sidx| cached.get(&sidx) != Some(&false));
+                                if has_any_hit && has_no_fail {
+                                    let mut ef_opt: Option<File> = None;
+                                    let mut ef_pos: u64 = 0;
+                                    let mut body_reread_bytes: u64 = 0;
+                                    let mut fast_all_ok = true;
 
-                        while next_slice < num_slices {
-                            let sidx = next_slice;
-                            next_slice += 1;
-                            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                                return Err(NzbError::Cancelled);
-                            }
-                            let offset = (sidx as u64) * set.slice_size;
-                            let want_len = ((desc.length - offset).min(set.slice_size)) as usize;
+                                    for (sidx, expected_csum) in
+                                        csums.iter().enumerate().take(num_slices)
+                                    {
+                                        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                                            return Err(NzbError::Cancelled);
+                                        }
+                                        let offset = (sidx as u64) * set.slice_size;
+                                        let want_len =
+                                            ((desc.length - offset).min(set.slice_size)) as usize;
+                                        if cached.get(&sidx) == Some(&true) {
+                                            matched_slices.push((sidx, offset, want_len));
+                                            continue;
+                                        }
+                                        if ef_opt.is_none() {
+                                            match File::open(extra_path) {
+                                                Ok(f) => ef_opt = Some(f),
+                                                Err(_) => {
+                                                    fast_all_ok = false;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        let ef = ef_opt.as_mut().expect("opened above");
+                                        if ef_pos != offset
+                                            && ef.seek(SeekFrom::Start(offset)).is_err()
+                                        {
+                                            fast_all_ok = false;
+                                            break;
+                                        }
+                                        if scratch_buf.len() < want_len {
+                                            scratch_buf.resize(want_len, 0);
+                                        }
+                                        if ef.read_exact(&mut scratch_buf[..want_len]).is_err() {
+                                            fast_all_ok = false;
+                                            break;
+                                        }
+                                        ef_pos = offset + want_len as u64;
+                                        vrep.disk_reread_bytes += want_len as u64;
+                                        body_reread_bytes += want_len as u64;
+                                        if compute_slice_crc32(&scratch_buf[..want_len], slice_size)
+                                            != expected_csum.crc32
+                                        {
+                                            fast_all_ok = false;
+                                            break;
+                                        }
+                                        matched_slices.push((sidx, offset, want_len));
+                                    }
 
-                            let g = if full_md5_verify {
-                                ((desc.length - offset) / set.slice_size)
-                                    .min(sequential_slice_group_len(slice_size) as u64)
-                                    .min(csums.len().saturating_sub(sidx) as u64)
-                                    as usize
-                            } else {
-                                0
-                            };
-                            if g >= 4 {
-                                let n = g * slice_size;
-                                if scratch_buf.len() < n {
-                                    scratch_buf.resize(n, 0);
-                                }
-                                if ef.read_exact(&mut scratch_buf[..n]).is_err() {
-                                    read_aborted = true;
-                                    break;
-                                }
-                                vrep.disk_reread_bytes += n as u64;
-                                if let Some(h) = full_hasher.as_mut() {
-                                    h.update(&scratch_buf[..n]);
-                                }
-                                for (i, ok) in verify_slice_group(
-                                    &scratch_buf[..n],
-                                    slice_size,
-                                    &csums[sidx..sidx + g],
-                                )
-                                .into_iter()
-                                .enumerate()
-                                {
-                                    if ok {
-                                        matched_slices.push((
-                                            sidx + i,
-                                            offset + (i as u64) * set.slice_size,
-                                            slice_size,
-                                        ));
+                                    if fast_all_ok && matched_slices.len() == num_slices {
+                                        used_streaming_fast_path = true;
+                                        verified_all_from_streaming = body_reread_bytes == 0
+                                            && vrep.files[f_idx].damaged_slices.len() == num_slices;
                                     } else {
-                                        all_slices_ok = false;
+                                        matched_slices.clear();
                                     }
                                 }
-                                next_slice += g - 1;
-                                continue;
-                            }
-
-                            if scratch_buf.len() < want_len {
-                                scratch_buf.resize(want_len, 0);
-                            }
-                            if ef.read_exact(&mut scratch_buf[..want_len]).is_err() {
-                                read_aborted = true;
-                                break;
-                            }
-                            vrep.disk_reread_bytes += want_len as u64;
-                            if let Some(h) = full_hasher.as_mut() {
-                                h.update(&scratch_buf[..want_len]);
-                            }
-                            if sidx < csums.len() {
-                                let ok = if !full_md5_verify && all_slices_ok {
-                                    compute_slice_crc32(&scratch_buf[..want_len], slice_size)
-                                        == csums[sidx].crc32
-                                } else {
-                                    compute_slice_checksum(&scratch_buf[..want_len], slice_size)
-                                        == csums[sidx]
-                                };
-                                if ok {
-                                    matched_slices.push((sidx, offset, want_len));
-                                } else {
-                                    all_slices_ok = false;
-                                }
-                            } else {
-                                all_slices_ok = false;
                             }
                         }
 
-                        if let Some(h) = full_hasher {
-                            if !read_aborted && all_slices_ok && matched_slices.len() == num_slices
-                            {
-                                let actual_full: [u8; 16] = h.finalize().into();
-                                if actual_full != desc.hash_full {
-                                    let _ = matched_slices.pop();
+                        if !used_streaming_fast_path {
+                            let Ok(mut ef) = File::open(extra_path) else {
+                                continue;
+                            };
+                            // Single sequential read pass verifying all slices (and full MD5 when enabled).
+                            let mut all_slices_ok = csums.len() >= num_slices;
+                            let mut full_hasher = if full_md5_verify {
+                                Some(Md5::new())
+                            } else {
+                                None
+                            };
+                            let mut read_aborted = false;
+                            let mut next_slice = 0usize;
+
+                            while next_slice < num_slices {
+                                let sidx = next_slice;
+                                next_slice += 1;
+                                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                                    return Err(NzbError::Cancelled);
+                                }
+                                let offset = (sidx as u64) * set.slice_size;
+                                let want_len =
+                                    ((desc.length - offset).min(set.slice_size)) as usize;
+
+                                let g = if full_md5_verify {
+                                    ((desc.length - offset) / set.slice_size)
+                                        .min(sequential_slice_group_len(slice_size) as u64)
+                                        .min(csums.len().saturating_sub(sidx) as u64)
+                                        as usize
+                                } else {
+                                    0
+                                };
+                                if g >= 4 {
+                                    let n = g * slice_size;
+                                    if scratch_buf.len() < n {
+                                        scratch_buf.resize(n, 0);
+                                    }
+                                    if ef.read_exact(&mut scratch_buf[..n]).is_err() {
+                                        read_aborted = true;
+                                        break;
+                                    }
+                                    vrep.disk_reread_bytes += n as u64;
+                                    if let Some(h) = full_hasher.as_mut() {
+                                        h.update(&scratch_buf[..n]);
+                                    }
+                                    for (i, ok) in verify_slice_group(
+                                        &scratch_buf[..n],
+                                        slice_size,
+                                        &csums[sidx..sidx + g],
+                                    )
+                                    .into_iter()
+                                    .enumerate()
+                                    {
+                                        if ok {
+                                            matched_slices.push((
+                                                sidx + i,
+                                                offset + (i as u64) * set.slice_size,
+                                                slice_size,
+                                            ));
+                                        } else {
+                                            all_slices_ok = false;
+                                        }
+                                    }
+                                    next_slice += g - 1;
+                                    continue;
+                                }
+
+                                if scratch_buf.len() < want_len {
+                                    scratch_buf.resize(want_len, 0);
+                                }
+                                if ef.read_exact(&mut scratch_buf[..want_len]).is_err() {
+                                    read_aborted = true;
+                                    break;
+                                }
+                                vrep.disk_reread_bytes += want_len as u64;
+                                if let Some(h) = full_hasher.as_mut() {
+                                    h.update(&scratch_buf[..want_len]);
+                                }
+                                if sidx < csums.len() {
+                                    let ok = if !full_md5_verify && all_slices_ok {
+                                        compute_slice_crc32(&scratch_buf[..want_len], slice_size)
+                                            == csums[sidx].crc32
+                                    } else {
+                                        compute_slice_checksum(&scratch_buf[..want_len], slice_size)
+                                            == csums[sidx]
+                                    };
+                                    if ok {
+                                        matched_slices.push((sidx, offset, want_len));
+                                    } else {
+                                        all_slices_ok = false;
+                                    }
+                                } else {
+                                    all_slices_ok = false;
+                                }
+                            }
+
+                            if let Some(h) = full_hasher {
+                                if !read_aborted
+                                    && all_slices_ok
+                                    && matched_slices.len() == num_slices
+                                {
+                                    let actual_full: [u8; 16] = h.finalize().into();
+                                    if actual_full != desc.hash_full {
+                                        let _ = matched_slices.pop();
+                                    }
                                 }
                             }
                         }
                     } else {
+                        let Ok(mut ef) = File::open(extra_path) else {
+                            continue;
+                        };
                         if scratch_buf.len() < slice_size {
                             scratch_buf.resize(slice_size, 0);
                         }
@@ -1082,6 +1193,9 @@ fn verify_par2_set_phase2_inner(
                             st.needs_reconstruction = true;
                             if st.damaged_slices.is_empty() && extra_len == desc.length {
                                 claimed_extra[e_idx] = true;
+                                if verified_all_from_streaming {
+                                    st.verified_without_reread = true;
+                                }
                             }
                             break;
                         }
@@ -1567,11 +1681,13 @@ pub fn verify_par2_set_phase1_cancellable(
 }
 
 /// Run Phase 2 PAR2 verification (`hash_16k` rename match + rolling CRC32 sliding window) on an
-/// existing Phase 1 report, skipping any extra files in `exclude_extra_files`.
-pub fn verify_par2_set_phase2_cancellable(
+/// existing Phase 1 report with optional [`StreamingPar2Verifier`] cache reuse for alias-bound
+/// obfuscated files, skipping any extra files in `exclude_extra_files`.
+pub fn verify_par2_set_phase2_with_streaming_cancellable(
     set: &Par2Set,
     work_dir: &Path,
     vrep: &mut Par2VerifyReport,
+    streaming: Option<&StreamingPar2Verifier>,
     exclude_extra_files: &HashSet<PathBuf>,
     cancel: Option<&AtomicBool>,
 ) -> Result<()> {
@@ -1580,8 +1696,28 @@ pub fn verify_par2_set_phase2_cancellable(
         set,
         work_dir,
         vrep,
+        streaming,
         exclude_extra_files,
         &empty_cache,
+        cancel,
+    )
+}
+
+/// Run Phase 2 PAR2 verification (`hash_16k` rename match + rolling CRC32 sliding window) on an
+/// existing Phase 1 report, skipping any extra files in `exclude_extra_files`.
+pub fn verify_par2_set_phase2_cancellable(
+    set: &Par2Set,
+    work_dir: &Path,
+    vrep: &mut Par2VerifyReport,
+    exclude_extra_files: &HashSet<PathBuf>,
+    cancel: Option<&AtomicBool>,
+) -> Result<()> {
+    verify_par2_set_phase2_with_streaming_cancellable(
+        set,
+        work_dir,
+        vrep,
+        None,
+        exclude_extra_files,
         cancel,
     )
 }
@@ -1605,6 +1741,7 @@ pub fn verify_par2_set_with_exclusions_and_threads_cancellable(
             set,
             work_dir,
             &mut vrep,
+            streaming,
             exclude_extra_files,
             &phase1_damaged_cache,
             cancel,

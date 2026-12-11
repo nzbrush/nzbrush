@@ -752,6 +752,8 @@ pub fn repair_par2_set_cancellable(
             in_place,
             verified_after_repair: true,
             disk_read_bytes: 0,
+            zero_copy_renames: Vec::new(),
+            all_zero_copy_renames: true,
         });
     }
     if !verify.repairable {
@@ -1026,9 +1028,13 @@ pub fn repair_par2_set_cancellable(
             return Err(NzbError::Cancelled);
         }
         temp_guard.defuse();
+        let had_byte_copy = !pending_renames.is_empty();
         let mut protected_targets: Vec<PathBuf> = canonical_paths.iter().cloned().collect();
         let mut repaired_files =
             Vec::with_capacity(pending_renames.len() + zero_copy_renames.len());
+        let mut applied_zero_copy_renames: Vec<(PathBuf, PathBuf)> =
+            Vec::with_capacity(zero_copy_renames.len());
+        let mut overwrote_distinct_target = false;
         for (tmp_path, target_path, filename) in pending_renames {
             atomic_rename_file(&tmp_path, &target_path, work_dir)?;
             protected_targets.push(target_path);
@@ -1039,21 +1045,34 @@ pub fn repair_par2_set_cancellable(
                 continue;
             };
             if let Some((src_path, target_path)) = zero_copy_renames.get(&desc.filename) {
+                if std::fs::symlink_metadata(target_path).is_ok()
+                    && !paths_refer_to_same_file_or_eq(src_path, target_path)
+                {
+                    overwrote_distinct_target = true;
+                }
                 atomic_rename_file(src_path, target_path, work_dir)?;
                 consumed_extra_sources.remove(src_path);
                 protected_targets.push(target_path.clone());
+                applied_zero_copy_renames.push((src_path.clone(), target_path.clone()));
                 repaired_files.push(desc.filename.clone());
             }
         }
         repaired_files.sort();
+        let mut deleted_extra_sources = false;
         for extra in &consumed_extra_sources {
             if !protected_targets
                 .iter()
                 .any(|target| paths_refer_to_same_file_or_eq(extra, target))
             {
+                deleted_extra_sources = true;
                 let _ = std::fs::remove_file(extra);
             }
         }
+        let all_zero_copy_renames = !had_byte_copy
+            && !deleted_extra_sources
+            && !overwrote_distinct_target
+            && disk_read_bytes == 0
+            && applied_zero_copy_renames.len() == repaired_files.len();
 
         return Ok(Par2RepairReport {
             set_id: set.set_id_hex(),
@@ -1062,6 +1081,8 @@ pub fn repair_par2_set_cancellable(
             in_place,
             verified_after_repair: true,
             disk_read_bytes,
+            zero_copy_renames: applied_zero_copy_renames,
+            all_zero_copy_renames,
         });
     }
 
@@ -2479,6 +2500,8 @@ pub fn repair_par2_set_cancellable(
     // canonical target paths.
     temp_guard.defuse();
     let mut protected_targets: Vec<PathBuf> = canonical_paths.iter().cloned().collect();
+    let mut applied_zero_copy_renames: Vec<(PathBuf, PathBuf)> =
+        Vec::with_capacity(zero_copy_renames.len());
     for fid in &set.recovery_file_ids {
         if let Some(desc) = set.files.get(fid) {
             if reconstruct_files.contains(&desc.filename) {
@@ -2490,6 +2513,7 @@ pub fn repair_par2_set_cancellable(
                 atomic_rename_file(src_path, target_path, work_dir)?;
                 consumed_extra_sources.remove(src_path);
                 protected_targets.push(target_path.clone());
+                applied_zero_copy_renames.push((src_path.clone(), target_path.clone()));
                 repaired_files_set.insert(desc.filename.clone());
             }
         }
@@ -2513,6 +2537,8 @@ pub fn repair_par2_set_cancellable(
         in_place,
         verified_after_repair: verified_after,
         disk_read_bytes,
+        zero_copy_renames: applied_zero_copy_renames,
+        all_zero_copy_renames: false,
     })
 }
 

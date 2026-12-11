@@ -30,6 +30,7 @@ pub use verify::{
     refresh_recovery_slices, update_report_recovery_slices, verify_file_md5_streaming,
     verify_par2_set, verify_par2_set_cancellable, verify_par2_set_phase1_cancellable,
     verify_par2_set_phase1_with_threads_cancellable, verify_par2_set_phase2_cancellable,
+    verify_par2_set_phase2_with_streaming_cancellable,
     verify_par2_set_with_exclusions_and_threads_cancellable,
     verify_par2_set_with_exclusions_cancellable, verify_par2_set_with_mode,
     verify_par2_set_with_threads_cancellable, Par2FileVerifyStatus, Par2RepairReport,

@@ -1615,4 +1615,41 @@ impl StreamingPar2Verifier {
         }
         self.verified.get(filename)
     }
+
+    /// Return cached streaming slice statuses for `filename` strictly when `filename` is currently
+    /// bound in this verifier to the exact PAR2 file descriptor (`file_id`, `length`, `slice_size`,
+    /// non-zero `hash_16k`, and slice checksum table).
+    ///
+    /// Never falls back to unproven filename lookups or snapshot-only `restored_verified_fids`,
+    /// guaranteeing zero possibility of cross-set `slice_size` or checksum-table mismatch even when
+    /// two PAR2 sets share a `file_id`.
+    pub fn get_cached_slice_status_for_verified_alias(
+        &self,
+        filename: &str,
+        file_id: &[u8; 16],
+        expected_len: u64,
+        expected_slice_size: u64,
+        expected_hash_16k: [u8; 16],
+        expected_checksums: &[Par2SliceChecksum],
+    ) -> Option<&BTreeMap<usize, bool>> {
+        if self.specs_by_id.is_empty() || is_all_zero_md5(expected_len, expected_hash_16k) {
+            return None;
+        }
+        let spec = self.file_spec(filename)?;
+        if spec.file_id != *file_id
+            || spec.length != expected_len
+            || spec.slice_size != expected_slice_size
+            || spec.checksums.as_slice() != expected_checksums
+        {
+            return None;
+        }
+        if !self
+            .specs_by_id
+            .get(file_id)
+            .is_some_and(|reg| reg.hash_16k == expected_hash_16k)
+        {
+            return None;
+        }
+        self.verified.get(filename)
+    }
 }

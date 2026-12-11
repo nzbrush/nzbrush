@@ -2199,3 +2199,218 @@ fn repair_par2_set_self_source_never_deletes_target_on_reconstruct_or_rs_repair(
         );
     }
 }
+
+#[test]
+fn par2_repair_report_zero_copy_rename_metadata() {
+    let slice_size = 4096usize;
+    let data1 = make_deterministic_bytes(0x1111_2222_3333_4444, 4 * slice_size);
+    let data2 = make_deterministic_bytes(0x5555_6666_7777_8888, 3 * slice_size + 777);
+
+    // Case 1: Pure zero-copy rename (m == 0, intact obfuscated files).
+    {
+        let dir = tempdir().unwrap();
+        let f1 = dir.path().join("release.part1.rar");
+        let f2 = dir.path().join("release.part2.rar");
+        std::fs::write(&f1, &data1).unwrap();
+        std::fs::write(&f2, &data2).unwrap();
+
+        let par2_files = create_par2_set(
+            &[f1.clone(), f2.clone()],
+            dir.path(),
+            "zc_pure",
+            slice_size as u64,
+            &[(0, 2)],
+        )
+        .unwrap();
+        let set = load_par2_files(&par2_files)
+            .unwrap()
+            .into_values()
+            .next()
+            .unwrap();
+
+        let obf1 = dir.path().join("deadbeef01");
+        let obf2 = dir.path().join("deadbeef02");
+        std::fs::rename(&f1, &obf1).unwrap();
+        std::fs::rename(&f2, &obf2).unwrap();
+
+        let vrep = verify_par2_set(&set, dir.path(), None).unwrap();
+        assert!(vrep.needs_repair);
+        assert_eq!(vrep.missing_or_damaged_slices, 0);
+
+        let rrep = repair_par2_set(&set, dir.path(), &vrep, true).unwrap();
+        assert_eq!(rrep.repaired_slices, 0);
+        assert!(rrep.verified_after_repair);
+        assert!(rrep.all_zero_copy_renames);
+        assert_eq!(rrep.disk_read_bytes, 0);
+        assert_eq!(rrep.zero_copy_renames.len(), 2);
+        let rename_set: std::collections::HashSet<(std::path::PathBuf, std::path::PathBuf)> =
+            rrep.zero_copy_renames.iter().cloned().collect();
+        assert!(rename_set.contains(&(obf1.clone(), f1.clone())));
+        assert!(rename_set.contains(&(obf2.clone(), f2.clone())));
+        assert!(!obf1.exists());
+        assert!(!obf2.exists());
+        assert_eq!(std::fs::read(&f1).unwrap(), data1);
+        assert_eq!(std::fs::read(&f2).unwrap(), data2);
+    }
+
+    // Case 2a: Byte-shift / copy reconstruction (m == 0, shifted slices requiring temp-file copy).
+    {
+        let dir = tempdir().unwrap();
+        let f1 = dir.path().join("shifted.part1.rar");
+        std::fs::write(&f1, &data1).unwrap();
+
+        let par2_files = create_par2_set(
+            std::slice::from_ref(&f1),
+            dir.path(),
+            "zc_shift",
+            slice_size as u64,
+            &[(0, 2)],
+        )
+        .unwrap();
+        let set = load_par2_files(&par2_files)
+            .unwrap()
+            .into_values()
+            .next()
+            .unwrap();
+
+        std::fs::remove_file(&f1).unwrap();
+        let obf1 = dir.path().join("shifted_obf");
+        let mut shifted = vec![0xABu8; 91];
+        shifted.extend_from_slice(&data1);
+        std::fs::write(&obf1, &shifted).unwrap();
+
+        let vrep = verify_par2_set(&set, dir.path(), None).unwrap();
+        assert!(vrep.needs_repair);
+        assert_eq!(vrep.missing_or_damaged_slices, 0);
+
+        let rrep = repair_par2_set(&set, dir.path(), &vrep, true).unwrap();
+        assert_eq!(rrep.repaired_slices, 0);
+        assert!(rrep.verified_after_repair);
+        assert!(!rrep.all_zero_copy_renames);
+        assert!(rrep.disk_read_bytes > 0);
+        assert!(rrep.zero_copy_renames.is_empty());
+        assert_eq!(std::fs::read(&f1).unwrap(), data1);
+    }
+
+    // Case 2b: Mixed m == 0 (one intact obfuscated file + one byte-shifted obfuscated file).
+    {
+        let dir = tempdir().unwrap();
+        let f1 = dir.path().join("mixed.part1.rar");
+        let f2 = dir.path().join("mixed.part2.rar");
+        std::fs::write(&f1, &data1).unwrap();
+        std::fs::write(&f2, &data2).unwrap();
+
+        let par2_files = create_par2_set(
+            &[f1.clone(), f2.clone()],
+            dir.path(),
+            "zc_mixed_m0",
+            slice_size as u64,
+            &[(0, 2)],
+        )
+        .unwrap();
+        let set = load_par2_files(&par2_files)
+            .unwrap()
+            .into_values()
+            .next()
+            .unwrap();
+
+        let obf1 = dir.path().join("obf_intact");
+        let obf2 = dir.path().join("obf_shifted");
+        std::fs::rename(&f1, &obf1).unwrap();
+        std::fs::remove_file(&f2).unwrap();
+        let mut shifted2 = vec![0xCDu8; 37];
+        shifted2.extend_from_slice(&data2);
+        std::fs::write(&obf2, &shifted2).unwrap();
+
+        let vrep = verify_par2_set(&set, dir.path(), None).unwrap();
+        assert!(vrep.needs_repair);
+        assert_eq!(vrep.missing_or_damaged_slices, 0);
+
+        let rrep = repair_par2_set(&set, dir.path(), &vrep, true).unwrap();
+        assert_eq!(rrep.repaired_slices, 0);
+        assert!(rrep.verified_after_repair);
+        assert!(
+            !rrep.all_zero_copy_renames,
+            "byte-copy reconstruction on sibling must set all_zero_copy_renames=false"
+        );
+        assert!(rrep.disk_read_bytes > 0);
+        assert_eq!(rrep.zero_copy_renames, vec![(obf1, f1.clone())]);
+        assert_eq!(std::fs::read(&f1).unwrap(), data1);
+        assert_eq!(std::fs::read(&f2).unwrap(), data2);
+    }
+
+    // Case 3: Reed-Solomon slice repair (m > 0).
+    {
+        let dir = tempdir().unwrap();
+        let f1 = dir.path().join("rs.part1.rar");
+        let f2 = dir.path().join("rs.part2.rar");
+        std::fs::write(&f1, &data1).unwrap();
+        std::fs::write(&f2, &data2).unwrap();
+
+        let par2_files = create_par2_set(
+            &[f1.clone(), f2.clone()],
+            dir.path(),
+            "zc_rs",
+            slice_size as u64,
+            &[(0, 3)],
+        )
+        .unwrap();
+        let set = load_par2_files(&par2_files)
+            .unwrap()
+            .into_values()
+            .next()
+            .unwrap();
+
+        let obf1 = dir.path().join("rs_obf1");
+        let obf2 = dir.path().join("rs_obf2");
+        let mut damaged1 = data1.clone();
+        damaged1[slice_size..2 * slice_size].fill(0xEE);
+        std::fs::remove_file(&f1).unwrap();
+        std::fs::write(&obf1, &damaged1).unwrap();
+        std::fs::rename(&f2, &obf2).unwrap();
+
+        let vrep = verify_par2_set(&set, dir.path(), None).unwrap();
+        assert!(vrep.needs_repair);
+        assert_eq!(vrep.missing_or_damaged_slices, 1);
+
+        let rrep = repair_par2_set(&set, dir.path(), &vrep, true).unwrap();
+        assert!(rrep.repaired_slices > 0);
+        assert!(rrep.verified_after_repair);
+        assert!(!rrep.all_zero_copy_renames);
+        assert_eq!(rrep.zero_copy_renames, vec![(obf2, f2.clone())]);
+        assert_eq!(std::fs::read(&f1).unwrap(), data1);
+        assert_eq!(std::fs::read(&f2).unwrap(), data2);
+    }
+
+    // Case 4: No-op repair (!verify.needs_repair).
+    {
+        let dir = tempdir().unwrap();
+        let f1 = dir.path().join("intact.part1.rar");
+        std::fs::write(&f1, &data1).unwrap();
+
+        let par2_files = create_par2_set(
+            std::slice::from_ref(&f1),
+            dir.path(),
+            "zc_noop",
+            slice_size as u64,
+            &[(0, 2)],
+        )
+        .unwrap();
+        let set = load_par2_files(&par2_files)
+            .unwrap()
+            .into_values()
+            .next()
+            .unwrap();
+
+        let vrep = verify_par2_set(&set, dir.path(), None).unwrap();
+        assert!(!vrep.needs_repair);
+
+        let rrep = repair_par2_set(&set, dir.path(), &vrep, true).unwrap();
+        assert_eq!(rrep.repaired_slices, 0);
+        assert!(rrep.verified_after_repair);
+        assert!(rrep.all_zero_copy_renames);
+        assert_eq!(rrep.disk_read_bytes, 0);
+        assert!(rrep.zero_copy_renames.is_empty());
+        assert!(rrep.repaired_files.is_empty());
+    }
+}
