@@ -26,6 +26,19 @@ impl NzbEngine {
         supplemental_nzb: Option<&[u8]>,
         new_password: Option<String>,
     ) -> Result<RetryOutcome> {
+        self.retry_job_with_filename(
+            nzo_id,
+            supplemental_nzb.map(|raw| ("supplemental.nzb", raw)),
+            new_password,
+        )
+    }
+
+    pub fn retry_job_with_filename(
+        self: &Arc<Self>,
+        nzo_id: &str,
+        supplemental_nzb: Option<(&str, &[u8])>,
+        new_password: Option<String>,
+    ) -> Result<RetryOutcome> {
         let gate = self.retry_gate.lock();
         if gate.contains(nzo_id) {
             let reason = "A retry of this job is already starting";
@@ -66,6 +79,23 @@ impl NzbEngine {
         self: &Arc<Self>,
         nzo_id: &str,
         supplemental_nzb: Option<&[u8]>,
+        new_password: Option<String>,
+    ) -> Result<RetryOutcome> {
+        self.retry_job_with_filename_async(
+            nzo_id,
+            supplemental_nzb.map(|raw| ("supplemental.nzb", raw)),
+            new_password,
+        )
+        .await
+    }
+
+    /// Non-blocking async retry variant accepting `(filename, bytes)` for an uploaded supplemental
+    /// NZB or container (`.nzb.gz`, `.zip`, `.bz2`, `.7z`, `.rar`), preserving `{{password}}` in
+    /// the uploaded filename.
+    pub async fn retry_job_with_filename_async(
+        self: &Arc<Self>,
+        nzo_id: &str,
+        supplemental_nzb: Option<(&str, &[u8])>,
         new_password: Option<String>,
     ) -> Result<RetryOutcome> {
         let _gate = {
@@ -149,10 +179,95 @@ impl NzbEngine {
         Ok(RetryOutcome::Refused(reason.to_string()))
     }
 
+    fn parse_supplemental_nzb(
+        &self,
+        nzo_id: &str,
+        filename: &str,
+        raw: &[u8],
+    ) -> Result<(nzbrush_core::nzb::NzbDocument, Option<String>)> {
+        let allow_inc = self.config.lock().allow_incomplete_nzb;
+        let entries = extract_nzbs_from_container(filename, raw).inspect_err(|e| {
+            tracing::warn!(
+                component = "admin",
+                nzo_id = %nzo_id,
+                filename = %sanitize_log_filename(filename),
+                error = %e,
+                "Retry failed: invalid supplemental NZB container"
+            );
+        })?;
+        if entries.is_empty() {
+            return Err(NzbError::Parse(
+                "Supplemental NZB container contained no NZB files".into(),
+            ));
+        }
+        let mut fallback_pw = extract_braced_password_after_cat_prefix(filename);
+        let mut combined_doc: Option<nzbrush_core::nzb::NzbDocument> = None;
+        for entry in entries {
+            let parsed = parse_nzb(&entry.bytes, allow_inc).inspect_err(|e| {
+                tracing::warn!(
+                    component = "admin",
+                    nzo_id = %nzo_id,
+                    entry = %sanitize_log_filename(&entry.name),
+                    error = %e,
+                    "Retry failed: invalid supplemental NZB"
+                );
+            })?;
+            if fallback_pw.is_none() {
+                fallback_pw = extract_braced_password_after_cat_prefix(&entry.name)
+                    .or_else(|| parsed.document.meta.password.clone().filter(|s| !s.is_empty()))
+                    .or_else(|| {
+                        parsed
+                            .document
+                            .meta
+                            .title
+                            .as_deref()
+                            .and_then(extract_braced_password_after_cat_prefix)
+                    });
+            }
+            match &mut combined_doc {
+                None => combined_doc = Some(parsed.document),
+                Some(doc) => {
+                    if doc.meta.password.is_none() {
+                        doc.meta.password = parsed.document.meta.password;
+                    }
+                    if doc.meta.title.is_none() {
+                        doc.meta.title = parsed.document.meta.title;
+                    }
+                    doc.files.extend(parsed.document.files);
+                }
+            }
+        }
+        Ok((combined_doc.unwrap(), fallback_pw))
+    }
+
+    fn should_invalidate_unverified_checkpoint_for_retry(&self, nzo_id: &str) -> Result<bool> {
+        let Some(cp) = self.store.get_postproc_checkpoint(nzo_id)? else {
+            return Ok(false);
+        };
+        if cp.verified_ok {
+            return Ok(false);
+        }
+        for f in self.store.get_job_files(nzo_id)? {
+            if f.deleted {
+                continue;
+            }
+            if self
+                .store
+                .get_file_segments(nzo_id, f.file_index)?
+                .iter()
+                .any(|s| s.state != SegmentState::Verified)
+            {
+                let _ = self.store.clear_postproc_checkpoint(nzo_id);
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn retry_failed_job(
         &self,
         job: &JobRecord,
-        supplemental_nzb: Option<&[u8]>,
+        supplemental_nzb: Option<(&str, &[u8])>,
         new_password: Option<String>,
     ) -> Result<RetryOutcome> {
         let old_id = job.nzo_id.as_str();
@@ -180,19 +295,9 @@ impl NzbEngine {
             );
             return Ok(RetryOutcome::Refused(reason.into()));
         }
-        // Validate a supplemental NZB before anything changes.
+        // Validate a supplemental NZB (including compressed containers) before anything changes.
         let parsed = match supplemental_nzb {
-            Some(raw) => {
-                let allow_inc = self.config.lock().allow_incomplete_nzb;
-                Some(parse_nzb(raw, allow_inc).inspect_err(|e| {
-                    tracing::warn!(
-                        component = "admin",
-                        nzo_id = %old_id,
-                        error = %e,
-                        "Retry failed: invalid supplemental NZB"
-                    );
-                })?)
-            }
+            Some((sup_fname, raw)) => Some(self.parse_supplemental_nzb(old_id, sup_fname, raw)?),
             None => None,
         };
         self.pending_postproc.lock().remove(old_id);
@@ -211,9 +316,8 @@ impl NzbEngine {
         }
         // Runtime state keyed by the old attempt.
         self.cancelled_jobs.lock().remove(old_id);
-        self.paused_jobs.lock().remove(old_id);
-        self.deferred_jobs.lock().remove(old_id);
-        self.deferred_job_rounds.lock().remove(old_id);
+        self.clear_resume_pause_state(old_id);
+        self.pp_provider_paused_jobs.lock().remove(old_id);
         {
             let mut pws = self.indexer_passwords.lock();
             if let Some(pw) = pws.remove(old_id) {
@@ -226,10 +330,14 @@ impl NzbEngine {
             let _ = std::fs::rename(&old_staging, job.work_dir.join(format!("_UNPACK_{new_id}")));
         }
         match parsed {
-            Some(parsed) => {
-                self.store.merge_retry_nzb(&new_id, &parsed.document)?;
+            Some((doc, fallback_pw)) => {
+                self.store.merge_retry_nzb(&new_id, &doc)?;
                 if let Some(pw) = new_password {
                     self.change_job_options(&new_id, None, None, None, Some(pw))?;
+                } else if let Some(fb) = fallback_pw {
+                    if job.password.as_deref().map(str::is_empty).unwrap_or(true) {
+                        self.change_job_options(&new_id, None, None, None, Some(fb))?;
+                    }
                 }
             }
             None => {
@@ -256,13 +364,17 @@ impl NzbEngine {
     fn retry_in_place(
         &self,
         nzo_id: &str,
-        supplemental_nzb: Option<&[u8]>,
+        supplemental_nzb: Option<(&str, &[u8])>,
         new_password: Option<String>,
     ) -> Result<RetryOutcome> {
         let resume_in_postproc = if supplemental_nzb.is_none() {
             match self.store.get_job(nzo_id)? {
                 Some(job) if job.status == JobStatus::Paused && !job.published => {
-                    self.can_resume_in_postproc(&job)?
+                    if self.should_invalidate_unverified_checkpoint_for_retry(nzo_id)? {
+                        false
+                    } else {
+                        self.can_resume_in_postproc(&job)?
+                    }
                 }
                 _ => false,
             }
@@ -275,13 +387,17 @@ impl NzbEngine {
     async fn retry_in_place_async(
         &self,
         nzo_id: &str,
-        supplemental_nzb: Option<&[u8]>,
+        supplemental_nzb: Option<(&str, &[u8])>,
         new_password: Option<String>,
     ) -> Result<RetryOutcome> {
         let resume_in_postproc = if supplemental_nzb.is_none() {
             match self.store.get_job(nzo_id)? {
                 Some(job) if job.status == JobStatus::Paused && !job.published => {
-                    self.can_resume_in_postproc_async(&job).await?
+                    if self.should_invalidate_unverified_checkpoint_for_retry(nzo_id)? {
+                        false
+                    } else {
+                        self.can_resume_in_postproc_async(&job).await?
+                    }
                 }
                 _ => false,
             }
@@ -301,7 +417,7 @@ impl NzbEngine {
     fn apply_retry_in_place(
         &self,
         nzo_id: &str,
-        supplemental_nzb: Option<&[u8]>,
+        supplemental_nzb: Option<(&str, &[u8])>,
         new_password: Option<String>,
         resume_in_postproc: bool,
     ) -> Result<RetryOutcome> {
@@ -320,21 +436,20 @@ impl NzbEngine {
             return Ok(RetryOutcome::Refused(reason.into()));
         }
 
-        if let Some(raw) = supplemental_nzb {
-            let allow_inc = self.config.lock().allow_incomplete_nzb;
-            let parsed = parse_nzb(raw, allow_inc).inspect_err(|e| {
-                tracing::warn!(
-                    component = "admin",
-                    nzo_id = %nzo_id,
-                    error = %e,
-                    "In-place retry failed: invalid supplemental NZB"
-                );
-            })?;
-            match self.store.merge_retry_nzb_in_place_tx(
-                nzo_id,
-                &parsed.document,
-                new_password.as_deref(),
-            )? {
+        if let Some((sup_fname, raw)) = supplemental_nzb {
+            let (doc, fallback_pw) = self.parse_supplemental_nzb(nzo_id, sup_fname, raw)?;
+            let existing_has_pw = self
+                .store
+                .get_job(nzo_id)?
+                .and_then(|j| j.password)
+                .is_some_and(|p| !p.is_empty());
+            let effective_pw = new_password
+                .as_deref()
+                .or_else(|| (!existing_has_pw).then_some(fallback_pw.as_deref()).flatten());
+            match self
+                .store
+                .merge_retry_nzb_in_place_tx(nzo_id, &doc, effective_pw)?
+            {
                 Ok(_) => {}
                 Err(reason) => {
                     tracing::warn!(
@@ -378,6 +493,8 @@ impl NzbEngine {
             has_new_password,
             "Retry accepted"
         );
+        self.clear_resume_pause_state(nzo_id);
+        self.pp_provider_paused_jobs.lock().remove(nzo_id);
         self.pending_postproc.lock().remove(nzo_id);
         self.clear_clean_resume_cache_for_job(nzo_id);
         self.queue_was_active.store(true, Ordering::SeqCst);
@@ -454,9 +571,41 @@ impl NzbEngine {
             "U" => Some(PostProcessLevel::Unpack),
             _ => None,
         };
+        let prev_cat = old_job
+            .as_ref()
+            .map(|j| j.category.as_str())
+            .unwrap_or(hist.category.as_str())
+            .trim();
+        let explicit_category = (!prev_cat.is_empty()
+            && prev_cat != "*"
+            && !prev_cat.eq_ignore_ascii_case("Default"))
+        .then(|| prev_cat.to_string())
+        .or_else(|| {
+            source
+                .as_ref()
+                .and_then(|o| o.category.clone())
+                .filter(|c| {
+                    let t = c.trim();
+                    !t.is_empty() && t != "*" && !t.eq_ignore_ascii_case("Default")
+                })
+        });
+        let effective_password = password
+            .or_else(|| {
+                old_job
+                    .as_ref()
+                    .and_then(|j| j.password.clone())
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| hist.password.clone().filter(|s| !s.is_empty()))
+            .or_else(|| {
+                source
+                    .as_ref()
+                    .and_then(|o| o.password.clone())
+                    .filter(|s| !s.is_empty())
+            });
         let opts = AddJobOptions {
             name: Some(hist.name.clone()).filter(|n| !n.starts_with("Trying to fetch NZB from ")),
-            category: Some(hist.category.clone()).filter(|c| !c.is_empty()),
+            category: explicit_category,
             priority: old_job
                 .as_ref()
                 .map(|j| j.priority)
@@ -467,8 +616,9 @@ impl NzbEngine {
                 .or(source.as_ref().and_then(|o| o.pp))
                 .or(pp_from_history),
             script: Some(hist.script.clone()).filter(|s| !s.is_empty()),
-            password,
+            password: effective_password,
             failure_url: hist.failure_url.clone(),
+            original_filename: (!filename.trim().is_empty()).then(|| filename.to_string()),
             ..Default::default()
         };
         let added = self.add_nzb_bytes(filename, raw, opts).await?;

@@ -33,6 +33,33 @@ impl NzbEngine {
         }
     }
 
+    pub(super) fn refresh_active_streams_for_job(
+        &self,
+        nzo_id: &str,
+        new_category: Option<&str>,
+        new_priority: Priority,
+    ) {
+        let is_force = new_priority == Priority::Force;
+        let new_cat_lower = new_category.map(str::to_ascii_lowercase);
+        let global_paused = self.global_paused.load(Ordering::SeqCst);
+        let paused_cats = self.paused_categories.lock().clone();
+        let mut streams = self.active_streams.lock();
+        for entry in streams.iter_mut() {
+            if entry.nzo_id == nzo_id {
+                if let Some(ref cat_l) = new_cat_lower {
+                    entry.category_lower = cat_l.clone();
+                }
+                entry.is_force = is_force;
+                let should_stop = new_priority == Priority::Paused
+                    || (!is_force
+                        && (global_paused || paused_cats.contains(&entry.category_lower)));
+                if should_stop {
+                    entry.control.request_stop_sending();
+                }
+            }
+        }
+    }
+
     pub(super) fn abort_active_streams_for_job(&self, nzo_id: &str) {
         let streams = self.active_streams.lock();
         let mut aborted = 0usize;
@@ -959,17 +986,22 @@ impl NzbEngine {
     }
 
     pub fn pause_job(&self, nzo_id: &str) -> Result<bool> {
-        // A job in post-processing (including one fetching PAR2 volumes) has nothing left
-        // to pause; flagging it would only leave a stale pause on the finished job.
+        // A job in post-processing (including one fetching PAR2 volumes) or already terminal
+        // has nothing left to pause; flagging it would only leave a stale pause on the finished job.
         if let Some(ref j) = self.store.get_job(nzo_id)? {
-            if j.status.is_postproc() {
+            if j.status.is_postproc()
+                || matches!(
+                    j.status,
+                    JobStatus::Completed | JobStatus::Failed | JobStatus::Deleted
+                )
+            {
                 tracing::warn!(
                     component = "queue",
                     nzo_id = %nzo_id,
                     scope = "job",
                     status = %j.status.as_str(),
-                    reason = "postproc_active",
-                    "Ignored pause request for job already in post-processing"
+                    reason = "postproc_or_terminal",
+                    "Ignored pause request for job already in post-processing or terminal state"
                 );
                 return Ok(false);
             }
@@ -997,7 +1029,7 @@ impl NzbEngine {
         Ok(true)
     }
 
-    fn clear_resume_pause_state(&self, nzo_id: &str) -> Option<String> {
+    pub(super) fn clear_resume_pause_state(&self, nzo_id: &str) -> Option<String> {
         self.paused_jobs.lock().remove(nzo_id);
         self.deferred_job_rounds.lock().remove(nzo_id);
         if let Some(wait) = self.deferred_jobs.lock().remove(nzo_id) {
@@ -1059,19 +1091,33 @@ impl NzbEngine {
         if self.paused_jobs.lock().contains(&job.nzo_id) {
             return true;
         }
-        if job.priority != Priority::Force {
-            if self.global_paused.load(Ordering::SeqCst) {
-                return true;
-            }
-            if self
-                .paused_categories
-                .lock()
-                .contains(&job.category.to_ascii_lowercase())
-            {
-                return true;
-            }
+        let live_stream_meta = self
+            .active_streams
+            .lock()
+            .iter()
+            .find(|e| e.nzo_id == job.nzo_id)
+            .map(|e| (e.is_force, e.category_lower.clone()));
+        let global_paused = self.global_paused.load(Ordering::SeqCst);
+        let paused_cats = self.paused_categories.lock().clone();
+        if !global_paused && paused_cats.is_empty() {
+            return false;
         }
-        false
+        let (is_force, cat_lower) = match live_stream_meta {
+            Some(meta) => meta,
+            None => self
+                .store
+                .get_job(&job.nzo_id)
+                .ok()
+                .flatten()
+                .map(|j| (j.priority == Priority::Force, j.category.to_ascii_lowercase()))
+                .unwrap_or_else(|| {
+                    (
+                        job.priority == Priority::Force,
+                        job.category.to_ascii_lowercase(),
+                    )
+                }),
+        };
+        !is_force && (global_paused || paused_cats.contains(&cat_lower))
     }
 
     pub fn request_restart(&self) {
@@ -1264,7 +1310,8 @@ impl NzbEngine {
             cfg.max_open_file_handles,
         ));
 
-        let open_handles_sem = Arc::new(Semaphore::new(cfg.max_open_file_handles.max(4)));
+        let initial_open_handles = cfg.max_open_file_handles.max(4);
+        let open_handles_sem = Arc::new(Semaphore::new(initial_open_handles));
         let initial_log_level = cfg.logging.clamped_log_level();
 
         let engine = Arc::new(Self {
@@ -1277,6 +1324,7 @@ impl NzbEngine {
             notifier: Arc::new(Notifier::new()),
             watch_scanner: WatchScanner::new(),
             open_handles_sem,
+            open_handles_capacity: AtomicUsize::new(initial_open_handles),
             pending_postproc: Mutex::new(HashMap::new()),
             active_postproc_par2: Mutex::new(HashMap::new()),
             clean_resume_cache: Mutex::new(HashMap::new()),

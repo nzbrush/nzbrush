@@ -57,6 +57,7 @@ impl NzbEngine {
             DownloadPrepOutcome::Ready(prep) => *prep,
         };
 
+        self.refresh_user_editable_job_fields(job);
         let control = StreamControl::new();
         let stream_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
         {
@@ -222,7 +223,10 @@ impl NzbEngine {
             .clamp(2, 8)
             .min(max_inflight)
             .max(1);
-        let max_active_files = cfg.max_open_file_handles.clamp(4, 32);
+        let max_active_files = cfg
+            .max_open_file_handles
+            .clamp(4, 32)
+            .min(self.open_handles_capacity.load(Ordering::Acquire));
         let direct_write_flush_bytes = cfg
             .article_cache_limit_bytes
             .clamp(64 * 1024, DIRECT_WRITE_FLUSH_THRESHOLD);
@@ -294,7 +298,9 @@ impl NzbEngine {
                 ready_to_send.clear();
             } else {
                 // 2. Admit next files lazily while keeping `active_files` bounded by `max_active_files`
+                //    and never blocking on a permit while `active_files` already has in-flight work.
                 while active_files.len() < max_active_files
+                    && (active_files.is_empty() || self.open_handles_sem.available_permits() > 0)
                     && ready_to_send.len() < pipeline_limits.ready_queue_cap
                     && !pending_files.is_empty()
                 {
@@ -711,32 +717,32 @@ impl NzbEngine {
                             let seg_number = meta.seg_number;
                             let attempts = meta.attempts + 1;
                             let mut finished_file = false;
+                            if transport_failure.is_none()
+                                && matches!(
+                                    err,
+                                    NntpError::ConnectFailed(_)
+                                        | NntpError::Proxy(_)
+                                        | NntpError::Tls(_)
+                                        | NntpError::Timeout
+                                        | NntpError::ConnectionClosed
+                                        | NntpError::ServiceUnavailable(_)
+                                )
+                            {
+                                transport_failure = Some(match &err {
+                                    NntpError::ConnectFailed(reason)
+                                        if work_res.provider_id.is_empty() =>
+                                    {
+                                        format!("Download failed - {reason}")
+                                    }
+                                    _ => format!("Download failed - {srv_stat_key}: {err}"),
+                                });
+                            }
                             if let Some(af) = active_files.get_mut(&file_idx) {
                                 if !(af.file.is_par2
                                     || af.file.is_par2_recovery
                                     || af.detected_par2_payload
                                     || ignorable_aux_indices.contains(&af.file.file_index))
                                 {
-                                    if transport_failure.is_none()
-                                        && matches!(
-                                            err,
-                                            NntpError::ConnectFailed(_)
-                                                | NntpError::Proxy(_)
-                                                | NntpError::Tls(_)
-                                                | NntpError::Timeout
-                                                | NntpError::ConnectionClosed
-                                                | NntpError::ServiceUnavailable(_)
-                                        )
-                                    {
-                                        transport_failure = Some(match &err {
-                                            NntpError::ConnectFailed(reason)
-                                                if work_res.provider_id.is_empty() =>
-                                            {
-                                                format!("Download failed - {reason}")
-                                            }
-                                            _ => format!("Download failed - {srv_stat_key}: {err}"),
-                                        });
-                                    }
                                     missing_data_segments += 1;
                                     af.counted_missing_data_segs += 1;
                                 }

@@ -637,14 +637,58 @@ impl StateStore {
                 continue;
             }
             if job.status.is_postproc() && !job.paused {
-                // Its transfer had finished and publishing is atomic, so the files are
-                // still in `work_dir`: the next PP worker verifies them again.
-                if job.status != JobStatus::Verifying {
-                    job.status = JobStatus::Verifying;
-                    self.update_job(&job)?;
+                // Only resume directly into post-processing when `work_dir` still exists and
+                // holds either an intact post-processing checkpoint, an explicitly fileless job,
+                // or at least one non-internal file/directory on disk; if scratch files vanished
+                // while `job_files` expects files, reset back to `Queued` so they re-download.
+                let has_checkpoint_intact = match self.get_postproc_checkpoint(&job.nzo_id)? {
+                    Some(cp) => {
+                        let intact = job.work_dir.is_dir()
+                            && matches!(cp.stage.as_str(), "unpack" | "cleanup" | "unwanted_ext")
+                            && !cp.files.is_empty()
+                            && cp.files.iter().all(|entry| {
+                                crate::archive::safe_join_extract_path(
+                                    &job.work_dir,
+                                    &entry.relative_path,
+                                    false,
+                                )
+                                .ok()
+                                .and_then(|p| crate::par2::compute_file_prefix_16k_md5(&p).ok())
+                                .is_some_and(|(len, md5)| {
+                                    len == entry.file_len && md5 == entry.prefix_16k_md5
+                                })
+                            });
+                        if !intact {
+                            let _ = self.clear_postproc_checkpoint(&job.nzo_id);
+                        }
+                        intact
+                    }
+                    None => false,
+                };
+                let has_active_job_files = self
+                    .get_job_files(&job.nzo_id)?
+                    .iter()
+                    .any(|f| !f.deleted);
+                let has_work_dir_payload = job.work_dir.is_dir()
+                    && std::fs::read_dir(&job.work_dir)
+                        .ok()
+                        .is_some_and(|rd| {
+                            rd.flatten().any(|e| {
+                                let name = e.file_name();
+                                let s = name.to_string_lossy();
+                                !s.starts_with("__nzbrush_") && !s.starts_with("._nzbrush_")
+                            })
+                        });
+                if !has_active_job_files
+                    || (job.work_dir.is_dir() && (has_checkpoint_intact || has_work_dir_payload))
+                {
+                    if job.status != JobStatus::Verifying {
+                        job.status = JobStatus::Verifying;
+                        self.update_job(&job)?;
+                    }
+                    report.resumed_postproc_ids.push(job.nzo_id.clone());
+                    continue;
                 }
-                report.resumed_postproc_ids.push(job.nzo_id.clone());
-                continue;
             }
             if matches!(
                 job.status,

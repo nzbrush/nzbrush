@@ -38,7 +38,7 @@ impl NzbEngine {
             per_server,
             mut file_missing_segs,
             file_total_segs,
-            early_outcome,
+            mut early_outcome,
             transport_failure,
             deferred_job_only_fallback,
             can_repair,
@@ -67,8 +67,55 @@ impl NzbEngine {
                 .await;
         }
 
-        // Flush batched SQLite updates for every remaining active file
+        // Flush batched SQLite updates for every remaining active file, flushing pending disk
+        // buffers first whenever `pending_db_verified` is non-empty so an I/O or disk-full error
+        // never marks unwritten segments as Verified in SQLite.
+        let disk_abort_active = matches!(
+            early_outcome,
+            Some(
+                DownloadPhaseOutcome::PausedByDiskFull(_)
+                    | DownloadPhaseOutcome::InterruptedForRecovery(_)
+            )
+        );
         for af in active_files.values_mut() {
+            if !af.pending_db_verified.is_empty() && af.assembler.cached_bytes() > 0 {
+                if disk_abort_active {
+                    job.bytes_downloaded =
+                        job.bytes_downloaded.saturating_sub(af.pending_delta_bytes);
+                    af.pending_delta_bytes = 0;
+                    af.pending_db_verified.clear();
+                    streaming_par2.clear_file_state(&af.file.filename);
+                } else {
+                    match af.assembler.flush_all() {
+                        Ok(()) => {}
+                        Err(NzbError::DiskFull(msg)) => {
+                            job.bytes_downloaded =
+                                job.bytes_downloaded.saturating_sub(af.pending_delta_bytes);
+                            af.pending_delta_bytes = 0;
+                            af.pending_db_verified.clear();
+                            streaming_par2.clear_file_state(&af.file.filename);
+                            if early_outcome.is_none() {
+                                early_outcome = Some(DownloadPhaseOutcome::PausedByDiskFull(msg));
+                            }
+                        }
+                        Err(e @ NzbError::Io(_)) | Err(e @ NzbError::Storage(_)) => {
+                            let fname = af.file.filename.clone();
+                            job.bytes_downloaded =
+                                job.bytes_downloaded.saturating_sub(af.pending_delta_bytes);
+                            af.pending_delta_bytes = 0;
+                            af.pending_db_verified.clear();
+                            streaming_par2.clear_file_state(&fname);
+                            if early_outcome.is_none() {
+                                early_outcome =
+                                    Some(DownloadPhaseOutcome::InterruptedForRecovery(format!(
+                                        "Storage I/O error writing '{fname}': {e}"
+                                    )));
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
             let db_flush_started = Instant::now();
             let db_flush_res = NzbEngine::flush_segment_db_batches(
                 &self.store,
@@ -464,6 +511,47 @@ impl NzbEngine {
         }
 
         if !summary.cancelled_items.is_empty() {
+            // If all active providers died on terminal NNTP transport errors (with no required-server,
+            // temporary-backoff, auth, cancel, shutdown, or user pause), report the terminal transport
+            // failure directly rather than masking it behind 8 rounds of fake `'NNTP pool'` retries.
+            if let Some(fail_reason) = transport_failure {
+                for af in active_files.values_mut() {
+                    let _ = af.assembler.flush_available();
+                }
+                for df in &mut deferred_tentative {
+                    let _ = df.assembler.flush_available();
+                }
+                self.clear_clean_resume_cache_for_job(&job.nzo_id);
+                let du_was_started = direct_unpacker.as_ref().is_some_and(|du| du.is_started());
+                let du_was_aborted = direct_unpacker.as_ref().is_some_and(|du| du.is_aborted());
+                let du_abort_reason = direct_unpacker
+                    .as_ref()
+                    .and_then(|du| du.abort_reason().map(str::to_string));
+                self.finalize_download_summary_and_stage(
+                    job,
+                    &cfg,
+                    dl_start,
+                    bytes_downloaded_at_start,
+                    segments_ok,
+                    segments_missing,
+                    segments_total,
+                    available_par2_slices_est,
+                    &per_server,
+                    &file_missing_segs,
+                    &streaming_par2,
+                    &du_tracker,
+                    du_was_started,
+                    du_was_aborted,
+                    du_abort_reason.as_deref(),
+                    None,
+                    Some(&fail_reason),
+                    false,
+                    &telemetry,
+                );
+                self.store.update_job_progress(job)?;
+                return Ok(DownloadPhaseOutcome::Failed(fail_reason));
+            }
+
             // Defensive safeguard: if the stream returned unfinished segments without an explicit
             // pause, stop, or provider failure, preserve verified progress and schedule a bounded
             // per-job retry rather than falsely finalizing pending segments as missing.
@@ -774,7 +862,13 @@ impl NzbEngine {
 
         self.clear_clean_resume_cache_for_job(&job.nzo_id);
 
-        if missing_data_segments > 0 && !has_confirmed_recovery {
+        let zero_progress_transport_failure = transport_failure.is_some()
+            && segments_ok == 0
+            && bytes_downloaded_at_start == 0
+            && job.bytes_downloaded == 0;
+
+        if (missing_data_segments > 0 && !has_confirmed_recovery) || zero_progress_transport_failure
+        {
             let fail_reason =
                 transport_failure.unwrap_or_else(|| super::ARTICLES_MISSING.to_owned());
             let du_was_started = direct_unpacker.as_ref().is_some_and(|du| du.is_started());

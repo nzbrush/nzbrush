@@ -388,15 +388,51 @@ impl StateStore {
     }
 
     /// Category changes inherit these four settings, never progress or ordering.
+    /// If the target category's priority is `Paused` and the job is not already in post-processing
+    /// or terminal state, atomically marks `paused = 1` (and `status = 'Paused'` when `Queued`).
     pub fn update_job_category(&self, job: &JobRecord) -> Result<bool> {
-        let changed = self.conn.lock().execute(
-            "UPDATE jobs SET category = ?2, priority = ?3, pp_level = ?4, script = ?5 WHERE nzo_id = ?1",
-            params![job.nzo_id, job.category, job.priority.as_i32(), job.pp_level.as_i32(), job.script],
-        ).map_err(db_err)?;
+        let is_paused_prio = job.priority == Priority::Paused;
+        let changed = self
+            .conn
+            .lock()
+            .execute(
+                "UPDATE jobs SET
+                    category = ?2,
+                    priority = CASE
+                        WHEN ?6 AND status IN ('Verifying', 'Repairing', 'Unpacking', 'RunningScript', 'Moving', 'Completed', 'Failed', 'Deleted')
+                            THEN CASE WHEN priority = ?7 THEN ?8 ELSE priority END
+                        ELSE ?3
+                    END,
+                    pp_level = ?4,
+                    script = ?5,
+                    paused = CASE
+                        WHEN ?6 AND status NOT IN ('Verifying', 'Repairing', 'Unpacking', 'RunningScript', 'Moving', 'Completed', 'Failed', 'Deleted')
+                            THEN 1
+                        ELSE paused
+                    END,
+                    status = CASE
+                        WHEN ?6 AND status = 'Queued' THEN 'Paused'
+                        ELSE status
+                    END
+                 WHERE nzo_id = ?1",
+                params![
+                    job.nzo_id,
+                    job.category,
+                    job.priority.as_i32(),
+                    job.pp_level.as_i32(),
+                    job.script,
+                    is_paused_prio,
+                    Priority::Paused.as_i32(),
+                    Priority::Normal.as_i32(),
+                ],
+            )
+            .map_err(db_err)?;
         Ok(changed > 0)
     }
 
     pub fn set_job_priority(&self, nzo_id: &str, priority: Priority) -> Result<bool> {
+        let is_pause = priority == Priority::Paused;
+        let is_force = priority == Priority::Force;
         let changed = self
             .conn
             .lock()
@@ -405,14 +441,11 @@ impl StateStore {
                 paused = CASE WHEN ?3 THEN 1 WHEN ?4 THEN 0 ELSE paused END,
                 status = CASE WHEN ?3 AND status = 'Queued' THEN 'Paused'
                               WHEN ?4 AND status = 'Paused' THEN 'Queued'
-                              ELSE status END
-             WHERE nzo_id = ?1",
-                params![
-                    nzo_id,
-                    priority.as_i32(),
-                    priority == Priority::Paused,
-                    priority == Priority::Force
-                ],
+                              ELSE status END,
+                fail_message = CASE WHEN ?4 AND status = 'Paused' THEN '' ELSE fail_message END
+             WHERE nzo_id = ?1
+               AND (NOT ?3 OR status NOT IN ('Verifying', 'Repairing', 'Unpacking', 'RunningScript', 'Moving', 'Completed', 'Failed', 'Deleted'))",
+                params![nzo_id, priority.as_i32(), is_pause, is_force],
             )
             .map_err(db_err)?;
         Ok(changed > 0)
@@ -851,15 +884,43 @@ impl StateStore {
     /// A remote-only pre-check cannot determine whether a resumed job is viable.
     /// The download pipeline reconciles these records with the actual files on disk.
     pub fn has_resume_progress(&self, nzo_id: &str) -> Result<bool> {
-        self.conn
-            .lock()
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM postproc_checkpoints WHERE nzo_id = ?1)
-                 OR EXISTS (SELECT 1 FROM job_segments WHERE nzo_id = ?1 AND state = 'verified')",
+        let work_dir_str: Option<String> = {
+            let conn = self.conn.lock();
+            let has_db_progress: bool = conn
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM postproc_checkpoints WHERE nzo_id = ?1)
+                     OR EXISTS (SELECT 1 FROM job_segments WHERE nzo_id = ?1 AND state = 'verified')
+                     OR EXISTS (SELECT 1 FROM jobs WHERE nzo_id = ?1 AND (recovered_incomplete != 0 OR bytes_downloaded > 0))",
+                    params![nzo_id],
+                    |row| row.get(0),
+                )
+                .map_err(db_err)?;
+            if has_db_progress {
+                return Ok(true);
+            }
+            conn.query_row(
+                "SELECT work_dir FROM jobs WHERE nzo_id = ?1",
                 params![nzo_id],
                 |row| row.get(0),
             )
-            .map_err(db_err)
+            .optional()
+            .map_err(db_err)?
+        };
+        if let Some(wd) = work_dir_str {
+            let p = Path::new(&wd);
+            if p.is_dir() {
+                if let Ok(rd) = std::fs::read_dir(p) {
+                    if rd.flatten().any(|e| {
+                        let name = e.file_name();
+                        let s = name.to_string_lossy();
+                        !s.starts_with("__nzbrush_") && !s.starts_with("._nzbrush_")
+                    }) {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
     }
 
     pub fn get_verified_segments_for_file(
@@ -1151,24 +1212,25 @@ impl StateStore {
             }
         }
 
-        if clear_postproc_checkpoint {
+        // Reconcile historical PAR2 recovery volume flags while preserving verified segments
+        Self::reconcile_par2_recovery_flags_on_conn(tx, Some(nzo_id))?;
+
+        // Also reset any non-verified segments in existing files back to pending so retry fetches only missing
+        let reset_segments = tx
+            .execute(
+                "UPDATE job_segments SET state = 'pending', attempts = 0
+                 WHERE nzo_id = ?1 AND state != 'verified'",
+                params![nzo_id],
+            )
+            .map_err(db_err)?;
+
+        if clear_postproc_checkpoint || added_segments > 0 || reset_segments > 0 {
             tx.execute(
                 "DELETE FROM postproc_checkpoints WHERE nzo_id = ?1",
                 params![nzo_id],
             )
             .map_err(db_err)?;
         }
-
-        // Reconcile historical PAR2 recovery volume flags while preserving verified segments
-        Self::reconcile_par2_recovery_flags_on_conn(tx, Some(nzo_id))?;
-
-        // Also reset any non-verified segments in existing files back to pending so retry fetches only missing
-        tx.execute(
-            "UPDATE job_segments SET state = 'pending', attempts = 0
-             WHERE nzo_id = ?1 AND state != 'verified'",
-            params![nzo_id],
-        )
-        .map_err(db_err)?;
 
         let total: i64 = tx
             .query_row(
@@ -1182,6 +1244,25 @@ impl StateStore {
             tx.execute(
                 "UPDATE jobs SET password = ?2 WHERE nzo_id = ?1",
                 params![nzo_id, pw],
+            )
+            .map_err(db_err)?;
+        } else if let Some(fallback_pw) = new_nzb
+            .meta
+            .password
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                new_nzb
+                    .meta
+                    .title
+                    .as_deref()
+                    .and_then(crate::nzb::extract_braced_password)
+            })
+        {
+            tx.execute(
+                "UPDATE jobs SET password = ?2 WHERE nzo_id = ?1 AND (password IS NULL OR password = '')",
+                params![nzo_id, fallback_pw],
             )
             .map_err(db_err)?;
         }
@@ -1273,6 +1354,14 @@ impl StateStore {
             )
             .map_err(db_err)?;
 
+        if reset_count > 0 {
+            tx.execute(
+                "DELETE FROM postproc_checkpoints WHERE nzo_id = ?1",
+                params![nzo_id],
+            )
+            .map_err(db_err)?;
+        }
+
         if let Some(pw) = new_password {
             tx.execute(
                 "UPDATE jobs SET password = ?2 WHERE nzo_id = ?1",
@@ -1332,6 +1421,11 @@ impl StateStore {
             )
             .map_err(db_err)?;
         } else {
+            tx.execute(
+                "DELETE FROM postproc_checkpoints WHERE nzo_id = ?1",
+                params![nzo_id],
+            )
+            .map_err(db_err)?;
             Self::reconcile_par2_recovery_flags_on_conn(&tx, Some(nzo_id))?;
             tx.execute(
                 "UPDATE job_segments SET state = 'pending', attempts = 0

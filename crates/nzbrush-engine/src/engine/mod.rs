@@ -43,8 +43,7 @@ use nzbrush_core::nzb::{
     parse_nzb, strip_braced_password,
 };
 use nzbrush_core::par2::{
-    compute_par2_range_crc_fragments, count_recovery_slices_for_set,
-    count_verified_recovery_slices_for_set, load_par2_metadata_files, verify_par2_range_fast,
+    compute_par2_range_crc_fragments, load_par2_metadata_files, verify_par2_range_fast,
     Par2FileSpec, Par2SliceCrcFragment, StreamingPar2Snapshot, StreamingPar2Verifier,
 };
 use nzbrush_core::schedule::{due_schedules_at, startup_effective_actions};
@@ -316,6 +315,9 @@ pub struct NzbEngine {
 
     /// Real async semaphore enforcing `max_open_file_handles`.
     open_handles_sem: Arc<Semaphore>,
+    /// Current total permit capacity added to `open_handles_sem` so live config increases add
+    /// permits and `stream_loop` never requests more concurrent handles than exist.
+    open_handles_capacity: AtomicUsize,
     /// Handoff map between Download worker and concurrent Post-Processing worker.
     pending_postproc: Mutex<HashMap<String, PendingPostProcData>>,
     /// In-flight post-processing jobs' streaming PAR2 verifiers so pre-publish shutdown can still
@@ -665,9 +667,10 @@ impl NzbEngine {
     }
 
     pub fn update_config<F: FnOnce(&mut Config)>(&self, f: F) {
-        {
+        let proxy_changed = {
             let mut cfg = self.config.lock();
             let prev_max = cfg.bandwidth_max_bps;
+            let prev_proxy = cfg.proxy.clone();
             f(&mut cfg);
             if cfg.bandwidth_max_bps != prev_max {
                 if let Some(pct) = cfg.speedlimit_percent {
@@ -680,8 +683,31 @@ impl NzbEngine {
                     cfg.bandwidth_limit_bps = cfg.bandwidth_max_bps;
                 }
             }
+            let desired_handles = cfg.max_open_file_handles.max(4);
+            let prev_handles = self.open_handles_capacity.load(Ordering::Acquire);
+            if desired_handles > prev_handles {
+                let delta = desired_handles - prev_handles;
+                self.open_handles_capacity
+                    .store(desired_handles, Ordering::Release);
+                self.open_handles_sem.add_permits(delta);
+            }
             self.pool
                 .apply_network_config(cfg.proxy.clone(), cfg.bandwidth_limit_bps);
+            cfg.proxy.socks5_url != prev_proxy.socks5_url
+                || cfg.proxy.http_proxy != prev_proxy.http_proxy
+                || cfg.proxy.https_proxy != prev_proxy.https_proxy
+                || cfg.proxy.no_proxy != prev_proxy.no_proxy
+                || cfg.proxy.nntp_over_http_connect != prev_proxy.nntp_over_http_connect
+        };
+        if proxy_changed {
+            self.provider_auth_paused.store(false, Ordering::SeqCst);
+            *self.provider_limit_backoff_until.lock() = None;
+            *self.last_provider_pause_key.lock() = None;
+            self.recorded_provider_warnings.lock().clear();
+            self.pp_provider_paused_jobs.lock().clear();
+            self.deferred_jobs.lock().clear();
+            self.deferred_job_rounds.lock().clear();
+            self.pool.reset_provider_failures_on_manual_resume();
         }
         self.notify_queue();
         let _ = self.persist_config();
@@ -778,6 +804,25 @@ impl NzbEngine {
     }
 
     pub fn change_job_priority(&self, nzo_id: &str, priority: Priority) -> Result<bool> {
+        let Some(prev_job) = self.store.get_job(nzo_id)? else {
+            return Ok(false);
+        };
+        if priority == Priority::Paused
+            && (prev_job.status.is_postproc()
+                || matches!(
+                    prev_job.status,
+                    JobStatus::Completed | JobStatus::Failed | JobStatus::Deleted
+                ))
+        {
+            return Ok(false);
+        }
+        if priority == Priority::Force
+            && prev_job.status == JobStatus::Paused
+            && !prev_job.published
+            && self.can_resume_in_postproc(&prev_job).unwrap_or(false)
+        {
+            let _ = self.store.resume_job_tx(nzo_id, true)?;
+        }
         if !self.store.set_job_priority(nzo_id, priority)? {
             return Ok(false);
         }
@@ -786,11 +831,28 @@ impl NzbEngine {
             self.stop_active_streams_for_job(nzo_id);
         } else {
             if priority == Priority::Force {
-                self.paused_jobs.lock().remove(nzo_id);
+                self.clear_resume_pause_state(nzo_id);
+                self.pp_provider_paused_jobs.lock().remove(nzo_id);
+                self.queue_was_active.store(true, Ordering::SeqCst);
             }
+            self.refresh_active_streams_for_job(nzo_id, None, priority);
             self.notify_queue();
         }
         Ok(true)
+    }
+
+    /// Reload user-editable metadata fields from SQLite so workers writing History or spawning
+    /// `X-DNZB-Failure` replacement NZBs never discard edits made while the job was running.
+    pub(super) fn refresh_user_editable_job_fields(&self, job: &mut JobRecord) {
+        if let Ok(Some(fresh)) = self.store.get_job(&job.nzo_id) {
+            job.name = fresh.name;
+            job.category = fresh.category;
+            job.priority = fresh.priority;
+            job.pp_level = fresh.pp_level;
+            job.script = fresh.script;
+            job.password = fresh.password;
+            job.queue_order = fresh.queue_order;
+        }
     }
 
     pub fn is_shutdown_requested(&self) -> bool {
@@ -829,6 +891,7 @@ impl NzbEngine {
         postproc_time: u64,
         fetch_replacement: bool,
     ) -> Result<()> {
+        self.refresh_user_editable_job_fields(job);
         let cfg = self.config_snapshot();
         let clean_reason = sanitize_error_paths_for_config(&reason, &cfg);
         job.status = JobStatus::Failed;

@@ -518,7 +518,9 @@ impl NzbEngine {
                             .is_some_and(|rec| {
                                 rec.completed && disk_signature_matches(&fpath, &rec)
                             });
-                        if !clean_match {
+                        if clean_match {
+                            streaming_par2.record_file_disk_signature(&file.filename, &fpath);
+                        } else {
                             streaming_par2.clear_file_state(&file.filename);
                         }
                     }
@@ -721,12 +723,35 @@ impl NzbEngine {
         dispatch_meta: &mut Vec<SegmentDispatchMeta>,
         ready_to_send: &mut VecDeque<(DynamicWorkItem, usize)>,
     ) -> Result<Option<DownloadPhaseOutcome>> {
-        let handle_permit = self
-            .open_handles_sem
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| NzbError::Storage("Open file handle limiter closed".into()))?;
+        let handle_permit = match self.open_handles_sem.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(tokio::sync::TryAcquireError::Closed) => {
+                return Err(NzbError::Storage("Open file handle limiter closed".into()));
+            }
+            Err(tokio::sync::TryAcquireError::NoPermits) => loop {
+                if self.cancelled_jobs.lock().contains(&job.nzo_id) {
+                    return Ok(Some(DownloadPhaseOutcome::Cancelled));
+                }
+                if self.is_shutdown_requested() {
+                    return Ok(Some(DownloadPhaseOutcome::PausedByShutdown));
+                }
+                if self.should_pause_download(job) {
+                    return Ok(Some(DownloadPhaseOutcome::PausedByUser));
+                }
+                match tokio::time::timeout(
+                    Duration::from_millis(100),
+                    self.open_handles_sem.clone().acquire_owned(),
+                )
+                .await
+                {
+                    Ok(Ok(permit)) => break permit,
+                    Ok(Err(_)) => {
+                        return Err(NzbError::Storage("Open file handle limiter closed".into()));
+                    }
+                    Err(_) => continue,
+                }
+            },
+        };
 
         let fpath = job.work_dir.join(&file.filename);
         let mut assembler = FileAssembler::new(

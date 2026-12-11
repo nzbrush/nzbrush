@@ -54,6 +54,7 @@ impl NzbEngine {
             };
             match self.add_nzb_bytes(&cand.filename, &raw, opts).await {
                 Ok(out) if out.accepted => {
+                    self.watch_scanner.clear_candidate(&cand.path);
                     let single_nzo_id = if out.nzo_ids.len() == 1 {
                         out.nzo_ids[0].as_str()
                     } else {
@@ -76,6 +77,7 @@ impl NzbEngine {
                     }
                 }
                 Ok(out) => {
+                    self.watch_scanner.record_rejected(&cand.path);
                     let reason = out.rejected_reason.unwrap_or_else(|| "Rejected".into());
                     tracing::warn!(
                         component = "watch",
@@ -87,6 +89,7 @@ impl NzbEngine {
                     report.failed_files.push((cand.path, reason));
                 }
                 Err(e) => {
+                    self.watch_scanner.record_rejected(&cand.path);
                     tracing::warn!(
                         component = "watch",
                         file = %safe_cand_filename,
@@ -290,6 +293,25 @@ impl NzbEngine {
                             ),
                             "RSS item rejected during NZB ingest"
                         );
+                        if !feed.is_cart
+                            && add_out
+                                .rejected_reason
+                                .as_deref()
+                                .is_some_and(|r| r.starts_with("Duplicate ignored:"))
+                        {
+                            let rec = RssItemRecord {
+                                feed_name: feed.name.clone(),
+                                guid: entry.guid.clone(),
+                                title: entry.title.clone(),
+                                url: entry.url.clone(),
+                                pub_date: entry.pub_date,
+                                size_bytes: entry.size_bytes,
+                                category: entry.category.clone(),
+                                status: "seen".into(),
+                                nzo_id: None,
+                            };
+                            self.store.upsert_rss_item(&rec)?;
+                        }
                     }
                     Err(e) => {
                         let safe_err = sanitize_log_filename(&e.to_string());

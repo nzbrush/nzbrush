@@ -12,6 +12,7 @@ pub(super) struct EnginePar2Fetcher {
     store: Arc<StateStore>,
     pool: Arc<ProviderPool>,
     limiter: Arc<ResourceLimiter>,
+    faults: Arc<FaultInjector>,
     shutdown_requested: Arc<AtomicBool>,
     progress: Arc<Par2FetchProgress>,
     nzo_id: String,
@@ -27,6 +28,7 @@ impl EnginePar2Fetcher {
         store: Arc<StateStore>,
         pool: Arc<ProviderPool>,
         limiter: Arc<ResourceLimiter>,
+        faults: Arc<FaultInjector>,
         shutdown_requested: Arc<AtomicBool>,
         progress: Arc<Par2FetchProgress>,
         nzo_id: String,
@@ -37,6 +39,7 @@ impl EnginePar2Fetcher {
             store,
             pool,
             limiter,
+            faults,
             shutdown_requested,
             progress,
             nzo_id,
@@ -182,7 +185,8 @@ impl EnginePar2Fetcher {
                 cfg.direct_write,
                 cfg.article_cache_limit_bytes,
                 self.limiter.metrics.clone(),
-            );
+            )
+            .with_fault_probe(self.faults.storage_fault_probe());
             let persisted_verified = self
                 .store
                 .get_verified_segments_for_file(&self.nzo_id, vol.file_index)?;
@@ -601,6 +605,23 @@ impl EnginePar2Fetcher {
                         } else {
                             primary_srv
                         };
+                        if matches!(
+                            err,
+                            NntpError::ConnectFailed(_)
+                                | NntpError::Proxy(_)
+                                | NntpError::Tls(_)
+                                | NntpError::Timeout
+                                | NntpError::ConnectionClosed
+                                | NntpError::ServiceUnavailable(_)
+                        ) {
+                            let warn_msg = match &err {
+                                NntpError::ConnectFailed(reason) if srv == "unknown" => {
+                                    format!("PAR2 recovery fetch error: {reason}")
+                                }
+                                _ => format!("PAR2 recovery fetch error on '{srv}': {err}"),
+                            };
+                            self.push_provider_warnings(std::slice::from_ref(&warn_msg));
+                        }
                         vol_segs_err[meta.vol_idx] += 1;
                         let v_entry = vol_per_server[meta.vol_idx].entry(srv.clone()).or_default();
                         v_entry.err += 1;
@@ -636,7 +657,7 @@ impl EnginePar2Fetcher {
                 if let Some(frame) = decoded_frame {
                     let decoded_len = frame.data.len() as u64;
                     let missing_part_crc = frame.declared_part_crc32.is_none();
-                    if let Ok(accepted_new) = assemblers[meta.vol_idx].write_segment(
+                    match assemblers[meta.vol_idx].write_segment(
                         meta.seg_number,
                         frame.offset,
                         frame.data,
@@ -644,19 +665,35 @@ impl EnginePar2Fetcher {
                         frame.total_size,
                         frame.declared_file_crc32,
                     ) {
-                        if missing_part_crc {
-                            assemblers[meta.vol_idx].mark_missing_part_crc();
+                        Ok(accepted_new) => {
+                            if missing_part_crc {
+                                assemblers[meta.vol_idx].mark_missing_part_crc();
+                            }
+                            verified_batches[meta.vol_idx].push((
+                                meta.seg_number,
+                                frame.offset,
+                                decoded_len,
+                                frame.actual_crc32,
+                            ));
+                            if accepted_new {
+                                vol_bytes[meta.vol_idx] =
+                                    vol_bytes[meta.vol_idx].saturating_add(decoded_len);
+                            }
                         }
-                        verified_batches[meta.vol_idx].push((
-                            meta.seg_number,
-                            frame.offset,
-                            decoded_len,
-                            frame.actual_crc32,
-                        ));
-                        if accepted_new {
-                            vol_bytes[meta.vol_idx] =
-                                vol_bytes[meta.vol_idx].saturating_add(decoded_len);
+                        Err(
+                            e @ (NzbError::DiskFull(_) | NzbError::Io(_) | NzbError::Storage(_)),
+                        ) => {
+                            control.request_abort();
+                            drop(res_rx);
+                            let _ = feeder.await;
+                            let _ = stream_handle.await;
+                            shutdown_watcher.abort();
+                            for mut asm in assemblers {
+                                asm.close_open_file();
+                            }
+                            return Err(e);
                         }
+                        Err(_) => {}
                     }
                 }
             }
@@ -729,19 +766,33 @@ impl EnginePar2Fetcher {
                             asm.declared_file_crc_conflicted(),
                         );
                     }
-                    if !vbatch.is_empty() || vbytes > 0 {
-                        let _ = self.store.mark_segments_verified_batch(
-                            &self.nzo_id,
-                            vol.file_index,
-                            vbatch,
-                            vbytes,
-                        );
-                    }
                     let total_verified = vol_prior_verified[vol_idx] + vbatch.len();
-                    if total_verified >= vol_expected_segs[vol_idx]
+                    let finalized = if total_verified >= vol_expected_segs[vol_idx]
                         && vol_expected_segs[vol_idx] > 0
-                        && asm.finalize().is_ok()
                     {
+                        match asm.finalize() {
+                            Ok(_) => true,
+                            Err(
+                                e
+                                @ (NzbError::DiskFull(_) | NzbError::Io(_) | NzbError::Storage(_)),
+                            ) => {
+                                asm.close_open_file();
+                                return Err(e);
+                            }
+                            Err(_) => false,
+                        }
+                    } else {
+                        false
+                    };
+                    if finalized {
+                        if !vbatch.is_empty() || vbytes > 0 {
+                            let _ = self.store.mark_segments_verified_batch(
+                                &self.nzo_id,
+                                vol.file_index,
+                                vbatch,
+                                vbytes,
+                            );
+                        }
                         let _ = self.store.update_job_file_meta(
                             &self.nzo_id,
                             vol.file_index,
@@ -750,15 +801,33 @@ impl EnginePar2Fetcher {
                             true,
                         );
                     } else if !vbatch.is_empty() {
-                        let _ = asm.flush_all();
-                        let _ = self.store.update_job_file_meta(
-                            &self.nzo_id,
-                            vol.file_index,
-                            asm.total_size(),
-                            asm.declared_file_crc32(),
-                            false,
-                        );
+                        match asm.flush_all() {
+                            Ok(()) => {
+                                let _ = self.store.mark_segments_verified_batch(
+                                    &self.nzo_id,
+                                    vol.file_index,
+                                    vbatch,
+                                    vbytes,
+                                );
+                                let _ = self.store.update_job_file_meta(
+                                    &self.nzo_id,
+                                    vol.file_index,
+                                    asm.total_size(),
+                                    asm.declared_file_crc32(),
+                                    false,
+                                );
+                            }
+                            Err(
+                                e
+                                @ (NzbError::DiskFull(_) | NzbError::Io(_) | NzbError::Storage(_)),
+                            ) => {
+                                asm.close_open_file();
+                                return Err(e);
+                            }
+                            Err(_) => {}
+                        }
                     }
+                    asm.close_open_file();
                 }
                 tracing::warn!(
                     component = "par2",
@@ -794,15 +863,6 @@ impl EnginePar2Fetcher {
                     asm.declared_file_crc_conflicted(),
                 );
             }
-            if !vbatch.is_empty() || vbytes > 0 {
-                let _ = self.store.mark_segments_verified_batch(
-                    &self.nzo_id,
-                    vol.file_index,
-                    vbatch,
-                    vbytes,
-                );
-                acc.total_fetched_bytes = acc.total_fetched_bytes.saturating_add(vbytes);
-            }
 
             let segments_ok = vol_prior_verified[vol_idx] + vol_segs_ok[vol_idx];
             let segments_missing = vol_segs_missing[vol_idx];
@@ -811,44 +871,80 @@ impl EnginePar2Fetcher {
             let expected_bytes = asm.total_size().unwrap_or(vol.declared_bytes);
             let per_server = format_par2_server_counts(&vol_per_server[vol_idx]);
 
-            let (status, bytes_written) = if asm.finalize().is_ok() {
-                let _ = self.store.update_job_file_meta(
-                    &self.nzo_id,
-                    vol.file_index,
-                    asm.total_size(),
-                    asm.declared_file_crc32(),
-                    true,
-                );
-                let disk_bytes = std::fs::metadata(&vol_paths[vol_idx])
-                    .map(|m| m.len())
-                    .unwrap_or(vbytes);
-                disk_targets.push((vol_idx, vol_paths[vol_idx].clone(), true));
-                acc.complete_volumes += 1;
-                ("complete", disk_bytes)
-            } else {
-                let _ = asm.flush_all();
-                asm.close_open_file();
-                let disk_bytes = std::fs::metadata(&vol_paths[vol_idx])
-                    .ok()
-                    .filter(|m| m.is_file())
-                    .map(|m| m.len())
-                    .unwrap_or(0);
-                if disk_bytes > 0 {
-                    if !vbatch.is_empty() {
-                        let _ = self.store.update_job_file_meta(
+            let (status, bytes_written) = match asm.finalize() {
+                Ok(_) => {
+                    if !vbatch.is_empty() || vbytes > 0 {
+                        let _ = self.store.mark_segments_verified_batch(
                             &self.nzo_id,
                             vol.file_index,
-                            asm.total_size(),
-                            asm.declared_file_crc32(),
-                            false,
+                            vbatch,
+                            vbytes,
                         );
+                        acc.total_fetched_bytes = acc.total_fetched_bytes.saturating_add(vbytes);
                     }
-                    disk_targets.push((vol_idx, vol_paths[vol_idx].clone(), false));
-                    acc.partial_volumes += 1;
-                    ("partial", disk_bytes)
-                } else {
-                    acc.failed_volumes += 1;
-                    ("failed", 0)
+                    let _ = self.store.update_job_file_meta(
+                        &self.nzo_id,
+                        vol.file_index,
+                        asm.total_size(),
+                        asm.declared_file_crc32(),
+                        true,
+                    );
+                    let disk_bytes = std::fs::metadata(&vol_paths[vol_idx])
+                        .map(|m| m.len())
+                        .unwrap_or(vbytes);
+                    disk_targets.push((vol_idx, vol_paths[vol_idx].clone(), true));
+                    acc.complete_volumes += 1;
+                    ("complete", disk_bytes)
+                }
+                Err(e @ (NzbError::DiskFull(_) | NzbError::Io(_) | NzbError::Storage(_))) => {
+                    asm.close_open_file();
+                    return Err(e);
+                }
+                Err(_) => {
+                    match asm.flush_all() {
+                        Ok(()) => {
+                            if !vbatch.is_empty() || vbytes > 0 {
+                                let _ = self.store.mark_segments_verified_batch(
+                                    &self.nzo_id,
+                                    vol.file_index,
+                                    vbatch,
+                                    vbytes,
+                                );
+                                acc.total_fetched_bytes =
+                                    acc.total_fetched_bytes.saturating_add(vbytes);
+                            }
+                        }
+                        Err(
+                            e @ (NzbError::DiskFull(_) | NzbError::Io(_) | NzbError::Storage(_)),
+                        ) => {
+                            asm.close_open_file();
+                            return Err(e);
+                        }
+                        Err(_) => {}
+                    }
+                    asm.close_open_file();
+                    let disk_bytes = std::fs::metadata(&vol_paths[vol_idx])
+                        .ok()
+                        .filter(|m| m.is_file())
+                        .map(|m| m.len())
+                        .unwrap_or(0);
+                    if disk_bytes > 0 {
+                        if !vbatch.is_empty() {
+                            let _ = self.store.update_job_file_meta(
+                                &self.nzo_id,
+                                vol.file_index,
+                                asm.total_size(),
+                                asm.declared_file_crc32(),
+                                false,
+                            );
+                        }
+                        disk_targets.push((vol_idx, vol_paths[vol_idx].clone(), false));
+                        acc.partial_volumes += 1;
+                        ("partial", disk_bytes)
+                    } else {
+                        acc.failed_volumes += 1;
+                        ("failed", 0)
+                    }
                 }
             };
             vol_log_metas.push(Par2VolLogMeta {
@@ -892,10 +988,15 @@ impl Par2VolumeFetcher for EnginePar2Fetcher {
             .collect();
 
         // Prioritize recovery volumes whose base stem matches an already-downloaded `.par2`
-        // file belonging to `target_set_id` so multi-set jobs fetch only the needed set first.
+        // file belonging to `target_set_id` so multi-set jobs fetch only the needed set first,
+        // and seed `seen_exponents` with any verified recovery slices for `target_set_id` already
+        // present on disk (e.g. from partial bootstrap volumes) so `acc.fetched_slices` counts
+        // strictly net-new distinct verified slice exponents.
         let work_dir_stems = self.work_dir.clone();
-        let target_stems = tokio::task::spawn_blocking(move || {
-            find_par2_stems_for_set(&work_dir_stems, target_set_id)
+        let (target_stems, mut seen_exponents) = tokio::task::spawn_blocking(move || {
+            let stems = find_par2_stems_for_set(&work_dir_stems, target_set_id);
+            let existing_exps = collect_existing_verified_exponents(&work_dir_stems, target_set_id);
+            (stems, existing_exps)
         })
         .await
         .unwrap_or_default();
@@ -988,41 +1089,38 @@ impl Par2VolumeFetcher for EnginePar2Fetcher {
             let vol_log_metas = batch_res.vol_log_metas;
             let slice_count_targets = batch_res.disk_targets;
 
-            // Count ONLY recovery slices belonging to `target_set_id` (multi-set PAR2 support)
-            // off the Tokio async worker thread: finalized complete volumes use the fast
-            // header-only scanner, while partial volumes verify packet MD5s so truncated or
-            // sparse-holed files cannot falsely report usable recovery blocks.
+            // Count ONLY net-new distinct MD5-verified recovery slice exponents belonging to
+            // `target_set_id` (even on finalized complete volumes!) so partial bootstrap volumes,
+            // duplicate/overlapping reposted `.vol` exponents, and corrupt `RecvSlic` bodies can
+            // never cause `fetch_recovery_volumes` to stop short of `needed_slices`.
             let mut per_vol_usable: Vec<usize> = vec![0usize; vol_log_metas.len()];
             if !slice_count_targets.is_empty() {
                 let span = tracing::Span::current();
-                let counted_per_vol = tokio::task::spawn_blocking(move || {
+                let verified_exps_per_vol = tokio::task::spawn_blocking(move || {
                     let _enter = span.enter();
                     slice_count_targets
                         .into_iter()
-                        .map(|(idx, path, is_complete)| {
-                            let slices = if is_complete {
-                                count_recovery_slices_for_set(
-                                    std::slice::from_ref(&path),
-                                    target_set_id,
-                                )
-                            } else {
-                                count_verified_recovery_slices_for_set(
-                                    std::slice::from_ref(&path),
-                                    target_set_id,
-                                )
-                            };
-                            (idx, slices)
+                        .map(|(idx, path, _is_complete)| {
+                            let exps =
+                                load_verified_exponents_from_file(&path, target_set_id);
+                            (idx, exps)
                         })
-                        .collect::<Vec<(usize, usize)>>()
+                        .collect::<Vec<(usize, Vec<u32>)>>()
                 })
                 .await
                 .unwrap_or_default();
                 let mut batch_counted = 0usize;
-                for (idx, slices) in counted_per_vol {
-                    if let Some(slot) = per_vol_usable.get_mut(idx) {
-                        *slot = slices;
+                for (idx, exps) in verified_exps_per_vol {
+                    let mut net_new = 0usize;
+                    for exp in exps {
+                        if seen_exponents.insert(exp) {
+                            net_new += 1;
+                        }
                     }
-                    batch_counted = batch_counted.saturating_add(slices);
+                    if let Some(slot) = per_vol_usable.get_mut(idx) {
+                        *slot = net_new;
+                    }
+                    batch_counted = batch_counted.saturating_add(net_new);
                 }
                 acc.fetched_slices = acc.fetched_slices.saturating_add(batch_counted);
             }
@@ -1140,7 +1238,6 @@ impl Par2VolumeFetcher for EnginePar2Fetcher {
         // stemless/no-base-par2 recovery groups when no sets were discovered yet or when at least
         // one non-PAR2 data file is still uncovered by the discovered obfuscated PAR2 set(s).
         let has_uncovered_data_file = discovered_set_ids.is_empty()
-            || coverage.obfuscated_par2_names.is_empty()
             || files.iter().any(|f| {
                 if f.deleted || f.is_par2 || f.is_par2_recovery {
                     return false;
@@ -1309,4 +1406,57 @@ impl Par2VolumeFetcher for EnginePar2Fetcher {
             bytes_downloaded: acc.total_fetched_bytes,
         })
     }
+}
+
+fn empty_par2_set_for_id(set_id: [u8; 16]) -> nzbrush_core::par2::Par2Set {
+    nzbrush_core::par2::Par2Set {
+        set_id,
+        slice_size: 0,
+        recovery_file_ids: Vec::new(),
+        non_recovery_file_ids: Vec::new(),
+        files: HashMap::new(),
+        checksums: HashMap::new(),
+        recovery_slices: BTreeMap::new(),
+        creator: None,
+    }
+}
+
+fn load_verified_exponents_from_file(path: &Path, target_set_id: [u8; 16]) -> Vec<u32> {
+    let mut set = empty_par2_set_for_id(target_set_id);
+    let _ = nzbrush_core::par2::load_recovery_slices_from_files(
+        &mut set,
+        std::slice::from_ref(&path.to_path_buf()),
+    );
+    set.recovery_slices.into_keys().collect()
+}
+
+fn collect_existing_verified_exponents(work_dir: &Path, target_set_id: [u8; 16]) -> HashSet<u32> {
+    let Ok(rd) = std::fs::read_dir(work_dir) else {
+        return HashSet::new();
+    };
+    let mut paths = Vec::new();
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with("__nzbrush_")
+            || name_str.starts_with("._nzbrush_")
+            || name_str.starts_with("_UNPACK_")
+            || name_str.starts_with("_PUBLISH_")
+        {
+            continue;
+        }
+        if crate::postproc::is_par2_file_path(&p) {
+            paths.push(p);
+        }
+    }
+    if paths.is_empty() {
+        return HashSet::new();
+    }
+    let mut set = empty_par2_set_for_id(target_set_id);
+    let _ = nzbrush_core::par2::load_recovery_slices_from_files(&mut set, &paths);
+    set.recovery_slices.into_keys().collect()
 }

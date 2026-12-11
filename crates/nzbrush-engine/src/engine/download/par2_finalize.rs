@@ -474,12 +474,46 @@ impl NzbEngine {
                     );
                 }
                 Err(NzbError::DiskFull(msg)) => {
+                    streaming_par2.clear_file_state(&df.file.filename);
+                    df.assembler.close_open_file();
                     still_deferred.extend(drained);
                     *deferred_tentative = still_deferred;
                     return Ok(Some(DownloadPhaseOutcome::PausedByDiskFull(msg)));
                 }
+                Err(e @ NzbError::Io(_)) | Err(e @ NzbError::Storage(_)) => {
+                    let fname = df.file.filename.clone();
+                    streaming_par2.clear_file_state(&fname);
+                    df.assembler.close_open_file();
+                    still_deferred.extend(drained);
+                    *deferred_tentative = still_deferred;
+                    return Ok(Some(DownloadPhaseOutcome::InterruptedForRecovery(format!(
+                        "Storage I/O error writing '{fname}': {e}"
+                    ))));
+                }
                 Err(_e) => {
-                    let _ = df.assembler.flush_available();
+                    match df.assembler.flush_all() {
+                        Ok(()) => {}
+                        Err(NzbError::DiskFull(msg)) => {
+                            streaming_par2.clear_file_state(&df.file.filename);
+                            df.assembler.close_open_file();
+                            still_deferred.extend(drained);
+                            *deferred_tentative = still_deferred;
+                            return Ok(Some(DownloadPhaseOutcome::PausedByDiskFull(msg)));
+                        }
+                        Err(io_err @ NzbError::Io(_)) | Err(io_err @ NzbError::Storage(_)) => {
+                            let fname = df.file.filename.clone();
+                            streaming_par2.clear_file_state(&fname);
+                            df.assembler.close_open_file();
+                            still_deferred.extend(drained);
+                            *deferred_tentative = still_deferred;
+                            return Ok(Some(DownloadPhaseOutcome::InterruptedForRecovery(format!(
+                                "Storage I/O error writing '{fname}': {io_err}"
+                            ))));
+                        }
+                        Err(_) => {
+                            let _ = df.assembler.flush_available();
+                        }
+                    }
                     df.assembler.close_open_file();
                     let par2_verify_enabled =
                         job.pp_level.as_i32() >= PostProcessLevel::Repair.as_i32();
@@ -548,6 +582,33 @@ impl NzbEngine {
         has_dedup_sibling: bool,
         is_ignorable_aux: bool,
     ) -> Result<Option<DownloadPhaseOutcome>> {
+        // Flush pending bytes to disk BEFORE committing verified segment rows to SQLite so an I/O
+        // or disk-full error never records unflushed segments as Verified or leaves zero-filled
+        // holes masked by an in-memory streaming PAR2 signature.
+        let pre_flush_ok = match af.assembler.flush_all() {
+            Ok(()) => true,
+            Err(NzbError::DiskFull(msg)) => {
+                job.bytes_downloaded = job.bytes_downloaded.saturating_sub(af.pending_delta_bytes);
+                af.pending_delta_bytes = 0;
+                af.pending_db_verified.clear();
+                streaming_par2.clear_file_state(&af.file.filename);
+                af.assembler.close_open_file();
+                return Ok(Some(DownloadPhaseOutcome::PausedByDiskFull(msg)));
+            }
+            Err(e @ NzbError::Io(_)) | Err(e @ NzbError::Storage(_)) => {
+                let fname = af.file.filename.clone();
+                job.bytes_downloaded = job.bytes_downloaded.saturating_sub(af.pending_delta_bytes);
+                af.pending_delta_bytes = 0;
+                af.pending_db_verified.clear();
+                streaming_par2.clear_file_state(&fname);
+                af.assembler.close_open_file();
+                return Ok(Some(DownloadPhaseOutcome::InterruptedForRecovery(format!(
+                    "Storage I/O error writing '{fname}': {e}"
+                ))));
+            }
+            Err(_) => false,
+        };
+
         NzbEngine::flush_segment_db_batches(
             store,
             &job.nzo_id,
@@ -561,15 +622,6 @@ impl NzbEngine {
             af.last_has_unverified_part_crc,
             af.last_declared_file_crc_conflicted,
         )?;
-
-        // Flush pending bytes so we can detect obfuscated PAR2 magic or perform a final `hash_16k` check.
-        let pre_flush_ok = match af.assembler.flush_all() {
-            Ok(()) => true,
-            Err(NzbError::DiskFull(msg)) => {
-                return Ok(Some(DownloadPhaseOutcome::PausedByDiskFull(msg)));
-            }
-            Err(_) => false,
-        };
         let pre_check_file_len = af
             .fpath
             .metadata()
@@ -782,13 +834,42 @@ impl NzbEngine {
                 );
                 Ok(None)
             }
-            Err(NzbError::DiskFull(msg)) => Ok(Some(DownloadPhaseOutcome::PausedByDiskFull(msg))),
+            Err(NzbError::DiskFull(msg)) => {
+                streaming_par2.clear_file_state(&af.file.filename);
+                af.assembler.close_open_file();
+                Ok(Some(DownloadPhaseOutcome::PausedByDiskFull(msg)))
+            }
+            Err(e @ NzbError::Io(_)) | Err(e @ NzbError::Storage(_)) => {
+                let fname = af.file.filename.clone();
+                streaming_par2.clear_file_state(&fname);
+                af.assembler.close_open_file();
+                Ok(Some(DownloadPhaseOutcome::InterruptedForRecovery(format!(
+                    "Storage I/O error writing '{fname}': {e}"
+                ))))
+            }
             Err(e) => {
                 let had_tentative_conflict = af.assembler.has_tentative_size_conflict();
                 let had_overlap_conflict = af.assembler.overlap_conflict().is_some();
                 let had_pending_before_err_flush = af.assembler.cached_bytes() > 0;
-                let _ = af.assembler.flush_all();
-                let _ = af.assembler.flush_available();
+                match af.assembler.flush_all() {
+                    Ok(()) => {}
+                    Err(NzbError::DiskFull(msg)) => {
+                        streaming_par2.clear_file_state(&af.file.filename);
+                        af.assembler.close_open_file();
+                        return Ok(Some(DownloadPhaseOutcome::PausedByDiskFull(msg)));
+                    }
+                    Err(io_err @ NzbError::Io(_)) | Err(io_err @ NzbError::Storage(_)) => {
+                        let fname = af.file.filename.clone();
+                        streaming_par2.clear_file_state(&fname);
+                        af.assembler.close_open_file();
+                        return Ok(Some(DownloadPhaseOutcome::InterruptedForRecovery(format!(
+                            "Storage I/O error writing '{fname}': {io_err}"
+                        ))));
+                    }
+                    Err(_) => {
+                        let _ = af.assembler.flush_available();
+                    }
+                }
                 af.assembler.close_open_file();
 
                 let post_flush_file_len = af

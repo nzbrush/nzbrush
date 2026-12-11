@@ -12,6 +12,14 @@ use tracing::Instrument;
 /// Releases the schedule loop's in-flight expiry dispatch flag on completion, panic, or abort.
 struct ExpiryDispatchGuard(Arc<AtomicBool>);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PreCheckOutcome {
+    Passed,
+    FailedEarly,
+    AbortedRemoved,
+    Interrupted,
+}
+
 impl Drop for ExpiryDispatchGuard {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
@@ -133,7 +141,18 @@ impl NzbEngine {
         Ok(None)
     }
 
-    pub(super) async fn run_pre_check(&self, job: &mut JobRecord) -> Result<bool> {
+    pub(super) async fn run_pre_check(&self, job: &mut JobRecord) -> Result<PreCheckOutcome> {
+        let is_removed = || {
+            self.cancelled_jobs.lock().contains(&job.nzo_id)
+                || matches!(self.store.get_job(&job.nzo_id), Ok(None))
+        };
+        if is_removed() {
+            return Ok(PreCheckOutcome::AbortedRemoved);
+        }
+        if self.is_shutdown_requested() || self.should_pause_download(job) {
+            return Ok(PreCheckOutcome::Interrupted);
+        }
+
         let _ = self
             .store
             .reconcile_par2_recovery_flags(Some(&job.nzo_id))?;
@@ -141,6 +160,12 @@ impl NzbEngine {
         let mut checked = 0usize;
         let mut missing = 0usize;
         for f in files.iter().filter(|f| !f.deleted && !f.is_par2_recovery) {
+            if is_removed() {
+                return Ok(PreCheckOutcome::AbortedRemoved);
+            }
+            if self.is_shutdown_requested() || self.should_pause_download(job) {
+                return Ok(PreCheckOutcome::Interrupted);
+            }
             let segs = self.store.get_file_segments(&job.nzo_id, f.file_index)?;
             let group = f.groups.first().map(|s| s.as_str());
             if let Some(first) = segs.first() {
@@ -149,7 +174,25 @@ impl NzbEngine {
                     "<{}>",
                     first.message_id.trim_matches(|c| c == '<' || c == '>')
                 );
-                match self.pool.stat_article(&bid, group, f.article_date()).await {
+                let stat_res = {
+                    let shutdown = self.shutdown_notify.notified();
+                    tokio::pin!(shutdown);
+                    shutdown.as_mut().enable();
+                    if self.is_shutdown_requested() {
+                        return Ok(PreCheckOutcome::Interrupted);
+                    }
+                    tokio::select! {
+                        res = self.pool.stat_article(&bid, group, f.article_date()) => res,
+                        _ = shutdown => return Ok(PreCheckOutcome::Interrupted),
+                    }
+                };
+                if is_removed() {
+                    return Ok(PreCheckOutcome::AbortedRemoved);
+                }
+                if self.is_shutdown_requested() || self.should_pause_download(job) {
+                    return Ok(PreCheckOutcome::Interrupted);
+                }
+                match stat_res {
                     Ok(true) => {}
                     Ok(false) => {
                         missing += 1;
@@ -172,10 +215,16 @@ impl NzbEngine {
                         );
                         // Any provider, auth, transport, timeout, TLS, or protocol error is not a
                         // confirmed missing article; defer to main download retries and failover.
-                        return Ok(true);
+                        return Ok(PreCheckOutcome::Passed);
                     }
                 }
             }
+        }
+        if is_removed() {
+            return Ok(PreCheckOutcome::AbortedRemoved);
+        }
+        if self.is_shutdown_requested() || self.should_pause_download(job) {
+            return Ok(PreCheckOutcome::Interrupted);
         }
         job.pre_check_done = true;
         self.store.update_job_progress(job)?;
@@ -212,9 +261,9 @@ impl NzbEngine {
         }
         // Fail early if all sampled non-recovery files are missing and no recovery can save them
         if fail_early {
-            Ok(false)
+            Ok(PreCheckOutcome::FailedEarly)
         } else {
-            Ok(true)
+            Ok(PreCheckOutcome::Passed)
         }
     }
 
@@ -258,26 +307,67 @@ impl NzbEngine {
         let dl_span = tracing::error_span!("download", nzo_id = %job.nzo_id);
 
         // Optional Pre-Check (STAT sample check before full download)
-        if cfg.pre_check && !job.pre_check_done && !self.store.has_resume_progress(&job.nzo_id)? {
-            let ok = self
+        if cfg.pre_check
+            && !job.pre_check_done
+            && !job.recovered_incomplete
+            && !self.store.has_resume_progress(&job.nzo_id)?
+        {
+            match self
                 .run_pre_check(&mut job)
                 .instrument(dl_span.clone())
-                .await?;
-            if !ok {
-                let fail_msg =
-                    "Pre-check determined job is unrepairable / missing too many articles"
-                        .to_string();
-                tracing::warn!(
-                    component = "pipeline",
-                    nzo_id = %job.nzo_id,
-                    name = %job.name,
-                    reason = %fail_msg,
-                    "Download aborted by pre-check"
-                );
-                self.finalize_failed_job(&mut job, fail_msg, 0, 0).await?;
-                drop(_guard);
-                self.check_idle_and_end_of_queue().await?;
-                return Ok(true);
+                .await?
+            {
+                PreCheckOutcome::Passed => {}
+                PreCheckOutcome::FailedEarly => {
+                    let fail_msg =
+                        "Pre-check determined job is unrepairable / missing too many articles"
+                            .to_string();
+                    tracing::warn!(
+                        component = "pipeline",
+                        nzo_id = %job.nzo_id,
+                        name = %job.name,
+                        reason = %fail_msg,
+                        "Download aborted by pre-check"
+                    );
+                    self.finalize_failed_job(&mut job, fail_msg, 0, 0).await?;
+                    drop(_guard);
+                    self.check_idle_and_end_of_queue().await?;
+                    return Ok(true);
+                }
+                PreCheckOutcome::AbortedRemoved => {
+                    tracing::info!(
+                        component = "pipeline",
+                        nzo_id = %job.nzo_id,
+                        "Pre-check aborted: job cancelled or deleted"
+                    );
+                    drop(_guard);
+                    self.check_idle_and_end_of_queue().await?;
+                    return Ok(true);
+                }
+                PreCheckOutcome::Interrupted => {
+                    if !self.is_shutdown_requested()
+                        && self.paused_jobs.lock().contains(&job.nzo_id)
+                        && matches!(self.store.get_job(&job.nzo_id), Ok(Some(_)))
+                    {
+                        job.paused = true;
+                        if job.status == JobStatus::Queued {
+                            job.status = JobStatus::Paused;
+                        }
+                        self.store.update_job_progress(&job)?;
+                    }
+                    tracing::info!(
+                        component = "pipeline",
+                        nzo_id = %job.nzo_id,
+                        shutdown = self.is_shutdown_requested(),
+                        "Pre-check interrupted by pause or shutdown"
+                    );
+                    let was_shutdown = self.is_shutdown_requested();
+                    drop(_guard);
+                    if !was_shutdown {
+                        self.check_idle_and_end_of_queue().await?;
+                    }
+                    return Ok(!was_shutdown);
+                }
             }
         }
 
@@ -837,6 +927,7 @@ impl NzbEngine {
             Arc::clone(&self.store),
             Arc::clone(&self.pool),
             Arc::clone(&self.limiter),
+            Arc::clone(&self.faults),
             Arc::clone(&pp_cancel.stop),
             Arc::clone(&pp_cancel.fetch),
             job.nzo_id.clone(),
@@ -970,6 +1061,7 @@ impl NzbEngine {
                 job.status = JobStatus::Completed;
                 job.completed_at = Some(Timestamp::now().as_second());
                 job.stage_log.extend(stages);
+                self.refresh_user_editable_job_fields(&mut job);
                 self.store.update_job_progress(&job)?;
                 self.clear_clean_resume_cache_for_job(&job.nzo_id);
                 let _ = self.store.clear_postproc_checkpoint(&job.nzo_id);
@@ -1017,6 +1109,7 @@ impl NzbEngine {
                 job.fail_message = clean_reason.clone();
                 job.completed_at = Some(Timestamp::now().as_second());
                 job.stage_log.extend(stages);
+                self.refresh_user_editable_job_fields(&mut job);
                 self.store.update_job_progress(&job)?;
                 self.clear_clean_resume_cache_for_job(&job.nzo_id);
                 let _ = self.store.clear_postproc_checkpoint(&job.nzo_id);

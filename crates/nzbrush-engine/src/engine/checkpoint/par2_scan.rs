@@ -175,8 +175,6 @@ pub(in crate::engine) fn may_hide_obfuscated_recovery(f: &JobFileRecord) -> bool
             | "pkg"
             | "deb"
             | "rpm"
-            | "bin"
-            | "dat"
             | "part"
     )
 }

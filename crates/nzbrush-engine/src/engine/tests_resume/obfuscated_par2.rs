@@ -57,6 +57,18 @@ fn test_obfuscated_recovery_candidate_and_slice_detection_helpers() {
         false,
         false
     )));
+    assert!(may_hide_obfuscated_recovery(&make_rec(
+        "payload.bin",
+        false,
+        false,
+        false
+    )));
+    assert!(may_hide_obfuscated_recovery(&make_rec(
+        "companion.dat",
+        false,
+        false,
+        false
+    )));
 
     // Clearly recognized non-PAR2 data/archive/media/metadata files & deleted entries
     for non_candidate in [
@@ -66,8 +78,6 @@ fn test_obfuscated_recovery_candidate_and_slice_detection_helpers() {
         "movie.s12",
         "archive.7z",
         "archive.7z.001",
-        "payload.bin",
-        "companion.dat",
         "film.mkv",
         "notes.nfo",
         "subs.srt",

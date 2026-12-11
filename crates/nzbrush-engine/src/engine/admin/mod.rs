@@ -201,12 +201,40 @@ impl NzbEngine {
             None,
             None,
         );
+        let is_postproc_or_terminal = job.status.is_postproc()
+            || matches!(
+                job.status,
+                JobStatus::Completed | JobStatus::Failed | JobStatus::Deleted
+            );
         job.category = resolved.category;
         job.pp_level = resolved.pp_level;
-        job.priority = resolved.priority;
         job.script = resolved.script;
+        if resolved.priority == Priority::Paused && is_postproc_or_terminal {
+            if job.priority == Priority::Paused {
+                job.priority = Priority::Normal;
+            }
+        } else {
+            job.priority = resolved.priority;
+            if job.priority == Priority::Paused {
+                job.paused = true;
+                if job.status == JobStatus::Queued {
+                    job.status = JobStatus::Paused;
+                }
+            }
+        }
         if !self.store.update_job_category(&job)? {
             return Ok(false);
+        }
+        if job.priority == Priority::Paused && !is_postproc_or_terminal {
+            self.paused_jobs.lock().insert(nzo_id.to_string());
+            self.stop_active_streams_for_job(nzo_id);
+        } else {
+            if job.priority == Priority::Force {
+                self.clear_resume_pause_state(nzo_id);
+                self.pp_provider_paused_jobs.lock().remove(nzo_id);
+                self.queue_was_active.store(true, Ordering::SeqCst);
+            }
+            self.refresh_active_streams_for_job(nzo_id, Some(&job.category), job.priority);
         }
         tracing::info!(
             component = "admin",

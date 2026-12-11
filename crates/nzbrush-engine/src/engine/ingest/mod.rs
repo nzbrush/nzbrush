@@ -190,7 +190,19 @@ impl NzbEngine {
             .or_else(|| nzb.meta.title.clone())
             .unwrap_or_else(|| strip_nzb_ext(entry_name).to_string());
 
-        let (filename_prefix_cat, entry_without_cat) = split_leading_category_prefix(entry_name);
+        let (entry_prefix_cat, entry_without_cat) = split_leading_category_prefix(entry_name);
+        let orig_prefix_cat = opts
+            .original_filename
+            .as_deref()
+            .and_then(|f| split_leading_category_prefix(f.trim()).0);
+        let filename_for_cat = if entry_prefix_cat.is_some() {
+            Some(entry_name.trim())
+        } else if orig_prefix_cat.is_some() {
+            opts.original_filename.as_deref().map(str::trim)
+        } else {
+            None
+        };
+        let filename_prefix_cat = entry_prefix_cat.or(orig_prefix_cat);
         let (pref_stripped_name, filename_pw) = {
             let (_, name_without_cat_prefix) = split_leading_category_prefix(&raw_base_name);
             let pw = extract_braced_password(&name_without_cat_prefix)
@@ -216,8 +228,9 @@ impl NzbEngine {
         };
 
         // Resolve category & inherited options.
-        // Only forward `filename` when `entry_name` has a leading `{{cat}}` prefix followed by
-        // non-empty title content so `{{OnlyPass}}.nzb` is not misclassified as a category.
+        // Only forward `filename` when `entry_name` (or outer container `original_filename`) has a
+        // leading `{{cat}}` prefix followed by non-empty title content so `{{OnlyPass}}.nzb` is not
+        // misclassified as a category.
         let resolved = resolve_category(
             &cfg,
             &CategoryInputs {
@@ -226,7 +239,7 @@ impl NzbEngine {
                 rss_feed_cat: opts.rss_feed_cat.as_deref(),
                 rss_entry_cat: opts.rss_entry_cat.as_deref(),
                 watch_subdir_cat: opts.watch_subdir_cat.as_deref(),
-                filename: filename_prefix_cat.as_ref().map(|_| entry_name.trim()),
+                filename: filename_for_cat,
                 indexer_header_cats: &opts.indexer_header_cats,
                 nzb: Some(&nzb),
             },
@@ -546,7 +559,7 @@ impl NzbEngine {
             JobStatus::Queued
         };
 
-        let job = JobRecord {
+        let mut job = JobRecord {
             nzo_id: nzo_id.clone(),
             name: job_name.clone(),
             source: JobSource {
@@ -593,8 +606,45 @@ impl NzbEngine {
             stage_log: Vec::new(),
         };
 
-        let safe_job_name = sanitize_log_filename(&job.name);
-        if placeholder.is_some() {
+        if let Some(ph) = placeholder {
+            // Reload the latest placeholder row in case the user edited metadata or paused/reordered
+            // the job while NZB parsing or `pre_script` ran.
+            if let Some(latest_ph) = self.store.get_job(&ph.nzo_id)? {
+                if latest_ph.status == JobStatus::Fetching {
+                    job.queue_order = latest_ph.queue_order;
+                    if latest_ph.name != ph.name
+                        && !latest_ph.name.is_empty()
+                        && !latest_ph.name.starts_with("Trying to fetch NZB from ")
+                    {
+                        job.name = latest_ph.name;
+                    }
+                    if latest_ph.category != ph.category {
+                        job.category = latest_ph.category;
+                    }
+                    if latest_ph.priority != ph.priority {
+                        job.priority = latest_ph.priority;
+                    }
+                    if latest_ph.pp_level != ph.pp_level {
+                        job.pp_level = latest_ph.pp_level;
+                    }
+                    if latest_ph.script != ph.script {
+                        job.script = latest_ph.script;
+                    }
+                    if latest_ph.password != ph.password {
+                        job.password = latest_ph.password;
+                    }
+                    if latest_ph.paused
+                        || job.priority == Priority::Paused
+                        || self.paused_jobs.lock().contains(&nzo_id)
+                    {
+                        job.paused = true;
+                        if job.status == JobStatus::Queued {
+                            job.status = JobStatus::Paused;
+                        }
+                    }
+                }
+            }
+            let safe_job_name = sanitize_log_filename(&job.name);
             let replaced = self.store.replace_placeholder_job_with_nzb(&job, &nzb)?;
             if !replaced {
                 tracing::warn!(
@@ -614,6 +664,7 @@ impl NzbEngine {
                 });
             }
         }
+        let safe_job_name = sanitize_log_filename(&job.name);
 
         std::fs::create_dir_all(&work_dir)?;
         // Persist original NZB into work_dir & nzb_backup_dir for orphan recovery
