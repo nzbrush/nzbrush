@@ -423,7 +423,7 @@ async fn fetch_nzb_url_with_limit(
 
     for attempt in 1..=max_attempts {
         match client.get(url).send().await {
-            Ok(mut resp) => {
+            Ok(mut resp) => 'response: {
                 let status = resp.status();
                 let headers = resp.headers().clone();
                 let dnzb_rcode = header_str(&headers, "x-dnzb-rcode");
@@ -473,21 +473,27 @@ async fn fetch_nzb_url_with_limit(
                         .map(|cl| (cl as usize).min(max_bytes).min(1024 * 1024))
                         .unwrap_or(0);
                     let mut bytes = Vec::with_capacity(initial_cap);
-                    while let Some(chunk) = resp.chunk().await.map_err(|e| {
-                        let clean = sanitize_reqwest_error(e, url, &safe_url);
-                        tracing::warn!(
-                            component = "http",
-                            url = %safe_url,
-                            status = status.as_u16(),
-                            attempt,
-                            bytes_read = bytes.len(),
-                            error = %clean,
-                            "Failed reading NZB response body"
-                        );
-                        NzbError::Storage(format!(
-                            "Failed reading NZB body from {safe_url}: {clean}"
-                        ))
-                    })? {
+                    loop {
+                        let chunk = match resp.chunk().await {
+                            Ok(Some(chunk)) => chunk,
+                            Ok(None) => break,
+                            Err(e) => {
+                                let clean = sanitize_reqwest_error(e, url, &safe_url);
+                                tracing::warn!(
+                                    component = "http",
+                                    url = %safe_url,
+                                    status = status.as_u16(),
+                                    attempt,
+                                    bytes_read = bytes.len(),
+                                    error = %clean,
+                                    "Failed reading NZB response body"
+                                );
+                                // Discard this partial response before the next GET.
+                                last_err =
+                                    format!("Failed reading NZB body from {safe_url}: {clean}");
+                                break 'response;
+                            }
+                        };
                         if bytes.len().saturating_add(chunk.len()) > max_bytes {
                             tracing::warn!(
                                 component = "http",
@@ -771,6 +777,35 @@ mod tests {
             !err2.contains("TokSecret456"),
             "token query param must not leak in fetch_nzb_url error: {err2}"
         );
+    }
+
+    #[tokio::test]
+    async fn fetch_nzb_url_retries_truncated_body_from_scratch() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/release.nzb", listener.local_addr().unwrap());
+        let srv = tokio::spawn(async move {
+            for body in ["<nz", "<nzb/>"] {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0; 2048];
+                sock.read_exact(&mut buf[..4]).await.unwrap();
+                assert_eq!(&buf[..4], b"GET ");
+                let _ = sock.read(&mut buf).await.unwrap();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 6\r\n\r\n{body}"
+                );
+                sock.write_all(response.as_bytes()).await.unwrap();
+                sock.shutdown().await.unwrap();
+            }
+        });
+        let proxy = ProxyConfig {
+            no_proxy: vec!["127.0.0.1".into()],
+            ..Default::default()
+        };
+        let fetched = fetch_nzb_url(&url, &proxy, 2, 1).await.unwrap();
+        assert_eq!(fetched.attempts, 2);
+        assert_eq!(fetched.bytes, b"<nzb/>");
+        srv.await.unwrap();
     }
 
     #[tokio::test]
