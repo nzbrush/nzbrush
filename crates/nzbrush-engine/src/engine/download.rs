@@ -12,6 +12,92 @@ use super::checkpoint::{
 use super::ingest::{extract_braced_password_after_cat_prefix, sanitize_log_filename};
 use super::*;
 
+pub(super) const INFLIGHT_BYTE_BUDGET: usize = 32 * 1024 * 1024; // 32 MiB minimum / single-inflight byte budget
+const MAX_INFLIGHT_BYTE_BUDGET: usize = 128 * 1024 * 1024; // 128 MiB ceiling
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct DownloadPipelineLimits {
+    pub(super) work_cap: usize,
+    pub(super) result_cap: usize,
+    pub(super) inflight_byte_budget: usize,
+    pub(super) ready_queue_cap: usize,
+}
+
+pub(super) fn compute_download_pipeline_limits(
+    effective_max_conns: usize,
+    effective_depth: usize,
+    max_inflight: usize,
+    article_cache_limit_bytes: usize,
+) -> DownloadPipelineLimits {
+    let pipeline_slots = effective_max_conns.saturating_mul(effective_depth);
+    let result_cap = pipeline_slots.clamp(4, 128);
+    let work_cap = pipeline_slots.clamp(4, 256);
+    let ready_queue_cap = work_cap.saturating_mul(2).clamp(8, 512);
+    let inflight_byte_budget = if max_inflight <= 1 {
+        INFLIGHT_BYTE_BUDGET
+    } else {
+        article_cache_limit_bytes.clamp(INFLIGHT_BYTE_BUDGET, MAX_INFLIGHT_BYTE_BUDGET)
+    };
+    DownloadPipelineLimits {
+        work_cap,
+        result_cap,
+        inflight_byte_budget,
+        ready_queue_cap,
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct DownloadPipelineTelemetry {
+    effective_max_conns: usize,
+    effective_depth: usize,
+    work_cap: usize,
+    result_cap: usize,
+    inflight_byte_budget: usize,
+    peak_inflight_segs: usize,
+    peak_inflight_bytes: usize,
+    select_wait_us: u64,
+    write_seg_us: u64,
+    db_flush_us: u64,
+    file_finalize_us: u64,
+    budget_throttle_hits: u64,
+    work_chan_full_hits: u64,
+    decoded_inline_segs: u64,
+    decoded_blocking_segs: u64,
+}
+
+impl DownloadPipelineTelemetry {
+    fn new(
+        effective_max_conns: usize,
+        effective_depth: usize,
+        limits: DownloadPipelineLimits,
+    ) -> Self {
+        Self {
+            effective_max_conns,
+            effective_depth,
+            work_cap: limits.work_cap,
+            result_cap: limits.result_cap,
+            inflight_byte_budget: limits.inflight_byte_budget,
+            ..Self::default()
+        }
+    }
+
+    #[inline]
+    fn observe_inflight(&mut self, segs: usize, bytes: usize) {
+        if segs > self.peak_inflight_segs {
+            self.peak_inflight_segs = segs;
+        }
+        if bytes > self.peak_inflight_bytes {
+            self.peak_inflight_bytes = bytes;
+        }
+    }
+
+    #[inline]
+    fn record_us(counter: &mut u64, elapsed: Duration) {
+        let us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+        *counter = counter.saturating_add(us);
+    }
+}
+
 impl NzbEngine {
     pub(super) async fn download_job_files(
         &self,
@@ -19,7 +105,6 @@ impl NzbEngine {
     ) -> Result<DownloadPhaseOutcome> {
         const DB_BATCH_SIZE: usize = 512;
         const DB_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
-        const INFLIGHT_BYTE_BUDGET: usize = 32 * 1024 * 1024; // 32 MiB byte budget
         const DIRECT_WRITE_FLUSH_THRESHOLD: usize = 4 * 1024 * 1024; // 4 MiB sequential flush
         const DIRECT_WRITE_SPILL_THRESHOLD: usize = 24 * 1024 * 1024; // 24 MiB out-of-order spill
 
@@ -495,6 +580,29 @@ impl NzbEngine {
             "Download phase started"
         );
 
+        let max_conns_concurrency: usize = cfg
+            .servers
+            .iter()
+            .filter(|s| s.enabled)
+            .map(|s| s.connections)
+            .sum::<usize>()
+            .max(1);
+        let max_inflight = cfg.max_inflight_articles.max(1);
+        let effective_max_conns = if max_inflight == 1 {
+            1
+        } else {
+            max_conns_concurrency.min(max_inflight).max(1)
+        };
+        let effective_depth = cfg.articles_per_request.max(1);
+        let pipeline_limits = compute_download_pipeline_limits(
+            effective_max_conns,
+            effective_depth,
+            max_inflight,
+            cfg.article_cache_limit_bytes,
+        );
+        let mut telemetry =
+            DownloadPipelineTelemetry::new(effective_max_conns, effective_depth, pipeline_limits);
+
         if pending_files.is_empty() {
             self.clear_clean_resume_cache_for_job(&job.nzo_id);
             let du_was_started = direct_unpacker.as_ref().is_some_and(|du| du.is_started());
@@ -522,6 +630,7 @@ impl NzbEngine {
                 du_report.as_ref(),
                 None,
                 true,
+                &telemetry,
             );
             self.store.update_job(job)?;
             return Ok(DownloadPhaseOutcome::ReadyForPostProc {
@@ -689,22 +798,6 @@ impl NzbEngine {
             })
             .map(|f| f.file_index)
             .collect();
-        let max_conns_concurrency: usize = cfg
-            .servers
-            .iter()
-            .filter(|s| s.enabled)
-            .map(|s| s.connections)
-            .sum::<usize>()
-            .max(1);
-        let max_inflight = cfg.max_inflight_articles.max(1);
-        let effective_max_conns = if max_inflight == 1 {
-            1
-        } else {
-            max_conns_concurrency.min(max_inflight).max(1)
-        };
-        let effective_depth = cfg.articles_per_request.max(1);
-        let result_cap = (effective_max_conns * effective_depth).clamp(4, 32);
-        let work_cap = (effective_max_conns * effective_depth).clamp(4, 64);
         let decode_limit = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
@@ -721,9 +814,9 @@ impl NzbEngine {
 
         let mut par2_pending_files: usize = pending_files.iter().filter(|(_, f)| f.is_par2).count();
 
-        let (work_tx_inner, work_rx) = mpsc::channel::<DynamicWorkItem>(work_cap);
+        let (work_tx_inner, work_rx) = mpsc::channel::<DynamicWorkItem>(pipeline_limits.work_cap);
         let mut work_tx: Option<mpsc::Sender<DynamicWorkItem>> = Some(work_tx_inner);
-        let (res_tx, mut rx) = mpsc::channel::<FetchWorkResult>(result_cap);
+        let (res_tx, mut rx) = mpsc::channel::<FetchWorkResult>(pipeline_limits.result_cap);
 
         let stream_opts = FetchStreamOptions {
             group: None,
@@ -783,7 +876,7 @@ impl NzbEngine {
             } else {
                 // 2. Admit next files lazily while keeping `active_files` bounded by `max_active_files`
                 while active_files.len() < max_active_files
-                    && ready_to_send.len() < work_cap * 2
+                    && ready_to_send.len() < pipeline_limits.ready_queue_cap
                     && !pending_files.is_empty()
                 {
                     if par2_pending_files > 0
@@ -1156,6 +1249,7 @@ impl NzbEngine {
                             .declared_file_crc32()
                             .or(af.last_declared_crc32);
                         let missing_before = missing_data_segments;
+                        let finalize_started = Instant::now();
                         let fin_res = finalize_or_defer_active_file(
                             &self.store,
                             job,
@@ -1175,7 +1269,12 @@ impl NzbEngine {
                             dedup_sibling_indices.contains(&af_idx),
                             ignorable_aux_indices.contains(&af_idx),
                         )
-                        .await?;
+                        .await;
+                        DownloadPipelineTelemetry::record_us(
+                            &mut telemetry.file_finalize_us,
+                            finalize_started.elapsed(),
+                        );
+                        let fin_res = fin_res?;
                         let missing_delta =
                             missing_data_segments.saturating_sub(missing_before) as u64;
                         if missing_delta > 0 {
@@ -1286,14 +1385,16 @@ impl NzbEngine {
                     break;
                 }
 
-                // 3. Pump ready segments into the single job-level stream within the 32 MiB byte budget
+                // 3. Pump ready segments into the single job-level stream within the dynamic byte budget
                 if let Some(ref tx) = work_tx {
                     while let Some(&(_, next_budget)) = ready_to_send.front() {
                         let within_budget = in_flight_segments == 0
                             || (in_flight_budget_bytes.saturating_add(next_budget)
-                                <= INFLIGHT_BYTE_BUDGET
+                                <= pipeline_limits.inflight_byte_budget
                                 && in_flight_segments < max_inflight);
                         if !within_budget {
+                            telemetry.budget_throttle_hits =
+                                telemetry.budget_throttle_hits.saturating_add(1);
                             break;
                         }
                         let (work, budget) = ready_to_send.pop_front().unwrap();
@@ -1302,8 +1403,12 @@ impl NzbEngine {
                                 in_flight_budget_bytes =
                                     in_flight_budget_bytes.saturating_add(budget);
                                 in_flight_segments += 1;
+                                telemetry
+                                    .observe_inflight(in_flight_segments, in_flight_budget_bytes);
                             }
                             Err(mpsc::error::TrySendError::Full(work)) => {
+                                telemetry.work_chan_full_hits =
+                                    telemetry.work_chan_full_hits.saturating_add(1);
                                 ready_to_send.push_front((work, budget));
                                 break;
                             }
@@ -1341,10 +1446,12 @@ impl NzbEngine {
                 && work_tx.is_some()
                 && ready_to_send.front().is_some_and(|&(_, b)| {
                     in_flight_segments == 0
-                        || (in_flight_budget_bytes.saturating_add(b) <= INFLIGHT_BYTE_BUDGET
+                        || (in_flight_budget_bytes.saturating_add(b)
+                            <= pipeline_limits.inflight_byte_budget
                             && in_flight_segments < max_inflight)
                 });
 
+            let select_started = Instant::now();
             let event = tokio::select! {
                 biased;
                 decoded = decode_tasks.next(), if has_decodes => {
@@ -1371,6 +1478,10 @@ impl NzbEngine {
                 }
                 _ = poll_tick.tick() => StepEvent::Tick,
             };
+            DownloadPipelineTelemetry::record_us(
+                &mut telemetry.select_wait_us,
+                select_started.elapsed(),
+            );
 
             let mut ready_decoded = None;
 
@@ -1385,7 +1496,8 @@ impl NzbEngine {
                                 || !af.pending_db_states.is_empty()
                                 || af.file_meta_dirty
                             {
-                                flush_segment_db_batches(
+                                let db_flush_started = Instant::now();
+                                let db_flush_res = flush_segment_db_batches(
                                     &self.store,
                                     &job.nzo_id,
                                     af.file.file_index,
@@ -1397,7 +1509,12 @@ impl NzbEngine {
                                     af.last_declared_crc32,
                                     af.last_has_unverified_part_crc,
                                     af.last_declared_file_crc_conflicted,
-                                )?;
+                                );
+                                DownloadPipelineTelemetry::record_us(
+                                    &mut telemetry.db_flush_us,
+                                    db_flush_started.elapsed(),
+                                );
+                                db_flush_res?;
                             }
                         }
                         last_db_flush = Instant::now();
@@ -1480,6 +1597,8 @@ impl NzbEngine {
                             };
                             let full_md5 = cfg.par2_full_md5_verify;
                             if pre_decoded.is_none() || (par2_spec.is_some() && full_md5) {
+                                telemetry.decoded_blocking_segs =
+                                    telemetry.decoded_blocking_segs.saturating_add(1);
                                 decode_tasks.push(tokio::task::spawn_blocking(move || {
                                     let decoded = match pre_decoded {
                                         Some(d) => d,
@@ -1497,6 +1616,8 @@ impl NzbEngine {
                                     (id, provider_id, decoded, par2_work)
                                 }));
                             } else if let Some(decoded) = pre_decoded {
+                                telemetry.decoded_inline_segs =
+                                    telemetry.decoded_inline_segs.saturating_add(1);
                                 // Fast CRC32-first streaming verification reuses yEnc's already-verified
                                 // segment CRC32 for segments inside a slice and combines partial runs
                                 // across unaligned or multi-article slices with zero disk re-reads.
@@ -1551,7 +1672,8 @@ impl NzbEngine {
                                     }
                                     if finished_deferred_file {
                                         if let Some(mut af) = active_files.remove(&file_idx) {
-                                            flush_segment_db_batches(
+                                            let db_flush_started = Instant::now();
+                                            let db_flush_res = flush_segment_db_batches(
                                                 &self.store,
                                                 &job.nzo_id,
                                                 af.file.file_index,
@@ -1563,7 +1685,12 @@ impl NzbEngine {
                                                 af.last_declared_crc32,
                                                 af.last_has_unverified_part_crc,
                                                 af.last_declared_file_crc_conflicted,
-                                            )?;
+                                            );
+                                            DownloadPipelineTelemetry::record_us(
+                                                &mut telemetry.db_flush_us,
+                                                db_flush_started.elapsed(),
+                                            );
+                                            db_flush_res?;
                                             let is_par2 = af.file.is_par2;
                                             self.save_clean_resume_state_for_file(
                                                 &job.nzo_id,
@@ -1716,7 +1843,8 @@ impl NzbEngine {
                             if finished_file {
                                 if let Some(mut af) = active_files.remove(&file_idx) {
                                     if af.deferred_segments > 0 {
-                                        flush_segment_db_batches(
+                                        let db_flush_started = Instant::now();
+                                        let db_flush_res = flush_segment_db_batches(
                                             &self.store,
                                             &job.nzo_id,
                                             af.file.file_index,
@@ -1728,7 +1856,12 @@ impl NzbEngine {
                                             af.last_declared_crc32,
                                             af.last_has_unverified_part_crc,
                                             af.last_declared_file_crc_conflicted,
-                                        )?;
+                                        );
+                                        DownloadPipelineTelemetry::record_us(
+                                            &mut telemetry.db_flush_us,
+                                            db_flush_started.elapsed(),
+                                        );
+                                        db_flush_res?;
                                         let is_par2 = af.file.is_par2;
                                         self.save_clean_resume_state_for_file(
                                             &job.nzo_id,
@@ -1759,6 +1892,7 @@ impl NzbEngine {
                                             .declared_file_crc32()
                                             .or(af.last_declared_crc32);
                                         let missing_before = missing_data_segments;
+                                        let finalize_started = Instant::now();
                                         let fin_res = finalize_or_defer_active_file(
                                             &self.store,
                                             job,
@@ -1778,7 +1912,12 @@ impl NzbEngine {
                                             dedup_sibling_indices.contains(&af_idx),
                                             ignorable_aux_indices.contains(&af_idx),
                                         )
-                                        .await?;
+                                        .await;
+                                        DownloadPipelineTelemetry::record_us(
+                                            &mut telemetry.file_finalize_us,
+                                            finalize_started.elapsed(),
+                                        );
+                                        let fin_res = fin_res?;
                                         let missing_delta = missing_data_segments
                                             .saturating_sub(missing_before)
                                             as u64;
@@ -1958,14 +2097,20 @@ impl NzbEngine {
                             }
 
                             let missing_part_crc = frame.declared_part_crc32.is_none();
-                            match af.assembler.write_segment(
+                            let write_seg_started = Instant::now();
+                            let write_seg_res = af.assembler.write_segment(
                                 meta.seg_number,
                                 frame_offset,
                                 frame.data,
                                 frame_crc32,
                                 frame.total_size,
                                 frame.declared_file_crc32,
-                            ) {
+                            );
+                            DownloadPipelineTelemetry::record_us(
+                                &mut telemetry.write_seg_us,
+                                write_seg_started.elapsed(),
+                            );
+                            match write_seg_res {
                                 Ok(accepted_new) => {
                                     if missing_part_crc {
                                         af.assembler.mark_missing_part_crc();
@@ -2096,12 +2241,17 @@ impl NzbEngine {
                                     if cfg.direct_write
                                         && af.assembler.cached_bytes() >= direct_write_flush_bytes
                                     {
-                                        if let Err(e) =
+                                        let flush_started = Instant::now();
+                                        let flush_res =
                                             af.assembler.flush_direct_write_prefer_sequential(
                                                 direct_write_flush_bytes,
                                                 direct_write_spill_bytes,
-                                            )
-                                        {
+                                            );
+                                        DownloadPipelineTelemetry::record_us(
+                                            &mut telemetry.write_seg_us,
+                                            flush_started.elapsed(),
+                                        );
+                                        if let Err(e) = flush_res {
                                             control.request_abort();
                                             early_outcome = Some(match e {
                                                 NzbError::DiskFull(msg) => {
@@ -2222,7 +2372,8 @@ impl NzbEngine {
                 if finished_file {
                     if let Some(mut af) = active_files.remove(&file_idx) {
                         if af.deferred_segments > 0 {
-                            flush_segment_db_batches(
+                            let db_flush_started = Instant::now();
+                            let db_flush_res = flush_segment_db_batches(
                                 &self.store,
                                 &job.nzo_id,
                                 af.file.file_index,
@@ -2234,7 +2385,12 @@ impl NzbEngine {
                                 af.last_declared_crc32,
                                 af.last_has_unverified_part_crc,
                                 af.last_declared_file_crc_conflicted,
-                            )?;
+                            );
+                            DownloadPipelineTelemetry::record_us(
+                                &mut telemetry.db_flush_us,
+                                db_flush_started.elapsed(),
+                            );
+                            db_flush_res?;
                             let is_par2 = af.file.is_par2;
                             self.save_clean_resume_state_for_file(
                                 &job.nzo_id,
@@ -2262,6 +2418,7 @@ impl NzbEngine {
                                 .declared_file_crc32()
                                 .or(af.last_declared_crc32);
                             let missing_before = missing_data_segments;
+                            let finalize_started = Instant::now();
                             let fin_res = finalize_or_defer_active_file(
                                 &self.store,
                                 job,
@@ -2281,7 +2438,12 @@ impl NzbEngine {
                                 dedup_sibling_indices.contains(&af_idx),
                                 ignorable_aux_indices.contains(&af_idx),
                             )
-                            .await?;
+                            .await;
+                            DownloadPipelineTelemetry::record_us(
+                                &mut telemetry.file_finalize_us,
+                                finalize_started.elapsed(),
+                            );
+                            let fin_res = fin_res?;
                             let missing_delta =
                                 missing_data_segments.saturating_sub(missing_before) as u64;
                             if missing_delta > 0 {
@@ -2317,7 +2479,8 @@ impl NzbEngine {
                     }
                 } else if should_flush_db {
                     if let Some(af) = active_files.get_mut(&file_idx) {
-                        flush_segment_db_batches(
+                        let db_flush_started = Instant::now();
+                        let db_flush_res = flush_segment_db_batches(
                             &self.store,
                             &job.nzo_id,
                             af.file.file_index,
@@ -2329,7 +2492,12 @@ impl NzbEngine {
                             af.last_declared_crc32,
                             af.last_has_unverified_part_crc,
                             af.last_declared_file_crc_conflicted,
-                        )?;
+                        );
+                        DownloadPipelineTelemetry::record_us(
+                            &mut telemetry.db_flush_us,
+                            db_flush_started.elapsed(),
+                        );
+                        db_flush_res?;
                     }
                     last_db_flush = Instant::now();
                     if stats_dirty_segs >= DB_BATCH_SIZE {
@@ -2371,7 +2539,8 @@ impl NzbEngine {
 
         // Flush batched SQLite updates for every remaining active file
         for af in active_files.values_mut() {
-            flush_segment_db_batches(
+            let db_flush_started = Instant::now();
+            let db_flush_res = flush_segment_db_batches(
                 &self.store,
                 &job.nzo_id,
                 af.file.file_index,
@@ -2383,7 +2552,12 @@ impl NzbEngine {
                 af.last_declared_crc32,
                 af.last_has_unverified_part_crc,
                 af.last_declared_file_crc_conflicted,
-            )?;
+            );
+            DownloadPipelineTelemetry::record_us(
+                &mut telemetry.db_flush_us,
+                db_flush_started.elapsed(),
+            );
+            db_flush_res?;
         }
         if stats_dirty_segs > 0 {
             for st in self.pool.all_stats() {
@@ -2512,6 +2686,7 @@ impl NzbEngine {
                         None,
                         Some(reason.as_str()),
                         false,
+                        &telemetry,
                     );
                 }
                 DownloadPhaseOutcome::PausedByUser
@@ -2816,6 +2991,7 @@ impl NzbEngine {
                     .declared_file_crc32()
                     .or(af.last_declared_crc32);
                 let missing_before = missing_data_segments;
+                let finalize_started = Instant::now();
                 let fin_res = finalize_or_defer_active_file(
                     &self.store,
                     job,
@@ -2835,7 +3011,12 @@ impl NzbEngine {
                     dedup_sibling_indices.contains(&af_idx),
                     ignorable_aux_indices.contains(&af_idx),
                 )
-                .await?;
+                .await;
+                DownloadPipelineTelemetry::record_us(
+                    &mut telemetry.file_finalize_us,
+                    finalize_started.elapsed(),
+                );
+                let fin_res = fin_res?;
                 let missing_delta = missing_data_segments.saturating_sub(missing_before) as u64;
                 if missing_delta > 0 {
                     segments_missing = segments_missing.saturating_add(missing_delta);
@@ -2889,6 +3070,7 @@ impl NzbEngine {
                             None,
                             Some(reason.as_str()),
                             false,
+                            &telemetry,
                         );
                     }
                     self.clear_clean_resume_cache_for_job(&job.nzo_id);
@@ -3040,6 +3222,7 @@ impl NzbEngine {
                     None,
                     Some(reason.as_str()),
                     false,
+                    &telemetry,
                 );
             }
             self.clear_clean_resume_cache_for_job(&job.nzo_id);
@@ -3081,6 +3264,7 @@ impl NzbEngine {
                 None,
                 Some(&fail_reason),
                 false,
+                &telemetry,
             );
             self.store.update_job(job)?;
             return Ok(DownloadPhaseOutcome::Failed(fail_reason));
@@ -3111,6 +3295,7 @@ impl NzbEngine {
             du_report.as_ref(),
             None,
             false,
+            &telemetry,
         );
         self.store.update_job(job)?;
 
@@ -3142,6 +3327,7 @@ impl NzbEngine {
         du_report: Option<&ExtractReport>,
         failed_reason: Option<&str>,
         preserve_existing_stage_if_present: bool,
+        telemetry: &DownloadPipelineTelemetry,
     ) {
         let elapsed = dl_start.elapsed();
         let elapsed_ms = elapsed.as_millis() as u64;
@@ -3262,6 +3448,21 @@ impl NzbEngine {
             per_server = %per_server_log,
             direct_unpack = %du_log_summary,
             streaming_par2_sets,
+            effective_max_conns = telemetry.effective_max_conns,
+            effective_depth = telemetry.effective_depth,
+            work_cap = telemetry.work_cap,
+            result_cap = telemetry.result_cap,
+            inflight_byte_budget = telemetry.inflight_byte_budget,
+            peak_inflight_segs = telemetry.peak_inflight_segs,
+            peak_inflight_bytes = telemetry.peak_inflight_bytes,
+            select_wait_ms = telemetry.select_wait_us / 1000,
+            write_seg_ms = telemetry.write_seg_us / 1000,
+            db_flush_ms = telemetry.db_flush_us / 1000,
+            file_finalize_ms = telemetry.file_finalize_us / 1000,
+            budget_throttle_hits = telemetry.budget_throttle_hits,
+            work_chan_full_hits = telemetry.work_chan_full_hits,
+            decoded_inline_segs = telemetry.decoded_inline_segs,
+            decoded_blocking_segs = telemetry.decoded_blocking_segs,
             "Download phase completed"
         );
 
