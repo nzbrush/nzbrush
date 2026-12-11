@@ -1,8 +1,8 @@
 use super::sql::{
     canonical_message_id_set, db_err, deduplicate_job_filename, insert_job_file_row,
-    insert_job_row, insert_nzb_files_and_segments, normalized_filename_key,
+    insert_job_row, insert_nzb_files_and_segments, is_sorted_subset, normalized_filename_key,
     nzb_file_message_id_set, persist_job_file_order, query_rows, row_to_fetching_job, row_to_job,
-    row_to_job_file, row_to_segment, JOB_SELECT_COLS,
+    row_to_job_file, row_to_segment, select_non_redundant_nzb_file_indices, JOB_SELECT_COLS,
 };
 use super::*;
 use std::collections::HashSet;
@@ -863,7 +863,9 @@ impl StateStore {
             .iter()
             .map(|f| normalized_filename_key(&f.filename))
             .collect();
-        let mut new_nzb_used_lower: HashSet<String> = HashSet::with_capacity(new_nzb.files.len());
+        let kept_new_indices = select_non_redundant_nzb_file_indices(&new_nzb.files);
+        let mut new_nzb_used_lower: HashSet<String> =
+            HashSet::with_capacity(kept_new_indices.len());
         let existing_segment_rows: Vec<(usize, String)> = query_rows(
             tx,
             "SELECT s.file_index, s.message_id
@@ -878,22 +880,29 @@ impl StateStore {
         for (fidx, msg_id) in existing_segment_rows {
             existing_ids_by_fidx.entry(fidx).or_default().push(msg_id);
         }
-        let mut existing_msg_id_sets: HashMap<Vec<String>, String> =
-            HashMap::with_capacity(existing_ids_by_fidx.len());
+        let mut existing_msg_id_sets: Vec<(Vec<String>, &str)> =
+            Vec::with_capacity(existing_ids_by_fidx.len());
         for f in &existing_files {
             if f.deleted {
                 continue;
             }
             if let Some(raw_ids) = existing_ids_by_fidx.get(&f.file_index) {
                 if let Some(sig) = canonical_message_id_set(raw_ids.iter().map(String::as_str)) {
-                    existing_msg_id_sets
-                        .entry(sig)
-                        .or_insert_with(|| f.filename.clone());
+                    existing_msg_id_sets.push((sig, f.filename.as_str()));
                 }
             }
         }
-        let mut new_nzb_seen_msg_id_sets: HashSet<Vec<String>> =
-            HashSet::with_capacity(new_nzb.files.len());
+        let existing_total_ids: usize = existing_msg_id_sets.iter().map(|(s, _)| s.len()).sum();
+        let mut existing_by_msg_id: HashMap<&str, Vec<usize>> =
+            HashMap::with_capacity(existing_total_ids);
+        for (entry_idx, (sig, _)) in existing_msg_id_sets.iter().enumerate() {
+            for id in sig {
+                existing_by_msg_id
+                    .entry(id.as_str())
+                    .or_default()
+                    .push(entry_idx);
+            }
+        }
         let mut next_fidx = existing_files
             .iter()
             .map(|f| f.file_index + 1)
@@ -916,17 +925,24 @@ impl StateStore {
                 )
                 .map_err(db_err)?;
 
-            for file in &new_nzb.files {
+            for idx in kept_new_indices {
+                let file = &new_nzb.files[idx];
                 if let Some(msg_id_set) = nzb_file_message_id_set(file) {
-                    if !new_nzb_seen_msg_id_sets.insert(msg_id_set.clone()) {
-                        // Exact duplicate `<file>` within `new_nzb` — skip completely
-                        // without consuming a filename dedup suffix slot.
-                        continue;
-                    }
-                    if let Some(existing_filename) = existing_msg_id_sets.get(&msg_id_set) {
-                        // Already present as a non-deleted file in this job. Reserve its
-                        // existing filename in `new_nzb_used_lower` so any distinct later
-                        // same-named file in `new_nzb` maps to the next dedup slot.
+                    if let Some(existing_filename) = msg_id_set
+                        .first()
+                        .and_then(|first_id| existing_by_msg_id.get(first_id.as_str()))
+                        .and_then(|candidates| {
+                            candidates.iter().find_map(|&entry_idx| {
+                                let (existing_sig, existing_name) =
+                                    &existing_msg_id_sets[entry_idx];
+                                is_sorted_subset(&msg_id_set, existing_sig)
+                                    .then_some(*existing_name)
+                            })
+                        })
+                    {
+                        // Already covered (exact or strict subset) by a non-deleted file in this
+                        // job. Reserve its existing filename in `new_nzb_used_lower` so any
+                        // distinct later same-named file in `new_nzb` maps to the next dedup slot.
                         new_nzb_used_lower.insert(normalized_filename_key(existing_filename));
                         continue;
                     }

@@ -4,7 +4,9 @@ mod sql;
 
 pub(crate) use sql::split_dedup_stem_and_suffix;
 use sql::{collect_par2_flag_updates, db_err};
-pub use sql::{deduplicate_job_filename, strip_dedup_filename_suffix};
+pub use sql::{
+    deduplicate_job_filename, nzb_deduplicated_declared_bytes, strip_dedup_filename_suffix,
+};
 
 use crate::config::{PostProcessLevel, Priority};
 use crate::error::{NzbError, Result};
@@ -2030,5 +2032,453 @@ mod tests {
                 "third dedup {third:?} did not invert to {orig:?}"
             );
         }
+    }
+
+    #[test]
+    fn subset_duplicate_nzb_files_are_dropped_in_both_orders_chains_and_merge_retry() {
+        let make_file_segs = |filename: &str, segs: &[(&str, u32, u64)]| crate::nzb::NzbFile {
+            poster: "tester@example.com".into(),
+            date: 1_700_000_000,
+            subject: format!("\"{filename}\" yEnc (1/{})", segs.len().max(1)),
+            filename: filename.into(),
+            groups: vec!["alt.binaries.test".into()],
+            segments: segs
+                .iter()
+                .map(|&(mid, number, bytes)| crate::nzb::NzbSegment {
+                    number,
+                    bytes,
+                    message_id: mid.into(),
+                })
+                .collect(),
+        };
+
+        let make_job =
+            |nzo_id: &str, work_dir: PathBuf, status: JobStatus, bytes_total: u64| JobRecord {
+                nzo_id: nzo_id.into(),
+                name: format!("Job-{nzo_id}"),
+                source: JobSource {
+                    kind: "file".into(),
+                    origin: "subset_dup.nzb".into(),
+                    original_filename: Some("subset_dup.nzb".into()),
+                },
+                category: "Default".into(),
+                priority: Priority::Normal,
+                pp_level: PostProcessLevel::Delete,
+                script: "None".into(),
+                password: None,
+                status,
+                paused: false,
+                fail_message: String::new(),
+                recovered_incomplete: false,
+                recovered_files: 0,
+                recovered_segments: 0,
+                warnings: Vec::new(),
+                content_hash: String::new(),
+                failure_url: None,
+                work_dir,
+                final_dir: None,
+                queue_order: 1,
+                created_at: 1_700_000_000,
+                completed_at: None,
+                bytes_total,
+                bytes_downloaded: 0,
+                post_date: None,
+                retry_count: 0,
+                pre_check_done: false,
+                duplicate_of: None,
+                published: false,
+                stage_log: Vec::new(),
+            };
+
+        let dir = tempdir().unwrap();
+        let store = StateStore::open(dir.path().join("state.db")).unwrap();
+
+        // 1. `insert_job`:
+        //    - full-before-subset (`sub1`–`sub6`): 9-seg `nr.part2.rar` followed by 8-seg subset
+        //      and 3-seg alias subset -> keeps ONLY 9-seg `nr.part2.rar` (no `.1` suffix).
+        //    - subset-before-full (`sub7`): 3-seg `nr.part3.rar` BEFORE 5-seg `nr.part3.rar` ->
+        //      drops the earlier subset, keeps ONLY 5-seg `nr.part3.rar` (no `.1` suffix).
+        //    - 3-way chain (`subset_small ⊂ subset_med ⊂ full` + exact dup of `full`) -> keeps
+        //      ONLY the earliest `full` (`chain.bin`, 6 segs, no `.1` suffix).
+        //    - sparse 1-seg subset of a 20-seg file (exercises binary-search subset path).
+        //    - empty-segment synthetic fixtures -> preserved.
+        let sparse_full_mids: Vec<String> = (1..=20).map(|i| format!("sp-{i:02}@ex")).collect();
+        let sparse_full_segs: Vec<(&str, u32, u64)> = sparse_full_mids
+            .iter()
+            .enumerate()
+            .map(|(idx, mid)| (mid.as_str(), (idx + 1) as u32, 100))
+            .collect();
+
+        let nzb = crate::nzb::NzbDocument {
+            meta: Default::default(),
+            files: vec![
+                // Full-before-subset (`nr.part2.rar`: 9 segs = 9000 B kept)
+                make_file_segs(
+                    "nr.part2.rar",
+                    &[
+                        ("r2-1@ex", 1, 1000),
+                        ("r2-2@ex", 2, 1000),
+                        ("r2-3@ex", 3, 1000),
+                        ("r2-4@ex", 4, 1000),
+                        ("r2-5@ex", 5, 1000),
+                        ("r2-6@ex", 6, 1000),
+                        ("r2-7@ex", 7, 1000),
+                        ("r2-8@ex", 8, 1000),
+                        ("r2-9@ex", 9, 1000),
+                    ],
+                ),
+                // Strict 8-seg subset of `nr.part2.rar` (dropped)
+                make_file_segs(
+                    "nr.part2.rar",
+                    &[
+                        ("r2-1@ex", 1, 1000),
+                        ("r2-2@ex", 2, 1000),
+                        ("r2-3@ex", 3, 1000),
+                        ("r2-4@ex", 4, 1000),
+                        ("r2-5@ex", 5, 1000),
+                        ("r2-6@ex", 6, 1000),
+                        ("r2-7@ex", 7, 1000),
+                        (" <r2-8@ex> ", 8, 1000),
+                    ],
+                ),
+                // Strict 3-seg subset under an alias filename (dropped)
+                make_file_segs(
+                    "nr.part2.partial.rar",
+                    &[
+                        ("r2-9@ex", 1, 1000),
+                        ("r2-1@ex", 2, 1000),
+                        ("r2-5@ex", 3, 1000),
+                    ],
+                ),
+                // Subset-before-full (`sub7`): 3-seg `nr.part3.rar` BEFORE 5-seg `nr.part3.rar`
+                make_file_segs(
+                    "nr.part3.rar",
+                    &[
+                        ("r3-4@ex", 1, 500),
+                        ("r3-2@ex", 2, 500),
+                        ("r3-1@ex", 3, 500),
+                    ],
+                ),
+                // Full 5-seg `nr.part3.rar` (kept, 2500 B, NO `.1` suffix!)
+                make_file_segs(
+                    "nr.part3.rar",
+                    &[
+                        ("r3-1@ex", 1, 500),
+                        ("r3-2@ex", 2, 500),
+                        ("r3-3@ex", 3, 500),
+                        ("r3-4@ex", 4, 500),
+                        ("r3-5@ex", 5, 500),
+                    ],
+                ),
+                // 3-way chain: small (2) ⊂ med (4) ⊂ full (6) + trailing exact dup of full
+                make_file_segs("chain.bin", &[("ch-2@ex", 1, 200), ("ch-4@ex", 2, 200)]),
+                make_file_segs(
+                    "chain.bin",
+                    &[
+                        ("ch-1@ex", 1, 200),
+                        ("ch-2@ex", 2, 200),
+                        ("ch-3@ex", 3, 200),
+                        ("ch-4@ex", 4, 200),
+                    ],
+                ),
+                make_file_segs(
+                    "chain.bin",
+                    &[
+                        ("ch-1@ex", 1, 200),
+                        ("ch-2@ex", 2, 200),
+                        ("ch-3@ex", 3, 200),
+                        ("ch-4@ex", 4, 200),
+                        ("ch-5@ex", 5, 200),
+                        ("ch-6@ex", 6, 200),
+                    ],
+                ),
+                make_file_segs(
+                    "chain_alias_full.bin",
+                    &[
+                        ("ch-6@ex", 1, 200),
+                        ("ch-5@ex", 2, 200),
+                        ("ch-4@ex", 3, 200),
+                        ("ch-3@ex", 4, 200),
+                        ("ch-2@ex", 5, 200),
+                        ("ch-1@ex", 6, 200),
+                    ],
+                ),
+                // Sparse 1-seg subset BEFORE 20-seg full file (2000 B kept)
+                make_file_segs("sparse.bin", &[("sp-17@ex", 1, 100)]),
+                make_file_segs("sparse.bin", &sparse_full_segs),
+                // Synthetic empty-segment fixtures must never be dropped
+                make_file_segs("empty_1.bin", &[]),
+                make_file_segs("empty_2.bin", &[]),
+            ],
+            content_hash: "h_subset".into(),
+        };
+
+        // Expected kept bytes = 9000 (nr.part2.rar) + 2500 (nr.part3.rar) + 1200 (chain.bin) + 2000 (sparse.bin)
+        let expected_dedup_bytes = 14_700u64;
+        assert_eq!(nzb_deduplicated_declared_bytes(&nzb), expected_dedup_bytes);
+        assert!(nzb.total_declared_bytes() > expected_dedup_bytes);
+
+        let mut job = make_job(
+            "nzo_sub_1",
+            dir.path().join("w_sub_1"),
+            JobStatus::Queued,
+            nzb.total_declared_bytes(),
+        );
+        job.bytes_downloaded = 99_999; // must clamp to deduplicated bytes_total
+        store.insert_job(&job, &nzb).unwrap();
+
+        let stored_job = store.get_job("nzo_sub_1").unwrap().unwrap();
+        assert_eq!(stored_job.bytes_total, expected_dedup_bytes);
+        assert_eq!(
+            stored_job.bytes_total,
+            nzb_deduplicated_declared_bytes(&nzb)
+        );
+        assert_eq!(stored_job.bytes_downloaded, expected_dedup_bytes);
+
+        let files = store.get_job_files("nzo_sub_1").unwrap();
+        let names_and_indices: Vec<(usize, &str)> = files
+            .iter()
+            .map(|f| (f.file_index, f.filename.as_str()))
+            .collect();
+        assert_eq!(
+            names_and_indices,
+            vec![
+                (0, "nr.part2.rar"),
+                (1, "nr.part3.rar"),
+                (2, "chain.bin"),
+                (3, "sparse.bin"),
+                (4, "empty_1.bin"),
+                (5, "empty_2.bin"),
+            ]
+        );
+        assert_eq!(store.get_file_segments("nzo_sub_1", 0).unwrap().len(), 9);
+        assert_eq!(store.get_file_segments("nzo_sub_1", 1).unwrap().len(), 5);
+        assert_eq!(store.get_file_segments("nzo_sub_1", 2).unwrap().len(), 6);
+        assert_eq!(store.get_file_segments("nzo_sub_1", 3).unwrap().len(), 20);
+
+        // 2. Partial overlap that is NOT a subset (`{a, b}` vs `{b, c}`, plus `{p, q}` vs `{p, r}`
+        //    and `{p, q}` vs `{p, r, s}` sharing the minimum message_id) -> ALL kept!
+        let overlap_nzb = crate::nzb::NzbDocument {
+            meta: Default::default(),
+            files: vec![
+                make_file_segs("ov_ab.bin", &[("a@ex", 1, 300), ("b@ex", 2, 300)]),
+                make_file_segs("ov_bc.bin", &[("b@ex", 1, 300), ("c@ex", 2, 300)]),
+                make_file_segs("ov_pq.bin", &[("p@ex", 1, 400), ("q@ex", 2, 400)]),
+                make_file_segs("ov_pr.bin", &[("p@ex", 1, 400), ("r@ex", 2, 400)]),
+                make_file_segs(
+                    "ov_prs.bin",
+                    &[("p@ex", 1, 400), ("r@ex", 2, 400), ("s@ex", 3, 400)],
+                ),
+            ],
+            content_hash: "h_overlap".into(),
+        };
+        // Note: `ov_pr` ({p, r}) IS a strict subset of `ov_prs` ({p, r, s}), so `ov_pr` is dropped
+        // while `ov_ab`, `ov_bc`, `ov_pq`, and `ov_prs` are ALL kept (none is a subset of another).
+        let overlap_expected_bytes = 600 + 600 + 800 + 1200;
+        assert_eq!(
+            nzb_deduplicated_declared_bytes(&overlap_nzb),
+            overlap_expected_bytes
+        );
+
+        let ov_job = make_job(
+            "nzo_overlap",
+            dir.path().join("w_overlap"),
+            JobStatus::Queued,
+            nzb_deduplicated_declared_bytes(&overlap_nzb),
+        );
+        store.insert_job(&ov_job, &overlap_nzb).unwrap();
+        let ov_files: Vec<(usize, String)> = store
+            .get_job_files("nzo_overlap")
+            .unwrap()
+            .into_iter()
+            .map(|f| (f.file_index, f.filename))
+            .collect();
+        assert_eq!(
+            ov_files,
+            vec![
+                (0, "ov_ab.bin".into()),
+                (1, "ov_bc.bin".into()),
+                (2, "ov_pq.bin".into()),
+                (3, "ov_prs.bin".into()),
+            ]
+        );
+        assert_eq!(
+            store.get_job("nzo_overlap").unwrap().unwrap().bytes_total,
+            overlap_expected_bytes
+        );
+
+        // 3. `replace_placeholder_job_with_nzb` with subset-before-full (`sub7`)
+        let mut ph = make_job(
+            "nzo_sub_ph",
+            dir.path().join("w_sub_ph"),
+            JobStatus::Fetching,
+            0,
+        );
+        store.insert_placeholder_job(&ph).unwrap();
+        let ph_nzb = crate::nzb::NzbDocument {
+            meta: Default::default(),
+            files: vec![
+                // Subset before full for `nr.part2.rar`
+                make_file_segs("nr.part2.rar", &[("m1@ex", 1, 500), ("m2@ex", 2, 500)]),
+                make_file_segs(
+                    "nr.part2.rar",
+                    &[("m1@ex", 1, 500), ("m2@ex", 2, 500), ("m3@ex", 3, 500)],
+                ),
+                // Incomplete file `nr.part4.rar` (2 segs initially, to be supplemented by retry)
+                make_file_segs("nr.part4.rar", &[("p4-1@ex", 1, 400), ("p4-2@ex", 2, 400)]),
+            ],
+            content_hash: "h_sub_ph".into(),
+        };
+        assert_eq!(nzb_deduplicated_declared_bytes(&ph_nzb), 2_300);
+        ph.status = JobStatus::Failed;
+        ph.bytes_total = ph_nzb.total_declared_bytes(); // 3300 before dedup
+        assert!(store
+            .replace_placeholder_job_with_nzb(&ph, &ph_nzb)
+            .unwrap());
+        let stored_ph = store.get_job("nzo_sub_ph").unwrap().unwrap();
+        assert_eq!(stored_ph.bytes_total, 2_300);
+        let ph_files: Vec<(usize, String)> = store
+            .get_job_files("nzo_sub_ph")
+            .unwrap()
+            .into_iter()
+            .map(|f| (f.file_index, f.filename))
+            .collect();
+        assert_eq!(
+            ph_files,
+            vec![(0, "nr.part2.rar".into()), (1, "nr.part4.rar".into())]
+        );
+
+        // Mark seg 3 of `nr.part2.rar` missing and seg 1 of `nr.part4.rar` verified.
+        store
+            .mark_segments_state_batch("nzo_sub_ph", 0, &[(3, SegmentState::Missing, 2)])
+            .unwrap();
+        store
+            .mark_segments_state_batch("nzo_sub_ph", 1, &[(1, SegmentState::Verified, 1)])
+            .unwrap();
+
+        // 4a. `merge_retry_nzb` with strict subsets of existing `nr.part2.rar`:
+        //     must insert ZERO new rows, preserve `bytes_total`, and reset missing seg 3 to pending.
+        let subset_only_retry = crate::nzb::NzbDocument {
+            meta: Default::default(),
+            files: vec![
+                make_file_segs("nr.part2.rar", &[("m1@ex", 1, 500), ("m2@ex", 2, 500)]),
+                make_file_segs("nr.part2.alias.rar", &[(" <m3@ex> ", 1, 500)]),
+            ],
+            content_hash: "h_sub_retry_only".into(),
+        };
+        let added = store
+            .merge_retry_nzb("nzo_sub_ph", &subset_only_retry)
+            .unwrap();
+        assert_eq!(added, 0);
+        assert_eq!(
+            store
+                .get_job_files("nzo_sub_ph")
+                .unwrap()
+                .into_iter()
+                .map(|f| (f.file_index, f.filename))
+                .collect::<Vec<_>>(),
+            ph_files
+        );
+        assert_eq!(
+            store.get_job("nzo_sub_ph").unwrap().unwrap().bytes_total,
+            2_300
+        );
+        assert!(store
+            .get_file_segments("nzo_sub_ph", 0)
+            .unwrap()
+            .iter()
+            .all(|s| s.state == SegmentState::Pending && s.attempts == 0));
+
+        // 4b. `merge_retry_nzb_in_place_tx` with:
+        //     - strict subset of existing `nr.part2.rar` (must skip AND reserve `nr.part2.rar`
+        //       so the distinct same-named `nr.part2.rar` below gets `nr.part2.1.rar`!)
+        //     - distinct same-named `nr.part2.rar` (`{m-new-1@ex}`) -> must land at `nr.part2.1.rar`
+        //     - intra-NZB subset-before-full for `nr.part4.rar`: `{p4-1, p4-2}` BEFORE `{p4-1, p4-2, p4-3}`
+        //       -> intra-NZB dedup drops `{p4-1, p4-2}` first, then `{p4-1, p4-2, p4-3}` merges
+        //       cleanly into existing `nr.part4.rar` (preserving verified seg 1 and adding seg 3)!
+        let mixed_subset_retry = crate::nzb::NzbDocument {
+            meta: Default::default(),
+            files: vec![
+                make_file_segs("nr.part2.rar", &[("m1@ex", 1, 500)]),
+                make_file_segs("nr.part2.rar", &[("m-new-1@ex", 1, 700)]),
+                make_file_segs("nr.part4.rar", &[("p4-1@ex", 1, 400), ("p4-2@ex", 2, 400)]),
+                make_file_segs(
+                    "nr.part4.rar",
+                    &[
+                        ("p4-1@ex", 1, 400),
+                        ("p4-2@ex", 2, 400),
+                        ("p4-3@ex", 3, 400),
+                    ],
+                ),
+            ],
+            content_hash: "h_sub_retry_mixed".into(),
+        };
+        store
+            .merge_retry_nzb_in_place_tx("nzo_sub_ph", &mixed_subset_retry, None)
+            .unwrap()
+            .unwrap();
+
+        let after_mixed: Vec<(usize, String)> = store
+            .get_job_files("nzo_sub_ph")
+            .unwrap()
+            .into_iter()
+            .map(|f| (f.file_index, f.filename))
+            .collect();
+        assert_eq!(
+            after_mixed,
+            vec![
+                (0, "nr.part2.rar".into()),
+                (1, "nr.part4.rar".into()),
+                (2, "nr.part2.1.rar".into()),
+            ]
+        );
+        // Existing `nr.part2.rar` untouched (still 3 segs), `nr.part2.1.rar` has the distinct seg.
+        assert_eq!(store.get_file_segments("nzo_sub_ph", 0).unwrap().len(), 3);
+        assert_eq!(
+            store.get_file_segments("nzo_sub_ph", 2).unwrap()[0].message_id,
+            "m-new-1@ex"
+        );
+        // Existing `nr.part4.rar` now has 3 segs with seg 1 still Verified and seg 3 Pending!
+        let p4_segs = store.get_file_segments("nzo_sub_ph", 1).unwrap();
+        assert_eq!(p4_segs.len(), 3);
+        assert_eq!(p4_segs[0].state, SegmentState::Verified);
+        assert_eq!(p4_segs[2].message_id, "p4-3@ex");
+        assert_eq!(p4_segs[2].state, SegmentState::Pending);
+        // Total = 1500 (nr.part2.rar) + 1200 (nr.part4.rar) + 700 (nr.part2.1.rar) = 3400
+        assert_eq!(
+            store.get_job("nzo_sub_ph").unwrap().unwrap().bytes_total,
+            3_400
+        );
+
+        // 4c. Deleted existing file does NOT suppress a retry file whose segments are a subset of it.
+        store.mark_job_file_deleted("nzo_sub_ph", 0).unwrap(); // delete `nr.part2.rar` ({m1, m2, m3})
+        let deleted_subset_retry = crate::nzb::NzbDocument {
+            meta: Default::default(),
+            files: vec![make_file_segs(
+                "nr.part2.restored.rar",
+                &[("m1@ex", 1, 500), ("m2@ex", 2, 500)],
+            )],
+            content_hash: "h_sub_retry_deleted".into(),
+        };
+        let restored = store
+            .merge_retry_nzb_in_place_tx("nzo_sub_ph", &deleted_subset_retry, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(restored, 2);
+        let final_names: Vec<String> = store
+            .get_job_files("nzo_sub_ph")
+            .unwrap()
+            .into_iter()
+            .map(|f| f.filename)
+            .collect();
+        assert!(final_names.contains(&"nr.part2.restored.rar".to_string()));
+
+        // 5. Empty NZB returns 0 from `nzb_deduplicated_declared_bytes`.
+        let empty_nzb = crate::nzb::NzbDocument {
+            meta: Default::default(),
+            files: Vec::new(),
+            content_hash: String::new(),
+        };
+        assert_eq!(nzb_deduplicated_declared_bytes(&empty_nzb), 0);
     }
 }

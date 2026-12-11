@@ -490,7 +490,7 @@ pub fn strip_dedup_filename_suffix(filename: &str) -> Option<String> {
 /// Canonical non-empty sorted & deduplicated set of normalized segment Message-IDs for a file.
 ///
 /// Returns `None` when no non-empty Message-IDs are present so synthetic empty-segment fixtures
-/// are never dropped as exact duplicates.
+/// are never dropped as exact or subset duplicates.
 pub(super) fn canonical_message_id_set<'a>(
     message_ids: impl IntoIterator<Item = &'a str>,
 ) -> Option<Vec<String>> {
@@ -510,6 +510,105 @@ pub(super) fn canonical_message_id_set<'a>(
 
 pub(super) fn nzb_file_message_id_set(file: &NzbFile) -> Option<Vec<String>> {
     canonical_message_id_set(file.segments.iter().map(|s| s.message_id.as_str()))
+}
+
+/// Returns `true` if every element of sorted, deduplicated slice `sub` appears in
+/// sorted, deduplicated slice `sup` (`sub ⊆ sup`).
+pub(super) fn is_sorted_subset(sub: &[String], sup: &[String]) -> bool {
+    if sub.len() > sup.len() {
+        return false;
+    }
+    if sub.is_empty() {
+        return true;
+    }
+    let mut j = 0usize;
+    if sub.len().saturating_mul(8) < sup.len() {
+        for needle in sub {
+            match sup[j..].binary_search(needle) {
+                Ok(offset) => j += offset + 1,
+                Err(_) => return false,
+            }
+        }
+        return true;
+    }
+    for (i, needle) in sub.iter().enumerate() {
+        let remaining_sub = sub.len() - i;
+        while j < sup.len() && sup[j] < *needle {
+            j += 1;
+        }
+        if sup.len() - j < remaining_sub || sup[j] != *needle {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
+/// Return the original indices (in document order) of non-redundant `<file>` entries in `files`.
+///
+/// Because Usenet article `Message-ID`s are globally unique, if file `i`'s non-empty canonical
+/// `Message-ID` set is a subset of file `j`'s (`set_i ⊆ set_j`), file `i` is guaranteed to be a
+/// redundant exact or partial duplicate of file `j`:
+/// - Strict subset (`set_i ⊂ set_j`): dropped regardless of document order (handles both
+///   full-before-subset and subset-before-full indexer merge glitches).
+/// - Exact duplicate (`set_i == set_j`): keeps the earliest occurrence (`j < i` dominates `i`).
+/// - Files with no non-empty `Message-ID`s (`None`) are never dropped.
+///
+/// Runs in O(total_segments) for normal NZBs via an inverted `message_id -> file_indices` index:
+/// if `set_i ⊆ set_j`, then `set_i[0] ∈ set_j`, so candidate supersets `j` need only be scanned
+/// from `by_msg_id[&set_i[0]]`.
+pub(super) fn select_non_redundant_nzb_file_indices(files: &[NzbFile]) -> Vec<usize> {
+    let msg_sets: Vec<Option<Vec<String>>> = files.iter().map(nzb_file_message_id_set).collect();
+    let total_ids: usize = msg_sets
+        .iter()
+        .map(|opt| opt.as_ref().map_or(0, Vec::len))
+        .sum();
+    let mut by_msg_id: HashMap<&str, Vec<usize>> = HashMap::with_capacity(total_ids);
+    for (idx, set_opt) in msg_sets.iter().enumerate() {
+        if let Some(set) = set_opt {
+            for id in set {
+                by_msg_id.entry(id.as_str()).or_default().push(idx);
+            }
+        }
+    }
+
+    let mut kept = Vec::with_capacity(files.len());
+    for (i, set_opt) in msg_sets.iter().enumerate() {
+        let Some(set_i) = set_opt.as_deref() else {
+            kept.push(i);
+            continue;
+        };
+        let Some(first_id) = set_i.first() else {
+            kept.push(i);
+            continue;
+        };
+        let redundant = by_msg_id.get(first_id.as_str()).is_some_and(|candidates| {
+            candidates.iter().any(|&j| {
+                if j == i {
+                    return false;
+                }
+                let Some(set_j) = msg_sets[j].as_deref() else {
+                    return false;
+                };
+                (set_j.len() > set_i.len() || (set_j.len() == set_i.len() && j < i))
+                    && is_sorted_subset(set_i, set_j)
+            })
+        });
+        if !redundant {
+            kept.push(i);
+        }
+    }
+    kept
+}
+
+/// Total declared bytes across the non-redundant `<file>` entries of `nzb`
+/// (after dropping exact and strict-subset duplicate `<file>` entries).
+pub fn nzb_deduplicated_declared_bytes(nzb: &NzbDocument) -> u64 {
+    select_non_redundant_nzb_file_indices(&nzb.files)
+        .into_iter()
+        .fold(0u64, |acc, idx| {
+            acc.saturating_add(nzb.files[idx].declared_bytes())
+        })
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -554,17 +653,16 @@ pub(super) fn insert_nzb_files_and_segments(
         .prepare_cached(INSERT_JOB_SEGMENTS_16_SQL)
         .map_err(db_err)?;
     let mut seg1_stmt = tx.prepare_cached(INSERT_JOB_SEGMENT_SQL).map_err(db_err)?;
-    let mut used_lower: HashSet<String> = HashSet::with_capacity(nzb.files.len());
-    let mut seen_msg_id_sets: HashSet<Vec<String>> = HashSet::with_capacity(nzb.files.len());
-    let mut stats = InsertedNzbStats::default();
+    let kept_indices = select_non_redundant_nzb_file_indices(&nzb.files);
+    let mut used_lower: HashSet<String> = HashSet::with_capacity(kept_indices.len());
+    let mut stats = InsertedNzbStats {
+        kept_files: 0,
+        dropped_duplicate_files: nzb.files.len().saturating_sub(kept_indices.len()),
+        kept_bytes: 0,
+    };
 
-    for file in &nzb.files {
-        if let Some(msg_id_set) = nzb_file_message_id_set(file) {
-            if !seen_msg_id_sets.insert(msg_id_set) {
-                stats.dropped_duplicate_files += 1;
-                continue;
-            }
-        }
+    for idx in kept_indices {
+        let file = &nzb.files[idx];
         let fidx_i64 = stats.kept_files as i64;
         stats.kept_files += 1;
         let declared_bytes = file.declared_bytes();
@@ -826,7 +924,7 @@ pub(super) fn build_orphan_job_record(
         queue_order,
         created_at: Timestamp::now().as_second(),
         completed_at: None,
-        bytes_total: parsed.document.total_declared_bytes(),
+        bytes_total: nzb_deduplicated_declared_bytes(&parsed.document),
         bytes_downloaded: 0,
         post_date: parsed.document.oldest_post_date(),
         retry_count: 0,
