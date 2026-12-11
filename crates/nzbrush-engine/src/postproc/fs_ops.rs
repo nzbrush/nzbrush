@@ -1895,6 +1895,150 @@ struct ParsedSfvEntry {
     expected: u32,
 }
 
+pub(super) fn sfv_entry_subdir_lower(fname_norm: &str) -> Option<String> {
+    let mut s = fname_norm;
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest;
+    }
+    let (parent, _leaf) = s.rsplit_once('/')?;
+    let parent = parent.trim_end_matches('/');
+    if parent.is_empty() {
+        None
+    } else {
+        Some(parent.to_lowercase())
+    }
+}
+
+fn entry_subdir_exists_on_disk(dir: &Path, fname_norm: &str) -> bool {
+    fname_norm.contains('/')
+        && dir
+            .join(fname_norm)
+            .parent()
+            .is_some_and(|p| p.is_dir() && !super::paths_refer_to_same_dir(p, dir))
+}
+
+#[derive(Default)]
+struct FlatSubpathSfvIndex {
+    /// Maps `(entry_leaf_lower, expected_crc)` to the verified on-disk path whenever a flat
+    /// SFV entry (`subdir_lower.is_none()`) succeeds.
+    flat_verified_targets: HashMap<(String, u32), PathBuf>,
+    /// Maps `(entry_leaf_lower, expected_crc)` to `(subdir_lower, verified_path)` entries
+    /// whenever a flattened subpath SFV entry (`subdir_lower == Some(sub)` and subdir absent
+    /// on disk) succeeds.
+    subpath_verified_targets: HashMap<(String, u32), Vec<(String, PathBuf)>>,
+}
+
+impl FlatSubpathSfvIndex {
+    fn record(
+        &mut self,
+        dir: &Path,
+        entry: &ParsedSfvEntry,
+        entry_leaf_lower: &str,
+        matched_path: &Path,
+    ) {
+        let key = (entry_leaf_lower.to_string(), entry.expected);
+        match sfv_entry_subdir_lower(&entry.fname_norm) {
+            None => {
+                self.flat_verified_targets
+                    .entry(key)
+                    .or_insert_with(|| matched_path.to_path_buf());
+            }
+            Some(sub) if !entry_subdir_exists_on_disk(dir, &entry.fname_norm) => {
+                let entries = self.subpath_verified_targets.entry(key).or_default();
+                if !entries.iter().any(|(existing_sub, existing_path)| {
+                    existing_sub == &sub
+                        && (existing_path == matched_path
+                            || super::paths_refer_to_same_file(existing_path, matched_path))
+                }) {
+                    entries.push((sub, matched_path.to_path_buf()));
+                }
+            }
+            Some(_) => {}
+        }
+    }
+
+    fn try_reuse(
+        &mut self,
+        dir: &Path,
+        entry: &ParsedSfvEntry,
+        entry_leaf: &str,
+        entry_leaf_lower: &str,
+        incomplete_job_paths: &HashSet<PathBuf>,
+        verified_sibling_matches: &mut HashMap<String, PathBuf>,
+    ) -> bool {
+        if entry.fname_norm.is_empty() || entry.fname_norm.ends_with('/') {
+            return false;
+        }
+        let key = (entry_leaf_lower.to_string(), entry.expected);
+        match sfv_entry_subdir_lower(&entry.fname_norm) {
+            None => {
+                // Case A: flat entry (e.g. `x.bin`, `nr.part2.rar`) reusing a flattened subpath
+                // target verified earlier for the same `(leaf_lower, expected_crc)`.
+                let Some(sub_entries) = self.subpath_verified_targets.get(&key) else {
+                    return false;
+                };
+                let Some((_, existing_path)) = sub_entries
+                    .iter()
+                    .find(|(_, p)| {
+                        p.file_name()
+                            .is_some_and(|n| n.to_string_lossy().to_lowercase() == entry_leaf_lower)
+                    })
+                    .or_else(|| sub_entries.first())
+                else {
+                    return false;
+                };
+                let existing_path = existing_path.clone();
+                self.flat_verified_targets
+                    .entry(key)
+                    .or_insert_with(|| existing_path.clone());
+                let existing_leaf = existing_path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let existing_leaf_lower = existing_leaf.to_lowercase();
+                if existing_leaf_lower != entry_leaf_lower
+                    && is_dedup_sibling_name(&existing_leaf, entry_leaf)
+                    && !super::path_matches_path_set(incomplete_job_paths, &existing_path)
+                {
+                    verified_sibling_matches
+                        .entry(entry_leaf_lower.to_string())
+                        .or_insert(existing_path);
+                }
+                true
+            }
+            Some(sub) if !entry_subdir_exists_on_disk(dir, &entry.fname_norm) => {
+                // Case B: flattened subpath entry (e.g. `CD1\x.bin`, `sub\nr.part2.rar`) reusing
+                // a flat target verified earlier for the same `(leaf_lower, expected_crc)`, as
+                // long as that on-disk file is not already attached to a different subdir.
+                let Some(flat_path) = self.flat_verified_targets.get(&key).cloned() else {
+                    return false;
+                };
+                let attached_to_other_subdir =
+                    self.subpath_verified_targets.get(&key).is_some_and(|list| {
+                        list.iter().any(|(other_sub, other_path)| {
+                            other_sub != &sub
+                                && (other_path == &flat_path
+                                    || super::paths_refer_to_same_file(other_path, &flat_path))
+                        })
+                    });
+                if attached_to_other_subdir {
+                    return false;
+                }
+                let list = self.subpath_verified_targets.entry(key).or_default();
+                if !list.iter().any(|(other_sub, other_path)| {
+                    other_sub == &sub
+                        && (other_path == &flat_path
+                            || super::paths_refer_to_same_file(other_path, &flat_path))
+                }) {
+                    list.push((sub, flat_path));
+                }
+                true
+            }
+            Some(_) => false,
+        }
+    }
+}
+
 pub(super) fn select_best_case_insensitive_match(
     candidates: &[PathBuf],
     expected_crc: u32,
@@ -2166,6 +2310,7 @@ pub(super) fn verify_sfv_files(
     let mut buf = vec![0u8; 64 * 1024];
     let mut claimed_paths: HashSet<PathBuf> = HashSet::new();
     let mut verified_sibling_matches: HashMap<String, PathBuf> = HashMap::new();
+    let mut flat_subpath_index = FlatSubpathSfvIndex::default();
     let mut verified = 0usize;
     let mut unmatched: Vec<ParsedSfvEntry> = Vec::new();
 
@@ -2176,6 +2321,18 @@ pub(super) fn verify_sfv_files(
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| entry.fname_norm.clone());
         let entry_leaf_lower = entry_leaf.to_lowercase();
+
+        if flat_subpath_index.try_reuse(
+            dir,
+            &entry,
+            &entry_leaf,
+            &entry_leaf_lower,
+            incomplete_job_paths,
+            &mut verified_sibling_matches,
+        ) {
+            verified += 1;
+            continue;
+        }
 
         if let Some(resolved) = resolve_sfv_entry_by_name(
             dir,
@@ -2200,6 +2357,7 @@ pub(super) fn verify_sfv_files(
             if actual == entry.expected && !resolved_incomplete {
                 // Case 1: Pass 1 flattened match directly resolved an intact dedup sibling
                 // (e.g. `sub\nr.part2.rar` matched intact `nr.part2.1.rar`).
+                flat_subpath_index.record(dir, &entry, &entry_leaf_lower, &resolved);
                 if resolved_leaf_lower != entry_leaf_lower
                     && is_dedup_sibling_name(&resolved_leaf, &entry_leaf)
                 {
@@ -2239,6 +2397,7 @@ pub(super) fn verify_sfv_files(
                     }
                 }
                 if let Some(sibling) = sibling_found {
+                    flat_subpath_index.record(dir, &entry, &entry_leaf_lower, &sibling);
                     verified_sibling_matches.insert(resolved_leaf_lower.clone(), sibling.clone());
                     if entry_leaf_lower != resolved_leaf_lower {
                         verified_sibling_matches.insert(entry_leaf_lower, sibling.clone());
@@ -2246,10 +2405,13 @@ pub(super) fn verify_sfv_files(
                     super::insert_normalized_path(&mut claimed_paths, sibling);
                     verified += 1;
                 } else if actual == entry.expected {
-                    return Err(NzbError::Integrity(format!(
-                        "SFV target '{}' is incomplete",
-                        entry.fname
-                    )));
+                    // The on-disk bytes already match the SFV CRC32 (e.g. a RAR5 volume whose
+                    // missing/omitted segment landed in an all-zero region so RR saw 0 corruption).
+                    // Claim it for SFV and leave incompleteness gating to the Completeness Gate
+                    // (which still rejects non-archive incomplete files without an intact sibling).
+                    flat_subpath_index.record(dir, &entry, &entry_leaf_lower, &resolved);
+                    super::insert_normalized_path(&mut claimed_paths, resolved);
+                    verified += 1;
                 } else {
                     return Err(NzbError::Integrity(format!(
                         "SFV CRC mismatch for '{}': expected {:08x}, got {:08x}",
@@ -2274,6 +2436,18 @@ pub(super) fn verify_sfv_files(
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| entry.fname_norm.clone());
         let entry_leaf_lower = entry_leaf.to_lowercase();
+
+        if flat_subpath_index.try_reuse(
+            dir,
+            &entry,
+            &entry_leaf,
+            &entry_leaf_lower,
+            incomplete_job_paths,
+            &mut verified_sibling_matches,
+        ) {
+            verified += 1;
+            continue;
+        }
 
         let mut matched_path: Option<PathBuf> = None;
         let mut matched_via_dedup_sibling = false;
@@ -2320,6 +2494,7 @@ pub(super) fn verify_sfv_files(
         }
 
         if let Some(found) = matched_path {
+            flat_subpath_index.record(dir, &entry, &entry_leaf_lower, &found);
             // Case 3: Pass 2 absent-primary dedup-sibling match.
             if matched_via_dedup_sibling {
                 let found_leaf_lower = found
