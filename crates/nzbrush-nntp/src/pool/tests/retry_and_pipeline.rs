@@ -265,7 +265,7 @@ async fn test_transient_502_retries_while_auth_quota_451_do_not() {
         srv.abort();
     }
 
-    // D. 451 returns non-retryable Protocol error without breaking the connection
+    // D. 451 returns non-retryable Protocol error while closing the dirty connection and reconnecting for remaining pipelined items
     {
         let mut st = Arc::try_unwrap(MockServerState::new(bodies.clone()))
             .ok()
@@ -316,8 +316,8 @@ async fn test_transient_502_retries_while_auth_quota_451_do_not() {
         assert_eq!(st.requests_per_id.lock()[&ids[2]], 1, "451 must not retry");
         assert_eq!(
             st.connections_accepted.load(Ordering::SeqCst),
-            1,
-            "451 must keep connection healthy"
+            2,
+            "451 must close dirty connection and reconnect for remaining pipelined items"
         );
         srv.abort();
     }

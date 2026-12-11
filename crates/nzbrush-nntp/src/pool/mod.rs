@@ -1,4 +1,5 @@
 mod batch;
+mod dynamic_error;
 mod dynamic_stream;
 mod dynamic_worker;
 mod health;
@@ -333,8 +334,19 @@ impl ProviderPool {
 
     /// Apply updated network settings (proxy and download bandwidth cap) live to the pool.
     pub fn apply_network_config(&self, proxy: ProxyConfig, bandwidth_limit_bps: u64) {
-        *self.proxy.lock() = proxy;
+        let proxy_changed = {
+            let mut guard = self.proxy.lock();
+            let changed = !proxy_configs_equal(&guard, &proxy);
+            *guard = proxy;
+            changed
+        };
         self.limiter.set_limit(bandwidth_limit_bps);
+        if proxy_changed {
+            let providers = self.providers.lock().clone();
+            for p in providers {
+                p.on_proxy_config_changed();
+            }
+        }
     }
 
     /// Override the base exponential backoff used when a provider rejects connections with a
@@ -380,6 +392,22 @@ impl ProviderPool {
             .is_some_and(|min| cfg.priority > min)
     }
 
+    /// Returns `true` if `provider` is configured as optional or has strictly lower priority than
+    /// at least one other enabled provider matching `post_date` retention.
+    pub(super) fn is_backup_priority_provider_for_date(
+        &self,
+        provider: &ProviderRuntime,
+        post_date: Option<i64>,
+    ) -> bool {
+        let cfg = provider.config_snapshot();
+        if cfg.optional {
+            return true;
+        }
+        let empty = HashSet::new();
+        self.min_enabled_priority_for_date(post_date, &empty)
+            .is_some_and(|min| cfg.priority > min)
+    }
+
     fn min_enabled_priority(&self) -> Option<u8> {
         self.providers
             .lock()
@@ -388,6 +416,70 @@ impl ProviderPool {
             .filter(|c| c.enabled)
             .map(|c| c.priority)
             .min()
+    }
+
+    pub(super) fn min_enabled_priority_for_date(
+        &self,
+        post_date: Option<i64>,
+        excluded_servers: &HashSet<String>,
+    ) -> Option<u8> {
+        self.providers
+            .lock()
+            .iter()
+            .map(|p| p.config_snapshot())
+            .filter(|c| {
+                c.enabled
+                    && !excluded_servers.contains(&c.name)
+                    && ProviderRuntime::retention_matches(c.retention_days, post_date)
+            })
+            .map(|c| c.priority)
+            .min()
+    }
+
+    pub(super) fn has_non_optional_enabled_for_date(
+        &self,
+        post_date: Option<i64>,
+        excluded_servers: &HashSet<String>,
+    ) -> bool {
+        self.providers
+            .lock()
+            .iter()
+            .map(|p| p.config_snapshot())
+            .any(|c| {
+                c.enabled
+                    && !c.optional
+                    && !excluded_servers.contains(&c.name)
+                    && ProviderRuntime::retention_matches(c.retention_days, post_date)
+            })
+    }
+
+    /// Returns `true` when `post_date` is older than **every** enabled server's configured
+    /// `retention_days` (0 matching servers) while at least one enabled non-excluded server exists
+    /// (e.g. an obfuscated NZB `<file date="946684800">` stamped with a bogus epoch/2000 date).
+    pub(super) fn is_bogus_unmatched_post_date(
+        &self,
+        post_date: Option<i64>,
+        stream_excluded: &HashSet<String>,
+        corrupt_excluded: &HashSet<String>,
+    ) -> bool {
+        let Some(_) = post_date else {
+            return false;
+        };
+        let guard = self.providers.lock();
+        let mut has_enabled_non_corrupt = false;
+        for p in guard.iter() {
+            let cfg = p.config_snapshot();
+            if !cfg.enabled || stream_excluded.contains(&cfg.name) {
+                continue;
+            }
+            if ProviderRuntime::retention_matches(cfg.retention_days, post_date) {
+                return false;
+            }
+            if !corrupt_excluded.contains(&cfg.name) {
+                has_enabled_non_corrupt = true;
+            }
+        }
+        has_enabled_non_corrupt
     }
 
     /// Returns `true` if another provider in the pool is genuinely eligible to serve an article
@@ -475,12 +567,12 @@ impl ProviderPool {
         is_required: bool,
         is_optional: bool,
         has_failover: bool,
-        g_idx: usize,
+        had_earlier_eligible_attempt: bool,
         post_date: Option<i64>,
         excluded_servers: &HashSet<String>,
     ) -> TemporaryProviderDecision {
         let srv_name = provider.name();
-        let has_other_eligible = g_idx > 0
+        let has_other_eligible = had_earlier_eligible_attempt
             || has_failover
             || self.has_other_eligible_provider_for_article(&srv_name, post_date, excluded_servers);
 
@@ -688,6 +780,35 @@ impl ProviderPool {
         (secs, manual, wave_id)
     }
 
+    /// Escalate a carried `FailoverCarryingLimit` unavailability record once all lower priority
+    /// tiers finish with `430` (at most once per active backoff wave on that provider).
+    pub(super) fn escalate_carried_limit_unavailable(
+        &self,
+        mut tu: TemporaryProviderUnavailable,
+    ) -> TemporaryProviderUnavailable {
+        if tu.single_retry_only {
+            return tu;
+        }
+        let provider = self
+            .providers
+            .lock()
+            .iter()
+            .find(|p| p.matches_name(&tu.server_name))
+            .cloned();
+        if let Some(p) = provider {
+            let base = *self.connection_limit_backoff_base.lock();
+            let cooldown = p.remaining_backoff().unwrap_or(base);
+            let (secs, manual, wave_id) =
+                p.escalate_limit_pause_if_new_wave(cooldown, base, tu.scope, |d| {
+                    self.pause_secs_for_cooldown(d)
+                });
+            tu.retry_after_secs = secs;
+            tu.manual_resume_required = manual;
+            tu.wave_id = wave_id;
+        }
+        tu
+    }
+
     /// Peek or compute the next escalated pause parameters for a named provider (used as
     /// fallback by engine error paths so pause duration is never hardcoded).
     pub fn next_escalated_pause_for_server_name(&self, server_name: &str) -> (u64, bool, u64) {
@@ -831,6 +952,7 @@ impl ProviderPool {
     ) -> Option<ProviderAuthFailure> {
         let providers = self.providers.lock().clone();
         let mut best: Option<(u8, String, String)> = None;
+        let min_prio_for_date = self.min_enabled_priority_for_date(post_date, excluded_servers);
         for p in providers {
             let cfg = p.config_snapshot();
             if !cfg.enabled
@@ -844,9 +966,9 @@ impl ProviderPool {
                 continue;
             };
             if let Some(live_prio) = first_live_priority {
-                // A healthy primary can only report its own miss. Preserve credential
+                // A healthy top-eligible tier can only report its own miss. Preserve credential
                 // failures on its peers even if STAT already locked those accounts.
-                if cfg.priority >= live_prio && Some(cfg.priority) != self.min_enabled_priority() {
+                if cfg.priority >= live_prio && Some(cfg.priority) != min_prio_for_date {
                     continue;
                 }
             }
@@ -1091,8 +1213,7 @@ impl ProviderPool {
     ) -> NntpResult<NntpConnection> {
         let srv_cfg = provider.config_snapshot();
         let proxy_cfg = self.proxy.lock().clone();
-        let had_backoff =
-            provider.needs_serialized_probe() || provider.remaining_backoff().is_some();
+        let conn_gen = provider.conn_generation();
         let connect_guard = provider.begin_connect();
         // Bound failed TCP/DNS/tunnel setup per fresh connection. Retrying it per
         // article would keep a dead provider busy for an entire large queue.
@@ -1108,19 +1229,14 @@ impl ProviderPool {
             self.total_retries.fetch_add(1, Ordering::Relaxed);
         };
         match result {
-            Ok(conn) => {
-                // Increment active_conns + reset health BEFORE releasing connect_guard so
+            Ok(mut conn) => {
+                conn.set_pool_generation(conn_gen);
+                // Increment active_conns BEFORE releasing connect_guard so
                 // `has_active_or_connecting()` never observes a transient zero gap.
+                // Command-level health/epoch reset is deferred until the first command
+                // (`BODY` / `STAT`) succeeds so post-connect `502`/`480` cannot reset backoff!
                 provider.on_connect_success();
                 drop(connect_guard);
-                if had_backoff {
-                    tracing::debug!(
-                        component = "nntp",
-                        server = %srv_cfg.name,
-                        success_epoch = provider.success_epoch(),
-                        "Provider backoff cleared on recovery"
-                    );
-                }
                 Ok(conn)
             }
             Err(e) => {
@@ -1254,6 +1370,14 @@ impl ProviderPool {
             }
         }
     }
+}
+
+fn proxy_configs_equal(a: &ProxyConfig, b: &ProxyConfig) -> bool {
+    a.socks5_url == b.socks5_url
+        && a.http_proxy == b.http_proxy
+        && a.https_proxy == b.https_proxy
+        && a.no_proxy == b.no_proxy
+        && a.nntp_over_http_connect == b.nntp_over_http_connect
 }
 
 #[cfg(test)]

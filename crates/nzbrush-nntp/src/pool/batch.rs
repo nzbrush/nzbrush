@@ -65,12 +65,17 @@ impl ProviderPool {
                         if e.is_temporary_provider_backoff() {
                             last_limit_err = Some(e);
                         } else if matches!(e, NntpError::AuthFailed(_)) {
-                            let is_backup = self.is_backup_priority_provider(&provider);
-                            self.record_auth_failure(&provider, &e, is_backup);
-                            if !is_backup && last_primary_auth_err.is_none() {
+                            let is_global_backup = self.is_backup_priority_provider(&provider);
+                            let is_date_backup =
+                                self.is_backup_priority_provider_for_date(&provider, post_date);
+                            self.record_auth_failure(&provider, &e, is_global_backup);
+                            if !is_date_backup && last_primary_auth_err.is_none() {
                                 last_primary_auth_err = Some(e);
                             }
                         } else {
+                            if matches!(e, NntpError::QuotaExceeded(_)) {
+                                provider.on_quota_exceeded(e.to_string());
+                            }
                             last_transport_err = Some(e);
                         }
                         drop(permit);
@@ -79,17 +84,44 @@ impl ProviderPool {
                 };
                 if let Some(g) = group {
                     if provider.config_snapshot().send_group {
-                        let _ = conn.ensure_group(g).await;
+                        if let Err(e) = conn.ensure_group(g).await {
+                            if !e.is_no_such_group() {
+                                if e.is_temporary_provider_backoff() {
+                                    self.apply_connection_limit_backoff(&provider, &e);
+                                    last_limit_err = Some(e);
+                                } else if matches!(e, NntpError::AuthFailed(_)) {
+                                    let is_global_backup =
+                                        self.is_backup_priority_provider(&provider);
+                                    let is_date_backup = self
+                                        .is_backup_priority_provider_for_date(&provider, post_date);
+                                    self.record_auth_failure(&provider, &e, is_global_backup);
+                                    if !is_date_backup && last_primary_auth_err.is_none() {
+                                        last_primary_auth_err = Some(e);
+                                    }
+                                } else {
+                                    if matches!(e, NntpError::QuotaExceeded(_)) {
+                                        provider.on_quota_exceeded(e.to_string());
+                                    }
+                                    last_transport_err = Some(e);
+                                }
+                                drop(conn);
+                                provider.record_conn_closed();
+                                drop(permit);
+                                continue;
+                            }
+                        }
                     }
                 }
                 let res = conn.stat_article(bracketed_id).await;
                 match res {
                     Ok(true) => {
+                        provider.on_command_success();
                         self.checkin_conn(&provider, conn);
                         drop(permit);
                         return Ok(true);
                     }
                     Ok(false) => {
+                        provider.on_command_success();
                         self.checkin_conn(&provider, conn);
                         drop(permit);
                     }
@@ -98,14 +130,20 @@ impl ProviderPool {
                             self.apply_connection_limit_backoff(&provider, &e);
                             last_limit_err = Some(e);
                         } else if matches!(e, NntpError::AuthFailed(_)) {
-                            let is_backup = self.is_backup_priority_provider(&provider);
-                            self.record_auth_failure(&provider, &e, is_backup);
-                            if !is_backup && last_primary_auth_err.is_none() {
+                            let is_global_backup = self.is_backup_priority_provider(&provider);
+                            let is_date_backup =
+                                self.is_backup_priority_provider_for_date(&provider, post_date);
+                            self.record_auth_failure(&provider, &e, is_global_backup);
+                            if !is_date_backup && last_primary_auth_err.is_none() {
                                 last_primary_auth_err = Some(e);
                             }
                         } else {
+                            if matches!(e, NntpError::QuotaExceeded(_)) {
+                                provider.on_quota_exceeded(e.to_string());
+                            }
                             last_transport_err = Some(e);
                         }
+                        drop(conn);
                         provider.record_conn_closed();
                         drop(permit);
                     }
@@ -115,13 +153,25 @@ impl ProviderPool {
         if let Some(err) = last_limit_err {
             return Err(err);
         }
-        // A backup miss cannot confirm absence on an inaccessible primary.
+        // A backup miss cannot confirm absence on an inaccessible top-eligible tier.
         if let Some(err) = last_primary_auth_err {
             return Err(err);
         }
-        // Earlier STAT calls may already have locked the primary out of priority_groups.
-        // Include only the top priority tier, never backups on an auth cooldown.
-        if let Some(priority) = self.min_enabled_priority() {
+        // Earlier calls may already have backed off or auth-locked the top retention-eligible tier
+        // out of `priority_groups(post_date)`. Check relative to `post_date` retention.
+        if let Some(priority) =
+            self.min_enabled_priority_for_date(post_date, &article_ctx.excluded_servers)
+        {
+            let include_optional =
+                !self.has_non_optional_enabled_for_date(post_date, &article_ctx.excluded_servers);
+            if let Some(tu) = self.temporary_unavailable_from_backoff(
+                post_date,
+                &article_ctx.excluded_servers,
+                Some(priority),
+                include_optional,
+            ) {
+                return Err(NntpError::ConnectionLimit(tu.reason));
+            }
             if let Some(af) = self.auth_failure_from_disabled_providers(
                 post_date,
                 &article_ctx.excluded_servers,
@@ -327,12 +377,14 @@ impl ProviderPool {
                             Err(e) => {
                                 drop(permit);
                                 if e.is_temporary_provider_backoff() {
+                                    let had_earlier_eligible =
+                                        slice_indices.iter().any(|&i| saw_healthy_430[i]);
                                     match self.decide_temporary_provider_failure(
                                         &provider,
                                         is_required,
                                         is_optional,
                                         has_more_providers,
-                                        g_idx,
+                                        had_earlier_eligible,
                                         post_date,
                                         excluded_servers,
                                     ) {
@@ -489,7 +541,162 @@ impl ProviderPool {
 
                         if send_group {
                             if let Some(g) = group {
-                                let _ = conn.ensure_group(g).await;
+                                if let Err(e) = conn.ensure_group(g).await {
+                                    if !e.is_no_such_group() {
+                                        drop(conn);
+                                        provider.record_conn_closed();
+                                        drop(permit);
+                                        if e.is_temporary_provider_backoff() {
+                                            let had_earlier_eligible =
+                                                slice_indices.iter().any(|&i| saw_healthy_430[i]);
+                                            match self.decide_temporary_provider_failure(
+                                                &provider,
+                                                is_required,
+                                                is_optional,
+                                                has_more_providers,
+                                                had_earlier_eligible,
+                                                post_date,
+                                                excluded_servers,
+                                            ) {
+                                                TemporaryProviderDecision::SkipOptional => {
+                                                    let warn_msg = self
+                                                        .apply_optional_temporary_skip(
+                                                            &provider, &e,
+                                                        );
+                                                    if !provider_warnings.contains(&warn_msg) {
+                                                        provider_warnings.push(warn_msg);
+                                                    }
+                                                    switch_to_next_provider = true;
+                                                    break;
+                                                }
+                                                TemporaryProviderDecision::FailoverCarryingLimit {
+                                                    scope,
+                                                } => {
+                                                    let success_epoch_at_failure =
+                                                        provider.success_epoch();
+                                                    let cooldown = self
+                                                        .apply_connection_limit_backoff(
+                                                            &provider, &e,
+                                                        );
+                                                    let retry_after_secs =
+                                                        self.pause_secs_for_cooldown(cooldown);
+                                                    let fail_tu = TemporaryProviderUnavailable {
+                                                        server_name: srv_name.clone(),
+                                                        reason: e.to_string(),
+                                                        retry_after_secs,
+                                                        manual_resume_required: false,
+                                                        scope,
+                                                        wave_id: 0,
+                                                        from_active_backoff: false,
+                                                        success_epoch_at_failure,
+                                                        single_retry_only: false,
+                                                    };
+                                                    for &idx in &pending_indices[cursor..] {
+                                                        if !matches!(results[idx], Some(Ok(_)))
+                                                            && limit_hit_by_slot[idx].is_none()
+                                                        {
+                                                            limit_hit_by_slot[idx] =
+                                                                Some(fail_tu.clone());
+                                                        }
+                                                    }
+                                                    switch_to_next_provider = true;
+                                                    break;
+                                                }
+                                                TemporaryProviderDecision::WaitProvider {
+                                                    scope,
+                                                } => {
+                                                    let success_epoch_at_failure =
+                                                        provider.success_epoch();
+                                                    let cooldown = self
+                                                        .apply_connection_limit_backoff(
+                                                            &provider, &e,
+                                                        );
+                                                    if scope == ProviderWaitScope::GlobalQueue
+                                                        && attempt < max_tries
+                                                    {
+                                                        continue;
+                                                    }
+                                                    let (secs, manual, wave_id) = self
+                                                        .next_escalated_pause_for_provider(
+                                                            &provider, cooldown, scope,
+                                                        );
+                                                    let tu = TemporaryProviderUnavailable {
+                                                        server_name: srv_name.clone(),
+                                                        reason: e.to_string(),
+                                                        retry_after_secs: secs,
+                                                        manual_resume_required: manual,
+                                                        scope,
+                                                        wave_id,
+                                                        from_active_backoff: false,
+                                                        success_epoch_at_failure,
+                                                        single_retry_only: false,
+                                                    };
+                                                    for &idx in &pending_indices[cursor..] {
+                                                        if !matches!(results[idx], Some(Ok(_))) {
+                                                            results[idx] = Some(Err(e.clone()));
+                                                            if limit_hit_by_slot[idx].is_none() {
+                                                                limit_hit_by_slot[idx] =
+                                                                    Some(tu.clone());
+                                                            }
+                                                        }
+                                                    }
+                                                    temporary_unavailable = Some(tu);
+                                                    break 'group_loop;
+                                                }
+                                            }
+                                        }
+                                        if e.is_transient_reconnectable() && attempt < max_tries {
+                                            tokio::time::sleep(TRANSIENT_RETRY_BACKOFF).await;
+                                            continue;
+                                        }
+                                        self.record_provider_error(
+                                            &provider,
+                                            &e,
+                                            is_optional,
+                                            g_idx,
+                                            &mut quota_alerts,
+                                        );
+                                        for &idx in &pending_indices[cursor..] {
+                                            if !matches!(results[idx], Some(Ok(_)))
+                                                && !saw_healthy_430[idx]
+                                            {
+                                                results[idx] = Some(Err(e.clone()));
+                                            }
+                                        }
+                                        if is_required {
+                                            required_failure = Some(RequiredServerFailure {
+                                                server_name: srv_name.clone(),
+                                                reason: e.to_string(),
+                                            });
+                                            break 'group_loop;
+                                        }
+                                        if matches!(e, NntpError::AuthFailed(_)) {
+                                            let warn_msg = format!(
+                                                "Provider '{}' authentication failed: {}",
+                                                srv_name, e
+                                            );
+                                            if !provider_warnings.contains(&warn_msg) {
+                                                provider_warnings.push(warn_msg);
+                                            }
+                                            if !is_optional {
+                                                let af = ProviderAuthFailure {
+                                                    server_name: srv_name.clone(),
+                                                    reason: e.to_string(),
+                                                };
+                                                for &idx in &pending_indices[cursor..] {
+                                                    if !matches!(results[idx], Some(Ok(_)))
+                                                        && (g_idx == 0 || !saw_healthy_430[idx])
+                                                        && auth_hit_by_slot[idx].is_none()
+                                                    {
+                                                        auth_hit_by_slot[idx] = Some(af.clone());
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        switch_to_next_provider = true;
+                                        break;
+                                    }
+                                }
                             }
                         }
 
@@ -508,6 +715,7 @@ impl ProviderPool {
 
                         let mut next_retry_indices = Vec::new();
                         let mut fatal_server_err: Option<NntpError> = None;
+                        let mut saw_protocol_break = false;
 
                         for (slot_idx, res) in slice_indices.iter().copied().zip(batch_res) {
                             provider.on_article_tried();
@@ -550,6 +758,9 @@ impl ProviderPool {
                                             fatal_server_err = Some(e);
                                         }
                                     } else {
+                                        if matches!(e, NntpError::Protocol(_)) {
+                                            saw_protocol_break = true;
+                                        }
                                         provider.on_article_failed();
                                         results[slot_idx] = Some(Err(e.clone()));
                                         if e.is_transient_reconnectable() {
@@ -572,12 +783,14 @@ impl ProviderPool {
 
                         if let Some(ref ferr) = fatal_server_err {
                             if ferr.is_temporary_provider_backoff() {
+                                let had_earlier_eligible =
+                                    slice_indices.iter().any(|&i| saw_healthy_430[i]);
                                 match self.decide_temporary_provider_failure(
                                     &provider,
                                     is_required,
                                     is_optional,
                                     has_more_providers,
-                                    g_idx,
+                                    had_earlier_eligible,
                                     post_date,
                                     excluded_servers,
                                 ) {
@@ -749,6 +962,14 @@ impl ProviderPool {
                             }
                         }
 
+                        // Innocent unread trailing items behind a mid-pipeline `Protocol` break
+                        // were aborted before receiving a reply; do not burn their retry budget.
+                        if saw_protocol_break
+                            && !next_retry_indices.is_empty()
+                            && next_retry_indices.len() < slice_indices.len()
+                        {
+                            attempt = attempt.saturating_sub(1);
+                        }
                         slice_indices = next_retry_indices;
                     }
 
@@ -763,6 +984,7 @@ impl ProviderPool {
                 Some(Ok(v)) => final_results.push(Ok(v)),
                 other => {
                     if let Some(tu) = limit_hit_by_slot[idx].take() {
+                        let tu = self.escalate_carried_limit_unavailable(tu);
                         if temporary_unavailable.is_none() {
                             temporary_unavailable = Some(tu.clone());
                         }

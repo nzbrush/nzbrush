@@ -367,7 +367,7 @@ impl ProviderPool {
             .iter()
             .find_map(|p| p.connection_limit_hit.clone())
         {
-            summary.temporary_unavailable = Some(tu);
+            summary.temporary_unavailable = Some(self.escalate_carried_limit_unavailable(tu));
             summary
                 .cancelled_items
                 .extend(remaining.into_iter().map(|p| p.item));
@@ -564,7 +564,7 @@ impl ProviderPool {
                             if send_group {
                                 if let Some(ref g) = group {
                                     if let Err(e) = c.ensure_group(g).await {
-                                        if e.breaks_connection() {
+                                        if !e.is_no_such_group() {
                                             group_err = Some(e);
                                         }
                                     }
@@ -901,6 +901,7 @@ impl ProviderPool {
         internal_stop: &AtomicBool,
         stop_notify: &Notify,
     ) -> bool {
+        let had_failing_head = failing_head.is_some();
         let mut head = failing_head;
         if head.is_none() {
             head = local_in_flight.pop_front();
@@ -969,12 +970,13 @@ impl ProviderPool {
 
             let has_failover =
                 !is_required && (st.has_other_alive_provider(p_idx) || has_next_group);
+            let had_earlier_eligible = head.as_ref().is_some_and(|h| h.saw_healthy_430);
             match self.decide_temporary_provider_failure(
                 provider,
                 is_required,
                 is_optional,
                 has_failover,
-                g_idx,
+                had_earlier_eligible,
                 article_ctx.post_date,
                 &article_ctx.excluded_servers,
             ) {
@@ -1175,6 +1177,25 @@ impl ProviderPool {
                     "Stream connection error; reconnecting"
                 );
             }
+            work_notify.notify_waiters();
+            return should_exit;
+        }
+
+        // Mid-pipeline `BODY` protocol error (e.g. `451`, unexpected `220`, malformed/overlong line):
+        // the dirty connection was already closed by caller, so requeue innocent collateral items
+        // for a fresh connection without retrying the failing head item on this provider.
+        if matches!(err, NntpError::Protocol(_)) && !is_connect_phase && had_failing_head {
+            for mut item in collateral.into_iter().rev() {
+                item.attempts_by_provider[p_idx] =
+                    item.attempts_by_provider[p_idx].saturating_sub(1);
+                st.requeue_or_fallthrough(item);
+            }
+            if let Some(mut h) = head {
+                h.done_providers[p_idx] = true;
+                h.last_error = Some((srv_name.to_string(), err));
+                st.route_after_provider_done(h);
+            }
+            let should_exit = !st.alive_providers[p_idx];
             work_notify.notify_waiters();
             return should_exit;
         }

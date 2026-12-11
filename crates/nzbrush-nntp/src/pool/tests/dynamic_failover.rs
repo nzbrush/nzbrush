@@ -1220,6 +1220,8 @@ async fn test_flush_group_stragglers_whitebox_routes_without_polluting_tried_pro
             expected_bytes: 0,
         },
         group: None,
+        post_date: None,
+        retention_excluded: Vec::new(),
         attempts_by_provider: vec![0, 0],
         done_providers: vec![false, false],
         tried_providers: Vec::new(),
@@ -1237,6 +1239,8 @@ async fn test_flush_group_stragglers_whitebox_routes_without_polluting_tried_pro
             expected_bytes: 0,
         },
         group: None,
+        post_date: None,
+        retention_excluded: Vec::new(),
         attempts_by_provider: vec![1, 0],
         done_providers: vec![true, false],
         tried_providers: vec!["prov_a".to_string()],
@@ -1265,6 +1269,7 @@ async fn test_flush_group_stragglers_whitebox_routes_without_polluting_tried_pro
     let internal_stop = AtomicBool::new(false);
 
     flush_group_stragglers(
+        None,
         &upstream,
         &downstream_groups,
         &result_tx,
@@ -1310,6 +1315,8 @@ async fn test_flush_group_stragglers_whitebox_routes_without_polluting_tried_pro
             expected_bytes: 0,
         },
         group: None,
+        post_date: None,
+        retention_excluded: Vec::new(),
         attempts_by_provider: vec![0, 0],
         done_providers: vec![false, false],
         tried_providers: Vec::new(),
@@ -1327,6 +1334,8 @@ async fn test_flush_group_stragglers_whitebox_routes_without_polluting_tried_pro
             expected_bytes: 0,
         },
         group: None,
+        post_date: None,
+        retention_excluded: Vec::new(),
         attempts_by_provider: vec![1, 0],
         done_providers: vec![true, false],
         tried_providers: vec!["prov_a".to_string()],
@@ -1343,6 +1352,7 @@ async fn test_flush_group_stragglers_whitebox_routes_without_polluting_tried_pro
     );
 
     flush_group_stragglers(
+        None,
         &terminal_group,
         &[],
         &result_tx,

@@ -1,7 +1,7 @@
 use crate::client::NntpConnection;
 use parking_lot::Mutex;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
@@ -34,10 +34,17 @@ impl Drop for HighPriorityGuard {
     }
 }
 
+struct PermitScaleState {
+    max_conns: usize,
+    shrink_debt: usize,
+}
+
 /// Connection permit pool, idle connection queue, active/in-flight counters,
 /// high-priority preemption signals, and serialized reconnect probe lock for one NNTP provider.
 pub(super) struct ConnSlots {
     permits: Arc<Semaphore>,
+    scale: Mutex<PermitScaleState>,
+    generation: AtomicU64,
     idle_conns: Mutex<VecDeque<NntpConnection>>,
     active_conns: AtomicUsize,
     in_flight_connects: AtomicUsize,
@@ -49,8 +56,14 @@ pub(super) struct ConnSlots {
 
 impl ConnSlots {
     pub(super) fn new(max_conns: usize) -> Self {
+        let cap = max_conns.max(1);
         Self {
-            permits: Arc::new(Semaphore::new(max_conns.max(1))),
+            permits: Arc::new(Semaphore::new(cap)),
+            scale: Mutex::new(PermitScaleState {
+                max_conns: cap,
+                shrink_debt: 0,
+            }),
+            generation: AtomicU64::new(0),
             idle_conns: Mutex::new(VecDeque::new()),
             active_conns: AtomicUsize::new(0),
             in_flight_connects: AtomicUsize::new(0),
@@ -61,19 +74,82 @@ impl ConnSlots {
         }
     }
 
+    #[inline]
+    pub(super) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    pub(super) fn bump_generation(&self) -> u64 {
+        self.generation.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Dynamically resize the permit pool when `cfg.connections` changes live via `upsert_server`.
+    pub(super) fn set_max_conns(&self, new_max: usize) {
+        let target = new_max.max(1);
+        let mut st = self.scale.lock();
+        if target == st.max_conns {
+            return;
+        }
+        if target > st.max_conns {
+            let delta = target - st.max_conns;
+            let from_debt = delta.min(st.shrink_debt);
+            st.shrink_debt -= from_debt;
+            let to_add = delta - from_debt;
+            st.max_conns = target;
+            drop(st);
+            if to_add > 0 {
+                self.permits.add_permits(to_add);
+            }
+        } else {
+            let mut to_shrink = st.max_conns - target;
+            while to_shrink > 0 {
+                match self.permits.try_acquire() {
+                    Ok(permit) => {
+                        permit.forget();
+                        to_shrink -= 1;
+                    }
+                    Err(_) => break,
+                }
+            }
+            st.shrink_debt += to_shrink;
+            st.max_conns = target;
+        }
+    }
+
     pub(super) fn has_idle_capacity(&self) -> bool {
-        self.permits.available_permits() > 0
+        let debt = self.scale.lock().shrink_debt;
+        self.permits.available_permits() > debt
     }
 
     pub(super) async fn acquire_permit(&self) -> Option<OwnedSemaphorePermit> {
-        self.permits.clone().acquire_owned().await.ok()
+        loop {
+            let permit = self.permits.clone().acquire_owned().await.ok()?;
+            let mut st = self.scale.lock();
+            if st.shrink_debt > 0 {
+                st.shrink_debt -= 1;
+                std::mem::forget(permit);
+                continue;
+            }
+            return Some(permit);
+        }
     }
 
     pub(super) fn pop_idle(&self) -> Option<NntpConnection> {
-        self.idle_conns.lock().pop_front()
+        let cur_gen = self.generation();
+        loop {
+            let conn = self.idle_conns.lock().pop_front()?;
+            if conn.pool_generation() == cur_gen {
+                return Some(conn);
+            }
+            self.record_conn_closed();
+        }
     }
 
     pub(super) fn push_idle(&self, conn: NntpConnection) {
+        if conn.pool_generation() != self.generation() {
+            self.record_conn_closed();
+            return;
+        }
         self.idle_conns.lock().push_back(conn);
     }
 

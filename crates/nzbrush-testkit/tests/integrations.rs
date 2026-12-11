@@ -119,7 +119,7 @@ async fn outbound_socks5_http_connect_tls_and_inbound_reverse_proxy() {
         );
     }
 
-    // 2. SOCKS5 wrong password -> MUST fail and NEVER fall back to direct connection!
+    // 2. SOCKS5 wrong password -> MUST pause for credential recovery and NEVER fall back to direct connection!
     {
         let direct_nntp_st = Arc::new(MockNntpState::default());
         direct_nntp_st.insert_articles(fixture.articles.clone());
@@ -157,10 +157,23 @@ async fn outbound_socks5_http_connect_tls_and_inbound_reverse_proxy() {
             0,
             "MUST NOT bypass failing SOCKS5 proxy with direct connection"
         );
+        assert!(
+            engine.is_global_paused(),
+            "SOCKS5 auth rejection must pause queue for credential recovery"
+        );
+        assert!(engine.get_history_item(&add.nzo_ids[0]).unwrap().is_none());
+        let job = engine.get_job(&add.nzo_ids[0]).unwrap().unwrap();
+        assert_eq!(job.status, nzbrush_core::state::JobStatus::Queued);
+        assert!(job.fail_message.contains("SOCKS5"), "{}", job.fail_message);
+        assert!(!job.fail_message.contains("WRONG"));
+
+        // Updating proxy credentials and resuming completes over the SOCKS5 tunnel.
+        let fixed_socks = format!("socks5://puser:ppass@{}", socks_proxy.addr);
+        engine.update_config(|c| c.proxy.socks5_url = Some(fixed_socks));
+        engine.resume_global().await;
+        engine.run_until_idle().await.unwrap();
         let h = engine.get_history_item(&add.nzo_ids[0]).unwrap().unwrap();
-        assert_eq!(h.status, "Failed");
-        assert!(h.fail_message.contains("SOCKS5"), "{}", h.fail_message);
-        assert!(!h.fail_message.contains("WRONG"));
+        assert_eq!(h.status, "Completed");
         direct_srv.shutdown();
     }
 

@@ -29,6 +29,13 @@ pub fn is_no_proxy(host: &str, no_proxy: &[String]) -> bool {
     false
 }
 
+/// Returns `true` if `proxy_url` begins with an `http://` or `https://` scheme prefix (case-insensitive).
+pub(crate) fn has_http_scheme_prefix(proxy_url: &str) -> bool {
+    let bytes = proxy_url.trim().as_bytes();
+    (bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"http://"))
+        || (bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(b"https://"))
+}
+
 /// Returns `true` if `proxy_url` uses a recognized SOCKS scheme (`socks4`, `socks4a`, `socks5`, `socks5h`).
 pub fn is_socks_proxy_url(proxy_url: &str) -> bool {
     Url::parse(proxy_url.trim())
@@ -39,6 +46,65 @@ pub fn is_socks_proxy_url(proxy_url: &str) -> bool {
             )
         })
         .unwrap_or(false)
+}
+
+fn parse_and_validate_socks5_url(proxy_url: &str) -> NntpResult<Url> {
+    let trimmed = proxy_url.trim();
+    let Some((raw_scheme, after_scheme)) = trimmed.split_once("://") else {
+        return Err(NntpError::Proxy("Invalid SOCKS5 URL: missing scheme".into()));
+    };
+    let scheme_lower = raw_scheme.to_ascii_lowercase();
+    if !matches!(scheme_lower.as_str(), "socks5" | "socks5h") {
+        return Err(NntpError::Proxy(format!(
+            "Unsupported SOCKS proxy scheme '{scheme_lower}' for NNTP"
+        )));
+    }
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return Err(NntpError::Proxy("SOCKS5 URL missing host".into()));
+    }
+    if authority.bytes().filter(|&b| b == b'@').count() > 1 {
+        return Err(NntpError::Proxy(
+            "Invalid SOCKS5 URL: unencoded '@' in credentials".into(),
+        ));
+    }
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority);
+    if host_port.is_empty() || host_port.starts_with(':') {
+        return Err(NntpError::Proxy("SOCKS5 URL missing host".into()));
+    }
+    let after_host = if let Some(rest) = host_port.strip_prefix('[') {
+        let Some((_, after_bracket)) = rest.split_once(']') else {
+            return Err(NntpError::Proxy(
+                "Invalid SOCKS5 URL: malformed IPv6 host".into(),
+            ));
+        };
+        after_bracket
+    } else {
+        host_port.find(':').map(|idx| &host_port[idx..]).unwrap_or("")
+    };
+    if let Some(port_str) = after_host.strip_prefix(':') {
+        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(NntpError::Proxy("Invalid SOCKS5 URL: invalid port".into()));
+        }
+        match port_str.parse::<u16>() {
+            Ok(p) if p > 0 => {}
+            _ => return Err(NntpError::Proxy("Invalid SOCKS5 URL: invalid port".into())),
+        }
+    } else if !after_host.is_empty() {
+        return Err(NntpError::Proxy(
+            "Invalid SOCKS5 URL: malformed host or port".into(),
+        ));
+    }
+
+    let parsed = Url::parse(trimmed)
+        .map_err(|_| NntpError::Proxy("Invalid SOCKS5 URL".into()))?;
+    if parsed.host_str().filter(|h| !h.is_empty()).is_none() {
+        return Err(NntpError::Proxy("SOCKS5 URL missing host".into()));
+    }
+    Ok(parsed)
 }
 
 /// Establish a TCP connection to `target_host:target_port`, routing strictly through
@@ -60,7 +126,7 @@ pub async fn connect_tcp_with_proxy(
     if !bypassed {
         if let Some(ref socks_url) = proxy.socks5_url {
             let trimmed = socks_url.trim();
-            if !trimmed.is_empty() && is_socks_proxy_url(trimmed) {
+            if !trimmed.is_empty() && !has_http_scheme_prefix(trimmed) {
                 return tokio::time::timeout(
                     timeout,
                     connect_via_socks5(trimmed, target_host, target_port),
@@ -153,16 +219,10 @@ async fn connect_via_socks5(
     target_host: &str,
     target_port: u16,
 ) -> NntpResult<TcpStream> {
-    let parsed =
-        Url::parse(proxy_url).map_err(|e| NntpError::Proxy(format!("Invalid SOCKS5 URL: {e}")))?;
-    let scheme = parsed.scheme().to_ascii_lowercase();
-    if !matches!(scheme.as_str(), "socks5" | "socks5h") {
-        return Err(NntpError::Proxy(format!(
-            "Unsupported SOCKS proxy scheme '{scheme}' for NNTP"
-        )));
-    }
+    let parsed = parse_and_validate_socks5_url(proxy_url)?;
     let proxy_host = parsed
         .host_str()
+        .filter(|h| !h.is_empty())
         .ok_or_else(|| NntpError::Proxy("SOCKS5 URL missing host".into()))?;
     let proxy_port = parsed.port().unwrap_or(1080);
 
@@ -224,15 +284,15 @@ async fn connect_via_socks5(
                 .await
                 .map_err(|e| NntpError::ConnectFailed(format!("SOCKS5 auth read failed: {e}")))?;
             if auth_resp[1] != 0x00 {
-                return Err(NntpError::Proxy(format!(
+                return Err(NntpError::AuthFailed(format!(
                     "SOCKS5 authentication rejected (status {})",
                     auth_resp[1]
                 )));
             }
         }
         0xFF => {
-            return Err(NntpError::Proxy(
-                "SOCKS5 proxy rejected all offered authentication methods".into(),
+            return Err(NntpError::AuthFailed(
+                "SOCKS5 proxy authentication required or rejected offered methods".into(),
             ));
         }
         other => {
@@ -376,9 +436,10 @@ async fn connect_via_http_connect(
         .await
         .map_err(|e| NntpError::ConnectFailed(format!("HTTP CONNECT write failed: {e}")))?;
 
-    // Read response headers until `\r\n\r\n`
+    // Read response headers until `\r\n\r\n` or `\n\n` (capped at 16 KiB).
     let mut resp = Vec::with_capacity(512);
     let mut byte = [0u8; 1];
+    let mut saw_eoh = false;
     while resp.len() < 16384 {
         let n = stream
             .read(&mut byte)
@@ -390,9 +451,15 @@ async fn connect_via_http_connect(
             ));
         }
         resp.push(byte[0]);
-        if resp.ends_with(b"\r\n\r\n") {
+        if resp.ends_with(b"\r\n\r\n") || resp.ends_with(b"\n\n") {
+            saw_eoh = true;
             break;
         }
+    }
+    if !saw_eoh {
+        return Err(NntpError::Proxy(
+            "HTTP CONNECT response headers exceeded 16 KiB".into(),
+        ));
     }
 
     let resp_str = String::from_utf8_lossy(&resp);
@@ -516,5 +583,181 @@ mod tests {
         .expect("NNTP must connect directly when only HTTP proxy schemes are configured");
         drop(stream);
         assert!(accept_task.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn malformed_socks5_urls_never_fall_through_to_direct_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_port = listener.local_addr().unwrap().port();
+
+        for bad_url in [
+            "socks5://user:p@ss@127.0.0.1:1080",
+            "socks://user:secret@127.0.0.1:1080",
+            "socks5://:1080",
+            "socks5://",
+            "127.0.0.1:1080",
+            "socks5://127.0.0.1:99999",
+            "socks5://127.0.0.1:0",
+            "socks5://127.0.0.1:",
+        ] {
+            let proxy = ProxyConfig {
+                socks5_url: Some(bad_url.to_string()),
+                ..Default::default()
+            };
+            let err = connect_tcp_with_proxy(
+                "127.0.0.1",
+                target_port,
+                IpVersion::V4Only,
+                &proxy,
+                Duration::from_secs(1),
+            )
+            .await
+            .expect_err(&format!("malformed socks5_url {bad_url:?} must error"));
+            assert!(
+                matches!(&err, NntpError::Proxy(msg) if !msg.contains("secret") && !msg.contains("p@ss")),
+                "expected redacted NntpError::Proxy for {bad_url:?}, got {err:?}"
+            );
+        }
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), listener.accept())
+                .await
+                .is_err(),
+            "target server must never receive a direct leaked connection"
+        );
+    }
+
+    #[tokio::test]
+    async fn socks5_auth_rejection_and_0xff_classify_as_auth_failed() {
+        // 1. Proxy requires auth and rejects offered no-auth method with 0xFF
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy_addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut greet = [0u8; 3];
+                sock.read_exact(&mut greet).await.unwrap();
+                sock.write_all(&[0x05, 0xFF]).await.unwrap();
+            });
+            let cfg = ProxyConfig {
+                socks5_url: Some(format!("socks5://{proxy_addr}")),
+                ..Default::default()
+            };
+            let err = connect_tcp_with_proxy(
+                "news.example.invalid",
+                563,
+                IpVersion::Auto,
+                &cfg,
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(&err, NntpError::AuthFailed(msg) if msg.contains("SOCKS5")),
+                "expected AuthFailed for 0xFF, got {err:?}"
+            );
+            srv.await.unwrap();
+        }
+
+        // 2. Proxy accepts RFC 1929 (0x02) and rejects credentials with status 0x01
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy_addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut greet = [0u8; 4];
+                sock.read_exact(&mut greet).await.unwrap();
+                sock.write_all(&[0x05, 0x02]).await.unwrap();
+                let mut buf = [0u8; 64];
+                let _ = sock.read(&mut buf).await.unwrap();
+                sock.write_all(&[0x01, 0x01]).await.unwrap();
+            });
+            let cfg = ProxyConfig {
+                socks5_url: Some(format!("socks5://alice:wrongpass@{proxy_addr}")),
+                ..Default::default()
+            };
+            let err = connect_tcp_with_proxy(
+                "news.example.invalid",
+                563,
+                IpVersion::Auto,
+                &cfg,
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(&err, NntpError::AuthFailed(msg) if msg.contains("SOCKS5") && !msg.contains("wrongpass")),
+                "expected redacted AuthFailed for bad SOCKS5 password, got {err:?}"
+            );
+            srv.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn http_connect_accepts_lf_headers_and_rejects_16kib_overflow() {
+        // 1. Bare `\n\n` end-of-headers works without consuming tunnel payload
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy_addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req = [0u8; 256];
+                let _ = sock.read(&mut req).await.unwrap();
+                sock.write_all(b"HTTP/1.1 200 Connection Established\nProxy-Agent: mock\n\n200 Ready\r\n")
+                    .await
+                    .unwrap();
+            });
+            let cfg = ProxyConfig {
+                http_proxy: Some(format!("http://{proxy_addr}")),
+                nntp_over_http_connect: true,
+                ..Default::default()
+            };
+            let mut stream = connect_tcp_with_proxy(
+                "news.example.invalid",
+                119,
+                IpVersion::Auto,
+                &cfg,
+                Duration::from_secs(2),
+            )
+            .await
+            .expect("bare LF HTTP CONNECT headers must succeed");
+            let mut banner = [0u8; 11];
+            stream.read_exact(&mut banner).await.unwrap();
+            assert_eq!(&banner, b"200 Ready\r\n");
+            srv.await.unwrap();
+        }
+
+        // 2. >16 KiB headers without terminator fail with NntpError::Proxy
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy_addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req = [0u8; 256];
+                let _ = sock.read(&mut req).await.unwrap();
+                let mut huge = b"HTTP/1.1 200 OK\r\nX-Pad: ".to_vec();
+                huge.resize(17000, b'A');
+                let _ = sock.write_all(&huge).await;
+            });
+            let cfg = ProxyConfig {
+                http_proxy: Some(format!("http://{proxy_addr}")),
+                nntp_over_http_connect: true,
+                ..Default::default()
+            };
+            let err = connect_tcp_with_proxy(
+                "news.example.invalid",
+                119,
+                IpVersion::Auto,
+                &cfg,
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(&err, NntpError::Proxy(msg) if msg.contains("16 KiB")),
+                "expected 16 KiB overflow Proxy error, got {err:?}"
+            );
+            srv.await.unwrap();
+        }
     }
 }

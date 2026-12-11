@@ -21,6 +21,7 @@ struct HealthInner {
     in_limit_backoff: bool,
     limit_pause_rounds: usize,
     limit_wave_id: u64,
+    limit_wave_escalated: bool,
     success_epoch: u64,
     auth_failed: bool,
     auth_backoff_until: Option<Instant>,
@@ -44,6 +45,7 @@ impl HealthInner {
         self.backoff_until = None;
         self.in_limit_backoff = false;
         self.limit_pause_rounds = 0;
+        self.limit_wave_escalated = false;
         self.auth_failed = false;
         self.auth_backoff_until = None;
         self.auth_fail_rounds = 0;
@@ -69,6 +71,7 @@ impl ProviderHealth {
                 in_limit_backoff: false,
                 limit_pause_rounds: 0,
                 limit_wave_id: 0,
+                limit_wave_escalated: false,
                 success_epoch: 0,
                 auth_failed: false,
                 auth_backoff_until: None,
@@ -215,6 +218,7 @@ impl ProviderHealth {
         let mut inner = self.inner.lock();
         inner.backoff_until = None;
         inner.in_limit_backoff = false;
+        inner.limit_wave_escalated = false;
         inner.consecutive_failures = 0;
         if inner.auth_backoff_until.is_some() {
             inner.auth_backoff_until = None;
@@ -226,6 +230,7 @@ impl ProviderHealth {
         let mut inner = self.inner.lock();
         inner.backoff_until = None;
         inner.in_limit_backoff = false;
+        inner.limit_wave_escalated = false;
         inner.consecutive_failures = 0;
     }
 
@@ -237,6 +242,7 @@ impl ProviderHealth {
         let mut inner = self.inner.lock();
         inner.quota_exhausted = false;
         inner.backoff_until = None;
+        inner.limit_wave_escalated = false;
     }
 
     pub(super) fn clear_on_stats_reset(&self) {
@@ -245,7 +251,9 @@ impl ProviderHealth {
         inner.last_error = None;
     }
 
-    pub(super) fn on_connect_success(&self) {
+    /// Reset failure/backoff/auth counters and bump `success_epoch` only once an actual NNTP
+    /// article/stat command response (`222`/`430`/`223`) succeeds on the connection.
+    pub(super) fn on_command_success(&self) {
         let mut inner = self.inner.lock();
         inner.reset_failure_fields();
         inner.last_error = None;
@@ -253,16 +261,11 @@ impl ProviderHealth {
     }
 
     pub(super) fn on_article_success(&self) {
-        let mut inner = self.inner.lock();
-        inner.consecutive_failures = 0;
-        inner.limit_pause_rounds = 0;
-        inner.success_epoch += 1;
+        self.on_command_success();
     }
 
     pub(super) fn on_article_not_found(&self) {
-        let mut inner = self.inner.lock();
-        inner.consecutive_failures = 0;
-        inner.limit_pause_rounds = 0;
+        self.on_command_success();
     }
 
     pub(super) fn on_connection_limit(
@@ -280,20 +283,22 @@ impl ProviderHealth {
                 return until.saturating_duration_since(now);
             }
         }
+        inner.limit_wave_escalated = false;
         inner.consecutive_failures += 1;
         let cooldown = compute_backoff(inner.consecutive_failures);
         inner.backoff_until = Some(now + cooldown);
         cooldown
     }
 
-    pub(super) fn escalate_limit_pause(
-        &self,
+    fn escalate_inner(
+        inner: &mut HealthInner,
+        now: Instant,
         cooldown: Duration,
         base: Duration,
         scope: ProviderWaitScope,
         pause_secs_for_cooldown: impl FnOnce(Duration) -> u64,
     ) -> (u64, bool, u64) {
-        let mut inner = self.inner.lock();
+        inner.limit_wave_escalated = true;
         inner.limit_pause_rounds += 1;
         inner.limit_wave_id += 1;
         let round = inner.limit_pause_rounds;
@@ -316,7 +321,7 @@ impl ProviderHealth {
                 .min(MAX_PROVIDER_LIMIT_PAUSE_SECS)
         };
         let manual = round > MAX_AUTO_RETRY_LIMIT_ROUNDS;
-        let target_until = Instant::now() + Duration::from_secs(secs);
+        let target_until = now + Duration::from_secs(secs);
         inner.in_limit_backoff = true;
         if inner
             .backoff_until
@@ -325,6 +330,56 @@ impl ProviderHealth {
             inner.backoff_until = Some(target_until);
         }
         (secs, manual, wave_id)
+    }
+
+    pub(super) fn escalate_limit_pause(
+        &self,
+        cooldown: Duration,
+        base: Duration,
+        scope: ProviderWaitScope,
+        pause_secs_for_cooldown: impl FnOnce(Duration) -> u64,
+    ) -> (u64, bool, u64) {
+        let mut inner = self.inner.lock();
+        Self::escalate_inner(
+            &mut inner,
+            Instant::now(),
+            cooldown,
+            base,
+            scope,
+            pause_secs_for_cooldown,
+        )
+    }
+
+    /// Escalate the current connection-limit backoff wave at most once per active backoff window
+    /// (used when `FailoverCarryingLimit` articles finish all lower priority tiers with `430`).
+    pub(super) fn escalate_limit_pause_if_new_wave(
+        &self,
+        cooldown: Duration,
+        base: Duration,
+        scope: ProviderWaitScope,
+        pause_secs_for_cooldown: impl FnOnce(Duration) -> u64,
+    ) -> (u64, bool, u64) {
+        let now = Instant::now();
+        let mut inner = self.inner.lock();
+        if inner.limit_wave_escalated {
+            if let Some(until) = inner.backoff_until {
+                if now < until {
+                    let rem = until.saturating_duration_since(now);
+                    let rem_ceil = rem.as_secs() + u64::from(rem.subsec_nanos() > 0);
+                    let secs = rem_ceil.clamp(1, MAX_PROVIDER_LIMIT_PAUSE_SECS);
+                    let manual = inner.limit_pause_rounds > MAX_AUTO_RETRY_LIMIT_ROUNDS;
+                    return (secs, manual, inner.limit_wave_id);
+                }
+            }
+        }
+        Self::escalate_inner(
+            &mut inner,
+            now,
+            cooldown,
+            base,
+            scope,
+            pause_secs_for_cooldown,
+        )
     }
 
     pub(super) fn on_auth_failure(

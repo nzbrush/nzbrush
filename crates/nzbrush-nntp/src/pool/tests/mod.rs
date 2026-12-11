@@ -1,6 +1,7 @@
 mod connection_limits;
 mod dynamic_failover;
 mod dynamic_workers;
+mod retention_and_proxy;
 mod retry_and_pipeline;
 mod static_stream;
 

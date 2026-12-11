@@ -88,7 +88,15 @@ impl NntpError {
                 | Self::Tls(_)
                 | Self::Proxy(_)
                 | Self::ConnectFailed(_)
+                | Self::Protocol(_)
         )
+    }
+
+    /// Returns `true` when this error represents a clean single-line `411` ("no such newsgroup")
+    /// response to `GROUP`, leaving the NNTP command stream synchronized for subsequent
+    /// Message-ID-based `STAT`/`BODY` commands.
+    pub(crate) fn is_no_such_group(&self) -> bool {
+        matches!(self, Self::Protocol(msg) if msg == "411" || msg.starts_with("411 "))
     }
 }
 
@@ -300,17 +308,29 @@ fn has_auth_keyword(lower: &str) -> bool {
 
 impl StatusLine {
     pub fn parse(line: &[u8]) -> NntpResult<Self> {
-        let s = String::from_utf8_lossy(line);
-        let trimmed = s.trim_end_matches(['\r', '\n']);
+        let mut end = line.len();
+        while end > 0 && matches!(line[end - 1], b'\r' | b'\n') {
+            end -= 1;
+        }
+        let trimmed = &line[..end];
         if trimmed.len() < 3 {
             return Err(NntpError::Protocol(format!(
-                "Status line too short: '{trimmed}'"
+                "Status line too short: '{}'",
+                String::from_utf8_lossy(trimmed)
             )));
         }
-        let code = trimmed[..3]
-            .parse::<u16>()
-            .map_err(|_| NntpError::Protocol(format!("Invalid NNTP status code: '{trimmed}'")))?;
-        let message = trimmed[3..].trim().to_string();
+        if !trimmed[..3].iter().all(u8::is_ascii_digit)
+            || (trimmed.len() > 3 && !matches!(trimmed[3], b' ' | b'\t'))
+        {
+            return Err(NntpError::Protocol(format!(
+                "Invalid NNTP status code: '{}'",
+                String::from_utf8_lossy(trimmed)
+            )));
+        }
+        let code = u16::from(trimmed[0] - b'0') * 100
+            + u16::from(trimmed[1] - b'0') * 10
+            + u16::from(trimmed[2] - b'0');
+        let message = String::from_utf8_lossy(&trimmed[3..]).trim().to_string();
         Ok(Self { code, message })
     }
 
@@ -1055,13 +1075,21 @@ mod tests {
         assert!(matches!(auth_502, NntpError::AuthFailed(_)));
         assert!(!auth_502.is_transient_reconnectable());
 
-        // 451 is a non-transient protocol error and does not break the connection
+        // 451 is a non-transient protocol error and breaks the connection so unread wire bytes
+        // can never desynchronize subsequent pipelined or idle-pooled commands.
         let s451 = StatusLine::parse(b"451 Internal server error")
             .unwrap()
             .classify_error();
         assert!(matches!(s451, NntpError::Protocol(_)));
         assert!(!s451.is_transient_reconnectable());
-        assert!(!s451.breaks_connection());
+        assert!(s451.breaks_connection());
+        assert!(!s451.is_no_such_group());
+
+        let s411 = StatusLine::parse(b"411 No such newsgroup")
+            .unwrap()
+            .classify_error();
+        assert!(s411.is_no_such_group());
+        assert!(s411.breaks_connection());
 
         // 481/482 are non-transient auth errors
         let s482 = StatusLine::parse(b"482 Out of sequence")
@@ -1294,5 +1322,39 @@ mod tests {
             assert_eq!(frame2.unwrap().data, payload2);
             assert_eq!(sr.bytes_consumed() as usize, wire.len());
         }
+    }
+
+    #[test]
+    fn test_status_line_parse_non_utf8_and_separator_validation_never_panics() {
+        for bad in [
+            b"".as_slice(),
+            b"\r\n".as_slice(),
+            b"\x80\r\n".as_slice(),
+            b"2\x80\r\n".as_slice(),
+            b"20\xff\r\n".as_slice(),
+            b"2\x80\x80\r\n".as_slice(),
+            b"\xff\xfe\xfd\r\n".as_slice(),
+            b"\x16\x03\x01\x00\r\n".as_slice(),
+            b"200x\r\n".as_slice(),
+            b"200-multiline\r\n".as_slice(),
+            b"20a Ready\r\n".as_slice(),
+        ] {
+            let err = StatusLine::parse(bad).expect_err("malformed or non-UTF8 status must error");
+            assert!(matches!(err, NntpError::Protocol(_)));
+            assert!(err.breaks_connection());
+        }
+
+        let tab_sep = StatusLine::parse(b"200\tPosting allowed\r\n").unwrap();
+        assert_eq!(tab_sep.code, 200);
+        assert_eq!(tab_sep.message, "Posting allowed");
+
+        let bare_code = StatusLine::parse(b"201\r\n").unwrap();
+        assert_eq!(bare_code.code, 201);
+        assert_eq!(bare_code.message, "");
+
+        let non_utf8_msg = StatusLine::parse(b"200 Welcome \xff\xfe server\r\n").unwrap();
+        assert_eq!(non_utf8_msg.code, 200);
+        assert!(non_utf8_msg.message.starts_with("Welcome "));
+        assert!(non_utf8_msg.message.ends_with(" server"));
     }
 }

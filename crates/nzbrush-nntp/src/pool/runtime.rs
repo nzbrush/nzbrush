@@ -107,7 +107,17 @@ impl ProviderRuntime {
     }
 
     pub(super) fn replace_config_and_reset(&self, cfg: ServerConfig) {
+        let new_max = cfg.connections.max(1);
         *self.config.lock() = cfg;
+        self.slots.bump_generation();
+        drop(self.slots.drain_idle());
+        self.slots.set_max_conns(new_max);
+        self.health.reset_all_failures();
+    }
+
+    pub(super) fn on_proxy_config_changed(&self) {
+        self.slots.bump_generation();
+        drop(self.slots.drain_idle());
         self.health.reset_all_failures();
     }
 
@@ -120,6 +130,9 @@ impl ProviderRuntime {
         drop(cfg);
         if enabled {
             self.health.reset_all_failures();
+        } else {
+            self.slots.bump_generation();
+            drop(self.slots.drain_idle());
         }
         true
     }
@@ -257,7 +270,10 @@ impl ProviderRuntime {
 
     pub(super) fn on_connect_success(&self) {
         self.slots.record_conn_opened();
-        self.health.on_connect_success();
+    }
+
+    pub(super) fn on_command_success(&self) {
+        self.health.on_command_success();
     }
 
     pub(super) fn on_article_success(&self, bytes: u64, ts: Timestamp) {
@@ -296,6 +312,17 @@ impl ProviderRuntime {
     ) -> (u64, bool, u64) {
         self.health
             .escalate_limit_pause(cooldown, base, scope, pause_secs_for_cooldown)
+    }
+
+    pub(super) fn escalate_limit_pause_if_new_wave(
+        &self,
+        cooldown: Duration,
+        base: Duration,
+        scope: ProviderWaitScope,
+        pause_secs_for_cooldown: impl FnOnce(Duration) -> u64,
+    ) -> (u64, bool, u64) {
+        self.health
+            .escalate_limit_pause_if_new_wave(cooldown, base, scope, pause_secs_for_cooldown)
     }
 
     pub(super) fn on_auth_failure(
@@ -345,6 +372,10 @@ impl ProviderRuntime {
     }
 
     // ── Connection slots & preemption ──────────────────────────────────────────
+
+    pub(super) fn conn_generation(&self) -> u64 {
+        self.slots.generation()
+    }
 
     pub fn has_idle_capacity(&self) -> bool {
         self.slots.has_idle_capacity()

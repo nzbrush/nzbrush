@@ -1,5 +1,5 @@
 use crate::protocol::{map_io_error, NntpError, NntpResult, NntpStreamReader};
-use crate::proxy::{connect_tcp_with_proxy, is_no_proxy, is_socks_proxy_url};
+use crate::proxy::{connect_tcp_with_proxy, has_http_scheme_prefix, is_no_proxy};
 use nzbrush_core::config::{redact_urls_in_text, ProxyConfig, ServerConfig, TlsVerifyLevel};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -71,6 +71,7 @@ pub struct NntpConnection {
     timeout: Duration,
     current_group: Option<String>,
     server_name: String,
+    pool_generation: u64,
 }
 
 impl NntpConnection {
@@ -183,6 +184,7 @@ impl NntpConnection {
             timeout,
             current_group: None,
             server_name: server.name.clone(),
+            pool_generation: 0,
         };
 
         // Read NNTP greeting (200 or 201)
@@ -243,6 +245,18 @@ impl NntpConnection {
 
     pub fn server_name(&self) -> &str {
         &self.server_name
+    }
+
+    pub fn current_group(&self) -> Option<&str> {
+        self.current_group.as_deref()
+    }
+
+    pub(crate) fn pool_generation(&self) -> u64 {
+        self.pool_generation
+    }
+
+    pub(crate) fn set_pool_generation(&mut self, generation: u64) {
+        self.pool_generation = generation;
     }
 
     async fn authenticate(&mut self, user: &str, pass: &str) -> NntpResult<()> {
@@ -399,10 +413,9 @@ impl NntpConnection {
     /// Returns `(outcome, wire_bytes, healthy)`:
     /// - `222` + complete body => `(Ok(body), wire_bytes, true)`
     /// - `430` => `(Err(NntpError::ArticleNotFound), wire_bytes, true)`
-    /// - Non-fatal protocol error (e.g. `451`) => `(Err(NntpError::Protocol(..)), wire_bytes, true)`
-    /// - Connection-breaking error (`503`, transient `502`, `400`, EOF, timeout, quota/auth)
-    ///   => `(Err(err), wire_bytes, false)` — caller must drop the connection and handle any
-    ///   remaining unconfirmed in-flight pipeline slots.
+    /// - Connection-breaking error (`503`, transient `502`, `400`, protocol error, EOF, timeout,
+    ///   quota/auth) => `(Err(err), wire_bytes, false)` — caller must drop the connection and
+    ///   handle any remaining unconfirmed in-flight pipeline slots.
     pub async fn read_body_response(
         &mut self,
         expected_bytes: usize,
@@ -526,6 +539,7 @@ impl NntpConnection {
             if !slot_healthy {
                 healthy = false;
                 let fill_err = match &res {
+                    Err(NntpError::Protocol(_)) => NntpError::ConnectionClosed,
                     Err(e) => e.clone(),
                     Ok(_) => NntpError::ConnectionClosed,
                 };
@@ -597,7 +611,7 @@ fn proxy_mode_for(target_host: &str, proxy: &ProxyConfig) -> &'static str {
     if !is_no_proxy(target_host, &proxy.no_proxy) {
         if let Some(ref socks_url) = proxy.socks5_url {
             let trimmed = socks_url.trim();
-            if !trimmed.is_empty() && is_socks_proxy_url(trimmed) {
+            if !trimmed.is_empty() && !has_http_scheme_prefix(trimmed) {
                 return "socks5";
             }
         }
