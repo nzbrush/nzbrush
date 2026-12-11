@@ -71,7 +71,10 @@ async fn startup_shutdown_and_queue_done_after_failed_job_notifications() {
 
     let hist = engine.store.get_history_item(nzo_id).unwrap().unwrap();
     assert_eq!(hist.status, "Failed");
-    assert_eq!(hist.fail_message, "Download failed - Not on your server(s)");
+    assert_eq!(
+        hist.fail_message,
+        "Download failed - No enabled/available NNTP servers"
+    );
     assert!(!hist.fail_message.contains("/tmp/"));
     assert!(!hist.fail_message.contains("/private/"));
 

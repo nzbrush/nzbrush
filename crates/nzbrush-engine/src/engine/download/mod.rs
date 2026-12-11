@@ -8,6 +8,7 @@ use super::ingest::sanitize_log_filename;
 use super::*;
 
 pub(super) const INFLIGHT_BYTE_BUDGET: usize = 32 * 1024 * 1024; // 32 MiB minimum / single-inflight byte budget
+const ARTICLES_MISSING: &str = "Download failed - Not on your server(s)";
 const MAX_INFLIGHT_BYTE_BUDGET: usize = 128 * 1024 * 1024; // 128 MiB ceiling
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -187,6 +188,7 @@ struct DownloadTeardownState {
     file_missing_segs: BTreeMap<usize, (String, u64, u64)>,
     file_total_segs: HashMap<usize, (String, u64)>,
     early_outcome: Option<DownloadPhaseOutcome>,
+    transport_failure: Option<String>,
     deferred_job_only_fallback: Option<(String, String, u64)>,
     can_repair: bool,
     can_recover_dedup: bool,

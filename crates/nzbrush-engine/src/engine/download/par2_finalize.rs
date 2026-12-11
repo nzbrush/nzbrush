@@ -518,7 +518,7 @@ impl NzbEngine {
                         still_deferred.extend(drained);
                         *deferred_tentative = still_deferred;
                         return Ok(Some(DownloadPhaseOutcome::Failed(
-                            "Download failed - Not on your server(s)".to_string(),
+                            super::ARTICLES_MISSING.to_string(),
                         )));
                     }
                 }
@@ -968,7 +968,7 @@ impl NzbEngine {
                         Ok(None)
                     } else {
                         Ok(Some(DownloadPhaseOutcome::Failed(
-                            "Download failed - Not on your server(s)".to_string(),
+                            super::ARTICLES_MISSING.to_string(),
                         )))
                     }
                 }

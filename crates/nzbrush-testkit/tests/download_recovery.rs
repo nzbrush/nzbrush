@@ -951,3 +951,36 @@ async fn zip_ingest_salvages_valid_entries_in_either_order() {
             .is_err());
     }
 }
+
+#[tokio::test]
+async fn exhausted_proxy_setup_reports_transport_instead_of_missing_articles() {
+    let dir = tempdir().unwrap();
+    let mut cfg = Config::with_base_dir(dir.path());
+    cfg.proxy.nntp_over_http_connect = true;
+    cfg.proxy.https_proxy = Some("https://127.0.0.1:12345".into());
+    cfg.proxy.no_proxy.clear();
+    cfg.servers.push(make_server_cfg(
+        "local",
+        "127.0.0.1:119".parse().unwrap(),
+        0,
+        1,
+    ));
+    let engine = NzbEngine::new(cfg).unwrap();
+    let fixture = build_three_part_fixture();
+    let add = engine
+        .add_nzb_bytes(
+            "transport.nzb",
+            fixture.nzb_xml.as_bytes(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    engine.run_until_idle().await.unwrap();
+    let job = engine.get_job(&add.nzo_ids[0]).unwrap().unwrap();
+    assert_eq!(job.status, JobStatus::Failed);
+    assert!(
+        job.fail_message.contains("Unsupported proxy scheme"),
+        "{}",
+        job.fail_message
+    );
+}

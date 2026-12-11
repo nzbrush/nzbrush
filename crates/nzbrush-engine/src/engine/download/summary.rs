@@ -39,6 +39,7 @@ impl NzbEngine {
             mut file_missing_segs,
             file_total_segs,
             early_outcome,
+            transport_failure,
             deferred_job_only_fallback,
             can_repair,
             can_recover_dedup,
@@ -95,7 +96,19 @@ impl NzbEngine {
             self.record_provider_warnings_for_job(job, &cooldown_warnings_at_start);
         }
 
-        if let Some(outcome) = early_outcome {
+        // Preserve an exhausted transport error when assembly only knows
+        // that data is missing. Never replace a more specific integrity error.
+        let explain_missing = |mut outcome: DownloadPhaseOutcome| {
+            if let (DownloadPhaseOutcome::Failed(reason), Some(cause)) =
+                (&mut outcome, &transport_failure)
+            {
+                if reason == super::ARTICLES_MISSING {
+                    reason.clone_from(cause);
+                }
+            }
+            outcome
+        };
+        if let Some(outcome) = early_outcome.map(explain_missing) {
             let remaining_segs = segments_total
                 .saturating_sub(segments_ok)
                 .saturating_sub(segments_missing);
@@ -565,7 +578,7 @@ impl NzbEngine {
                         .map(|(_, m, _)| *m)
                         .unwrap_or(0),
                 );
-                if let Some(fail_out) = fin_res {
+                if let Some(fail_out) = fin_res.map(explain_missing) {
                     if let DownloadPhaseOutcome::Failed(ref reason) = fail_out {
                         let du_was_started =
                             direct_unpacker.as_ref().is_some_and(|du| du.is_started());
@@ -762,7 +775,8 @@ impl NzbEngine {
         self.clear_clean_resume_cache_for_job(&job.nzo_id);
 
         if missing_data_segments > 0 && !has_confirmed_recovery {
-            let fail_reason = "Download failed - Not on your server(s)".to_string();
+            let fail_reason =
+                transport_failure.unwrap_or_else(|| super::ARTICLES_MISSING.to_owned());
             let du_was_started = direct_unpacker.as_ref().is_some_and(|du| du.is_started());
             let du_was_aborted = direct_unpacker.as_ref().is_some_and(|du| du.is_aborted());
             let du_abort_reason = direct_unpacker

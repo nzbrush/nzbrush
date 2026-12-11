@@ -142,6 +142,7 @@ impl NzbEngine {
         }
 
         let mut missing_data_segments = 0usize;
+        let mut transport_failure = None;
         let mut total_bytes_tried: u64 = 0;
         let can_repair = job.pp_level.as_i32() >= PostProcessLevel::Repair.as_i32();
         let mut has_confirmed_recovery = can_repair
@@ -716,6 +717,26 @@ impl NzbEngine {
                                     || af.detected_par2_payload
                                     || ignorable_aux_indices.contains(&af.file.file_index))
                                 {
+                                    if transport_failure.is_none()
+                                        && matches!(
+                                            err,
+                                            NntpError::ConnectFailed(_)
+                                                | NntpError::Proxy(_)
+                                                | NntpError::Tls(_)
+                                                | NntpError::Timeout
+                                                | NntpError::ConnectionClosed
+                                                | NntpError::ServiceUnavailable(_)
+                                        )
+                                    {
+                                        transport_failure = Some(match &err {
+                                            NntpError::ConnectFailed(reason)
+                                                if work_res.provider_id.is_empty() =>
+                                            {
+                                                format!("Download failed - {reason}")
+                                            }
+                                            _ => format!("Download failed - {srv_stat_key}: {err}"),
+                                        });
+                                    }
                                     missing_data_segments += 1;
                                     af.counted_missing_data_segs += 1;
                                 }
@@ -1497,6 +1518,7 @@ impl NzbEngine {
                 file_missing_segs,
                 file_total_segs,
                 early_outcome,
+                transport_failure,
                 deferred_job_only_fallback,
                 can_repair,
                 can_recover_dedup,
