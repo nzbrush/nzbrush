@@ -1433,3 +1433,54 @@ async fn stat_auth_lock_on_equal_primary_survives_dynamic_failover() {
     bad_server.abort();
     peer_server.abort();
 }
+
+#[tokio::test]
+async fn body_480_requests_auth_instead_of_failing_the_article() {
+    let mid = "<auth-required@test>";
+    let mut server = MockServerState::new(HashMap::new());
+    Arc::get_mut(&mut server).unwrap().actions.insert(
+        mid.into(),
+        MockAction::StatusAlways {
+            code: 480,
+            msg: "Authentication required".into(),
+        },
+    );
+    let (port, task) = spawn_mock_nntp(server).await;
+    let cfg = make_server_cfg("primary", port, 0, 1, 1);
+    let pool = Arc::new(ProviderPool::new(
+        vec![cfg],
+        ProxyConfig::default(),
+        1,
+        3,
+        0,
+        &[],
+    ));
+    let (tx, rx) = mpsc::channel(1);
+    let (res_tx, mut results) = mpsc::channel(1);
+    tx.send(DynamicWorkItem {
+        item: FetchWorkItem {
+            id: 0,
+            message_id: mid.into(),
+            expected_bytes: 0,
+        },
+        group: None,
+        excluded_servers: vec![],
+    })
+    .await
+    .unwrap();
+    drop(tx);
+    let summary = pool
+        .fetch_stream_dynamic(
+            rx,
+            FetchStreamOptions::default(),
+            res_tx,
+            StreamControl::new(),
+        )
+        .await;
+    let auth = summary.auth_failure.unwrap();
+    assert_eq!(auth.server_name, "primary");
+    assert!(auth.reason.contains("480 Authentication required"));
+    assert_eq!(summary.cancelled_items.len(), 1);
+    assert!(results.recv().await.is_none());
+    task.abort();
+}

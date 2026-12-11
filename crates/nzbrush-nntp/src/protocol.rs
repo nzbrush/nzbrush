@@ -320,7 +320,7 @@ impl StatusLine {
         let lower = self.message.to_ascii_lowercase();
         match self.code {
             430 => NntpError::ArticleNotFound,
-            481 | 482 => {
+            480..=482 => {
                 if has_connection_limit_keyword(&lower) {
                     NntpError::ConnectionLimit(format!("{} {}", self.code, self.message))
                 } else if is_temporary_auth_unavailable(&lower) {
