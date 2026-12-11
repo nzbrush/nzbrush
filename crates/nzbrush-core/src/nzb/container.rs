@@ -121,16 +121,23 @@ pub(super) fn strip_ascii_suffix_ignore_case<'a>(s: &'a str, suffix: &str) -> Op
 }
 
 fn strip_container_suffix(filename: &str, suffixes: &[&str]) -> String {
+    let trimmed = filename.trim();
+    if trimmed.is_empty() {
+        return "archive.nzb".to_string();
+    }
     for suffix in suffixes {
-        if let Some(stripped) = strip_ascii_suffix_ignore_case(filename, suffix) {
-            return if stripped.is_empty() {
+        if let Some(stripped) = strip_ascii_suffix_ignore_case(trimmed, suffix) {
+            return if stripped.trim().is_empty() {
                 "archive.nzb".to_string()
             } else {
                 stripped.to_string()
             };
         }
     }
-    "archive.nzb".to_string()
+    if strip_ascii_suffix_ignore_case(trimmed, ".nzb").is_some() {
+        return filename.to_string();
+    }
+    format!("{filename}.nzb")
 }
 
 fn extract_plain_xml_slice(
@@ -272,13 +279,19 @@ fn extract_7z_container(filename: &str, data: &[u8]) -> Result<Vec<ExtractedNzbE
                 return Ok(true);
             }
             if elower.ends_with(".nzb") {
+                let mut header = [0u8; 4];
+                let length = entry.size().min(4) as usize;
+                reader.read_exact(&mut header[..length])?;
+                if crate::archive::is_appledouble(&ename, &header[..length]) {
+                    return Ok(true);
+                }
                 if entry.size() > remaining_budget as u64 {
                     bound_err = Some(NzbError::Parse(format!(
                         "Decompressed NZB exceeds maximum allowed size ({MAX_NZB_DECOMPRESSED_BYTES} bytes)"
                     )));
                     return Err(sevenz_rust::Error::other("bounded decompression limit"));
                 }
-                match read_bounded_nzb_stream(reader, remaining_budget) {
+                match read_bounded_nzb_stream(header[..length].chain(reader), remaining_budget) {
                     Ok(buf) => {
                         remaining_budget = remaining_budget.saturating_sub(buf.len());
                         let base = ename
@@ -314,25 +327,113 @@ fn extract_7z_container(filename: &str, data: &[u8]) -> Result<Vec<ExtractedNzbE
 }
 
 fn extract_rar_container(filename: &str, data: &[u8]) -> Result<Vec<ExtractedNzbEntry>> {
-    let entries = crate::archive::read_rar_stored_entries(data)?;
-    let mut results = Vec::new();
-    for (ename, ebytes) in entries {
-        let elower = ename.to_ascii_lowercase();
-        if elower.ends_with(".nfo") {
-            continue;
-        }
-        if elower.ends_with(".nzb") {
-            let base = ename
-                .rsplit(['/', '\\'])
-                .next()
-                .unwrap_or(&ename)
-                .to_string();
-            results.push(ExtractedNzbEntry {
-                name: base,
-                bytes: ebytes,
-            });
+    use crate::archive::rar::{
+        decode_rar_file_payload_ex, parse_any_rar_volume, RarArchiveDecoderState, RarDecodeFailure,
+    };
+
+    let info = parse_any_rar_volume(data)?;
+    if info.header_encrypted {
+        return Err(NzbError::Archive(
+            "Encrypted RAR container not supported for NZB auto-import".into(),
+        ));
+    }
+
+    let is_nzb: Vec<bool> = info
+        .chunks
+        .iter()
+        .map(|ch| ch.filename.to_ascii_lowercase().ends_with(".nzb"))
+        .collect();
+    if !is_nzb.iter().any(|&b| b) {
+        return Err(NzbError::Archive(format!(
+            "RAR container '{filename}' contains no .nzb files"
+        )));
+    }
+
+    // Mark only non-`.nzb` entries that belong to the preceding solid stream of a `.nzb` entry.
+    let mut needed_for_solid = vec![false; info.chunks.len()];
+    let mut downstream_needs_dict = false;
+    for i in (0..info.chunks.len()).rev() {
+        if is_nzb[i] {
+            downstream_needs_dict = info.chunks[i].is_solid;
+        } else if downstream_needs_dict {
+            needed_for_solid[i] = true;
+            if !info.chunks[i].is_solid {
+                downstream_needs_dict = false;
+            }
         }
     }
+
+    let mut results = Vec::new();
+    let mut remaining_budget = MAX_NZB_DECOMPRESSED_BYTES;
+    let mut dec_state = RarArchiveDecoderState::new();
+
+    for (idx, ch) in info.chunks.into_iter().enumerate() {
+        if !is_nzb[idx] && !needed_for_solid[idx] {
+            continue;
+        }
+        if ch.unp_unknown || ch.unpacked_size > remaining_budget as u64 {
+            return Err(NzbError::Parse(format!(
+                "Decompressed NZB exceeds maximum allowed size ({MAX_NZB_DECOMPRESSED_BYTES} bytes)"
+            )));
+        }
+        if ch.split_before || ch.split_after {
+            return Err(NzbError::Archive(
+                "Split multi-volume RAR container not supported for single-file NZB import".into(),
+            ));
+        }
+        if ch.encrypted {
+            return Err(NzbError::Archive(
+                "Encrypted RAR container not supported for NZB auto-import".into(),
+            ));
+        }
+        let plain = decode_rar_file_payload_ex(
+            ch.is_rar5,
+            &ch.data,
+            ch.unpacked_size,
+            ch.unp_unknown,
+            ch.file_crc32,
+            ch.has_crc32,
+            ch.method,
+            ch.unp_ver,
+            ch.is_solid,
+            ch.use_large_dc,
+            ch.dict_size,
+            false,
+            ch.rar4_salt,
+            ch.rar5_crypt.as_ref(),
+            None,
+            &mut dec_state,
+        )
+        .map_err(|e| match e {
+            RarDecodeFailure::WrongPassword => NzbError::Archive("Encrypted RAR entry".into()),
+            RarDecodeFailure::Corrupt(m) | RarDecodeFailure::PartialCorrupt(m) => {
+                NzbError::Archive(m)
+            }
+            RarDecodeFailure::Cancelled => NzbError::Cancelled,
+        })?;
+
+        if !is_nzb[idx] {
+            remaining_budget = remaining_budget.saturating_sub(plain.len());
+            continue;
+        }
+        if crate::archive::is_appledouble(&ch.filename, &plain[..plain.len().min(4)]) {
+            remaining_budget = remaining_budget.saturating_sub(plain.len());
+            continue;
+        }
+        let buf = read_bounded_nzb_stream(std::io::Cursor::new(plain), remaining_budget)?;
+        remaining_budget = remaining_budget.saturating_sub(buf.len());
+        let base = ch
+            .filename
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(&ch.filename)
+            .to_string();
+        results.push(ExtractedNzbEntry {
+            name: base,
+            bytes: buf,
+        });
+    }
+
     if results.is_empty() {
         return Err(NzbError::Archive(format!(
             "RAR container '{filename}' contains no .nzb files"

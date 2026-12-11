@@ -303,6 +303,75 @@ fn decode_xml_bytes(raw: &[u8]) -> Result<String> {
         .map_err(|e| NzbError::Parse(format!("Invalid UTF-8 byte sequence in NZB: {e}")))
 }
 
+/// Tolerantly unescape XML and common HTML character entities (`&quot;`, `&apos;`, `&lt;`,
+/// `&gt;`, `&amp;`, `&nbsp;`, `&#...;`, `&#x...;`), leaving any bare or unrecognized `&` intact.
+fn unescape_xml_entities_tolerant(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let Some(rel_amp) = memchr::memchr(b'&', &bytes[i..]) else {
+            out.push_str(&raw[i..]);
+            break;
+        };
+        out.push_str(&raw[i..i + rel_amp]);
+        let amp = i + rel_amp;
+        let rest = &bytes[amp + 1..];
+        let mut semi_rel = None;
+        for (j, &b) in rest.iter().take(16).enumerate() {
+            if b == b';' {
+                if j > 0 {
+                    semi_rel = Some(j);
+                }
+                break;
+            }
+            let valid_tok_char = b.is_ascii_alphanumeric() || (j == 0 && b == b'#');
+            if !valid_tok_char {
+                break;
+            }
+        }
+        if let Some(end) = semi_rel {
+            let entity = &raw[amp + 1..amp + 1 + end];
+            let decoded: Option<char> = if entity.eq_ignore_ascii_case("quot") {
+                Some('"')
+            } else if entity.eq_ignore_ascii_case("apos") {
+                Some('\'')
+            } else if entity.eq_ignore_ascii_case("lt") {
+                Some('<')
+            } else if entity.eq_ignore_ascii_case("gt") {
+                Some('>')
+            } else if entity.eq_ignore_ascii_case("amp") {
+                Some('&')
+            } else if entity.eq_ignore_ascii_case("nbsp") {
+                Some(' ')
+            } else if entity.starts_with("#x") || entity.starts_with("#X") {
+                u32::from_str_radix(&entity[2..], 16)
+                    .ok()
+                    .and_then(char::from_u32)
+            } else if let Some(dec) = entity.strip_prefix('#') {
+                dec.parse::<u32>().ok().and_then(char::from_u32)
+            } else {
+                None
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                i = amp + 1 + end + 1;
+                continue;
+            }
+        }
+        out.push('&');
+        i = amp + 1;
+    }
+    out
+}
+
+fn decode_attr_value_tolerant(attr: &quick_xml::events::attributes::Attribute<'_>) -> String {
+    match attr.unescape_value() {
+        Ok(s) => s.into_owned(),
+        Err(_) => unescape_xml_entities_tolerant(&String::from_utf8_lossy(&attr.value)),
+    }
+}
+
 /// Parse an NZB from raw bytes, supporting strict mode and `allow_incomplete_nzb` tolerant mode.
 pub fn parse_nzb(raw: &[u8], allow_incomplete: bool) -> Result<NzbParseReport> {
     if raw.is_empty() {
@@ -395,7 +464,7 @@ pub fn parse_nzb(raw: &[u8], allow_incomplete: bool) -> Result<NzbParseReport> {
                         let mut meta_type = None;
                         for attr in e.attributes().flatten() {
                             if attr.key.as_ref().eq_ignore_ascii_case(b"type") {
-                                meta_type = attr.unescape_value().ok().map(|v| v.into_owned());
+                                meta_type = Some(decode_attr_value_tolerant(&attr));
                             }
                         }
                         in_meta_type = meta_type;
@@ -414,10 +483,7 @@ pub fn parse_nzb(raw: &[u8], allow_incomplete: bool) -> Result<NzbParseReport> {
                         let mut has_subject = false;
                         for attr in e.attributes().flatten() {
                             let k = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
-                            let v = attr
-                                .unescape_value()
-                                .map(|s| s.into_owned())
-                                .unwrap_or_default();
+                            let v = decode_attr_value_tolerant(&attr);
                             match k.as_str() {
                                 "poster" => poster = v,
                                 "date" => date = v.parse::<i64>().unwrap_or(0),
@@ -461,10 +527,7 @@ pub fn parse_nzb(raw: &[u8], allow_incomplete: bool) -> Result<NzbParseReport> {
                         let mut number_val: Option<u32> = None;
                         for attr in e.attributes().flatten() {
                             let k = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
-                            let v = attr
-                                .unescape_value()
-                                .map(|s| s.into_owned())
-                                .unwrap_or_default();
+                            let v = decode_attr_value_tolerant(&attr);
                             match k.as_str() {
                                 "bytes" => bytes_val = v.parse::<u64>().ok(),
                                 "number" => number_val = v.parse::<u32>().ok(),
@@ -507,10 +570,9 @@ pub fn parse_nzb(raw: &[u8], allow_incomplete: bool) -> Result<NzbParseReport> {
                 }
             }
             Ok(Event::Text(e)) => {
-                let s = e
-                    .unescape()
-                    .map(|v| v.into_owned())
-                    .unwrap_or_else(|_| String::from_utf8_lossy(e.as_ref()).into_owned());
+                let s = e.unescape().map(|v| v.into_owned()).unwrap_or_else(|_| {
+                    unescape_xml_entities_tolerant(&String::from_utf8_lossy(e.as_ref()))
+                });
                 if saw_nzb_close {
                     if !s.trim().is_empty() {
                         trailing_after_close = true;
@@ -737,10 +799,7 @@ pub fn extract_nzb_meta_password(nzb_xml: &str) -> Option<String> {
                 if local.as_ref().eq_ignore_ascii_case(b"meta") {
                     let is_pw = e.attributes().flatten().any(|attr| {
                         attr.key.as_ref().eq_ignore_ascii_case(b"type")
-                            && attr
-                                .unescape_value()
-                                .ok()
-                                .is_some_and(|v| v.eq_ignore_ascii_case("password"))
+                            && decode_attr_value_tolerant(&attr).eq_ignore_ascii_case("password")
                     });
                     in_password_meta = is_pw;
                     text_buf.clear();
@@ -752,10 +811,9 @@ pub fn extract_nzb_meta_password(nzb_xml: &str) -> Option<String> {
                 }
             }
             Ok(Event::Text(e)) if in_password_meta => {
-                let s = e
-                    .unescape()
-                    .map(|v| v.into_owned())
-                    .unwrap_or_else(|_| String::from_utf8_lossy(e.as_ref()).into_owned());
+                let s = e.unescape().map(|v| v.into_owned()).unwrap_or_else(|_| {
+                    unescape_xml_entities_tolerant(&String::from_utf8_lossy(e.as_ref()))
+                });
                 text_buf.push_str(&s);
             }
             Ok(Event::CData(e)) if in_password_meta => {
@@ -786,7 +844,7 @@ pub fn extract_nzb_meta_password(nzb_xml: &str) -> Option<String> {
 /// Extract password from `name{{password}}` syntax.
 pub fn extract_braced_password(name: &str) -> Option<String> {
     static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| Regex::new(r"\{\{([^}]+)\}\}").unwrap());
+    let re = RE.get_or_init(|| Regex::new(r"\{\{((?:[^}]|\}[^}])+\}?|\})\}\}").unwrap());
     re.captures(name)
         .and_then(|c| c.get(1))
         .map(|m| m.as_str().to_string())
@@ -796,7 +854,7 @@ pub fn extract_braced_password(name: &str) -> Option<String> {
 /// Strip `{{password}}` suffix from display job name.
 pub fn strip_braced_password(name: &str) -> String {
     static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| Regex::new(r"\{\{[^}]+\}\}").unwrap());
+    let re = RE.get_or_init(|| Regex::new(r"\{\{(?:(?:[^}]|\}[^}])+\}?|\})\}\}").unwrap());
     re.replace_all(name, "").trim().to_string()
 }
 

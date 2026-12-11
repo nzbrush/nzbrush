@@ -721,7 +721,17 @@ fn test_real_gzip_and_corrupt_gzip_containers() {
         ("release.nzb.gzip", "release.nzb"),
         ("release.NZB.GZIP", "release.NZB"),
         ("测试.gz", "测试"),
-        ("download.bin", "archive.nzb"),
+        ("download.bin", "download.bin.nzb"),
+        (
+            "{{movies}}Release{{Secret}}.nzb",
+            "{{movies}}Release{{Secret}}.nzb",
+        ),
+        (
+            "{{movies}}Release{{Secret}}",
+            "{{movies}}Release{{Secret}}.nzb",
+        ),
+        ("", "archive.nzb"),
+        ("   ", "archive.nzb"),
     ] {
         let entries = extract_nzbs_from_container(filename, &gz_bytes).unwrap();
         assert_eq!(entries.len(), 1, "gzip case {filename}");
@@ -768,4 +778,198 @@ fn zip_nzb_skips_appledouble_without_hiding_real_dot_prefixed_entries() {
     assert_eq!(entries.len(), 2);
     assert_eq!(entries[0].bytes, b"<nzb/>");
     assert_eq!(entries[1].bytes, b"<nzb></nzb>");
+}
+
+#[test]
+fn test_unescaped_ampersand_and_html_entities_in_file_and_meta_attributes() {
+    let xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+  <head>
+    <meta type="title &amp; info">Simon & Garfunkel &nbsp; &amp; Friends</meta>
+    <meta type="password">p}ass&amp;123 & more</meta>
+  </head>
+  <file poster="Bob &amp; Alice &lt;bob&alice@example.com&gt;" date="1700000000" subject="[Simon & Garfunkel] &nbsp; &amp; &unknown; &bar&quot;track&#48;&#x31;.rar&quot; yEnc (1/10)">
+    <groups><group>alt.binaries.music</group></groups>
+    <segments><segment bytes="1024" number="1">m1@test</segment></segments>
+  </file>
+</nzb>"#;
+
+    for allow in [false, true] {
+        let rep = parse_nzb(xml, allow).unwrap();
+        assert_eq!(rep.document.files.len(), 1);
+        let f = &rep.document.files[0];
+        assert_eq!(f.filename, "track01.rar");
+        assert!(f.subject.contains("[Simon & Garfunkel]"));
+        assert!(f.subject.contains("\"track01.rar\""));
+        assert!(f.subject.contains("&unknown;"));
+        assert_eq!(f.poster, "Bob & Alice <bob&alice@example.com>");
+        assert_eq!(
+            rep.document.meta.extra.get("title & info").map(String::as_str),
+            Some("Simon & Garfunkel   & Friends")
+        );
+        assert_eq!(
+            rep.document.meta.password.as_deref(),
+            Some("p}ass&123 & more")
+        );
+    }
+    assert_eq!(
+        extract_nzb_meta_password(std::str::from_utf8(xml).unwrap()).as_deref(),
+        Some("p}ass&123 & more")
+    );
+}
+
+#[test]
+fn test_extract_and_strip_braced_password_with_interior_brace() {
+    assert_eq!(
+        extract_braced_password("Release.Name{{p}ass123}}").as_deref(),
+        Some("p}ass123")
+    );
+    assert_eq!(
+        extract_braced_password("Release.Name{{p}ass123}}.nzb").as_deref(),
+        Some("p}ass123")
+    );
+    assert_eq!(
+        extract_braced_password("Release.Name{{a}b}c}}").as_deref(),
+        Some("a}b}c")
+    );
+    assert_eq!(
+        extract_braced_password("Release.Name{{end}}}").as_deref(),
+        Some("end}")
+    );
+    assert_eq!(
+        extract_braced_password("Release.Name{{}}}").as_deref(),
+        Some("}")
+    );
+    assert_eq!(extract_braced_password("Release.Name{{}}"), None);
+    assert_eq!(extract_braced_password("Release.Name"), None);
+    assert_eq!(
+        strip_braced_password("Release.Name{{p}ass123}}"),
+        "Release.Name"
+    );
+    assert_eq!(
+        strip_braced_password("{{movies}}Release.Name{{p}ass123}}"),
+        "Release.Name"
+    );
+}
+
+#[test]
+fn test_7z_and_rar_containers_skip_appledouble_and_enforce_rar_bounds() {
+    use tempfile::tempdir;
+
+    let valid_nzb = br#"<?xml version="1.0"?><nzb><file poster="p" date="1" subject='"ok.rar" yEnc (1/1)'><groups><group>alt.test</group></groups><segments><segment bytes="100" number="1">m1@test</segment></segments></file></nzb>"#;
+    let appledouble = b"\0\x05\x16\x07\0\x02\0\0macos resource fork";
+
+    // 1. 7z container skips AppleDouble `._*.nzb` while keeping real dot-prefixed `.nzb`.
+    let dir = tempdir().unwrap();
+    let src_7z = dir.path().join("src7z");
+    std::fs::create_dir_all(src_7z.join("__MACOSX")).unwrap();
+    std::fs::write(src_7z.join("__MACOSX/._one.nzb"), appledouble).unwrap();
+    std::fs::write(src_7z.join("one.nzb"), valid_nzb).unwrap();
+    std::fs::write(src_7z.join("._two.nzb"), valid_nzb).unwrap();
+    let sevenz_path = dir.path().join("pack.7z");
+    sevenz_rust::compress_to_path(&src_7z, &sevenz_path).unwrap();
+    let sevenz_bytes = std::fs::read(&sevenz_path).unwrap();
+    let entries_7z = extract_nzbs_from_container("pack.7z", &sevenz_bytes).unwrap();
+    assert_eq!(entries_7z.len(), 2);
+    assert!(entries_7z.iter().any(|e| e.name == "one.nzb"));
+    assert!(entries_7z.iter().any(|e| e.name == "._two.nzb"));
+
+    // 2. RAR5 container skips AppleDouble `._*.nzb` and non-.nzb files.
+    let rar_vols = crate::archive::create_rar5_volumes(
+        &[
+            ("__MACOSX/._one.nzb", appledouble),
+            ("readme.nfo", &[0u8; 1024]),
+            ("one.nzb", valid_nzb),
+            ("._two.nzb", valid_nzb),
+        ],
+        dir.path(),
+        &["pack.rar".to_string()],
+        true,
+        None,
+    )
+    .unwrap();
+    let rar_bytes = std::fs::read(&rar_vols[0]).unwrap();
+    let entries_rar = extract_nzbs_from_container("pack.rar", &rar_bytes).unwrap();
+    assert_eq!(entries_rar.len(), 2);
+    assert_eq!(entries_rar[0].name, "one.nzb");
+    assert_eq!(entries_rar[0].bytes, valid_nzb);
+    assert_eq!(entries_rar[1].name, "._two.nzb");
+
+    // 3. RAR container with NUL binary `.nzb` is rejected by `read_bounded_nzb_stream`.
+    let bad_rar_vols = crate::archive::create_rar5_volumes(
+        &[("bomb.nzb", &[0u8; 4096])],
+        dir.path(),
+        &["nul_bomb.rar".to_string()],
+        true,
+        None,
+    )
+    .unwrap();
+    let bad_rar_bytes = std::fs::read(&bad_rar_vols[0]).unwrap();
+    let err = extract_nzbs_from_container("nul_bomb.rar", &bad_rar_bytes).unwrap_err();
+    assert!(
+        matches!(err, NzbError::Parse(ref m) if m.contains("NUL")),
+        "expected NUL rejection, got {err:?}"
+    );
+
+    // 4. RAR5 container declaring unpacked_size > MAX_NZB_DECOMPRESSED_BYTES on `.nzb` is rejected
+    //    before allocating/decompressing, whereas an oversized or encrypted non-`.nzb` sibling in a
+    //    non-solid RAR container is skipped cleanly!
+    let enc_sibling_vols = crate::archive::create_rar5_volumes(
+        &[("secret.bin", b"encrypted payload")],
+        dir.path(),
+        &["enc_only.rar".to_string()],
+        false,
+        Some("pw123"),
+    )
+    .unwrap();
+    let enc_only_bytes = std::fs::read(&enc_sibling_vols[0]).unwrap();
+    // Combine an encrypted non-.nzb file block from `enc_only_bytes` with a plain `.nzb` block:
+    // verify `extract_rar_container` ignores the encrypted non-.nzb entry!
+    let plain_nzb_vols = crate::archive::create_rar5_volumes(
+        &[("good.nzb", valid_nzb)],
+        dir.path(),
+        &["plain_good.rar".to_string()],
+        false,
+        None,
+    )
+    .unwrap();
+    let plain_good_bytes = std::fs::read(&plain_nzb_vols[0]).unwrap();
+    // Splice RAR5 file block of `good.nzb` right before ENDARC of `enc_only_bytes`.
+    // In RAR5, signature is 8 bytes, main header is next block, then file block, then 8-byte ENDARC.
+    let endarc_len = 8usize;
+    let mut mixed_rar5 = enc_only_bytes[..enc_only_bytes.len() - endarc_len].to_vec();
+    // Find file header offset in `plain_good_bytes` (after 8-byte sig + main header).
+    let main_vint_off = 8 + 4; // crc32 (4B), then head_size vint (1B for small main hdr)
+    let main_hdr_size = plain_good_bytes[main_vint_off] as usize;
+    let file_block_start = main_vint_off + 1 + main_hdr_size;
+    mixed_rar5.extend_from_slice(&plain_good_bytes[file_block_start..]);
+    let mixed_entries = extract_nzbs_from_container("mixed.rar", &mixed_rar5).unwrap();
+    assert_eq!(mixed_entries.len(), 1);
+    assert_eq!(mixed_entries[0].name, "good.nzb");
+    assert_eq!(mixed_entries[0].bytes, valid_nzb);
+
+    // 5. RAR4 oversized `.nzb` header (`LHD_LARGE` with unpacked_size > MAX_NZB_DECOMPRESSED_BYTES)
+    //    is rejected immediately before allocating!
+    let rar4_vols = crate::archive::create_rar4_volumes(
+        &[("huge.nzb", valid_nzb)],
+        dir.path(),
+        &["huge4.rar".to_string()],
+        None,
+    )
+    .unwrap();
+    let mut rar4_bytes = std::fs::read(&rar4_vols[0]).unwrap();
+    // RAR4 signature (7B) + Main header (13B) = offset 20 for File header.
+    // Patch UNP_SIZE (offset 20 + 11..15) to MAX_NZB_DECOMPRESSED_BYTES + 1024 and recompute header CRC16.
+    let fhdr = 20usize;
+    assert_eq!(rar4_bytes[fhdr + 2], 0x74);
+    let fhdr_size = u16::from_le_bytes([rar4_bytes[fhdr + 5], rar4_bytes[fhdr + 6]]) as usize;
+    let fake_unp = (MAX_NZB_DECOMPRESSED_BYTES as u32) + 1024;
+    rar4_bytes[fhdr + 11..fhdr + 15].copy_from_slice(&fake_unp.to_le_bytes());
+    let new_crc = (crc32fast::hash(&rar4_bytes[fhdr + 2..fhdr + fhdr_size]) & 0xFFFF) as u16;
+    rar4_bytes[fhdr..fhdr + 2].copy_from_slice(&new_crc.to_le_bytes());
+    let huge_err = extract_nzbs_from_container("huge4.rar", &rar4_bytes).unwrap_err();
+    assert!(
+        matches!(huge_err, NzbError::Parse(ref m) if m.contains("exceeds maximum allowed size")),
+        "expected size-cap rejection on RAR bomb, got {huge_err:?}"
+    );
 }
