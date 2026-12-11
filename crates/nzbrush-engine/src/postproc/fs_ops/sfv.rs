@@ -146,6 +146,7 @@ pub(in crate::postproc) struct SfvVerifyReport {
 }
 
 struct ParsedSfvEntry {
+    sfv_idx: usize,
     fname: String,
     fname_norm: String,
     expected: u32,
@@ -173,15 +174,18 @@ fn entry_subdir_exists_on_disk(dir: &Path, fname_norm: &str) -> bool {
             .is_some_and(|p| p.is_dir() && !super::paths_refer_to_same_dir(p, dir))
 }
 
+type SfvLeafCrcKey = (String, u32);
+type VerifiedSubpathEntry = (usize, String, PathBuf);
+
 #[derive(Default)]
 struct FlatSubpathSfvIndex {
-    /// Maps `(entry_leaf_lower, expected_crc)` to the verified on-disk path whenever a flat
+    /// Maps `(entry_leaf_lower, expected_crc)` to `(sfv_idx, verified_path)` whenever a flat
     /// SFV entry (`subdir_lower.is_none()`) succeeds.
-    flat_verified_targets: HashMap<(String, u32), PathBuf>,
-    /// Maps `(entry_leaf_lower, expected_crc)` to `(subdir_lower, verified_path)` entries
+    flat_verified_targets: HashMap<SfvLeafCrcKey, (usize, PathBuf)>,
+    /// Maps `(entry_leaf_lower, expected_crc)` to `(sfv_idx, subdir_lower, verified_path)` entries
     /// whenever a flattened subpath SFV entry (`subdir_lower == Some(sub)` and subdir absent
     /// on disk) succeeds.
-    subpath_verified_targets: HashMap<(String, u32), Vec<(String, PathBuf)>>,
+    subpath_verified_targets: HashMap<SfvLeafCrcKey, Vec<VerifiedSubpathEntry>>,
 }
 
 impl FlatSubpathSfvIndex {
@@ -197,56 +201,96 @@ impl FlatSubpathSfvIndex {
             None => {
                 self.flat_verified_targets
                     .entry(key)
-                    .or_insert_with(|| matched_path.to_path_buf());
+                    .or_insert_with(|| (entry.sfv_idx, matched_path.to_path_buf()));
             }
             Some(sub) if !entry_subdir_exists_on_disk(dir, &entry.fname_norm) => {
                 let entries = self.subpath_verified_targets.entry(key).or_default();
-                if !entries.iter().any(|(existing_sub, existing_path)| {
+                if !entries.iter().any(|(_, existing_sub, existing_path)| {
                     existing_sub == &sub
                         && (existing_path == matched_path
                             || super::paths_refer_to_same_file(existing_path, matched_path))
                 }) {
-                    entries.push((sub, matched_path.to_path_buf()));
+                    entries.push((entry.sfv_idx, sub, matched_path.to_path_buf()));
                 }
             }
             Some(_) => {}
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn try_reuse(
         &mut self,
         dir: &Path,
         entry: &ParsedSfvEntry,
         entry_leaf: &str,
         entry_leaf_lower: &str,
+        dir_files: &[(String, PathBuf)],
+        claimed_paths: &HashSet<PathBuf>,
         incomplete_job_paths: &HashSet<PathBuf>,
+        has_non_aux_data_file: bool,
+        quick_check_ext_ignore: &[String],
         verified_sibling_matches: &mut HashMap<String, PathBuf>,
     ) -> bool {
         if entry.fname_norm.is_empty() || entry.fname_norm.ends_with('/') {
             return false;
         }
+        // Never short-circuit when an unclaimed, non-incomplete physical candidate for this leaf
+        // (or its dedup sibling) still sits on disk waiting to be verified.
+        let has_unclaimed_disk_candidate = dir_files.iter().any(|(cand_name, cand_path)| {
+            !super::path_matches_path_set(claimed_paths, cand_path)
+                && !super::path_matches_path_set(incomplete_job_paths, cand_path)
+                && !is_sfv_auxiliary_file(
+                    cand_name,
+                    cand_path,
+                    has_non_aux_data_file,
+                    quick_check_ext_ignore,
+                )
+                && (cand_name.to_lowercase() == entry_leaf_lower
+                    || is_dedup_sibling_name(cand_name, entry_leaf))
+        });
+        if has_unclaimed_disk_candidate {
+            return false;
+        }
+
         let key = (entry_leaf_lower.to_string(), entry.expected);
         match sfv_entry_subdir_lower(&entry.fname_norm) {
             None => {
-                // Case A: flat entry (e.g. `x.bin`, `nr.part2.rar`) reusing a flattened subpath
-                // target verified earlier for the same `(leaf_lower, expected_crc)`.
+                // Case A: flat entry in a separate per-folder SFV (e.g. `cd1.sfv` listing `x.bin`)
+                // reusing a flattened subpath target verified earlier in a parent SFV (`release.sfv`
+                // listing `CD1\x.bin`). Never allow one physical file to satisfy two entries from
+                // the same SFV or two distinct flat entries.
+                let already_has_flat = self.flat_verified_targets.contains_key(&key);
+                if already_has_flat {
+                    return false;
+                }
                 let Some(sub_entries) = self.subpath_verified_targets.get(&key) else {
                     return false;
                 };
-                let Some((_, existing_path)) = sub_entries
+                let is_used_by_any_flat = |cand: &Path| {
+                    self.flat_verified_targets
+                        .values()
+                        .any(|(_, fp)| fp == cand || super::paths_refer_to_same_file(fp, cand))
+                };
+                let eligible: Vec<&PathBuf> = sub_entries
                     .iter()
-                    .find(|(_, p)| {
+                    .filter(|(rec_sfv_idx, _, p)| {
+                        *rec_sfv_idx != entry.sfv_idx && !is_used_by_any_flat(p)
+                    })
+                    .map(|(_, _, p)| p)
+                    .collect();
+                let Some(&existing_path) = eligible
+                    .iter()
+                    .find(|p| {
                         p.file_name()
                             .is_some_and(|n| n.to_string_lossy().to_lowercase() == entry_leaf_lower)
                     })
-                    .or_else(|| sub_entries.first())
+                    .or_else(|| eligible.first())
                 else {
                     return false;
                 };
                 let existing_path = existing_path.clone();
                 self.flat_verified_targets
-                    .entry(key)
-                    .or_insert_with(|| existing_path.clone());
+                    .insert(key, (entry.sfv_idx, existing_path.clone()));
                 let existing_leaf = existing_path
                     .file_name()
                     .map(|s| s.to_string_lossy().into_owned())
@@ -263,30 +307,34 @@ impl FlatSubpathSfvIndex {
                 true
             }
             Some(sub) if !entry_subdir_exists_on_disk(dir, &entry.fname_norm) => {
-                // Case B: flattened subpath entry (e.g. `CD1\x.bin`, `sub\nr.part2.rar`) reusing
-                // a flat target verified earlier for the same `(leaf_lower, expected_crc)`, as
-                // long as that on-disk file is not already attached to a different subdir.
-                let Some(flat_path) = self.flat_verified_targets.get(&key).cloned() else {
+                // Case B: flattened subpath entry in a separate parent SFV (e.g. `CD1\x.bin`)
+                // reusing a flat target verified earlier in a per-folder SFV (`x.bin`), as long as
+                // it came from a different SFV and is not attached to any other subdir.
+                let Some((rec_sfv_idx, flat_path)) = self.flat_verified_targets.get(&key).cloned()
+                else {
                     return false;
                 };
-                let attached_to_other_subdir =
+                if rec_sfv_idx == entry.sfv_idx {
+                    return false;
+                }
+                let attached_to_other_or_same_sfv =
                     self.subpath_verified_targets.get(&key).is_some_and(|list| {
-                        list.iter().any(|(other_sub, other_path)| {
-                            other_sub != &sub
+                        list.iter().any(|(other_sfv_idx, other_sub, other_path)| {
+                            (other_sub != &sub || *other_sfv_idx == entry.sfv_idx)
                                 && (other_path == &flat_path
                                     || super::paths_refer_to_same_file(other_path, &flat_path))
                         })
                     });
-                if attached_to_other_subdir {
+                if attached_to_other_or_same_sfv {
                     return false;
                 }
                 let list = self.subpath_verified_targets.entry(key).or_default();
-                if !list.iter().any(|(other_sub, other_path)| {
+                if !list.iter().any(|(_, other_sub, other_path)| {
                     other_sub == &sub
                         && (other_path == &flat_path
                             || super::paths_refer_to_same_file(other_path, &flat_path))
                 }) {
-                    list.push((sub, flat_path));
+                    list.push((entry.sfv_idx, sub, flat_path));
                 }
                 true
             }
@@ -344,16 +392,16 @@ fn resolve_sfv_entry_by_name(
         )));
     }
 
-    // 1. Exact relative path inside `dir`.
+    // 1. Exact relative path inside `dir` (only if not already claimed).
     let exact = dir.join(&entry.fname_norm);
-    if exact.is_file() {
-        return Ok(Some(exact));
-    }
     if exact.is_dir() {
         return Err(NzbError::Integrity(format!(
             "SFV target missing: {}",
             entry.fname
         )));
+    }
+    if exact.is_file() && !super::path_matches_path_set(claimed_paths, &exact) {
+        return Ok(Some(exact));
     }
 
     let Some(leaf_os) = Path::new(&entry.fname_norm).file_name() else {
@@ -376,6 +424,7 @@ fn resolve_sfv_entry_by_name(
                     let dent = dent?;
                     let p = dent.path();
                     if p.is_file()
+                        && !super::path_matches_path_set(claimed_paths, &p)
                         && dent.file_name().to_string_lossy().to_lowercase() == leaf_lower
                     {
                         sub_matches.push(p);
@@ -455,15 +504,22 @@ fn resolve_sfv_entry_by_name(
         return Ok(None);
     }
 
-    // 3. Case-insensitive lookup in `dir`.
+    // 3. Case-insensitive lookup in `dir` over unclaimed candidates.
     if let Some(matches) = lower_index.get(&leaf_lower) {
-        return select_best_case_insensitive_match(
-            matches,
-            entry.expected,
-            incomplete_job_paths,
-            crc_cache,
-            buf,
-        );
+        let unclaimed: Vec<PathBuf> = matches
+            .iter()
+            .filter(|p| !super::path_matches_path_set(claimed_paths, p))
+            .cloned()
+            .collect();
+        if !unclaimed.is_empty() {
+            return select_best_case_insensitive_match(
+                &unclaimed,
+                entry.expected,
+                incomplete_job_paths,
+                crc_cache,
+                buf,
+            );
+        }
     }
 
     Ok(None)
@@ -511,7 +567,7 @@ pub(in crate::postproc) fn verify_sfv_files(
     // SFV files while deduplicating identical `(normalized_path_lower, expected_crc)` entries.
     let mut entries: Vec<ParsedSfvEntry> = Vec::new();
     let mut seen_entries: HashSet<(String, u32)> = HashSet::new();
-    for sfv in sfv_paths {
+    for (sfv_idx, sfv) in sfv_paths.iter().enumerate() {
         let raw = std::fs::read(sfv)?;
         for raw_line in split_sfv_lines(&raw) {
             if raw_line.contains(&0) {
@@ -534,10 +590,11 @@ pub(in crate::postproc) fn verify_sfv_files(
             let fname_norm = fname.replace('\\', "/");
             if nzbrush_core::rar_recovery::is_rar_rev_file(Path::new(&fname_norm))
                 || (has_non_aux_data_file
-                    && nzbrush_core::par2::is_quick_check_ignored_file(
-                        &fname_norm,
-                        quick_check_ext_ignore,
-                    ))
+                    && (fname_norm.to_ascii_lowercase().ends_with(".par2")
+                        || nzbrush_core::par2::is_quick_check_ignored_file(
+                            &fname_norm,
+                            quick_check_ext_ignore,
+                        )))
             {
                 continue;
             }
@@ -554,6 +611,7 @@ pub(in crate::postproc) fn verify_sfv_files(
             }
             if seen_entries.insert((dedup_name.to_lowercase(), expected)) {
                 entries.push(ParsedSfvEntry {
+                    sfv_idx,
                     fname: fname.to_string(),
                     fname_norm,
                     expected,
@@ -562,6 +620,7 @@ pub(in crate::postproc) fn verify_sfv_files(
         }
     }
 
+    let all_expected_crcs: HashSet<u32> = entries.iter().map(|e| e.expected).collect();
     let mut crc_cache: HashMap<PathBuf, u32> = HashMap::new();
     let mut buf = vec![0u8; 64 * 1024];
     let mut claimed_paths: HashSet<PathBuf> = HashSet::new();
@@ -583,7 +642,11 @@ pub(in crate::postproc) fn verify_sfv_files(
             &entry,
             &entry_leaf,
             &entry_leaf_lower,
+            &dir_files,
+            &claimed_paths,
             incomplete_job_paths,
+            has_non_aux_data_file,
+            quick_check_ext_ignore,
             &mut verified_sibling_matches,
         ) {
             verified += 1;
@@ -611,7 +674,7 @@ pub(in crate::postproc) fn verify_sfv_files(
             let resolved_leaf_lower = resolved_leaf.to_lowercase();
 
             if actual == entry.expected && !resolved_incomplete {
-                // Case 1: Pass 1 flattened match directly resolved an intact dedup sibling
+                // Case 1: Pass 1 match directly resolved an intact target or dedup sibling
                 // (e.g. `sub\nr.part2.rar` matched intact `nr.part2.1.rar`).
                 flat_subpath_index.record(dir, &entry, &entry_leaf_lower, &resolved);
                 if resolved_leaf_lower != entry_leaf_lower
@@ -621,10 +684,10 @@ pub(in crate::postproc) fn verify_sfv_files(
                 }
                 super::insert_normalized_path(&mut claimed_paths, resolved);
                 verified += 1;
-            } else if resolved_incomplete {
-                // Case 2: Incomplete primary on disk (including all-zero files whose sparse hole
-                // happens to produce `actual == entry.expected`) — search for an intact unclaimed
-                // dedup sibling with the exact expected CRC32.
+            } else if resolved_incomplete || all_expected_crcs.contains(&actual) {
+                // Case 2: Incomplete primary on disk OR multi-disc flattened sibling where the
+                // complete primary belongs to another SFV entry (`all_expected_crcs.contains(&actual)`)
+                // while an unclaimed dedup sibling (`track01.1.mp3`) satisfies this entry's CRC32.
                 let mut sibling_found: Option<PathBuf> = None;
                 if resolved
                     .parent()
@@ -641,7 +704,8 @@ pub(in crate::postproc) fn verify_sfv_files(
                                 has_non_aux_data_file,
                                 quick_check_ext_ignore,
                             )
-                            || !is_dedup_sibling_name(cand_name, &resolved_leaf)
+                            || (!is_dedup_sibling_name(cand_name, &resolved_leaf)
+                                && !is_dedup_sibling_name(cand_name, &entry_leaf))
                         {
                             continue;
                         }
@@ -660,7 +724,7 @@ pub(in crate::postproc) fn verify_sfv_files(
                     }
                     super::insert_normalized_path(&mut claimed_paths, sibling);
                     verified += 1;
-                } else if actual == entry.expected {
+                } else if resolved_incomplete && actual == entry.expected {
                     // The on-disk bytes already match the SFV CRC32 (e.g. a RAR5 volume whose
                     // missing/omitted segment landed in an all-zero region so RR saw 0 corruption).
                     // Claim it for SFV and leave incompleteness gating to the Completeness Gate
@@ -698,7 +762,11 @@ pub(in crate::postproc) fn verify_sfv_files(
             &entry,
             &entry_leaf,
             &entry_leaf_lower,
+            &dir_files,
+            &claimed_paths,
             incomplete_job_paths,
+            has_non_aux_data_file,
+            quick_check_ext_ignore,
             &mut verified_sibling_matches,
         ) {
             verified += 1;
@@ -764,6 +832,28 @@ pub(in crate::postproc) fn verify_sfv_files(
             super::insert_normalized_path(&mut claimed_paths, found);
             verified += 1;
         } else {
+            let exact = dir.join(&entry.fname_norm);
+            if exact.is_file() {
+                let actual = crc32_file_cached(&exact, &mut crc_cache, &mut buf)?;
+                if actual != entry.expected {
+                    return Err(NzbError::Integrity(format!(
+                        "SFV CRC mismatch for '{}': expected {:08x}, got {:08x}",
+                        entry.fname, entry.expected, actual
+                    )));
+                }
+            } else if !entry.fname_norm.contains('/') {
+                if let Some(matches) = lower_index.get(&entry_leaf_lower) {
+                    if let Some(first) = matches.first() {
+                        let actual = crc32_file_cached(first, &mut crc_cache, &mut buf)?;
+                        if actual != entry.expected {
+                            return Err(NzbError::Integrity(format!(
+                                "SFV CRC mismatch for '{}': expected {:08x}, got {:08x}",
+                                entry.fname, entry.expected, actual
+                            )));
+                        }
+                    }
+                }
+            }
             return Err(NzbError::Integrity(format!(
                 "SFV target missing: {}",
                 entry.fname

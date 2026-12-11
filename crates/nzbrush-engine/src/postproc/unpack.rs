@@ -1,10 +1,11 @@
 use super::archive_ops::{
-    collect_rar_candidates, find_archive_entrypoints_with_passwords, needs_pre_unpack_rar_recovery,
+    collect_rar_candidates, find_archive_entrypoints_for_job,
+    find_archive_entrypoints_with_passwords, needs_pre_unpack_rar_recovery,
     record_extract_password_meta, run_extract_in_blocking, run_nested_par2_verify_and_repair,
     run_rar_recovery_in_dir, NestedPar2Outcome,
 };
 use super::du_reuse::{
-    apply_nested_par2_mutations, evaluate_direct_unpack_reuse,
+    apply_nested_par2_mutations, evaluate_direct_unpack_reuse_for_job,
     try_prepare_target_fs_unpack_staging, DirectUnpackReuseDecision,
 };
 use super::fs_ops::{
@@ -180,6 +181,7 @@ pub(super) async fn run_unpack_stage(
     cfg: &Config,
     store: &Arc<StateStore>,
     job: &mut JobRecord,
+    verifying_baseline: Option<&JobRecord>,
     primary_group: &str,
     direct_unpack_report: Option<ExtractReport>,
     indexer_header_pw: Option<&str>,
@@ -197,6 +199,8 @@ pub(super) async fn run_unpack_stage(
     rar_repaired_paths: &mut HashSet<PathBuf>,
     script_ctx: &mut PostProcScriptContext,
 ) -> Result<UnpackStageOutcome> {
+    super::sync_live_user_edits_with_baseline(store, job, verifying_baseline);
+
     // Check `only_process_verified` switch
     let skip_unpack = cfg.only_process_verified
         && !verified_ok
@@ -223,7 +227,7 @@ pub(super) async fn run_unpack_stage(
     if !skip_unpack && job.pp_level.as_i32() >= PostProcessLevel::Unpack.as_i32() {
         if job.status != JobStatus::Unpacking {
             job.status = JobStatus::Unpacking;
-            let _ = store.update_job(job);
+            let _ = store.update_job_progress(job);
         }
         let mut unpack_actions = Vec::new();
         let name_pw = extract_braced_password_after_cat_prefix(&job.name).or_else(|| {
@@ -244,7 +248,7 @@ pub(super) async fn run_unpack_stage(
         // Reuse Direct Unpack results when no byte-level repair occurred (including pure zero-copy
         // PAR2 atomic renames where every archive volume is remapped and no new archive appeared).
         if let Some(du_rep) = direct_unpack_report {
-            match evaluate_direct_unpack_reuse(
+            match evaluate_direct_unpack_reuse_for_job(
                 &job.work_dir,
                 &unpack_staging,
                 &du_rep,
@@ -252,6 +256,7 @@ pub(super) async fn run_unpack_stage(
                 had_rar_repair,
                 *partial_broken_pp_status,
                 &passwords,
+                Some(&job.name),
             )? {
                 DirectUnpackReuseDecision::Reuse {
                     remapped_sources,
@@ -361,7 +366,7 @@ pub(super) async fn run_unpack_stage(
             }
             let mut work_files = list_non_meta_files(&job.work_dir)?;
             let mut first_archives =
-                find_archive_entrypoints_with_passwords(&work_files, &passwords);
+                find_archive_entrypoints_for_job(&work_files, &passwords, Some(&job.name));
 
             // Pre-unpack RAR recovery when `.rev` volumes can reconstruct a missing first volume
             // or a `.rar` volume has a corrupted header signature repairable via embedded RR / `.rev`.
@@ -379,7 +384,7 @@ pub(super) async fn run_unpack_stage(
                 );
                 if job.status != JobStatus::Repairing {
                     job.status = JobStatus::Repairing;
-                    let _ = store.update_job(job);
+                    let _ = store.update_job_progress(job);
                 }
                 let rrep = run_rar_recovery_in_dir(&job.work_dir, rar_cands, cancel).await?;
                 if rrep.did_repair() {
@@ -393,11 +398,11 @@ pub(super) async fn run_unpack_stage(
                     append_repair_stage_actions(stages, sanitized);
                     work_files = list_non_meta_files(&job.work_dir)?;
                     first_archives =
-                        find_archive_entrypoints_with_passwords(&work_files, &passwords);
+                        find_archive_entrypoints_for_job(&work_files, &passwords, Some(&job.name));
                 }
                 if job.status != JobStatus::Unpacking {
                     job.status = JobStatus::Unpacking;
-                    let _ = store.update_job(job);
+                    let _ = store.update_job_progress(job);
                 }
             }
 
@@ -498,7 +503,7 @@ pub(super) async fn run_unpack_stage(
                         );
                         if job.status != JobStatus::Repairing {
                             job.status = JobStatus::Repairing;
-                            let _ = store.update_job(job);
+                            let _ = store.update_job_progress(job);
                         }
                         let rrep =
                             match run_rar_recovery_in_dir(&job.work_dir, rar_cands, cancel).await {
@@ -511,7 +516,7 @@ pub(super) async fn run_unpack_stage(
                             };
                         if job.status != JobStatus::Unpacking {
                             job.status = JobStatus::Unpacking;
-                            let _ = store.update_job(job);
+                            let _ = store.update_job_progress(job);
                         }
                         if rrep.did_repair() {
                             record_rar_repaired_paths(&job.work_dir, &rrep, rar_repaired_paths);

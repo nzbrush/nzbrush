@@ -1,8 +1,10 @@
+use super::archive_ops::{has_explicit_archive_or_volume_ext, infer_preserved_package_extension};
 use super::fs_ops::{
     self, append_broken_suffix, collect_intact_prefix_paths, list_non_meta_files,
-    move_dir_contents, paths_overlap, publish_directory, resolve_job_target_dir,
-    sanitize_error_paths_for_config, stage_file_for_publish, stage_file_hardlink_or_copy,
-    unique_dir_path, unique_file_path, PathMatchIndex, StagingDirGuard,
+    move_dir_contents, normalize_lexical_path, paths_overlap, publish_directory,
+    resolve_job_target_dir, sanitize_error_paths_for_config, stage_file_for_publish,
+    stage_file_hardlink_or_copy, unique_dir_path, unique_file_path, PathMatchIndex,
+    StagingDirGuard,
 };
 use super::par2_helpers::format_capped_list;
 use super::PostProcResult;
@@ -41,6 +43,133 @@ fn is_sample_like_path(path: &Path) -> bool {
         || lower.contains("sample.")
         || lower.ends_with("-sample.mkv")
         || lower.ends_with(".sample")
+}
+
+fn is_in_macosx_tree(root: &Path, path: &Path) -> bool {
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    rel.parent().is_some_and(|parent| {
+        parent.components().any(|c| match c {
+            std::path::Component::Normal(s) => s.to_string_lossy().eq_ignore_ascii_case("__macosx"),
+            _ => false,
+        })
+    })
+}
+
+fn is_confirmed_appledouble_file(path: &Path) -> bool {
+    use std::io::Read;
+
+    let is_dot_underscore = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|leaf| leaf.starts_with("._"));
+    if !is_dot_underscore {
+        return false;
+    }
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut hdr = [0u8; 4];
+    f.read_exact(&mut hdr).is_ok() && hdr == [0x00, 0x05, 0x16, 0x07]
+}
+
+fn is_unpack_staging_appledouble_junk(unpack_staging: &Path, path: &Path) -> bool {
+    is_in_macosx_tree(unpack_staging, path) || is_confirmed_appledouble_file(path)
+}
+
+pub(super) fn resolve_safe_publish_staging_dest(
+    publish_staging: &Path,
+    rel_out: &Path,
+) -> Result<PathBuf> {
+    use std::path::Component;
+
+    if rel_out.as_os_str().is_empty() || rel_out.is_absolute() {
+        return Err(NzbError::SecurityBoundary(format!(
+            "Refusing to stage invalid output path: {}",
+            rel_out.display()
+        )));
+    }
+    let mut has_normal = false;
+    for comp in rel_out.components() {
+        match comp {
+            Component::Normal(_) => has_normal = true,
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(NzbError::SecurityBoundary(format!(
+                    "Refusing to stage output path escaping publish staging: {}",
+                    rel_out.display()
+                )));
+            }
+        }
+    }
+    if !has_normal {
+        return Err(NzbError::SecurityBoundary(format!(
+            "Refusing to stage empty output path: {}",
+            rel_out.display()
+        )));
+    }
+
+    let joined = publish_staging.join(rel_out);
+    let dest = unique_file_path(&joined);
+    let norm_root = normalize_lexical_path(publish_staging);
+    let norm_dest = normalize_lexical_path(&dest);
+    let strictly_inside = norm_dest.strip_prefix(&norm_root).ok().is_some_and(|rel| {
+        !rel.as_os_str().is_empty()
+            && !rel.components().any(|c| {
+                matches!(
+                    c,
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                )
+            })
+    });
+    if !strictly_inside {
+        return Err(NzbError::SecurityBoundary(format!(
+            "Refusing to stage output outside publish staging: {}",
+            rel_out.display()
+        )));
+    }
+    Ok(dest)
+}
+
+fn normalize_preserved_package_plan(
+    src: &Path,
+    job_name: &str,
+    plan: &mut nzbrush_core::sorting::SortPlan,
+) {
+    let Some(pkg_ext) = infer_preserved_package_extension(src, Some(job_name)) else {
+        return;
+    };
+    let Some(file_name) = plan
+        .relative_output_path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+    else {
+        return;
+    };
+    let expected_suffix = format!(".{pkg_ext}");
+    let ends_with_pkg_ext = |name: &str| {
+        name.get(name.len().saturating_sub(expected_suffix.len())..)
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(&expected_suffix))
+    };
+    if ends_with_pkg_ext(&file_name) {
+        return;
+    }
+    if src.extension().is_none() {
+        plan.relative_output_path
+            .set_file_name(format!("{file_name}.{pkg_ext}"));
+        plan.recovered_extension = Some(pkg_ext.to_string());
+        return;
+    }
+    if plan.deobfuscated {
+        if let Some((before_last_ext, _)) = file_name.rsplit_once('.') {
+            if ends_with_pkg_ext(before_last_ext) {
+                plan.relative_output_path.set_file_name(before_last_ext);
+            } else {
+                plan.relative_output_path
+                    .set_file_name(format!("{before_last_ext}.{pkg_ext}"));
+            }
+            plan.recovered_extension = Some(pkg_ext.to_string());
+        }
+    }
 }
 
 fn first_non_empty_line_capped(text: &str, max_chars: usize) -> String {
@@ -254,6 +383,7 @@ pub(super) async fn stage_and_publish_output(
     cfg: &Config,
     store: &Arc<StateStore>,
     job: &mut JobRecord,
+    verifying_baseline: Option<&JobRecord>,
     primary_group: &str,
     faults: &FaultInjector,
     cancel: Arc<AtomicBool>,
@@ -274,6 +404,8 @@ pub(super) async fn stage_and_publish_output(
     mut stages: Vec<StageLogEntry>,
     mut script_ctx: PostProcScriptContext,
 ) -> Result<PostProcResult> {
+    super::sync_live_user_edits_with_baseline(store, job, verifying_baseline);
+
     // Step 3: Assemble staging output directory (respecting Level 2 keep archives vs Level 3 delete archives/par2)
     let local_publish_staging = job.work_dir.join(format!("_PUBLISH_{}", job.nzo_id));
     if local_publish_staging.exists() {
@@ -307,6 +439,9 @@ pub(super) async fn stage_and_publish_output(
             if job.pp_level.as_i32() >= PostProcessLevel::Unpack.as_i32() && is_rar_rev_file(ef) {
                 continue;
             }
+            if is_unpack_staging_appledouble_junk(&unpack_staging, ef) {
+                continue;
+            }
             if !ef.is_file() {
                 return Err(NzbError::Storage(format!(
                     "Extracted file disappeared from unpack staging before publish: {}",
@@ -318,6 +453,9 @@ pub(super) async fn stage_and_publish_output(
         }
         for f in collect_files_recursive(&unpack_staging)? {
             if job.pp_level.as_i32() >= PostProcessLevel::Unpack.as_i32() && is_rar_rev_file(&f) {
+                continue;
+            }
+            if is_unpack_staging_appledouble_junk(&unpack_staging, &f) {
                 continue;
             }
             candidate_files.push((unpack_staging.clone(), f));
@@ -380,7 +518,7 @@ pub(super) async fn stage_and_publish_output(
         }
         let fsize = std::fs::metadata(&src).map(|m| m.len()).unwrap_or(0);
         let allow_deobf = deobf_target.as_deref() == Some(src.as_path());
-        let plan = plan_file_sort_in_root(
+        let mut plan = plan_file_sort_in_root(
             &job.name,
             &job.category,
             Some(&root_dir),
@@ -390,6 +528,9 @@ pub(super) async fn stage_and_publish_output(
             Some(allow_deobf),
             cfg,
         );
+        if !extracted_any && !has_explicit_archive_or_volume_ext(&src) {
+            normalize_preserved_package_plan(&src, &job.name, &mut plan);
+        }
         if plan.deobfuscated || plan.recovered_extension.is_some() || plan.matched_rule.is_some() {
             let old_name = src
                 .file_name()
@@ -408,7 +549,7 @@ pub(super) async fn stage_and_publish_output(
         } else {
             plan.relative_output_path
         };
-        let dest = unique_file_path(&publish_staging.join(&rel_out));
+        let dest = resolve_safe_publish_staging_dest(&publish_staging, &rel_out)?;
         if let Some(p) = dest.parent() {
             std::fs::create_dir_all(p)?;
         }
@@ -559,7 +700,7 @@ pub(super) async fn stage_and_publish_output(
     }
     if job.status != JobStatus::Moving {
         job.status = JobStatus::Moving;
-        let _ = store.update_job(job);
+        let _ = store.update_job_progress(job);
     }
     let (target_base, omit_subdir) = resolve_job_target_dir(cfg, &job.category);
     assert_within_allowed_roots(&target_base, &cfg.effective_root_dirs())?;
@@ -703,7 +844,7 @@ pub(super) async fn stage_and_publish_output(
         if has_script {
             job_snap.status = JobStatus::RunningScript;
         }
-        store_pub.update_job(&job_snap)?;
+        store_pub.update_job_progress(&job_snap)?;
 
         // Clean up temporary staging & work directory only AFTER `published = true` is durable.
         let _ = std::fs::remove_dir_all(&unpack_c);

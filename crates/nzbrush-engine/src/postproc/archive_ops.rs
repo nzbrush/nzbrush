@@ -1,5 +1,5 @@
 use super::fs_ops::{
-    collect_damaged_par2_paths, is_par2_file_path, list_non_meta_files,
+    collect_damaged_par2_paths, is_par2_file_path, list_non_meta_files, path_matches_path_set,
     sanitize_error_paths_for_config,
 };
 use super::{
@@ -8,10 +8,10 @@ use super::{
 };
 use crate::scripts::PostProcScriptContext;
 use nzbrush_core::archive::{
-    detect_archive_format, extract_archive_set_with_options, parse_rar_volume_name,
-    select_7z_entrypoints, select_rar_entrypoints_with_passwords, strip_dedup_numeric_suffix,
-    ArchiveFormat, ExtractOptions, ExtractOutcome, ExtractReport, PasswordCandidate,
-    RarVolumeScheme,
+    detect_archive_format, extract_archive_set_with_options, parse_7z_volume_name,
+    parse_rar_volume_name, parse_zip_volume_path, select_rar_entrypoints_with_passwords,
+    strip_dedup_numeric_suffix, ArchiveFormat, ExtractOptions, ExtractOutcome, ExtractReport,
+    PasswordCandidate, RarVolumeScheme,
 };
 use nzbrush_core::config::{Config, PostProcessLevel};
 use nzbrush_core::error::{NzbError, Result};
@@ -497,7 +497,7 @@ pub(super) async fn run_nested_par2_verify_and_repair(
                 if vrep.needs_repair {
                     if job.status != JobStatus::Repairing {
                         job.status = JobStatus::Repairing;
-                        let _ = store.update_job(job);
+                        let _ = store.update_job_progress(job);
                     }
                     let dir_rep = dir.clone();
                     let par2_inplace = cfg.par2_inplace;
@@ -539,7 +539,7 @@ pub(super) async fn run_nested_par2_verify_and_repair(
                     let repair_elapsed_ms = repair_start.elapsed().as_millis() as u64;
                     if job.status != JobStatus::Unpacking {
                         job.status = JobStatus::Unpacking;
-                        let _ = store.update_job(job);
+                        let _ = store.update_job_progress(job);
                     }
                     vrep = repaired_vrep;
                     tracing::info!(
@@ -808,6 +808,14 @@ fn extract_rar_entrypoint_stems(path: &Path) -> Vec<String> {
 }
 
 pub(super) fn needs_pre_unpack_rar_recovery(files: &[PathBuf], entrypoints: &[PathBuf]) -> bool {
+    needs_pre_unpack_rar_recovery_excluding(files, entrypoints, &HashSet::new())
+}
+
+pub(super) fn needs_pre_unpack_rar_recovery_excluding(
+    files: &[PathBuf],
+    entrypoints: &[PathBuf],
+    already_extracted: &HashSet<PathBuf>,
+) -> bool {
     // Pre-index valid-magic RAR files (and their unsuffixed bases when dedup-suffixed) per parent
     // directory so a damaged redundant duplicate (`nr.part2.1.rar` when `nr.part2.rar` is intact)
     // or a damaged primary rescued by an intact duplicate (`nr.part2.rar` when `nr.part2.1.rar`
@@ -815,13 +823,18 @@ pub(super) fn needs_pre_unpack_rar_recovery(files: &[PathBuf], entrypoints: &[Pa
     let mut valid_rar_by_dir_lower: HashSet<(PathBuf, String)> = HashSet::new();
     let mut valid_rar_stripped_bases: HashSet<(PathBuf, String)> = HashSet::new();
     for p in files {
+        let lower = p
+            .file_name()
+            .map(|s| s.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        let is_extracted_rar = !already_extracted.is_empty()
+            && path_matches_path_set(already_extracted, p)
+            && (parse_rar_volume_name(&lower).is_some()
+                || strip_dedup_numeric_suffix(&lower)
+                    .is_some_and(|(b, _)| parse_rar_volume_name(&b).is_some()));
         let fmt = detect_archive_format(p);
-        if matches!(fmt, Some(ArchiveFormat::Rar4 | ArchiveFormat::Rar5)) {
+        if is_extracted_rar || matches!(fmt, Some(ArchiveFormat::Rar4 | ArchiveFormat::Rar5)) {
             let parent = p.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
-            let lower = p
-                .file_name()
-                .map(|s| s.to_string_lossy().to_ascii_lowercase())
-                .unwrap_or_default();
             if let Some((base_lower, _)) = strip_dedup_numeric_suffix(&lower) {
                 valid_rar_stripped_bases.insert((parent.clone(), base_lower));
             }
@@ -836,6 +849,8 @@ pub(super) fn needs_pre_unpack_rar_recovery(files: &[PathBuf], entrypoints: &[Pa
     let mut legacy_rar_stems: HashSet<String> = HashSet::new();
     let mut legacy_corrupt_stems: Vec<String> = Vec::new();
     for p in files {
+        let in_extracted =
+            !already_extracted.is_empty() && path_matches_path_set(already_extracted, p);
         let lower = p
             .file_name()
             .map(|s| s.to_string_lossy().to_ascii_lowercase())
@@ -851,7 +866,8 @@ pub(super) fn needs_pre_unpack_rar_recovery(files: &[PathBuf], entrypoints: &[Pa
         };
 
         let Some(vol) = parse_rar_volume_name(&lower) else {
-            if lower.ends_with(".rar")
+            if !in_extracted
+                && lower.ends_with(".rar")
                 && detect_archive_format(p).is_none()
                 && !has_valid_dedup_counterpart()
             {
@@ -859,6 +875,12 @@ pub(super) fn needs_pre_unpack_rar_recovery(files: &[PathBuf], entrypoints: &[Pa
             }
             continue;
         };
+        if in_extracted {
+            if vol.scheme == RarVolumeScheme::Legacy {
+                legacy_rar_stems.insert(vol.stem.to_string());
+            }
+            continue;
+        }
         let fmt = detect_archive_format(p);
         if lower.ends_with(".rar") && fmt.is_none() {
             if has_valid_dedup_counterpart() {
@@ -887,7 +909,7 @@ pub(super) fn needs_pre_unpack_rar_recovery(files: &[PathBuf], entrypoints: &[Pa
     }
 
     // 2. Any `.rev` volume whose archive set is missing its first `.rar` entrypoint.
-    let ep_stems: HashSet<String> = entrypoints
+    let mut ep_stems: HashSet<String> = entrypoints
         .iter()
         // An orphan continuation selected to report a missing first volume
         // must not block recovery from a sibling .rev set.
@@ -900,64 +922,389 @@ pub(super) fn needs_pre_unpack_rar_recovery(files: &[PathBuf], entrypoints: &[Pa
         })
         .flat_map(|p| extract_rar_entrypoint_stems(p))
         .collect();
+    if !already_extracted.is_empty() {
+        for p in files {
+            if path_matches_path_set(already_extracted, p)
+                && nzbrush_core::archive::is_first_rar_volume(p)
+            {
+                ep_stems.extend(extract_rar_entrypoint_stems(p));
+            }
+        }
+    }
 
     files
         .iter()
+        .filter(|p| already_extracted.is_empty() || !path_matches_path_set(already_extracted, p))
         .filter_map(|p| extract_rev_base_stem(p))
         .any(|stem| !ep_stems.contains(&stem))
+}
+
+const ZIP_PRESERVED_PACKAGE_EXTS: &[&str] = &[
+    "cbz", "epub", "jar", "war", "ear", "apk", "ipa", "aab", "whl", "egg", "xpi", "crx", "vsix",
+    "nupkg", "docx", "docm", "dotx", "xlsx", "xlsm", "xltx", "pptx", "pptm", "potx", "odt", "ods",
+    "odp", "odg", "ott", "ots", "otp",
+];
+
+fn preserved_package_exts_for_format(fmt: ArchiveFormat) -> &'static [&'static str] {
+    match fmt {
+        ArchiveFormat::Rar4 | ArchiveFormat::Rar5 => &["cbr"],
+        ArchiveFormat::SevenZ => &["cb7"],
+        ArchiveFormat::Tar | ArchiveFormat::TarGz | ArchiveFormat::TarBz2 => &["cbt"],
+        ArchiveFormat::Zip => ZIP_PRESERVED_PACKAGE_EXTS,
+    }
+}
+
+pub(super) fn is_preserved_package_extension(ext: &str, fmt: ArchiveFormat) -> bool {
+    preserved_package_exts_for_format(fmt)
+        .iter()
+        .any(|known| ext.eq_ignore_ascii_case(known))
+}
+
+/// Inspect the first local ZIP entry (`PK\x03\x04` at byte 0) for an uncompressed `mimetype`
+/// header identifying an EPUB (`application/epub+zip`) or OpenDocument package
+/// (`application/vnd.oasis.opendocument*`).
+pub(super) fn sniff_zip_mimetype_package_ext(path: &Path) -> Option<&'static str> {
+    use std::io::Read;
+
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut buf = [0u8; 512];
+    let n = f.read(&mut buf).ok()?;
+    if n < 38 || &buf[..4] != b"PK\x03\x04" {
+        return None;
+    }
+    let method = u16::from_le_bytes([buf[8], buf[9]]);
+    if method != 0 {
+        return None;
+    }
+    let comp_size = u32::from_le_bytes([buf[18], buf[19], buf[20], buf[21]]) as usize;
+    let name_len = u16::from_le_bytes([buf[26], buf[27]]) as usize;
+    let extra_len = u16::from_le_bytes([buf[28], buf[29]]) as usize;
+    let name_end = 30usize.checked_add(name_len)?;
+    if name_end > n || &buf[30..name_end] != b"mimetype" {
+        return None;
+    }
+    let data_start = name_end.checked_add(extra_len)?;
+    if data_start >= n {
+        return None;
+    }
+    let data_end = data_start.saturating_add(comp_size).min(n);
+    let mime = std::str::from_utf8(&buf[data_start..data_end]).ok()?.trim();
+    if mime.starts_with("application/epub+zip") {
+        Some("epub")
+    } else if mime.starts_with("application/vnd.oasis.opendocument.text-template") {
+        Some("ott")
+    } else if mime.starts_with("application/vnd.oasis.opendocument.text") {
+        Some("odt")
+    } else if mime.starts_with("application/vnd.oasis.opendocument.spreadsheet-template") {
+        Some("ots")
+    } else if mime.starts_with("application/vnd.oasis.opendocument.spreadsheet") {
+        Some("ods")
+    } else if mime.starts_with("application/vnd.oasis.opendocument.presentation-template") {
+        Some("otp")
+    } else if mime.starts_with("application/vnd.oasis.opendocument.presentation") {
+        Some("odp")
+    } else if mime.starts_with("application/vnd.oasis.opendocument.graphics") {
+        Some("odg")
+    } else if mime.starts_with("application/vnd.oasis.opendocument") {
+        Some("odt")
+    } else {
+        None
+    }
+}
+
+fn parse_positive_dedup_u32(s: &str) -> Option<u32> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || bytes[0] == b'0' || !bytes.iter().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<u32>().ok().filter(|&n| n >= 1)
+}
+
+/// Parse a byte-split ZIP volume path, recognizing both primary `<stem>.zip.<digits>`
+/// (`archive.zip.001` -> `("archive.zip", 1, None)`) and numeric-dedup siblings
+/// `<stem>.zip.<N>.<digits>` / `<stem>.zip.<digits>.<N>`
+/// (`archive.zip.1.001` -> `("archive.zip", 1, Some(1))`).
+pub(super) fn parse_split_zip_volume_with_dedup(path: &Path) -> Option<(String, u32, Option<u32>)> {
+    let leaf = path.file_name()?.to_str()?;
+    let (before_last, last) = leaf.rsplit_once('.')?;
+    // 1. `<stem>.zip.<N>.<digits>`
+    if last.len() >= 2 && last.bytes().all(|b| b.is_ascii_digit()) {
+        if let Some(vol_num) = last.parse::<u32>().ok().filter(|&n| n >= 1) {
+            if let Some((before_dedup, dedup_tok)) = before_last.rsplit_once('.') {
+                if let Some(dedup_num) = parse_positive_dedup_u32(dedup_tok) {
+                    if let Some((stem, ext)) = before_dedup.rsplit_once('.') {
+                        if !stem.is_empty() && ext.eq_ignore_ascii_case("zip") {
+                            return Some((before_dedup.to_string(), vol_num, Some(dedup_num)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 2. `<stem>.zip.<digits>.<N>`
+    if let Some(dedup_num) = parse_positive_dedup_u32(last) {
+        if let Some((before_vol, digits)) = before_last.rsplit_once('.') {
+            if digits.len() >= 2 && digits.bytes().all(|b| b.is_ascii_digit()) {
+                if let Some(vol_num) = digits.parse::<u32>().ok().filter(|&n| n >= 1) {
+                    if let Some((stem, ext)) = before_vol.rsplit_once('.') {
+                        if !stem.is_empty() && ext.eq_ignore_ascii_case("zip") {
+                            return Some((before_vol.to_string(), vol_num, Some(dedup_num)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 3. Non-dedup primary `<stem>.zip.<digits>`
+    let (base, num) = parse_zip_volume_path(path)?;
+    Some((base.to_string(), num, None))
+}
+
+/// Parse a split 7z volume path, recognizing both primary `<stem>.7z.<digits>`
+/// (`archive.7z.001` -> `("archive.7z", 1, None)`) and numeric-dedup siblings
+/// `<stem>.7z.<N>.<digits>` / `<stem>.7z.<digits>.<N>`
+/// (`archive.7z.1.001` -> `("archive.7z", 1, Some(1))`).
+pub(super) fn parse_split_7z_volume_with_dedup(path: &Path) -> Option<(String, u32, Option<u32>)> {
+    let leaf = path.file_name()?.to_str()?;
+    let (before_last, last) = leaf.rsplit_once('.')?;
+    // 1. `<stem>.7z.<N>.<digits>`
+    if !last.is_empty() && last.bytes().all(|b| b.is_ascii_digit()) {
+        if let Some(vol_num) = last.parse::<u32>().ok().filter(|&n| n >= 1) {
+            if let Some((before_dedup, dedup_tok)) = before_last.rsplit_once('.') {
+                if let Some(dedup_num) = parse_positive_dedup_u32(dedup_tok) {
+                    if let Some((stem, ext)) = before_dedup.rsplit_once('.') {
+                        if !stem.is_empty() && ext.eq_ignore_ascii_case("7z") {
+                            return Some((before_dedup.to_string(), vol_num, Some(dedup_num)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 2. `<stem>.7z.<digits>.<N>`
+    if let Some(dedup_num) = parse_positive_dedup_u32(last) {
+        if let Some((before_vol, digits)) = before_last.rsplit_once('.') {
+            if digits.len() >= 2 && digits.bytes().all(|b| b.is_ascii_digit()) {
+                if let Some(vol_num) = digits.parse::<u32>().ok().filter(|&n| n >= 1) {
+                    if let Some((stem, ext)) = before_vol.rsplit_once('.') {
+                        if !stem.is_empty() && ext.eq_ignore_ascii_case("7z") {
+                            return Some((before_vol.to_string(), vol_num, Some(dedup_num)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 3. Non-dedup primary `<stem>.7z.<digits>`
+    let parsed = parse_7z_volume_name(leaf)?;
+    Some((format!("{}.7z", parsed.stem), parsed.volume_number, None))
+}
+
+/// Returns `true` if `path` carries an explicit standard archive or split-volume filename
+/// extension (`.zip`, `.rar`, `.7z`, `.tar`, `.gz`, `.tgz`, `.bz2`, `.tbz2`, `.xz`, `.txz`,
+/// `.r00`..`.z99`, `.001`..`.999`, or split `.zip`/`.7z`/RAR volume patterns).
+pub(super) fn has_explicit_archive_or_volume_ext(path: &Path) -> bool {
+    if parse_split_zip_volume_with_dedup(path).is_some()
+        || parse_split_7z_volume_with_dedup(path).is_some()
+    {
+        return true;
+    }
+    let Some(leaf) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let lower = leaf.to_ascii_lowercase();
+    let check_one = |name: &str| -> bool {
+        if parse_rar_volume_name(name).is_some() || parse_7z_volume_name(name).is_some() {
+            return true;
+        }
+        let Some((_, ext)) = name.rsplit_once('.') else {
+            return false;
+        };
+        if matches!(
+            ext,
+            "rar" | "zip" | "7z" | "tar" | "gz" | "tgz" | "bz2" | "tbz2" | "xz" | "txz"
+        ) {
+            return true;
+        }
+        let b = ext.as_bytes();
+        if b.len() == 3
+            && (b'r'..=b'z').contains(&b[0])
+            && b[1].is_ascii_digit()
+            && b[2].is_ascii_digit()
+        {
+            return true;
+        }
+        b.len() == 3
+            && b.iter().all(|d| d.is_ascii_digit())
+            && ext.parse::<u32>().is_ok_and(|n| n >= 1)
+    };
+    check_one(&lower)
+        || strip_dedup_numeric_suffix(&lower).is_some_and(|(base, _)| check_one(&base))
+}
+
+fn clean_job_title_for_ext_check(job_name: &str) -> &str {
+    let mut s = job_name.trim();
+    if let Some(open) = s.rfind("{{") {
+        if s.ends_with("}}") && open > 0 {
+            s = s[..open].trim();
+        }
+    }
+    s
+}
+
+pub(super) fn job_name_preserved_package_ext(
+    job_name: &str,
+    fmt: ArchiveFormat,
+) -> Option<&'static str> {
+    let cleaned = clean_job_title_for_ext_check(job_name);
+    let ext = Path::new(cleaned).extension()?.to_str()?;
+    preserved_package_exts_for_format(fmt)
+        .iter()
+        .copied()
+        .find(|known| ext.eq_ignore_ascii_case(known))
+}
+
+/// Infer the deliverable package extension (`.epub`, `.cbz`, `.cbr`, `.cb7`, `.cbt`, `.docx`,
+/// `.apk`, `.odt`, ...) for an obfuscated or extensionless package file skipped during unpack.
+pub(super) fn infer_preserved_package_extension(
+    path: &Path,
+    job_name: Option<&str>,
+) -> Option<&'static str> {
+    let fmt = detect_archive_format(path)?;
+    if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
+        if let Some(found) = preserved_package_exts_for_format(fmt)
+            .iter()
+            .copied()
+            .find(|known| ext.eq_ignore_ascii_case(known))
+        {
+            return Some(found);
+        }
+    }
+    if fmt == ArchiveFormat::Zip {
+        if let Some(mime_ext) = sniff_zip_mimetype_package_ext(path) {
+            return Some(mime_ext);
+        }
+    }
+    job_name.and_then(|jn| job_name_preserved_package_ext(jn, fmt))
 }
 
 /// Find archive entrypoints (skipping non-first RAR and split 7z volumes so each
 /// multi-volume set is unpacked once with consistent rules for outer and recursive unpack).
 #[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn find_archive_entrypoints(files: &[PathBuf]) -> Vec<PathBuf> {
-    find_archive_entrypoints_with_passwords(files, &[])
+    find_archive_entrypoints_for_job(files, &[], None)
 }
 
-/// Password-aware archive entrypoint discovery: decrypts `-hp` encrypted headers of obfuscated
-/// RAR4/RAR5 volumes using `passwords` so multi-volume sets yield only their true first volume
-/// (or a single representative entrypoint when locked so unpack reports `WrongPassword`).
 pub(super) fn find_archive_entrypoints_with_passwords(
     files: &[PathBuf],
     passwords: &[PasswordCandidate],
 ) -> Vec<PathBuf> {
+    find_archive_entrypoints_for_job(files, passwords, None)
+}
+
+/// Password- and job-title-aware archive entrypoint discovery:
+/// - Preserves deliverable package formats (`.cbz`, `.epub`, `.jar`, `.apk`, `.docx`, `.odt`,
+///   `.cbr`, `.cb7`, `.cbt`, etc.), extensionless EPUB/ODF ZIPs (`mimetype`), and single
+///   obfuscated/extensionless package payloads whose `job_name` ends with a matching preserved
+///   package extension.
+/// - Decrypts `-hp` encrypted headers of obfuscated RAR4/RAR5 volumes using `passwords`.
+/// - Groups split `.zip.NNN` / `.zip.N.NNN` and split `.7z.NNN` / `.7z.N.NNN` volumes by their
+///   canonical archive base name, preferring the non-dedup primary `.001` when present and never
+///   emitting dedup `.1.001` siblings as standalone broken archive entrypoints.
+pub(super) fn find_archive_entrypoints_for_job(
+    files: &[PathBuf],
+    passwords: &[PasswordCandidate],
+    job_name: Option<&str>,
+) -> Vec<PathBuf> {
     let mut detected: Vec<(&PathBuf, ArchiveFormat)> = Vec::with_capacity(files.len());
-    let mut rar_all = Vec::new();
-    let mut sevenz_all = Vec::new();
     for f in files {
-        let Some(fmt) = detect_archive_format(f) else {
+        let fmt = if parse_split_7z_volume_with_dedup(f).is_some_and(|(_, vol, _)| vol >= 2) {
+            Some(ArchiveFormat::SevenZ)
+        } else if parse_split_zip_volume_with_dedup(f).is_some_and(|(_, vol, _)| vol >= 2) {
+            Some(ArchiveFormat::Zip)
+        } else {
+            detect_archive_format(f)
+        };
+        let Some(fmt) = fmt else {
             continue;
         };
-        match fmt {
-            ArchiveFormat::Rar4 | ArchiveFormat::Rar5 => rar_all.push(f.clone()),
-            // Reader and application packages use ZIP as their container but
-            // must be published intact, including inside an outer archive.
-            ArchiveFormat::Zip
-                if f.extension().and_then(|s| s.to_str()).is_some_and(|ext| {
-                    ["cbz", "epub", "jar"]
-                        .iter()
-                        .any(|known| ext.eq_ignore_ascii_case(known))
-                }) =>
-            {
-                continue
-            }
-            ArchiveFormat::SevenZ => sevenz_all.push(f.clone()),
-            _ => {}
+        if f.extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|ext| is_preserved_package_extension(ext, fmt))
+        {
+            continue;
+        }
+        if fmt == ArchiveFormat::Zip
+            && !has_explicit_archive_or_volume_ext(f)
+            && sniff_zip_mimetype_package_ext(f).is_some()
+        {
+            continue;
         }
         detected.push((f, fmt));
     }
+
+    if detected.len() == 1 {
+        let (f, fmt) = detected[0];
+        if !has_explicit_archive_or_volume_ext(f)
+            && job_name.is_some_and(|jn| job_name_preserved_package_ext(jn, fmt).is_some())
+        {
+            return Vec::new();
+        }
+    }
+
+    type SplitVolumeRankMap = HashMap<(PathBuf, String), ((bool, u32, u32), PathBuf)>;
+
+    let mut rar_all = Vec::new();
+    let mut sevenz_split_best: SplitVolumeRankMap = HashMap::new();
+    let mut zip_split_best: SplitVolumeRankMap = HashMap::new();
+
+    for &(f, fmt) in &detected {
+        match fmt {
+            ArchiveFormat::Rar4 | ArchiveFormat::Rar5 => rar_all.push(f.clone()),
+            ArchiveFormat::SevenZ => {
+                if let Some((base, vol, dedup)) = parse_split_7z_volume_with_dedup(f) {
+                    let parent = f.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
+                    let key = (parent, base.to_ascii_lowercase());
+                    let rank = (dedup.is_some(), vol, dedup.unwrap_or(0));
+                    match sevenz_split_best.get(&key) {
+                        Some((prev_rank, prev_path))
+                            if (*prev_rank, prev_path.as_path()) <= (rank, f.as_path()) => {}
+                        _ => {
+                            sevenz_split_best.insert(key, (rank, f.clone()));
+                        }
+                    }
+                }
+            }
+            ArchiveFormat::Zip => {
+                if let Some((base, vol, dedup)) = parse_split_zip_volume_with_dedup(f) {
+                    let parent = f.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
+                    let key = (parent, base.to_ascii_lowercase());
+                    let rank = (dedup.is_some(), vol, dedup.unwrap_or(0));
+                    match zip_split_best.get(&key) {
+                        Some((prev_rank, prev_path))
+                            if (*prev_rank, prev_path.as_path()) <= (rank, f.as_path()) => {}
+                        _ => {
+                            zip_split_best.insert(key, (rank, f.clone()));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     let rar_selected: HashSet<PathBuf> =
         select_rar_entrypoints_with_passwords(&rar_all, passwords, None)
             .unwrap_or_default()
             .into_iter()
             .collect();
-    let sevenz_selected: HashSet<PathBuf> =
-        select_7z_entrypoints(&sevenz_all).into_iter().collect();
 
     let mut out = Vec::new();
     let mut seen_rar: HashSet<PathBuf> = HashSet::new();
-    let mut seen_sevenz: HashSet<PathBuf> = HashSet::new();
-    let mut seen_zip = HashSet::new();
+    let mut seen_sevenz_singles: HashSet<PathBuf> = HashSet::new();
+    let mut seen_sevenz_groups: HashSet<(PathBuf, String)> = HashSet::new();
+    let mut seen_zip_groups: HashSet<(PathBuf, String)> = HashSet::new();
+
     for (f, fmt) in detected {
         match fmt {
             ArchiveFormat::Rar4 | ArchiveFormat::Rar5 => {
@@ -966,18 +1313,30 @@ pub(super) fn find_archive_entrypoints_with_passwords(
                 }
             }
             ArchiveFormat::SevenZ => {
-                if sevenz_selected.contains(f) && seen_sevenz.insert(f.clone()) {
+                if let Some((base, _, _)) = parse_split_7z_volume_with_dedup(f) {
+                    let parent = f.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
+                    let key = (parent, base.to_ascii_lowercase());
+                    if seen_sevenz_groups.insert(key.clone()) {
+                        if let Some((_, best)) = sevenz_split_best.get(&key) {
+                            out.push(best.clone());
+                        }
+                    }
+                } else if seen_sevenz_singles.insert(f.clone()) {
                     out.push(f.clone());
                 }
             }
             ArchiveFormat::Zip => {
-                if let Some((base, _)) = nzbrush_core::archive::parse_zip_volume_path(f) {
-                    // Extraction sorts numerically, even when the NZB lists a later part first.
-                    if !seen_zip.insert((f.parent(), base.to_ascii_lowercase())) {
-                        continue;
+                if let Some((base, _, _)) = parse_split_zip_volume_with_dedup(f) {
+                    let parent = f.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
+                    let key = (parent, base.to_ascii_lowercase());
+                    if seen_zip_groups.insert(key.clone()) {
+                        if let Some((_, best)) = zip_split_best.get(&key) {
+                            out.push(best.clone());
+                        }
                     }
+                } else {
+                    out.push(f.clone());
                 }
-                out.push(f.clone());
             }
             _ => out.push(f.clone()),
         }

@@ -84,7 +84,13 @@ fn merge_par2_sets(target: &mut HashMap<[u8; 16], Par2Set>, incoming: HashMap<[u
                     existing.files.entry(fid).or_insert(desc);
                 }
                 for (fid, csums) in h_set.checksums {
-                    existing.checksums.entry(fid).or_insert(csums);
+                    match existing.checksums.get_mut(&fid) {
+                        Some(prev) if prev.len() < csums.len() => *prev = csums,
+                        None => {
+                            existing.checksums.insert(fid, csums);
+                        }
+                        Some(_) => {}
+                    }
                 }
                 for (exp, slice_data) in h_set.recovery_slices {
                     existing.recovery_slices.entry(exp).or_insert(slice_data);
@@ -98,14 +104,88 @@ fn merge_par2_sets(target: &mut HashMap<[u8; 16], Par2Set>, incoming: HashMap<[u
 }
 
 /// Returns `true` when `set` contains usable PAR2 index metadata (`Main` packet with non-zero
-/// `slice_size`, at least one recovery file ID, and `FileDesc` packets for all recovery files).
+/// `slice_size`, at least one recovery file ID, `FileDesc` packets for all recovery files, and
+/// complete `IFSC` slice checksums for every non-empty recovery file).
 pub(crate) fn par2_set_has_complete_index(set: &Par2Set) -> bool {
     set.slice_size > 0
         && !set.recovery_file_ids.is_empty()
-        && set
-            .recovery_file_ids
-            .iter()
-            .all(|fid| set.files.contains_key(fid))
+        && set.recovery_file_ids.iter().all(|fid| {
+            let Some(desc) = set.files.get(fid) else {
+                return false;
+            };
+            desc.length == 0
+                || set.checksums.get(fid).is_some_and(|csums| {
+                    csums.len() == desc.length.div_ceil(set.slice_size) as usize
+                })
+        })
+}
+
+pub(super) fn count_par2_ifsc_slices(set: &Par2Set) -> usize {
+    set.recovery_file_ids
+        .iter()
+        .filter_map(|fid| set.checksums.get(fid).map(Vec::len))
+        .sum()
+}
+
+pub(super) fn merge_single_par2_set_update(set: &mut Par2Set, incoming: Par2Set) -> (usize, bool) {
+    let before_rec = set.recovery_slices.len();
+    let before_ifsc = count_par2_ifsc_slices(set);
+    let was_incomplete = !par2_set_has_complete_index(set);
+
+    if set.slice_size == 0 && incoming.slice_size > 0 {
+        set.slice_size = incoming.slice_size;
+    }
+    if set.recovery_file_ids.is_empty() && !incoming.recovery_file_ids.is_empty() {
+        set.recovery_file_ids = incoming.recovery_file_ids;
+    }
+    if set.non_recovery_file_ids.is_empty() && !incoming.non_recovery_file_ids.is_empty() {
+        set.non_recovery_file_ids = incoming.non_recovery_file_ids;
+    }
+    for (fid, desc) in incoming.files {
+        set.files.entry(fid).or_insert(desc);
+    }
+    for (fid, csums) in incoming.checksums {
+        match set.checksums.get_mut(&fid) {
+            Some(prev) if prev.len() < csums.len() => *prev = csums,
+            None => {
+                set.checksums.insert(fid, csums);
+            }
+            Some(_) => {}
+        }
+    }
+    for (exp, slice_data) in incoming.recovery_slices {
+        set.recovery_slices.entry(exp).or_insert(slice_data);
+    }
+    if set.creator.is_none() {
+        set.creator = incoming.creator;
+    }
+
+    let added_rec = set.recovery_slices.len().saturating_sub(before_rec);
+    let after_ifsc = count_par2_ifsc_slices(set);
+    let gained_ifsc = was_incomplete && after_ifsc > before_ifsc;
+    (added_rec, gained_ifsc)
+}
+
+pub(super) fn snapshot_work_dir_file_sizes(work_dir: &Path) -> Vec<(PathBuf, u64)> {
+    let mut out = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(work_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if let Ok(meta) = entry.metadata() {
+                if meta.is_file() {
+                    out.push((p, meta.len()));
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct ObfuscatedPar2SetAllowance {
+    pub(super) max_recovery_vol_bytes: u64,
+    pub(super) source_stems_lower: HashSet<String>,
 }
 
 pub(super) fn record_rar_repaired_paths(
@@ -142,7 +222,8 @@ pub(super) fn append_repair_stage_actions(stages: &mut Vec<StageLogEntry>, actio
 }
 
 /// Record every source and canonical target path verified or repaired by `vrep` / `rrep` so the
-/// pre-publish completeness gate recognizes PAR2-remediated files (both before and after rename).
+/// pre-publish completeness gate recognizes PAR2-remediated files (both before and after rename)
+/// as well as missing obfuscated companions skipped via `quick_check_ext_ignore`.
 pub(super) fn record_par2_covered_paths(
     work_dir: &Path,
     set: &Par2Set,
@@ -150,6 +231,7 @@ pub(super) fn record_par2_covered_paths(
     rrep: Option<&Par2RepairReport>,
     covered: &mut HashSet<PathBuf>,
     reconstructed_from_scratch: &mut Vec<(String, u64)>,
+    ignored_missing_specs: &mut Vec<(String, u64)>,
 ) {
     for f in &vrep.files {
         if let Some(ref src) = f.matched_source_path {
@@ -160,11 +242,7 @@ pub(super) fn record_par2_covered_paths(
             if let Some(ref tp) = target_path {
                 insert_normalized_path(covered, tp.clone());
             }
-            if rrep.is_some_and(|rep| rep.verified_after_repair)
-                && !f.present
-                && f.matched_source_path.is_none()
-                && !f.ignored
-            {
+            if !f.present && f.matched_source_path.is_none() {
                 let expected_len = set
                     .files
                     .values()
@@ -177,7 +255,11 @@ pub(super) fn record_par2_covered_paths(
                             .map(|m| m.len())
                     })
                     .unwrap_or(0);
-                reconstructed_from_scratch.push((f.filename.clone(), expected_len));
+                if f.ignored {
+                    ignored_missing_specs.push((f.filename.clone(), expected_len));
+                } else if rrep.is_some_and(|rep| rep.verified_after_repair) {
+                    reconstructed_from_scratch.push((f.filename.clone(), expected_len));
+                }
             }
         }
     }
@@ -340,15 +422,15 @@ pub(super) fn record_claimed_protected_paths(
     }
 }
 
-/// Return normalized lowercase target filenames declared by two or more distinct PAR2 sets in
-/// `sets`, so per-set disambiguation protects colliding canonical paths on disk.
+/// Return normalized lowercase target filenames declared more than once across or within PAR2
+/// sets in `sets`, so per-set disambiguation protects colliding canonical paths on disk (including
+/// intra-set case-only collisions like `Readme.txt` and `readme.txt` on APFS/NTFS).
 pub(super) fn collect_colliding_par2_targets(
     work_dir: &Path,
     sets: &HashMap<[u8; 16], Par2Set>,
 ) -> HashSet<String> {
     let mut counts: HashMap<String, usize> = HashMap::new();
     for set in sets.values() {
-        let mut seen_in_set: HashSet<String> = HashSet::new();
         for fid in &set.recovery_file_ids {
             if let Some(desc) = set.files.get(fid) {
                 let norm = safe_par2_target_path(work_dir, &desc.filename)
@@ -356,9 +438,7 @@ pub(super) fn collect_colliding_par2_targets(
                     .and_then(|p| path_rel_forward_slash(work_dir, &p))
                     .unwrap_or_else(|| desc.filename.replace('\\', "/"))
                     .to_lowercase();
-                if seen_in_set.insert(norm.clone()) {
-                    *counts.entry(norm).or_insert(0) += 1;
-                }
+                *counts.entry(norm).or_insert(0) += 1;
             }
         }
     }

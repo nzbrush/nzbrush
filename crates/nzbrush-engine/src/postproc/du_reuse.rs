@@ -1,5 +1,5 @@
 use super::archive_ops::{
-    find_archive_entrypoints_with_passwords, needs_pre_unpack_rar_recovery, NestedPar2Mutations,
+    find_archive_entrypoints_for_job, needs_pre_unpack_rar_recovery_excluding, NestedPar2Mutations,
 };
 use super::fs_ops::{
     insert_normalized_path, list_non_meta_files, nearest_existing_ancestor, normalize_lexical_path,
@@ -8,8 +8,8 @@ use super::fs_ops::{
 };
 use crate::fault::FaultInjector;
 use nzbrush_core::archive::{
-    detect_archive_format, parse_7z_volume_path, parse_rar_volume_name, strip_dedup_numeric_suffix,
-    ExtractReport, PasswordCandidate,
+    detect_archive_format, parse_7z_volume_name, parse_7z_volume_path, parse_rar_volume_name,
+    parse_zip_volume_path, strip_dedup_numeric_suffix, ExtractReport, PasswordCandidate,
 };
 use nzbrush_core::config::Config;
 use nzbrush_core::error::Result;
@@ -374,10 +374,13 @@ pub(super) fn logical_path_eq(work_dir: &Path, a: &Path, b: &Path) -> bool {
 }
 
 /// Returns `true` if `path` looks like an archive or split archive volume by magic bytes OR
-/// filename extension (including `.rar`, `.partN.rar`, `.r00`..`.z99`, `.zip`, `.7z`, `.7z.NNN`,
-/// `.tar`, `.gz`, `.tgz`, `.bz2`, `.tbz2`, `.xz`, `.txz`, and `.001`..`.999`).
+/// filename extension (including `.rar`, `.partN.rar`, `.r00`..`.z99`, `.zip`, `.zip.NNN`, `.7z`,
+/// `.7z.NNN`, `.tar`, `.gz`, `.tgz`, `.bz2`, `.tbz2`, `.xz`, `.txz`, and `.001`..`.999`).
 pub(super) fn is_archive_or_volume_path(path: &Path) -> bool {
-    if detect_archive_format(path).is_some() || parse_7z_volume_path(path).is_some() {
+    if detect_archive_format(path).is_some()
+        || parse_7z_volume_path(path).is_some()
+        || parse_zip_volume_path(path).is_some()
+    {
         return true;
     }
     let Some(leaf) = path.file_name().map(|s| s.to_string_lossy()) else {
@@ -385,7 +388,10 @@ pub(super) fn is_archive_or_volume_path(path: &Path) -> bool {
     };
     let lower = leaf.to_ascii_lowercase();
     let check_name = |name: &str| -> bool {
-        if parse_rar_volume_name(name).is_some() {
+        if parse_rar_volume_name(name).is_some()
+            || parse_7z_volume_name(name).is_some()
+            || parse_zip_volume_path(Path::new(name)).is_some()
+        {
             return true;
         }
         let Some((_, ext)) = name.rsplit_once('.') else {
@@ -440,6 +446,7 @@ pub(super) enum DirectUnpackReuseDecision {
 /// Determine whether a completed Direct Unpack report can be safely reused, including after pure
 /// zero-copy PAR2 atomic renames (`repaired_slices == 0`, `all_zero_copy_renames == true`,
 /// `verified_after_repair == true`).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn evaluate_direct_unpack_reuse(
     work_dir: &Path,
     unpack_staging: &Path,
@@ -448,6 +455,29 @@ pub(super) fn evaluate_direct_unpack_reuse(
     had_rar_repair: bool,
     partial_broken_pp_status: i32,
     passwords: &[PasswordCandidate],
+) -> Result<DirectUnpackReuseDecision> {
+    evaluate_direct_unpack_reuse_for_job(
+        work_dir,
+        unpack_staging,
+        du_rep,
+        par2_repair_reports,
+        had_rar_repair,
+        partial_broken_pp_status,
+        passwords,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn evaluate_direct_unpack_reuse_for_job(
+    work_dir: &Path,
+    unpack_staging: &Path,
+    du_rep: &ExtractReport,
+    par2_repair_reports: &[Par2RepairReport],
+    had_rar_repair: bool,
+    partial_broken_pp_status: i32,
+    passwords: &[PasswordCandidate],
+    job_name: Option<&str>,
 ) -> Result<DirectUnpackReuseDecision> {
     if had_rar_repair {
         return Ok(DirectUnpackReuseDecision::Fallback {
@@ -567,43 +597,44 @@ pub(super) fn evaluate_direct_unpack_reuse(
         remapped_sources.push(cur_path);
     }
 
-    if !par2_repair_reports.is_empty() {
-        let post_rename_work_files = list_non_meta_files(work_dir)?;
-        let post_rename_entrypoints =
-            find_archive_entrypoints_with_passwords(&post_rename_work_files, passwords);
-        let mut remapped_set: HashSet<PathBuf> = HashSet::with_capacity(remapped_sources.len() * 2);
-        for src in &remapped_sources {
-            insert_normalized_path(&mut remapped_set, src.clone());
-        }
+    let post_rename_work_files = list_non_meta_files(work_dir)?;
+    let post_rename_entrypoints =
+        find_archive_entrypoints_for_job(&post_rename_work_files, passwords, job_name);
+    let mut remapped_set: HashSet<PathBuf> = HashSet::with_capacity(remapped_sources.len() * 2);
+    for src in &remapped_sources {
+        insert_normalized_path(&mut remapped_set, src.clone());
+    }
 
-        for arch in &post_rename_entrypoints {
-            if !path_matches_path_set(&remapped_set, arch) {
-                return Ok(DirectUnpackReuseDecision::Fallback {
-                    reason: "unextracted_archive_revealed",
-                });
-            }
-        }
-
-        for (idx, ren) in ordered_renames.iter().enumerate() {
-            if ordered_renames[idx + 1..]
-                .iter()
-                .any(|later| later.src_key == ren.dst_key)
-            {
-                continue;
-            }
-            if !path_matches_path_set(&remapped_set, ren.dst) && is_archive_or_volume_path(ren.dst)
-            {
-                return Ok(DirectUnpackReuseDecision::Fallback {
-                    reason: "renamed_archive_not_in_direct_unpack",
-                });
-            }
-        }
-
-        if needs_pre_unpack_rar_recovery(&post_rename_work_files, &post_rename_entrypoints) {
+    for arch in &post_rename_entrypoints {
+        if !path_matches_path_set(&remapped_set, arch) {
             return Ok(DirectUnpackReuseDecision::Fallback {
-                reason: "pre_unpack_rar_recovery_needed",
+                reason: "unextracted_archive_revealed",
             });
         }
+    }
+
+    for (idx, ren) in ordered_renames.iter().enumerate() {
+        if ordered_renames[idx + 1..]
+            .iter()
+            .any(|later| later.src_key == ren.dst_key)
+        {
+            continue;
+        }
+        if !path_matches_path_set(&remapped_set, ren.dst) && is_archive_or_volume_path(ren.dst) {
+            return Ok(DirectUnpackReuseDecision::Fallback {
+                reason: "renamed_archive_not_in_direct_unpack",
+            });
+        }
+    }
+
+    if needs_pre_unpack_rar_recovery_excluding(
+        &post_rename_work_files,
+        &post_rename_entrypoints,
+        &remapped_set,
+    ) {
+        return Ok(DirectUnpackReuseDecision::Fallback {
+            reason: "pre_unpack_rar_recovery_needed",
+        });
     }
 
     Ok(DirectUnpackReuseDecision::Reuse {
