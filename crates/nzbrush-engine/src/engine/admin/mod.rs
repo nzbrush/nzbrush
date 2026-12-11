@@ -228,23 +228,19 @@ impl NzbEngine {
         script: Option<String>,
         password: Option<String>,
     ) -> Result<bool> {
-        let Some(mut job) = self.store.get_job(nzo_id)? else {
+        if !self.store.edit_job_options(
+            nzo_id,
+            name.as_deref(),
+            pp,
+            script.as_deref(),
+            password.as_deref(),
+        )? {
+            return Ok(false);
+        }
+        let Some(job) = self.store.get_job(nzo_id)? else {
             return Ok(false);
         };
         let password_updated = password.is_some();
-        if let Some(n) = name {
-            job.name = n;
-        }
-        if let Some(p) = pp {
-            job.pp_level = p;
-        }
-        if let Some(s) = script {
-            job.script = s;
-        }
-        if let Some(pw) = password {
-            job.password = Some(pw);
-        }
-        self.store.update_job(&job)?;
         tracing::info!(
             component = "admin",
             nzo_id = %nzo_id,

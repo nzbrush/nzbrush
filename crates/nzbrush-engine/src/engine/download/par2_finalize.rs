@@ -313,7 +313,7 @@ impl NzbEngine {
                 af.file.filename, spec.length
             ));
             }
-            store.update_job(job)?;
+            store.update_job_progress(job)?;
             streaming_par2.clear_file_state(&af.file.filename);
         }
 
@@ -439,7 +439,7 @@ impl NzbEngine {
                     df.file.filename, spec.length
                 ));
                 }
-                store.update_job(job)?;
+                store.update_job_progress(job)?;
                 streaming_par2.clear_file_state(&df.file.filename);
             }
             if cfg.par2_streaming_verify {

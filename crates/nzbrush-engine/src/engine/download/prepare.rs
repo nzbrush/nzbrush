@@ -650,7 +650,7 @@ impl NzbEngine {
                 true,
                 &telemetry,
             );
-            self.store.update_job(job)?;
+            self.store.update_job_progress(job)?;
             return Ok(DownloadPrepOutcome::Early(
                 DownloadPhaseOutcome::ReadyForPostProc {
                     streaming_par2: Box::new(streaming_par2),
@@ -761,7 +761,7 @@ impl NzbEngine {
             )?;
             if untracked_bytes > 0 {
                 job.bytes_downloaded = job.bytes_downloaded.saturating_sub(untracked_bytes);
-                self.store.update_job(job)?;
+                self.store.update_job_progress(job)?;
             }
         }
 
@@ -977,7 +977,7 @@ impl NzbEngine {
             }
             if invalidated_bytes > 0 {
                 job.bytes_downloaded = job.bytes_downloaded.saturating_sub(invalidated_bytes);
-                self.store.update_job(job)?;
+                self.store.update_job_progress(job)?;
             }
             tracing::debug!(
                 component = "download",

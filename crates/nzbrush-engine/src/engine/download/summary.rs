@@ -250,7 +250,7 @@ impl NzbEngine {
                     self.clear_clean_resume_cache_for_job(&job.nzo_id);
                 }
             }
-            self.store.update_job(job)?;
+            self.store.update_job_progress(job)?;
             return Ok(outcome);
         }
 
@@ -284,7 +284,7 @@ impl NzbEngine {
                 completed_for_du,
                 cfg.flat_unpack,
             );
-            self.store.update_job(job)?;
+            self.store.update_job_progress(job)?;
             return Ok(DownloadPhaseOutcome::PausedByRequiredServer(req_fail));
         }
 
@@ -335,7 +335,7 @@ impl NzbEngine {
                 completed_for_du,
                 cfg.flat_unpack,
             );
-            self.store.update_job(job)?;
+            self.store.update_job_progress(job)?;
             return Ok(DownloadPhaseOutcome::PausedByTemporaryProviderLimit(
                 temp_unavail,
             ));
@@ -367,7 +367,7 @@ impl NzbEngine {
                 completed_for_du,
                 cfg.flat_unpack,
             );
-            self.store.update_job(job)?;
+            self.store.update_job_progress(job)?;
             return Ok(DownloadPhaseOutcome::PausedByProviderAuth(auth_fail));
         }
 
@@ -412,7 +412,7 @@ impl NzbEngine {
                 persisted_clean_crc_flags,
                 &mut streaming_par2,
             );
-            self.store.update_job(job)?;
+            self.store.update_job_progress(job)?;
             return Ok(DownloadPhaseOutcome::PausedByShutdown);
         }
 
@@ -446,7 +446,7 @@ impl NzbEngine {
                 completed_for_du,
                 cfg.flat_unpack,
             );
-            self.store.update_job(job)?;
+            self.store.update_job_progress(job)?;
             return Ok(DownloadPhaseOutcome::PausedByUser);
         }
 
@@ -486,7 +486,7 @@ impl NzbEngine {
                 completed_for_du,
                 cfg.flat_unpack,
             );
-            self.store.update_job(job)?;
+            self.store.update_job_progress(job)?;
             return Ok(DownloadPhaseOutcome::PausedByTemporaryProviderLimit(
                 TemporaryProviderUnavailable {
                     server_name: "NNTP pool".to_string(),
@@ -597,7 +597,7 @@ impl NzbEngine {
                         );
                     }
                     self.clear_clean_resume_cache_for_job(&job.nzo_id);
-                    self.store.update_job(job)?;
+                    self.store.update_job_progress(job)?;
                     return Ok(fail_out);
                 }
             }
@@ -749,7 +749,7 @@ impl NzbEngine {
                 );
             }
             self.clear_clean_resume_cache_for_job(&job.nzo_id);
-            self.store.update_job(job)?;
+            self.store.update_job_progress(job)?;
             return Ok(fail_out);
         }
         let missing_delta_deferred =
@@ -789,7 +789,7 @@ impl NzbEngine {
                 false,
                 &telemetry,
             );
-            self.store.update_job(job)?;
+            self.store.update_job_progress(job)?;
             return Ok(DownloadPhaseOutcome::Failed(fail_reason));
         }
 
@@ -820,7 +820,7 @@ impl NzbEngine {
             false,
             &telemetry,
         );
-        self.store.update_job(job)?;
+        self.store.update_job_progress(job)?;
 
         Ok(DownloadPhaseOutcome::ReadyForPostProc {
             streaming_par2: Box::new(streaming_par2),

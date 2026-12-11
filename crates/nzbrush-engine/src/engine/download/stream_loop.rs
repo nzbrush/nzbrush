@@ -112,7 +112,7 @@ impl NzbEngine {
                 persisted_clean_crc_flags,
                 &mut streaming_par2,
             );
-            self.store.update_job(job)?;
+            self.store.update_job_progress(job)?;
             return Ok(DownloadPhaseOutcome::PausedByShutdown);
         }
         if self.should_pause_download(job) {
@@ -137,7 +137,7 @@ impl NzbEngine {
                 completed_for_du,
                 cfg.flat_unpack,
             );
-            self.store.update_job(job)?;
+            self.store.update_job_progress(job)?;
             return Ok(DownloadPhaseOutcome::PausedByUser);
         }
 

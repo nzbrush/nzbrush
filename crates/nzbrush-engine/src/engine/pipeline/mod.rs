@@ -178,7 +178,7 @@ impl NzbEngine {
             }
         }
         job.pre_check_done = true;
-        self.store.update_job(job)?;
+        self.store.update_job_progress(job)?;
         let has_par2 = files.iter().any(|f| f.is_par2);
         let missing_pct = if checked == 0 {
             0.0
@@ -284,7 +284,7 @@ impl NzbEngine {
         // Download Phase
         job.status = JobStatus::Downloading;
         job.fail_message.clear();
-        self.store.update_job(&job)?;
+        self.store.update_job_progress(&job)?;
 
         let dl_res = self.download_job_files(&mut job).instrument(dl_span).await;
         let dl_elapsed = dl_start.elapsed();
@@ -319,7 +319,7 @@ impl NzbEngine {
                     } else {
                         job.status = JobStatus::Queued;
                     }
-                    self.store.update_job(&job)?;
+                    self.store.update_job_progress(&job)?;
                     tracing::info!(
                         component = "pipeline",
                         nzo_id = %job.nzo_id,
@@ -338,7 +338,7 @@ impl NzbEngine {
                     job.status = JobStatus::Paused;
                     job.paused = true;
                     job.fail_message = clean.clone();
-                    if let Err(update_err) = self.store.update_job(&job) {
+                    if let Err(update_err) = self.store.update_job_progress(&job) {
                         tracing::error!(
                             component = "pipeline",
                             nzo_id = %job.nzo_id,
@@ -377,7 +377,7 @@ impl NzbEngine {
                     job.status = JobStatus::Paused;
                     job.paused = true;
                     job.fail_message = clean.clone();
-                    if let Err(update_err) = self.store.update_job(&job) {
+                    if let Err(update_err) = self.store.update_job_progress(&job) {
                         tracing::error!(
                             component = "pipeline",
                             nzo_id = %job.nzo_id,
@@ -427,7 +427,7 @@ impl NzbEngine {
                 } else {
                     job.status = JobStatus::Queued;
                 }
-                self.store.update_job(&job)?;
+                self.store.update_job_progress(&job)?;
                 let pause_reason = if is_shutdown {
                     "shutdown"
                 } else if job_explicitly_paused {
@@ -455,7 +455,7 @@ impl NzbEngine {
                     "Download paused: required server failed"
                 );
                 job.status = JobStatus::Queued;
-                self.store.update_job(&job)?;
+                self.store.update_job_progress(&job)?;
                 self.provider_auth_paused.store(true, Ordering::SeqCst);
                 self.pause_global(Some(format!(
                     "Required server '{}' failed: {}",
@@ -513,7 +513,7 @@ impl NzbEngine {
                     "Download paused: quota reached"
                 );
                 job.status = JobStatus::Queued;
-                self.store.update_job(&job)?;
+                self.store.update_job_progress(&job)?;
                 self.quota_paused.store(true, Ordering::SeqCst);
                 self.pause_global(Some(reason.clone())).await;
                 self.notifier
@@ -539,7 +539,7 @@ impl NzbEngine {
                 job.status = JobStatus::Paused;
                 job.paused = true;
                 job.fail_message = msg.clone();
-                self.store.update_job(&job)?;
+                self.store.update_job_progress(&job)?;
                 self.notifier
                     .dispatch(
                         &cfg,
@@ -563,7 +563,7 @@ impl NzbEngine {
                 job.status = JobStatus::Paused;
                 job.paused = true;
                 job.fail_message = msg;
-                self.store.update_job(&job)?;
+                self.store.update_job_progress(&job)?;
                 Ok(true)
             }
             DownloadPhaseOutcome::Failed(reason) => {
@@ -615,7 +615,7 @@ impl NzbEngine {
                     },
                 );
                 job.status = JobStatus::Verifying;
-                self.store.update_job(&job)?;
+                self.store.update_job_progress(&job)?;
                 tracing::info!(
                     component = "pipeline",
                     nzo_id = %job.nzo_id,
@@ -971,7 +971,7 @@ impl NzbEngine {
                 job.status = JobStatus::Completed;
                 job.completed_at = Some(Timestamp::now().as_second());
                 job.stage_log.extend(stages);
-                self.store.update_job(&job)?;
+                self.store.update_job_progress(&job)?;
                 self.clear_clean_resume_cache_for_job(&job.nzo_id);
                 let _ = self.store.clear_postproc_checkpoint(&job.nzo_id);
                 self.record_history_entry(&job, download_time, pp_time)?;
@@ -1018,7 +1018,7 @@ impl NzbEngine {
                 job.fail_message = clean_reason.clone();
                 job.completed_at = Some(Timestamp::now().as_second());
                 job.stage_log.extend(stages);
-                self.store.update_job(&job)?;
+                self.store.update_job_progress(&job)?;
                 self.clear_clean_resume_cache_for_job(&job.nzo_id);
                 let _ = self.store.clear_postproc_checkpoint(&job.nzo_id);
                 self.record_history_entry(&job, download_time, pp_time)?;
@@ -1053,7 +1053,7 @@ impl NzbEngine {
                 job.paused = true;
                 job.fail_message = clean_reason.clone();
                 job.stage_log.extend(stages);
-                self.store.update_job(&job)?;
+                self.store.update_job_progress(&job)?;
                 tracing::warn!(
                     component = "pipeline",
                     nzo_id = %job.nzo_id,
@@ -1168,7 +1168,7 @@ impl NzbEngine {
                                 .insert(job.nzo_id.clone());
                             job.status = JobStatus::Verifying;
                             job.paused = false;
-                            self.store.update_job(&job)?;
+                            self.store.update_job_progress(&job)?;
                             self.provider_auth_paused.store(true, Ordering::SeqCst);
                             self.pause_global(Some(format!(
                                 "Required server '{}' failed: {}",
@@ -1201,7 +1201,7 @@ impl NzbEngine {
                 job.status = JobStatus::Paused;
                 job.paused = true;
                 job.fail_message = clean.clone();
-                self.store.update_job(&job)?;
+                self.store.update_job_progress(&job)?;
                 tracing::warn!(
                     component = "pipeline",
                     nzo_id = %job.nzo_id,
@@ -1227,7 +1227,7 @@ impl NzbEngine {
                 job.status = JobStatus::Paused;
                 job.paused = true;
                 job.fail_message = clean.clone();
-                self.store.update_job(&job)?;
+                self.store.update_job_progress(&job)?;
                 tracing::warn!(
                     component = "pipeline",
                     nzo_id = %job.nzo_id,

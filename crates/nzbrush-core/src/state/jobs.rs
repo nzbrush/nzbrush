@@ -354,6 +354,67 @@ impl StateStore {
         query_rows(&conn, &sql, [], row_to_job)
     }
 
+    /// Persist worker state without replaying the queue settings captured when the
+    /// download started. Users can edit those settings while articles are in flight.
+    pub fn update_job_progress(&self, job: &JobRecord) -> Result<()> {
+        let warnings = serde_json::to_string(&job.warnings).unwrap_or_else(|_| "[]".into());
+        let stages = serde_json::to_string(&job.stage_log).unwrap_or_else(|_| "[]".into());
+        self.conn
+            .lock()
+            .execute(
+                "UPDATE jobs SET status = ?2, paused = ?3, fail_message = ?4, warnings_json = ?5,
+                final_dir = ?6, completed_at = ?7, bytes_total = ?8, bytes_downloaded = ?9,
+                pre_check_done = ?10, published = ?11, stage_log_json = ?12
+             WHERE nzo_id = ?1",
+                params![
+                    job.nzo_id,
+                    job.status.as_str(),
+                    job.paused,
+                    job.fail_message,
+                    warnings,
+                    job.final_dir
+                        .as_ref()
+                        .map(|p| p.to_string_lossy().into_owned()),
+                    job.completed_at,
+                    job.bytes_total as i64,
+                    job.bytes_downloaded as i64,
+                    job.pre_check_done,
+                    job.published,
+                    stages,
+                ],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Apply only explicitly edited fields, without racing a worker's state transition.
+    pub fn edit_job_options(
+        &self,
+        nzo_id: &str,
+        name: Option<&str>,
+        pp: Option<PostProcessLevel>,
+        script: Option<&str>,
+        password: Option<&str>,
+    ) -> Result<bool> {
+        let changed = self
+            .conn
+            .lock()
+            .execute(
+                "UPDATE jobs SET name = COALESCE(?2, name), pp_level = COALESCE(?3, pp_level),
+                script = COALESCE(?4, script), password = COALESCE(?5, password)
+             WHERE nzo_id = ?1",
+                params![
+                    nzo_id,
+                    name,
+                    pp.map(PostProcessLevel::as_i32),
+                    script,
+                    password
+                ],
+            )
+            .map_err(db_err)?;
+        Ok(changed > 0)
+    }
+
     pub fn update_job(&self, job: &JobRecord) -> Result<()> {
         let conn = self.conn.lock();
         let warnings_json = serde_json::to_string(&job.warnings).unwrap_or_else(|_| "[]".into());

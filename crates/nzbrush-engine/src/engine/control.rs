@@ -394,7 +394,7 @@ impl NzbEngine {
             if !job.warnings.iter().any(|w| w == &msg) {
                 job.warnings.push(msg.clone());
             }
-            self.store.update_job(job)?;
+            self.store.update_job_progress(job)?;
             if self.recorded_provider_warnings.lock().insert(msg.clone()) {
                 let _ = self.store.record_warning("WARNING", &msg);
             }
@@ -484,7 +484,7 @@ impl NzbEngine {
         if !job.warnings.iter().any(|w| w == &msg) {
             job.warnings.push(msg.clone());
         }
-        self.store.update_job(job)?;
+        self.store.update_job_progress(job)?;
         if is_new_event {
             let _ = self.store.record_warning("WARNING", &msg);
         }
@@ -580,7 +580,7 @@ impl NzbEngine {
         if !job.warnings.iter().any(|w| w == &msg) {
             job.warnings.push(msg.clone());
         }
-        self.store.update_job(job)?;
+        self.store.update_job_progress(job)?;
         if is_new_event && self.recorded_provider_warnings.lock().insert(msg.clone()) {
             let _ = self.store.record_warning("WARNING", &msg);
         }
@@ -984,7 +984,7 @@ impl NzbEngine {
         if job.status == JobStatus::Queued || job.status == JobStatus::Downloading {
             job.status = JobStatus::Paused;
         }
-        self.store.update_job(&job)?;
+        self.store.update_job_progress(&job)?;
         tracing::info!(
             component = "queue",
             nzo_id = %nzo_id,

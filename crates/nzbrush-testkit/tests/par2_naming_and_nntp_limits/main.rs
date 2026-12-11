@@ -1497,3 +1497,76 @@ async fn test_temporary_provider_limit_does_not_shorten_existing_manual_pause() 
     assert_eq!(diag.last_pause_reason.as_deref(), Some("Manual user pause"));
     nntp.shutdown();
 }
+
+#[tokio::test]
+async fn downloading_job_keeps_password_edited_during_body_fetch() {
+    use nzbrush_core::rar::create_rar5_volumes;
+
+    let tmp = TempDir::new().unwrap();
+    let payload = make_deterministic_payload(65536);
+    let volumes = create_rar5_volumes(
+        &[("demo.bin", &payload)],
+        &tmp.path().join("archive"),
+        &["demo.rar".into()],
+        false,
+        Some("newpass"),
+    )
+    .unwrap();
+    let (xml, articles) = build_nzb_for_files(
+        "demo",
+        &[("demo.rar", &std::fs::read(&volumes[0]).unwrap())],
+        8192,
+        NzbMeta::default(),
+        "alt.binaries.test",
+        1700000000,
+    );
+    let state = Arc::new(MockNntpState::default());
+    state.insert_articles(articles);
+    state.rtt_ms.store(40, Ordering::SeqCst);
+    let server = MockNntpServer::start_plain(state.clone()).await;
+    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+    cfg.servers = vec![local_srv("primary", server.addr.port(), 1, 0)];
+    let engine = NzbEngine::new(cfg).unwrap();
+    let id = engine
+        .add_nzb_bytes(
+            "demo.nzb",
+            xml.as_bytes(),
+            AddJobOptions {
+                pp: Some(PostProcessLevel::Delete),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .nzo_ids[0]
+        .clone();
+    let worker = engine.clone();
+    let download = tokio::spawn(async move { worker.download_next_job().await.unwrap() });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while state.requested_ids.lock().is_empty() {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        engine.get_job(&id).unwrap().unwrap().status,
+        JobStatus::Downloading
+    );
+    assert!(engine
+        .change_job_options(&id, None, None, None, Some("newpass".into()))
+        .unwrap());
+    assert!(download.await.unwrap());
+    assert_eq!(
+        engine.get_job(&id).unwrap().unwrap().password.as_deref(),
+        Some("newpass")
+    );
+    assert!(engine.postproc_next_job().await.unwrap());
+    let job = engine.get_job(&id).unwrap().unwrap();
+    assert_eq!(job.status, JobStatus::Completed, "{}", job.fail_message);
+    assert_eq!(
+        std::fs::read(job.final_dir.unwrap().join("demo.bin")).unwrap(),
+        payload
+    );
+    server.shutdown();
+}
