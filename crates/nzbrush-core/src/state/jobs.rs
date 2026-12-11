@@ -387,6 +387,37 @@ impl StateStore {
         Ok(())
     }
 
+    /// Category changes inherit these four settings, never progress or ordering.
+    pub fn update_job_category(&self, job: &JobRecord) -> Result<bool> {
+        let changed = self.conn.lock().execute(
+            "UPDATE jobs SET category = ?2, priority = ?3, pp_level = ?4, script = ?5 WHERE nzo_id = ?1",
+            params![job.nzo_id, job.category, job.priority.as_i32(), job.pp_level.as_i32(), job.script],
+        ).map_err(db_err)?;
+        Ok(changed > 0)
+    }
+
+    pub fn set_job_priority(&self, nzo_id: &str, priority: Priority) -> Result<bool> {
+        let changed = self
+            .conn
+            .lock()
+            .execute(
+                "UPDATE jobs SET priority = ?2,
+                paused = CASE WHEN ?3 THEN 1 WHEN ?4 THEN 0 ELSE paused END,
+                status = CASE WHEN ?3 AND status = 'Queued' THEN 'Paused'
+                              WHEN ?4 AND status = 'Paused' THEN 'Queued'
+                              ELSE status END
+             WHERE nzo_id = ?1",
+                params![
+                    nzo_id,
+                    priority.as_i32(),
+                    priority == Priority::Paused,
+                    priority == Priority::Force
+                ],
+            )
+            .map_err(db_err)?;
+        Ok(changed > 0)
+    }
+
     /// Apply only explicitly edited fields, without racing a worker's state transition.
     pub fn edit_job_options(
         &self,
@@ -780,6 +811,11 @@ impl StateStore {
                 ord.reverse()
             }
         });
+        self.persist_queue_order(&jobs)?;
+        Ok(true)
+    }
+
+    pub fn persist_queue_order(&self, jobs: &[JobRecord]) -> Result<()> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction().map_err(db_err)?;
         {
@@ -791,8 +827,7 @@ impl StateStore {
                     .map_err(db_err)?;
             }
         }
-        tx.commit().map_err(db_err)?;
-        Ok(true)
+        tx.commit().map_err(db_err)
     }
 
     pub fn get_file_segments(

@@ -778,26 +778,16 @@ impl NzbEngine {
     }
 
     pub fn change_job_priority(&self, nzo_id: &str, priority: Priority) -> Result<bool> {
-        let Some(mut job) = self.store.get_job(nzo_id)? else {
+        if !self.store.set_job_priority(nzo_id, priority)? {
             return Ok(false);
-        };
-        job.priority = priority;
+        }
         if priority == Priority::Paused {
-            job.paused = true;
             self.paused_jobs.lock().insert(nzo_id.to_string());
             self.stop_active_streams_for_job(nzo_id);
-            if job.status == JobStatus::Queued {
-                job.status = JobStatus::Paused;
+        } else {
+            if priority == Priority::Force {
+                self.paused_jobs.lock().remove(nzo_id);
             }
-        } else if priority == Priority::Force {
-            job.paused = false;
-            self.paused_jobs.lock().remove(nzo_id);
-            if job.status == JobStatus::Paused {
-                job.status = JobStatus::Queued;
-            }
-        }
-        self.store.update_job(&job)?;
-        if priority != Priority::Paused {
             self.notify_queue();
         }
         Ok(true)

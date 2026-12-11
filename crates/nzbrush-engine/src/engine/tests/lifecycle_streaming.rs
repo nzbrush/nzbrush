@@ -1170,3 +1170,29 @@ async fn idle_background_loops_wake_immediately_on_job_add() {
         "event-driven wakeup must not wait for 1s idle timer; elapsed={elapsed:?}"
     );
 }
+
+#[tokio::test]
+async fn queue_edits_cannot_replay_stale_worker_state() {
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = NzbEngine::new(Config::with_base_dir(tmp.path())).unwrap();
+    let xml = br#"<nzb><file subject="test.bin"><segments><segment number="1" bytes="128">id@test</segment></segments></file></nzb>"#;
+    let add = engine
+        .add_nzb_bytes("test.nzb", xml, Default::default())
+        .await
+        .unwrap();
+    let id = &add.nzo_ids[0];
+    let mut stale = engine.get_job(id).unwrap().unwrap();
+    let mut worker = stale.clone();
+    worker.status = JobStatus::Verifying;
+    worker.bytes_downloaded = 128;
+    engine.store.update_job_progress(&worker).unwrap();
+    stale.category = "tv".into();
+    engine.store.update_job_category(&stale).unwrap();
+    engine.store.persist_queue_order(&[stale]).unwrap();
+    engine.change_job_priority(id, Priority::High).unwrap();
+    let latest = engine.get_job(id).unwrap().unwrap();
+    assert_eq!(latest.category, "tv");
+    assert_eq!(latest.priority, Priority::High);
+    assert_eq!(latest.status, JobStatus::Verifying);
+    assert_eq!(latest.bytes_downloaded, 128);
+}

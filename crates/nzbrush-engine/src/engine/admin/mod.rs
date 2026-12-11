@@ -205,7 +205,9 @@ impl NzbEngine {
         job.pp_level = resolved.pp_level;
         job.priority = resolved.priority;
         job.script = resolved.script;
-        self.store.update_job(&job)?;
+        if !self.store.update_job_category(&job)? {
+            return Ok(false);
+        }
         tracing::info!(
             component = "admin",
             nzo_id = %nzo_id,
@@ -719,10 +721,7 @@ impl NzbEngine {
         let item = jobs.remove(cur_pos);
         let insert_at = target_index.min(jobs.len());
         jobs.insert(insert_at, item);
-        for (idx, mut j) in jobs.into_iter().enumerate() {
-            j.queue_order = (idx + 1) as i64;
-            self.store.update_job(&j)?;
-        }
+        self.store.persist_queue_order(&jobs)?;
         self.notify_queue();
         Ok(true)
     }
@@ -745,10 +744,7 @@ impl NzbEngine {
         let prio = item.priority.as_i32();
         let insert_at = target_index.min(jobs.len());
         jobs.insert(insert_at, item);
-        for (idx, mut j) in jobs.into_iter().enumerate() {
-            j.queue_order = (idx + 1) as i64;
-            self.store.update_job(&j)?;
-        }
+        self.store.persist_queue_order(&jobs)?;
         self.notify_queue();
         Ok(Some((insert_at, prio)))
     }
