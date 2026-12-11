@@ -3891,17 +3891,67 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
     // RR/.rev), explicitly ignored via `quick_check_ext_ignore`, recovered via a content-verified
     // intact duplicate sibling (at `pp_level >= Repair`), or already accounted for under
     // `keep_broken_archives`.
-    {
+    'completeness_gate: {
         let allow_dup_cleanup = job.pp_level.as_i32() >= PostProcessLevel::Repair.as_i32();
         let job_files = store.get_job_files(&job.nzo_id)?;
+        let mut incomplete_candidates = Vec::new();
+        for f in &job_files {
+            if f.deleted || f.is_par2 || f.is_par2_recovery {
+                continue;
+            }
+            if is_rar_rev_file(Path::new(&f.filename)) {
+                continue;
+            }
+            let segs = store.get_file_segments(&job.nzo_id, f.file_index)?;
+            let incomplete_segs = count_incomplete_segments(&segs);
+            let incomplete_assembly =
+                incomplete_segs == 0 && file_has_incomplete_assembly(f, &segs);
+            if incomplete_segs == 0 && !incomplete_assembly {
+                continue;
+            }
+            incomplete_candidates.push((f, segs, incomplete_segs, incomplete_assembly));
+        }
+        if incomplete_candidates.is_empty() {
+            break 'completeness_gate;
+        }
+
+        if !allow_dup_cleanup {
+            // Step 1 (`pp_level >= Repair`) did not run, so detect obfuscated on-disk PAR2
+            // files here using the same intact-prefix guard as Step 1 and download checkpointing.
+            let intact_prefix_paths = collect_intact_prefix_paths_for_files(
+                store,
+                &job.nzo_id,
+                &job.work_dir,
+                &job_files,
+                true,
+            );
+            let work_dir_scan = job.work_dir.clone();
+            let span = tracing::Span::current();
+            let detected = tokio::task::spawn_blocking(move || {
+                let _enter = span.enter();
+                find_par2_files_with_intact(&work_dir_scan, &intact_prefix_paths)
+            })
+            .await
+            .map_err(|e| NzbError::Par2(format!("PAR2 detection task failed: {e}")))??;
+            for p in detected {
+                insert_normalized_path(&mut par2_detected_paths, p);
+            }
+        }
+
         let non_par2_data_count = job_files
             .iter()
             .filter(|f| {
-                !f.deleted
-                    && !f.is_par2
-                    && !f.is_par2_recovery
-                    && !is_rar_rev_file(Path::new(&f.filename))
-                    && !is_quick_check_ignored_file(&f.filename, &cfg.quick_check_ext_ignore)
+                if f.deleted
+                    || f.is_par2
+                    || f.is_par2_recovery
+                    || is_rar_rev_file(Path::new(&f.filename))
+                    || is_quick_check_ignored_file(&f.filename, &cfg.quick_check_ext_ignore)
+                {
+                    return false;
+                }
+                let p = job.work_dir.join(&f.filename);
+                !(path_matches_path_set(&par2_detected_paths, &p)
+                    && !path_matches_path_set(&claimed_protected_paths, &p))
             })
             .count();
         let active_covered_job_file_names: HashSet<String> = job_files
@@ -3929,21 +3979,7 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
         let mut verified_damaged_duplicates: Vec<VerifiedDamagedDuplicate> = Vec::new();
         let mut verified_primary_replacements: Vec<VerifiedPrimaryReplacement> = Vec::new();
         let mut uncovered_incomplete_files: Vec<String> = Vec::new();
-        for f in &job_files {
-            if f.deleted || f.is_par2 || f.is_par2_recovery {
-                continue;
-            }
-            if is_rar_rev_file(Path::new(&f.filename)) {
-                continue;
-            }
-            let segs = store.get_file_segments(&job.nzo_id, f.file_index)?;
-            let incomplete_segs = count_incomplete_segments(&segs);
-            let incomplete_assembly =
-                incomplete_segs == 0 && file_has_incomplete_assembly(f, &segs);
-            if incomplete_segs == 0 && !incomplete_assembly {
-                continue;
-            }
-
+        for (f, segs, incomplete_segs, incomplete_assembly) in incomplete_candidates {
             let fpath = job.work_dir.join(&f.filename);
             if path_matches_path_set(&par2_covered_paths, &fpath)
                 || path_matches_path_set(&rar_repaired_paths, &fpath)
@@ -4132,7 +4168,7 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                     incomplete_segs,
                     segs.len()
                 ));
-            } else {
+            } else if incomplete_assembly {
                 uncovered_incomplete_files.push(format!(
                     "{} (incomplete assembly / missing NZB segment)",
                     f.filename

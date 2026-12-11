@@ -5058,3 +5058,582 @@ async fn completeness_gate_recovers_intact_dedup_duplicate_without_par2_dm10_dm1
         }
     }
 }
+
+#[tokio::test]
+async fn completeness_gate_pp_download_obfuscated_par2_and_guards() {
+    use nzbrush_core::config::Priority;
+    use nzbrush_core::nzb::{NzbDocument, NzbFile, NzbMeta, NzbSegment};
+    use nzbrush_core::par2::create_par2_set;
+    use nzbrush_core::state::{JobSource, SegmentState};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let orig: Vec<u8> = (0..(24 * 1024))
+        .map(|i| ((i * 53 + 17) & 0xFF) as u8)
+        .collect();
+
+    // Generate a real multi-packet PAR2 recovery volume (> 20 KiB) in a scratch directory.
+    let par2_src_dir = tmp.path().join("par2_src");
+    std::fs::create_dir_all(&par2_src_dir).unwrap();
+    let par2_target = par2_src_dir.join("x.bin");
+    std::fs::write(&par2_target, &orig).unwrap();
+    let generated_par2 = create_par2_set(
+        std::slice::from_ref(&par2_target),
+        &par2_src_dir,
+        "x",
+        4096,
+        &[(0, 6)],
+    )
+    .unwrap();
+    let rec_bytes = std::fs::read(&generated_par2[1]).unwrap();
+    assert!(
+        rec_bytes.len() > 12_288 && &rec_bytes[..8] == b"PAR2\0PKT",
+        "expected multi-segment recovery volume >= 12 KiB starting with PAR2 magic, got {} bytes",
+        rec_bytes.len()
+    );
+    let rec_len = rec_bytes.len() as u64;
+    let rec_tail_len = rec_len - 8192;
+
+    let mut rec_mid_hole = rec_bytes.clone();
+    rec_mid_hole[4096..8192].fill(0);
+
+    let mut rec_zero_prefix = rec_bytes.clone();
+    rec_zero_prefix[..4096].fill(0);
+
+    let make_env = |tag: &str, file_specs: &[(&str, &[u32])]| {
+        let base = tmp.path().join(tag);
+        let cfg = Config::with_base_dir(&base);
+        let work_dir = cfg.download_dir.join(tag);
+        std::fs::create_dir_all(&work_dir).unwrap();
+        std::fs::create_dir_all(&cfg.complete_dir).unwrap();
+        std::fs::create_dir_all(&cfg.admin_dir).unwrap();
+        let store = Arc::new(StateStore::open(cfg.admin_dir.join("state.sqlite")).unwrap());
+        let job = JobRecord {
+            nzo_id: format!("nzo_{tag}"),
+            name: tag.to_string(),
+            source: JobSource {
+                kind: "local".into(),
+                origin: "test".into(),
+                original_filename: Some(format!("{tag}.nzb")),
+            },
+            category: "Default".into(),
+            priority: Priority::Normal,
+            pp_level: PostProcessLevel::Download,
+            script: "None".into(),
+            password: None,
+            status: JobStatus::Verifying,
+            paused: false,
+            fail_message: String::new(),
+            recovered_incomplete: false,
+            recovered_files: 0,
+            recovered_segments: 0,
+            warnings: Vec::new(),
+            content_hash: format!("hash_{tag}"),
+            failure_url: None,
+            work_dir,
+            final_dir: None,
+            queue_order: 0,
+            created_at: 1_700_000_000,
+            completed_at: None,
+            bytes_total: 0,
+            bytes_downloaded: 0,
+            post_date: None,
+            retry_count: 0,
+            pre_check_done: false,
+            duplicate_of: None,
+            published: false,
+            stage_log: Vec::new(),
+        };
+        let files: Vec<NzbFile> = file_specs
+            .iter()
+            .enumerate()
+            .map(|(fidx, (fname, seg_nums))| NzbFile {
+                poster: "t@e".into(),
+                date: 1_700_000_000,
+                subject: format!("\"{fname}\" yEnc (1/{})", seg_nums.len()),
+                filename: (*fname).to_string(),
+                groups: vec!["alt.binaries.test".into()],
+                segments: seg_nums
+                    .iter()
+                    .map(|&snum| NzbSegment {
+                        number: snum,
+                        bytes: 4096,
+                        message_id: format!("{tag}_f{fidx}_s{snum}@test"),
+                    })
+                    .collect(),
+            })
+            .collect();
+        let nzb = NzbDocument {
+            meta: NzbMeta::default(),
+            files,
+            content_hash: format!("hash_{tag}"),
+        };
+        store.insert_job(&job, &nzb).unwrap();
+        (cfg, store, job)
+    };
+
+    let mark_intact_x_bin = |store: &StateStore, nzo_id: &str, file_index: usize| {
+        store
+            .mark_segments_verified_batch(
+                nzo_id,
+                file_index,
+                &[(1, 0, 8192, 0), (2, 8192, 8192, 0), (3, 16_384, 8192, 0)],
+                orig.len() as u64,
+            )
+            .unwrap();
+        store
+            .update_job_file_meta(nzo_id, file_index, Some(orig.len() as u64), None, true)
+            .unwrap();
+    };
+
+    // 1a. p6/p8/p13 (missing middle segment): intact `x.bin` + obfuscated extensionless PAR2
+    //     `rec_blob` starting with `PAR2\0PKT` missing segment 2 -> Completed, `x.bin` intact.
+    {
+        let (cfg, store, mut job) = make_env(
+            "pp_dl_obf_par2_mid_seg_missing",
+            &[("x.bin", &[1, 2, 3]), ("rec_blob", &[1, 2, 3])],
+        );
+        std::fs::write(job.work_dir.join("x.bin"), &orig).unwrap();
+        std::fs::write(job.work_dir.join("rec_blob"), &rec_mid_hole).unwrap();
+        mark_intact_x_bin(&store, &job.nzo_id, 0);
+        store
+            .mark_segments_verified_batch(
+                &job.nzo_id,
+                1,
+                &[(1, 0, 4096, 0), (3, 8192, rec_tail_len, 0)],
+                4096 + rec_tail_len,
+            )
+            .unwrap();
+        store
+            .mark_segments_state_batch(&job.nzo_id, 1, &[(2, SegmentState::Missing, 1)])
+            .unwrap();
+        store
+            .update_job_file_meta(&job.nzo_id, 1, Some(rec_len), None, false)
+            .unwrap();
+
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            10,
+            orig.len() as u64 + rec_len,
+            None,
+            None,
+            None,
+            &NoopPar2Fetcher,
+            &FaultInjector::new(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+        match res {
+            PostProcResult::Completed { final_dir, .. } => {
+                assert_eq!(std::fs::read(final_dir.join("x.bin")).unwrap(), orig);
+            }
+            other => {
+                panic!("p6/p8/p13 missing middle seg: expected Completed at pp=Download, got {other:?}")
+            }
+        }
+    }
+
+    // 1b. p6/p8/p13 (omitted NZB segment / incomplete_assembly): intact `x.bin` + obfuscated
+    //     extensionless PAR2 `rec_blob` starting with `PAR2\0PKT` whose NZB omits segment 2
+    //     (all listed segs Verified, `completed=false`) -> Completed, `x.bin` intact.
+    {
+        let (cfg, store, mut job) = make_env(
+            "pp_dl_obf_par2_mid_seg_omitted",
+            &[("x.bin", &[1, 2, 3]), ("rec_blob", &[1, 3])],
+        );
+        std::fs::write(job.work_dir.join("x.bin"), &orig).unwrap();
+        std::fs::write(job.work_dir.join("rec_blob"), &rec_mid_hole).unwrap();
+        mark_intact_x_bin(&store, &job.nzo_id, 0);
+        store
+            .mark_segments_verified_batch(
+                &job.nzo_id,
+                1,
+                &[(1, 0, 4096, 0), (3, 8192, rec_tail_len, 0)],
+                4096 + rec_tail_len,
+            )
+            .unwrap();
+        store
+            .update_job_file_meta(&job.nzo_id, 1, Some(rec_len), None, false)
+            .unwrap();
+
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            10,
+            orig.len() as u64 + rec_len,
+            None,
+            None,
+            None,
+            &NoopPar2Fetcher,
+            &FaultInjector::new(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+        match res {
+            PostProcResult::Completed { final_dir, .. } => {
+                assert_eq!(std::fs::read(final_dir.join("x.bin")).unwrap(), orig);
+            }
+            other => {
+                panic!("p6/p8/p13 omitted seg: expected Completed at pp=Download, got {other:?}")
+            }
+        }
+    }
+
+    // 2a. p7 (missing segment 0, zero-prefixed PAR2): intact `x.bin` + obfuscated extensionless
+    //     PAR2 `rec_blob` missing seg 1 (zero-prefixed on disk with genuine PAR2 packets after
+    //     the zero hole, no verified seg at offset 0) -> Completed, `x.bin` intact.
+    {
+        let (cfg, store, mut job) = make_env(
+            "pp_dl_obf_par2_p7_zero_prefix",
+            &[("x.bin", &[1, 2, 3]), ("rec_blob", &[1, 2, 3])],
+        );
+        std::fs::write(job.work_dir.join("x.bin"), &orig).unwrap();
+        std::fs::write(job.work_dir.join("rec_blob"), &rec_zero_prefix).unwrap();
+        mark_intact_x_bin(&store, &job.nzo_id, 0);
+        store
+            .mark_segments_state_batch(&job.nzo_id, 1, &[(1, SegmentState::Missing, 1)])
+            .unwrap();
+        store
+            .mark_segments_verified_batch(
+                &job.nzo_id,
+                1,
+                &[(2, 4096, 4096, 0), (3, 8192, rec_tail_len, 0)],
+                4096 + rec_tail_len,
+            )
+            .unwrap();
+        store
+            .update_job_file_meta(&job.nzo_id, 1, Some(rec_len), None, false)
+            .unwrap();
+
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            10,
+            orig.len() as u64 + rec_len,
+            None,
+            None,
+            None,
+            &NoopPar2Fetcher,
+            &FaultInjector::new(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+        match res {
+            PostProcResult::Completed { final_dir, .. } => {
+                assert_eq!(std::fs::read(final_dir.join("x.bin")).unwrap(), orig);
+            }
+            other => {
+                panic!("p7 zero-prefixed PAR2: expected Completed at pp=Download, got {other:?}")
+            }
+        }
+    }
+
+    // 2b. p7o (omitted segment 0 / incomplete_assembly, zero-prefixed PAR2): intact `x.bin` +
+    //     obfuscated extensionless PAR2 `rec_blob` whose NZB omits seg 1 (segs 2 & 3 Verified,
+    //     zero-prefixed on disk) -> Completed, `x.bin` intact.
+    {
+        let (cfg, store, mut job) = make_env(
+            "pp_dl_obf_par2_p7o_zero_prefix_omitted",
+            &[("x.bin", &[1, 2, 3]), ("rec_blob", &[2, 3])],
+        );
+        std::fs::write(job.work_dir.join("x.bin"), &orig).unwrap();
+        std::fs::write(job.work_dir.join("rec_blob"), &rec_zero_prefix).unwrap();
+        mark_intact_x_bin(&store, &job.nzo_id, 0);
+        store
+            .mark_segments_verified_batch(
+                &job.nzo_id,
+                1,
+                &[(2, 4096, 4096, 0), (3, 8192, rec_tail_len, 0)],
+                4096 + rec_tail_len,
+            )
+            .unwrap();
+        store
+            .update_job_file_meta(&job.nzo_id, 1, Some(rec_len), None, false)
+            .unwrap();
+
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            10,
+            orig.len() as u64 + rec_len,
+            None,
+            None,
+            None,
+            &NoopPar2Fetcher,
+            &FaultInjector::new(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+        match res {
+            PostProcResult::Completed { final_dir, .. } => {
+                assert_eq!(std::fs::read(final_dir.join("x.bin")).unwrap(), orig);
+            }
+            other => {
+                panic!("p7o zero-prefixed PAR2 omitted seg: expected Completed at pp=Download, got {other:?}")
+            }
+        }
+    }
+
+    // 3. Negative control (p9): intact `x.bin` + absent obfuscated 1-seg file (`!fpath.is_file()`)
+    //    at `pp=Download` -> MUST FAIL.
+    {
+        let (cfg, store, mut job) = make_env(
+            "pp_dl_p9_absent_obf",
+            &[("x.bin", &[1, 2, 3]), ("c6f3e5b0a1d2", &[1])],
+        );
+        let x_path = job.work_dir.join("x.bin");
+        std::fs::write(&x_path, &orig).unwrap();
+        mark_intact_x_bin(&store, &job.nzo_id, 0);
+        store
+            .mark_segments_state_batch(&job.nzo_id, 1, &[(1, SegmentState::Missing, 1)])
+            .unwrap();
+
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            10,
+            orig.len() as u64,
+            None,
+            None,
+            None,
+            &NoopPar2Fetcher,
+            &FaultInjector::new(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+        match res {
+            PostProcResult::Failed { reason, .. } => {
+                assert!(
+                    reason.contains("c6f3e5b0a1d2") && reason.contains("1/1 segments missing"),
+                    "p9 unexpected failure reason: {reason}"
+                );
+                assert_eq!(std::fs::read(&x_path).unwrap(), orig);
+            }
+            other => {
+                panic!("p9 absent obfuscated file: expected Failed at pp=Download, got {other:?}")
+            }
+        }
+    }
+
+    // 4a. Negative control (k5obf): damaged obfuscated non-PAR2 data file (zero-prefixed on disk
+    //     because seg 1 is missing, non-PAR2 bytes afterward) at `pp=Download` -> MUST FAIL.
+    {
+        let (cfg, store, mut job) = make_env(
+            "pp_dl_k5obf_non_par2_data",
+            &[("x.bin", &[1, 2, 3]), ("k5obf_blob", &[1, 2, 3])],
+        );
+        let mut damaged_non_par2 = orig[..12_288].to_vec();
+        damaged_non_par2[..4096].fill(0);
+        std::fs::write(job.work_dir.join("x.bin"), &orig).unwrap();
+        let blob_path = job.work_dir.join("k5obf_blob");
+        std::fs::write(&blob_path, &damaged_non_par2).unwrap();
+        mark_intact_x_bin(&store, &job.nzo_id, 0);
+        store
+            .mark_segments_state_batch(&job.nzo_id, 1, &[(1, SegmentState::Missing, 1)])
+            .unwrap();
+        store
+            .mark_segments_verified_batch(
+                &job.nzo_id,
+                1,
+                &[(2, 4096, 4096, 0), (3, 8192, 4096, 0)],
+                8192,
+            )
+            .unwrap();
+        store
+            .update_job_file_meta(&job.nzo_id, 1, Some(12_288), None, false)
+            .unwrap();
+
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            10,
+            orig.len() as u64 + 12_288,
+            None,
+            None,
+            None,
+            &NoopPar2Fetcher,
+            &FaultInjector::new(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+        match res {
+            PostProcResult::Failed { reason, .. } => {
+                assert!(
+                    reason.contains("k5obf_blob"),
+                    "k5obf unexpected failure reason: {reason}"
+                );
+                assert_eq!(std::fs::read(&blob_path).unwrap(), damaged_non_par2);
+            }
+            other => {
+                panic!("k5obf non-PAR2 data file: expected Failed at pp=Download, got {other:?}")
+            }
+        }
+    }
+
+    // 4b. Negative control (intact-prefix zero-padded trap): damaged obfuscated file whose seg 1
+    //     at offset 0 IS Verified (authentic leading zeros) and embeds genuine PAR2 packets later
+    //     -> intact-prefix guard restricts detection to `is_primary_par2_file_path` so it MUST FAIL.
+    {
+        let (cfg, store, mut job) = make_env(
+            "pp_dl_intact_prefix_zero_trap",
+            &[("x.bin", &[1, 2, 3]), ("zero_trap", &[1, 2, 3])],
+        );
+        std::fs::write(job.work_dir.join("x.bin"), &orig).unwrap();
+        let trap_path = job.work_dir.join("zero_trap");
+        std::fs::write(&trap_path, &rec_zero_prefix).unwrap();
+        assert!(
+            is_par2_file_path(&trap_path) && !is_primary_par2_file_path(&trap_path),
+            "test fixture must trigger zero-prefix heuristic unless intact-prefix guard applies"
+        );
+        mark_intact_x_bin(&store, &job.nzo_id, 0);
+        // Seg 1 at offset 0 is Verified (authentic zero prefix), seg 2 is Missing!
+        store
+            .mark_segments_verified_batch(
+                &job.nzo_id,
+                1,
+                &[(1, 0, 4096, 0), (3, 8192, rec_tail_len, 0)],
+                4096 + rec_tail_len,
+            )
+            .unwrap();
+        store
+            .mark_segments_state_batch(&job.nzo_id, 1, &[(2, SegmentState::Missing, 1)])
+            .unwrap();
+        store
+            .update_job_file_meta(&job.nzo_id, 1, Some(rec_len), None, false)
+            .unwrap();
+
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            10,
+            orig.len() as u64 + rec_len,
+            None,
+            None,
+            None,
+            &NoopPar2Fetcher,
+            &FaultInjector::new(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+        match res {
+            PostProcResult::Failed { reason, .. } => {
+                assert!(
+                    reason.contains("zero_trap") && reason.contains("1/3 segments missing"),
+                    "intact-prefix trap unexpected failure reason: {reason}"
+                );
+                assert_eq!(std::fs::read(&trap_path).unwrap(), rec_zero_prefix);
+            }
+            other => {
+                panic!(
+                    "intact-prefix zero-padded trap: expected Failed at pp=Download, got {other:?}"
+                )
+            }
+        }
+    }
+
+    // 5. Negative control: job containing ONLY intact obfuscated PAR2 (`rec_blob`) + damaged
+    //    `only.nfo` (no real data files) at `pp=Download` -> `non_par2_data_count == 0`, MUST FAIL.
+    {
+        let (cfg, store, mut job) = make_env(
+            "pp_dl_only_obf_par2_and_damaged_nfo",
+            &[("rec_blob", &[1, 2, 3]), ("only.nfo", &[1, 2])],
+        );
+        assert!(
+            is_quick_check_ignored_file("only.nfo", &cfg.quick_check_ext_ignore),
+            "only.nfo must be in quick_check_ext_ignore so test exercises non_par2_data_count == 0"
+        );
+        std::fs::write(job.work_dir.join("rec_blob"), &rec_bytes).unwrap();
+        let nfo_path = job.work_dir.join("only.nfo");
+        std::fs::write(&nfo_path, vec![b'A'; 4096]).unwrap();
+        store
+            .mark_segments_verified_batch(
+                &job.nzo_id,
+                0,
+                &[
+                    (1, 0, 4096, 0),
+                    (2, 4096, 4096, 0),
+                    (3, 8192, rec_tail_len, 0),
+                ],
+                rec_len,
+            )
+            .unwrap();
+        store
+            .update_job_file_meta(&job.nzo_id, 0, Some(rec_len), None, true)
+            .unwrap();
+        store
+            .mark_segments_verified_batch(&job.nzo_id, 1, &[(1, 0, 4096, 0)], 4096)
+            .unwrap();
+        store
+            .mark_segments_state_batch(&job.nzo_id, 1, &[(2, SegmentState::Missing, 1)])
+            .unwrap();
+        store
+            .update_job_file_meta(&job.nzo_id, 1, Some(8192), None, false)
+            .unwrap();
+
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            10,
+            rec_len + 4096,
+            None,
+            None,
+            None,
+            &NoopPar2Fetcher,
+            &FaultInjector::new(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+        match res {
+            PostProcResult::Failed { reason, .. } => {
+                assert!(
+                    reason.contains("only.nfo") && reason.contains("1/2 segments missing"),
+                    "only-par2+damaged-nfo unexpected failure reason: {reason}"
+                );
+                assert!(nfo_path.is_file());
+            }
+            other => {
+                panic!("only obfuscated PAR2 + damaged only.nfo: expected Failed at pp=Download, got {other:?}")
+            }
+        }
+    }
+}
