@@ -1016,3 +1016,303 @@ fn test_split_planar_neon_kernels_match_reference() {
         }
     }
 }
+
+#[test]
+fn test_missing_ifsc_verification_and_vol_metadata_refresh() {
+    let dir = tempdir().unwrap();
+    let f1 = dir.path().join("f1.bin");
+    let f2 = dir.path().join("f2.bin");
+    let d1: Vec<u8> = (0..8192).map(|i| ((i * 23 + 7) & 0xFF) as u8).collect();
+    let d2: Vec<u8> = (0..8192).map(|i| ((i * 41 + 3) & 0xFF) as u8).collect();
+    std::fs::write(&f1, &d1).unwrap();
+    std::fs::write(&f2, &d2).unwrap();
+
+    let par2_paths = create_par2_set(&[f1.clone(), f2.clone()], dir.path(), "ifsc_test", 2048, &[(0, 2)])
+        .unwrap();
+    let idx_path = par2_paths
+        .iter()
+        .find(|p| !p.to_string_lossy().contains(".vol"))
+        .unwrap()
+        .clone();
+    let vol_path = par2_paths
+        .iter()
+        .find(|p| p.to_string_lossy().contains(".vol"))
+        .unwrap()
+        .clone();
+    let stashed_vol = dir.path().join("stashed.vol_hidden");
+    std::fs::rename(&vol_path, &stashed_vol).unwrap();
+
+    let mut sets = load_par2_files(std::slice::from_ref(&idx_path)).unwrap();
+    let mut set = sets.drain().next().unwrap().1;
+    let fid1 = set
+        .recovery_file_ids
+        .iter()
+        .copied()
+        .find(|fid| set.files.get(fid).is_some_and(|d| d.filename == "f1.bin"))
+        .unwrap();
+    // Simulate index `.par2` missing the IFSC packet for `f1.bin`.
+    set.checksums.remove(&fid1);
+
+    // 1. Intact file without IFSC verifies via `desc.hash_full` -> all 4 slices valid.
+    let v_ok = verify_par2_set(&set, dir.path(), None).unwrap();
+    assert!(!v_ok.needs_repair);
+    assert_eq!(v_ok.valid_slices, 8);
+    assert_eq!(v_ok.missing_or_damaged_slices, 0);
+
+    // 2. Corrupt 1 byte in slice 1 of `f1.bin`: without IFSC, ALL 4 slices of `f1.bin` must be
+    //    marked damaged (never trusting individual slices without IFSC).
+    let mut corrupt_d1 = d1.clone();
+    corrupt_d1[2500] ^= 0xFF;
+    std::fs::write(&f1, &corrupt_d1).unwrap();
+    let mut v_dmg = verify_par2_set(&set, dir.path(), None).unwrap();
+    assert!(v_dmg.needs_repair);
+    assert_eq!(v_dmg.missing_or_damaged_slices, 4);
+    let st1 = v_dmg.files.iter().find(|f| f.filename == "f1.bin").unwrap();
+    assert_eq!(st1.valid_slices, 0);
+    assert_eq!(st1.damaged_slices, vec![0, 1, 2, 3]);
+
+    // 3. Bring in `.vol00+02.par2` (which carries both recovery blocks AND the IFSC metadata):
+    //    `refresh_recovery_slices` merges missing IFSC into `set` and narrows damage to slice 1!
+    std::fs::rename(&stashed_vol, &vol_path).unwrap();
+    let added = refresh_recovery_slices(&mut set, &mut v_dmg, dir.path()).unwrap();
+    assert_eq!(added, 2);
+    assert!(set.checksums.contains_key(&fid1));
+    assert_eq!(v_dmg.missing_or_damaged_slices, 1);
+    assert!(v_dmg.repairable);
+
+    let rrep = repair_par2_set(&set, dir.path(), &v_dmg, true).unwrap();
+    assert_eq!(rrep.repaired_slices, 1);
+    assert!(rrep.verified_after_repair);
+    assert_eq!(std::fs::read(&f1).unwrap(), d1);
+}
+
+#[test]
+fn test_oversized_canonical_files_and_missing_0byte_targets_repaired() {
+    let dir = tempdir().unwrap();
+    let f_main = dir.path().join("main.bin");
+    let f_other = dir.path().join("other.bin");
+    let f_empty_over = dir.path().join("empty_over.txt");
+    let f_empty_miss = dir.path().join("empty_miss.txt");
+
+    let main_data: Vec<u8> = (0..4096).map(|i| ((i * 17 + 9) & 0xFF) as u8).collect();
+    let other_data: Vec<u8> = (0..4096).map(|i| ((i * 31 + 5) & 0xFF) as u8).collect();
+    std::fs::write(&f_main, &main_data).unwrap();
+    std::fs::write(&f_other, &other_data).unwrap();
+    std::fs::write(&f_empty_over, b"").unwrap();
+    std::fs::write(&f_empty_miss, b"").unwrap();
+
+    let par2_paths = create_par2_set(
+        &[
+            f_main.clone(),
+            f_other.clone(),
+            f_empty_over.clone(),
+            f_empty_miss.clone(),
+        ],
+        dir.path(),
+        "oversize_0byte",
+        2048,
+        &[(0, 2)],
+    )
+    .unwrap();
+    let sets = load_par2_files(&par2_paths).unwrap();
+    let set = sets.values().next().unwrap();
+
+    // 1. `m == 0`: oversized `main.bin` (+300 B), oversized 0-byte `empty_over.txt` (+32 B),
+    //    and missing 0-byte `empty_miss.txt`.
+    let mut main_over = main_data.clone();
+    main_over.extend_from_slice(&[0xEEu8; 300]);
+    std::fs::write(&f_main, &main_over).unwrap();
+    std::fs::write(&f_empty_over, [0xAAu8; 32]).unwrap();
+    std::fs::remove_file(&f_empty_miss).unwrap();
+
+    let vrep = verify_par2_set(set, dir.path(), None).unwrap();
+    assert_eq!(vrep.missing_or_damaged_slices, 0);
+    assert!(vrep.needs_repair);
+    assert!(vrep.repairable);
+    assert!(
+        vrep.files
+            .iter()
+            .find(|f| f.filename == "main.bin")
+            .unwrap()
+            .needs_reconstruction
+    );
+    assert!(
+        vrep.files
+            .iter()
+            .find(|f| f.filename == "empty_over.txt")
+            .unwrap()
+            .needs_reconstruction
+    );
+
+    let rrep = repair_par2_set(set, dir.path(), &vrep, true).unwrap();
+    assert!(rrep.verified_after_repair);
+    assert_eq!(std::fs::read(&f_main).unwrap(), main_data);
+    assert_eq!(std::fs::metadata(&f_empty_over).unwrap().len(), 0);
+    assert!(f_empty_miss.is_file());
+    assert_eq!(std::fs::metadata(&f_empty_miss).unwrap().len(), 0);
+
+    let v_after = verify_par2_set(set, dir.path(), None).unwrap();
+    assert!(!v_after.needs_repair);
+
+    // 2. Missing 0-byte file alone triggers `needs_repair = true` and creates the 0-byte target.
+    std::fs::remove_file(&f_empty_miss).unwrap();
+    let v_only_0b = verify_par2_set(set, dir.path(), None).unwrap();
+    assert!(v_only_0b.needs_repair);
+    assert!(v_only_0b.repairable);
+    repair_par2_set(set, dir.path(), &v_only_0b, false).unwrap();
+    assert!(f_empty_miss.is_file());
+    assert_eq!(std::fs::metadata(&f_empty_miss).unwrap().len(), 0);
+
+    // 3. `m > 0` with oversized `main.bin` (even if `needs_reconstruction` was cleared on report)
+    //    truncates `main.bin` cleanly before post-repair verification.
+    std::fs::write(&f_main, &main_over).unwrap();
+    let mut bad_other = other_data.clone();
+    bad_other[100] ^= 0x55;
+    std::fs::write(&f_other, &bad_other).unwrap();
+    let mut v_m1 = verify_par2_set(set, dir.path(), None).unwrap();
+    assert_eq!(v_m1.missing_or_damaged_slices, 1);
+    v_m1.files
+        .iter_mut()
+        .find(|f| f.filename == "main.bin")
+        .unwrap()
+        .needs_reconstruction = false;
+    let r_m1 = repair_par2_set(set, dir.path(), &v_m1, false).unwrap();
+    assert_eq!(r_m1.repaired_slices, 1);
+    assert!(r_m1.verified_after_repair);
+    assert_eq!(std::fs::read(&f_main).unwrap(), main_data);
+    assert_eq!(std::fs::read(&f_other).unwrap(), other_data);
+}
+
+#[test]
+fn test_step2a_shared_hash_16k_selects_best_candidate_without_premature_claim() {
+    let dir = tempdir().unwrap();
+    let f_a = dir.path().join("alpha.bin");
+    let f_b = dir.path().join("beta.bin");
+
+    let shared_hdr: Vec<u8> = (0..16_384)
+        .map(|i| ((i * 19 + (i >> 8) * 73 + 3) & 0xFF) as u8)
+        .collect();
+    let mut data_a = shared_hdr.clone();
+    data_a.extend((0..(48 * 1024)).map(|i| ((i * 29 + (i >> 8) * 131 + 11) & 0xFF) as u8));
+    let mut data_b = shared_hdr;
+    data_b.extend((0..(48 * 1024)).map(|i| ((i * 53 + (i >> 8) * 97 + 7) & 0xFF) as u8));
+
+    std::fs::write(&f_a, &data_a).unwrap();
+    std::fs::write(&f_b, &data_b).unwrap();
+
+    // `slice_size = 8192` -> slices 0 and 1 are identical across `alpha.bin` and `beta.bin`!
+    let par2_paths =
+        create_par2_set(&[f_a.clone(), f_b.clone()], dir.path(), "shared16k", 8192, &[(0, 2)])
+            .unwrap();
+    let sets = load_par2_files(&par2_paths).unwrap();
+    let set = sets.values().next().unwrap();
+
+    // Remove canonical files and place `beta`'s bytes at alphabetically FIRST extra path `aaa_obf1`
+    // and `alpha`'s bytes at alphabetically SECOND extra path `zzz_obf2`.
+    std::fs::remove_file(&f_a).unwrap();
+    std::fs::remove_file(&f_b).unwrap();
+    let obf_first = dir.path().join("aaa_obf1.dat");
+    let obf_second = dir.path().join("zzz_obf2.dat");
+    std::fs::write(&obf_first, &data_b).unwrap();
+    std::fs::write(&obf_second, &data_a).unwrap();
+
+    let vrep = verify_par2_set(set, dir.path(), None).unwrap();
+    assert_eq!(vrep.missing_or_damaged_slices, 0);
+    assert!(vrep.needs_repair);
+    let st_a = vrep.files.iter().find(|f| f.filename == "alpha.bin").unwrap();
+    let st_b = vrep.files.iter().find(|f| f.filename == "beta.bin").unwrap();
+    assert_eq!(st_a.matched_source_path.as_deref(), Some(obf_second.as_path()));
+    assert_eq!(st_b.matched_source_path.as_deref(), Some(obf_first.as_path()));
+
+    let rrep = repair_par2_set(set, dir.path(), &vrep, true).unwrap();
+    assert!(rrep.all_zero_copy_renames);
+    assert_eq!(std::fs::read(&f_a).unwrap(), data_a);
+    assert_eq!(std::fs::read(&f_b).unwrap(), data_b);
+
+    // Partial match case: `zzz_obf2.dat` has 1 damaged slice (7/8 valid slices of `alpha.bin`)
+    // vs `aaa_obf1.dat`'s 2/8 shared-header slices -> `alpha.bin` still claims `zzz_obf2.dat`!
+    std::fs::remove_file(&f_a).unwrap();
+    std::fs::remove_file(&f_b).unwrap();
+    let mut partial_a = data_a.clone();
+    partial_a[5 * 8192 + 42] ^= 0xFF;
+    std::fs::write(&obf_first, &data_b).unwrap();
+    std::fs::write(&obf_second, &partial_a).unwrap();
+
+    let vrep_partial = verify_par2_set(set, dir.path(), None).unwrap();
+    assert_eq!(vrep_partial.missing_or_damaged_slices, 1);
+    let st_a2 = vrep_partial
+        .files
+        .iter()
+        .find(|f| f.filename == "alpha.bin")
+        .unwrap();
+    let st_b2 = vrep_partial
+        .files
+        .iter()
+        .find(|f| f.filename == "beta.bin")
+        .unwrap();
+    assert_eq!(
+        st_a2.matched_source_path.as_deref(),
+        Some(obf_second.as_path())
+    );
+    assert_eq!(
+        st_b2.matched_source_path.as_deref(),
+        Some(obf_first.as_path())
+    );
+    let rrep2 = repair_par2_set(set, dir.path(), &vrep_partial, true).unwrap();
+    assert_eq!(rrep2.repaired_slices, 1);
+    assert_eq!(std::fs::read(&f_a).unwrap(), data_a);
+    assert_eq!(std::fs::read(&f_b).unwrap(), data_b);
+}
+
+#[test]
+fn test_streaming_par2_verifier_full_md5_mode_ignores_crc_only_cache() {
+    let dir = tempdir().unwrap();
+    let fpath = dir.path().join("stream_mode.bin");
+    let data: Vec<u8> = (0..16_384).map(|i| ((i * 37 + 13) & 0xFF) as u8).collect();
+    std::fs::write(&fpath, &data).unwrap();
+
+    let par2_paths =
+        create_par2_set(std::slice::from_ref(&fpath), dir.path(), "smode", 4096, &[(0, 1)])
+            .unwrap();
+    let sets = load_par2_files(&par2_paths).unwrap();
+    let set = sets.values().next().unwrap();
+
+    // 1. CRC32-only streaming cache (`feed_contiguous_range`) must NOT skip disk MD5 verification
+    //    when `verify_par2_set_with_mode(..., true)` (`full_md5_verify = true`) is requested.
+    let mut sv_crc = StreamingPar2Verifier::default();
+    sv_crc.register_set(set);
+    sv_crc.feed_contiguous_range("stream_mode.bin", 0, &data, data.len() as u64);
+    assert!(!sv_crc.verified_with_full_md5());
+
+    // Tamper slice 2 on disk (without recorded disk signature, simulating CRC32 collision / unguarded cache).
+    let mut tampered = data.clone();
+    tampered[2 * 4096 + 19] ^= 0xAA;
+    std::fs::write(&fpath, &tampered).unwrap();
+
+    let v_full = verify_par2_set_with_mode(set, dir.path(), Some(&sv_crc), true).unwrap();
+    assert!(v_full.needs_repair);
+    assert_eq!(v_full.missing_or_damaged_slices, 1);
+    assert_eq!(v_full.disk_reread_bytes, data.len() as u64);
+    assert!(!v_full.files[0].verified_without_reread);
+
+    // 2. Full-MD5 streaming cache (`feed_contiguous_range_with_mode(..., true)`) sets
+    //    `verified_with_full_md5() == true` and skips redundant disk reread on clean file.
+    std::fs::write(&fpath, &data).unwrap();
+    let mut sv_md5 = StreamingPar2Verifier::default();
+    sv_md5.register_set(set);
+    sv_md5.feed_contiguous_range_with_mode(
+        "stream_mode.bin",
+        0,
+        &data,
+        data.len() as u64,
+        None,
+        true,
+    );
+    sv_md5.record_file_disk_signature("stream_mode.bin", &fpath);
+    assert!(sv_md5.verified_with_full_md5());
+
+    let v_md5_cached = verify_par2_set_with_mode(set, dir.path(), Some(&sv_md5), true).unwrap();
+    assert!(!v_md5_cached.needs_repair);
+    assert_eq!(v_md5_cached.disk_reread_bytes, 0);
+    assert!(v_md5_cached.files[0].verified_without_reread);
+}

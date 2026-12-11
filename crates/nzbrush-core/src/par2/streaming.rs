@@ -793,11 +793,47 @@ pub struct StreamingPar2Verifier {
     /// Intentionally not persisted into `StreamingPar2Snapshot` (snapshots validate disk signatures
     /// via checkpoint records on restore).
     file_disk_sigs: HashMap<String, DiskFileSignature>,
+    /// True once at least one slice verdict was recorded via full MD5 + CRC32 verification.
+    saw_full_md5_verdicts: bool,
+    /// True once any slice verdict or partial CRC run was recorded via CRC32-only verification.
+    saw_crc_only_verdicts: bool,
     /// Count of slices verified directly from in-memory download stream (0 disk rereads).
     pub streaming_verified_slices: usize,
 }
 
 impl StreamingPar2Verifier {
+    /// Returns `true` when cached `Verified(true)` slice verdicts were computed exclusively
+    /// with `full_md5_verify == true` (never mixed with CRC32-only verdicts or partial CRC runs).
+    pub fn verified_with_full_md5(&self) -> bool {
+        self.saw_full_md5_verdicts && !self.saw_crc_only_verdicts
+    }
+
+    /// Verify in memory whether `fragments` completely cover and verify every PAR2 slice
+    /// spanning `[0, spec.length)`.
+    pub(crate) fn verify_all_slices_from_fragments(
+        spec: &Par2FileSpec,
+        fragments: &[Par2SliceCrcFragment],
+    ) -> bool {
+        if spec.length == 0 {
+            return true;
+        }
+        if spec.slice_size == 0 {
+            return false;
+        }
+        let num_slices = spec.length.div_ceil(spec.slice_size) as usize;
+        if spec.checksums.len() < num_slices {
+            return false;
+        }
+        let mut sv = Self::default();
+        sv.file_specs
+            .insert("__reconcile__".to_string(), Arc::new(spec.clone()));
+        sv.record_slice_crc_fragments("__reconcile__", fragments);
+        let Some(status) = sv.verified.get("__reconcile__") else {
+            return false;
+        };
+        (0..num_slices).all(|sidx| status.get(&sidx) == Some(&true))
+    }
+
     #[cfg(test)]
     pub(super) fn has_no_partial_crcs(&self) -> bool {
         self.partial_crcs.is_empty()
@@ -1271,6 +1307,10 @@ impl StreamingPar2Verifier {
         self.partial_crcs.remove(filename);
         self.restored_verified_fids.remove(filename);
         self.file_disk_sigs.remove(filename);
+        if self.verified.values().all(BTreeMap::is_empty) && self.partial_crcs.is_empty() {
+            self.saw_full_md5_verdicts = false;
+            self.saw_crc_only_verdicts = false;
+        }
     }
 
     /// Record the current on-disk metadata signature (`len`, `mtime`, and Unix `dev`/`ino`) for
@@ -1355,6 +1395,16 @@ impl StreamingPar2Verifier {
     /// Restore verified slice conclusions and in-progress partial CRC32 runs from a clean-shutdown
     /// snapshot. Registered PAR2 file specs are preserved.
     pub fn restore_snapshot(&mut self, snap: &StreamingPar2Snapshot) {
+        if !snap.verified.is_empty() {
+            if snap.full_md5_verified {
+                self.saw_full_md5_verdicts = true;
+            } else {
+                self.saw_crc_only_verdicts = true;
+            }
+        }
+        if !snap.partial_runs.is_empty() {
+            self.saw_crc_only_verdicts = true;
+        }
         for (fname, slices) in &snap.verified {
             let entry = self.verified.entry(fname.clone()).or_default();
             for &(sidx, ok) in slices {
@@ -1427,8 +1477,24 @@ impl StreamingPar2Verifier {
 
     /// Record pre-computed slice verification results produced off-thread by [`verify_par2_range`].
     pub fn record_verified_slices(&mut self, filename: &str, results: &[(usize, bool)]) {
+        self.record_verified_slices_with_mode(filename, results, false);
+    }
+
+    /// Record pre-computed slice verification results with an explicit flag indicating whether
+    /// those results were computed with `full_md5_verify == true`.
+    pub fn record_verified_slices_with_mode(
+        &mut self,
+        filename: &str,
+        results: &[(usize, bool)],
+        full_md5_verified: bool,
+    ) {
         if results.is_empty() {
             return;
+        }
+        if full_md5_verified {
+            self.saw_full_md5_verdicts = true;
+        } else {
+            self.saw_crc_only_verdicts = true;
         }
         let entry = self.verified.entry(filename.to_string()).or_default();
         for &(sidx, ok) in results {
@@ -1458,6 +1524,7 @@ impl StreamingPar2Verifier {
         if slice_size == 0 || spec.length == 0 {
             return;
         }
+        self.saw_crc_only_verdicts = true;
         let slice_size_usize = slice_size as usize;
 
         for frag in fragments {
@@ -1624,6 +1691,11 @@ impl StreamingPar2Verifier {
         let slice_size = spec.slice_size;
         if slice_size == 0 || data.is_empty() {
             return;
+        }
+        if full_md5_verify {
+            self.saw_full_md5_verdicts = true;
+        } else {
+            self.saw_crc_only_verdicts = true;
         }
         let end = offset.saturating_add(data.len() as u64);
         let first_slice = (offset / slice_size) as usize;

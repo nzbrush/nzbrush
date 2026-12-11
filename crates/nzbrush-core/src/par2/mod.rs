@@ -10,6 +10,7 @@ mod tests;
 mod tests_streaming;
 mod verify;
 mod verify_phase1;
+mod verify_phase2;
 
 pub(crate) use gf16::gf_mul_add_slice;
 pub(crate) use naming::split_dedup_stem_and_suffix;

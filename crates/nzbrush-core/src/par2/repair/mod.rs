@@ -97,6 +97,30 @@ pub(super) fn compute_repair_stripe_and_batch(
     (stripe_size, batch_cap)
 }
 
+fn verify_prefix_md5_streaming(
+    path: &Path,
+    prefix_len: u64,
+    expected_md5: &[u8; 16],
+) -> Result<(bool, u64)> {
+    let mut file = File::open(path)?;
+    if file.metadata()?.len() < prefix_len {
+        return Ok((false, 0));
+    }
+    let mut hasher = Md5::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut left = prefix_len;
+    let mut read_bytes = 0u64;
+    while left > 0 {
+        let want = (left as usize).min(buf.len());
+        file.read_exact(&mut buf[..want])?;
+        hasher.update(&buf[..want]);
+        left -= want as u64;
+        read_bytes += want as u64;
+    }
+    let actual: [u8; 16] = hasher.finalize().into();
+    Ok((actual == *expected_md5, read_bytes))
+}
+
 /// Repair damaged or missing slices in a PAR2 set with L1-tiled split-planar SIMD GF(2^16)
 /// multiply-accumulate, double-buffered disk I/O overlapped with persistent scoped workers,
 /// and cooperative cancellation support.
@@ -465,6 +489,51 @@ pub fn repair_par2_set_cancellable(
                 protected_targets.push(target_path.clone());
                 applied_zero_copy_renames.push((src_path.clone(), target_path.clone()));
                 repaired_files.push(desc.filename.clone());
+            } else if !reconstruct_files.contains(&desc.filename)
+                && !status_map
+                    .get(desc.filename.as_str())
+                    .is_some_and(|st| st.ignored || st.unsafe_path)
+            {
+                let target_path = safe_par2_target_path(work_dir, &desc.filename)?;
+                if std::fs::metadata(&target_path)
+                    .is_ok_and(|meta| meta.is_file() && meta.len() > desc.length)
+                {
+                    let (ok, read_b) =
+                        verify_prefix_md5_streaming(&target_path, desc.length, &desc.hash_full)?;
+                    disk_read_bytes += read_b;
+                    if !ok {
+                        return Err(NzbError::Par2("Post-repair MD5 verification failed".into()));
+                    }
+                    let t_sync = Instant::now();
+                    if in_place {
+                        let f = OpenOptions::new().read(true).write(true).open(&target_path)?;
+                        f.set_len(desc.length)?;
+                        f.sync_data()?;
+                    } else {
+                        let tmp_path = par2_temp_path_for_target(&target_path, work_dir);
+                        let mut src = File::open(&target_path)?;
+                        let mut dst = OpenOptions::new()
+                            .create(true)
+                            .truncate(true)
+                            .write(true)
+                            .open(&tmp_path)?;
+                        let mut left = desc.length;
+                        while left > 0 {
+                            let chunk = (left as usize).min(copy_buf.len());
+                            src.read_exact(&mut copy_buf[..chunk])?;
+                            dst.write_all(&copy_buf[..chunk])?;
+                            disk_read_bytes += chunk as u64;
+                            left -= chunk as u64;
+                        }
+                        dst.set_len(desc.length)?;
+                        dst.sync_data()?;
+                        drop(dst);
+                        atomic_rename_file(&tmp_path, &target_path, work_dir)?;
+                    }
+                    sync_dur += t_sync.elapsed();
+                    protected_targets.push(target_path);
+                    repaired_files.push(desc.filename.clone());
+                }
             }
         }
         repaired_files.sort();
@@ -1313,13 +1382,62 @@ pub fn repair_par2_set_cancellable(
     }
     drop(open_ro_files);
 
-    // Ensure exact target lengths & flush
+    // Ensure exact target lengths & flush (including truncating any oversized intact canonical
+    // files that were not already part of `rw_files`, `reconstruct_files`, or `zero_copy_renames`).
     let t_sync = Instant::now();
     for fid in &set.recovery_file_ids {
         if let Some(desc) = set.files.get(fid) {
             if let Some(f) = rw_files.get_mut(&desc.filename) {
                 f.set_len(desc.length)?;
                 f.sync_data()?;
+            } else if !reconstruct_files.contains(&desc.filename)
+                && !zero_copy_renames.contains_key(&desc.filename)
+                && !status_map
+                    .get(desc.filename.as_str())
+                    .is_some_and(|st| st.ignored || st.unsafe_path)
+            {
+                let target_path = safe_par2_target_path(work_dir, &desc.filename)?;
+                if std::fs::metadata(&target_path)
+                    .is_ok_and(|meta| meta.is_file() && meta.len() > desc.length)
+                {
+                    let (ok, read_b) =
+                        verify_prefix_md5_streaming(&target_path, desc.length, &desc.hash_full)?;
+                    disk_read_bytes += read_b;
+                    if !ok {
+                        return Err(NzbError::Par2("Post-repair MD5 verification failed".into()));
+                    }
+                    if in_place {
+                        let f = OpenOptions::new().read(true).write(true).open(&target_path)?;
+                        f.set_len(desc.length)?;
+                        f.sync_data()?;
+                        repaired_files_set.insert(desc.filename.clone());
+                    } else {
+                        let tmp_path = par2_temp_path_for_target(&target_path, work_dir);
+                        if let Some(parent) = tmp_path.parent() {
+                            std::fs::create_dir_all(parent)?;
+                        }
+                        temp_guard.track(tmp_path.clone());
+                        let mut src = File::open(&target_path)?;
+                        let mut dst = OpenOptions::new()
+                            .create(true)
+                            .truncate(true)
+                            .write(true)
+                            .open(&tmp_path)?;
+                        let mut copy_buf = vec![0u8; 256 * 1024];
+                        let mut left = desc.length;
+                        while left > 0 {
+                            let chunk = (left as usize).min(copy_buf.len());
+                            src.read_exact(&mut copy_buf[..chunk])?;
+                            dst.write_all(&copy_buf[..chunk])?;
+                            disk_read_bytes += chunk as u64;
+                            left -= chunk as u64;
+                        }
+                        dst.set_len(desc.length)?;
+                        dst.sync_data()?;
+                        reconstruct_files.insert(desc.filename.clone());
+                        repaired_files_set.insert(desc.filename.clone());
+                    }
+                }
             }
         }
     }

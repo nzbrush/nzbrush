@@ -226,7 +226,8 @@ fn verify_phase1_slice_range(
                 out.damaged.push(sidx);
             }
         } else {
-            out.ok_cnt += 1;
+            plan.damaged_flag.store(true, Ordering::Relaxed);
+            out.damaged.push(sidx);
         }
     }
 
@@ -306,7 +307,10 @@ pub(super) fn verify_par2_set_phase1_inner(
         }
 
         let cached_map = streaming.and_then(|sv| {
-            if !sv.disk_signature_matches(&desc.filename, &fpath) {
+            if (expected.is_none() && num_slices > 0)
+                || (full_md5_verify && !sv.verified_with_full_md5())
+                || !sv.disk_signature_matches(&desc.filename, &fpath)
+            {
                 return None;
             }
             sv.get_cached_slice_status_for_file(&desc.filename, fid)
@@ -391,7 +395,7 @@ pub(super) fn verify_par2_set_phase1_inner(
         let slices_per_task = ((4 * 1024 * 1024) / slice_size.max(1)).div_ceil(gw).max(1) * gw;
         let mut tasks: Vec<(usize, usize, usize)> = Vec::new();
         for (df_idx, df) in disk_files.iter().enumerate() {
-            if df.num_slices == 0 {
+            if df.num_slices == 0 || df.expected.is_none() {
                 tasks.push((df_idx, 0, 0));
             } else {
                 let mut s0 = 0usize;
@@ -592,12 +596,47 @@ pub(super) fn verify_par2_set_phase1_inner(
                 }
             }
 
-            if df.file_len > df.desc.length && damaged.is_empty() {
+            let mut needs_reconstruction = false;
+            if df.expected.is_none() && df.num_slices > 0 {
+                if df.file_len >= df.desc.length {
+                    let mut md5 = Md5::new();
+                    let mut stream_buf = vec![0u8; 256 * 1024];
+                    df.open_file.seek(SeekFrom::Start(0))?;
+                    let mut left = df.desc.length;
+                    while left > 0 {
+                        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                            return Err(NzbError::Cancelled);
+                        }
+                        let n = (left as usize).min(stream_buf.len());
+                        df.open_file.read_exact(&mut stream_buf[..n])?;
+                        file_reread_bytes += n as u64;
+                        md5.update(&stream_buf[..n]);
+                        left -= n as u64;
+                    }
+                    let actual_full: [u8; 16] = md5.finalize().into();
+                    if actual_full == df.desc.hash_full {
+                        ok_cnt = df.num_slices;
+                        damaged.clear();
+                        if df.file_len > df.desc.length {
+                            needs_reconstruction = true;
+                        }
+                    } else {
+                        ok_cnt = 0;
+                        damaged = (0..df.num_slices).collect();
+                    }
+                } else {
+                    ok_cnt = 0;
+                    damaged = (0..df.num_slices).collect();
+                }
+            } else if df.file_len > df.desc.length && damaged.is_empty() {
                 let mut md5 = Md5::new();
                 let mut stream_buf = vec![0u8; 256 * 1024];
                 df.open_file.seek(SeekFrom::Start(0))?;
                 let mut left = df.desc.length;
                 while left > 0 {
+                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        return Err(NzbError::Cancelled);
+                    }
                     let n = (left as usize).min(stream_buf.len());
                     df.open_file.read_exact(&mut stream_buf[..n])?;
                     file_reread_bytes += n as u64;
@@ -608,6 +647,8 @@ pub(super) fn verify_par2_set_phase1_inner(
                 if actual_full != df.desc.hash_full && df.num_slices > 0 {
                     damaged.push(df.num_slices - 1);
                     ok_cnt = ok_cnt.saturating_sub(1);
+                } else if actual_full == df.desc.hash_full {
+                    needs_reconstruction = true;
                 }
             }
 
@@ -623,7 +664,7 @@ pub(super) fn verify_par2_set_phase1_inner(
                 verified_without_reread: file_reread_bytes == 0,
                 matched_source_path: None,
                 relocated_slices: BTreeMap::new(),
-                needs_reconstruction: false,
+                needs_reconstruction,
                 unsafe_path: false,
                 ignored: false,
             });
@@ -635,7 +676,9 @@ pub(super) fn verify_par2_set_phase1_inner(
     let has_unsafe = file_statuses.iter().any(|f| f.unsafe_path);
     let needs_repair = missing_or_damaged > 0
         || has_unsafe
-        || file_statuses.iter().any(|f| f.needs_reconstruction);
+        || file_statuses
+            .iter()
+            .any(|f| !f.ignored && (f.needs_reconstruction || (!f.present && !f.unsafe_path)));
     let repairable =
         !has_unsafe && (!needs_repair || available_recovery_slices >= missing_or_damaged);
 

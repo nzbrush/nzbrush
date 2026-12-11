@@ -803,18 +803,52 @@ pub fn count_recovery_slices_for_set(paths: &[PathBuf], target_set_id: [u8; 16])
 /// falsely report usable recovery blocks.
 pub fn count_verified_recovery_slices_for_set(paths: &[PathBuf], target_set_id: [u8; 16]) -> usize {
     let mut tmp = Par2Set::new_empty(target_set_id);
-    load_recovery_slices_from_files(&mut tmp, paths).unwrap_or(0)
+    load_recovery_slices_and_metadata_from_files(&mut tmp, paths, false)
+        .map(|(n, _)| n)
+        .unwrap_or(0)
 }
 
 /// Parse PAR2 recovery packets for `set.set_id` from `paths` and merge any newly discovered
-/// recovery slices into `set` as file-backed descriptors, skipping already-loaded recovery exponents.
+/// recovery slices (and missing metadata packets) into `set` as file-backed descriptors, skipping
+/// already-loaded recovery exponents.
 /// Verifies packet MD5 checksums in parallel with bounded RAM when multiple new recovery packets
 /// are present. Returns the number of newly added recovery slices.
 pub fn load_recovery_slices_from_files(set: &mut Par2Set, paths: &[PathBuf]) -> Result<usize> {
+    load_recovery_slices_and_metadata_from_files(set, paths, true).map(|(added, _)| added)
+}
+
+fn set_missing_metadata_packet(set: &Par2Set, pkt_type: &[u8; 16], hdr: &[u8], want: usize) -> bool {
+    if pkt_type == TYPE_MAIN {
+        set.slice_size == 0 || set.recovery_file_ids.is_empty()
+    } else if pkt_type == TYPE_FILEDESC {
+        want < 80
+            || <[u8; 16]>::try_from(&hdr[64..80])
+                .map(|fid| !set.files.contains_key(&fid))
+                .unwrap_or(true)
+    } else if pkt_type == TYPE_IFSC {
+        want < 80
+            || <[u8; 16]>::try_from(&hdr[64..80])
+                .map(|fid| !set.checksums.contains_key(&fid))
+                .unwrap_or(true)
+    } else if pkt_type == TYPE_CREATOR {
+        set.creator.is_none()
+    } else {
+        false
+    }
+}
+
+pub(super) fn load_recovery_slices_and_metadata_from_files(
+    set: &mut Par2Set,
+    paths: &[PathBuf],
+    merge_missing_metadata: bool,
+) -> Result<(usize, bool)> {
     const SCAN_BUF_LEN: usize = 64 * 1024;
+    const MAX_DIRECT_META_PKT: u64 = 16 * 1024 * 1024;
     let before = set.recovery_slices.len();
+    let mut merged_structural_meta = false;
     let mut scan_buf = vec![0u8; SCAN_BUF_LEN];
-    let mut hdr = [0u8; 68];
+    let mut meta_buf: Vec<u8> = Vec::new();
+    let mut hdr = [0u8; 80];
 
     for p in paths {
         let Ok(mut file) = File::open(p) else {
@@ -834,7 +868,7 @@ pub fn load_recovery_slices_from_files(set: &mut Par2Set, paths: &[PathBuf]) -> 
             if file.seek(SeekFrom::Start(pos)).is_err() {
                 break;
             }
-            let want = if pos + 68 <= file_len { 68 } else { 64 };
+            let want = (file_len - pos).min(80) as usize;
             if file.read_exact(&mut hdr[..want]).is_err() {
                 break;
             }
@@ -869,6 +903,29 @@ pub fn load_recovery_slices_from_files(set: &mut Par2Set, paths: &[PathBuf]) -> 
                 if !set.recovery_slices.contains_key(&exponent) {
                     let expected_hash: [u8; 16] = hdr[16..32].try_into().unwrap();
                     candidates.push((pos, pkt_len, set_id, exponent, expected_hash));
+                }
+            } else if merge_missing_metadata
+                && is_known_metadata_packet_type(&pkt_type)
+                && pkt_len <= MAX_DIRECT_META_PKT
+                && set_missing_metadata_packet(set, &pkt_type, &hdr, want)
+            {
+                let expected_hash: [u8; 16] = hdr[16..32].try_into().unwrap();
+                let hash_len = (pkt_len - 32) as usize;
+                meta_buf.resize(hash_len, 0);
+                if file.seek(SeekFrom::Start(pos + 32)).is_err()
+                    || file.read_exact(&mut meta_buf).is_err()
+                {
+                    break;
+                }
+                let actual_hash: [u8; 16] = Md5::digest(&meta_buf).into();
+                if actual_hash != expected_hash {
+                    pos = pos.saturating_add(8);
+                    continue;
+                }
+                if apply_par2_metadata_packet(set, &pkt_type, &meta_buf[32..])
+                    && &pkt_type != TYPE_CREATOR
+                {
+                    merged_structural_meta = true;
                 }
             }
             pos = pos.saturating_add(pkt_len);
@@ -906,7 +963,7 @@ pub fn load_recovery_slices_from_files(set: &mut Par2Set, paths: &[PathBuf]) -> 
                 if file.seek(SeekFrom::Start(found)).is_err() {
                     break;
                 }
-                let want = if found + 68 <= file_len { 68 } else { 64 };
+                let want = (file_len - found).min(80) as usize;
                 if file.read_exact(&mut hdr[..want]).is_err() {
                     break;
                 }
@@ -940,12 +997,38 @@ pub fn load_recovery_slices_from_files(set: &mut Par2Set, paths: &[PathBuf]) -> 
                             }
                         }
                     }
+                } else if merge_missing_metadata
+                    && set_id == set.set_id
+                    && is_known_metadata_packet_type(&pkt_type)
+                    && pkt_len <= MAX_DIRECT_META_PKT
+                    && set_missing_metadata_packet(set, &pkt_type, &hdr, want)
+                {
+                    let expected_hash: [u8; 16] = hdr[16..32].try_into().unwrap();
+                    let hash_len = (pkt_len - 32) as usize;
+                    meta_buf.resize(hash_len, 0);
+                    if file.seek(SeekFrom::Start(found + 32)).is_ok()
+                        && file.read_exact(&mut meta_buf).is_ok()
+                    {
+                        let actual_hash: [u8; 16] = Md5::digest(&meta_buf).into();
+                        if actual_hash == expected_hash {
+                            if apply_par2_metadata_packet(set, &pkt_type, &meta_buf[32..])
+                                && &pkt_type != TYPE_CREATOR
+                            {
+                                merged_structural_meta = true;
+                            }
+                            cur = found.saturating_add(pkt_len);
+                            continue;
+                        }
+                    }
                 }
                 cur = found.saturating_add(8);
             }
         }
     }
-    Ok(set.recovery_slices.len().saturating_sub(before))
+    Ok((
+        set.recovery_slices.len().saturating_sub(before),
+        merged_structural_meta,
+    ))
 }
 
 pub(super) fn find_magic(haystack: &[u8]) -> Option<usize> {
