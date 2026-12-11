@@ -1,0 +1,949 @@
+mod binding;
+mod phase2_cache;
+
+use super::packets::*;
+use super::repair::*;
+use super::streaming::*;
+use super::verify::*;
+use crate::error::NzbError;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use tempfile::tempdir;
+
+#[test]
+fn test_repair_and_verify_cancellable_abort_immediately() {
+    let dir = tempdir().unwrap();
+    let f1 = dir.path().join("cancel.bin");
+    let data: Vec<u8> = (0..16_384).map(|i| ((i * 13 + 5) & 0xFF) as u8).collect();
+    std::fs::write(&f1, &data).unwrap();
+
+    let par2_paths = create_par2_set(
+        std::slice::from_ref(&f1),
+        dir.path(),
+        "cancel_test",
+        2048,
+        &[(0, 2)],
+    )
+    .unwrap();
+    let sets = load_par2_files(&par2_paths).unwrap();
+    let set = sets.values().next().unwrap();
+
+    // Corrupt slice 0 on disk
+    let mut corrupt = data.clone();
+    corrupt[0..64].fill(0xAA);
+    std::fs::write(&f1, &corrupt).unwrap();
+
+    let cancel = AtomicBool::new(true);
+    assert!(matches!(
+        verify_par2_set_cancellable(set, dir.path(), None, false, Some(&cancel)),
+        Err(NzbError::Cancelled)
+    ));
+
+    let vrep = verify_par2_set(set, dir.path(), None).unwrap();
+    assert!(vrep.needs_repair);
+    assert!(matches!(
+        repair_par2_set_cancellable(set, dir.path(), &vrep, true, 0, 64, Some(&cancel)),
+        Err(NzbError::Cancelled)
+    ));
+}
+
+#[test]
+fn test_file_backed_recovery_and_tight_memory_multi_stripe_repair() {
+    // Verify stripe + batch sizing across default and constrained memory budgets.
+    let (stripe_256, batch_256) = compute_repair_stripe_and_batch(768_000, 100, 256);
+    assert_eq!(stripe_256, 768_000);
+    assert_eq!(batch_256, 8);
+
+    let (stripe_64, batch_64) = compute_repair_stripe_and_batch(768_000, 140, 64);
+    assert!(
+        stripe_64 < 768_000,
+        "64 MiB budget must split into multiple stripes"
+    );
+    assert_eq!(stripe_64 % 2, 0);
+    let peak_64 = (2 * 140 + 2 * batch_64) * stripe_64;
+    assert!(
+        peak_64 <= 48 * 1024 * 1024,
+        "64 MiB budget peak buffer allocation ({peak_64}) exceeded 48 MiB effective cap"
+    );
+
+    let (stripe_1, batch_1) = compute_repair_stripe_and_batch(131_072, 10, 1);
+    assert!(
+        stripe_1 < 131_072,
+        "1 MiB budget must force multi-stripe repair"
+    );
+    assert_eq!(stripe_1 % 2, 0);
+    assert!((2 * 10 + 2 * batch_1) * stripe_1 <= 1024 * 1024);
+
+    // End-to-end file-backed recovery + multi-stripe repair at max_memory_mb = 1.
+    let dir = tempdir().unwrap();
+    let slice_size = 131_072u64; // 128 KiB -> forces >4 stripes with m = 10 and 1 MiB budget
+    let f1 = dir.path().join("alpha.bin");
+    let f2 = dir.path().join("beta.bin");
+    // 12 slices in alpha.bin (1.5 MiB) + partial trailing slice in beta.bin (4.3 slices)
+    let data1: Vec<u8> = (0..(12 * slice_size as usize))
+        .map(|i| ((i.wrapping_mul(31) ^ (i >> 7)) & 0xFF) as u8)
+        .collect();
+    let data2: Vec<u8> = (0..(4 * slice_size as usize + 37_123))
+        .map(|i| ((i.wrapping_mul(17).wrapping_add(113) ^ (i >> 5)) & 0xFF) as u8)
+        .collect();
+    std::fs::write(&f1, &data1).unwrap();
+    std::fs::write(&f2, &data2).unwrap();
+
+    let par2_paths = create_par2_set(
+        &[f1.clone(), f2.clone()],
+        dir.path(),
+        "tight_mem",
+        slice_size,
+        &[(0, 6), (6, 6)],
+    )
+    .unwrap();
+
+    // Inject leading junk + a corrupted fake recovery packet before the second volume's data
+    // to verify streaming file scanning handles misaligned magic and corrupted packets cleanly.
+    let vol2_path = par2_paths
+        .iter()
+        .find(|p| p.to_string_lossy().contains("vol06+06"))
+        .unwrap()
+        .clone();
+    let orig_vol2 = std::fs::read(&vol2_path).unwrap();
+    let mut mangled_vol2 = vec![0xDEu8; 97];
+    // Append a copy of the first packet with a flipped payload byte (bad MD5)
+    let first_pkt_len = u64::from_le_bytes(orig_vol2[8..16].try_into().unwrap()) as usize;
+    let mut corrupted_pkt = orig_vol2[..first_pkt_len].to_vec();
+    corrupted_pkt[first_pkt_len - 1] ^= 0xFF;
+    mangled_vol2.extend_from_slice(&corrupted_pkt);
+    mangled_vol2.extend_from_slice(&[0xADu8; 31]);
+    mangled_vol2.extend_from_slice(&orig_vol2);
+    std::fs::write(&vol2_path, &mangled_vol2).unwrap();
+
+    // Load index + first volume via load_par2_files, then merge second volume via
+    // load_recovery_slices_from_files. All slices must be File-backed.
+    let index_and_vol1: Vec<PathBuf> = par2_paths
+        .iter()
+        .filter(|p| *p != &vol2_path)
+        .cloned()
+        .collect();
+    let mut sets = load_par2_files(&index_and_vol1).unwrap();
+    let mut set = sets.drain().next().unwrap().1;
+    assert_eq!(set.recovery_slice_count(), 6);
+    assert!(set.recovery_slices.values().all(
+        |v| matches!(v, Par2RecoverySliceData::File { len, .. } if *len == slice_size as usize)
+    ));
+
+    let added =
+        load_recovery_slices_from_files(&mut set, std::slice::from_ref(&vol2_path)).unwrap();
+    assert_eq!(added, 6);
+    assert_eq!(set.recovery_slice_count(), 12);
+    assert!(set.recovery_slices.values().all(
+        |v| matches!(v, Par2RecoverySliceData::File { len, .. } if *len == slice_size as usize)
+    ));
+
+    // Corrupt 8 slices in alpha.bin and 2 slices (including the final partial slice) in beta.bin
+    // => m = 10 missing slices, exercising multi-stripe + 4-way MD5 + partial tail slice.
+    let mut bad1 = data1.clone();
+    for s_idx in [0usize, 1, 3, 4, 6, 7, 9, 11] {
+        let off = s_idx * slice_size as usize;
+        bad1[off..off + 256].fill(0x5A);
+    }
+    std::fs::write(&f1, &bad1).unwrap();
+
+    let mut bad2 = data2.clone();
+    bad2[slice_size as usize..slice_size as usize + 512].fill(0xC3);
+    let last_off = 4 * slice_size as usize;
+    bad2[last_off..last_off + 128].fill(0x99);
+    std::fs::write(&f2, &bad2).unwrap();
+
+    let vrep = verify_par2_set(&set, dir.path(), None).unwrap();
+    assert!(vrep.needs_repair);
+    assert!(vrep.repairable);
+    assert_eq!(vrep.missing_or_damaged_slices, 10);
+
+    let rrep = repair_par2_set_with_limits(&set, dir.path(), &vrep, true, 4, 1).unwrap();
+    assert_eq!(rrep.repaired_slices, 10);
+    assert!(rrep.verified_after_repair);
+    assert!(
+        rrep.stripes > 1,
+        "1 MiB budget on 128 KiB slices with m=10 must run multiple stripes (got {})",
+        rrep.stripes
+    );
+    assert_eq!(rrep.stripe_size, stripe_1);
+    assert_eq!(std::fs::read(&f1).unwrap(), data1);
+    assert_eq!(std::fs::read(&f2).unwrap(), data2);
+
+    let vrep_after = verify_par2_set(&set, dir.path(), None).unwrap();
+    assert!(!vrep_after.needs_repair);
+    assert_eq!(vrep_after.missing_or_damaged_slices, 0);
+}
+
+#[test]
+fn test_rolling_crc32_matches_crc32fast_every_offset() {
+    let data: Vec<u8> = (0..12_345)
+        .map(|i| ((i * 131 + (i >> 3) * 17 + 29) & 0xFF) as u8)
+        .collect();
+
+    // Small, odd, power-of-two, and large window sizes
+    for &w in &[1usize, 4, 7, 13, 64, 255, 513, 4096, 8193] {
+        let mut roller = RollingCrc32::new(w);
+        roller.reset(&data[..w]);
+        assert_eq!(
+            roller.value(),
+            crc32fast::hash(&data[..w]),
+            "initial window mismatch for w={w}"
+        );
+        for i in 0..(data.len() - w) {
+            let got = roller.roll(data[i], data[i + w]);
+            let expected = crc32fast::hash(&data[i + 1..i + 1 + w]);
+            assert_eq!(
+                got,
+                expected,
+                "rolling CRC32 mismatch for w={w} at offset {}",
+                i + 1
+            );
+        }
+    }
+}
+
+#[test]
+fn test_par2_recovers_obfuscated_renamed_file_with_zero_recovery_slices() {
+    let dir = tempdir().unwrap();
+    let f1 = dir.path().join("release_movie.mkv");
+    let f2 = dir.path().join("release_notes.nfo");
+    // > 16 KiB with partial tail slice, plus a small file < 16 KiB
+    let data1: Vec<u8> = (0..25_123)
+        .map(|i| ((i * 53 + (i >> 5) * 11 + 7) & 0xFF) as u8)
+        .collect();
+    let data2: Vec<u8> = (0..1_777).map(|i| ((i * 19 + 41) & 0xFF) as u8).collect();
+    std::fs::write(&f1, &data1).unwrap();
+    std::fs::write(&f2, &data2).unwrap();
+
+    // Generate index .par2 ONLY (0 recovery slices!)
+    let par2_paths =
+        create_par2_set(&[f1.clone(), f2.clone()], dir.path(), "obf_zero", 2048, &[]).unwrap();
+    let sets = load_par2_files(&par2_paths).unwrap();
+    let set = sets.values().next().unwrap();
+    assert_eq!(set.recovery_slice_count(), 0);
+
+    // Obfuscate filenames on disk
+    let obf1 = dir.path().join("a9f4c2e1b8074d61.bin");
+    let obf2 = dir.path().join("7c11e2a0098410ff.dat");
+    std::fs::rename(&f1, &obf1).unwrap();
+    std::fs::rename(&f2, &obf2).unwrap();
+
+    let vrep = verify_par2_set(set, dir.path(), None).unwrap();
+    assert_eq!(vrep.missing_or_damaged_slices, 0);
+    assert_eq!(vrep.valid_slices, vrep.total_slices);
+    assert!(vrep.needs_repair);
+    assert!(vrep.repairable);
+    assert!(vrep.files.iter().all(|f| f.needs_reconstruction));
+    assert!(vrep.files.iter().all(|f| f.matched_source_path.is_some()));
+
+    let rrep = repair_par2_set(set, dir.path(), &vrep, true).unwrap();
+    assert_eq!(rrep.repaired_slices, 0);
+    assert!(rrep.verified_after_repair);
+    assert_eq!(std::fs::read(&f1).unwrap(), data1);
+    assert_eq!(std::fs::read(&f2).unwrap(), data2);
+    assert!(!obf1.exists(), "obfuscated source file should be removed");
+    assert!(!obf2.exists(), "obfuscated source file should be removed");
+
+    // Subsequent verify should be clean with 0 repair needed
+    let vrep_after = verify_par2_set(set, dir.path(), None).unwrap();
+    assert!(!vrep_after.needs_repair);
+    assert_eq!(vrep_after.missing_or_damaged_slices, 0);
+}
+
+#[test]
+fn test_par2_recovers_renamed_and_damaged_file_with_rs_repair() {
+    let dir = tempdir().unwrap();
+    let f1 = dir.path().join("archive.r00");
+    let f2 = dir.path().join("archive.r01");
+    let slice_size = 2048u64;
+    // 12 full slices (24 KiB) + partial tail slice so `hash_16k` covers slices 0..8
+    // and every slice has distinct non-repeating content.
+    let data1: Vec<u8> = (0..(12 * slice_size as usize + 733))
+        .map(|i| {
+            ((i.wrapping_mul(71) ^ (i >> 8).wrapping_mul(37) ^ (i >> 12).wrapping_mul(19)) & 0xFF)
+                as u8
+        })
+        .collect();
+    let data2: Vec<u8> = (0..(4 * slice_size as usize))
+        .map(|i| ((i.wrapping_mul(29) ^ (i >> 9).wrapping_mul(53) ^ 17) & 0xFF) as u8)
+        .collect();
+    std::fs::write(&f1, &data1).unwrap();
+    std::fs::write(&f2, &data2).unwrap();
+
+    let par2_paths = create_par2_set(
+        &[f1.clone(), f2.clone()],
+        dir.path(),
+        "renamed_dmg",
+        slice_size,
+        &[(0, 2)],
+    )
+    .unwrap();
+    let sets = load_par2_files(&par2_paths).unwrap();
+    let set = sets.values().next().unwrap();
+
+    // Case A: Rename archive.r00 AND corrupt 2 slices beyond 16 KiB (slices 9 and 11)
+    // -> Step 2a `hash_16k` matches immediately, recovers 11 intact slices, RS repairs 2.
+    let mut damaged1 = data1.clone();
+    damaged1[9 * slice_size as usize + 100] ^= 0xFF;
+    damaged1[11 * slice_size as usize + 50] ^= 0xAA;
+    std::fs::remove_file(&f1).unwrap();
+    let obf1 = dir.path().join("deadbeef00112233");
+    std::fs::write(&obf1, &damaged1).unwrap();
+
+    let vrep = verify_par2_set(set, dir.path(), None).unwrap();
+    assert!(vrep.needs_repair);
+    assert!(vrep.repairable);
+    assert_eq!(vrep.missing_or_damaged_slices, 2);
+    let st1 = vrep
+        .files
+        .iter()
+        .find(|f| f.filename == "archive.r00")
+        .unwrap();
+    assert_eq!(st1.damaged_slices, vec![9, 11]);
+    assert_eq!(st1.matched_source_path.as_ref(), Some(&obf1));
+    assert!(st1.needs_reconstruction);
+
+    let rrep = repair_par2_set(set, dir.path(), &vrep, true).unwrap();
+    assert_eq!(rrep.repaired_slices, 2);
+    assert!(rrep.verified_after_repair);
+    assert_eq!(std::fs::read(&f1).unwrap(), data1);
+    assert_eq!(std::fs::read(&f2).unwrap(), data2);
+    assert!(!obf1.exists(), "consumed obfuscated file should be removed");
+
+    // Case B: Rename archive.r00 AND corrupt slice 0 (breaks `hash_16k`!) + slice 10
+    // -> Step 2b sliding window recovers all 11 intact slices (including tail slice 12), RS repairs 2.
+    let mut damaged_hdr = data1.clone();
+    damaged_hdr[42] ^= 0xFF;
+    damaged_hdr[10 * slice_size as usize + 99] ^= 0x55;
+    std::fs::remove_file(&f1).unwrap();
+    let obf2 = dir.path().join("cafebabe44556677");
+    std::fs::write(&obf2, &damaged_hdr).unwrap();
+
+    let vrep2 = verify_par2_set(set, dir.path(), None).unwrap();
+    assert!(vrep2.needs_repair);
+    assert!(vrep2.repairable);
+    assert_eq!(vrep2.missing_or_damaged_slices, 2);
+    let st2 = vrep2
+        .files
+        .iter()
+        .find(|f| f.filename == "archive.r00")
+        .unwrap();
+    assert_eq!(st2.damaged_slices, vec![0, 10]);
+    assert_eq!(st2.matched_source_path.as_ref(), Some(&obf2));
+    assert!(st2.needs_reconstruction);
+
+    let rrep2 = repair_par2_set(set, dir.path(), &vrep2, true).unwrap();
+    assert_eq!(rrep2.repaired_slices, 2);
+    assert!(rrep2.verified_after_repair);
+    assert_eq!(std::fs::read(&f1).unwrap(), data1);
+    assert!(!obf2.exists(), "consumed obfuscated file should be removed");
+}
+
+#[test]
+fn test_par2_sliding_window_recovers_byte_inserted_and_deleted_shifted_files() {
+    let dir = tempdir().unwrap();
+    let f_ins = dir.path().join("inserted.bin");
+    let f_del = dir.path().join("deleted.bin");
+    let slice_size = 1024u64;
+    // 8 full slices + partial tail slice in both files
+    let data_ins: Vec<u8> = (0..(8 * slice_size as usize + 317))
+        .map(|i| ((i.wrapping_mul(67) ^ (i >> 6).wrapping_mul(31) ^ 0x5A) & 0xFF) as u8)
+        .collect();
+    let data_del: Vec<u8> = (0..(8 * slice_size as usize + 511))
+        .map(|i| ((i.wrapping_mul(43) ^ (i >> 5).wrapping_mul(19) ^ 0xA5) & 0xFF) as u8)
+        .collect();
+    std::fs::write(&f_ins, &data_ins).unwrap();
+    std::fs::write(&f_del, &data_del).unwrap();
+
+    // Only 2 recovery slices total: 1 for the edited slice in `inserted.bin`, 1 for `deleted.bin`!
+    let par2_paths = create_par2_set(
+        &[f_ins.clone(), f_del.clone()],
+        dir.path(),
+        "shifted",
+        slice_size,
+        &[(0, 2)],
+    )
+    .unwrap();
+    let sets = load_par2_files(&par2_paths).unwrap();
+    let set = sets.values().next().unwrap();
+
+    // Insert 37 bytes in the middle of slice 2 of `inserted.bin` (shifting slices 3..=8 right by +37)
+    let mut shifted_ins = Vec::with_capacity(data_ins.len() + 37);
+    let ins_pos = 2 * slice_size as usize + 213;
+    shifted_ins.extend_from_slice(&data_ins[..ins_pos]);
+    shifted_ins.extend_from_slice(&[0xEEu8; 37]);
+    shifted_ins.extend_from_slice(&data_ins[ins_pos..]);
+    std::fs::write(&f_ins, &shifted_ins).unwrap();
+
+    // Delete 29 bytes in the middle of slice 3 of `deleted.bin` (shifting slices 4..=8 left by -29)
+    let mut shifted_del = Vec::with_capacity(data_del.len() - 29);
+    let del_pos = 3 * slice_size as usize + 400;
+    shifted_del.extend_from_slice(&data_del[..del_pos]);
+    shifted_del.extend_from_slice(&data_del[del_pos + 29..]);
+    std::fs::write(&f_del, &shifted_del).unwrap();
+
+    // Without sliding-window recovery, 7 + 6 = 13 slices would appear damaged (unrepairable with 2 blocks).
+    // With sliding-window recovery, ONLY slice 2 of `inserted.bin` and slice 3 of `deleted.bin` remain damaged!
+    let vrep = verify_par2_set(set, dir.path(), None).unwrap();
+    assert!(vrep.needs_repair);
+    assert!(vrep.repairable);
+    assert_eq!(vrep.missing_or_damaged_slices, 2);
+
+    let st_ins = vrep
+        .files
+        .iter()
+        .find(|f| f.filename == "inserted.bin")
+        .unwrap();
+    assert_eq!(st_ins.damaged_slices, vec![2]);
+    assert!(st_ins.needs_reconstruction);
+    assert_eq!(st_ins.relocated_slices[&3].byte_offset, 3 * slice_size + 37);
+    assert_eq!(st_ins.relocated_slices[&8].byte_offset, 8 * slice_size + 37);
+
+    let st_del = vrep
+        .files
+        .iter()
+        .find(|f| f.filename == "deleted.bin")
+        .unwrap();
+    assert_eq!(st_del.damaged_slices, vec![3]);
+    assert!(st_del.needs_reconstruction);
+    assert_eq!(st_del.relocated_slices[&4].byte_offset, 4 * slice_size - 29);
+    assert_eq!(st_del.relocated_slices[&8].byte_offset, 8 * slice_size - 29);
+
+    let rrep = repair_par2_set(set, dir.path(), &vrep, true).unwrap();
+    assert_eq!(rrep.repaired_slices, 2);
+    assert!(rrep.verified_after_repair);
+    assert_eq!(std::fs::read(&f_ins).unwrap(), data_ins);
+    assert_eq!(std::fs::read(&f_del).unwrap(), data_del);
+
+    let vrep_after = verify_par2_set(set, dir.path(), None).unwrap();
+    assert!(!vrep_after.needs_repair);
+    assert_eq!(vrep_after.missing_or_damaged_slices, 0);
+}
+
+#[test]
+fn test_par2_sliding_window_respects_cancellation() {
+    let dir = tempdir().unwrap();
+    let f1 = dir.path().join("cancel_shift.bin");
+    let slice_size = 4096u64;
+    let data: Vec<u8> = (0..(16 * slice_size as usize))
+        .map(|i| ((i.wrapping_mul(37) + 13) & 0xFF) as u8)
+        .collect();
+    std::fs::write(&f1, &data).unwrap();
+
+    let par2_paths = create_par2_set(
+        std::slice::from_ref(&f1),
+        dir.path(),
+        "cancel_slide",
+        slice_size,
+        &[],
+    )
+    .unwrap();
+    let sets = load_par2_files(&par2_paths).unwrap();
+    let set = sets.values().next().unwrap();
+
+    // Direct sliding-window scanner cancellation check
+    let extra = dir.path().join("large_extra.dat");
+    let junk: Vec<u8> = vec![0x42u8; 512 * 1024];
+    std::fs::write(&extra, &junk).unwrap();
+
+    let mut roller = RollingCrc32::new(slice_size as usize);
+    let mut full_crc_map: FullSliceCrcMap = HashMap::new();
+    full_crc_map.insert(0xDEAD_BEEF, vec![(0, 0, [0u8; 16])]);
+    let mut crc_bitmap: Crc32Bitmap = [0u64; 4096];
+    crc_bitmap_set(&mut crc_bitmap, 0xDEAD_BEEF);
+    let mut still_damaged = std::collections::HashSet::from([(0usize, 0usize)]);
+    let mut hits = Vec::new();
+    let mut scan_buf = Vec::new();
+    let mut reread_bytes = 0u64;
+    let mut last_match_end = None;
+    let cancel = AtomicBool::new(true);
+    let mut ctx = SlidingScanContext {
+        slice_size: slice_size as usize,
+        crc_bitmap: &crc_bitmap,
+        full_crc_map: &full_crc_map,
+        still_damaged: &mut still_damaged,
+        hits: &mut hits,
+        cancel: Some(&cancel),
+    };
+    let res = scan_file_range_sliding_window(
+        &extra,
+        0,
+        junk.len() as u64,
+        &mut scan_buf,
+        &mut roller,
+        &mut ctx,
+        &mut reread_bytes,
+        &mut last_match_end,
+    );
+    assert!(matches!(res, Err(NzbError::Cancelled)));
+    assert_eq!(reread_bytes, 0);
+
+    // Also test cancellation during pure-reconstruction (`m == 0`) repair
+    let obf = dir.path().join("obf_cancel.dat");
+    std::fs::rename(&f1, &obf).unwrap();
+    let vrep = verify_par2_set(set, dir.path(), None).unwrap();
+    assert!(vrep.needs_repair);
+    assert_eq!(vrep.missing_or_damaged_slices, 0);
+    let rep_res = repair_par2_set_cancellable(set, dir.path(), &vrep, true, 0, 64, Some(&cancel));
+    assert!(matches!(rep_res, Err(NzbError::Cancelled)));
+    assert!(obf.exists(), "cancelled repair must not remove source file");
+}
+
+#[test]
+fn test_par2_safe_target_paths_and_non_fatal_unsafe_filenames() {
+    let parent_dir = tempdir().unwrap();
+    let work_dir = parent_dir.path().join("work");
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    // Valid filenames including consecutive dots and nested relative subdirs (`/` and `\`)
+    assert_eq!(
+        safe_par2_target_path(&work_dir, "Show..S01E01.bin").unwrap(),
+        work_dir.join("Show..S01E01.bin")
+    );
+    assert_eq!(
+        safe_par2_target_path(&work_dir, "Name...mkv").unwrap(),
+        work_dir.join("Name...mkv")
+    );
+    assert_eq!(
+        safe_par2_target_path(&work_dir, "sub/C.bin").unwrap(),
+        work_dir.join("sub").join("C.bin")
+    );
+    assert_eq!(
+        safe_par2_target_path(&work_dir, "sub\\C.bin").unwrap(),
+        work_dir.join("sub").join("C.bin")
+    );
+
+    // Traversal/absolute paths are sanitized strictly inside `work_dir` (matching par2cmdline)
+    assert_eq!(
+        safe_par2_target_path(&work_dir, "../escape.bin").unwrap(),
+        work_dir.join("%2E%2E").join("escape.bin")
+    );
+    assert_eq!(
+        safe_par2_target_path(&work_dir, "/etc/passwd").unwrap(),
+        work_dir.join("etc").join("passwd")
+    );
+    assert_eq!(
+        safe_par2_target_path(&work_dir, "a\\..\\b.bin").unwrap(),
+        work_dir.join("a").join("%2E%2E").join("b.bin")
+    );
+    assert_eq!(
+        safe_par2_target_path(&work_dir, "C:\\dir\\file.bin").unwrap(),
+        work_dir.join("C%3A").join("dir").join("file.bin")
+    );
+    assert_eq!(
+        safe_par2_target_path(&work_dir, "..").unwrap(),
+        work_dir.join("%2E%2E")
+    );
+    assert_eq!(
+        safe_par2_target_path(&work_dir, "/").unwrap(),
+        work_dir.join("%2F")
+    );
+
+    // Truly unrepresentable filenames are still rejected cleanly
+    let bad_names = ["bad\0name", ".", ""];
+    for bad in bad_names {
+        assert!(
+            safe_par2_target_path(&work_dir, bad).is_err(),
+            "expected safe_par2_target_path to reject {bad:?}"
+        );
+    }
+
+    // End-to-end verify + repair for valid filenames containing `..` and relative subdirs
+    let slice_size = 1024u64;
+    let data_dots: Vec<u8> = (0..4096).map(|i| ((i * 17 + 3) & 0xFF) as u8).collect();
+    let data_ellip: Vec<u8> = (0..3500).map(|i| ((i * 29 + 7) & 0xFF) as u8).collect();
+    let data_sub_unix: Vec<u8> = (0..4096).map(|i| ((i * 41 + 11) & 0xFF) as u8).collect();
+    let data_sub_win: Vec<u8> = (0..4096).map(|i| ((i * 53 + 13) & 0xFF) as u8).collect();
+
+    let p_dots = work_dir.join("Show..S01E01.bin");
+    let p_ellip = work_dir.join("Name...mkv");
+    let p_tmp_c = work_dir.join("C.bin");
+    let p_tmp_d = work_dir.join("D.bin");
+    std::fs::write(&p_dots, &data_dots).unwrap();
+    std::fs::write(&p_ellip, &data_ellip).unwrap();
+    std::fs::write(&p_tmp_c, &data_sub_unix).unwrap();
+    std::fs::write(&p_tmp_d, &data_sub_win).unwrap();
+
+    let par2_paths = create_par2_set(
+        &[
+            p_dots.clone(),
+            p_ellip.clone(),
+            p_tmp_c.clone(),
+            p_tmp_d.clone(),
+        ],
+        &work_dir,
+        "valid_names",
+        slice_size,
+        &[(0, 4)],
+    )
+    .unwrap();
+    let mut sets = load_par2_files(&par2_paths).unwrap();
+    let mut set = sets.drain().next().unwrap().1;
+
+    // Re-target C.bin -> "sub/C.bin" and D.bin -> "sub\\D.bin" in metadata
+    for desc in set.files.values_mut() {
+        if desc.filename == "C.bin" {
+            desc.filename = "sub/C.bin".to_string();
+        } else if desc.filename == "D.bin" {
+            desc.filename = "sub\\D.bin".to_string();
+        }
+    }
+    // Move C.bin into `sub/C.bin` and damage 1 slice; leave D.bin obfuscated at top-level
+    // so repair must create `sub/` (and reconstruct/rename both into `sub/`).
+    let sub_dir = work_dir.join("sub");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    let sub_c = sub_dir.join("C.bin");
+    let mut dmg_c = data_sub_unix.clone();
+    dmg_c[512] ^= 0xFF;
+    std::fs::write(&sub_c, &dmg_c).unwrap();
+    std::fs::remove_file(&p_tmp_c).unwrap();
+
+    // Damage 1 slice in `Show..S01E01.bin` as well
+    let mut dmg_dots = data_dots.clone();
+    dmg_dots[100] ^= 0xAA;
+    std::fs::write(&p_dots, &dmg_dots).unwrap();
+
+    // Obfuscate D.bin to trigger subdirectory creation/rename on Windows-style `sub\D.bin`
+    let obf_d = work_dir.join("obf_win_sub.dat");
+    std::fs::rename(&p_tmp_d, &obf_d).unwrap();
+
+    let vrep = verify_par2_set_cancellable(&set, &work_dir, None, false, None).unwrap();
+    assert!(vrep.needs_repair);
+    assert!(vrep.repairable);
+    assert_eq!(vrep.missing_or_damaged_slices, 2);
+    assert!(vrep.files.iter().all(|f| !f.unsafe_path));
+
+    let rrep = repair_par2_set_cancellable(&set, &work_dir, &vrep, true, 0, 64, None).unwrap();
+    assert_eq!(rrep.repaired_slices, 2);
+    assert!(rrep.verified_after_repair);
+    assert_eq!(std::fs::read(&p_dots).unwrap(), data_dots);
+    assert_eq!(std::fs::read(&p_ellip).unwrap(), data_ellip);
+    assert_eq!(std::fs::read(&sub_c).unwrap(), data_sub_unix);
+    assert_eq!(std::fs::read(sub_dir.join("D.bin")).unwrap(), data_sub_win);
+    assert!(!obf_d.exists());
+
+    // A PAR2 set containing `A.bin` + `../X.bin` (with `XXXX.bin` on disk) must
+    // sanitize `../X.bin` to `work_dir/%2E%2E/X.bin`, repair `A.bin` if damaged, never
+    // touch parent directory, and complete cleanly!
+    {
+        let p35_dir = parent_dir.path().join("p35_work");
+        std::fs::create_dir_all(&p35_dir).unwrap();
+        let data_a: Vec<u8> = (0..4096).map(|i| ((i * 13 + 5) & 0xFF) as u8).collect();
+        let data_x: Vec<u8> = (0..4096).map(|i| ((i * 29 + 7) & 0xFF) as u8).collect();
+        let fa = p35_dir.join("A.bin");
+        let fx = p35_dir.join("XXXX.bin");
+        std::fs::write(&fa, &data_a).unwrap();
+        std::fs::write(&fx, &data_x).unwrap();
+        let par2_p35 =
+            create_par2_set(&[fa.clone(), fx.clone()], &p35_dir, "p35", 1024, &[(0, 2)]).unwrap();
+        let mut psets = load_par2_files(&par2_p35).unwrap();
+        let mut pset = psets.drain().next().unwrap().1;
+        for desc in pset.files.values_mut() {
+            if desc.filename == "XXXX.bin" {
+                desc.filename = "../X.bin".to_string();
+            }
+        }
+        // Damage 1 slice in A.bin while XXXX.bin is intact under its obfuscated name
+        let mut dmg_a = data_a.clone();
+        dmg_a[100] ^= 0xFF;
+        std::fs::write(&fa, &dmg_a).unwrap();
+
+        let vrep = verify_par2_set_cancellable(&pset, &p35_dir, None, false, None).unwrap();
+        assert!(vrep.needs_repair);
+        assert!(vrep.repairable);
+        assert_eq!(vrep.missing_or_damaged_slices, 1);
+
+        let rrep = repair_par2_set_cancellable(&pset, &p35_dir, &vrep, true, 0, 64, None).unwrap();
+        assert_eq!(rrep.repaired_slices, 1);
+        assert!(rrep.verified_after_repair);
+        assert_eq!(std::fs::read(&fa).unwrap(), data_a);
+        assert_eq!(
+            std::fs::read(p35_dir.join("%2E%2E").join("X.bin")).unwrap(),
+            data_x
+        );
+        assert!(!parent_dir.path().join("X.bin").exists());
+    }
+
+    // Now verify truly unrepresentable filenames (`"bad\0name"`, `"."`, `""`):
+    // `verify_par2_set_cancellable` MUST return Ok (non-fatal!) with `unsafe_path == true`
+    // and `repairable == false`, and repair MUST refuse to write outside `work_dir`.
+    let unsafe_dir = parent_dir.path().join("unsafe_work");
+    std::fs::create_dir_all(&unsafe_dir).unwrap();
+    let f_safe = unsafe_dir.join("safe.bin");
+    let data_safe: Vec<u8> = (0..4096).map(|i| (i * 11) as u8).collect();
+    std::fs::write(&f_safe, &data_safe).unwrap();
+
+    let par2_unsafe = create_par2_set(
+        std::slice::from_ref(&f_safe),
+        &unsafe_dir,
+        "unsafe_set",
+        1024,
+        &[(0, 4)],
+    )
+    .unwrap();
+    let mut usets = load_par2_files(&par2_unsafe).unwrap();
+    let mut uset = usets.drain().next().unwrap().1;
+    let fid = uset.recovery_file_ids[0];
+
+    let forged_report = Par2VerifyReport {
+        set_id: uset.set_id_hex(),
+        total_slices: 4,
+        valid_slices: 0,
+        missing_or_damaged_slices: 4,
+        available_recovery_slices: 4,
+        repairable: true,
+        needs_repair: true,
+        disk_reread_bytes: 0,
+        files: Vec::new(),
+        full_md5_verified: false,
+    };
+
+    for bad_name in bad_names {
+        uset.files.get_mut(&fid).unwrap().filename = bad_name.to_string();
+        let vrep = verify_par2_set_cancellable(&uset, &unsafe_dir, None, false, None)
+            .unwrap_or_else(|e| {
+                panic!("verify must not fail with Err on unsafe filename {bad_name:?}: {e}")
+            });
+        assert!(
+            vrep.needs_repair,
+            "unsafe filename {bad_name:?} should need repair"
+        );
+        assert!(
+            !vrep.repairable,
+            "unsafe filename {bad_name:?} must not be marked repairable"
+        );
+        assert_eq!(vrep.files.len(), 1);
+        assert!(vrep.files[0].unsafe_path);
+        assert!(!vrep.files[0].present);
+        assert!(!vrep.files[0].needs_reconstruction);
+        assert_eq!(vrep.files[0].valid_slices, 0);
+
+        // Even with a forged `repairable: true` report, repair must refuse and never escape!
+        assert!(
+            repair_par2_set_cancellable(&uset, &unsafe_dir, &vrep, true, 0, 64, None).is_err(),
+            "repair must reject unrepairable unsafe filename {bad_name:?}"
+        );
+        assert!(
+            repair_par2_set_cancellable(&uset, &unsafe_dir, &forged_report, true, 0, 64, None)
+                .is_err(),
+            "repair must reject unsafe filename {bad_name:?} even with forged report"
+        );
+        assert!(
+            !parent_dir.path().join("escape.bin").exists(),
+            "repair must never write outside work_dir"
+        );
+    }
+}
+
+#[test]
+fn test_par2_zero_copy_rename_preserves_inode_and_reads_zero_bytes() {
+    let dir = tempdir().unwrap();
+    let slice_size = 4096u64;
+    // 64 KiB + partial tail slice so `hash_16k` and multi-slice sequential pass are exercised
+    let data: Vec<u8> = (0..(16 * slice_size as usize + 517))
+        .map(|i| ((i.wrapping_mul(61) ^ (i >> 7).wrapping_mul(23) ^ 0x3C) & 0xFF) as u8)
+        .collect();
+
+    for full_md5 in [false, true] {
+        let sub = dir
+            .path()
+            .join(if full_md5 { "full_md5" } else { "crc_first" });
+        std::fs::create_dir_all(&sub).unwrap();
+        let target = sub.join("movie_release.mkv");
+        std::fs::write(&target, &data).unwrap();
+
+        let par2_paths = create_par2_set(
+            std::slice::from_ref(&target),
+            &sub,
+            "zerocopy",
+            slice_size,
+            &[],
+        )
+        .unwrap();
+        let sets = load_par2_files(&par2_paths).unwrap();
+        let set = sets.values().next().unwrap();
+
+        let obf = sub.join("9f8e7d6c5b4a3210.bin");
+        std::fs::rename(&target, &obf).unwrap();
+
+        #[cfg(unix)]
+        let orig_ino = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(&obf).unwrap().ino()
+        };
+
+        let vrep = verify_par2_set_cancellable(set, &sub, None, full_md5, None).unwrap();
+        assert!(vrep.needs_repair);
+        assert!(vrep.repairable);
+        assert_eq!(vrep.missing_or_damaged_slices, 0);
+        assert_eq!(vrep.files[0].matched_source_path.as_ref(), Some(&obf));
+        // Single sequential read pass (+ 16 KiB hash_16k), never 2x file length
+        assert!(
+            vrep.disk_reread_bytes <= (data.len() as u64) + 16_384,
+            "Phase 2a should read renamed file in a single pass (got {} bytes for {} byte file)",
+            vrep.disk_reread_bytes,
+            data.len()
+        );
+
+        let rrep = repair_par2_set(set, &sub, &vrep, true).unwrap();
+        assert_eq!(rrep.repaired_slices, 0);
+        assert!(rrep.verified_after_repair);
+        assert_eq!(
+            rrep.disk_read_bytes, 0,
+            "pure rename must be zero-copy (disk_read_bytes == 0, full_md5={full_md5})"
+        );
+        assert_eq!(rrep.repaired_files, vec!["movie_release.mkv".to_string()]);
+        assert!(target.is_file());
+        assert!(!obf.exists());
+        assert_eq!(std::fs::read(&target).unwrap(), data);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(
+                std::fs::metadata(&target).unwrap().ino(),
+                orig_ino,
+                "zero-copy rename must preserve inode (full_md5={full_md5})"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_par2_phase2_exclusion_skips_other_sets_files() {
+    let dir = tempdir().unwrap();
+    let slice_size = 2048u64;
+
+    // Set A: small file that will be damaged
+    let file_a = dir.path().join("set_a.bin");
+    let data_a: Vec<u8> = (0..(6 * slice_size as usize))
+        .map(|i| ((i.wrapping_mul(31) ^ (i >> 6).wrapping_mul(17) ^ 0x11) & 0xFF) as u8)
+        .collect();
+    std::fs::write(&file_a, &data_a).unwrap();
+
+    // Set B: much larger intact file owned by a separate PAR2 set in the same directory
+    let file_b = dir.path().join("set_b_large.bin");
+    let data_b: Vec<u8> = (0..(128 * slice_size as usize))
+        .map(|i| ((i.wrapping_mul(73) ^ (i >> 8).wrapping_mul(41) ^ 0x99) & 0xFF) as u8)
+        .collect();
+    std::fs::write(&file_b, &data_b).unwrap();
+
+    let par2_a = create_par2_set(
+        std::slice::from_ref(&file_a),
+        dir.path(),
+        "set_a",
+        slice_size,
+        &[(0, 2)],
+    )
+    .unwrap();
+    let par2_b = create_par2_set(
+        std::slice::from_ref(&file_b),
+        dir.path(),
+        "set_b",
+        slice_size,
+        &[(0, 1)],
+    )
+    .unwrap();
+
+    let sets_a = load_par2_files(&par2_a).unwrap();
+    let set_a = sets_a.values().next().unwrap();
+    let sets_b = load_par2_files(&par2_b).unwrap();
+    let set_b = sets_b.values().next().unwrap();
+
+    // Corrupt 1 slice in Set A so Phase 2b would scan all non-excluded extra files
+    let mut dmg_a = data_a.clone();
+    dmg_a[2 * slice_size as usize + 123] ^= 0xFF;
+    std::fs::write(&file_a, &dmg_a).unwrap();
+
+    // Run Phase 1 on both sets
+    let mut vrep_a =
+        verify_par2_set_phase1_cancellable(set_a, dir.path(), None, false, None).unwrap();
+    let vrep_b = verify_par2_set_phase1_cancellable(set_b, dir.path(), None, false, None).unwrap();
+    assert!(vrep_a.needs_repair);
+    assert_eq!(vrep_a.missing_or_damaged_slices, 1);
+    assert!(!vrep_b.needs_repair);
+
+    let owned_by_b = par2_report_owned_paths(dir.path(), &vrep_b);
+    assert_eq!(owned_by_b, vec![file_b.clone()]);
+    let exclude: HashSet<PathBuf> = owned_by_b.into_iter().collect();
+
+    // Run Phase 2 on Set A WITH Set B's owned files excluded: Set B must NOT be read!
+    let reread_before_p2 = vrep_a.disk_reread_bytes;
+    verify_par2_set_phase2_cancellable(set_a, dir.path(), &mut vrep_a, &exclude, None).unwrap();
+    assert_eq!(
+        vrep_a.disk_reread_bytes, reread_before_p2,
+        "Phase 2 with exclusions must not read excluded set B file"
+    );
+
+    // Also test combined `verify_par2_set_with_exclusions_cancellable` vs unexcluded verify
+    let vrep_with_excl =
+        verify_par2_set_with_exclusions_cancellable(set_a, dir.path(), None, false, &exclude, None)
+            .unwrap();
+    let vrep_no_excl = verify_par2_set_cancellable(set_a, dir.path(), None, false, None).unwrap();
+    assert!(
+        vrep_with_excl.disk_reread_bytes < data_b.len() as u64,
+        "excluded verify must not include set_b_large.bin ({} bytes), got {}",
+        data_b.len(),
+        vrep_with_excl.disk_reread_bytes
+    );
+    assert!(
+        vrep_no_excl.disk_reread_bytes >= vrep_with_excl.disk_reread_bytes + data_b.len() as u64,
+        "unexcluded verify should have scanned set_b_large.bin"
+    );
+}
+
+#[test]
+fn test_large_slice_chunked_multilane_and_parallel_phase1_verify() {
+    // 6 x 1.5 MiB slices = 9 MiB (> 4 MiB threshold and slice_size > 1 MiB) exercises BOTH
+    // chunked multi-lane `verify_slice_group_at` AND multi-threaded Phase 1 verification.
+    let dir = tempdir().unwrap();
+    let slice_size = 1_572_864u64; // 1.5 MiB
+    let file_path = dir.path().join("large_slices.bin");
+    let total_len = (6 * slice_size as usize) + 65_536; // 6 full slices + 1 partial tail slice
+    let data: Vec<u8> = (0..total_len)
+        .map(|i| ((i.wrapping_mul(131).wrapping_add(17) ^ (i >> 9)) & 0xFF) as u8)
+        .collect();
+    std::fs::write(&file_path, &data).unwrap();
+
+    let par2_paths = create_par2_set(
+        std::slice::from_ref(&file_path),
+        dir.path(),
+        "large_multilane",
+        slice_size,
+        &[(0, 2)],
+    )
+    .unwrap();
+    let sets = load_par2_files(&par2_paths).unwrap();
+    let set = sets.values().next().unwrap();
+
+    let v1 =
+        verify_par2_set_with_threads_cancellable(set, dir.path(), None, true, 1, None).unwrap();
+    let v4 =
+        verify_par2_set_with_threads_cancellable(set, dir.path(), None, true, 4, None).unwrap();
+    assert!(!v1.needs_repair);
+    assert!(!v4.needs_repair);
+    assert_eq!(v1.valid_slices, 7);
+    assert_eq!(v4.valid_slices, 7);
+    assert_eq!(v1.disk_reread_bytes, total_len as u64);
+    assert_eq!(v4.disk_reread_bytes, total_len as u64);
+
+    // Corrupt slice 3 inside the 6-slice chunked multi-lane group and verify detection + repair
+    let mut damaged = data.clone();
+    damaged[3 * (slice_size as usize) + 900_123] ^= 0x80;
+    std::fs::write(&file_path, &damaged).unwrap();
+
+    let vd1 = verify_par2_set_phase1_with_threads_cancellable(set, dir.path(), None, true, 1, None)
+        .unwrap();
+    let vd4 = verify_par2_set_phase1_with_threads_cancellable(set, dir.path(), None, true, 4, None)
+        .unwrap();
+    assert_eq!(vd1.files[0].damaged_slices, vec![3]);
+    assert_eq!(vd4.files[0].damaged_slices, vec![3]);
+    assert_eq!(vd1.disk_reread_bytes, vd4.disk_reread_bytes);
+
+    let rrep = repair_par2_set_cancellable(set, dir.path(), &vd4, true, 2, 64, None).unwrap();
+    assert_eq!(rrep.repaired_slices, 1);
+    assert!(rrep.verified_after_repair);
+    assert_eq!(std::fs::read(&file_path).unwrap(), data);
+}

@@ -1306,6 +1306,9 @@ pub struct Config {
     pub schedules: Vec<ScheduleItem>,
 }
 
+/// Default filename for the active rotating log file.
+pub const LOG_FILE_NAME: &str = "nzbrush.log";
+
 impl Config {
     pub fn with_base_dir(base: impl AsRef<Path>) -> Self {
         let base = base.as_ref();
@@ -1485,7 +1488,7 @@ impl Config {
 
     /// Resolve the active rotating log file path (`<effective_log_dir>/nzbrush.log`).
     pub fn log_file_path(&self) -> PathBuf {
-        self.effective_log_dir().join(crate::logging::LOG_FILE_NAME)
+        self.effective_log_dir().join(LOG_FILE_NAME)
     }
 
     /// Returns all effective allowed root directories for filesystem safety checks.

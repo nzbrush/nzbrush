@@ -1,0 +1,686 @@
+use super::super::ingest::sanitize_log_filename;
+use super::super::*;
+
+impl NzbEngine {
+    /// Test an NNTP provider configuration without mutating saved configuration.
+    pub async fn test_server_connection(&self, candidate: &ServerConfig) -> ServerTestResult {
+        let cfg = self.config_snapshot();
+        let started = Instant::now();
+        let timeout = Duration::from_secs(candidate.timeout_secs.clamp(2, 15));
+        let mut test_cfg = candidate.clone();
+        test_cfg.timeout_secs = timeout.as_secs();
+        match tokio::time::timeout(
+            timeout + Duration::from_secs(1),
+            NntpConnection::connect(&test_cfg, &cfg.proxy),
+        )
+        .await
+        {
+            Ok(Ok(conn)) => {
+                let latency_ms = started.elapsed().as_millis() as u64;
+                conn.quit().await;
+                self.record_log(
+                    1,
+                    "servers",
+                    &format!(
+                        "Connection test succeeded for '{}' ({}:{}) in {} ms",
+                        test_cfg.name, test_cfg.host, test_cfg.port, latency_ms
+                    ),
+                );
+                ServerTestResult {
+                    ok: true,
+                    category: "ok".into(),
+                    message: format!(
+                        "Connected to {}:{} ({}) in {} ms",
+                        test_cfg.host,
+                        test_cfg.port,
+                        if test_cfg.ssl { "TLS" } else { "Plain" },
+                        latency_ms
+                    ),
+                    latency_ms,
+                }
+            }
+            Ok(Err(err)) => {
+                let latency_ms = started.elapsed().as_millis() as u64;
+                let msg = err.to_string();
+                let lower = msg.to_ascii_lowercase();
+                let category = match &err {
+                    NntpError::AuthFailed(_) => "auth_failed",
+                    NntpError::ConnectionLimit(_) => "connection_limit",
+                    NntpError::TemporaryAuthUnavailable(_) | NntpError::ProviderDeferred(_) => {
+                        "service_unavailable"
+                    }
+                    NntpError::QuotaExceeded(_) => "quota_exceeded",
+                    NntpError::Tls(_) => "tls_error",
+                    NntpError::Timeout => "timeout",
+                    _ if lower.contains("tls")
+                        || lower.contains("certificate")
+                        || lower.contains("handshake")
+                        || lower.contains("cert") =>
+                    {
+                        "tls_error"
+                    }
+                    _ if lower.contains("auth")
+                        || lower.contains("481")
+                        || lower.contains("482") =>
+                    {
+                        "auth_failed"
+                    }
+                    _ if lower.contains("timed out") || lower.contains("timeout") => "timeout",
+                    _ => "connect_error",
+                };
+                self.record_log(
+                    0,
+                    "servers",
+                    &format!(
+                        "Connection test failed for '{}' ({}): {}",
+                        test_cfg.name, category, msg
+                    ),
+                );
+                ServerTestResult {
+                    ok: false,
+                    category: category.into(),
+                    message: msg,
+                    latency_ms,
+                }
+            }
+            Err(_) => {
+                let latency_ms = started.elapsed().as_millis() as u64;
+                ServerTestResult {
+                    ok: false,
+                    category: "timeout".into(),
+                    message: format!(
+                        "Connection to {}:{} timed out after {}s",
+                        test_cfg.host,
+                        test_cfg.port,
+                        timeout.as_secs()
+                    ),
+                    latency_ms,
+                }
+            }
+        }
+    }
+
+    pub fn log_level(&self) -> u8 {
+        if let Some(rt) = self.logging_runtime.lock().as_ref() {
+            rt.level()
+        } else {
+            self.log_level.load(Ordering::Relaxed)
+        }
+    }
+
+    pub fn set_log_level(&self, level: u8) {
+        let clamped = level.min(3);
+        self.log_level.store(clamped, Ordering::Relaxed);
+        self.update_config(|c| {
+            c.logging.log_level = clamped;
+        });
+        if let Some(rt) = self.logging_runtime.lock().clone() {
+            rt.set_level(clamped);
+        }
+        self.record_log(
+            1,
+            "logging",
+            &format!("Runtime log level changed to {}", log_level_name(clamped)),
+        );
+    }
+
+    pub fn query_logs(&self, query: &LogQuery) -> Vec<RuntimeLogEntry> {
+        if let Some(rt) = self.logging_runtime.lock().clone() {
+            rt.query_logs(query)
+        } else {
+            self.local_logs.lock().query(query)
+        }
+    }
+
+    pub fn recent_logs(&self, min_level: u8, limit: usize) -> Vec<RuntimeLogEntry> {
+        self.query_logs(&LogQuery {
+            max_level: min_level,
+            limit: limit.clamp(1, 500),
+            ..Default::default()
+        })
+    }
+
+    /// List orphan folders inside `download_dir` not owned by any active or retryable `Failed` job.
+    pub fn list_orphans(&self) -> Result<Vec<OrphanFolderInfo>> {
+        let cfg = self.config_snapshot();
+        let orphan_paths = self.store.find_orphan_dirs(&cfg.download_dir)?;
+        let mut out = Vec::with_capacity(orphan_paths.len());
+        for path in orphan_paths {
+            let name = path
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let mut size_bytes = 0u64;
+            let mut file_count = 0usize;
+            let mut has_nzb = false;
+            if let Ok(rd) = std::fs::read_dir(&path) {
+                for sub in rd.flatten() {
+                    let sp = sub.path();
+                    if sp.is_file() {
+                        file_count += 1;
+                        size_bytes =
+                            size_bytes.saturating_add(sub.metadata().map(|m| m.len()).unwrap_or(0));
+                        let fname = sub.file_name().to_string_lossy().to_ascii_lowercase();
+                        if fname.ends_with(".nzb") {
+                            has_nzb = true;
+                        }
+                    }
+                }
+            }
+            out.push(OrphanFolderInfo {
+                folder: name,
+                path: path.to_string_lossy().into_owned(),
+                size_bytes,
+                file_count,
+                has_nzb,
+            });
+        }
+        out.sort_by(|a, b| a.folder.cmp(&b.folder));
+        Ok(out)
+    }
+
+    /// Execute an explicit user action (`"delete"` or `"add"`) on a named orphan folder in `download_dir`.
+    pub async fn handle_orphan(&self, folder: &str, action: &str) -> Result<OrphanActionResult> {
+        let cleaned = folder.trim();
+        if cleaned.is_empty()
+            || cleaned.contains('/')
+            || cleaned.contains('\\')
+            || cleaned == "."
+            || cleaned == ".."
+        {
+            return Ok(OrphanActionResult {
+                folder: folder.to_string(),
+                action: action.to_string(),
+                ok: false,
+                nzo_id: None,
+                message: "Invalid orphan folder name".into(),
+            });
+        }
+        let cfg = self.config_snapshot();
+        let target = cfg.download_dir.join(cleaned);
+        if !target.exists() || !target.is_dir() {
+            return Ok(OrphanActionResult {
+                folder: cleaned.to_string(),
+                action: action.to_string(),
+                ok: false,
+                nzo_id: None,
+                message: "Orphan folder does not exist".into(),
+            });
+        }
+        if self.store.is_work_dir_owned(&target, None)? {
+            return Ok(OrphanActionResult {
+                folder: cleaned.to_string(),
+                action: action.to_string(),
+                ok: false,
+                nzo_id: None,
+                message: "Folder belongs to an existing job".into(),
+            });
+        }
+        assert_within_allowed_roots(&target, &cfg.effective_root_dirs())?;
+
+        let safe_cleaned = sanitize_log_filename(cleaned);
+        match action {
+            "delete" => {
+                std::fs::remove_dir_all(&target)?;
+                self.record_log(
+                    1,
+                    "orphans",
+                    &format!("Deleted orphan folder '{safe_cleaned}'"),
+                );
+                Ok(OrphanActionResult {
+                    folder: cleaned.to_string(),
+                    action: "delete".into(),
+                    ok: true,
+                    nzo_id: None,
+                    message: format!("Deleted orphan folder '{cleaned}'"),
+                })
+            }
+            "add" => {
+                let mut nzb_candidates: Vec<PathBuf> = std::fs::read_dir(&target)?
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|sp| {
+                        sp.is_file()
+                            && sp
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .is_some_and(|e| e.eq_ignore_ascii_case("nzb"))
+                    })
+                    .collect();
+                nzb_candidates.sort();
+                // Deterministically prefer a user-named `.nzb` over internal `__nzbrush_job.nzb`.
+                let found_nzb = nzb_candidates
+                    .iter()
+                    .find(|p| {
+                        p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| !nzbrush_core::nzb::is_internal_saved_nzb_filename(n))
+                    })
+                    .cloned()
+                    .or_else(|| nzb_candidates.into_iter().next());
+                let Some(nzb_path) = found_nzb else {
+                    return Ok(OrphanActionResult {
+                        folder: cleaned.to_string(),
+                        action: "add".into(),
+                        ok: false,
+                        nzo_id: None,
+                        message: "No .nzb file found inside orphan folder".into(),
+                    });
+                };
+                let bytes = std::fs::read(&nzb_path)?;
+                let fname = nzb_path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| format!("{cleaned}.nzb"));
+                let (resolved_name, resolved_orig_filename) =
+                    match parse_nzb(&bytes, cfg.allow_incomplete_nzb) {
+                        Ok(report) => {
+                            let resolved = self.store.resolve_orphan_metadata(
+                                &target,
+                                &nzb_path,
+                                &report.document,
+                            )?;
+                            (resolved.name, resolved.original_filename)
+                        }
+                        Err(_) => (cleaned.to_string(), Some(fname.clone())),
+                    };
+                let opts = AddJobOptions {
+                    name: Some(resolved_name),
+                    source_kind: "orphan".into(),
+                    source_origin: nzb_path.to_string_lossy().into_owned(),
+                    original_filename: resolved_orig_filename,
+                    ..Default::default()
+                };
+                // Always pass the actual on-disk filename (`fname`, e.g. `__nzbrush_job.nzb`)
+                // to `add_nzb_bytes` so plain XML bytes are never misrouted through gzip/bzip2/zip
+                // container decompression when the original upload had a `.gz`/`.bz2`/`.zip` suffix.
+                let outcome = self.add_nzb_bytes(&fname, &bytes, opts).await?;
+                if outcome.accepted {
+                    let first_id = outcome.nzo_ids.first().cloned();
+                    self.record_log(
+                        1,
+                        "orphans",
+                        &format!("Re-added orphan folder '{safe_cleaned}' as {:?}", first_id),
+                    );
+                    Ok(OrphanActionResult {
+                        folder: cleaned.to_string(),
+                        action: "add".into(),
+                        ok: true,
+                        nzo_id: first_id,
+                        message: format!("Re-queued orphan folder '{cleaned}'"),
+                    })
+                } else {
+                    Ok(OrphanActionResult {
+                        folder: cleaned.to_string(),
+                        action: "add".into(),
+                        ok: false,
+                        nzo_id: None,
+                        message: outcome
+                            .rejected_reason
+                            .unwrap_or_else(|| "Rejected while re-adding orphan NZB".into()),
+                    })
+                }
+            }
+            _ => Ok(OrphanActionResult {
+                folder: cleaned.to_string(),
+                action: action.to_string(),
+                ok: false,
+                nzo_id: None,
+                message: format!("Unsupported orphan action '{action}'"),
+            }),
+        }
+    }
+
+    /// Explicitly run a bounded sequential write+read benchmark (8 MiB) on `download` or `complete` directory.
+    pub fn benchmark_directory(&self, target: &str) -> Result<DirBenchmarkResult> {
+        let cfg = self.config_snapshot();
+        let (canonical_target, dir) = match target {
+            "complete" => ("complete", cfg.complete_dir.clone()),
+            _ => ("download", cfg.download_dir.clone()),
+        };
+        std::fs::create_dir_all(&dir)?;
+        let sample_bytes = 8 * 1024 * 1024usize;
+        let tmp_path = dir.join(format!(
+            ".nzbrush_bench_{}_{}.tmp",
+            std::process::id(),
+            Timestamp::now().as_millisecond()
+        ));
+        let buf = vec![0xA5u8; 256 * 1024];
+        let write_start = Instant::now();
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp_path)?;
+            let mut remaining = sample_bytes;
+            while remaining > 0 {
+                let n = remaining.min(buf.len());
+                f.write_all(&buf[..n])?;
+                remaining -= n;
+            }
+            f.sync_all()?;
+        }
+        let write_secs = write_start.elapsed().as_secs_f64().max(0.0001);
+
+        let read_start = Instant::now();
+        {
+            use std::io::Read;
+            let mut f = std::fs::File::open(&tmp_path)?;
+            let mut rbuf = vec![0u8; 256 * 1024];
+            let mut total_read = 0usize;
+            loop {
+                let n = f.read(&mut rbuf)?;
+                if n == 0 {
+                    break;
+                }
+                total_read += n;
+            }
+            std::hint::black_box(total_read);
+        }
+        let read_secs = read_start.elapsed().as_secs_f64().max(0.0001);
+        let _ = std::fs::remove_file(&tmp_path);
+
+        let mb = sample_bytes as f64 / (1024.0 * 1024.0);
+        let res = DirBenchmarkResult {
+            target: canonical_target.to_string(),
+            path: dir.to_string_lossy().into_owned(),
+            write_mb_s: ((mb / write_secs) * 10.0).round() / 10.0,
+            read_mb_s: ((mb / read_secs) * 10.0).round() / 10.0,
+            sample_bytes,
+            measured_at: Timestamp::now().as_second(),
+        };
+        if canonical_target == "complete" {
+            *self.complete_dir_bench.lock() = Some(res.clone());
+        } else {
+            *self.download_dir_bench.lock() = Some(res.clone());
+        }
+        self.record_log(
+            1,
+            "diagnostics",
+            &format!(
+                "Directory benchmark ({canonical_target}): write {:.1} MiB/s, read {:.1} MiB/s",
+                res.write_mb_s, res.read_mb_s
+            ),
+        );
+        Ok(res)
+    }
+
+    pub fn last_benchmarks(&self) -> (Option<DirBenchmarkResult>, Option<DirBenchmarkResult>) {
+        (
+            self.download_dir_bench.lock().clone(),
+            self.complete_dir_bench.lock().clone(),
+        )
+    }
+
+    /// Preview RSS rule evaluation against live fetched feed items without enqueueing anything.
+    pub async fn preview_rss_feed(&self, feed: &RssFeedConfig) -> Result<RssPreviewReport> {
+        let cfg = self.config_snapshot();
+        let (entries, url_errors) = fetch_rss_feed_detailed(&cfg, feed).await;
+        let existing = self.store.list_rss_items(&feed.name)?;
+        let is_first_poll = existing.is_empty();
+        let existing_by_guid: HashMap<String, String> = existing
+            .iter()
+            .map(|i| (i.guid.clone(), i.status.clone()))
+            .collect();
+        let existing_by_url: HashMap<String, String> = existing
+            .iter()
+            .map(|i| (i.url.clone(), i.status.clone()))
+            .collect();
+        let now = Timestamp::now().as_second();
+
+        let mut items = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let prev_status = existing_by_guid
+                .get(&entry.guid)
+                .or_else(|| existing_by_url.get(&entry.url))
+                .cloned();
+            let eval = if feed.is_cart && feed.filters.is_empty() {
+                crate::rss::RssEvalOutcome {
+                    accepted: true,
+                    matched_rule_index: None,
+                    category: None,
+                    pp: None,
+                    script: None,
+                    priority: None,
+                    warnings: Vec::new(),
+                }
+            } else {
+                evaluate_rss_rules(&entry, &feed.filters, now)
+            };
+            let decision = if prev_status.as_deref() == Some("downloaded") && !feed.allow_duplicates
+            {
+                "downloaded"
+            } else if prev_status.is_some() && !feed.allow_duplicates {
+                "seen"
+            } else if is_first_poll && !feed.is_cart {
+                if eval.accepted {
+                    "initial_skip_matched"
+                } else {
+                    "initial_skip_rejected"
+                }
+            } else if eval.accepted {
+                "matched"
+            } else {
+                "rejected"
+            };
+            let resolved = resolve_category(
+                &cfg,
+                &CategoryInputs {
+                    rss_rule_cat: eval.category.as_deref(),
+                    rss_feed_cat: feed.category.as_deref(),
+                    rss_entry_cat: (!entry.category.trim().is_empty())
+                        .then_some(entry.category.as_str()),
+                    ..Default::default()
+                },
+                eval.pp.or(feed.pp),
+                eval.priority.or(feed.priority),
+                eval.script.as_deref().or(feed.script.as_deref()),
+            );
+            let (effective_category, effective_priority, effective_pp, effective_script) =
+                if resolved.matched_source != "default" {
+                    (
+                        Some(resolved.category),
+                        Some(resolved.priority.label().to_string()),
+                        Some(resolved.pp_level.as_i32()),
+                        (!resolved.script.is_empty()).then_some(resolved.script),
+                    )
+                } else {
+                    (
+                        None,
+                        eval.priority
+                            .or(feed.priority)
+                            .map(|p| p.label().to_string()),
+                        eval.pp.or(feed.pp).map(|p| p.as_i32()),
+                        eval.script.or_else(|| feed.script.clone()),
+                    )
+                };
+            items.push(RssPreviewItem {
+                guid: entry.guid,
+                title: entry.title,
+                size_bytes: entry.size_bytes,
+                category: entry.category,
+                pub_date: entry.pub_date,
+                decision: decision.to_string(),
+                matched_rule_index: eval.matched_rule_index,
+                effective_category,
+                effective_priority,
+                effective_pp,
+                effective_script,
+                warnings: eval.warnings,
+            });
+        }
+
+        Ok(RssPreviewReport {
+            feed_name: feed.name.clone(),
+            is_first_poll,
+            items,
+            url_errors,
+        })
+    }
+
+    /// Poll a single named RSS feed (optionally forcing download of matched items).
+    pub async fn poll_single_rss_feed(
+        &self,
+        feed_name: &str,
+        force_download: bool,
+    ) -> Result<RssPollReport> {
+        let cfg = self.config_snapshot();
+        let Some(feed) = cfg
+            .rss_feeds
+            .iter()
+            .find(|f| f.name.eq_ignore_ascii_case(feed_name))
+            .cloned()
+        else {
+            return Err(NzbError::Config(format!(
+                "RSS feed '{feed_name}' not found"
+            )));
+        };
+        self.poll_rss_feeds_list(&cfg, &[feed], force_download)
+            .await
+    }
+
+    /// Clear stored downloaded/seen markers for an RSS feed so entries can be re-evaluated.
+    pub fn clear_rss_feed_history(&self, feed_name: &str) -> Result<usize> {
+        let prev = self.store.list_rss_items(feed_name)?.len();
+        self.store.clear_rss_items(feed_name)?;
+        self.record_log(
+            1,
+            "rss",
+            &format!("Cleared {prev} stored RSS item marker(s) for feed '{feed_name}'"),
+        );
+        Ok(prev)
+    }
+
+    /// Dispatch a test notification against a saved or draft channel without mutating config.
+    pub async fn test_notification(
+        &self,
+        channel: &NotificationChannel,
+    ) -> NotificationDeliveryRecord {
+        let mut cfg = self.config_snapshot();
+        let mut test_ch = channel.clone();
+        test_ch.enabled = true;
+        test_ch.events = Vec::new();
+        test_ch.categories = Vec::new();
+        cfg.notifications = vec![test_ch];
+        let before = self.notifier.records().len();
+        self.notifier
+            .deliver(
+                &cfg,
+                NotifyEvent::Other,
+                "NZBrush Test Notification",
+                &format!("Test message for channel '{}'", channel.name),
+                None,
+                None,
+            )
+            .await;
+        let records = self.notifier.records();
+        records
+            .get(before)
+            .cloned()
+            .unwrap_or(NotificationDeliveryRecord {
+                event: NotifyEvent::Other,
+                channel: channel.name.clone(),
+                category: "*".into(),
+                nzo_id: None,
+                title: "NZBrush Test Notification".into(),
+                message: "Test notification completed".into(),
+                success: false,
+                error: Some("No delivery record produced".into()),
+                timestamp: Timestamp::now().as_second(),
+            })
+    }
+
+    /// Explain effective proxy routing for HTTP subsystems and NNTP using real routing logic.
+    pub fn explain_proxy_routes(
+        &self,
+        target_url: &str,
+        nntp_host: &str,
+        nntp_port: u16,
+    ) -> serde_json::Value {
+        let cfg = self.config_snapshot();
+        let http_route = explain_http_proxy_route(&cfg.proxy, target_url);
+        let nntp_bypassed = !nntp_host.is_empty() && is_no_proxy(nntp_host, &cfg.proxy.no_proxy);
+        let nntp_route = if nntp_bypassed {
+            serde_json::json!({
+                "target": format!("{nntp_host}:{nntp_port}"),
+                "mode": "direct",
+                "proxy_url": serde_json::Value::Null,
+                "bypassed": true,
+                "reason": "Matched configured no_proxy bypass rule"
+            })
+        } else if let Some(socks) = cfg
+            .proxy
+            .socks5_url
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            serde_json::json!({
+                "target": format!("{nntp_host}:{nntp_port}"),
+                "mode": "socks5",
+                "proxy_url": redact_url_secrets(socks),
+                "bypassed": false,
+                "reason": "Explicit SOCKS5 proxy (remote DNS)"
+            })
+        } else if cfg.proxy.nntp_over_http_connect {
+            let hp = cfg
+                .proxy
+                .https_proxy
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    cfg.proxy
+                        .http_proxy
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                });
+            if let Some(pu) = hp {
+                serde_json::json!({
+                    "target": format!("{nntp_host}:{nntp_port}"),
+                    "mode": "http_connect",
+                    "proxy_url": redact_url_secrets(pu),
+                    "bypassed": false,
+                    "reason": "nntp_over_http_connect enabled via HTTP/HTTPS proxy"
+                })
+            } else {
+                serde_json::json!({
+                    "target": format!("{nntp_host}:{nntp_port}"),
+                    "mode": "direct",
+                    "proxy_url": serde_json::Value::Null,
+                    "bypassed": false,
+                    "reason": "nntp_over_http_connect enabled but no HTTP/HTTPS proxy URL configured"
+                })
+            }
+        } else {
+            serde_json::json!({
+                "target": format!("{nntp_host}:{nntp_port}"),
+                "mode": "direct",
+                "proxy_url": serde_json::Value::Null,
+                "bypassed": false,
+                "reason": "Direct NNTP TCP/TLS (SOCKS5 unset and nntp_over_http_connect disabled)"
+            })
+        };
+
+        serde_json::json!({
+            "saved_rules": {
+                "socks5_url": cfg.proxy.socks5_url.as_deref().map(redact_url_secrets),
+                "http_proxy": cfg.proxy.http_proxy.as_deref().map(redact_url_secrets),
+                "https_proxy": cfg.proxy.https_proxy.as_deref().map(redact_url_secrets),
+                "no_proxy": cfg.proxy.no_proxy,
+                "nntp_over_http_connect": cfg.proxy.nntp_over_http_connect,
+            },
+            "routes": {
+                "nntp": nntp_route,
+                "nzb_fetch": http_route,
+                "rss": http_route,
+                "indexers": http_route,
+            }
+        })
+    }
+
+    /// Test an indexer configuration without mutating saved config.
+    pub async fn test_indexer_config(
+        &self,
+        idx: &IndexerConfig,
+    ) -> std::result::Result<(usize, u64), String> {
+        let cfg = self.config_snapshot();
+        test_indexer(&cfg, idx).await
+    }
+}

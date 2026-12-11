@@ -9,15 +9,13 @@ mod tests;
 #[cfg(test)]
 mod tests_resume;
 
-pub(crate) use ingest::extract_braced_password_after_cat_prefix;
-
 use crate::fault::FaultInjector;
 use crate::http_client::{explain_http_proxy_route, fetch_nzb_url};
 use crate::indexer::{search_indexers, test_indexer, IndexerSearchResponse};
 use crate::notify::{Notice, NotificationDeliveryRecord, Notifier};
 use crate::postproc::{
-    run_post_processing, sanitize_error_paths_for_config, Par2RecoveryFetchReport,
-    Par2VolumeFetcher, PostProcResult,
+    extract_braced_password_after_cat_prefix, run_post_processing, sanitize_error_paths_for_config,
+    split_leading_category_prefix, Par2RecoveryFetchReport, Par2VolumeFetcher, PostProcResult,
 };
 use crate::rss::{
     evaluate_rss_rules, fetch_rss_feed_detailed, reevaluate_stored_feed_items, RssPollReport,
@@ -31,7 +29,7 @@ use jiff::Timestamp;
 use nzbrush_core::archive::{
     is_first_rar_volume, resolve_password_candidates, DirectUnpacker, ExtractReport,
 };
-use nzbrush_core::category::{extract_filename_category_prefix, resolve_category, CategoryInputs};
+use nzbrush_core::category::{resolve_category, CategoryInputs};
 use nzbrush_core::config::{
     redact_url_secrets, CategoryConfig, Config, DupAction, IndexerConfig, NotificationChannel,
     NotifyEvent, PostProcessLevel, Priority, RssFeedConfig, ScheduleAction, ScheduleItem,

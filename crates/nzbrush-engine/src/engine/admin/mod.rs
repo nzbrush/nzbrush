@@ -1,0 +1,891 @@
+mod diagnostics;
+mod retry;
+
+use super::ingest::sanitize_log_filename;
+use super::*;
+
+impl NzbEngine {
+    /// Dispatch warning notifications for any expired or soon-expiring NNTP servers
+    /// that have not already been alerted on the current UTC day.
+    pub async fn check_and_notify_server_expiries(&self) -> Vec<String> {
+        let alerts = self.pool.take_due_daily_expiry_alerts();
+        let cfg = self.config_snapshot();
+        let mut msgs = Vec::new();
+        for (srv, msg) in alerts {
+            self.notifier
+                .dispatch(
+                    &cfg,
+                    NotifyEvent::Warning,
+                    &format!("Provider Expiry Warning: {srv}"),
+                    &msg,
+                    None,
+                    None,
+                )
+                .await;
+            msgs.push(msg);
+        }
+        msgs
+    }
+
+    /// Live server add/update (updates both `Config` and active `ProviderPool`, and persists config).
+    pub fn upsert_server(&self, server: ServerConfig) {
+        {
+            let mut cfg = self.config.lock();
+            if let Some(pos) = cfg.servers.iter().position(|s| s.name == server.name) {
+                cfg.servers[pos] = server.clone();
+            } else {
+                cfg.servers.push(server.clone());
+            }
+        }
+        self.pool.upsert_server(server);
+        self.provider_auth_paused.store(false, Ordering::SeqCst);
+        *self.provider_limit_backoff_until.lock() = None;
+        *self.last_provider_pause_key.lock() = None;
+        self.recorded_provider_warnings.lock().clear();
+        self.pp_provider_paused_jobs.lock().clear();
+        self.deferred_jobs.lock().clear();
+        self.deferred_job_rounds.lock().clear();
+        self.notify_queue();
+        let _ = self.persist_config();
+    }
+
+    /// Live server removal.
+    pub fn remove_server(&self, name: &str) -> bool {
+        let mut cfg = self.config.lock();
+        let before = cfg.servers.len();
+        cfg.servers.retain(|s| s.name != name);
+        let removed = cfg.servers.len() != before;
+        drop(cfg);
+        let out = self.pool.remove_server(name) || removed;
+        if out {
+            let _ = self.persist_config();
+        }
+        out
+    }
+
+    /// Live category add/update.
+    pub fn upsert_category(&self, cat: CategoryConfig) {
+        {
+            let mut cfg = self.config.lock();
+            if let Some(pos) = cfg
+                .categories
+                .iter()
+                .position(|c| c.name.eq_ignore_ascii_case(&cat.name))
+            {
+                cfg.categories[pos] = cat;
+            } else {
+                cfg.categories.push(cat);
+            }
+        }
+        let _ = self.persist_config();
+    }
+
+    /// Live category removal (cannot remove default `*`).
+    pub fn remove_category(&self, name: &str) -> bool {
+        if name == "*" {
+            return false;
+        }
+        let removed = {
+            let mut cfg = self.config.lock();
+            let before = cfg.categories.len();
+            cfg.categories
+                .retain(|c| !c.name.eq_ignore_ascii_case(name));
+            cfg.categories.len() != before
+        };
+        if removed {
+            let _ = self.persist_config();
+        }
+        removed
+    }
+
+    /// Parse an `nzf_id` (either `"<nzo_id>_<idx>"` or raw numeric `"<idx>"`) into `file_index`.
+    pub fn parse_nzf_index(nzo_id: &str, token: &str) -> Option<usize> {
+        let t = token.trim();
+        if let Ok(idx) = t.parse::<usize>() {
+            return Some(idx);
+        }
+        let prefix = format!("{nzo_id}_");
+        if let Some(rest) = t.strip_prefix(&prefix) {
+            return rest.parse::<usize>().ok();
+        }
+        // Fallback: take suffix after last `_`
+        t.rsplit_once('_')
+            .and_then(|(_, s)| s.parse::<usize>().ok())
+    }
+
+    /// Delete one or more job files by numeric index or `nzf_id` (supports comma-separated list).
+    pub fn delete_job_files_by_nzf_ids(&self, nzo_id: &str, tokens_csv: &str) -> Result<bool> {
+        let mut deleted_any = false;
+        for tok in tokens_csv
+            .split(',')
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(idx) = Self::parse_nzf_index(nzo_id, tok) {
+                if self.delete_job_file(nzo_id, idx)? {
+                    deleted_any = true;
+                }
+            }
+        }
+        Ok(deleted_any)
+    }
+
+    /// Bulk-reorder files inside a job (`move_nzf_bulk`).
+    pub fn move_job_files_bulk(
+        &self,
+        nzo_id: &str,
+        nzf_ids_csv: &str,
+        target_pos: usize,
+    ) -> Result<bool> {
+        let indices: Vec<usize> = nzf_ids_csv
+            .split(',')
+            .filter_map(|t| Self::parse_nzf_index(nzo_id, t))
+            .collect();
+        let dropped_du = {
+            let mut guard = self.paused_direct_unpack_cache.lock();
+            guard.remove(nzo_id).map(|mut st| {
+                st.unpacker.detach_unpack_dir();
+                st
+            })
+        };
+        drop(dropped_du);
+        self.store.reorder_job_files(nzo_id, &indices, target_pos)
+    }
+
+    /// Bulk-reorder files inside a job by direction (`top`, `bottom`, `up`, `down`, or 0-based index) and step `size`.
+    pub fn move_job_files_direction(
+        &self,
+        nzo_id: &str,
+        nzf_ids_csv: &str,
+        direction: &str,
+        size: usize,
+    ) -> Result<bool> {
+        let indices: Vec<usize> = nzf_ids_csv
+            .split(',')
+            .filter_map(|t| Self::parse_nzf_index(nzo_id, t))
+            .collect();
+        let dropped_du = {
+            let mut guard = self.paused_direct_unpack_cache.lock();
+            guard.remove(nzo_id).map(|mut st| {
+                st.unpacker.detach_unpack_dir();
+                st
+            })
+        };
+        drop(dropped_du);
+        self.store
+            .move_job_files_direction(nzo_id, &indices, direction, size)
+    }
+
+    /// Sort active queue jobs by field and direction.
+    pub fn sort_queue(&self, sort_by: &str, ascending: bool) -> Result<bool> {
+        let ok = self.store.sort_active_jobs(sort_by, ascending)?;
+        if ok {
+            self.notify_queue();
+        }
+        Ok(ok)
+    }
+
+    pub fn change_job_category(&self, nzo_id: &str, new_cat: &str) -> Result<bool> {
+        let Some(mut job) = self.store.get_job(nzo_id)? else {
+            return Ok(false);
+        };
+        let old_category = job.category.clone();
+        let cfg = self.config_snapshot();
+        let resolved = resolve_category(
+            &cfg,
+            &CategoryInputs {
+                explicit_api_cat: Some(new_cat),
+                ..Default::default()
+            },
+            None,
+            None,
+            None,
+        );
+        job.category = resolved.category;
+        job.pp_level = resolved.pp_level;
+        job.priority = resolved.priority;
+        job.script = resolved.script;
+        self.store.update_job(&job)?;
+        tracing::info!(
+            component = "admin",
+            nzo_id = %nzo_id,
+            old_category = %old_category,
+            new_category = %job.category,
+            pp = job.pp_level.as_i32(),
+            priority = %job.priority.label(),
+            script = if job.script.is_empty() { "-" } else { job.script.as_str() },
+            "Changed job category"
+        );
+        self.notify_queue();
+        Ok(true)
+    }
+
+    pub fn change_job_options(
+        &self,
+        nzo_id: &str,
+        name: Option<String>,
+        pp: Option<PostProcessLevel>,
+        script: Option<String>,
+        password: Option<String>,
+    ) -> Result<bool> {
+        let Some(mut job) = self.store.get_job(nzo_id)? else {
+            return Ok(false);
+        };
+        let password_updated = password.is_some();
+        if let Some(n) = name {
+            job.name = n;
+        }
+        if let Some(p) = pp {
+            job.pp_level = p;
+        }
+        if let Some(s) = script {
+            job.script = s;
+        }
+        if let Some(pw) = password {
+            job.password = Some(pw);
+        }
+        self.store.update_job(&job)?;
+        tracing::info!(
+            component = "admin",
+            nzo_id = %nzo_id,
+            name = %sanitize_log_filename(&job.name),
+            pp = job.pp_level.as_i32(),
+            script = if job.script.is_empty() { "-" } else { job.script.as_str() },
+            password_updated,
+            "Updated job options"
+        );
+        Ok(true)
+    }
+
+    pub fn delete_job(&self, nzo_id: &str, del_files: bool) -> Result<bool> {
+        let rep = self.delete_job_detailed(nzo_id, del_files)?;
+        Ok(rep.record_removed)
+    }
+
+    /// Delete an active job from the queue and optionally delete its working directory,
+    /// explicitly reporting filesystem deletion failures instead of ignoring them. A job a
+    /// post-processing worker holds (including one fetching PAR2 volumes, which the Queue
+    /// lists as Fetching) is refused: it must be cancelled first so the worker never loses
+    /// its files mid-stage.
+    pub fn delete_job_detailed(&self, nzo_id: &str, del_files: bool) -> Result<DeleteItemReport> {
+        if self.active_postproc_ids.lock().contains(nzo_id) {
+            let name = self
+                .store
+                .get_job(nzo_id)?
+                .map(|j| j.name)
+                .unwrap_or_default();
+            tracing::warn!(
+                component = "admin",
+                nzo_id = %nzo_id,
+                name = %sanitize_log_filename(&name),
+                del_files,
+                reason = "Post-processing is running; cancel it before deleting",
+                "Refused to delete job while post-processing is active"
+            );
+            return Ok(DeleteItemReport {
+                nzo_id: nzo_id.to_string(),
+                name,
+                record_removed: false,
+                files_requested: del_files,
+                files_deleted: false,
+                target_path: None,
+                file_error: Some(
+                    "Post-processing is running; cancel it before deleting".to_string(),
+                ),
+            });
+        }
+        self.cancelled_jobs.lock().insert(nzo_id.to_string());
+        self.abort_active_streams_for_job(nzo_id);
+        self.deferred_jobs.lock().remove(nzo_id);
+        self.deferred_job_rounds.lock().remove(nzo_id);
+        self.pending_postproc.lock().remove(nzo_id);
+        self.clear_clean_resume_cache_for_job(nzo_id);
+        let Some(job) = self.store.get_job(nzo_id)? else {
+            return Ok(DeleteItemReport {
+                nzo_id: nzo_id.to_string(),
+                name: String::new(),
+                record_removed: false,
+                files_requested: del_files,
+                files_deleted: false,
+                target_path: None,
+                file_error: Some("Job not found in queue".to_string()),
+            });
+        };
+        let existed = self.store.delete_job(nzo_id)?;
+        let work_dir = job.work_dir.clone();
+        let target_path = Some(work_dir.to_string_lossy().into_owned());
+        let mut files_deleted = false;
+        let mut file_error = None;
+
+        if del_files {
+            let cfg = self.config_snapshot();
+            let deletable_roots = deletable_roots_for_config(&cfg);
+            let canon_admin = canonical_or_normalized(&cfg.admin_dir);
+            let canon_work = canonical_or_normalized(&work_dir);
+            let is_protected =
+                is_protected_root_dir(&canon_work, &cfg) || canon_work.starts_with(&canon_admin);
+            if is_protected {
+                file_error = Some("Refused to delete protected root or admin directory".into());
+            } else if !work_dir.exists() {
+                files_deleted = true;
+            } else if self.is_dir_shared_with_other_records(&canon_work, nzo_id) {
+                file_error = Some(format!(
+                    "Refused to delete working directory '{}' because another job or history record still references it",
+                    work_dir.display()
+                ));
+            } else if let Err(e) = assert_within_allowed_roots(&work_dir, &deletable_roots) {
+                file_error = Some(format!("Path safety check failed: {e}"));
+            } else {
+                match std::fs::remove_dir_all(&work_dir) {
+                    Ok(()) => files_deleted = true,
+                    Err(e) => {
+                        file_error = Some(format!(
+                            "Failed to remove working directory '{}': {e}",
+                            work_dir.display()
+                        ));
+                    }
+                }
+            }
+            let _ = self.sweep_target_fs_staging_for_job(&cfg, nzo_id);
+        }
+
+        let safe_job_name = sanitize_log_filename(&job.name);
+        if let Some(ref err) = file_error {
+            let safe_err = sanitize_log_filename(err);
+            if self.logging_runtime.lock().is_some() {
+                tracing::warn!(
+                    component = "queue",
+                    nzo_id = %nzo_id,
+                    name = %safe_job_name,
+                    del_files,
+                    "{safe_err}"
+                );
+            } else {
+                self.record_log(0, "queue", &safe_err);
+            }
+        } else if self.logging_runtime.lock().is_some() {
+            tracing::info!(
+                component = "queue",
+                nzo_id = %nzo_id,
+                name = %safe_job_name,
+                del_files,
+                files_deleted,
+                "Deleted job from queue"
+            );
+        } else {
+            self.record_log(
+                1,
+                "queue",
+                &format!("Deleted job '{safe_job_name}' (del_files={del_files})"),
+            );
+        }
+
+        Ok(DeleteItemReport {
+            nzo_id: nzo_id.to_string(),
+            name: job.name,
+            record_removed: existed,
+            files_requested: del_files,
+            files_deleted,
+            target_path,
+            file_error,
+        })
+    }
+
+    /// Delete a history record and optionally remove its output file or directory safely
+    /// within allowed roots, reporting exact filesystem errors when removal fails.
+    pub fn delete_history_item_detailed(
+        &self,
+        nzo_id: &str,
+        del_files: bool,
+    ) -> Result<DeleteItemReport> {
+        // Active History rows are jobs the PP side owns. A waiting one can be dropped like
+        // a queue item; the queue delete refuses a running one.
+        if self
+            .store
+            .get_job(nzo_id)?
+            .is_some_and(|j| j.status.is_postproc())
+        {
+            return self.delete_job_detailed(nzo_id, del_files);
+        }
+        let Some(rec) = self.store.get_history_item(nzo_id)? else {
+            return Ok(DeleteItemReport {
+                nzo_id: nzo_id.to_string(),
+                name: String::new(),
+                record_removed: false,
+                files_requested: del_files,
+                files_deleted: false,
+                target_path: None,
+                file_error: Some("History entry not found".to_string()),
+            });
+        };
+        let removed = self.store.delete_history_item(nzo_id)?;
+        let raw_target = if !rec.storage.trim().is_empty() {
+            Some(PathBuf::from(&rec.storage))
+        } else if !rec.path.trim().is_empty() {
+            Some(PathBuf::from(&rec.path))
+        } else {
+            None
+        };
+        let target_path = raw_target
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned());
+        let mut files_deleted = false;
+        let mut file_error = None;
+
+        if del_files {
+            let cfg = self.config_snapshot();
+            let deletable_roots = deletable_roots_for_config(&cfg);
+            let canon_admin = canonical_or_normalized(&cfg.admin_dir);
+            match raw_target {
+                None => {
+                    files_deleted = true;
+                }
+                Some(ref p) => {
+                    let canon_p = canonical_or_normalized(p);
+                    let is_protected =
+                        is_protected_root_dir(&canon_p, &cfg) || canon_p.starts_with(&canon_admin);
+                    if is_protected {
+                        file_error = Some(format!(
+                            "Refused to delete protected root/category/admin directory '{}'",
+                            p.display()
+                        ));
+                    } else if !p.exists() {
+                        files_deleted = true;
+                    } else if let Err(e) = assert_within_allowed_roots(p, &deletable_roots) {
+                        file_error = Some(format!("Path safety check failed: {e}"));
+                    } else if p.is_dir() {
+                        // Refuse recursive removal if directory is shared with any other job/history entry
+                        // OR does not correspond to a job-owned subdirectory (e.g. omit_subdir `*` category dir).
+                        let shared_with_other =
+                            self.is_dir_shared_with_other_records(&canon_p, nzo_id);
+                        let job_owned_name =
+                            is_job_owned_directory(&canon_p, &rec.name, nzo_id, &cfg);
+                        if shared_with_other || !job_owned_name {
+                            file_error = Some(format!(
+                                "Refused to recursively delete shared or non-job-specific directory '{}'",
+                                p.display()
+                            ));
+                        } else {
+                            match std::fs::remove_dir_all(p) {
+                                Ok(()) => files_deleted = true,
+                                Err(e) => {
+                                    file_error =
+                                        Some(format!("Failed to delete '{}': {e}", p.display()));
+                                }
+                            }
+                        }
+                    } else {
+                        match std::fs::remove_file(p) {
+                            Ok(()) => files_deleted = true,
+                            Err(e) => {
+                                file_error =
+                                    Some(format!("Failed to delete '{}': {e}", p.display()));
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = self.sweep_target_fs_staging_for_job(&cfg, nzo_id);
+        }
+
+        if let Some(ref err) = file_error {
+            let safe_err = sanitize_log_filename(err);
+            if self.logging_runtime.lock().is_some() {
+                tracing::warn!(
+                    component = "history",
+                    nzo_id = %nzo_id,
+                    name = %sanitize_log_filename(&rec.name),
+                    del_files,
+                    "{safe_err}"
+                );
+            } else {
+                self.record_log(0, "history", &safe_err);
+            }
+        }
+
+        Ok(DeleteItemReport {
+            nzo_id: nzo_id.to_string(),
+            name: rec.name,
+            record_removed: removed,
+            files_requested: del_files,
+            files_deleted,
+            target_path,
+            file_error,
+        })
+    }
+
+    /// Returns true if any other history record (archived or active) or active queue job
+    /// references `canon_dir` or a path inside `canon_dir`.
+    fn is_dir_shared_with_other_records(&self, canon_dir: &Path, excluding_nzo_id: &str) -> bool {
+        let mut all_hist = self
+            .store
+            .list_history(false, false, None, None)
+            .unwrap_or_default();
+        all_hist.extend(
+            self.store
+                .list_history(true, false, None, None)
+                .unwrap_or_default(),
+        );
+        for h in all_hist {
+            if h.nzo_id == excluding_nzo_id {
+                continue;
+            }
+            for raw in [&h.storage, &h.path] {
+                let t = raw.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                let cp = canonical_or_normalized(Path::new(t));
+                if cp == canon_dir || cp.starts_with(canon_dir) {
+                    return true;
+                }
+            }
+        }
+        for j in self.store.list_work_dir_owner_jobs().unwrap_or_default() {
+            if j.nzo_id == excluding_nzo_id {
+                continue;
+            }
+            let cp = canonical_or_normalized(&j.work_dir);
+            if cp == canon_dir || cp.starts_with(canon_dir) || canon_dir.starts_with(&cp) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn upsert_sorting_rule(&self, rule: SortingRule) {
+        self.update_config(|cfg| {
+            if let Some(existing) = cfg
+                .sorting
+                .iter_mut()
+                .find(|r| r.name.eq_ignore_ascii_case(&rule.name))
+            {
+                *existing = rule;
+            } else {
+                cfg.sorting.push(rule);
+            }
+        });
+    }
+
+    pub fn remove_sorting_rule(&self, name: &str) -> bool {
+        let mut removed = false;
+        self.update_config(|cfg| {
+            let before = cfg.sorting.len();
+            cfg.sorting.retain(|r| !r.name.eq_ignore_ascii_case(name));
+            removed = cfg.sorting.len() != before;
+        });
+        removed
+    }
+
+    pub fn reorder_sorting_rules(&self, ordered_names: &[String]) {
+        self.update_config(|cfg| {
+            let mut remaining = std::mem::take(&mut cfg.sorting);
+            let mut next = Vec::with_capacity(remaining.len());
+            for name in ordered_names {
+                if let Some(pos) = remaining
+                    .iter()
+                    .position(|r| r.name.eq_ignore_ascii_case(name))
+                {
+                    next.push(remaining.remove(pos));
+                }
+            }
+            next.extend(remaining);
+            cfg.sorting = next;
+        });
+    }
+
+    pub fn upsert_notification(&self, ch: NotificationChannel) {
+        self.update_config(|cfg| {
+            if let Some(existing) = cfg
+                .notifications
+                .iter_mut()
+                .find(|c| c.name.eq_ignore_ascii_case(&ch.name))
+            {
+                *existing = ch;
+            } else {
+                cfg.notifications.push(ch);
+            }
+        });
+    }
+
+    pub fn remove_notification(&self, name: &str) -> bool {
+        let mut removed = false;
+        self.update_config(|cfg| {
+            let before = cfg.notifications.len();
+            cfg.notifications
+                .retain(|c| !c.name.eq_ignore_ascii_case(name));
+            removed = cfg.notifications.len() != before;
+        });
+        removed
+    }
+
+    pub fn upsert_schedule(&self, item: ScheduleItem) {
+        self.update_config(|cfg| {
+            if let Some(existing) = cfg.schedules.iter_mut().find(|s| s.id == item.id) {
+                *existing = item;
+            } else {
+                cfg.schedules.push(item);
+            }
+        });
+    }
+
+    pub fn remove_schedule(&self, id: &str) -> bool {
+        let mut removed = false;
+        self.update_config(|cfg| {
+            let before = cfg.schedules.len();
+            cfg.schedules.retain(|s| s.id != id);
+            removed = cfg.schedules.len() != before;
+        });
+        removed
+    }
+
+    pub fn upsert_rss_feed(&self, feed: RssFeedConfig) {
+        self.update_config(|cfg| {
+            if let Some(existing) = cfg
+                .rss_feeds
+                .iter_mut()
+                .find(|f| f.name.eq_ignore_ascii_case(&feed.name))
+            {
+                *existing = feed;
+            } else {
+                cfg.rss_feeds.push(feed);
+            }
+        });
+    }
+
+    pub fn remove_rss_feed(&self, name: &str) -> bool {
+        let mut removed = false;
+        self.update_config(|cfg| {
+            let before = cfg.rss_feeds.len();
+            cfg.rss_feeds.retain(|f| !f.name.eq_ignore_ascii_case(name));
+            removed = cfg.rss_feeds.len() != before;
+        });
+        removed
+    }
+
+    pub fn upsert_indexer(&self, idx: IndexerConfig) {
+        self.update_config(|cfg| {
+            if let Some(existing) = cfg
+                .indexers
+                .iter_mut()
+                .find(|i| i.name.eq_ignore_ascii_case(&idx.name))
+            {
+                *existing = idx;
+            } else {
+                cfg.indexers.push(idx);
+            }
+        });
+    }
+
+    pub fn remove_indexer(&self, name: &str) -> bool {
+        let mut removed = false;
+        self.update_config(|cfg| {
+            let before = cfg.indexers.len();
+            cfg.indexers.retain(|i| !i.name.eq_ignore_ascii_case(name));
+            removed = cfg.indexers.len() != before;
+        });
+        removed
+    }
+
+    pub fn delete_job_file(&self, nzo_id: &str, file_index: usize) -> Result<bool> {
+        self.clean_resume_cache
+            .lock()
+            .remove(&(nzo_id.to_string(), file_index));
+        self.clean_par2_cache.lock().remove(nzo_id);
+        let dropped_du = {
+            let mut guard = self.paused_direct_unpack_cache.lock();
+            guard.remove(nzo_id).map(|mut st| {
+                st.unpacker.detach_unpack_dir();
+                st
+            })
+        };
+        drop(dropped_du);
+        let files = self.store.get_job_files(nzo_id)?;
+        if let Some(f) = files.into_iter().find(|f| f.file_index == file_index) {
+            self.store.mark_job_file_deleted(nzo_id, file_index)?;
+            if let Some(job) = self.store.get_job(nzo_id)? {
+                let p = job.work_dir.join(&f.filename);
+                if p.exists() {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Reorder job in queue (`switch` API: move `nzo_id` to 0-based `target_index`).
+    pub fn switch_job_position(&self, nzo_id: &str, target_index: usize) -> Result<bool> {
+        let mut jobs = self.store.list_active_jobs()?;
+        let Some(cur_pos) = jobs.iter().position(|j| j.nzo_id == nzo_id) else {
+            return Ok(false);
+        };
+        let item = jobs.remove(cur_pos);
+        let insert_at = target_index.min(jobs.len());
+        jobs.insert(insert_at, item);
+        for (idx, mut j) in jobs.into_iter().enumerate() {
+            j.queue_order = (idx + 1) as i64;
+            self.store.update_job(&j)?;
+        }
+        self.notify_queue();
+        Ok(true)
+    }
+
+    /// Reorder job in queue accepting EITHER a numeric 0-based target index OR another `nzo_id`.
+    /// Returns `Ok(Some((new_position, priority_i32)))` when moved, or `Ok(None)` if not found.
+    pub fn switch_job_by_target(&self, nzo_id: &str, target: &str) -> Result<Option<(usize, i32)>> {
+        let mut jobs = self.store.list_active_jobs()?;
+        let Some(cur_pos) = jobs.iter().position(|j| j.nzo_id == nzo_id) else {
+            return Ok(None);
+        };
+        let target_index = if let Ok(idx) = target.trim().parse::<usize>() {
+            idx
+        } else if let Some(other_pos) = jobs.iter().position(|j| j.nzo_id == target.trim()) {
+            other_pos
+        } else {
+            return Ok(None);
+        };
+        let item = jobs.remove(cur_pos);
+        let prio = item.priority.as_i32();
+        let insert_at = target_index.min(jobs.len());
+        jobs.insert(insert_at, item);
+        for (idx, mut j) in jobs.into_iter().enumerate() {
+            j.queue_order = (idx + 1) as i64;
+            self.store.update_job(&j)?;
+        }
+        self.notify_queue();
+        Ok(Some((insert_at, prio)))
+    }
+
+    fn claim_target_fs_staging_for_trash(
+        &self,
+        raw_nzo_id: &str,
+        src_path: &Path,
+        trash_path: &Path,
+    ) -> bool {
+        let active_dl = self.active_download_ids.lock();
+        let active_pp = self.active_postproc_ids.lock();
+        if active_dl.contains(raw_nzo_id) || active_pp.contains(raw_nzo_id) {
+            return false;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(src_path) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return false;
+        }
+        std::fs::rename(src_path, trash_path).is_ok()
+    }
+
+    pub(super) fn sweep_target_fs_staging_for_job(&self, cfg: &Config, nzo_id: &str) -> usize {
+        let safe_id = nzbrush_core::nzb::sanitize_filename(nzo_id);
+        if safe_id.is_empty() {
+            return 0;
+        }
+        let mut known_job_ids = HashMap::with_capacity(1);
+        known_job_ids.insert(safe_id, nzo_id.to_string());
+        crate::postproc::sweep_orphaned_target_fs_staging_dirs(
+            cfg,
+            &known_job_ids,
+            |raw_nzo_id, src_path, trash_path| {
+                self.claim_target_fs_staging_for_trash(raw_nzo_id, src_path, trash_path)
+            },
+        )
+    }
+
+    pub fn queue_repair(&self) -> Result<QueueRepairReport> {
+        let cfg = self.config_snapshot();
+        let dl_dir = cfg.download_dir.clone();
+        let script_can_fail = cfg.script_can_fail;
+        // Jobs a worker holds right now are not interrupted; leave them to it.
+        let mut busy = self.active_download_ids.lock().clone();
+        busy.extend(self.active_postproc_ids.lock().iter().cloned());
+        let report = self
+            .store
+            .queue_repair_with(&dl_dir, &busy, script_can_fail)?;
+        for nzo_id in &report.finalized_published_ids {
+            self.clear_clean_resume_cache_for_job(nzo_id);
+            if let Ok(Some(job)) = self.store.get_job(nzo_id) {
+                let _ = self.record_history_entry(&job, 0, 0);
+            }
+        }
+        // Only sweep orphaned target-FS staging dirs belonging to jobs known to THIS instance's
+        // StateStore (protecting other instances sharing the same NAS/target mount), and atomically
+        // re-check busy status + rename to a private trash path while holding the active-job locks
+        // so a concurrent worker claiming a job can never experience a TOCTOU deletion.
+        let mut known_job_ids: HashMap<String, String> = HashMap::new();
+        if let Ok(jobs) = self.store.list_work_dir_owner_jobs() {
+            for j in jobs {
+                known_job_ids.insert(nzbrush_core::nzb::sanitize_filename(&j.nzo_id), j.nzo_id);
+            }
+        }
+        for archived in [false, true] {
+            if let Ok(hist) = self.store.list_history(archived, false, None, None) {
+                for h in hist {
+                    known_job_ids
+                        .entry(nzbrush_core::nzb::sanitize_filename(&h.nzo_id))
+                        .or_insert(h.nzo_id);
+                }
+            }
+        }
+        let swept_target_staging = crate::postproc::sweep_orphaned_target_fs_staging_dirs(
+            &cfg,
+            &known_job_ids,
+            |raw_nzo_id, src_path, trash_path| {
+                self.claim_target_fs_staging_for_trash(raw_nzo_id, src_path, trash_path)
+            },
+        );
+        if swept_target_staging > 0 {
+            tracing::info!(
+                component = "admin",
+                swept_target_staging,
+                "Swept orphaned target-filesystem post-processing staging directories"
+            );
+        }
+        let repaired_anything = report.reset_jobs > 0
+            || report.finalized_published_jobs > 0
+            || !report.finalized_published_ids.is_empty()
+            || !report.recovered_orphans.is_empty()
+            || !report.unrecoverable_orphans.is_empty()
+            || !report.pruned_duplicate_orphans.is_empty()
+            || !report.resumed_postproc_ids.is_empty()
+            || !report.script_result_unknown_ids.is_empty();
+        if repaired_anything {
+            let unrecoverable_orphans: Vec<String> = report
+                .unrecoverable_orphans
+                .iter()
+                .map(|p| sanitize_log_filename(&p.display().to_string()))
+                .collect();
+            let recovered_orphans: Vec<String> = report
+                .recovered_orphans
+                .iter()
+                .map(|s| sanitize_log_filename(s))
+                .collect();
+            let pruned_duplicate_orphans: Vec<String> = report
+                .pruned_duplicate_orphans
+                .iter()
+                .map(|s| sanitize_log_filename(s))
+                .collect();
+            tracing::info!(
+                component = "admin",
+                reset_jobs = report.reset_jobs,
+                finalized_published_jobs = report.finalized_published_jobs,
+                finalized_published_ids = ?report.finalized_published_ids,
+                resumed_postproc_ids = ?report.resumed_postproc_ids,
+                recovered_orphans = ?recovered_orphans,
+                pruned_duplicate_orphans = ?pruned_duplicate_orphans,
+                unrecoverable_orphans = ?unrecoverable_orphans,
+                script_result_unknown_ids = ?report.script_result_unknown_ids,
+                "Queue repair reconciled queue and orphan state"
+            );
+        } else {
+            tracing::debug!(
+                component = "admin",
+                busy_jobs = busy.len(),
+                "Queue repair found no discrepancies"
+            );
+        }
+        self.notify_queue();
+        Ok(report)
+    }
+}

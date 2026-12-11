@@ -1,0 +1,578 @@
+use super::*;
+use bzip2::read::BzDecoder;
+use flate2::read::GzDecoder;
+use std::io::Read;
+
+#[test]
+fn test_bad_utf8_rejected_in_both_strict_and_tolerant_modes() {
+    let with_utf8_decl = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+        <nzb><file poster=\"p\" date=\"1\" subject=\"bad \xff name\">\
+        <groups><group>alt.test</group></groups>\
+        <segments><segment bytes=\"100\" number=\"1\">a@b</segment></segments>\
+        </file></nzb>";
+    assert!(parse_nzb(with_utf8_decl, false).is_err());
+    assert!(parse_nzb(with_utf8_decl, true).is_err());
+
+    // No explicit encoding declaration defaults to UTF-8 per XML 1.0
+    let without_decl = b"<nzb><file poster=\"p\" date=\"1\" subject=\"bad \xfe\xff name\">\
+        <groups><group>alt.test</group></groups>\
+        <segments><segment bytes=\"100\" number=\"1\">a@b</segment></segments>\
+        </file></nzb>";
+    assert!(parse_nzb(without_decl, false).is_err());
+    assert!(parse_nzb(without_decl, true).is_err());
+
+    // Explicit ISO-8859-1 declaration is decoded cleanly
+    let latin1_decl = b"<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?>\
+        <nzb><file poster=\"p\" date=\"1\" subject='\"caf\xe9.bin\" yEnc (1/1)'>\
+        <groups><group>alt.test</group></groups>\
+        <segments><segment bytes=\"100\" number=\"1\">a@b</segment></segments>\
+        </file></nzb>";
+    let ok = parse_nzb(latin1_decl, false).unwrap();
+    assert_eq!(ok.document.files.len(), 1);
+    assert_eq!(ok.document.files[0].filename, "caf\u{00E9}.bin");
+    assert!(!ok.incomplete);
+}
+
+#[test]
+fn test_seg_without_number_dropped_and_marked_incomplete() {
+    let xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+  <file poster="p" date="1700000000" subject='"part1.dat" yEnc (1/1)'>
+<groups><group>alt.test</group></groups>
+<segments>
+  <segment bytes="500000">no-num@test</segment>
+</segments>
+  </file>
+  <file poster="p" date="1700000000" subject='"part2.dat" yEnc (1/2)'>
+<groups><group>alt.test</group></groups>
+<segments>
+  <segment bytes="500000" number="1">p2-1@test</segment>
+  <segment bytes="500000" number="0">zero-num@test</segment>
+  <segment bytes="500000" number="2">p2-2@test</segment>
+</segments>
+  </file>
+</nzb>"#;
+
+    for allow in [false, true] {
+        let rep = parse_nzb(xml, allow).unwrap();
+        assert!(
+            rep.incomplete,
+            "missing/zero segment number must set incomplete=true"
+        );
+        assert!(
+            !rep.recovered_incomplete,
+            "well-formed XML with skipped segment should not set recovered_incomplete"
+        );
+        assert!(!rep.warnings.is_empty());
+        // part1.dat had 0 valid segments and was dropped; part2.dat kept only segments 1 and 2
+        assert_eq!(rep.document.files.len(), 1);
+        assert_eq!(rep.document.files[0].filename, "part2.dat");
+        assert_eq!(rep.document.files[0].segments.len(), 2);
+        assert_eq!(rep.document.files[0].segments[0].number, 1);
+        assert_eq!(rep.document.files[0].segments[1].number, 2);
+    }
+
+    // If every segment lacks a valid number, the NZB has 0 valid files and must error
+    let all_missing_num = br#"<?xml version="1.0" encoding="UTF-8"?>
+<nzb><file poster="p" date="1" subject='"only.bin"'>
+  <segments><segment bytes="100">m1@test</segment></segments>
+</file></nzb>"#;
+    assert!(parse_nzb(all_missing_num, false).is_err());
+    assert!(parse_nzb(all_missing_num, true).is_err());
+}
+
+#[test]
+fn test_segment_gap_sets_incomplete() {
+    let gap_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<nzb><file poster="p" date="1" subject='"gap.bin" yEnc (1/3)'>
+  <groups><group>alt.test</group></groups>
+  <segments>
+<segment bytes="100" number="1">s1@test</segment>
+<segment bytes="100" number="3">s3@test</segment>
+  </segments>
+</file></nzb>"#;
+    let rep = parse_nzb(gap_xml, false).unwrap();
+    assert!(rep.incomplete);
+    assert!(!rep.recovered_incomplete);
+}
+
+struct CountingReader<R> {
+    inner: R,
+    bytes_read: usize,
+}
+
+impl<R: Read> Read for CountingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.bytes_read += n;
+        Ok(n)
+    }
+}
+
+#[test]
+fn test_zero_byte_bzip2_bomb_rejected_immediately() {
+    use bzip2::write::BzEncoder;
+    use bzip2::Compression;
+    use std::io::Write;
+    use std::time::Instant;
+
+    // Build a 10 MiB all-zero bzip2 bomb
+    let mut enc = BzEncoder::new(Vec::new(), Compression::best());
+    let zeros = vec![0u8; 64 * 1024];
+    for _ in 0..(10 * 1024 * 1024 / zeros.len()) {
+        enc.write_all(&zeros).unwrap();
+    }
+    let bomb = enc.finish().unwrap();
+    assert!(bomb.len() < 4096, "bomb should compress tightly");
+
+    // Verify CountingReader stops before reading 64 KiB
+    let mut counting = CountingReader {
+        inner: BzDecoder::new(bomb.as_slice()),
+        bytes_read: 0,
+    };
+    let t0 = Instant::now();
+    let err = read_bounded_nzb_stream(&mut counting, MAX_NZB_DECOMPRESSED_BYTES).unwrap_err();
+    let elapsed = t0.elapsed();
+    assert!(
+        matches!(err, NzbError::Parse(ref m) if m.contains("NUL")),
+        "expected NUL rejection, got {err:?}"
+    );
+    assert!(
+        counting.bytes_read <= 64 * 1024,
+        "must abort within 64 KiB, read {} bytes",
+        counting.bytes_read
+    );
+    assert!(
+        elapsed.as_millis() < 100,
+        "bomb rejection took too long: {elapsed:?}"
+    );
+
+    // End-to-end through extract_nzbs_from_container
+    let t1 = Instant::now();
+    let err2 = extract_nzbs_from_container("bomb.nzb.bz2", &bomb).unwrap_err();
+    assert!(matches!(err2, NzbError::Parse(_)));
+    assert!(t1.elapsed().as_millis() < 100);
+}
+
+#[test]
+fn test_non_xml_and_oversized_xml_bombs_rejected() {
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+
+    // 1) Non-XML repeating spaces exceeding 64 KiB rejected early
+    let mut space_enc = GzEncoder::new(Vec::new(), Compression::fast());
+    let spaces = vec![b' '; 32 * 1024];
+    for _ in 0..8 {
+        space_enc.write_all(&spaces).unwrap();
+    }
+    let space_gz = space_enc.finish().unwrap();
+    let mut counting = CountingReader {
+        inner: GzDecoder::new(space_gz.as_slice()),
+        bytes_read: 0,
+    };
+    let err = read_bounded_nzb_stream(&mut counting, MAX_NZB_DECOMPRESSED_BYTES).unwrap_err();
+    assert!(
+        matches!(err, NzbError::Parse(ref m) if m.contains("XML")),
+        "expected non-XML rejection, got {err:?}"
+    );
+    assert!(counting.bytes_read <= 64 * 1024);
+
+    // 2) Valid-looking repeating XML exceeding custom cap rejected cleanly
+    let mut xml_enc = GzEncoder::new(Vec::new(), Compression::fast());
+    xml_enc
+        .write_all(b"<?xml version=\"1.0\"?><nzb><file poster=\"p\" date=\"1\" subject=\"a.bin\"><segments>")
+        .unwrap();
+    let seg_chunk = "<segment bytes=\"100\" number=\"1\">seg@test</segment>\n".repeat(1024);
+    for _ in 0..10 {
+        xml_enc.write_all(seg_chunk.as_bytes()).unwrap();
+    }
+    xml_enc.write_all(b"</segments></file></nzb>").unwrap();
+    let xml_gz = xml_enc.finish().unwrap();
+
+    let cap = 256 * 1024;
+    let err = read_bounded_nzb_stream(GzDecoder::new(xml_gz.as_slice()), cap).unwrap_err();
+    assert!(
+        matches!(err, NzbError::Parse(ref m) if m.contains("exceeds maximum allowed size")),
+        "expected size-cap rejection, got {err:?}"
+    );
+
+    // 3) Oversized valid-looking XML exceeding MAX_NZB_DECOMPRESSED_BYTES in gzip container
+    let mut big_gz_enc = GzEncoder::new(Vec::new(), Compression::fast());
+    big_gz_enc
+        .write_all(b"<?xml version=\"1.0\"?><nzb>")
+        .unwrap();
+    let xml_pad = "<segment bytes=\"1\" number=\"1\">a@b</segment>\n".repeat(2048); // ~90 KiB
+    let needed = (MAX_NZB_DECOMPRESSED_BYTES / xml_pad.len()) + 2;
+    for _ in 0..needed {
+        big_gz_enc.write_all(xml_pad.as_bytes()).unwrap();
+    }
+    let big_gz = big_gz_enc.finish().unwrap();
+    let err = extract_nzbs_from_container("huge.nzb.gz", &big_gz).unwrap_err();
+    assert!(
+        matches!(err, NzbError::Parse(ref m) if m.contains("exceeds maximum allowed size")),
+        "expected MAX_NZB_DECOMPRESSED_BYTES rejection, got {err:?}"
+    );
+
+    // 4) ZIP bomb with zero-filled .nzb rejected immediately
+    let mut zip_buf = std::io::Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut zip_buf);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        zw.start_file("bomb.nzb", opts).unwrap();
+        let zeros = vec![0u8; 64 * 1024];
+        for _ in 0..16 {
+            zw.write_all(&zeros).unwrap();
+        }
+        zw.finish().unwrap();
+    }
+    let err = extract_nzbs_from_container("bomb.zip", zip_buf.get_ref()).unwrap_err();
+    assert!(matches!(err, NzbError::Parse(ref m) if m.contains("NUL")));
+}
+
+#[test]
+fn test_legitimate_10mib_nzb_uncompressed_gzip_and_bzip2() {
+    use bzip2::write::BzEncoder;
+    use flate2::write::GzEncoder;
+    use std::io::Write;
+
+    let mut xml = String::with_capacity(11 * 1024 * 1024);
+    xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n");
+    xml.push_str("<file poster=\"p\" date=\"1700000000\" subject='\"big.bin\" yEnc (1/140000)'>\n");
+    xml.push_str("<groups><group>alt.binaries.test</group></groups>\n<segments>\n");
+    let mut seg_num = 1u32;
+    while xml.len() < 10 * 1024 * 1024 {
+        use std::fmt::Write as _;
+        let _ = writeln!(
+            xml,
+            "<segment bytes=\"750000\" number=\"{seg_num}\">seg{seg_num:07}@example.test</segment>"
+        );
+        seg_num += 1;
+    }
+    xml.push_str("</segments>\n</file>\n</nzb>\n");
+    let expected_segs = (seg_num - 1) as usize;
+    let raw = xml.as_bytes();
+    assert!(raw.len() >= 10 * 1024 * 1024);
+
+    // Uncompressed
+    let rep_raw = parse_nzb(raw, false).unwrap();
+    assert_eq!(rep_raw.document.files.len(), 1);
+    assert_eq!(rep_raw.document.files[0].segments.len(), expected_segs);
+
+    // Gzipped
+    let mut gz_enc = GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    gz_enc.write_all(raw).unwrap();
+    let gz_bytes = gz_enc.finish().unwrap();
+    let gz_entries = extract_nzbs_from_container("big.nzb.gz", &gz_bytes).unwrap();
+    assert_eq!(gz_entries.len(), 1);
+    assert_eq!(gz_entries[0].bytes.len(), raw.len());
+
+    // Bzip2
+    let mut bz_enc = BzEncoder::new(Vec::new(), bzip2::Compression::fast());
+    bz_enc.write_all(raw).unwrap();
+    let bz_bytes = bz_enc.finish().unwrap();
+    let bz_entries = extract_nzbs_from_container("big.nzb.bz2", &bz_bytes).unwrap();
+    assert_eq!(bz_entries.len(), 1);
+    assert_eq!(bz_entries[0].bytes.len(), raw.len());
+}
+
+#[test]
+fn test_strict_par2_volume_parser_plus_range_and_edge_cases() {
+    // Standard plus syntax (count)
+    assert_eq!(
+        parse_par2_volume_spec("proof.vol00+01.par2"),
+        Some(Par2VolumeSpec {
+            base_stem: "proof".into(),
+            start_slice: 0,
+            slice_count: 1,
+        })
+    );
+    assert_eq!(
+        parse_par2_volume_spec("My-Show.2026.VOL0031+0032.PAR2"),
+        Some(Par2VolumeSpec {
+            base_stem: "my-show.2026".into(),
+            start_slice: 31,
+            slice_count: 32,
+        })
+    );
+
+    // Half-open range syntax (right-exclusive: [start, end), so 31-63 => 32 slices)
+    assert_eq!(
+        parse_par2_volume_spec("proof.vol31-63.par2"),
+        Some(Par2VolumeSpec {
+            base_stem: "proof".into(),
+            start_slice: 31,
+            slice_count: 32,
+        })
+    );
+    assert_eq!(
+        parse_par2_volume_spec("proof.VOL0000-0001.PAR2"),
+        Some(Par2VolumeSpec {
+            base_stem: "proof".into(),
+            start_slice: 0,
+            slice_count: 1,
+        })
+    );
+    assert_eq!(
+        parse_par2_volume_spec("my-release-part-1.vol07-15.Par2"),
+        Some(Par2VolumeSpec {
+            base_stem: "my-release-part-1".into(),
+            start_slice: 7,
+            slice_count: 8,
+        })
+    );
+
+    // Ordinary index .par2 files are classified as PAR2 but NOT recovery volumes
+    for idx_name in [
+        "proof.par2",
+        "My-Show-2026.PAR2",
+        "archive.vol1.par2",
+        "obfuscated-name.par2",
+    ] {
+        assert!(is_par2_filename(idx_name), "{idx_name} should be PAR2");
+        assert!(
+            !is_par2_recovery_filename(idx_name),
+            "{idx_name} must NOT be recovery volume"
+        );
+        assert_eq!(par2_volume_slice_count(idx_name), None);
+        assert!(par2_base_stem(idx_name).is_some());
+    }
+
+    // Invalid ranges, malformed volume tokens, empty stems, overflow, non-.par2 extensions
+    for bad in [
+        "proof.vol0+0.par2",
+        "proof.vol00+00.par2",
+        "proof.vol10-10.par2",
+        "proof.vol10-5.par2",
+        "proof.vol0031-0030.par2",
+        ".vol0+1.par2",
+        ".vol0-1.par2",
+        "proof.vol+1.par2",
+        "proof.vol0+.par2",
+        "proof.vol-1.par2",
+        "proof.vol0-.par2",
+        "proof.vol1+2-3.par2",
+        "proof.vol1-2+3.par2",
+        "proof.vol1-2-3.par2",
+        "proof.vol1+2+3.par2",
+        "proof.volabc+1.par2",
+        "proof.vol18446744073709551615+1.par2",
+        "proof.vol0-999999999999999999999999999999.par2",
+        "proof.vol0+1.par2.rar",
+        "proof.vol0-1.par2.txt",
+        ".par2",
+    ] {
+        assert!(
+            parse_par2_volume_spec(bad).is_none(),
+            "expected None for invalid volume name '{bad}'"
+        );
+        assert!(!is_par2_recovery_filename(bad));
+    }
+
+    // Base stem consistency between index, plus volume, and range volume
+    assert_eq!(par2_base_stem("Show-Name.PAR2"), Some("show-name".into()));
+    assert_eq!(
+        par2_base_stem("Show-Name.vol00+04.par2"),
+        Some("show-name".into())
+    );
+    assert_eq!(
+        par2_base_stem("Show-Name.VOL0031-0063.PAR2"),
+        Some("show-name".into())
+    );
+    assert_eq!(par2_base_stem("payload.bin"), None);
+    assert_eq!(par2_base_stem(".par2"), None);
+
+    // NzbFile helper methods use the exact same parser
+    let mk = |name: &str| NzbFile {
+        poster: "p".into(),
+        date: 0,
+        subject: name.into(),
+        filename: name.into(),
+        groups: vec![],
+        segments: vec![],
+    };
+    assert!(mk("set.par2").is_par2());
+    assert!(!mk("set.par2").is_par2_recovery_volume());
+    assert!(mk("set.vol31-63.par2").is_par2());
+    assert!(mk("set.vol31-63.par2").is_par2_recovery_volume());
+    assert!(mk("set.vol31+32.par2").is_par2_recovery_volume());
+    assert!(!mk("set.vol31-31.par2").is_par2_recovery_volume());
+}
+
+#[test]
+fn test_orphan_release_name_and_title_conflict_helpers() {
+    assert!(is_internal_job_id("NZBrush_nzo_0123456789abcdefaccc16e2"));
+    assert!(!is_internal_job_id("My.Release.2026.1080p"));
+    assert!(is_internal_saved_nzb_filename("__nzbrush_job.nzb"));
+    assert!(is_internal_saved_nzb_filename("NZBrush_nzo_accc16e2.nzb"));
+    assert!(!is_internal_saved_nzb_filename("My.Release.2026.nzb"));
+
+    // Safe vs unsafe titles
+    assert_eq!(
+        is_trusted_orphan_title("My.Release.2026.1080p"),
+        Some("My.Release.2026.1080p".to_string())
+    );
+    for bad in [
+        "",
+        "   ",
+        ".",
+        "..",
+        "...",
+        "../escape",
+        "../../etc/passwd",
+        "nested/subdir",
+        r"win\path",
+        "bad\0null",
+        "bad\nline",
+        "NZBrush_nzo_accc16e2",
+        "__nzbrush_job",
+    ] {
+        assert!(
+            is_trusted_orphan_title(bad).is_none(),
+            "expected None for untrusted title '{bad:?}'"
+        );
+    }
+
+    let mk_file = |subj: &str| NzbFile {
+        poster: "p".into(),
+        date: 1_700_000_000,
+        subject: subj.into(),
+        filename: "part.rar".into(),
+        groups: vec!["alt.binaries.test".into()],
+        segments: vec![NzbSegment {
+            number: 1,
+            bytes: 1024,
+            message_id: "m1@example".into(),
+        }],
+    };
+
+    // Consistent bracketed release name across 54 files with [01/54] counters
+    let many: Vec<NzbFile> = (1..=54)
+        .map(|i| {
+            mk_file(&format!(
+                "[Sample.Release.2026.1080p.WEB-DL] - [{i:02}/54] - \"sample.part{i:02}.rar\" yEnc (1/20)"
+            ))
+        })
+        .collect();
+    assert_eq!(
+        extract_consistent_subject_release_name(&many),
+        Some("Sample.Release.2026.1080p.WEB-DL".to_string())
+    );
+
+    // Single file does not qualify as multi-subject consensus
+    assert_eq!(extract_consistent_subject_release_name(&many[..1]), None);
+
+    // Conflicting bracketed subjects must return None
+    let conflicting = vec![
+        mk_file("[Release.Alpha.2026] - [1/2] - \"a.rar\" yEnc (1/1)"),
+        mk_file("[Release.Beta.2026] - [2/2] - \"b.rar\" yEnc (1/1)"),
+    ];
+    assert_eq!(extract_consistent_subject_release_name(&conflicting), None);
+
+    // Shared site tag + conflicting release names must also return None
+    let partial_conflict = vec![
+        mk_file("[PRiVATE] [Release.Alpha] - [1/2] - \"a.rar\" yEnc (1/1)"),
+        mk_file("[PRiVATE] [Release.Beta] - [2/2] - \"b.rar\" yEnc (1/1)"),
+    ];
+    assert_eq!(
+        extract_consistent_subject_release_name(&partial_conflict),
+        None
+    );
+
+    // Path traversal inside bracketed subjects must be rejected
+    let traversal = vec![
+        mk_file("[../../escape] - [1/2] - \"a.rar\" yEnc (1/1)"),
+        mk_file("[../../escape] - [2/2] - \"b.rar\" yEnc (1/1)"),
+    ];
+    assert_eq!(extract_consistent_subject_release_name(&traversal), None);
+
+    // Conflicting <meta type="title"> tags set title_conflict=true
+    let conflict_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+  <head>
+<meta type="title">Release.One</meta>
+<meta type="title">Release.Two</meta>
+  </head>
+  <file poster="p" date="1700000000" subject="&quot;a.bin&quot; yEnc (1/1)">
+<groups><group>alt.binaries.test</group></groups>
+<segments><segment bytes="10" number="1">m1@test</segment></segments>
+  </file>
+</nzb>"#;
+    let parsed = parse_nzb(conflict_xml, true).unwrap();
+    assert!(parsed.document.meta.title_conflict);
+}
+
+#[test]
+fn test_sanitize_filename_preserves_valid_255_and_disambiguates_overlong() {
+    // Valid 236..239-byte multi-volume filenames (<= 255 bytes) MUST be preserved verbatim
+    let prefix212 = "Z".repeat(212);
+    let rar1 = format!("Long.Release.{prefix212}.part01.rar");
+    let rar2 = format!("Long.Release.{prefix212}.part02.rar");
+    let par1 = format!("Long.Release.{prefix212}.vol00+01.par2");
+    assert!(rar1.len() > 220 && rar1.len() <= 255);
+    assert_eq!(sanitize_filename(&rar1), rar1);
+    assert_eq!(sanitize_filename(&rar2), rar2);
+    assert_eq!(sanitize_filename(&par1), par1);
+
+    // Overlong (> 255-byte) sibling filenames MUST stay <= 255 bytes, preserve compound
+    // suffixes, and remain distinct via their deterministic hash tag
+    let prefix230 = "Y".repeat(230);
+    let cd1 = format!("Very.Long.Release.Name.{prefix230}.CD1.mkv");
+    let cd2 = format!("Very.Long.Release.Name.{prefix230}.CD2.mkv");
+    let par_long = format!("Very.Long.Release.Name.{prefix230}.vol01-05.par2");
+    assert!(cd1.len() > 255);
+    let s_cd1 = sanitize_filename(&cd1);
+    let s_cd2 = sanitize_filename(&cd2);
+    let s_par = sanitize_filename(&par_long);
+    assert!(s_cd1.len() <= 255);
+    assert!(s_cd2.len() <= 255);
+    assert!(s_par.len() <= 255);
+    assert!(s_cd1.ends_with(".CD1.mkv"), "got {s_cd1}");
+    assert!(s_cd2.ends_with(".CD2.mkv"), "got {s_cd2}");
+    assert!(s_par.ends_with(".vol01-05.par2"), "got {s_par}");
+    assert_ne!(s_cd1, s_cd2);
+
+    // Overlong multi-byte UTF-8 filename truncates cleanly without panicking
+    let utf8_long = format!("{}.part01.rar", "中".repeat(100));
+    let s_utf8 = sanitize_filename(&utf8_long);
+    assert!(s_utf8.len() <= 255);
+    assert!(s_utf8.ends_with(".part01.rar"));
+
+    // Directory name sanitizer caps <= 220 bytes along UTF-8 boundaries
+    let dir_long = format!("Dir.{}", "汉".repeat(100));
+    let s_dir = sanitize_dir_name(&dir_long);
+    assert!(s_dir.len() <= 220);
+    assert!(!s_dir.is_empty());
+}
+
+#[test]
+fn test_multiple_meta_categories_preserve_order_and_roundtrip() {
+    let xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+  <head>
+<meta type="category">Unmapped &gt; Misc</meta>
+<meta type="category">   </meta>
+<meta type="category">MOVIE &gt; HD</meta>
+  </head>
+  <file poster="a@b.com" date="1700000000" subject='test "a.bin" yEnc (1/1)'>
+<groups><group>alt.binaries.test</group></groups>
+<segments><segment bytes="100" number="1">m1@test</segment></segments>
+  </file>
+</nzb>"#;
+    let parsed = parse_nzb(xml, false).unwrap();
+    assert_eq!(
+        parsed.document.meta.category.as_deref(),
+        Some("Unmapped > Misc")
+    );
+    assert_eq!(
+        parsed.document.meta.all_categories(),
+        vec!["Unmapped > Misc", "MOVIE > HD"]
+    );
+
+    let rt = parse_nzb(parsed.document.to_xml().as_bytes(), false).unwrap();
+    assert_eq!(
+        rt.document.meta.all_categories(),
+        vec!["Unmapped > Misc", "MOVIE > HD"]
+    );
+}

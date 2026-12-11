@@ -52,7 +52,7 @@ impl<R: Seek> Seek for CancellableReader<'_, R> {
 }
 
 pub(super) struct CancellableWriter<'a, W> {
-    pub(super) inner: W,
+    inner: W,
     cancel: Option<&'a AtomicBool>,
 }
 
@@ -308,6 +308,54 @@ pub fn resolve_password_candidates(
     out
 }
 
+/// Parsed multi-volume 7z filename (`<stem>.7z.<digits>`, 1-based volume numbering).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParsedSevenZVolume<'a> {
+    pub stem: &'a str,
+    pub volume_number: u32,
+    pub suffix_width: usize,
+}
+
+/// Parse a split 7z volume filename such as `movie.7z.001` or `Archive.7Z.041`.
+/// Ordinary single-file `.7z` archives return `None`.
+pub fn parse_7z_volume_name(filename: &str) -> Option<ParsedSevenZVolume<'_>> {
+    let dot_idx = filename.rfind('.')?;
+    let digits = &filename[dot_idx + 1..];
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let volume_number = digits.parse::<u32>().ok().filter(|&n| n >= 1)?;
+    let before_digits = &filename[..dot_idx];
+    let bytes = before_digits.as_bytes();
+    if bytes.len() <= 3 {
+        return None;
+    }
+    let ext_start = bytes.len() - 3;
+    if !bytes[ext_start..].eq_ignore_ascii_case(b".7z") {
+        return None;
+    }
+    let stem = &before_digits[..ext_start];
+    if stem.is_empty() {
+        return None;
+    }
+    Some(ParsedSevenZVolume {
+        stem,
+        volume_number,
+        suffix_width: digits.len(),
+    })
+}
+
+/// Parse a split 7z volume from a filesystem path's final component.
+pub fn parse_7z_volume_path(path: &Path) -> Option<ParsedSevenZVolume<'_>> {
+    let fname = path.file_name()?.to_str()?;
+    parse_7z_volume_name(fname)
+}
+
+/// Returns `true` if `path` is a split 7z continuation volume (`.7z.002` and higher).
+pub fn is_7z_continuation_volume(path: &Path) -> bool {
+    parse_7z_volume_path(path).is_some_and(|v| v.volume_number >= 2)
+}
+
 /// Detect archive format from magic bytes first, falling back to extension.
 pub fn detect_archive_format(path: &Path) -> Option<ArchiveFormat> {
     // RAR recovery volumes (`.rev`) may begin with the RAR5 signature; never treat them as data archives.
@@ -316,7 +364,7 @@ pub fn detect_archive_format(path: &Path) -> Option<ArchiveFormat> {
     }
     // Split 7z continuation volumes (`.7z.002`, `.7z.003`, ...) contain raw payload slices and
     // must never be misclassified as ZIP/RAR/TAR if their leading bytes happen to match another magic.
-    if super::sevenz::is_7z_continuation_volume(path) {
+    if is_7z_continuation_volume(path) {
         return Some(ArchiveFormat::SevenZ);
     }
     let mut header = [0u8; 8];
@@ -371,7 +419,7 @@ pub fn detect_archive_format(path: &Path) -> Option<ArchiveFormat> {
         Some(ArchiveFormat::Tar)
     } else if lower.ends_with(".zip") {
         Some(ArchiveFormat::Zip)
-    } else if lower.ends_with(".7z") || super::sevenz::parse_7z_volume_name(&lower).is_some() {
+    } else if lower.ends_with(".7z") || parse_7z_volume_name(&lower).is_some() {
         Some(ArchiveFormat::SevenZ)
     } else {
         None

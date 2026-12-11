@@ -390,29 +390,7 @@ pub(crate) fn normalized_filename_key(name: &str) -> String {
     name.replace('\\', "/").to_lowercase()
 }
 
-/// Split a filename leaf (no directory separators) into `(stem, suffix)` so a numeric
-/// deduplication suffix `.{n}` can be inserted before the extension—or before `.vol...par2`
-/// for PAR2 recovery volumes so PAR2 volume parsing (`is_par2_recovery_filename`,
-/// `par2_volume_slice_count`, `par2_base_stem`) remains intact.
-pub(crate) fn split_dedup_stem_and_suffix(leaf: &str) -> (&str, &str) {
-    if crate::nzb::is_par2_recovery_filename(leaf) {
-        let trimmed_end = leaf.trim_end();
-        let lower_ascii = trimmed_end.to_ascii_lowercase();
-        if let Some(without_par2) = lower_ascii.strip_suffix(".par2") {
-            if let Some(vol_pos) = without_par2.rfind(".vol") {
-                if vol_pos > 0 {
-                    return (&leaf[..vol_pos], &leaf[vol_pos..]);
-                }
-            }
-        }
-    }
-    if let Some(dot_pos) = leaf.rfind('.') {
-        if dot_pos > 0 && dot_pos + 1 < leaf.len() {
-            return (&leaf[..dot_pos], &leaf[dot_pos..]);
-        }
-    }
-    (leaf, "")
-}
+use crate::par2::split_dedup_stem_and_suffix;
 
 /// Deterministically deduplicate a job filename against `used_lower` (case-insensitive and
 /// path-separator normalized so it is collision-free on APFS, NTFS, and ext4).

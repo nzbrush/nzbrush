@@ -1,6 +1,7 @@
 //! Pure-Rust, MIT-licensed RAR4 and RAR5 parser, decompressor, real AES-CBC/PBKDF2 decryptor,
 //! multi-volume assembler, Direct Unpack streamer, and spec-compliant archive writer.
 
+mod bitstream;
 mod blake2sp;
 mod codec;
 mod crypto;

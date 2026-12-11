@@ -16,53 +16,9 @@ const SEVEN_Z_SIGNATURE: [u8; 6] = [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C];
 const SIGNATURE_HEADER_SIZE: u64 = 32;
 const HEADER_CRC_CHUNK_BYTES: usize = 64 * 1024;
 
-/// Parsed multi-volume 7z filename (`<stem>.7z.<digits>`, 1-based volume numbering).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ParsedSevenZVolume<'a> {
-    pub stem: &'a str,
-    pub volume_number: u32,
-    pub suffix_width: usize,
-}
-
-/// Parse a split 7z volume filename such as `movie.7z.001` or `Archive.7Z.041`.
-/// Ordinary single-file `.7z` archives return `None`.
-pub fn parse_7z_volume_name(filename: &str) -> Option<ParsedSevenZVolume<'_>> {
-    let dot_idx = filename.rfind('.')?;
-    let digits = &filename[dot_idx + 1..];
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let volume_number = digits.parse::<u32>().ok().filter(|&n| n >= 1)?;
-    let before_digits = &filename[..dot_idx];
-    let bytes = before_digits.as_bytes();
-    if bytes.len() <= 3 {
-        return None;
-    }
-    let ext_start = bytes.len() - 3;
-    if !bytes[ext_start..].eq_ignore_ascii_case(b".7z") {
-        return None;
-    }
-    let stem = &before_digits[..ext_start];
-    if stem.is_empty() {
-        return None;
-    }
-    Some(ParsedSevenZVolume {
-        stem,
-        volume_number,
-        suffix_width: digits.len(),
-    })
-}
-
-/// Parse a split 7z volume from a filesystem path's final component.
-pub fn parse_7z_volume_path(path: &Path) -> Option<ParsedSevenZVolume<'_>> {
-    let fname = path.file_name()?.to_str()?;
-    parse_7z_volume_name(fname)
-}
-
-/// Returns `true` if `path` is a split 7z continuation volume (`.7z.002` and higher).
-pub fn is_7z_continuation_volume(path: &Path) -> bool {
-    parse_7z_volume_path(path).is_some_and(|v| v.volume_number >= 2)
-}
+pub use super::io_helpers::{
+    is_7z_continuation_volume, parse_7z_volume_name, parse_7z_volume_path, ParsedSevenZVolume,
+};
 
 /// Group split 7z volumes by `(parent_dir, stem_lowercase)` and return a deterministic
 /// representative entrypoint per set (`.001` when present, otherwise the lowest-numbered
@@ -790,9 +746,9 @@ pub(super) fn extract_7z_volumes(
                     }
                 };
                 let was_renamed = target != desired_target;
-                let mut out = CancellableWriter::new(
-                    Crc32Writer::new(BufWriter::with_capacity(64 * 1024, out_file), entry.has_crc),
-                    cancel,
+                let mut out = Crc32Writer::new(
+                    CancellableWriter::new(BufWriter::with_capacity(64 * 1024, out_file), cancel),
+                    entry.has_crc,
                 );
                 let written =
                     match copy_cancellable_tracked(reader, &mut out, &mut copy_buf, cancel) {
@@ -837,7 +793,7 @@ pub(super) fn extract_7z_volumes(
                 // `sevenz-rust 0.6.1`'s `Crc32VerifyingReader` only verifies CRC once `remaining <= 0`,
                 // so a premature LZMA2 EOS (`0x00` control byte, ~1/256 on wrong-password AES garbage)
                 // silently returns `Ok(0)` without verifying CRC. Enforce BOTH declared size and CRC32.
-                let actual_crc = out.inner.finalize_crc();
+                let actual_crc = out.finalize_crc();
                 let expected_size = entry.size();
                 let size_mismatch = written != expected_size;
                 let crc_mismatch = entry.has_crc && actual_crc.map(u64::from) != Some(entry.crc);

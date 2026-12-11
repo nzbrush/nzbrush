@@ -7,7 +7,7 @@
 //! - `ModelPpm` with `See2Context`, binary symbol prediction (`BinSumm`), and multi-order
 //!   context exclusion/rescaling.
 
-use super::lz::BitSource;
+use super::bitstream::BitSource;
 use crate::error::{NzbError, Result};
 
 const TOP: u32 = 1 << 24;
@@ -45,9 +45,6 @@ struct RangeCoder {
     low: u32,
     code: u32,
     range: u32,
-    sub_low: u32,
-    sub_high: u32,
-    sub_scale: u32,
     eof_zero_reads: u32,
 }
 
@@ -68,11 +65,11 @@ impl RangeCoder {
     }
 
     #[inline]
-    fn get_current_count(&mut self) -> Option<u32> {
-        if self.sub_scale == 0 {
+    fn current_count(&mut self, scale: u32) -> Option<u32> {
+        if scale == 0 {
             return None;
         }
-        self.range /= self.sub_scale;
+        self.range /= scale;
         if self.range == 0 {
             return None;
         }
@@ -89,11 +86,9 @@ impl RangeCoder {
     }
 
     #[inline]
-    fn decode(&mut self) {
-        self.low = self.low.wrapping_add(self.range.wrapping_mul(self.sub_low));
-        self.range = self
-            .range
-            .wrapping_mul(self.sub_high.wrapping_sub(self.sub_low));
+    fn decode_subrange(&mut self, sub_low: u32, sub_high: u32) {
+        self.low = self.low.wrapping_add(self.range.wrapping_mul(sub_low));
+        self.range = self.range.wrapping_mul(sub_high.wrapping_sub(sub_low));
     }
 
     #[inline]
@@ -138,6 +133,14 @@ struct See2Context {
 
 impl See2Context {
     #[inline]
+    fn dummy() -> Self {
+        Self {
+            shift: PERIOD_BITS as u8,
+            ..Default::default()
+        }
+    }
+
+    #[inline]
     fn init(&mut self, init_val: u32) {
         self.shift = (PERIOD_BITS - 4) as u8;
         self.summ = (init_val << self.shift) as u16;
@@ -149,6 +152,11 @@ impl See2Context {
         let ret_val = (self.summ >> self.shift) as u32;
         self.summ = self.summ.wrapping_sub(ret_val as u16);
         ret_val + u32::from(ret_val == 0)
+    }
+
+    #[inline]
+    fn record_escape(&mut self, scale: u32) {
+        self.summ = self.summ.wrapping_add(scale as u16);
     }
 
     #[inline]
@@ -629,6 +637,41 @@ impl SubAllocator {
     fn valid_ptr(&self, ptr: u32) -> bool {
         ptr > self.p_text && ptr <= self.heap_end
     }
+
+    #[inline]
+    fn is_materialized_context(&self, ptr: u32) -> bool {
+        ptr > self.p_text
+    }
+
+    #[inline]
+    fn read_text_byte(&self, off: u32) -> Option<u8> {
+        self.heap.get(off as usize).copied()
+    }
+
+    /// Append a decoded symbol into the text area and return the next text cursor
+    /// (the up-branch successor), or `None` if the text region hit `fake_units_start`.
+    #[inline]
+    fn push_text_symbol(&mut self, sym: u8) -> Option<u32> {
+        let text_pos = self.p_text;
+        self.heap[text_pos as usize] = sym;
+        self.p_text = text_pos + 1;
+        if self.p_text >= self.fake_units_start {
+            None
+        } else {
+            Some(self.p_text)
+        }
+    }
+
+    #[inline]
+    fn rewind_text_symbol(&mut self) {
+        self.p_text -= 1;
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn stats_snapshot(&self) -> (u8, u32) {
+        (self.glue_count, self.p_text)
+    }
 }
 
 /// Stateful RAR 2.9 / 3.x / 4.x PPMd Variant H decoder.
@@ -690,10 +733,7 @@ impl ModelPpm {
         let mut hb2flag = [0u8; 256];
         hb2flag[0x40..256].fill(0x08);
 
-        let dummy_see2_cont = See2Context {
-            shift: PERIOD_BITS as u8,
-            ..Default::default()
-        };
+        let dummy_see2_cont = See2Context::dummy();
 
         Self {
             coder: RangeCoder::default(),
@@ -844,7 +884,6 @@ impl ModelPpm {
         } else if !self.decode_bin_symbol() {
             return Ok(-1);
         }
-        self.coder.decode();
 
         while self.found_state == 0 {
             self.coder.normalize(br)?;
@@ -861,12 +900,11 @@ impl ModelPpm {
             if !self.decode_symbol2() {
                 return Ok(-1);
             }
-            self.coder.decode();
         }
 
         let fs = self.sub_alloc.read_state(self.found_state);
         let symbol = fs.symbol as i32;
-        if self.order_fall == 0 && fs.successor > self.sub_alloc.p_text {
+        if self.order_fall == 0 && self.sub_alloc.is_materialized_context(fs.successor) {
             self.min_context = fs.successor;
             self.max_context = fs.successor;
         } else {
@@ -916,16 +954,14 @@ impl ModelPpm {
                 rs.freq += 1;
                 self.sub_alloc.write_state(rs_ptr, rs);
             }
-            self.coder.sub_low = 0;
-            self.coder.sub_high = bs as u32;
+            self.coder.decode_subrange(0, bs as u32);
             self.bin_summ[row][col] = bs.wrapping_add(INTERVAL).wrapping_sub(mean);
             self.prev_success = 1;
             self.run_length += 1;
         } else {
-            self.coder.sub_low = bs as u32;
             let new_bs = bs.wrapping_sub(mean);
             self.bin_summ[row][col] = new_bs;
-            self.coder.sub_high = BIN_SCALE;
+            self.coder.decode_subrange(bs as u32, BIN_SCALE);
             self.init_esc = EXP_ESCAPE[(new_bs >> 10) as usize] as i32;
             self.num_masked = 1;
             self.char_mask[rs.symbol as usize] = self.esc_count;
@@ -943,21 +979,20 @@ impl ModelPpm {
         }
         let summ_freq = self.sub_alloc.ctx_summ_freq(ctx);
         let stats = self.sub_alloc.ctx_stats(ctx);
-        self.coder.sub_scale = summ_freq as u32;
-        let Some(count) = self.coder.get_current_count() else {
+        let scale = summ_freq as u32;
+        let Some(count) = self.coder.current_count(scale) else {
             return false;
         };
-        if count >= self.coder.sub_scale {
+        if count >= scale {
             return false;
         }
         let mut p = stats;
         let mut s = self.sub_alloc.read_state(p);
         let mut hi_cnt = s.freq as u32;
         if count < hi_cnt {
-            self.prev_success = u8::from(2 * hi_cnt > self.coder.sub_scale);
+            self.prev_success = u8::from(2 * hi_cnt > scale);
             self.run_length += self.prev_success as i32;
-            self.coder.sub_high = hi_cnt;
-            self.coder.sub_low = 0;
+            self.coder.decode_subrange(0, hi_cnt);
             self.found_state = p;
             let new_freq = s.freq.wrapping_add(4);
             s.freq = new_freq;
@@ -985,7 +1020,6 @@ impl ModelPpm {
             if i == 0 {
                 let prev_sym = self.sub_alloc.read_state(self.found_state).symbol as usize;
                 self.hi_bits_flag = self.hb2flag[prev_sym];
-                self.coder.sub_low = hi_cnt;
                 self.char_mask[s.symbol as usize] = self.esc_count;
                 self.num_masked = num_stats as i32;
                 self.found_state = 0;
@@ -994,12 +1028,11 @@ impl ModelPpm {
                     let sym = self.sub_alloc.read_state(p).symbol as usize;
                     self.char_mask[sym] = self.esc_count;
                 }
-                self.coder.sub_high = self.coder.sub_scale;
+                self.coder.decode_subrange(hi_cnt, scale);
                 return true;
             }
         }
-        self.coder.sub_high = hi_cnt;
-        self.coder.sub_low = hi_cnt - (s.freq as u32);
+        self.coder.decode_subrange(hi_cnt - (s.freq as u32), hi_cnt);
         self.update1(p);
         true
     }
@@ -1032,7 +1065,7 @@ impl ModelPpm {
             return false;
         }
         let diff = num_stats - self.num_masked;
-        let see2_idx = self.make_esc_freq2(diff);
+        let (esc_scale, see2_idx) = self.make_esc_freq2(diff);
 
         let stats = self.sub_alloc.ctx_stats(ctx);
         if !self.sub_alloc.valid_ptr(stats) {
@@ -1058,27 +1091,30 @@ impl ModelPpm {
             p += STATE_SIZE;
         }
 
-        self.coder.sub_scale += hi_cnt;
-        let Some(count) = self.coder.get_current_count() else {
+        let scale = esc_scale + hi_cnt;
+        let Some(count) = self.coder.current_count(scale) else {
             return false;
         };
-        if count >= self.coder.sub_scale {
+        if count >= scale {
             return false;
         }
 
         if count < hi_cnt {
             let mut acc = 0u32;
             let mut chosen = ps[0];
+            let mut chosen_low = 0u32;
+            let mut chosen_high = 0u32;
             for &cand in &ps[..ps_len] {
                 let freq = self.sub_alloc.read_state(cand).freq as u32;
                 acc += freq;
                 if acc > count {
                     chosen = cand;
-                    self.coder.sub_high = acc;
-                    self.coder.sub_low = acc - freq;
+                    chosen_high = acc;
+                    chosen_low = acc - freq;
                     break;
                 }
             }
+            self.coder.decode_subrange(chosen_low, chosen_high);
             if let Some((r, c)) = see2_idx {
                 self.see2_cont[r][c].update();
             } else {
@@ -1086,17 +1122,15 @@ impl ModelPpm {
             }
             self.update2(chosen);
         } else {
-            self.coder.sub_low = hi_cnt;
-            self.coder.sub_high = self.coder.sub_scale;
+            self.coder.decode_subrange(hi_cnt, scale);
             for &cand in &ps[..ps_len] {
                 let sym = self.sub_alloc.read_state(cand).symbol as usize;
                 self.char_mask[sym] = self.esc_count;
             }
-            let add = self.coder.sub_scale as u16;
             if let Some((r, c)) = see2_idx {
-                self.see2_cont[r][c].summ = self.see2_cont[r][c].summ.wrapping_add(add);
+                self.see2_cont[r][c].record_escape(scale);
             } else {
-                self.dummy_see2_cont.summ = self.dummy_see2_cont.summ.wrapping_add(add);
+                self.dummy_see2_cont.record_escape(scale);
             }
             self.num_masked = num_stats;
         }
@@ -1104,7 +1138,7 @@ impl ModelPpm {
     }
 
     #[inline]
-    fn make_esc_freq2(&mut self, diff: i32) -> Option<(usize, usize)> {
+    fn make_esc_freq2(&mut self, diff: i32) -> (u32, Option<(usize, usize)>) {
         let ctx = self.min_context;
         let num_stats = self.sub_alloc.ctx_num_stats(ctx) as i32;
         if num_stats != 256 {
@@ -1120,11 +1154,10 @@ impl ModelPpm {
                 + 2 * usize::from(summ_freq < 11 * num_stats)
                 + 4 * usize::from(self.num_masked > diff)
                 + (self.hi_bits_flag as usize);
-            self.coder.sub_scale = self.see2_cont[row][col].get_mean();
-            Some((row, col))
+            let esc_scale = self.see2_cont[row][col].get_mean();
+            (esc_scale, Some((row, col)))
         } else {
-            self.coder.sub_scale = 1;
-            None
+            (1, None)
         }
     }
 
@@ -1310,13 +1343,12 @@ impl ModelPpm {
         if ps.is_empty() {
             return pc;
         }
-        if (up_branch as usize) >= self.sub_alloc.heap.len() {
+        let Some(up_sym) = self.sub_alloc.read_text_byte(up_branch) else {
             return 0;
-        }
-        let up_sym = self.sub_alloc.heap[up_branch as usize];
+        };
         let up_succ = up_branch + 1;
         let up_freq = if self.sub_alloc.ctx_num_stats(pc) != 1 {
-            if pc <= self.sub_alloc.p_text {
+            if !self.sub_alloc.is_materialized_context(pc) {
                 return 0;
             }
             let mut scan = self.sub_alloc.ctx_stats(pc);
@@ -1420,18 +1452,14 @@ impl ModelPpm {
             return;
         }
 
-        let text_pos = self.sub_alloc.p_text;
-        self.sub_alloc.heap[text_pos as usize] = fs.symbol;
-        self.sub_alloc.p_text = text_pos + 1;
-        let mut successor = self.sub_alloc.p_text;
-        if self.sub_alloc.p_text >= self.sub_alloc.fake_units_start {
+        let Some(mut successor) = self.sub_alloc.push_text_symbol(fs.symbol) else {
             self.restart_model_rare();
             self.esc_count = 0;
             return;
-        }
+        };
 
         if fs.successor != 0 {
-            if fs.successor <= self.sub_alloc.p_text {
+            if !self.sub_alloc.is_materialized_context(fs.successor) {
                 fs.successor = self.create_successors(false, p);
                 if fs.successor == 0 {
                     self.restart_model_rare();
@@ -1443,7 +1471,7 @@ impl ModelPpm {
             if self.order_fall == 0 {
                 successor = fs.successor;
                 if self.max_context != self.min_context {
-                    self.sub_alloc.p_text -= 1;
+                    self.sub_alloc.rewind_text_symbol();
                 }
             }
         } else {
@@ -1646,17 +1674,18 @@ impl PpmTestEncoder {
             self.encode_symbol2(sym);
         }
         let fs = self.model.sub_alloc.read_state(self.model.found_state);
-        if self.model.order_fall == 0 && fs.successor > self.model.sub_alloc.p_text {
+        if self.model.order_fall == 0 && self.model.sub_alloc.is_materialized_context(fs.successor)
+        {
             self.model.min_context = fs.successor;
             self.model.max_context = fs.successor;
         } else {
-            let prev_glue = self.model.sub_alloc.glue_count;
-            let prev_ptext = self.model.sub_alloc.p_text;
+            let (prev_glue, prev_ptext) = self.model.sub_alloc.stats_snapshot();
             self.model.update_model();
-            if self.model.sub_alloc.p_text < prev_ptext {
+            let (cur_glue, cur_ptext) = self.model.sub_alloc.stats_snapshot();
+            if cur_ptext < prev_ptext {
                 self.restart_count += 1;
             }
-            if self.model.sub_alloc.glue_count > prev_glue {
+            if cur_glue > prev_glue {
                 self.glue_count += 1;
             }
             if self.model.esc_count == 0 {
@@ -1771,8 +1800,7 @@ impl PpmTestEncoder {
         let ctx = self.model.min_context;
         let num_stats = self.model.sub_alloc.ctx_num_stats(ctx) as i32;
         let diff = num_stats - self.model.num_masked;
-        let see2_idx = self.model.make_esc_freq2(diff);
-        let esc_scale = self.model.coder.sub_scale;
+        let (esc_scale, see2_idx) = self.model.make_esc_freq2(diff);
         let stats = self.model.sub_alloc.ctx_stats(ctx);
         let mut ps = [0u32; 256];
         let mut ps_len = 0usize;
@@ -1812,11 +1840,10 @@ impl PpmTestEncoder {
                 let s_sym = self.model.sub_alloc.read_state(cand).symbol as usize;
                 self.model.char_mask[s_sym] = self.model.esc_count;
             }
-            let add = scale as u16;
             if let Some((r, c)) = see2_idx {
-                self.model.see2_cont[r][c].summ = self.model.see2_cont[r][c].summ.wrapping_add(add);
+                self.model.see2_cont[r][c].record_escape(scale);
             } else {
-                self.model.dummy_see2_cont.summ = self.model.dummy_see2_cont.summ.wrapping_add(add);
+                self.model.dummy_see2_cont.record_escape(scale);
             }
             self.model.num_masked = num_stats;
         }

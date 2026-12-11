@@ -939,8 +939,22 @@ impl FileAssembler {
         })
     }
 
-    pub fn verified_segments(&self) -> &BTreeMap<u32, VerifiedSegmentRecord> {
+    #[cfg(test)]
+    pub(crate) fn verified_segments(&self) -> &BTreeMap<u32, VerifiedSegmentRecord> {
         &self.verified_segments
+    }
+
+    pub fn verified_segment_count(&self) -> usize {
+        self.verified_segments.len()
+    }
+
+    pub fn max_verified_end(&self) -> u64 {
+        self.verified_segments
+            .values()
+            .map(|s| s.offset.saturating_add(s.len))
+            .max()
+            .unwrap_or(0)
+            .max(self.contiguous_verified_prefix())
     }
 
     pub fn cached_bytes(&self) -> usize {

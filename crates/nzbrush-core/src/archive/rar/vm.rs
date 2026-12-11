@@ -5,6 +5,7 @@
 //! strict memory wrapping (`& VM_MEMMASK`) and step-count limits.
 
 use crate::error::{NzbError, Result};
+use std::io::Write;
 
 pub(crate) const VM_MEMSIZE: usize = 0x40000; // 256 KiB
 pub(crate) const VM_MEMMASK: usize = VM_MEMSIZE - 1;
@@ -465,6 +466,143 @@ impl RarVmEngine {
         !self.prg_stack.is_empty()
     }
 
+    /// Returns how many more bytes must enter the sliding window before the next active
+    /// (non-`next_window`) pending VM filter block is completely decoded and ready to execute.
+    /// Returns `Some(0)` if it is already ready, or `None` if no active pending filter exists.
+    pub(crate) fn bytes_until_first_pending_filter_end(
+        &self,
+        wr_ptr: usize,
+        write_size: usize,
+        win_mask: usize,
+    ) -> Option<usize> {
+        for slot in &self.prg_stack {
+            let Some(flt) = slot.as_ref() else {
+                continue;
+            };
+            if flt.next_window {
+                continue;
+            }
+            let block_start = flt.block_start & win_mask;
+            let dist = block_start.wrapping_sub(wr_ptr) & win_mask;
+            let needed = dist.saturating_add(flt.block_length);
+            return Some(needed.saturating_sub(write_size));
+        }
+        None
+    }
+
+    /// Flush decoded bytes from a circular sliding window through any scheduled VM filters.
+    /// Returns the remaining unflushed `pending` byte count in the window.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn flush_window_with_filters<W: Write>(
+        &mut self,
+        win_buf: &[u8],
+        win_size: usize,
+        win_mask: usize,
+        write_pos: usize,
+        pending: usize,
+        written_file_size: &mut u64,
+        out: &mut W,
+        final_flush: bool,
+    ) -> Result<usize> {
+        let mut wr_ptr = (write_pos + win_size - pending) & win_mask;
+        let mut write_size = pending;
+
+        if write_size == 0 {
+            if final_flush {
+                self.reset_prg_stack();
+            }
+            return Ok(0);
+        }
+
+        let stack_len = self.prg_stack.len();
+        let mut i = 0usize;
+        while i < stack_len {
+            let Some(flt_ref) = self.prg_stack[i].as_mut() else {
+                i += 1;
+                continue;
+            };
+            if flt_ref.next_window {
+                flt_ref.next_window = false;
+                i += 1;
+                continue;
+            }
+            let block_start = flt_ref.block_start & win_mask;
+            let block_length = flt_ref.block_length;
+            let dist_to_block = block_start.wrapping_sub(wr_ptr) & win_mask;
+            if dist_to_block < write_size {
+                if dist_to_block > 0 {
+                    write_circular_area(win_buf, win_size, wr_ptr, dist_to_block, out)?;
+                    *written_file_size += dist_to_block as u64;
+                    wr_ptr = block_start;
+                    write_size -= dist_to_block;
+                }
+                if block_length <= write_size {
+                    let mut flt = self.prg_stack[i].take().unwrap();
+                    self.set_memory_from_circular(win_buf, block_start, block_length, win_size);
+                    let (mut filt_off, mut filt_len) =
+                        self.execute_stack_filter(&mut flt, *written_file_size)?;
+
+                    // Execute any chained filters targeting the exact same block_start and output size.
+                    while i + 1 < stack_len {
+                        let should_chain = matches!(
+                            &self.prg_stack[i + 1],
+                            Some(next)
+                                if (next.block_start & win_mask) == block_start
+                                    && next.block_length == filt_len
+                                    && !next.next_window
+                        );
+                        if !should_chain {
+                            break;
+                        }
+                        i += 1;
+                        let mut next_flt = self.prg_stack[i].take().unwrap();
+                        self.copy_within_mem(filt_off, 0, filt_len);
+                        let (off, len) =
+                            self.execute_stack_filter(&mut next_flt, *written_file_size)?;
+                        filt_off = off;
+                        filt_len = len;
+                    }
+
+                    if filt_len > 0 {
+                        out.write_all(&self.mem[filt_off..filt_off + filt_len])?;
+                        *written_file_size += filt_len as u64;
+                    }
+                    wr_ptr = (block_start + block_length) & win_mask;
+                    write_size -= block_length;
+                } else if final_flush {
+                    // End of file reached before the declared filter block completed; flush remaining
+                    // decoded bytes unfiltered and let the caller's length/CRC check validate.
+                    break;
+                } else {
+                    if block_length > win_size - 512 {
+                        return Err(NzbError::Archive(
+                            "RAR4 VM filter block length exceeds sliding window capacity".into(),
+                        ));
+                    }
+                    for slot in &mut self.prg_stack[i..stack_len] {
+                        if let Some(f) = slot.as_mut() {
+                            f.next_window = false;
+                        }
+                    }
+                    self.prg_stack.retain(|slot| slot.is_some());
+                    return Ok(write_size);
+                }
+            }
+            i += 1;
+        }
+
+        if write_size > 0 {
+            write_circular_area(win_buf, win_size, wr_ptr, write_size, out)?;
+            *written_file_size += write_size as u64;
+        }
+        if final_flush {
+            self.reset_prg_stack();
+        } else {
+            self.prg_stack.retain(|slot| slot.is_some());
+        }
+        Ok(0)
+    }
+
     /// Parse a RAR 2.9 filter descriptor block (`AddVMCode`) and push it onto `prg_stack`.
     pub(crate) fn add_vm_code(
         &mut self,
@@ -727,6 +865,27 @@ impl RarVmEngine {
 
         Ok((new_block_pos, new_block_size))
     }
+}
+
+#[inline]
+fn write_circular_area<W: Write>(
+    win_buf: &[u8],
+    win_size: usize,
+    start: usize,
+    len: usize,
+    out: &mut W,
+) -> Result<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    if start + len <= win_size {
+        out.write_all(&win_buf[start..start + len])?;
+    } else {
+        let first = win_size - start;
+        out.write_all(&win_buf[start..win_size])?;
+        out.write_all(&win_buf[..len - first])?;
+    }
+    Ok(())
 }
 
 pub(crate) fn execute_standard_filter(kind: StandardFilter, mem: &mut [u8], regs: &[u32; 8]) {

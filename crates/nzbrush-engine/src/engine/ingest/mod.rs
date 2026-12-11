@@ -1,0 +1,1091 @@
+mod sources;
+mod url_fetch;
+
+use super::*;
+
+impl NzbEngine {
+    /// Add one or more NZBs from raw bytes (raw `.nzb` or compressed container `.gz/.bz2/.zip/.rar/.7z`).
+    pub async fn add_nzb_bytes(
+        &self,
+        filename: &str,
+        raw: &[u8],
+        opts: AddJobOptions,
+    ) -> Result<AddJobOutcome> {
+        let raw_len = raw.len();
+        let entries = extract_nzbs_from_container(filename, raw).inspect_err(|e| {
+            tracing::warn!(
+                component = "ingest",
+                filename = %sanitize_log_filename(filename),
+                raw_bytes = raw_len,
+                source_kind = if opts.source_kind.is_empty() { "upload" } else { opts.source_kind.as_str() },
+                error = %sanitize_log_filename(&e.to_string()),
+                "Failed extracting NZB from input/container"
+            );
+        })?;
+        if entries.len() != 1 || entries.first().is_some_and(|e| e.name != filename) {
+            let extracted_names: Vec<String> = entries
+                .iter()
+                .take(20)
+                .map(|e| sanitize_log_filename(&e.name))
+                .collect();
+            tracing::debug!(
+                component = "ingest",
+                container = %sanitize_log_filename(filename),
+                raw_bytes = raw_len,
+                extracted_count = entries.len(),
+                extracted_names = ?extracted_names,
+                "Extracted NZB entries from container"
+            );
+        }
+        self.ingest_extracted_nzb_entries(entries, opts).await
+    }
+
+    /// Owned variant of [`Self::add_nzb_bytes`] avoiding an extra full-buffer copy on plain `.nzb` uploads.
+    pub async fn add_nzb_bytes_owned(
+        &self,
+        filename: &str,
+        raw: Vec<u8>,
+        opts: AddJobOptions,
+    ) -> Result<AddJobOutcome> {
+        let raw_len = raw.len();
+        let entries = extract_nzbs_from_container_owned(filename, raw).inspect_err(|e| {
+            tracing::warn!(
+                component = "ingest",
+                filename = %sanitize_log_filename(filename),
+                raw_bytes = raw_len,
+                source_kind = if opts.source_kind.is_empty() { "upload" } else { opts.source_kind.as_str() },
+                error = %sanitize_log_filename(&e.to_string()),
+                "Failed extracting NZB from input/container"
+            );
+        })?;
+        if entries.len() != 1 || entries.first().is_some_and(|e| e.name != filename) {
+            let extracted_names: Vec<String> = entries
+                .iter()
+                .take(20)
+                .map(|e| sanitize_log_filename(&e.name))
+                .collect();
+            tracing::debug!(
+                component = "ingest",
+                container = %sanitize_log_filename(filename),
+                raw_bytes = raw_len,
+                extracted_count = entries.len(),
+                extracted_names = ?extracted_names,
+                "Extracted NZB entries from container"
+            );
+        }
+        self.ingest_extracted_nzb_entries(entries, opts).await
+    }
+
+    async fn ingest_extracted_nzb_entries(
+        &self,
+        entries: Vec<nzbrush_core::nzb::ExtractedNzbEntry>,
+        opts: AddJobOptions,
+    ) -> Result<AddJobOutcome> {
+        let mut all_ids = Vec::new();
+        let mut all_warnings = Vec::new();
+        let mut last_rejection = None;
+
+        for entry in entries {
+            let mut single_opts = opts.clone();
+            if single_opts.original_filename.is_none() {
+                single_opts.original_filename = Some(entry.name.clone());
+            }
+            match self
+                .ingest_single_nzb(&entry.name, &entry.bytes, single_opts)
+                .await
+            {
+                Ok(out) => {
+                    all_ids.extend(out.nzo_ids);
+                    all_warnings.extend(out.warnings);
+                    if let Some(rej) = out.rejected_reason {
+                        last_rejection = Some(rej);
+                    }
+                }
+                Err(e) => {
+                    if entries_count_is_one(&all_ids, &all_warnings) {
+                        return Err(e);
+                    }
+                    let safe_entry = sanitize_log_filename(&entry.name);
+                    let safe_err = sanitize_log_filename(&e.to_string());
+                    tracing::warn!(
+                        component = "ingest",
+                        entry = %safe_entry,
+                        error = %safe_err,
+                        "Skipped invalid NZB entry from container"
+                    );
+                    all_warnings.push(format!("Skipped '{safe_entry}': {safe_err}"));
+                }
+            }
+        }
+
+        Ok(AddJobOutcome {
+            accepted: !all_ids.is_empty(),
+            nzo_ids: all_ids,
+            warnings: all_warnings,
+            rejected_reason: if last_rejection.is_some() {
+                last_rejection
+            } else {
+                None
+            },
+        })
+    }
+
+    /// Add NZB from a local filesystem path.
+    pub async fn add_local_file(
+        &self,
+        path: &Path,
+        mut opts: AddJobOptions,
+    ) -> Result<AddJobOutcome> {
+        let raw = std::fs::read(path)?;
+        let fname = path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "local.nzb".into());
+        if opts.source_kind.is_empty() {
+            opts.source_kind = "local".into();
+        }
+        if opts.source_origin.is_empty() {
+            opts.source_origin = path.to_string_lossy().into_owned();
+        }
+        opts.original_filename = Some(fname.clone());
+        self.add_nzb_bytes(&fname, &raw, opts).await
+    }
+
+    async fn ingest_single_nzb(
+        &self,
+        entry_name: &str,
+        raw: &[u8],
+        opts: AddJobOptions,
+    ) -> Result<AddJobOutcome> {
+        self.ingest_single_nzb_inner(entry_name, raw, opts, None)
+            .await
+    }
+
+    async fn ingest_single_nzb_inner(
+        &self,
+        entry_name: &str,
+        raw: &[u8],
+        opts: AddJobOptions,
+        placeholder: Option<&JobRecord>,
+    ) -> Result<AddJobOutcome> {
+        let cfg = self.config_snapshot();
+        let ph_nzo_id = placeholder.map(|p| p.nzo_id.as_str()).unwrap_or("");
+        let report = parse_nzb(raw, cfg.allow_incomplete_nzb).inspect_err(|e| {
+            tracing::warn!(
+                component = "ingest",
+                nzo_id = ph_nzo_id,
+                entry_name = %sanitize_log_filename(entry_name),
+                raw_bytes = raw.len(),
+                allow_incomplete = cfg.allow_incomplete_nzb,
+                error = %sanitize_log_filename(&e.to_string()),
+                "Rejected NZB: parse error"
+            );
+        })?;
+        let nzb = report.document;
+
+        // Derive base display name (stripping `.nzb` and `{{cat}}` prefix / `{{pw}}`)
+        let raw_base_name = opts
+            .name
+            .clone()
+            .or_else(|| nzb.meta.title.clone())
+            .unwrap_or_else(|| strip_nzb_ext(entry_name).to_string());
+
+        let (filename_prefix_cat, entry_without_cat) = split_leading_category_prefix(entry_name);
+        let (pref_stripped_name, filename_pw) = {
+            let (_, name_without_cat_prefix) = split_leading_category_prefix(&raw_base_name);
+            let pw = extract_braced_password(&name_without_cat_prefix)
+                .or_else(|| extract_braced_password(&entry_without_cat))
+                .or_else(|| {
+                    opts.original_filename
+                        .as_deref()
+                        .and_then(extract_braced_password_after_cat_prefix)
+                })
+                .or_else(|| {
+                    nzb.meta
+                        .title
+                        .as_deref()
+                        .and_then(extract_braced_password_after_cat_prefix)
+                });
+            (strip_braced_password(&name_without_cat_prefix), pw)
+        };
+
+        let mut job_name = if pref_stripped_name.is_empty() {
+            "unnamed_job".to_string()
+        } else {
+            pref_stripped_name
+        };
+
+        // Resolve category & inherited options.
+        // Only forward `filename` when `entry_name` has a leading `{{cat}}` prefix followed by
+        // non-empty title content so `{{OnlyPass}}.nzb` is not misclassified as a category.
+        let resolved = resolve_category(
+            &cfg,
+            &CategoryInputs {
+                explicit_api_cat: opts.category.as_deref(),
+                rss_rule_cat: opts.rss_rule_cat.as_deref(),
+                rss_feed_cat: opts.rss_feed_cat.as_deref(),
+                rss_entry_cat: opts.rss_entry_cat.as_deref(),
+                watch_subdir_cat: opts.watch_subdir_cat.as_deref(),
+                filename: filename_prefix_cat.as_ref().map(|_| entry_name.trim()),
+                indexer_header_cats: &opts.indexer_header_cats,
+                nzb: Some(&nzb),
+            },
+            opts.pp,
+            opts.priority,
+            opts.script.as_deref(),
+        );
+
+        let mut category = resolved.category;
+        let mut category_source = resolved.matched_source;
+        let mut pp_level = resolved.pp_level;
+        let mut priority = resolved.priority;
+        let mut script = resolved.script;
+        let mut fail_immediately: Option<String> = None;
+
+        struct PreScriptAudit {
+            script: String,
+            decision: &'static str,
+            exit_code: i32,
+            category: String,
+            priority: &'static str,
+            pp: i32,
+            override_script: String,
+            overrode_name: bool,
+            overrode_category: bool,
+            overrode_pp: bool,
+            overrode_priority: bool,
+            overrode_script: bool,
+        }
+        let mut pre_script_audit: Option<PreScriptAudit> = None;
+
+        // Pre-Queue Script hook via `NZBRUSH_*` env vars
+        if let Some(ref pre_script) = cfg.pre_script {
+            if !pre_script.trim().is_empty() && !pre_script.eq_ignore_ascii_case("none") {
+                let groups: Vec<String> = nzb
+                    .files
+                    .iter()
+                    .flat_map(|f| f.groups.iter().cloned())
+                    .collect();
+                let pre_res = run_pre_queue_script(
+                    &cfg,
+                    pre_script,
+                    &job_name,
+                    pp_level,
+                    &category,
+                    &script,
+                    priority,
+                    nzbrush_core::state::nzb_deduplicated_declared_bytes(&nzb),
+                    &groups,
+                    &opts.source_origin,
+                    &[&cfg.api_key, &cfg.nzb_key],
+                )
+                .await
+                .inspect_err(|e| {
+                    tracing::warn!(
+                        component = "ingest",
+                        nzo_id = ph_nzo_id,
+                        name = %sanitize_log_filename(&job_name),
+                        script = %pre_script,
+                        error = %sanitize_log_filename(&e.to_string()),
+                        "Pre-queue script execution failed"
+                    );
+                })?;
+
+                match pre_res.accept_code {
+                    0 => {
+                        tracing::warn!(
+                            component = "ingest",
+                            nzo_id = ph_nzo_id,
+                            name = %sanitize_log_filename(&job_name),
+                            script = %pre_script,
+                            decision = "reject",
+                            exit_code = pre_res.exit_code,
+                            category = %category,
+                            category_source = %category_source,
+                            "Pre-queue script rejected NZB"
+                        );
+                        return Ok(AddJobOutcome {
+                            accepted: false,
+                            nzo_ids: Vec::new(),
+                            warnings: report.warnings,
+                            rejected_reason: Some(format!(
+                                "Rejected by pre-queue script '{pre_script}'"
+                            )),
+                        });
+                    }
+                    2 => {
+                        fail_immediately =
+                            Some(format!("Marked failed by pre-queue script '{pre_script}'"));
+                    }
+                    _ => {}
+                }
+
+                let overrode_name = pre_res.override_name.is_some();
+                let overrode_category = pre_res.override_category.is_some();
+                let overrode_pp = pre_res.override_pp.is_some();
+                let overrode_priority = pre_res.override_priority.is_some();
+                let overrode_script = pre_res.override_script.is_some();
+
+                if let Some(n) = pre_res.override_name {
+                    job_name = n;
+                }
+                if let Some(c) = pre_res.override_category {
+                    // Re-resolve inherited defaults if category changed unless script also overrode them
+                    let re = resolve_category(
+                        &cfg,
+                        &CategoryInputs {
+                            explicit_api_cat: Some(&c),
+                            ..Default::default()
+                        },
+                        pre_res.override_pp,
+                        pre_res.override_priority,
+                        pre_res.override_script.as_deref(),
+                    );
+                    category = re.category;
+                    category_source = format!("pre_script:{pre_script}({})", re.matched_source);
+                    pp_level = pre_res.override_pp.unwrap_or(re.pp_level);
+                    priority = pre_res.override_priority.unwrap_or(re.priority);
+                    script = pre_res.override_script.unwrap_or(re.script);
+                } else {
+                    if let Some(p) = pre_res.override_pp {
+                        pp_level = p;
+                    }
+                    if let Some(s) = pre_res.override_script {
+                        script = s;
+                    }
+                    if let Some(pr) = pre_res.override_priority {
+                        priority = pr;
+                    }
+                }
+
+                let decision = if pre_res.accept_code == 2 {
+                    "fail"
+                } else if priority == Priority::Paused {
+                    "pause"
+                } else {
+                    "accept"
+                };
+                pre_script_audit = Some(PreScriptAudit {
+                    script: pre_script.clone(),
+                    decision,
+                    exit_code: pre_res.exit_code,
+                    category: category.clone(),
+                    priority: priority.label(),
+                    pp: pp_level.as_i32(),
+                    override_script: script.clone(),
+                    overrode_name,
+                    overrode_category,
+                    overrode_pp,
+                    overrode_priority,
+                    overrode_script,
+                });
+            }
+        }
+
+        // Duplicate detection
+        let mut paused = report.recovered_incomplete
+            || priority == Priority::Paused
+            || placeholder.map(|ph| ph.paused).unwrap_or(false);
+        let mut duplicate_of: Option<String> = None;
+        let mut dup_audit: Option<(DupAction, String, String)> = None;
+        if fail_immediately.is_none() {
+            let mut dup_decision =
+                check_duplicate(&self.store, &cfg, &job_name, &nzb.content_hash)?;
+            // If smart-dedup matched the placeholder being replaced, re-check ignoring it.
+            if let (Some(ph), DupDecision::Duplicate { matched_nzo_id, .. }) =
+                (placeholder, &dup_decision)
+            {
+                if matched_nzo_id == &ph.nzo_id {
+                    let smart_action = if cfg.no_smart_dupes != DupAction::Off {
+                        cfg.no_smart_dupes
+                    } else {
+                        cfg.no_series_dupes
+                    };
+                    let mut fallback = DupDecision::Unique;
+                    if smart_action != DupAction::Off {
+                        if let Some(new_key) = smart_dedup_key(&job_name) {
+                            for j in self.store.list_active_jobs()? {
+                                if j.nzo_id != ph.nzo_id
+                                    && j.status != JobStatus::Fetching
+                                    && smart_dedup_key(&j.name).as_deref() == Some(new_key.as_str())
+                                {
+                                    fallback = DupDecision::Duplicate {
+                                        action: smart_action,
+                                        matched_nzo_id: j.nzo_id,
+                                        reason: format!(
+                                            "Smart duplicate match ({new_key}) in queue"
+                                        ),
+                                    };
+                                    break;
+                                }
+                            }
+                            if matches!(fallback, DupDecision::Unique) {
+                                for h in self.store.list_history(false, false, None, None)? {
+                                    if h.status == "Completed"
+                                        && smart_dedup_key(&h.name).as_deref()
+                                            == Some(new_key.as_str())
+                                    {
+                                        fallback = DupDecision::Duplicate {
+                                            action: smart_action,
+                                            matched_nzo_id: h.nzo_id,
+                                            reason: format!(
+                                                "Smart duplicate match ({new_key}) in history"
+                                            ),
+                                        };
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    dup_decision = fallback;
+                }
+            }
+            match dup_decision {
+                DupDecision::Unique => {}
+                DupDecision::Duplicate {
+                    action,
+                    matched_nzo_id,
+                    reason,
+                } => match action {
+                    DupAction::Off => {}
+                    DupAction::Ignore => {
+                        let safe_name = sanitize_log_filename(&job_name);
+                        if let Some(ref pa) = pre_script_audit {
+                            tracing::info!(
+                                component = "ingest",
+                                nzo_id = ph_nzo_id,
+                                name = %safe_name,
+                                script = %pa.script,
+                                decision = pa.decision,
+                                exit_code = pa.exit_code,
+                                category = %pa.category,
+                                priority = pa.priority,
+                                pp = pa.pp,
+                                script_override = if pa.override_script.is_empty() { "-" } else { pa.override_script.as_str() },
+                                "Pre-queue script decision"
+                            );
+                        }
+                        tracing::warn!(
+                            component = "ingest",
+                            nzo_id = ph_nzo_id,
+                            name = %safe_name,
+                            dup_type = classify_dup_type(&reason),
+                            action = "ignore",
+                            matched_existing = %matched_nzo_id,
+                            reason = %sanitize_log_filename(&reason),
+                            "Duplicate NZB ignored"
+                        );
+                        return Ok(AddJobOutcome {
+                            accepted: false,
+                            nzo_ids: Vec::new(),
+                            warnings: report.warnings,
+                            rejected_reason: Some(format!("Duplicate ignored: {reason}")),
+                        });
+                    }
+                    DupAction::Pause => {
+                        paused = true;
+                        priority = Priority::Duplicate;
+                        dup_audit = Some((action, matched_nzo_id.clone(), reason));
+                        duplicate_of = Some(matched_nzo_id);
+                    }
+                    DupAction::Fail => {
+                        fail_immediately = Some(format!("Duplicate rejected: {reason}"));
+                        dup_audit = Some((action, matched_nzo_id.clone(), reason));
+                        duplicate_of = Some(matched_nzo_id);
+                    }
+                    DupAction::Tag => {
+                        job_name = format!("DUPLICATE {job_name}");
+                        dup_audit = Some((action, matched_nzo_id.clone(), reason));
+                        duplicate_of = Some(matched_nzo_id);
+                    }
+                },
+            }
+        }
+
+        // Resolve initial password (manual > filename > nzb meta > indexer header)
+        let (effective_pw, password_source) = if let Some(pw) = opts.password.clone() {
+            (Some(pw), "manual")
+        } else if let Some(pw) = filename_pw {
+            (Some(pw), "filename")
+        } else if let Some(pw) = nzb.meta.password.clone() {
+            (Some(pw), "nzb_meta")
+        } else if let Some(pw) = opts.indexer_header_pw.clone() {
+            (Some(pw), "indexer_header")
+        } else {
+            (None, "none")
+        };
+
+        let explicit_cat_log = opts.category.clone();
+        let indexer_header_cats_log = opts.indexer_header_cats.clone();
+        let rss_rule_cat_log = opts.rss_rule_cat.clone();
+        let rss_feed_cat_log = opts.rss_feed_cat.clone();
+        let rss_entry_cat_log = opts.rss_entry_cat.clone();
+        let watch_subdir_cat_log = opts.watch_subdir_cat.clone();
+
+        let (nzo_id, work_dir, order, created_at) = match placeholder {
+            Some(ph) => (
+                ph.nzo_id.clone(),
+                ph.work_dir.clone(),
+                ph.queue_order,
+                ph.created_at,
+            ),
+            None => {
+                let id = format!("NZBrush_nzo_{}", uuid::Uuid::new_v4().simple());
+                let wd = cfg.download_dir.join(&id);
+                let ord = self.store.next_queue_order()?;
+                (id, wd, ord, Timestamp::now().as_second())
+            }
+        };
+
+        let initial_status = if fail_immediately.is_some() {
+            JobStatus::Failed
+        } else if paused {
+            JobStatus::Paused
+        } else {
+            JobStatus::Queued
+        };
+
+        let job = JobRecord {
+            nzo_id: nzo_id.clone(),
+            name: job_name.clone(),
+            source: JobSource {
+                kind: if opts.source_kind.is_empty() {
+                    "upload".into()
+                } else {
+                    opts.source_kind
+                },
+                origin: opts.source_origin,
+                original_filename: opts
+                    .original_filename
+                    .or_else(|| Some(entry_name.to_string())),
+            },
+            category: category.clone(),
+            priority,
+            pp_level,
+            script,
+            password: effective_pw,
+            status: initial_status,
+            paused,
+            fail_message: fail_immediately.clone().unwrap_or_default(),
+            recovered_incomplete: report.recovered_incomplete,
+            recovered_files: report.recovered_files,
+            recovered_segments: report.recovered_segments,
+            warnings: report.warnings.clone(),
+            content_hash: nzb.content_hash.clone(),
+            failure_url: opts.failure_url,
+            work_dir: work_dir.clone(),
+            final_dir: None,
+            queue_order: order,
+            created_at,
+            completed_at: if fail_immediately.is_some() {
+                Some(Timestamp::now().as_second())
+            } else {
+                None
+            },
+            bytes_total: nzbrush_core::state::nzb_deduplicated_declared_bytes(&nzb),
+            bytes_downloaded: 0,
+            post_date: nzb.oldest_post_date(),
+            retry_count: 0,
+            pre_check_done: false,
+            duplicate_of,
+            published: false,
+            stage_log: Vec::new(),
+        };
+
+        let safe_job_name = sanitize_log_filename(&job.name);
+        if placeholder.is_some() {
+            let replaced = self.store.replace_placeholder_job_with_nzb(&job, &nzb)?;
+            if !replaced {
+                tracing::warn!(
+                    component = "ingest",
+                    nzo_id = %nzo_id,
+                    name = %safe_job_name,
+                    reason = "Placeholder job was removed before fetch finished",
+                    "Discarded fetched NZB because placeholder was removed"
+                );
+                return Ok(AddJobOutcome {
+                    accepted: false,
+                    nzo_ids: Vec::new(),
+                    warnings: report.warnings,
+                    rejected_reason: Some(
+                        "Placeholder job was removed before fetch finished".into(),
+                    ),
+                });
+            }
+        }
+
+        std::fs::create_dir_all(&work_dir)?;
+        // Persist original NZB into work_dir & nzb_backup_dir for orphan recovery
+        let nzb_xml = nzb.to_xml();
+        let _ = std::fs::write(work_dir.join("__nzbrush_job.nzb"), &nzb_xml);
+        if let Some(ref bdir) = cfg.nzb_backup_dir {
+            let _ = std::fs::create_dir_all(bdir);
+            let _ = std::fs::write(bdir.join(format!("{nzo_id}.nzb")), &nzb_xml);
+        }
+
+        if placeholder.is_none() {
+            self.store.insert_job(&job, &nzb)?;
+        }
+        if let Some(hpw) = opts.indexer_header_pw {
+            if let Err(e) = self.store.set_job_indexer_password(&nzo_id, &hpw) {
+                tracing::warn!(
+                    component = "ingest",
+                    nzo_id = %nzo_id,
+                    error = %e,
+                    "Failed to persist indexer header password"
+                );
+            }
+            self.indexer_passwords.lock().insert(nzo_id.clone(), hpw);
+        }
+
+        if let Some(ref pa) = pre_script_audit {
+            if pa.decision == "fail" {
+                tracing::warn!(
+                    component = "ingest",
+                    nzo_id = %nzo_id,
+                    name = %safe_job_name,
+                    script = %pa.script,
+                    decision = pa.decision,
+                    exit_code = pa.exit_code,
+                    category = %pa.category,
+                    priority = pa.priority,
+                    pp = pa.pp,
+                    script_override = if pa.override_script.is_empty() { "-" } else { pa.override_script.as_str() },
+                    overrode_name = pa.overrode_name,
+                    overrode_category = pa.overrode_category,
+                    overrode_pp = pa.overrode_pp,
+                    overrode_priority = pa.overrode_priority,
+                    overrode_script = pa.overrode_script,
+                    "Pre-queue script marked job as failed"
+                );
+            } else {
+                tracing::info!(
+                    component = "ingest",
+                    nzo_id = %nzo_id,
+                    name = %safe_job_name,
+                    script = %pa.script,
+                    decision = pa.decision,
+                    exit_code = pa.exit_code,
+                    category = %pa.category,
+                    priority = pa.priority,
+                    pp = pa.pp,
+                    script_override = if pa.override_script.is_empty() { "-" } else { pa.override_script.as_str() },
+                    overrode_name = pa.overrode_name,
+                    overrode_category = pa.overrode_category,
+                    overrode_pp = pa.overrode_pp,
+                    overrode_priority = pa.overrode_priority,
+                    overrode_script = pa.overrode_script,
+                    "Pre-queue script decision"
+                );
+            }
+        }
+
+        if let Some((action, matched_existing, reason)) = dup_audit {
+            let dup_type = classify_dup_type(&reason);
+            let action_label = dup_action_label(action);
+            let safe_reason = sanitize_log_filename(&reason);
+            if action == DupAction::Fail {
+                tracing::warn!(
+                    component = "ingest",
+                    nzo_id = %nzo_id,
+                    name = %safe_job_name,
+                    dup_type,
+                    action = action_label,
+                    matched_existing = %matched_existing,
+                    reason = %safe_reason,
+                    "Duplicate NZB rejected as failed"
+                );
+            } else {
+                tracing::info!(
+                    component = "ingest",
+                    nzo_id = %nzo_id,
+                    name = %safe_job_name,
+                    dup_type,
+                    action = action_label,
+                    matched_existing = %matched_existing,
+                    reason = %safe_reason,
+                    "Duplicate NZB handled"
+                );
+            }
+        }
+
+        if !report.warnings.is_empty() {
+            let safe_warnings: Vec<String> = report
+                .warnings
+                .iter()
+                .map(|w| sanitize_log_filename(w))
+                .collect();
+            tracing::warn!(
+                component = "ingest",
+                nzo_id = %nzo_id,
+                warnings_count = safe_warnings.len(),
+                warnings = ?safe_warnings,
+                "NZB parsed with warnings"
+            );
+        }
+
+        let files_total = nzb.files.len();
+        let mut data_files = 0usize;
+        let mut par2_index_files = 0usize;
+        let mut par2_vol_files = 0usize;
+        let mut par2_vol_slices = 0usize;
+        for f in &nzb.files {
+            if f.is_par2_recovery_volume() {
+                par2_vol_files += 1;
+                par2_vol_slices = par2_vol_slices.saturating_add(
+                    nzbrush_core::nzb::par2_volume_slice_count(&f.filename).unwrap_or(0),
+                );
+            } else if f.is_par2() {
+                par2_index_files += 1;
+            } else {
+                data_files += 1;
+            }
+        }
+        let total_segments = nzb.total_segments();
+        let incomplete_files_dropped = report
+            .warnings
+            .iter()
+            .filter(|w| {
+                let l = w.to_ascii_lowercase();
+                l.contains("dropped") || l.contains("empty") || l.contains("skipped")
+            })
+            .count();
+
+        let safe_original_filename = job
+            .source
+            .original_filename
+            .as_deref()
+            .map(sanitize_log_filename)
+            .unwrap_or_else(|| "-".to_string());
+        tracing::info!(
+            component = "ingest",
+            nzo_id = %nzo_id,
+            name = %safe_job_name,
+            source_kind = %job.source.kind,
+            original_filename = %safe_original_filename,
+            status = %job.status.as_str(),
+            category = %job.category,
+            category_source = %category_source,
+            effective_pp = job.pp_level.as_i32(),
+            priority = %job.priority.label(),
+            script = if job.script.is_empty() { "-" } else { job.script.as_str() },
+            has_password = job.password.is_some(),
+            password_source,
+            files_total,
+            data_files,
+            par2_index_files,
+            par2_vol_files,
+            par2_vol_slices,
+            total_segments,
+            bytes_total = job.bytes_total,
+            incomplete_nzb = report.incomplete,
+            recovered_incomplete = report.recovered_incomplete,
+            incomplete_files_dropped,
+            replaced_placeholder = placeholder.is_some(),
+            "Accepted NZB job"
+        );
+
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            let nzb_meta_cat = nzb.meta.all_categories();
+            let mut nzb_groups: Vec<&str> = Vec::new();
+            for f in &nzb.files {
+                for g in &f.groups {
+                    let g_str = g.as_str();
+                    if !nzb_groups.contains(&g_str) {
+                        nzb_groups.push(g_str);
+                        if nzb_groups.len() >= 20 {
+                            break;
+                        }
+                    }
+                }
+                if nzb_groups.len() >= 20 {
+                    break;
+                }
+            }
+            tracing::debug!(
+                component = "ingest",
+                nzo_id = %nzo_id,
+                resolved_cat = %job.category,
+                category_source = %category_source,
+                explicit_cat = explicit_cat_log.as_deref().unwrap_or("-"),
+                indexer_header_cats = ?indexer_header_cats_log,
+                filename_prefix_cat = filename_prefix_cat.as_deref().unwrap_or("-"),
+                rss_rule_cat = rss_rule_cat_log.as_deref().unwrap_or("-"),
+                rss_feed_cat = rss_feed_cat_log.as_deref().unwrap_or("-"),
+                rss_entry_cat = rss_entry_cat_log.as_deref().unwrap_or("-"),
+                watch_subdir_cat = watch_subdir_cat_log.as_deref().unwrap_or("-"),
+                nzb_meta_cat = ?nzb_meta_cat,
+                nzb_groups = ?nzb_groups,
+                "Category resolution inputs"
+            );
+
+            const MAX_MANIFEST_FILES: usize = 100;
+            for (idx, f) in nzb.files.iter().take(MAX_MANIFEST_FILES).enumerate() {
+                let role = if f.is_par2_recovery_volume() {
+                    "par2_vol"
+                } else if f.is_par2() {
+                    "par2_index"
+                } else {
+                    "data"
+                };
+                let par2_slices =
+                    nzbrush_core::nzb::par2_volume_slice_count(&f.filename).unwrap_or(0);
+                tracing::debug!(
+                    component = "ingest",
+                    nzo_id = %nzo_id,
+                    idx,
+                    filename = %sanitize_log_filename(&f.filename),
+                    segments = f.segments.len(),
+                    bytes = f.declared_bytes(),
+                    role,
+                    par2_slices,
+                    "NZB manifest file"
+                );
+            }
+            if nzb.files.len() > MAX_MANIFEST_FILES {
+                tracing::debug!(
+                    component = "ingest",
+                    nzo_id = %nzo_id,
+                    omitted_files = nzb.files.len() - MAX_MANIFEST_FILES,
+                    files_total = nzb.files.len(),
+                    "NZB manifest truncated"
+                );
+            }
+        }
+
+        if let Some(fail_reason) = fail_immediately {
+            tracing::warn!(
+                component = "ingest",
+                nzo_id = %nzo_id,
+                name = %safe_job_name,
+                category = %category,
+                reason = %sanitize_log_filename(&fail_reason),
+                "Job finalized immediately as Failed during ingest"
+            );
+            self.record_history_entry(&job, 0, 0)?;
+            self.notifier
+                .dispatch(
+                    &cfg,
+                    NotifyEvent::Failed,
+                    &format!("Job Failed: {job_name}"),
+                    &fail_reason,
+                    Some(&category),
+                    Some(&nzo_id),
+                )
+                .await;
+        } else {
+            self.queue_was_active.store(true, Ordering::SeqCst);
+            self.notify_queue();
+            self.notifier
+                .dispatch(
+                    &cfg,
+                    NotifyEvent::NzbAdded,
+                    &format!("Added: {job_name}"),
+                    &format!("Category: {category}"),
+                    Some(&category),
+                    Some(&nzo_id),
+                )
+                .await;
+        }
+
+        Ok(AddJobOutcome {
+            accepted: true,
+            nzo_ids: vec![nzo_id],
+            warnings: report.warnings,
+            rejected_reason: None,
+        })
+    }
+}
+
+fn entries_count_is_one(ids: &[String], warnings: &[String]) -> bool {
+    ids.is_empty() && warnings.is_empty()
+}
+
+fn classify_dup_type(reason: &str) -> &'static str {
+    if reason.starts_with("Smart") || reason.contains("Smart duplicate") {
+        "smart"
+    } else {
+        "exact"
+    }
+}
+
+fn dup_action_label(action: DupAction) -> &'static str {
+    match action {
+        DupAction::Off => "off",
+        DupAction::Ignore => "ignore",
+        DupAction::Pause => "pause",
+        DupAction::Fail => "fail",
+        DupAction::Tag => "tag",
+    }
+}
+
+/// Strip a trailing `.nzb` extension case-insensitively.
+fn strip_nzb_ext(s: &str) -> &str {
+    if s.len() >= 4 && s[s.len() - 4..].eq_ignore_ascii_case(".nzb") {
+        &s[..s.len() - 4]
+    } else {
+        s
+    }
+}
+
+pub(super) use nzbrush_core::logging::redact_braced_passwords;
+
+/// Redact URL secrets and any `{{password}}` tokens inside raw filenames, entry names,
+/// or log strings so braced NZB passwords never leave logging callsites in plaintext.
+pub(super) fn sanitize_log_filename(name: &str) -> String {
+    nzbrush_core::logging::redact_braced_passwords(&redact_urls_in_text(name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn minimal_nzb_bytes() -> &'static [u8] {
+        br#"<?xml version="1.0" encoding="UTF-8"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+  <file poster="tester@example.com" date="1700000000" subject="sample &quot;sample.bin&quot; yEnc (1/1)">
+    <groups><group>alt.binaries.misc</group></groups>
+    <segments><segment bytes="128" number="1">seg1@example.com</segment></segments>
+  </file>
+</nzb>"#
+    }
+
+    #[test]
+    fn sanitize_log_filename_redacts_braced_passwords_and_urls() {
+        assert_eq!(
+            sanitize_log_filename("Movie.2026{{TopSecretPw42}}.nzb"),
+            "Movie.2026{{**********}}.nzb"
+        );
+        assert_eq!(
+            sanitize_log_filename("{{movies}}Release{{TopSecretPw42}}.nzb"),
+            "{{movies}}Release{{**********}}.nzb"
+        );
+        assert_eq!(
+            sanitize_log_filename("Release{{Pw1}}Part{{Pw2}}.rar"),
+            "Release{{**********}}Part{{**********}}.rar"
+        );
+        assert_eq!(
+            sanitize_log_filename("Movie.2026.1080p.nzb"),
+            "Movie.2026.1080p.nzb"
+        );
+        assert_eq!(sanitize_log_filename("Empty{{}}.nzb"), "Empty{{}}.nzb");
+        let combined = sanitize_log_filename(
+            "https://indexer.example/get?apikey=SUPERKEY99&name=Movie{{TopSecretPw42}}.nzb",
+        );
+        assert!(
+            !combined.contains("SUPERKEY99"),
+            "apikey leaked: {combined}"
+        );
+        assert!(
+            !combined.contains("TopSecretPw42"),
+            "braced password leaked: {combined}"
+        );
+        assert!(
+            combined.contains("{{**********}}"),
+            "expected masked braces: {combined}"
+        );
+    }
+
+    #[tokio::test]
+    async fn braced_category_prefix_and_password_extraction() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+        cfg.categories = vec![
+            CategoryConfig::default(),
+            CategoryConfig {
+                name: "movies".into(),
+                ..Default::default()
+            },
+        ];
+        let engine = NzbEngine::new(cfg).unwrap();
+
+        // 1. {{cat}}Title{{pw}}.nzb -> category = "movies", password = Some("RealPass"), name = "Release"
+        let out1 = engine
+            .add_nzb_bytes(
+                "{{movies}}Release{{RealPass}}.nzb",
+                minimal_nzb_bytes(),
+                AddJobOptions::default(),
+            )
+            .await
+            .unwrap();
+        let job1 = engine.get_job(&out1.nzo_ids[0]).unwrap().unwrap();
+        assert_eq!(job1.category, "movies");
+        assert_eq!(job1.password.as_deref(), Some("RealPass"));
+        assert_eq!(job1.name, "Release");
+
+        // 2. {{cat}}Title.nzb -> category = "movies", password = None, name = "Release"
+        let out2 = engine
+            .add_nzb_bytes(
+                "{{movies}}Release.nzb",
+                minimal_nzb_bytes(),
+                AddJobOptions::default(),
+            )
+            .await
+            .unwrap();
+        let job2 = engine.get_job(&out2.nzo_ids[0]).unwrap().unwrap();
+        assert_eq!(job2.category, "movies");
+        assert_eq!(job2.password, None);
+        assert_eq!(job2.name, "Release");
+
+        // 3. Title{{pw}}.nzb -> category = "*", password = Some("RealPass"), name = "Release"
+        let out3 = engine
+            .add_nzb_bytes(
+                "Release{{RealPass}}.nzb",
+                minimal_nzb_bytes(),
+                AddJobOptions::default(),
+            )
+            .await
+            .unwrap();
+        let job3 = engine.get_job(&out3.nzo_ids[0]).unwrap().unwrap();
+        assert_eq!(job3.category, "*");
+        assert_eq!(job3.password.as_deref(), Some("RealPass"));
+        assert_eq!(job3.name, "Release");
+
+        // 4. {{OnlyPass}}.nzb -> password = Some("OnlyPass"), NOT misclassified as category
+        let out4 = engine
+            .add_nzb_bytes(
+                "{{OnlyPass}}.nzb",
+                minimal_nzb_bytes(),
+                AddJobOptions::default(),
+            )
+            .await
+            .unwrap();
+        let job4 = engine.get_job(&out4.nzo_ids[0]).unwrap().unwrap();
+        assert_eq!(job4.category, "*");
+        assert_eq!(job4.password.as_deref(), Some("OnlyPass"));
+
+        // 5. opts.name override still extracts RealPass (and never "movies") from entry_name
+        let out5 = engine
+            .add_nzb_bytes(
+                "{{movies}}Release{{RealPass}}.nzb",
+                minimal_nzb_bytes(),
+                AddJobOptions {
+                    name: Some("CustomTitle".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let job5 = engine.get_job(&out5.nzo_ids[0]).unwrap().unwrap();
+        assert_eq!(job5.category, "movies");
+        assert_eq!(job5.password.as_deref(), Some("RealPass"));
+        assert_eq!(job5.name, "CustomTitle");
+
+        let out6 = engine
+            .add_nzb_bytes(
+                "{{movies}}Release.nzb",
+                minimal_nzb_bytes(),
+                AddJobOptions {
+                    name: Some("CustomNoPw".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let job6 = engine.get_job(&out6.nzo_ids[0]).unwrap().unwrap();
+        assert_eq!(job6.category, "movies");
+        assert_eq!(job6.password, None);
+        assert_eq!(job6.name, "CustomNoPw");
+    }
+}
