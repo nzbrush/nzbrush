@@ -390,7 +390,10 @@ pub(super) async fn handle_addfile(
             json!({ "status": false, "nzo_ids": [], "error": msg }),
         );
     };
-    let opts = parse_add_opts(params, "upload", &fname);
+    let mut opts = parse_add_opts(params, "upload", &fname);
+    if !fname.trim().is_empty() {
+        opts.original_filename = Some(fname.clone());
+    }
     match engine.add_nzb_bytes_owned(&fname, bytes, opts).await {
         Ok(out) => {
             let safe_warnings: Vec<String> = out

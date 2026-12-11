@@ -446,7 +446,9 @@ pub(super) async fn handle_retry(
         );
     };
     let password = params.get("password").cloned().filter(|s| !s.is_empty());
-    let nzb_bytes = uploaded.as_ref().map(|(_, b)| b.as_slice());
+    let sup_with_name = uploaded
+        .as_ref()
+        .map(|(name, b)| (name.as_str(), b.as_slice()));
     // With no job data left (e.g. a failed URL fetch) an uploaded NZB replaces the source
     // rather than replaying the request that failed.
     let has_job = matches!(engine.get_job(nzo_id), Ok(Some(_)));
@@ -458,7 +460,7 @@ pub(super) async fn handle_retry(
         }
         _ => {
             engine
-                .retry_job_async(nzo_id, nzb_bytes, password.clone())
+                .retry_job_with_filename_async(nzo_id, sup_with_name, password.clone())
                 .await
         }
     };

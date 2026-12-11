@@ -252,3 +252,175 @@ async fn test_cancel_pp_response_shapes() {
 
     handle.abort();
 }
+
+#[tokio::test]
+async fn test_retry_supplemental_zip_and_replacement_category_password_preservation() {
+    use nzbrush_core::config::CategoryConfig;
+
+    fn make_stored_zip(entry_name: &str, data: &[u8]) -> Vec<u8> {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if (crc & 1) != 0 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        crc = !crc;
+        let name_b = entry_name.as_bytes();
+        let data_len = data.len() as u32;
+        let name_len = name_b.len() as u16;
+        let mut out = Vec::new();
+        out.extend_from_slice(b"PK\x03\x04\x14\x00\x00\x00\x00\x00\x00\x00\x00\x00");
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&data_len.to_le_bytes());
+        out.extend_from_slice(&data_len.to_le_bytes());
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name_b);
+        out.extend_from_slice(data);
+        let cd_offset = out.len() as u32;
+        out.extend_from_slice(b"PK\x01\x02\x14\x00\x14\x00\x00\x00\x00\x00\x00\x00\x00\x00");
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&data_len.to_le_bytes());
+        out.extend_from_slice(&data_len.to_le_bytes());
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(&[0u8; 16]);
+        out.extend_from_slice(name_b);
+        let cd_len = (out.len() as u32) - cd_offset;
+        out.extend_from_slice(b"PK\x05\x06\x00\x00\x00\x00\x01\x00\x01\x00");
+        out.extend_from_slice(&cd_len.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    let (_tmp, engine, base, handle) = setup_test_api(false).await;
+    engine.pause_global(None).await;
+    engine.update_config(|c| {
+        c.categories.push(CategoryConfig {
+            name: "movies".into(),
+            ..Default::default()
+        });
+    });
+    let client = reqwest::Client::new();
+    let api = |q: &str| format!("{base}?apikey=test-api-key&output=json&{q}");
+
+    // 1. Failed unpublished job retried via `mode=retry` with an uploaded `.zip` supplemental
+    //    container carrying `{{SuppPw99}}` in the uploaded filename.
+    let add = engine
+        .add_nzb_bytes("base.nzb", sample_nzb().as_bytes(), AddJobOptions::default())
+        .await
+        .unwrap();
+    let old_id = add.nzo_ids[0].clone();
+    let mut failed_job = engine.get_job(&old_id).unwrap().unwrap();
+    failed_job.status = nzbrush_core::state::JobStatus::Failed;
+    failed_job.fail_message = "Missing articles".into();
+    engine.update_job_record(&failed_job).unwrap();
+    engine
+        .upsert_history_record(&HistoryRecord {
+            nzo_id: old_id.clone(),
+            name: "BaseJob".into(),
+            nzb_name: "base.nzb".into(),
+            category: "*".into(),
+            pp: "U".into(),
+            script: String::new(),
+            status: "Failed".into(),
+            fail_message: "Missing articles".into(),
+            bytes: 128,
+            storage: String::new(),
+            path: String::new(),
+            completed: 1_700_000_000,
+            download_time: 1,
+            postproc_time: 0,
+            archived: false,
+            stage_log: Vec::new(),
+            retry_count: 0,
+            password: None,
+            failure_url: None,
+            content_hash: String::new(),
+        })
+        .unwrap();
+
+    let zip_bytes = make_stored_zip(
+        "extra_recovery.nzb",
+        br#"<?xml version="1.0" encoding="UTF-8"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+  <file poster="t@test" date="1700000000" subject="&quot;extra.par2&quot; yEnc (1/1)">
+    <groups><group>alt.binaries.test</group></groups>
+    <segments><segment bytes="256" number="1">extra_par2@retry.test</segment></segments>
+  </file>
+</nzb>"#,
+    );
+
+    let form = multipart::Form::new().text("value", old_id.clone()).part(
+        "nzbfile",
+        multipart::Part::bytes(zip_bytes).file_name("supplemental{{SuppPw99}}.zip"),
+    );
+    let retry_resp: Value = client
+        .post(api(&format!("mode=retry&value={old_id}")))
+        .multipart(form)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(retry_resp["status"], true, "{retry_resp}");
+    let new_id = retry_resp["nzo_id"].as_str().unwrap();
+    let retried_job = engine.get_job(new_id).unwrap().unwrap();
+    assert_eq!(retried_job.password.as_deref(), Some("SuppPw99"));
+
+    // 2. Replacement NZB retry on a History-only failed row in default category `"*"` preserves
+    //    `hist.password` AND lets `{{movies}}` auto-categorize instead of forcing `"*"`!
+    engine
+        .upsert_history_record(&HistoryRecord {
+            nzo_id: "NZBrush_nzo_hist_only".into(),
+            name: "HistOnly".into(),
+            nzb_name: "hist.nzb".into(),
+            category: "*".into(),
+            pp: "U".into(),
+            script: String::new(),
+            status: "Failed".into(),
+            fail_message: "URL fetch failed".into(),
+            bytes: 0,
+            storage: String::new(),
+            path: String::new(),
+            completed: 1_700_000_010,
+            download_time: 0,
+            postproc_time: 0,
+            archived: false,
+            stage_log: Vec::new(),
+            retry_count: 0,
+            password: Some("SavedHistPw".into()),
+            failure_url: None,
+            content_hash: String::new(),
+        })
+        .unwrap();
+
+    let repl_form = multipart::Form::new()
+        .text("value", "NZBrush_nzo_hist_only")
+        .part(
+            "nzbfile",
+            multipart::Part::bytes(sample_nzb().into_bytes()).file_name("{{movies}}Replacement.nzb"),
+        );
+    let repl_resp: Value = client
+        .post(api("mode=retry&value=NZBrush_nzo_hist_only"))
+        .multipart(repl_form)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(repl_resp["status"], true, "{repl_resp}");
+    let repl_id = repl_resp["nzo_id"].as_str().unwrap();
+    let repl_job = engine.get_job(repl_id).unwrap().unwrap();
+    assert_eq!(repl_job.category, "movies");
+    assert_eq!(repl_job.password.as_deref(), Some("SavedHistPw"));
+
+    handle.abort();
+}

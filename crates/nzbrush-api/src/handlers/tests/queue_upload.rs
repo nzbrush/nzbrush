@@ -1189,3 +1189,82 @@ async fn test_fetching_job_status_maps_to_grabbing_in_queue() {
 
     handle.abort();
 }
+
+#[tokio::test]
+async fn test_addfile_zip_container_preserves_outer_category_prefix_and_password() {
+    use nzbrush_core::config::CategoryConfig;
+
+    let (_tmp, engine, base, handle) = setup_test_api(false).await;
+    engine.pause_global(None).await;
+    engine.update_config(|c| {
+        c.categories.push(CategoryConfig {
+            name: "movies".into(),
+            ..Default::default()
+        });
+    });
+    let client = reqwest::Client::new();
+
+    let data = sample_nzb().into_bytes();
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in &data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = if (crc & 1) != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    crc = !crc;
+    let name_b = b"inner_entry.nzb";
+    let data_len = data.len() as u32;
+    let name_len = name_b.len() as u16;
+    let mut zip_bytes = Vec::new();
+    zip_bytes.extend_from_slice(b"PK\x03\x04\x14\x00\x00\x00\x00\x00\x00\x00\x00\x00");
+    zip_bytes.extend_from_slice(&crc.to_le_bytes());
+    zip_bytes.extend_from_slice(&data_len.to_le_bytes());
+    zip_bytes.extend_from_slice(&data_len.to_le_bytes());
+    zip_bytes.extend_from_slice(&name_len.to_le_bytes());
+    zip_bytes.extend_from_slice(&0u16.to_le_bytes());
+    zip_bytes.extend_from_slice(name_b);
+    zip_bytes.extend_from_slice(&data);
+    let cd_offset = zip_bytes.len() as u32;
+    zip_bytes.extend_from_slice(b"PK\x01\x02\x14\x00\x14\x00\x00\x00\x00\x00\x00\x00\x00\x00");
+    zip_bytes.extend_from_slice(&crc.to_le_bytes());
+    zip_bytes.extend_from_slice(&data_len.to_le_bytes());
+    zip_bytes.extend_from_slice(&data_len.to_le_bytes());
+    zip_bytes.extend_from_slice(&name_len.to_le_bytes());
+    zip_bytes.extend_from_slice(&[0u8; 16]);
+    zip_bytes.extend_from_slice(name_b);
+    let cd_len = (zip_bytes.len() as u32) - cd_offset;
+    zip_bytes.extend_from_slice(b"PK\x05\x06\x00\x00\x00\x00\x01\x00\x01\x00");
+    zip_bytes.extend_from_slice(&cd_len.to_le_bytes());
+    zip_bytes.extend_from_slice(&cd_offset.to_le_bytes());
+    zip_bytes.extend_from_slice(&0u16.to_le_bytes());
+
+    let form = multipart::Form::new().part(
+        "name",
+        multipart::Part::bytes(zip_bytes).file_name("{{movies}}Release{{ContainerPw}}.zip"),
+    );
+    let add_resp: Value = client
+        .post(format!("{base}?mode=addfile&apikey=test-api-key"))
+        .multipart(form)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(add_resp["status"], true, "{add_resp}");
+    let nzo_id = add_resp["nzo_ids"][0].as_str().unwrap();
+    let job = engine.get_job(nzo_id).unwrap().unwrap();
+    assert_eq!(job.category, "movies");
+    assert_eq!(job.password.as_deref(), Some("ContainerPw"));
+    assert_eq!(
+        job.source.original_filename.as_deref(),
+        Some("{{movies}}Release{{ContainerPw}}.zip")
+    );
+
+    handle.abort();
+}
