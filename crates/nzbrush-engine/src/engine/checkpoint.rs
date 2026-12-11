@@ -3006,6 +3006,7 @@ pub(super) async fn finalize_or_defer_active_file(
     uninspected_recovery_candidates: &mut HashSet<usize>,
     has_more_files: bool,
     has_dedup_sibling: bool,
+    is_ignorable_aux: bool,
 ) -> Result<Option<DownloadPhaseOutcome>> {
     flush_segment_db_batches(
         store,
@@ -3134,6 +3135,7 @@ pub(super) async fn finalize_or_defer_active_file(
     }
 
     if !is_par2_on_disk
+        && !is_ignorable_aux
         && af.assembler.authoritative_size().is_none()
         && (af.assembler.has_tentative_size_conflict() || af.assembler.overlap_conflict().is_some())
         && has_more_files
@@ -3320,7 +3322,9 @@ pub(super) async fn finalize_or_defer_active_file(
             let auth_size = af.assembler.authoritative_size();
             let full_auth_verify = par2_verify_enabled
                 && auth_size.is_some_and(|len| af.assembler.has_complete_written_coverage(len));
-            if af.overlap_reject_count > 0 && !(is_par2_on_disk || full_auth_verify) {
+            if af.overlap_reject_count > 0
+                && !(is_par2_on_disk || is_ignorable_aux || full_auth_verify)
+            {
                 *missing_data_segments += af.overlap_reject_count;
             }
 
@@ -3343,7 +3347,10 @@ pub(super) async fn finalize_or_defer_active_file(
                     }
                 }
             }
-            if !is_par2_on_disk {
+            if !is_par2_on_disk
+                && (!is_ignorable_aux
+                    || nzbrush_core::archive::parse_rar_volume_name(&af.file.filename).is_some())
+            {
                 if let Some(ref mut du) = direct_unpacker {
                     du.abort("Incomplete/corrupt volume requires PAR2 repair");
                 }
@@ -3366,6 +3373,7 @@ pub(super) async fn finalize_or_defer_active_file(
                 && effective_has_recovery
                 && streaming_par2.has_registered_specs();
             if !is_par2_on_disk
+                && !is_ignorable_aux
                 && auth_size.is_none()
                 && (had_tentative_conflict || had_overlap_conflict)
                 && !can_attempt_par2_rolling_rescue
@@ -3376,6 +3384,7 @@ pub(super) async fn finalize_or_defer_active_file(
             }
             if is_par2_on_disk
                 || af.file.is_par2_recovery
+                || is_ignorable_aux
                 || effective_has_recovery
                 || (had_overlap_conflict && full_auth_verify)
                 || (par2_verify_enabled && has_dedup_sibling)

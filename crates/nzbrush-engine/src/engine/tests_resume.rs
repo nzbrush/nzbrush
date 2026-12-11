@@ -10456,3 +10456,378 @@ async fn test_pp_download_fails_on_missing_or_omitted_segments_even_when_par2_pr
         srv.abort();
     }
 }
+
+#[tokio::test]
+async fn test_ignorable_aux_and_rev_missing_segments_succeed_when_data_intact_p3_p4_p5_p12() {
+    use nzbrush_core::archive::create_rar5_volumes;
+    use nzbrush_core::par2::create_par2_set;
+
+    let x_data = test_deterministic_payload(0x5033_0001, 32 * 1024);
+    let nfo_data = test_deterministic_payload(0x5033_0002, 12 * 1024);
+    let sfv_data = test_deterministic_payload(0x5033_0003, 12 * 1024);
+    let fake_rev = test_deterministic_payload(0x5035_0001, 16 * 1024);
+    let rar_payload = test_deterministic_payload(0x5035_0002, 64 * 1024);
+
+    let tmp_src = tempfile::tempdir().unwrap();
+    let src_dir = tmp_src.path().join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+
+    // PAR2 set covering both `x.bin` and `x.nfo` (for `p3` / `p3o`).
+    let x_path = src_dir.join("x.bin");
+    let nfo_path = src_dir.join("x.nfo");
+    std::fs::write(&x_path, &x_data).unwrap();
+    std::fs::write(&nfo_path, &nfo_data).unwrap();
+    let xnfo_par2 = create_par2_set(
+        &[x_path.clone(), nfo_path.clone()],
+        &src_dir,
+        "x",
+        4096,
+        &[(0, 8)],
+    )
+    .unwrap();
+    let px_with_nfo = std::fs::read(&xnfo_par2[0]).unwrap();
+    let vx_with_nfo = std::fs::read(&xnfo_par2[1]).unwrap();
+
+    // PAR2 set covering `x.bin` only (for `p12` with `x.sfv`).
+    let sfv_dir = tmp_src.path().join("sfv");
+    std::fs::create_dir_all(&sfv_dir).unwrap();
+    let x_sfv_path = sfv_dir.join("x.bin");
+    std::fs::write(&x_sfv_path, &x_data).unwrap();
+    let x_only_par2 = create_par2_set(
+        std::slice::from_ref(&x_sfv_path),
+        &sfv_dir,
+        "x",
+        4096,
+        &[(0, 8)],
+    )
+    .unwrap();
+    let px_only = std::fs::read(&x_only_par2[0]).unwrap();
+    let vx_only = std::fs::read(&x_only_par2[1]).unwrap();
+
+    // PAR2 set covering solo `only.nfo` (for negative control).
+    let solo_dir = tmp_src.path().join("solo");
+    std::fs::create_dir_all(&solo_dir).unwrap();
+    let solo_nfo_path = solo_dir.join("only.nfo");
+    std::fs::write(&solo_nfo_path, &nfo_data).unwrap();
+    let solo_par2 = create_par2_set(
+        std::slice::from_ref(&solo_nfo_path),
+        &solo_dir,
+        "only",
+        4096,
+        &[(0, 8)],
+    )
+    .unwrap();
+    let p_solo = std::fs::read(&solo_par2[0]).unwrap();
+    let v_solo = std::fs::read(&solo_par2[1]).unwrap();
+
+    // Intact 4-volume RAR5 set + PAR2 covering the volumes (for `p5` and `p5p`).
+    let rar_dir = tmp_src.path().join("rar");
+    std::fs::create_dir_all(&rar_dir).unwrap();
+    let vol_names: Vec<String> = (1..=4).map(|i| format!("nr.part{i}.rar")).collect();
+    let vols = create_rar5_volumes(
+        &[("payload.bin", rar_payload.as_slice())],
+        &rar_dir,
+        &vol_names,
+        false,
+        None,
+    )
+    .unwrap();
+    let set_par2 = create_par2_set(&vols, &rar_dir, "set", 4096, &[(0, 8)]).unwrap();
+    let v1 = std::fs::read(&vols[0]).unwrap();
+    let v2 = std::fs::read(&vols[1]).unwrap();
+    let v3 = std::fs::read(&vols[2]).unwrap();
+    let v4 = std::fs::read(&vols[3]).unwrap();
+    let p_set = std::fs::read(&set_par2[0]).unwrap();
+    let v_set = std::fs::read(&set_par2[1]).unwrap();
+
+    enum AuxFault {
+        MissingNntp { file_idx: usize, seg_idx: usize },
+        OmitNzbSeg { file_idx: usize, seg_idx: usize },
+    }
+
+    #[allow(clippy::type_complexity)]
+    let pass_cases: Vec<(
+        &str,
+        PostProcessLevel,
+        Vec<(&str, &[u8])>,
+        AuxFault,
+        Vec<(&str, &[u8])>, // files that must exist byte-exact in final_dir
+        Option<usize>,      // optional `.vol` file index that must NEVER be fetched
+    )> = vec![
+        // p3: intact x.bin + x.par2 + x.vol0+8.par2 + x.nfo (missing 1 NNTP seg) at pp=Download
+        (
+            "p3_nfo_missing_pp_download",
+            PostProcessLevel::Download,
+            vec![
+                ("x.bin", x_data.as_slice()),
+                ("x.nfo", nfo_data.as_slice()),
+                ("x.par2", px_with_nfo.as_slice()),
+                ("x.vol0+8.par2", vx_with_nfo.as_slice()),
+            ],
+            AuxFault::MissingNntp {
+                file_idx: 1,
+                seg_idx: 1,
+            },
+            vec![("x.bin", x_data.as_slice())],
+            Some(3),
+        ),
+        // p3o: intact x.bin + x.par2 + x.vol0+8.par2 + x.nfo (omitted 1 NZB seg) at pp=Download
+        (
+            "p3o_nfo_omitted_pp_download",
+            PostProcessLevel::Download,
+            vec![
+                ("x.bin", x_data.as_slice()),
+                ("x.nfo", nfo_data.as_slice()),
+                ("x.par2", px_with_nfo.as_slice()),
+                ("x.vol0+8.par2", vx_with_nfo.as_slice()),
+            ],
+            AuxFault::OmitNzbSeg {
+                file_idx: 1,
+                seg_idx: 1,
+            },
+            vec![("x.bin", x_data.as_slice())],
+            Some(3),
+        ),
+        // p4 (pp=Download): intact x.bin + x.nfo missing 1 seg WITHOUT PAR2
+        (
+            "p4_no_par2_nfo_missing_pp_download",
+            PostProcessLevel::Download,
+            vec![("x.bin", x_data.as_slice()), ("x.nfo", nfo_data.as_slice())],
+            AuxFault::MissingNntp {
+                file_idx: 1,
+                seg_idx: 1,
+            },
+            vec![("x.bin", x_data.as_slice())],
+            None,
+        ),
+        // p4 (pp=Delete): intact x.bin + x.nfo missing 1 seg WITHOUT PAR2
+        (
+            "p4_no_par2_nfo_missing_pp_delete",
+            PostProcessLevel::Delete,
+            vec![("x.bin", x_data.as_slice()), ("x.nfo", nfo_data.as_slice())],
+            AuxFault::MissingNntp {
+                file_idx: 1,
+                seg_idx: 1,
+            },
+            vec![("x.bin", x_data.as_slice())],
+            None,
+        ),
+        // p12: intact x.bin + x.par2 + x.vol0+8.par2 + x.sfv missing 1 seg at pp=Download
+        (
+            "p12_sfv_missing_pp_download",
+            PostProcessLevel::Download,
+            vec![
+                ("x.bin", x_data.as_slice()),
+                ("x.sfv", sfv_data.as_slice()),
+                ("x.par2", px_only.as_slice()),
+                ("x.vol0+8.par2", vx_only.as_slice()),
+            ],
+            AuxFault::MissingNntp {
+                file_idx: 1,
+                seg_idx: 1,
+            },
+            vec![("x.bin", x_data.as_slice())],
+            Some(3),
+        ),
+        // p5: intact RAR volumes + nr.part01.rev missing 1 seg (without PAR2) at pp=Download
+        (
+            "p5_rar_rev_missing_no_par2_pp_download",
+            PostProcessLevel::Download,
+            vec![
+                ("nr.part1.rar", v1.as_slice()),
+                ("nr.part2.rar", v2.as_slice()),
+                ("nr.part3.rar", v3.as_slice()),
+                ("nr.part4.rar", v4.as_slice()),
+                ("nr.part01.rev", fake_rev.as_slice()),
+            ],
+            AuxFault::MissingNntp {
+                file_idx: 4,
+                seg_idx: 1,
+            },
+            vec![
+                ("nr.part1.rar", v1.as_slice()),
+                ("nr.part2.rar", v2.as_slice()),
+                ("nr.part3.rar", v3.as_slice()),
+                ("nr.part4.rar", v4.as_slice()),
+            ],
+            None,
+        ),
+        // p5p: intact RAR volumes + nr.part01.rev missing 1 seg (with PAR2) at pp=Download
+        (
+            "p5p_rar_rev_missing_with_par2_pp_download",
+            PostProcessLevel::Download,
+            vec![
+                ("nr.part1.rar", v1.as_slice()),
+                ("nr.part2.rar", v2.as_slice()),
+                ("nr.part3.rar", v3.as_slice()),
+                ("nr.part4.rar", v4.as_slice()),
+                ("nr.part01.rev", fake_rev.as_slice()),
+                ("set.par2", p_set.as_slice()),
+                ("set.vol0+8.par2", v_set.as_slice()),
+            ],
+            AuxFault::MissingNntp {
+                file_idx: 4,
+                seg_idx: 1,
+            },
+            vec![
+                ("nr.part1.rar", v1.as_slice()),
+                ("nr.part2.rar", v2.as_slice()),
+                ("nr.part3.rar", v3.as_slice()),
+                ("nr.part4.rar", v4.as_slice()),
+            ],
+            Some(6),
+        ),
+    ];
+
+    for (tag, pp_level, files, fault, expected_intact, vol_idx) in pass_cases {
+        let tmp = tempfile::tempdir().unwrap();
+        let fixture_specs: Vec<(&str, &[u8], usize)> = files
+            .iter()
+            .map(|(name, data)| (*name, *data, 4096))
+            .collect();
+        let (mut nzb_xml, mut bodies, file_mids) = build_multi_seg_nzb_fixture(tag, &fixture_specs);
+        match fault {
+            AuxFault::MissingNntp { file_idx, seg_idx } => {
+                assert!(bodies.remove(&file_mids[file_idx][seg_idx]).is_some());
+            }
+            AuxFault::OmitNzbSeg { file_idx, seg_idx } => {
+                nzb_xml = omit_nzb_segment_mid(&nzb_xml, &file_mids[file_idx][seg_idx]);
+            }
+        }
+
+        let (port, reqs, srv) = spawn_obf_par2_mock_nntp(bodies).await;
+        let cfg = make_obf_par2_test_config(&tmp.path().join("data"), port, false);
+        let engine = NzbEngine::new(cfg).unwrap();
+        let nzo_id = engine
+            .add_nzb_bytes(
+                &format!("{tag}.nzb"),
+                nzb_xml.as_bytes(),
+                AddJobOptions {
+                    name: Some(format!("Case_{tag}")),
+                    pp: Some(pp_level),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .nzo_ids[0]
+            .clone();
+
+        engine.run_until_idle().await.unwrap();
+        let done = engine.get_job(&nzo_id).unwrap().unwrap();
+        assert_eq!(
+            done.status,
+            JobStatus::Completed,
+            "{tag}: intact data with missing/omitted aux or .rev segment must complete: fail={:?}, stage_log={:?}",
+            done.fail_message,
+            done.stage_log
+        );
+        assert!(
+            done.fail_message.is_empty(),
+            "{tag}: unexpected fail_message"
+        );
+        assert!(done.published, "{tag}: completed job must be published");
+        let final_dir = done.final_dir.unwrap();
+        for (fname, expected_bytes) in expected_intact {
+            assert_eq!(
+                std::fs::read(final_dir.join(fname)).unwrap(),
+                expected_bytes,
+                "{tag}: published {fname} must match byte-for-byte"
+            );
+        }
+        if let Some(v_idx) = vol_idx {
+            let fetched = reqs.lock().clone();
+            for vol_mid in &file_mids[v_idx] {
+                assert!(
+                    !fetched.iter().any(|r| r == vol_mid),
+                    "{tag}: pp=Download must never fetch PAR2 recovery volume segment {vol_mid}"
+                );
+            }
+        }
+        srv.abort();
+    }
+
+    // Negative controls: solo ignorable aux file (NO non-aux data file) missing 1 seg MUST FAIL.
+    #[allow(clippy::type_complexity)]
+    let neg_cases: Vec<(&str, PostProcessLevel, Vec<(&str, &[u8])>, Option<usize>)> = vec![
+        (
+            "neg_solo_nfo_missing_pp_download",
+            PostProcessLevel::Download,
+            vec![("only.nfo", nfo_data.as_slice())],
+            None,
+        ),
+        (
+            "neg_solo_nfo_with_par2_missing_pp_download",
+            PostProcessLevel::Download,
+            vec![
+                ("only.nfo", nfo_data.as_slice()),
+                ("only.par2", p_solo.as_slice()),
+                ("only.vol0+8.par2", v_solo.as_slice()),
+            ],
+            Some(2),
+        ),
+        (
+            "neg_solo_nfo_missing_pp_delete",
+            PostProcessLevel::Delete,
+            vec![("only.nfo", nfo_data.as_slice())],
+            None,
+        ),
+    ];
+
+    for (tag, pp_level, files, vol_idx) in neg_cases {
+        let tmp = tempfile::tempdir().unwrap();
+        let fixture_specs: Vec<(&str, &[u8], usize)> = files
+            .iter()
+            .map(|(name, data)| (*name, *data, 4096))
+            .collect();
+        let (nzb_xml, mut bodies, file_mids) = build_multi_seg_nzb_fixture(tag, &fixture_specs);
+        assert!(bodies.remove(&file_mids[0][1]).is_some());
+
+        let (port, reqs, srv) = spawn_obf_par2_mock_nntp(bodies).await;
+        let cfg = make_obf_par2_test_config(&tmp.path().join("data"), port, false);
+        let complete_dir = cfg.complete_dir.clone();
+        let engine = NzbEngine::new(cfg).unwrap();
+        let nzo_id = engine
+            .add_nzb_bytes(
+                &format!("{tag}.nzb"),
+                nzb_xml.as_bytes(),
+                AddJobOptions {
+                    name: Some(format!("Case_{tag}")),
+                    pp: Some(pp_level),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .nzo_ids[0]
+            .clone();
+
+        engine.run_until_idle().await.unwrap();
+        let done = engine.get_job(&nzo_id).unwrap().unwrap();
+        assert_eq!(
+            done.status,
+            JobStatus::Failed,
+            "{tag}: solo ignorable aux file with no non-aux data file must FAIL: stage_log={:?}",
+            done.stage_log
+        );
+        assert_eq!(
+            done.fail_message, "Download failed - Not on your server(s)",
+            "{tag}: unexpected fail_message"
+        );
+        assert!(!done.published, "{tag}: failed job must not be published");
+        assert!(
+            !complete_dir.exists() || std::fs::read_dir(&complete_dir).unwrap().next().is_none(),
+            "{tag}: complete_dir must remain empty on failed download"
+        );
+        if let Some(v_idx) = vol_idx {
+            let fetched = reqs.lock().clone();
+            for vol_mid in &file_mids[v_idx] {
+                assert!(
+                    !fetched.iter().any(|r| r == vol_mid),
+                    "{tag}: pp=Download must never fetch PAR2 recovery volume segment {vol_mid}"
+                );
+            }
+        }
+        srv.abort();
+    }
+}

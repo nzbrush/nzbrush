@@ -660,6 +660,29 @@ impl NzbEngine {
         } else {
             HashSet::new()
         };
+        let has_non_aux_data_file = all_files.iter().any(|f| {
+            !f.deleted
+                && !f.is_par2
+                && !f.is_par2_recovery
+                && !nzbrush_core::rar_recovery::is_rar_rev_file(Path::new(&f.filename))
+                && !nzbrush_core::par2::is_quick_check_ignored_file(
+                    &f.filename,
+                    &cfg.quick_check_ext_ignore,
+                )
+        });
+        let ignorable_aux_indices: HashSet<usize> = all_files
+            .iter()
+            .filter(|f| {
+                !f.deleted
+                    && (nzbrush_core::rar_recovery::is_rar_rev_file(Path::new(&f.filename))
+                        || (has_non_aux_data_file
+                            && nzbrush_core::par2::is_quick_check_ignored_file(
+                                &f.filename,
+                                &cfg.quick_check_ext_ignore,
+                            )))
+            })
+            .map(|f| f.file_index)
+            .collect();
         let max_conns_concurrency: usize = cfg
             .servers
             .iter()
@@ -1107,6 +1130,7 @@ impl NzbEngine {
                             &mut uninspected_recovery_candidates,
                             has_more_files,
                             dedup_sibling_indices.contains(&af_idx),
+                            ignorable_aux_indices.contains(&af_idx),
                         )
                         .await?;
                         let missing_delta =
@@ -1552,7 +1576,8 @@ impl NzbEngine {
                             if let Some(af) = active_files.get_mut(&file_idx) {
                                 if !(af.file.is_par2
                                     || af.file.is_par2_recovery
-                                    || af.detected_par2_payload)
+                                    || af.detected_par2_payload
+                                    || ignorable_aux_indices.contains(&af.file.file_index))
                                 {
                                     missing_data_segments += 1;
                                     af.counted_missing_data_segs += 1;
@@ -1633,7 +1658,7 @@ impl NzbEngine {
                                 }
                                 af.remaining_segments = af.remaining_segments.saturating_sub(1);
                                 finished_file = af.remaining_segments == 0;
-                            } else {
+                            } else if !ignorable_aux_indices.contains(&file_idx) {
                                 missing_data_segments += 1;
                             }
                             if finished_file {
@@ -1697,6 +1722,7 @@ impl NzbEngine {
                                             &mut uninspected_recovery_candidates,
                                             has_more_files,
                                             dedup_sibling_indices.contains(&af_idx),
+                                            ignorable_aux_indices.contains(&af_idx),
                                         )
                                         .await?;
                                         let missing_delta = missing_data_segments
@@ -2057,7 +2083,8 @@ impl NzbEngine {
                                     } else {
                                         if !(af.file.is_par2
                                             || af.file.is_par2_recovery
-                                            || af.detected_par2_payload)
+                                            || af.detected_par2_payload
+                                            || ignorable_aux_indices.contains(&af.file.file_index))
                                         {
                                             missing_data_segments += 1;
                                             af.counted_missing_data_segs += 1;
@@ -2099,7 +2126,8 @@ impl NzbEngine {
                             ));
                             if !(af.file.is_par2
                                 || af.file.is_par2_recovery
-                                || af.detected_par2_payload)
+                                || af.detected_par2_payload
+                                || ignorable_aux_indices.contains(&af.file.file_index))
                             {
                                 missing_data_segments += 1;
                                 af.counted_missing_data_segs += 1;
@@ -2181,6 +2209,7 @@ impl NzbEngine {
                                 &mut uninspected_recovery_candidates,
                                 has_more_files,
                                 dedup_sibling_indices.contains(&af_idx),
+                                ignorable_aux_indices.contains(&af_idx),
                             )
                             .await?;
                             let missing_delta =
@@ -2729,6 +2758,7 @@ impl NzbEngine {
                     &mut uninspected_recovery_candidates,
                     has_more_files,
                     dedup_sibling_indices.contains(&af_idx),
+                    ignorable_aux_indices.contains(&af_idx),
                 )
                 .await?;
                 let missing_delta = missing_data_segments.saturating_sub(missing_before) as u64;
@@ -2834,6 +2864,7 @@ impl NzbEngine {
                 &job.work_dir,
                 true,
             );
+            let ignorable_aux_scan = ignorable_aux_indices.clone();
             let span = tracing::error_span!("download", nzo_id = %job.nzo_id);
             has_confirmed_recovery = tokio::task::spawn_blocking(move || {
                 let _enter = span.enter();
@@ -2855,7 +2886,10 @@ impl NzbEngine {
                         let p = work_dir_scan.join(&fname);
                         (fidx, fname, p)
                     })
-                    .filter(|(_, _, p)| {
+                    .filter(|(fidx, _, p)| {
+                        if ignorable_aux_scan.contains(fidx) {
+                            return false;
+                        }
                         if intact_paths.contains(p) {
                             !crate::postproc::is_primary_par2_file_path(p)
                         } else {
