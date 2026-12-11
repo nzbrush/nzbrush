@@ -1146,10 +1146,22 @@ impl StateStore {
         )
         .map_err(db_err)?;
 
+        Self::clear_paused_priority(tx, nzo_id)?;
         tx.execute("DELETE FROM history WHERE nzo_id = ?1", params![nzo_id])
             .map_err(db_err)?;
 
         Ok(added_segments)
+    }
+
+    /// Paused is an enqueue-only priority. A resumed job must be schedulable
+    /// even if it was saved as Queued with priority -2 by an older version.
+    fn clear_paused_priority(tx: &rusqlite::Transaction<'_>, nzo_id: &str) -> Result<()> {
+        tx.execute(
+            "UPDATE jobs SET priority = ?2 WHERE nzo_id = ?1 AND priority = ?3",
+            params![nzo_id, Priority::Normal.as_i32(), Priority::Paused.as_i32()],
+        )
+        .map_err(db_err)?;
+        Ok(())
     }
 
     /// Merge missing files/segments from a supplemental NZB into an existing retryable job.
@@ -1228,6 +1240,7 @@ impl StateStore {
         )
         .map_err(db_err)?;
 
+        Self::clear_paused_priority(&tx, nzo_id)?;
         tx.execute("DELETE FROM history WHERE nzo_id = ?1", params![nzo_id])
             .map_err(db_err)?;
 
@@ -1293,6 +1306,7 @@ impl StateStore {
             .map_err(db_err)?;
         }
 
+        Self::clear_paused_priority(&tx, nzo_id)?;
         tx.execute("DELETE FROM history WHERE nzo_id = ?1", params![nzo_id])
             .map_err(db_err)?;
 
@@ -1343,6 +1357,7 @@ impl StateStore {
             .map_err(db_err)?;
         }
 
+        Self::clear_paused_priority(&tx, nzo_id)?;
         tx.commit().map_err(db_err)?;
         Ok(true)
     }

@@ -1570,3 +1570,60 @@ async fn downloading_job_keeps_password_edited_during_body_fetch() {
     );
     server.shutdown();
 }
+
+#[tokio::test]
+async fn resume_and_retry_clear_only_the_paused_priority() {
+    let fix = build_three_part_fixture();
+    let state = Arc::new(MockNntpState::default());
+    state.insert_articles(fix.articles.clone());
+    let server = MockNntpServer::start_plain(state).await;
+    for (initial, retry, expected) in [
+        (Priority::Paused, false, Priority::Normal),
+        (Priority::Paused, true, Priority::Normal),
+        (Priority::High, false, Priority::High),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = Config::with_base_dir(tmp.path());
+        cfg.servers = vec![local_srv("primary", server.addr.port(), 1, 0)];
+        let engine = NzbEngine::new(cfg).unwrap();
+        let id = engine
+            .add_nzb_bytes(
+                "demo.nzb",
+                fix.nzb_xml.as_bytes(),
+                AddJobOptions {
+                    priority: Some(initial),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .nzo_ids[0]
+            .clone();
+        if initial != Priority::Paused {
+            assert!(engine.pause_job(&id).unwrap());
+        }
+        assert!(!engine.download_next_job().await.unwrap());
+        if retry {
+            assert_eq!(
+                engine
+                    .retry_job_async(&id, None, None)
+                    .await
+                    .unwrap()
+                    .started(),
+                Some(id.as_str())
+            );
+        } else {
+            assert!(engine.resume_job_async(&id).await.unwrap());
+        }
+        let job = engine.get_job(&id).unwrap().unwrap();
+        assert_eq!(job.status, JobStatus::Queued);
+        assert_eq!(job.priority, expected);
+        assert!(!job.paused);
+        assert!(engine.download_next_job().await.unwrap());
+        assert_eq!(
+            engine.get_job(&id).unwrap().unwrap().status,
+            JobStatus::Verifying
+        );
+    }
+    server.shutdown();
+}
