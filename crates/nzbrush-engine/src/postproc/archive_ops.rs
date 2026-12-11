@@ -957,6 +957,7 @@ pub(super) fn find_archive_entrypoints_with_passwords(
     let mut out = Vec::new();
     let mut seen_rar: HashSet<PathBuf> = HashSet::new();
     let mut seen_sevenz: HashSet<PathBuf> = HashSet::new();
+    let mut seen_zip = HashSet::new();
     for (f, fmt) in detected {
         match fmt {
             ArchiveFormat::Rar4 | ArchiveFormat::Rar5 => {
@@ -968,6 +969,15 @@ pub(super) fn find_archive_entrypoints_with_passwords(
                 if sevenz_selected.contains(f) && seen_sevenz.insert(f.clone()) {
                     out.push(f.clone());
                 }
+            }
+            ArchiveFormat::Zip => {
+                if let Some((base, _)) = nzbrush_core::archive::parse_zip_volume_path(f) {
+                    // Extraction sorts numerically, even when the NZB lists a later part first.
+                    if !seen_zip.insert((f.parent(), base.to_ascii_lowercase())) {
+                        continue;
+                    }
+                }
+                out.push(f.clone());
             }
             _ => out.push(f.clone()),
         }

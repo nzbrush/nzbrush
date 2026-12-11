@@ -9,8 +9,9 @@ mod tests;
 
 pub(crate) use io_helpers::is_appledouble;
 pub use io_helpers::{
-    detect_archive_format, resolve_password_candidates, safe_join_extract_path, ArchiveFormat,
-    ExtractOptions, ExtractOutcome, ExtractReport, PasswordCandidate,
+    detect_archive_format, parse_zip_volume_path, resolve_password_candidates,
+    safe_join_extract_path, ArchiveFormat, ExtractOptions, ExtractOutcome, ExtractReport,
+    PasswordCandidate,
 };
 pub use rar::{create_rar4_volumes_real, create_rar5_volumes};
 pub use rar_extract::{
@@ -113,7 +114,14 @@ pub fn extract_archive_set_with_options(
             let dec = BzDecoder::new(CancellableReader::new(File::open(first_volume)?, cancel));
             extract_tar(dec, first_volume, dest_dir, options, fmt, cancel)
         }
-        ArchiveFormat::Zip => extract_zip(first_volume, dest_dir, options, passwords, cancel),
+        ArchiveFormat::Zip => extract_zip(
+            first_volume,
+            all_dir_files,
+            dest_dir,
+            options,
+            passwords,
+            cancel,
+        ),
         ArchiveFormat::SevenZ => extract_7z_volumes(
             first_volume,
             all_dir_files,

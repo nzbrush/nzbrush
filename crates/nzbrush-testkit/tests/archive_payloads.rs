@@ -132,3 +132,29 @@ async fn zip_based_payloads_survive_direct_and_recursive_unpack() {
         assert_eq!(std::fs::read(out.join(name)).unwrap(), bytes);
     }
 }
+
+#[tokio::test]
+async fn byte_split_zip_reassembles_in_numeric_order_and_detects_gaps() {
+    use nzbrush_core::state::JobStatus;
+    let data = vec![19; 10000];
+    let zip = zip_entries(&[("payload.bin", &data)]);
+    let n = zip.len() / 3;
+    let first = ("卷.ZIP.001", &zip[..n]);
+    let second = ("卷.zip.002", &zip[n..2 * n]);
+    let third = ("卷.zip.003", &zip[2 * n..]);
+    let (_root, job) = download(&[third, first, second]).await;
+    assert_eq!(job.status, JobStatus::Completed, "{}", job.fail_message);
+    let out = job.final_dir.unwrap();
+    assert_eq!(std::fs::read(out.join("payload.bin")).unwrap(), data);
+    assert_eq!(std::fs::read_dir(out).unwrap().count(), 1);
+    for (files, missing) in [([first, third], 2), ([second, third], 1)] {
+        let (_root, job) = download(&files).await;
+        assert_eq!(job.status, JobStatus::Failed, "{}", job.fail_message);
+        assert!(
+            job.fail_message
+                .contains(&format!("missing volume {missing}")),
+            "{}",
+            job.fail_message
+        );
+    }
+}

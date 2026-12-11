@@ -302,7 +302,7 @@ impl MultiVolumeReader {
             }
             let len = meta.len();
             let end = total_len.checked_add(len).ok_or_else(|| {
-                std::io::Error::new(ErrorKind::InvalidData, "Combined 7z volume length overflow")
+                std::io::Error::new(ErrorKind::InvalidData, "Combined volume length overflow")
             })?;
             starts.push(total_len);
             ends.push(end);
@@ -341,7 +341,7 @@ impl MultiVolumeReader {
         let mut guard = self.fault.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
             *guard = Some(VolumeReadFault::PrematureEof(format!(
-                "7z volume '{}' ended early at offset {at_offset} (expected {expected_len} bytes)",
+                "Archive volume '{}' ended early at offset {at_offset} (expected {expected_len} bytes)",
                 path.file_name()
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_else(|| path.display().to_string())
@@ -366,11 +366,11 @@ impl MultiVolumeReader {
             };
             self.open = Some((idx, file, 0));
         }
-        let path = self.volumes[idx].clone();
+        let path = &self.volumes[idx];
         if let Some((_, ref mut file, ref mut open_pos)) = self.open {
             if *open_pos != local_offset {
                 if let Err(e) = file.seek(SeekFrom::Start(local_offset)) {
-                    self.record_io_fault(&path, &e);
+                    self.record_io_fault(path, &e);
                     return Err(e);
                 }
                 *open_pos = local_offset;
@@ -397,7 +397,7 @@ impl Read for MultiVolumeReader {
         }
 
         self.ensure_open_at(idx, local_offset)?;
-        let path = self.volumes[idx].clone();
+        let path = &self.volumes[idx];
         let expected_vol_len = self.ends[idx] - self.starts[idx];
 
         loop {
@@ -407,11 +407,11 @@ impl Read for MultiVolumeReader {
             };
             match read_res {
                 Ok(0) => {
-                    self.record_premature_eof(&path, expected_vol_len, local_offset);
+                    self.record_premature_eof(path, expected_vol_len, local_offset);
                     return Err(std::io::Error::new(
                         ErrorKind::UnexpectedEof,
                         format!(
-                            "7z volume '{}' ended early at offset {local_offset} (expected {expected_vol_len} bytes)",
+                            "Archive volume '{}' ended early at offset {local_offset} (expected {expected_vol_len} bytes)",
                             path.display()
                         ),
                     ));
@@ -425,7 +425,7 @@ impl Read for MultiVolumeReader {
                 }
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 Err(e) => {
-                    self.record_io_fault(&path, &e);
+                    self.record_io_fault(path, &e);
                     return Err(e);
                 }
             }
@@ -447,14 +447,15 @@ impl Seek for MultiVolumeReader {
 
 fn checked_seek_offset(base: u64, delta: i64) -> std::io::Result<u64> {
     if delta >= 0 {
-        base.checked_add(delta as u64)
-            .ok_or_else(|| std::io::Error::new(ErrorKind::InvalidInput, "7z seek offset overflow"))
+        base.checked_add(delta as u64).ok_or_else(|| {
+            std::io::Error::new(ErrorKind::InvalidInput, "Archive seek offset overflow")
+        })
     } else {
         let abs = delta.unsigned_abs();
         base.checked_sub(abs).ok_or_else(|| {
             std::io::Error::new(
                 ErrorKind::InvalidInput,
-                "cannot seek before start of 7z archive",
+                "cannot seek before start of archive",
             )
         })
     }

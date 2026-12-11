@@ -3,8 +3,8 @@ use super::io_helpers::{
     map_write_io_error, safe_join_extract_path, ArchiveFormat, CancellableReader, CopySideError,
     ExtractOptions, ExtractOutcome, ExtractReport, PasswordCandidate, COPY_CHUNK_BYTES,
 };
+use super::sevenz::MultiVolumeReader;
 use crate::error::{NzbError, Result};
-use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -227,13 +227,43 @@ where
 
 pub(super) fn extract_zip(
     path: &Path,
+    all_files: &[PathBuf],
     dest_dir: &Path,
     options: ExtractOptions,
     passwords: &[PasswordCandidate],
     cancel: Option<&AtomicBool>,
 ) -> Result<ExtractOutcome> {
     check_cancelled(cancel)?;
-    let f = File::open(path)?;
+    let volumes = if let Some((base, _)) = super::parse_zip_volume_path(path) {
+        let mut by_number = std::collections::BTreeMap::new();
+        for candidate in std::iter::once(path).chain(all_files.iter().map(PathBuf::as_path)) {
+            let Some((name, number)) = super::parse_zip_volume_path(candidate) else {
+                continue;
+            };
+            if path.parent() != candidate.parent() || !base.eq_ignore_ascii_case(name) {
+                continue;
+            }
+            if by_number
+                .insert(number, candidate)
+                .is_some_and(|old| old != candidate)
+            {
+                return Ok(ExtractOutcome::Corrupt(format!(
+                    "ZIP archive '{base}' has duplicate volume {number}"
+                )));
+            }
+        }
+        for (expected, &number) in (1u32..).zip(by_number.keys()) {
+            if expected != number {
+                return Ok(ExtractOutcome::Corrupt(format!(
+                    "ZIP archive '{base}' is missing volume {expected}"
+                )));
+            }
+        }
+        by_number.into_values().map(Path::to_path_buf).collect()
+    } else {
+        vec![path.to_path_buf()]
+    };
+    let f = MultiVolumeReader::open(&volumes)?;
     let mut archive = match zip::ZipArchive::new(CancellableReader::new(f, cancel)) {
         Ok(a) => a,
         Err(e) => {
@@ -397,7 +427,7 @@ pub(super) fn extract_zip(
                             extracted_files: extracted,
                             corrupt_files,
                             collision_renames,
-                            source_volumes: vec![path.to_path_buf()],
+                            source_volumes: volumes,
                             used_password_source: pw_opt.map(|p| p.source.clone()),
                             encrypted: is_encrypted,
                         },
@@ -411,7 +441,7 @@ pub(super) fn extract_zip(
                 extracted_files: extracted,
                 corrupt_files: Vec::new(),
                 collision_renames,
-                source_volumes: vec![path.to_path_buf()],
+                source_volumes: volumes,
                 used_password_source: pw_opt.map(|p| p.source.clone()),
                 encrypted: is_encrypted,
             }));

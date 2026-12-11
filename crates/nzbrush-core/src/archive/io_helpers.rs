@@ -356,6 +356,21 @@ pub fn is_7z_continuation_volume(path: &Path) -> bool {
     parse_7z_volume_path(path).is_some_and(|v| v.volume_number >= 2)
 }
 
+/// Byte-split ZIP names (.zip.001), not spanned .z01 archives.
+pub fn parse_zip_volume_path(path: &Path) -> Option<(&str, u32)> {
+    let (base, digits) = path.file_name()?.to_str()?.rsplit_once('.')?;
+    let (stem, ext) = base.rsplit_once('.')?;
+    if stem.is_empty()
+        || !ext.eq_ignore_ascii_case("zip")
+        || digits.len() < 3
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let number = digits.parse::<u32>().ok()?;
+    (number != 0).then_some((base, number))
+}
+
 /// AppleDouble metadata inherits the original extension, including nested archives.
 pub(crate) fn is_appledouble(name: &str, header: &[u8]) -> bool {
     name.rsplit(['/', '\\'])
@@ -384,6 +399,10 @@ pub fn detect_archive_format(path: &Path) -> Option<ArchiveFormat> {
             .is_some_and(|name| is_appledouble(name, &header[..n]))
         {
             return None;
+        }
+        // A continuation can start with arbitrary bytes, including another archive signature.
+        if parse_zip_volume_path(path).is_some() {
+            return Some(ArchiveFormat::Zip);
         }
         if n >= 8 && &header[..8] == b"Rar!\x1a\x07\x01\x00" {
             return Some(ArchiveFormat::Rar5);
