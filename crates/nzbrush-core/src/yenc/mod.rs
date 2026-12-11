@@ -125,12 +125,16 @@ pub fn decode_yenc(raw: &[u8]) -> Result<YencFrame> {
 
     let (yend_size, yend_part, pcrc32, crc32) = parse_yend(end_line)?;
 
-    if let (Some(bp), Some(ep)) = (part, yend_part) {
-        if bp != ep {
+    match (part, yend_part) {
+        (Some(bp), Some(ep)) if bp != ep => {
             return Err(NzbError::Integrity(format!(
                 "yEnc part number mismatch: =ybegin part={bp} vs =yend part={ep}"
             )));
         }
+        (None, Some(_)) => {
+            return Err(NzbError::Integrity("=ybegin/=yend part mismatch".into()));
+        }
+        _ => {}
     }
 
     let actual_len = data.len() as u64;
@@ -1404,12 +1408,16 @@ impl YencStreamDecoder {
         })?;
         let (yend_size, yend_part, pcrc32, crc32) = parse_yend(end_line)?;
 
-        if let (Some(bp), Some(ep)) = (self.part, yend_part) {
-            if bp != ep {
+        match (self.part, yend_part) {
+            (Some(bp), Some(ep)) if bp != ep => {
                 return Err(NzbError::Integrity(format!(
                     "yEnc part number mismatch: =ybegin part={bp} vs =yend part={ep}"
                 )));
             }
+            (None, Some(_)) => {
+                return Err(NzbError::Integrity("=ybegin/=yend part mismatch".into()));
+            }
+            _ => {}
         }
 
         let actual_len = self.data.len() as u64;
@@ -1632,11 +1640,19 @@ fn parse_ybegin(line: &[u8]) -> Result<YBeginFields> {
             continue;
         }
         if let Some(v) = tok.strip_prefix(b"part=") {
-            part = parse_ascii_u32(v);
+            let p = parse_ascii_u32(v)
+                .filter(|&n| n >= 1)
+                .ok_or_else(|| NzbError::Integrity("=ybegin invalid part= field".into()))?;
+            part = Some(p);
         } else if let Some(v) = tok.strip_prefix(b"total=") {
-            total = parse_ascii_u32(v);
+            let t = parse_ascii_u32(v)
+                .filter(|&n| n >= 1)
+                .ok_or_else(|| NzbError::Integrity("=ybegin invalid total= field".into()))?;
+            total = Some(t);
         } else if let Some(v) = tok.strip_prefix(b"size=") {
-            size = parse_ascii_u64(v);
+            let s = parse_ascii_u64(v)
+                .ok_or_else(|| NzbError::Integrity("=ybegin invalid size= field".into()))?;
+            size = Some(s);
         }
     }
 
@@ -1674,14 +1690,32 @@ fn parse_yend(line: &[u8]) -> Result<YEndFields> {
     let mut pcrc32 = None;
     let mut crc32 = None;
     for tok in rest.split(|&b| b == b' ') {
+        if tok.is_empty() {
+            continue;
+        }
         if let Some(v) = tok.strip_prefix(b"size=") {
-            size = parse_ascii_u64(v);
+            let s = parse_ascii_u64(v)
+                .ok_or_else(|| NzbError::Integrity("=yend invalid size= field".into()))?;
+            size = Some(s);
         } else if let Some(v) = tok.strip_prefix(b"part=") {
-            part = parse_ascii_u32(v);
+            let p = parse_ascii_u32(v)
+                .filter(|&n| n >= 1)
+                .ok_or_else(|| NzbError::Integrity("=yend invalid part= field".into()))?;
+            part = Some(p);
         } else if let Some(v) = tok.strip_prefix(b"pcrc32=") {
-            pcrc32 = parse_ascii_hex_u32(v);
+            let trimmed = trim_ascii_bytes(v);
+            if !trimmed.is_empty() {
+                let c = parse_ascii_hex_u32(trimmed)
+                    .ok_or_else(|| NzbError::Integrity("=yend invalid pcrc32= field".into()))?;
+                pcrc32 = Some(c);
+            }
         } else if let Some(v) = tok.strip_prefix(b"crc32=") {
-            crc32 = parse_ascii_hex_u32(v);
+            let trimmed = trim_ascii_bytes(v);
+            if !trimmed.is_empty() {
+                let c = parse_ascii_hex_u32(trimmed)
+                    .ok_or_else(|| NzbError::Integrity("=yend invalid crc32= field".into()))?;
+                crc32 = Some(c);
+            }
         }
     }
     let size = size.ok_or_else(|| NzbError::Integrity("=yend missing valid size= field".into()))?;
@@ -1692,16 +1726,39 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
+fn trim_ascii_bytes(b: &[u8]) -> &[u8] {
+    let start = b
+        .iter()
+        .position(|c| !c.is_ascii_whitespace())
+        .unwrap_or(b.len());
+    let end = b
+        .iter()
+        .rposition(|c| !c.is_ascii_whitespace())
+        .map_or(start, |i| i + 1);
+    &b[start..end]
+}
+
 fn parse_ascii_u64(b: &[u8]) -> Option<u64> {
-    std::str::from_utf8(b).ok()?.trim().parse::<u64>().ok()
+    let s = std::str::from_utf8(trim_ascii_bytes(b)).ok()?;
+    if s.is_empty() || !s.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<u64>().ok()
 }
 
 fn parse_ascii_u32(b: &[u8]) -> Option<u32> {
-    std::str::from_utf8(b).ok()?.trim().parse::<u32>().ok()
+    let s = std::str::from_utf8(trim_ascii_bytes(b)).ok()?;
+    if s.is_empty() || !s.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<u32>().ok()
 }
 
 fn parse_ascii_hex_u32(b: &[u8]) -> Option<u32> {
-    let s = std::str::from_utf8(b).ok()?.trim();
+    let s = std::str::from_utf8(trim_ascii_bytes(b)).ok()?;
+    if s.is_empty() || s.len() > 8 || !s.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
     u32::from_str_radix(s, 16).ok()
 }
 

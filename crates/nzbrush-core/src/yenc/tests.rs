@@ -696,3 +696,57 @@ fn test_stream_vs_oneshot_deterministic_differential_fuzz() {
         }
     }
 }
+
+#[test]
+fn test_malformed_ybegin_yend_tokens_and_single_part_yend_part_mismatch_rejected() {
+    let body_raw = b"ABCD";
+    let decoded: Vec<u8> = body_raw.iter().map(|b| b.wrapping_sub(42)).collect();
+    let crc = crc32fast::hash(&decoded);
+
+    let malformed_cases: Vec<Vec<u8>> = vec![
+        format!("=ybegin part=1x total=2 line=128 size=4 name=a.bin\r\n=ypart begin=1 end=4\r\nABCD\r\n=yend size=4 part=1 pcrc32={crc:08x}\r\n").into_bytes(),
+        format!("=ybegin part=0 total=2 line=128 size=4 name=a.bin\r\n=ypart begin=1 end=4\r\nABCD\r\n=yend size=4 part=1 pcrc32={crc:08x}\r\n").into_bytes(),
+        format!("=ybegin part=1 total=0 line=128 size=4 name=a.bin\r\n=ypart begin=1 end=4\r\nABCD\r\n=yend size=4 part=1 pcrc32={crc:08x}\r\n").into_bytes(),
+        format!("=ybegin part=1 total=2z line=128 size=4 name=a.bin\r\n=ypart begin=1 end=4\r\nABCD\r\n=yend size=4 part=1 pcrc32={crc:08x}\r\n").into_bytes(),
+        b"=ybegin part=1 total=2 line=128 size=4 name=a.bin\r\n=ypart begin=1 end=4\r\nABCD\r\n=yend size=4 part=1 pcrc32=8f3a12b~\r\n".to_vec(),
+        b"=ybegin part=1 total=2 line=128 size=4 name=a.bin\r\n=ypart begin=1 end=4\r\nABCD\r\n=yend size=4 part=1 pcrc32=123456789\r\n".to_vec(),
+        format!("=ybegin part=1 total=2 line=128 size=4 name=a.bin\r\n=ypart begin=1 end=4\r\nABCD\r\n=yend size=4 part=1x pcrc32={crc:08x}\r\n").into_bytes(),
+        b"=ybegin line=128 size=4 name=a.bin\r\nABCD\r\n=yend size=4 crc32=8f3a12b~\r\n".to_vec(),
+        b"=ybegin line=128 size=4 name=a.bin\r\nABCD\r\n=yend size=4 crc32=012345678\r\n".to_vec(),
+        // Single-part `=ybegin` paired with multipart `=yend part=2`
+        format!("=ybegin line=128 size=4 name=a.bin\r\nABCD\r\n=yend size=4 part=2 crc32={crc:08x}\r\n").into_bytes(),
+    ];
+
+    for (idx, raw) in malformed_cases.iter().enumerate() {
+        let err = decode_yenc(raw).expect_err(&format!("case {idx} must fail decode_yenc"));
+        assert!(
+            matches!(err, NzbError::Integrity(_)),
+            "case {idx}: expected NzbError::Integrity, got {err:?}"
+        );
+        if idx == malformed_cases.len() - 1 {
+            assert!(
+                err.to_string().contains("=ybegin/=yend part mismatch"),
+                "expected part mismatch message, got {err}"
+            );
+        }
+        for step in [1, 5, 32, raw.len()] {
+            let mut dec = YencStreamDecoder::new(4);
+            for chunk in raw.chunks(step) {
+                dec.feed(chunk);
+            }
+            let serr = dec
+                .finish()
+                .expect_err(&format!("case {idx} step={step} must fail YencStreamDecoder"));
+            assert!(
+                matches!(serr, NzbError::Integrity(_)),
+                "case {idx} step={step}: expected NzbError::Integrity, got {serr:?}"
+            );
+            if idx == malformed_cases.len() - 1 {
+                assert!(
+                    serr.to_string().contains("=ybegin/=yend part mismatch"),
+                    "expected part mismatch message, got {serr}"
+                );
+            }
+        }
+    }
+}
