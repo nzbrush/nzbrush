@@ -922,8 +922,9 @@ fn dup_action_label(action: DupAction) -> &'static str {
 
 /// Strip a trailing `.nzb` extension case-insensitively.
 fn strip_nzb_ext(s: &str) -> &str {
-    if s.len() >= 4 && s[s.len() - 4..].eq_ignore_ascii_case(".nzb") {
-        &s[..s.len() - 4]
+    let bytes = s.as_bytes();
+    if bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".nzb") {
+        &s[..bytes.len() - 4]
     } else {
         s
     }
@@ -1087,5 +1088,95 @@ mod tests {
         assert_eq!(job6.category, "movies");
         assert_eq!(job6.password, None);
         assert_eq!(job6.name, "CustomNoPw");
+    }
+
+    fn gzip_stored_bytes(payload: &[u8]) -> Vec<u8> {
+        assert!(payload.len() <= u16::MAX as usize);
+        let len = payload.len() as u16;
+        let mut out = Vec::with_capacity(10 + 5 + payload.len() + 8);
+        // RFC 1952 gzip header (deflate, no flags, unknown OS)
+        out.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff]);
+        // RFC 1951 single final stored (uncompressed) DEFLATE block
+        out.push(0x01);
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&(!len).to_le_bytes());
+        out.extend_from_slice(payload);
+        // RFC 1952 trailer: CRC32 + ISIZE
+        out.extend_from_slice(&crc32fast::hash(payload).to_le_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn strip_nzb_ext_utf8_and_edge_cases() {
+        assert_eq!(strip_nzb_ext("测试"), "测试");
+        assert_eq!(strip_nzb_ext("测试名"), "测试名");
+        assert_eq!(strip_nzb_ext("测试.nzb"), "测试");
+        assert_eq!(strip_nzb_ext("测试.NZB"), "测试");
+        assert_eq!(strip_nzb_ext("🎬剧集"), "🎬剧集");
+        assert_eq!(strip_nzb_ext("🎬剧集.nZb"), "🎬剧集");
+        assert_eq!(strip_nzb_ext("a"), "a");
+        assert_eq!(strip_nzb_ext(""), "");
+        assert_eq!(strip_nzb_ext(".nzb"), "");
+        assert_eq!(strip_nzb_ext(".NZB"), "");
+    }
+
+    #[tokio::test]
+    async fn add_nzb_bytes_utf8_filenames_do_not_panic() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+        cfg.categories = vec![
+            CategoryConfig::default(),
+            CategoryConfig {
+                name: "movies".into(),
+                ..Default::default()
+            },
+        ];
+        let engine = NzbEngine::new(cfg).unwrap();
+
+        // 1. Gzipped NZB with non-ASCII Chinese stem ("测试.gz" -> inner entry "测试", 6 bytes,
+        //    where `6 - 4 = 2` falls inside the first UTF-8 character).
+        let gzipped = gzip_stored_bytes(minimal_nzb_bytes());
+        let out_gz = engine
+            .add_nzb_bytes("测试.gz", &gzipped, AddJobOptions::default())
+            .await
+            .unwrap();
+        assert!(out_gz.accepted);
+        assert_eq!(out_gz.nzo_ids.len(), 1);
+        let job_gz = engine.get_job(&out_gz.nzo_ids[0]).unwrap().unwrap();
+        assert_eq!(job_gz.name, "测试");
+        assert_eq!(job_gz.category, "*");
+
+        // 2. Category-prefixed Chinese NZB filename ("{{movies}}测试电影.nzb").
+        let out_cat = engine
+            .add_nzb_bytes(
+                "{{movies}}测试电影.nzb",
+                minimal_nzb_bytes(),
+                AddJobOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert!(out_cat.accepted);
+        assert_eq!(out_cat.nzo_ids.len(), 1);
+        let job_cat = engine.get_job(&out_cat.nzo_ids[0]).unwrap().unwrap();
+        assert_eq!(job_cat.name, "测试电影");
+        assert_eq!(job_cat.category, "movies");
+        assert_eq!(job_cat.password, None);
+
+        // 3. Gzipped category-prefixed emoji + Chinese filename with Chinese password.
+        let out_emoji = engine
+            .add_nzb_bytes(
+                "{{movies}}🎬剧集{{秘密123}}.gz",
+                &gzipped,
+                AddJobOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert!(out_emoji.accepted);
+        assert_eq!(out_emoji.nzo_ids.len(), 1);
+        let job_emoji = engine.get_job(&out_emoji.nzo_ids[0]).unwrap().unwrap();
+        assert_eq!(job_emoji.name, "🎬剧集");
+        assert_eq!(job_emoji.category, "movies");
+        assert_eq!(job_emoji.password.as_deref(), Some("秘密123"));
     }
 }

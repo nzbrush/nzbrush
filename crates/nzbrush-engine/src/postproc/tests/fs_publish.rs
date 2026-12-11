@@ -471,3 +471,80 @@ fn staging_dir_guard_and_stage_file_for_publish_unit() {
         &tmp.path().join("does_not_exist")
     ));
 }
+
+#[test]
+fn split_leading_category_prefix_and_password_utf8_no_panic() {
+    // Multi-byte UTF-8 remainders where `s.len() - ext.len()` falls inside a char must not panic.
+    assert_eq!(
+        split_leading_category_prefix("{{movies}}测试电影"),
+        (Some("movies".into()), "测试电影".into())
+    );
+    assert_eq!(
+        extract_braced_password_after_cat_prefix("{{movies}}测试电影"),
+        None
+    );
+
+    assert_eq!(
+        split_leading_category_prefix("{{movies}}测试{{秘密123}}.nzb"),
+        (Some("movies".into()), "测试{{秘密123}}.nzb".into())
+    );
+    assert_eq!(
+        extract_braced_password_after_cat_prefix("{{movies}}测试{{秘密123}}.nzb"),
+        Some("秘密123".into())
+    );
+
+    assert_eq!(
+        split_leading_category_prefix("{{movies}}测试.gz"),
+        (Some("movies".into()), "测试.gz".into())
+    );
+    assert_eq!(
+        extract_braced_password_after_cat_prefix("{{movies}}测试.gz"),
+        None
+    );
+
+    assert_eq!(
+        split_leading_category_prefix("{{movies}}🎬剧集{{口令}}.NZB.GZ"),
+        (Some("movies".into()), "🎬剧集{{口令}}.NZB.GZ".into())
+    );
+    assert_eq!(
+        extract_braced_password_after_cat_prefix("{{movies}}🎬剧集{{口令}}.NZB.GZ"),
+        Some("口令".into())
+    );
+
+    assert_eq!(
+        split_leading_category_prefix("{{电影}}测试.nzb"),
+        (Some("电影".into()), "测试.nzb".into())
+    );
+    assert_eq!(
+        extract_braced_password_after_cat_prefix("{{电影}}测试.nzb"),
+        None
+    );
+
+    // Extension-only remainders must not be misclassified as category prefixes.
+    assert_eq!(
+        split_leading_category_prefix("{{OnlyPass}}.nzb"),
+        (None, "{{OnlyPass}}.nzb".into())
+    );
+    assert_eq!(
+        extract_braced_password_after_cat_prefix("{{OnlyPass}}.nzb"),
+        Some("OnlyPass".into())
+    );
+
+    assert_eq!(
+        split_leading_category_prefix("{{movies}}.nzb.gz"),
+        (None, "{{movies}}.nzb.gz".into())
+    );
+    assert_eq!(
+        extract_braced_password_after_cat_prefix("{{movies}}.nzb.gz"),
+        Some("movies".into())
+    );
+
+    assert_eq!(
+        split_leading_category_prefix("{{秘密}}.NZB.GZ"),
+        (None, "{{秘密}}.NZB.GZ".into())
+    );
+    assert_eq!(
+        extract_braced_password_after_cat_prefix("{{秘密}}.NZB.GZ"),
+        Some("秘密".into())
+    );
+}

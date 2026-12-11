@@ -31,8 +31,12 @@ fn remainder_has_title_content(rest: &str) -> bool {
     for ext in [
         ".nzb.gz", ".nzb.bz2", ".nzb", ".zip", ".rar", ".7z", ".gz", ".bz2",
     ] {
-        if s.len() >= ext.len() && s[s.len() - ext.len()..].eq_ignore_ascii_case(ext) {
-            s = s[..s.len() - ext.len()].trim();
+        let bytes = s.as_bytes();
+        let ext_bytes = ext.as_bytes();
+        if bytes.len() >= ext_bytes.len()
+            && bytes[bytes.len() - ext_bytes.len()..].eq_ignore_ascii_case(ext_bytes)
+        {
+            s = s[..bytes.len() - ext_bytes.len()].trim();
             break;
         }
     }
@@ -184,7 +188,7 @@ fn strip_known_root_paths(msg: &str, roots: &[String]) -> String {
                 out.push_str(path_replacement(candidate));
                 rest = &tail[trimmed_len..];
             } else {
-                let step = idx + 1;
+                let step = idx + rest[idx..].chars().next().map_or(0, char::len_utf8);
                 out.push_str(&rest[..step]);
                 rest = &rest[step..];
             }
