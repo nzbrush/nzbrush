@@ -69,6 +69,12 @@ impl NzbEngine {
                 Some(sv) => (sv, true),
                 None => (StreamingPar2Verifier::default(), false),
             };
+        streaming_par2.register_job_filenames(
+            all_files
+                .iter()
+                .filter(|f| !f.deleted)
+                .map(|f| f.filename.as_str()),
+        );
         let (mut persisted_clean_files, persisted_par2_json) =
             self.store.take_clean_restart_state(&job.nzo_id)?;
         if !from_in_memory_cache && cfg.par2_streaming_verify {
@@ -318,6 +324,7 @@ impl NzbEngine {
                         .find(|f| f.file_index == file_index)
                     {
                         f.filename = new_name;
+                        streaming_par2.register_job_filenames(std::iter::once(f.filename.as_str()));
                     }
                 }
             }
@@ -917,6 +924,8 @@ impl NzbEngine {
                                 &mut streaming_par2,
                                 &file.filename,
                                 &mut assembler,
+                                file.declared_bytes,
+                                raw_segments.len() as u64,
                                 None,
                             );
                         }
@@ -1010,6 +1019,7 @@ impl NzbEngine {
                     }
 
                     let segments = self.store.get_file_segments(&job.nzo_id, file.file_index)?;
+                    let total_segments = segments.len() as u64;
                     let pending: Vec<JobSegmentRecord> = segments
                         .into_iter()
                         .filter(|s| s.state != SegmentState::Verified)
@@ -1029,12 +1039,13 @@ impl NzbEngine {
                             remaining_segments: 0,
                             deferred_segments: 0,
                             verified_segment_count,
+                            total_segments,
                             pending_db_verified: Vec::new(),
                             pending_db_states: Vec::new(),
                             pending_delta_bytes: 0,
                             file_meta_dirty: false,
                             cached_prefix_16k_md5: None,
-                            last_bind_attempt_gen: None,
+                            last_bind_attempt_key: None,
                             detected_par2_payload: false,
                             counted_missing_data_segs: 0,
                             overlap_reject_count: 0,
@@ -1156,6 +1167,7 @@ impl NzbEngine {
                             remaining_segments,
                             deferred_segments: 0,
                             verified_segment_count,
+                            total_segments,
                             pending_db_verified: Vec::with_capacity(DB_BATCH_SIZE),
                             pending_db_states: Vec::new(),
                             pending_delta_bytes: 0,
@@ -1163,7 +1175,7 @@ impl NzbEngine {
                             last_declared_crc32,
                             file_meta_dirty: false,
                             cached_prefix_16k_md5: None,
-                            last_bind_attempt_gen: None,
+                            last_bind_attempt_key: None,
                             detected_par2_payload: false,
                             counted_missing_data_segs: 0,
                             overlap_reject_count: 0,
@@ -1917,9 +1929,12 @@ impl NzbEngine {
                                             &mut streaming_par2,
                                             &af.file.filename,
                                             &mut af.assembler,
+                                            af.file.declared_bytes,
+                                            af.total_segments,
+                                            single_part_exact_len,
                                             single_part_exact_len,
                                             &mut af.cached_prefix_16k_md5,
-                                            &mut af.last_bind_attempt_gen,
+                                            &mut af.last_bind_attempt_key,
                                             &mut af.detected_par2_payload,
                                         ) {
                                             let missing_before = missing_data_segments;

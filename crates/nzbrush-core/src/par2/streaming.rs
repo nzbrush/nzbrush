@@ -710,6 +710,9 @@ pub struct StreamingPar2Verifier {
     ambiguous_names: HashSet<String>,
     /// Unambiguously bound obfuscated/renamed job filenames (`job_filename -> (file_id, spec)`).
     alias_specs: HashMap<String, ([u8; 16], Arc<Par2FileSpec>)>,
+    /// Non-deleted filenames declared in the current job (prevents non-canonical alias binding
+    /// from stealing a PAR2 `file_id` whose exact canonical filename is already in the job).
+    job_filenames: HashSet<String>,
     /// Aliases restored from snapshot awaiting `register_set` (`job_filename -> file_id`).
     pending_aliases: HashMap<String, [u8; 16]>,
     /// `file_id` bindings restored from `StreamingPar2Snapshot::verified_file_ids` for
@@ -727,6 +730,56 @@ impl StreamingPar2Verifier {
     #[cfg(test)]
     pub(super) fn has_no_partial_crcs(&self) -> bool {
         self.partial_crcs.is_empty()
+    }
+
+    /// Register non-deleted filenames declared in the current job so non-canonical prefix-alias
+    /// binding cannot steal a PAR2 `file_id` whose exact canonical filename is already present
+    /// in the job. Revokes any existing conflicting alias and clears its streaming state.
+    pub fn register_job_filenames<I, S>(&mut self, names: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.job_filenames.extend(names.into_iter().map(Into::into));
+        self.revoke_aliases_for_reserved_canonicals();
+    }
+
+    /// Returns `true` if `fid`'s canonical filename is present in `self.job_filenames` (and is
+    /// distinct from `filename` and not already explicitly bound to a different `file_id`).
+    fn is_canonical_reserved_for_other(&self, fid: [u8; 16], filename: &str) -> bool {
+        let Some(reg) = self.specs_by_id.get(&fid) else {
+            return false;
+        };
+        let canon = &reg.canonical_name;
+        if canon == filename || !self.job_filenames.contains(canon) {
+            return false;
+        }
+        let canon_bound_to_other_fid = self
+            .alias_specs
+            .get(canon)
+            .is_some_and(|(bound_fid, _)| *bound_fid != fid);
+        !canon_bound_to_other_fid
+    }
+
+    fn revoke_aliases_for_reserved_canonicals(&mut self) {
+        if self.job_filenames.is_empty() || self.alias_specs.is_empty() {
+            return;
+        }
+        let revoked: Vec<String> = self
+            .alias_specs
+            .iter()
+            .filter(|(alias, (bound_fid, _))| {
+                self.is_canonical_reserved_for_other(*bound_fid, alias)
+            })
+            .map(|(alias, _)| alias.clone())
+            .collect();
+        if !revoked.is_empty() {
+            for alias in revoked {
+                self.alias_specs.remove(&alias);
+                self.clear_file_state(&alias);
+            }
+            self.registration_gen = self.registration_gen.wrapping_add(1);
+        }
     }
 
     pub fn register_set(&mut self, set: &Par2Set) {
@@ -822,6 +875,7 @@ impl StreamingPar2Verifier {
                 self.clear_file_state(&alias);
             }
         }
+        self.revoke_aliases_for_reserved_canonicals();
 
         // Promote any snapshot-restored `pending_aliases` whose `file_id` is now registered,
         // applying the same zero-prefix, ambiguity, and single-owner invariants.
@@ -898,6 +952,9 @@ impl StreamingPar2Verifier {
         {
             return true;
         }
+        if self.is_canonical_reserved_for_other(fid, filename) {
+            return true;
+        }
         if let Some(reg) = self.specs_by_id.get(&fid) {
             let canon = &reg.canonical_name;
             if canon != filename && self.has_file_progress(canon) {
@@ -969,11 +1026,31 @@ impl StreamingPar2Verifier {
     ///   those safely by non-zero slices and full MD5),
     /// - 0 or `>= 2` distinct registered `file_id`s with `length >= 16384` match `digest_16k`, or
     /// - the matched `file_id` is already bound in `alias_specs` / `pending_aliases` to another
-    ///   filename or already has streaming progress under its canonical filename.
+    ///   filename, has its exact canonical filename registered in `job_filenames`, or already has
+    ///   streaming progress under its canonical filename.
     pub fn try_bind_by_digest_16k(
         &mut self,
         filename: &str,
         digest_16k: [u8; 16],
+    ) -> Option<Arc<Par2FileSpec>> {
+        self.try_bind_by_digest_16k_with_size_hint(filename, digest_16k, None, None)
+    }
+
+    /// Size-aware variant of [`Self::try_bind_by_digest_16k`].
+    ///
+    /// In addition to the zero-prefix, uniqueness, canonical-filename reservation, and single-owner
+    /// guards, refuses to bind a non-canonical alias when:
+    /// - `consistent_declared_size` is `Some(sz)` and `sz != spec.length`, or
+    /// - `non_conflicting_max_end` is `Some(end)` and `end > spec.length`.
+    ///
+    /// Exact canonical filenames (and already-bound aliases) still resolve via [`Self::file_spec`]
+    /// without being blocked by size hints.
+    pub fn try_bind_by_digest_16k_with_size_hint(
+        &mut self,
+        filename: &str,
+        digest_16k: [u8; 16],
+        consistent_declared_size: Option<u64>,
+        non_conflicting_max_end: Option<u64>,
     ) -> Option<Arc<Par2FileSpec>> {
         if let Some(existing) = self.file_spec(filename) {
             return Some(existing);
@@ -993,6 +1070,12 @@ impl StreamingPar2Verifier {
         }
         let (fid, spec) = found?;
         if self.is_fid_already_claimed_by_other(fid, filename) {
+            return None;
+        }
+        if consistent_declared_size.is_some_and(|sz| sz != spec.length) {
+            return None;
+        }
+        if non_conflicting_max_end.is_some_and(|end| end > spec.length) {
             return None;
         }
         self.alias_specs
@@ -1017,6 +1100,18 @@ impl StreamingPar2Verifier {
         prefix: &[u8],
         exact_len_if_short: Option<u64>,
     ) -> Option<Arc<Par2FileSpec>> {
+        self.try_bind_by_prefix_with_size_hint(filename, prefix, exact_len_if_short, None, None)
+    }
+
+    /// Size-aware variant of [`Self::try_bind_by_prefix`].
+    pub fn try_bind_by_prefix_with_size_hint(
+        &mut self,
+        filename: &str,
+        prefix: &[u8],
+        exact_len_if_short: Option<u64>,
+        consistent_declared_size: Option<u64>,
+        non_conflicting_max_end: Option<u64>,
+    ) -> Option<Arc<Par2FileSpec>> {
         if let Some(existing) = self.file_spec(filename) {
             return Some(existing);
         }
@@ -1026,10 +1121,21 @@ impl StreamingPar2Verifier {
 
         if prefix.len() >= 16384 {
             let digest: [u8; 16] = Md5::digest(&prefix[..16384]).into();
-            return self.try_bind_by_digest_16k(filename, digest);
+            return self.try_bind_by_digest_16k_with_size_hint(
+                filename,
+                digest,
+                consistent_declared_size,
+                non_conflicting_max_end,
+            );
         }
         let exact_len = exact_len_if_short?;
         if exact_len >= 16384 || prefix.len() as u64 != exact_len {
+            return None;
+        }
+        if consistent_declared_size.is_some_and(|sz| sz != exact_len) {
+            return None;
+        }
+        if non_conflicting_max_end.is_some_and(|end| end > exact_len) {
             return None;
         }
         if prefix.iter().all(|&b| b == 0) {

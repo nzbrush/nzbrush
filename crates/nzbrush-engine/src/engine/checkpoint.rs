@@ -10,6 +10,7 @@ pub(super) struct ActiveFileState {
     pub(super) remaining_segments: usize,
     pub(super) deferred_segments: usize,
     pub(super) verified_segment_count: usize,
+    pub(super) total_segments: u64,
     pub(super) pending_db_verified: Vec<(u32, u64, u64, u32)>,
     pub(super) pending_db_states: Vec<(u32, SegmentState, u32)>,
     pub(super) pending_delta_bytes: u64,
@@ -18,8 +19,9 @@ pub(super) struct ActiveFileState {
     pub(super) file_meta_dirty: bool,
     /// Cached MD5 of the verified leading 16,384 bytes (computed at most once per file).
     pub(super) cached_prefix_16k_md5: Option<[u8; 16]>,
-    /// Last `StreamingPar2Verifier::registration_generation()` tested against this file's prefix.
-    pub(super) last_bind_attempt_gen: Option<u64>,
+    /// Last `(StreamingPar2Verifier::registration_generation(), consistent_declared_size)`
+    /// tested against this file's prefix.
+    pub(super) last_bind_attempt_key: Option<(u64, Option<u64>)>,
     /// Set once leading bytes confirm this file itself begins with `PAR2\0PKT`.
     pub(super) detected_par2_payload: bool,
     /// Number of missing/failed segments of this file added to `missing_data_segments`
@@ -37,10 +39,11 @@ pub(super) struct DeferredTentativeFile {
     pub(super) fpath: PathBuf,
     pub(super) assembler: FileAssembler,
     pub(super) verified_segment_count: usize,
+    pub(super) total_segments: u64,
     pub(super) last_total_size: Option<u64>,
     pub(super) last_declared_crc32: Option<u32>,
     pub(super) cached_prefix_16k_md5: Option<[u8; 16]>,
-    pub(super) last_bind_attempt_gen: Option<u64>,
+    pub(super) last_bind_attempt_key: Option<(u64, Option<u64>)>,
     pub(super) overlap_reject_count: usize,
 }
 
@@ -1354,7 +1357,8 @@ pub(super) fn probe_disk_prefix(fpath: &Path) -> Option<DiskPrefixProbe> {
 }
 
 /// Resolve the PAR2 descriptor of a completed on-disk file from a [`probe_disk_prefix`] result,
-/// binding obfuscated names by `hash_16k` (or the exact short-file MD5 and length).
+/// binding obfuscated names by `hash_16k` (or the exact short-file MD5 and length) only when
+/// `probe.file_len` matches the PAR2 descriptor length.
 pub(super) fn resolve_par2_spec_from_probe(
     streaming_par2: &mut StreamingPar2Verifier,
     filename: &str,
@@ -1368,40 +1372,119 @@ pub(super) fn resolve_par2_spec_from_probe(
         return None;
     }
     match probe.digest_16k {
-        Some(digest) => streaming_par2.try_bind_by_digest_16k(filename, digest),
-        None => {
-            streaming_par2.try_bind_by_prefix(filename, &probe.short_prefix, Some(probe.file_len))
+        Some(digest) => streaming_par2.try_bind_by_digest_16k_with_size_hint(
+            filename,
+            digest,
+            Some(probe.file_len),
+            Some(probe.file_len),
+        ),
+        None => streaming_par2.try_bind_by_prefix_with_size_hint(
+            filename,
+            &probe.short_prefix,
+            Some(probe.file_len),
+            Some(probe.file_len),
+            Some(probe.file_len),
+        ),
+    }
+}
+
+/// Compute `(consistent_declared_size, non_conflicting_max_end)` for safe PAR2 prefix-alias
+/// binding of an in-progress [`FileAssembler`].
+///
+/// Returns `(None, None)` when yEnc segment headers already exhibit a tentative size conflict
+/// or segment overlap conflict so genuine obfuscated PAR2-covered files with bogus/conflicting
+/// `=ybegin size` values still bind by `hash_16k` and apply the authoritative PAR2 length.
+/// Otherwise, returns a trustworthy `consistent_declared_size` when the assembler's observed
+/// `=ybegin size` agrees with both verified ranges and the NZB declared wire size (when known).
+pub(super) fn alias_size_hint_for_assembler(
+    assembler: &FileAssembler,
+    nzb_declared_bytes: u64,
+    total_segments: u64,
+    single_part_exact_len: Option<u64>,
+) -> (Option<u64>, Option<u64>) {
+    if assembler.has_tentative_size_conflict() || assembler.overlap_conflict().is_some() {
+        return (None, None);
+    }
+
+    let observed_max_end = assembler
+        .verified_segments()
+        .values()
+        .map(|s| s.offset.saturating_add(s.len))
+        .max()
+        .unwrap_or(0)
+        .max(assembler.contiguous_verified_prefix());
+    let non_conflicting_max_end = (observed_max_end > 0).then_some(observed_max_end);
+
+    if total_segments <= 1 {
+        if let Some(exact_len) = single_part_exact_len {
+            if exact_len > 0 {
+                return (Some(exact_len), non_conflicting_max_end.or(Some(exact_len)));
+            }
         }
     }
+
+    let Some(ys) = assembler.total_size() else {
+        return (None, non_conflicting_max_end);
+    };
+    if ys == 0 || observed_max_end > ys {
+        return (None, non_conflicting_max_end);
+    }
+
+    if nzb_declared_bytes > 0 {
+        let segs = total_segments.max(1);
+        // Worst-case yEnc wire expansion is ~2.03x (all bytes escaped + CRLF/128) plus
+        // per-segment yEnc/NNTP framing overhead. Conversely, yEnc never compresses, so a
+        // complete NZB wire size cannot sit far below `ys` (allow small per-segment slack for
+        // synthetic or rounded NZB `bytes` attributes).
+        let max_plausible_wire = ys
+            .saturating_mul(2)
+            .saturating_add(ys / 8)
+            .saturating_add(segs.saturating_mul(4096));
+        let min_plausible_wire = ys.saturating_sub(segs.saturating_mul(2048));
+        if nzb_declared_bytes > max_plausible_wire || nzb_declared_bytes < min_plausible_wire {
+            return (None, non_conflicting_max_end);
+        }
+    }
+
+    (Some(ys), non_conflicting_max_end)
 }
 
 pub(super) fn resolve_par2_spec_for_assembler(
     streaming_par2: &mut StreamingPar2Verifier,
     filename: &str,
     assembler: &mut FileAssembler,
+    nzb_declared_bytes: u64,
+    total_segments: u64,
     exact_len_if_short: Option<u64>,
 ) -> Option<Arc<Par2FileSpec>> {
     let mut cached_md5 = None;
-    let mut last_gen = None;
+    let mut last_key = None;
     let mut detected_par2 = false;
     resolve_par2_spec_with_gen_cache(
         streaming_par2,
         filename,
         assembler,
+        nzb_declared_bytes,
+        total_segments,
         exact_len_if_short,
+        None,
         &mut cached_md5,
-        &mut last_gen,
+        &mut last_key,
         &mut detected_par2,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn resolve_par2_spec_with_gen_cache(
     streaming_par2: &mut StreamingPar2Verifier,
     filename: &str,
     assembler: &mut FileAssembler,
+    nzb_declared_bytes: u64,
+    total_segments: u64,
     exact_len_if_short: Option<u64>,
+    single_part_exact_len: Option<u64>,
     cached_prefix_16k_md5: &mut Option<[u8; 16]>,
-    last_bind_attempt_gen: &mut Option<u64>,
+    last_bind_attempt_key: &mut Option<(u64, Option<u64>)>,
     detected_par2_payload: &mut bool,
 ) -> Option<Arc<Par2FileSpec>> {
     if *detected_par2_payload {
@@ -1414,12 +1497,24 @@ pub(super) fn resolve_par2_spec_with_gen_cache(
         return None;
     }
     let cur_gen = streaming_par2.registration_generation();
+    let (consistent_declared_size, non_conflicting_max_end) = alias_size_hint_for_assembler(
+        assembler,
+        nzb_declared_bytes,
+        total_segments,
+        single_part_exact_len,
+    );
+    let attempt_key = (cur_gen, consistent_declared_size);
     if let Some(digest) = *cached_prefix_16k_md5 {
-        if *last_bind_attempt_gen == Some(cur_gen) {
+        if *last_bind_attempt_key == Some(attempt_key) {
             return None;
         }
-        *last_bind_attempt_gen = Some(cur_gen);
-        return streaming_par2.try_bind_by_digest_16k(filename, digest);
+        *last_bind_attempt_key = Some(attempt_key);
+        return streaming_par2.try_bind_by_digest_16k_with_size_hint(
+            filename,
+            digest,
+            consistent_declared_size,
+            non_conflicting_max_end,
+        );
     }
 
     let contig = assembler.contiguous_verified_prefix();
@@ -1428,7 +1523,7 @@ pub(super) fn resolve_par2_spec_with_gen_cache(
     if !can_hash_16k && !can_hash_short {
         return None;
     }
-    if !can_hash_16k && *last_bind_attempt_gen == Some(cur_gen) {
+    if !can_hash_16k && *last_bind_attempt_key == Some(attempt_key) {
         return None;
     }
 
@@ -1441,11 +1536,22 @@ pub(super) fn resolve_par2_spec_with_gen_cache(
     }
     if let Some(digest) = StreamingPar2Verifier::compute_prefix_16k_md5(&prefix) {
         *cached_prefix_16k_md5 = Some(digest);
-        *last_bind_attempt_gen = Some(cur_gen);
-        return streaming_par2.try_bind_by_digest_16k(filename, digest);
+        *last_bind_attempt_key = Some(attempt_key);
+        return streaming_par2.try_bind_by_digest_16k_with_size_hint(
+            filename,
+            digest,
+            consistent_declared_size,
+            non_conflicting_max_end,
+        );
     }
-    *last_bind_attempt_gen = Some(cur_gen);
-    streaming_par2.try_bind_by_prefix(filename, &prefix, exact_len_if_short)
+    *last_bind_attempt_key = Some(attempt_key);
+    streaming_par2.try_bind_by_prefix_with_size_hint(
+        filename,
+        &prefix,
+        exact_len_if_short,
+        consistent_declared_size,
+        non_conflicting_max_end,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2723,15 +2829,20 @@ pub(super) async fn reconcile_newly_registered_par2(
         if af.file.is_par2 || af.detected_par2_payload {
             continue;
         }
-        let exact_short = (af.verified_segment_count == 1 && af.remaining_segments == 0)
+        let exact_short = (af.total_segments == 1
+            && af.verified_segment_count == 1
+            && af.remaining_segments == 0)
             .then(|| af.assembler.contiguous_verified_prefix());
         if let Some(spec) = resolve_par2_spec_with_gen_cache(
             streaming_par2,
             &af.file.filename,
             &mut af.assembler,
+            af.file.declared_bytes,
+            af.total_segments,
             exact_short,
+            None,
             &mut af.cached_prefix_16k_md5,
-            &mut af.last_bind_attempt_gen,
+            &mut af.last_bind_attempt_key,
             &mut af.detected_par2_payload,
         ) {
             if af.assembler.authoritative_size() != Some(spec.length) {
@@ -2753,16 +2864,19 @@ pub(super) async fn reconcile_newly_registered_par2(
     let mut drained = std::mem::take(deferred_tentative).into_iter();
     let mut still_deferred = Vec::new();
     while let Some(mut df) = drained.next() {
-        let exact_short =
-            (df.verified_segment_count == 1).then(|| df.assembler.contiguous_verified_prefix());
+        let exact_short = (df.total_segments == 1 && df.verified_segment_count == 1)
+            .then(|| df.assembler.contiguous_verified_prefix());
         let mut detected_par2 = false;
         let Some(spec) = resolve_par2_spec_with_gen_cache(
             streaming_par2,
             &df.file.filename,
             &mut df.assembler,
+            df.file.declared_bytes,
+            df.total_segments,
             exact_short,
+            None,
             &mut df.cached_prefix_16k_md5,
-            &mut df.last_bind_attempt_gen,
+            &mut df.last_bind_attempt_key,
             &mut detected_par2,
         ) else {
             still_deferred.push(df);
@@ -2988,15 +3102,18 @@ pub(super) async fn finalize_or_defer_active_file(
             }
         }
     } else if !is_par2_on_disk && af.assembler.authoritative_size().is_none() {
-        let exact_short =
-            (af.verified_segment_count == 1).then(|| af.assembler.contiguous_verified_prefix());
+        let exact_short = (af.total_segments == 1 && af.verified_segment_count == 1)
+            .then(|| af.assembler.contiguous_verified_prefix());
         if let Some(spec) = resolve_par2_spec_with_gen_cache(
             streaming_par2,
             &af.file.filename,
             &mut af.assembler,
+            af.file.declared_bytes,
+            af.total_segments,
             exact_short,
+            None,
             &mut af.cached_prefix_16k_md5,
-            &mut af.last_bind_attempt_gen,
+            &mut af.last_bind_attempt_key,
             &mut af.detected_par2_payload,
         ) {
             apply_par2_spec_to_active_file(
@@ -3025,10 +3142,11 @@ pub(super) async fn finalize_or_defer_active_file(
             fpath: af.fpath,
             assembler: af.assembler,
             verified_segment_count: af.verified_segment_count,
+            total_segments: af.total_segments,
             last_total_size: af.last_total_size,
             last_declared_crc32: af.last_declared_crc32,
             cached_prefix_16k_md5: af.cached_prefix_16k_md5,
-            last_bind_attempt_gen: af.last_bind_attempt_gen,
+            last_bind_attempt_key: af.last_bind_attempt_key,
             overlap_reject_count: af.overlap_reject_count,
         });
         return Ok(None);

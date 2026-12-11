@@ -1710,3 +1710,215 @@ fn streaming_cache_isolated_across_sets_sharing_filename_or_alias() {
     let rep2_restart = verify_par2_set(set2, &d1, Some(&sv_restart)).unwrap();
     assert_eq!(rep2_restart.valid_slices, 0);
 }
+
+#[test]
+fn test_register_job_filenames_reserves_canonical_and_revokes_conflicting_alias() {
+    let dir = tempdir().unwrap();
+    let slice_size = 16_384u64;
+
+    let d_vhdx: Vec<u8> = (0..65_536).map(|i| ((i * 29 + 7) & 0xFF) as u8).collect();
+    let d_small: Vec<u8> = (0..4_096).map(|i| ((i * 53 + 11) & 0xFF) as u8).collect();
+    let f_vhdx = dir.path().join("a.vhdx");
+    let f_small = dir.path().join("small.bin");
+    std::fs::write(&f_vhdx, &d_vhdx).unwrap();
+    std::fs::write(&f_small, &d_small).unwrap();
+
+    let par2_paths =
+        create_par2_set(&[f_vhdx, f_small], dir.path(), "canon_res", slice_size, &[]).unwrap();
+    let sets = load_par2_files(&par2_paths).unwrap();
+    let set = sets.values().next().unwrap();
+    let digest_vhdx = StreamingPar2Verifier::compute_prefix_16k_md5(&d_vhdx[..16_384]).unwrap();
+
+    // 1. Canonical filenames registered in `job_filenames` block non-canonical alias binding.
+    let mut sv = StreamingPar2Verifier::default();
+    sv.register_set(set);
+    sv.register_job_filenames(["a.vhdx", "obf_b", "small.bin", "obf_small"]);
+
+    assert!(
+        sv.try_bind_by_digest_16k("obf_b", digest_vhdx).is_none(),
+        "non-canonical obf_b must not steal fid whose canonical name a.vhdx is in job_filenames"
+    );
+    assert!(
+        sv.try_bind_by_prefix("obf_b", &d_vhdx[..16_384], None)
+            .is_none(),
+        "try_bind_by_prefix must also refuse stealing reserved canonical a.vhdx"
+    );
+    assert!(
+        sv.try_bind_by_prefix("obf_small", &d_small, Some(d_small.len() as u64))
+            .is_none(),
+        "short non-canonical alias must not steal reserved canonical small.bin"
+    );
+    assert!(sv.file_spec("obf_b").is_none());
+    assert!(sv.file_spec("obf_small").is_none());
+    assert_eq!(sv.file_spec("a.vhdx").unwrap().length, d_vhdx.len() as u64);
+    assert_eq!(
+        sv.file_spec("small.bin").unwrap().length,
+        d_small.len() as u64
+    );
+
+    // 2. Late `register_job_filenames` revokes an already-bound conflicting alias, clears its
+    //    cached streaming progress, and bumps `registration_generation()`.
+    let mut sv_late = StreamingPar2Verifier::default();
+    sv_late.register_set(set);
+    let bound = sv_late
+        .try_bind_by_digest_16k("obf_b", digest_vhdx)
+        .expect("binds when job_filenames does not include a.vhdx");
+    let hits = verify_par2_range(&bound, 0, &d_vhdx[..16_384], d_vhdx.len() as u64);
+    sv_late.record_verified_slices("obf_b", &hits);
+    assert_eq!(sv_late.streaming_verified_slices, 1);
+    let gen_before = sv_late.registration_generation();
+
+    sv_late.register_job_filenames(["a.vhdx", "obf_b"]);
+    assert!(
+        sv_late.file_spec("obf_b").is_none(),
+        "register_job_filenames must revoke alias whose canonical name is present in job"
+    );
+    assert!(!sv_late.has_file_progress("obf_b"));
+    assert_eq!(sv_late.streaming_verified_slices, 0);
+    assert_ne!(sv_late.registration_generation(), gen_before);
+
+    // 3. Snapshot alias restoration rejects reserved canonical aliases in all call orderings.
+    let fid_hex = hex::encode(bound.file_id);
+    let mut snap = StreamingPar2Snapshot::default();
+    snap.aliases.insert("obf_b".into(), fid_hex);
+    snap.verified.insert("obf_b".into(), vec![(0, true)]);
+
+    for order in 0..3 {
+        let mut sv_snap = StreamingPar2Verifier::default();
+        match order {
+            0 => {
+                sv_snap.register_job_filenames(["a.vhdx", "obf_b"]);
+                sv_snap.register_set(set);
+                sv_snap.restore_snapshot(&snap);
+            }
+            1 => {
+                sv_snap.register_job_filenames(["a.vhdx", "obf_b"]);
+                sv_snap.restore_snapshot(&snap);
+                sv_snap.register_set(set);
+            }
+            _ => {
+                sv_snap.register_set(set);
+                sv_snap.restore_snapshot(&snap);
+                sv_snap.register_job_filenames(["a.vhdx", "obf_b"]);
+            }
+        }
+        assert!(
+            sv_snap.file_spec("obf_b").is_none(),
+            "reserved canonical alias from snapshot must be rejected (order={order})"
+        );
+        assert!(
+            !sv_snap.has_file_progress("obf_b"),
+            "rejected snapshot alias must clear cached progress (order={order})"
+        );
+    }
+
+    // 4. Ambiguous canonical filename across two sets (`same.bin`) still allows `same.bin` itself
+    //    to disambiguate via prefix, and once `same.bin` binds `fid1`, another file may bind `fid2`.
+    let d1_dir = dir.path().join("amb1");
+    let d2_dir = dir.path().join("amb2");
+    std::fs::create_dir_all(&d1_dir).unwrap();
+    std::fs::create_dir_all(&d2_dir).unwrap();
+    let bytes1: Vec<u8> = (0..32_768).map(|i| ((i * 17 + 3) & 0xFF) as u8).collect();
+    let bytes2: Vec<u8> = (0..32_768).map(|i| ((i * 71 + 9) & 0xFF) as u8).collect();
+    let p1 = d1_dir.join("same.bin");
+    let p2 = d2_dir.join("same.bin");
+    std::fs::write(&p1, &bytes1).unwrap();
+    std::fs::write(&p2, &bytes2).unwrap();
+    let par1 = create_par2_set(&[p1], &d1_dir, "amb1", slice_size, &[]).unwrap();
+    let par2 = create_par2_set(&[p2], &d2_dir, "amb2", slice_size, &[]).unwrap();
+    let set1 = load_par2_files(&par1)
+        .unwrap()
+        .into_values()
+        .next()
+        .unwrap();
+    let set2 = load_par2_files(&par2)
+        .unwrap()
+        .into_values()
+        .next()
+        .unwrap();
+
+    let mut sv_amb = StreamingPar2Verifier::default();
+    sv_amb.register_job_filenames(["same.bin", "other.bin"]);
+    sv_amb.register_set(&set1);
+    sv_amb.register_set(&set2);
+    assert!(sv_amb.file_spec("same.bin").is_none());
+    assert!(
+        sv_amb
+            .try_bind_by_prefix("other.bin", &bytes2, None)
+            .is_none(),
+        "before same.bin disambiguates, other.bin must not claim either fid named same.bin"
+    );
+    let b1 = sv_amb
+        .try_bind_by_prefix("same.bin", &bytes1, None)
+        .expect("same.bin itself must disambiguate to fid1");
+    assert_eq!(b1.file_id, set1.recovery_file_ids[0]);
+    let b2 = sv_amb
+        .try_bind_by_prefix("other.bin", &bytes2, None)
+        .expect("once same.bin owns fid1, other.bin may bind fid2");
+    assert_eq!(b2.file_id, set2.recovery_file_ids[0]);
+}
+
+#[test]
+fn test_try_bind_by_digest_16k_with_size_hint_guards_mismatched_sizes() {
+    let dir = tempdir().unwrap();
+    let slice_size = 65_536u64;
+    let a_len = 196_608usize; // 3 slices
+    let a_bytes: Vec<u8> = (0..a_len).map(|i| ((i * 37 + 13) & 0xFF) as u8).collect();
+    let f_a = dir.path().join("a.vhdx");
+    std::fs::write(&f_a, &a_bytes).unwrap();
+
+    let par2_paths = create_par2_set(&[f_a], dir.path(), "size_hint", slice_size, &[]).unwrap();
+    let set = load_par2_files(&par2_paths)
+        .unwrap()
+        .into_values()
+        .next()
+        .unwrap();
+    let digest = StreamingPar2Verifier::compute_prefix_16k_md5(&a_bytes[..16_384]).unwrap();
+
+    let mut sv = StreamingPar2Verifier::default();
+    sv.register_set(&set);
+
+    // Larger and smaller consistent declared sizes MUST be refused for non-canonical aliases.
+    assert!(
+        sv.try_bind_by_digest_16k_with_size_hint("obf_b", digest, Some(300_000), Some(65_536),)
+            .is_none(),
+        "larger consistent declared size must not bind to a.vhdx"
+    );
+    assert!(
+        sv.try_bind_by_digest_16k_with_size_hint("obf_c", digest, Some(100_000), Some(65_536),)
+            .is_none(),
+        "smaller consistent declared size must not bind to a.vhdx"
+    );
+    // Observed non-conflicting range extending past `spec.length` MUST also be refused even when
+    // `consistent_declared_size` is `None`.
+    assert!(
+        sv.try_bind_by_digest_16k_with_size_hint("obf_over", digest, None, Some(a_len as u64 + 1),)
+            .is_none(),
+        "non-conflicting observed end exceeding spec.length must not bind"
+    );
+    assert!(sv.file_spec("obf_b").is_none());
+    assert!(sv.file_spec("obf_c").is_none());
+    assert!(sv.file_spec("obf_over").is_none());
+
+    // Exact canonical filename is never blocked by mismatched size hints.
+    let canon = sv
+        .try_bind_by_digest_16k_with_size_hint("a.vhdx", digest, Some(999_999), Some(999_999))
+        .expect("exact canonical filename must resolve regardless of size hint");
+    assert_eq!(canon.length, a_len as u64);
+
+    // Matching consistent declared size binds cleanly and keeps streaming verification intact.
+    let bound_a = sv
+        .try_bind_by_digest_16k_with_size_hint("obf_a", digest, Some(a_len as u64), Some(65_536))
+        .expect("matching consistent declared size must bind");
+    assert_eq!(bound_a.length, a_len as u64);
+    assert_eq!(sv.file_spec("obf_a").unwrap().file_id, bound_a.file_id);
+
+    // Conflicting/bogus yEnc stream (`consistent_declared_size = None, non_conflicting_max_end = None`)
+    // still binds when no other file owns the fid.
+    let mut sv_conflicted = StreamingPar2Verifier::default();
+    sv_conflicted.register_set(&set);
+    let bound_conflicted = sv_conflicted
+        .try_bind_by_digest_16k_with_size_hint("data_blob.bin", digest, None, None)
+        .expect("conflicting yEnc headers with None size hint must still bind");
+    assert_eq!(bound_conflicted.length, a_len as u64);
+}
