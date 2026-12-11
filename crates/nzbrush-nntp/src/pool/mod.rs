@@ -1094,7 +1094,20 @@ impl ProviderPool {
         let had_backoff =
             provider.needs_serialized_probe() || provider.remaining_backoff().is_some();
         let connect_guard = provider.begin_connect();
-        match NntpConnection::connect(&srv_cfg, &proxy_cfg).await {
+        // Bound failed TCP/DNS/tunnel setup per fresh connection. Retrying it per
+        // article would keep a dead provider busy for an entire large queue.
+        let max_tries = self.max_art_tries.load(Ordering::Relaxed).max(1);
+        let mut attempt = 1;
+        let result = loop {
+            let result = NntpConnection::connect(&srv_cfg, &proxy_cfg).await;
+            if attempt >= max_tries || !matches!(result, Err(NntpError::ConnectFailed(_))) {
+                break result;
+            }
+            tokio::time::sleep(TRANSIENT_RETRY_BACKOFF).await;
+            attempt += 1;
+            self.total_retries.fetch_add(1, Ordering::Relaxed);
+        };
+        match result {
             Ok(conn) => {
                 // Increment active_conns + reset health BEFORE releasing connect_guard so
                 // `has_active_or_connecting()` never observes a transient zero gap.

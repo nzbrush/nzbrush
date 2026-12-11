@@ -169,7 +169,7 @@ async fn connect_via_socks5(
     let mut stream = TcpStream::connect((proxy_host, proxy_port))
         .await
         .map_err(|e| {
-            NntpError::Proxy(format!(
+            NntpError::ConnectFailed(format!(
                 "Cannot connect to SOCKS5 proxy {proxy_host}:{proxy_port}: {e}"
             ))
         })?;
@@ -181,19 +181,19 @@ async fn connect_via_socks5(
         stream
             .write_all(&[0x05, 0x02, 0x00, 0x02])
             .await
-            .map_err(|e| NntpError::Proxy(format!("SOCKS5 greeting write failed: {e}")))?;
+            .map_err(|e| NntpError::ConnectFailed(format!("SOCKS5 greeting write failed: {e}")))?;
     } else {
         stream
             .write_all(&[0x05, 0x01, 0x00])
             .await
-            .map_err(|e| NntpError::Proxy(format!("SOCKS5 greeting write failed: {e}")))?;
+            .map_err(|e| NntpError::ConnectFailed(format!("SOCKS5 greeting write failed: {e}")))?;
     }
 
     let mut method_resp = [0u8; 2];
     stream
         .read_exact(&mut method_resp)
         .await
-        .map_err(|e| NntpError::Proxy(format!("SOCKS5 method response failed: {e}")))?;
+        .map_err(|e| NntpError::ConnectFailed(format!("SOCKS5 method response failed: {e}")))?;
     if method_resp[0] != 0x05 {
         return Err(NntpError::Proxy("Invalid SOCKS5 version from proxy".into()));
     }
@@ -217,12 +217,12 @@ async fn connect_via_socks5(
             stream
                 .write_all(&auth_req)
                 .await
-                .map_err(|e| NntpError::Proxy(format!("SOCKS5 auth write failed: {e}")))?;
+                .map_err(|e| NntpError::ConnectFailed(format!("SOCKS5 auth write failed: {e}")))?;
             let mut auth_resp = [0u8; 2];
             stream
                 .read_exact(&mut auth_resp)
                 .await
-                .map_err(|e| NntpError::Proxy(format!("SOCKS5 auth read failed: {e}")))?;
+                .map_err(|e| NntpError::ConnectFailed(format!("SOCKS5 auth read failed: {e}")))?;
             if auth_resp[1] != 0x00 {
                 return Err(NntpError::Proxy(format!(
                     "SOCKS5 authentication rejected (status {})",
@@ -269,15 +269,22 @@ async fn connect_via_socks5(
     stream
         .write_all(&req)
         .await
-        .map_err(|e| NntpError::Proxy(format!("SOCKS5 CONNECT write failed: {e}")))?;
+        .map_err(|e| NntpError::ConnectFailed(format!("SOCKS5 CONNECT write failed: {e}")))?;
 
     let mut hdr = [0u8; 4];
-    stream
-        .read_exact(&mut hdr)
-        .await
-        .map_err(|e| NntpError::Proxy(format!("SOCKS5 CONNECT response read failed: {e}")))?;
+    stream.read_exact(&mut hdr).await.map_err(|e| {
+        NntpError::ConnectFailed(format!("SOCKS5 CONNECT response read failed: {e}"))
+    })?;
     if hdr[0] != 0x05 {
         return Err(NntpError::Proxy("Invalid SOCKS5 reply version".into()));
+    }
+    // Network/host unreachable, refused, or TTL expired. Authentication,
+    // policy and unsupported-command failures remain terminal proxy errors.
+    if matches!(hdr[1], 0x03..=0x06) {
+        return Err(NntpError::ConnectFailed(format!(
+            "SOCKS5 CONNECT failed with reply code 0x{:02x}",
+            hdr[1]
+        )));
     }
     if hdr[1] != 0x00 {
         return Err(NntpError::Proxy(format!(
@@ -293,26 +300,26 @@ async fn connect_via_socks5(
             stream
                 .read_exact(&mut skip)
                 .await
-                .map_err(|e| NntpError::Proxy(format!("SOCKS5 reply read error: {e}")))?;
+                .map_err(|e| NntpError::ConnectFailed(format!("SOCKS5 reply read error: {e}")))?;
         }
         0x03 => {
             let mut len = [0u8; 1];
             stream
                 .read_exact(&mut len)
                 .await
-                .map_err(|e| NntpError::Proxy(format!("SOCKS5 reply read error: {e}")))?;
+                .map_err(|e| NntpError::ConnectFailed(format!("SOCKS5 reply read error: {e}")))?;
             let mut skip = vec![0u8; len[0] as usize + 2];
             stream
                 .read_exact(&mut skip)
                 .await
-                .map_err(|e| NntpError::Proxy(format!("SOCKS5 reply read error: {e}")))?;
+                .map_err(|e| NntpError::ConnectFailed(format!("SOCKS5 reply read error: {e}")))?;
         }
         0x04 => {
             let mut skip = [0u8; 18];
             stream
                 .read_exact(&mut skip)
                 .await
-                .map_err(|e| NntpError::Proxy(format!("SOCKS5 reply read error: {e}")))?;
+                .map_err(|e| NntpError::ConnectFailed(format!("SOCKS5 reply read error: {e}")))?;
         }
         other => {
             return Err(NntpError::Proxy(format!(
@@ -348,7 +355,7 @@ async fn connect_via_http_connect(
     let mut stream = TcpStream::connect((proxy_host, proxy_port))
         .await
         .map_err(|e| {
-            NntpError::Proxy(format!(
+            NntpError::ConnectFailed(format!(
                 "Cannot connect to HTTP proxy {proxy_host}:{proxy_port}: {e}"
             ))
         })?;
@@ -367,7 +374,7 @@ async fn connect_via_http_connect(
     stream
         .write_all(req.as_bytes())
         .await
-        .map_err(|e| NntpError::Proxy(format!("HTTP CONNECT write failed: {e}")))?;
+        .map_err(|e| NntpError::ConnectFailed(format!("HTTP CONNECT write failed: {e}")))?;
 
     // Read response headers until `\r\n\r\n`
     let mut resp = Vec::with_capacity(512);
@@ -376,9 +383,9 @@ async fn connect_via_http_connect(
         let n = stream
             .read(&mut byte)
             .await
-            .map_err(|e| NntpError::Proxy(format!("HTTP CONNECT read failed: {e}")))?;
+            .map_err(|e| NntpError::ConnectFailed(format!("HTTP CONNECT read failed: {e}")))?;
         if n == 0 {
-            return Err(NntpError::Proxy(
+            return Err(NntpError::ConnectFailed(
                 "HTTP proxy closed connection during CONNECT".into(),
             ));
         }
@@ -395,6 +402,11 @@ async fn connect_via_http_connect(
         .nth(1)
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
+    if matches!(code, 408 | 502 | 503 | 504) {
+        return Err(NntpError::ConnectFailed(format!(
+            "HTTP CONNECT temporarily unavailable: {status_line}"
+        )));
+    }
     if code != 200 {
         return Err(NntpError::Proxy(format!(
             "HTTP CONNECT rejected: {status_line}"

@@ -1093,3 +1093,77 @@ async fn test_stat_article_returns_err_when_primary_430_and_backup_disconnects()
     drop_primary_srv.abort();
     hit_backup_srv.abort();
 }
+
+#[tokio::test]
+async fn refused_tcp_connection_uses_bounded_setup_retries() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cfg = make_server_cfg("refused", listener.local_addr().unwrap().port(), 0, 1, 1);
+    drop(listener);
+    let pool = ProviderPool::new(vec![cfg], ProxyConfig::default(), 1, 3, 0, &[]);
+    let result = pool.stat_article("<article@test>", None, None).await;
+    assert!(matches!(result, Err(NntpError::ConnectFailed(_))));
+    assert_eq!(pool.total_retries.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn tunnel_retries_transient_errors_only_within_budget() {
+    for (statuses, success) in [
+        (&[503, 200][..], true),
+        (&[502, 504, 503][..], false),
+        (&[407][..], false),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = ProxyConfig {
+            http_proxy: Some(format!("http://{}", listener.local_addr().unwrap())),
+            nntp_over_http_connect: true,
+            ..Default::default()
+        };
+        let tunnel = tokio::spawn(async move {
+            for code in statuses {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(socket);
+                let mut line = String::new();
+                while reader.read_line(&mut line).await.unwrap() > 0 {
+                    if line == "\r\n" {
+                        break;
+                    }
+                    line.clear();
+                }
+                reader
+                    .get_mut()
+                    .write_all(format!("HTTP/1.1 {code} proxy\r\n\r\n").as_bytes())
+                    .await
+                    .unwrap();
+                if *code == 200 {
+                    reader
+                        .get_mut()
+                        .write_all(b"200 NNTP ready\r\n")
+                        .await
+                        .unwrap();
+                    line.clear();
+                    reader.read_line(&mut line).await.unwrap();
+                    assert_eq!(line, "BODY <article@test>\r\n");
+                    reader
+                        .get_mut()
+                        .write_all(b"222 body\r\nok\r\n.\r\n")
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+        let cfg = make_server_cfg("tunneled", 119, 0, 1, 1);
+        let pool = ProviderPool::new(vec![cfg], proxy, 1, 3, 0, &[]);
+        let batch = pool
+            .fetch_batch(&["<article@test>".into()], None, None)
+            .await;
+        assert_eq!(batch.results[0].is_ok(), success, "{statuses:?}");
+        assert_eq!(
+            pool.total_retries.load(Ordering::Relaxed),
+            statuses.len() as u64 - 1
+        );
+        tokio::time::timeout(Duration::from_secs(2), tunnel)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
