@@ -484,6 +484,72 @@ fn handle_reset_server_stats(
     )
 }
 
+pub(crate) fn validate_socks5_proxy_url(raw: &str) -> std::result::Result<(), String> {
+    let trimmed = raw.trim();
+    let Some((_, after_scheme)) = trimmed.split_once("://") else {
+        return Err("Invalid SOCKS5 proxy URL: missing scheme".into());
+    };
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return Err("Invalid SOCKS5 proxy URL: missing host".into());
+    }
+    if authority.bytes().filter(|&b| b == b'@').count() > 1 {
+        return Err(
+            "Invalid SOCKS5 proxy URL: unencoded '@' in credentials (percent-encode as %40)".into(),
+        );
+    }
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority);
+    if host_port.is_empty() || host_port.starts_with(':') {
+        return Err("Invalid SOCKS5 proxy URL: missing host".into());
+    }
+    let after_host = if let Some(rest) = host_port.strip_prefix('[') {
+        let Some((_, after_bracket)) = rest.split_once(']') else {
+            return Err("Invalid SOCKS5 proxy URL: malformed IPv6 host".into());
+        };
+        after_bracket
+    } else {
+        host_port.find(':').map(|idx| &host_port[idx..]).unwrap_or("")
+    };
+    if let Some(port_str) = after_host.strip_prefix(':') {
+        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("Invalid SOCKS5 proxy URL: invalid port".into());
+        }
+        match port_str.parse::<u16>() {
+            Ok(p) if p > 0 => {}
+            _ => return Err("Invalid SOCKS5 proxy URL: invalid port".into()),
+        }
+    } else if !after_host.is_empty() {
+        return Err("Invalid SOCKS5 proxy URL: malformed host or port".into());
+    }
+
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|_| "Invalid SOCKS5 proxy URL".to_string())?;
+    match parsed.scheme().to_ascii_lowercase().as_str() {
+        "socks5" | "socks5h" => {}
+        "socks4" | "socks4a" => {
+            return Err("NNTP requires SOCKS5 or SOCKS5h, SOCKS4 is unsupported".into());
+        }
+        other => {
+            return Err(format!(
+                "Invalid SOCKS5 proxy URL: unsupported scheme '{other}' (expected socks5:// or socks5h://)"
+            ));
+        }
+    }
+    if parsed.host_str().filter(|h| !h.is_empty()).is_none() {
+        return Err("Invalid SOCKS5 proxy URL: missing host".into());
+    }
+    if !parsed.path().is_empty() && parsed.path() != "/" {
+        return Err("Invalid SOCKS5 proxy URL: unexpected path component".into());
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("Invalid SOCKS5 proxy URL: unexpected query or fragment".into());
+    }
+    Ok(())
+}
+
 fn handle_set_proxy(engine: &NzbEngine, params: &HashMap<String, String>) -> (StatusCode, Value) {
     let mut next_proxy = engine.config_snapshot().proxy;
     let update_url_field = |slot: &mut Option<String>,
@@ -549,37 +615,30 @@ fn handle_set_proxy(engine: &NzbEngine, params: &HashMap<String, String>) -> (St
 
     // Match NNTP routing precedence. HTTPS proxies are still valid for HTTP
     // downloads when NNTP uses SOCKS5 or CONNECT is disabled.
-    let socks_scheme = next_proxy
-        .socks5_url
-        .as_deref()
-        .and_then(|raw| url::Url::parse(raw.trim()).ok());
-    match socks_scheme.as_ref().map(url::Url::scheme) {
-        Some("socks4" | "socks4a") => {
+    if let Some(ref raw_socks) = next_proxy.socks5_url {
+        if let Err(err) = validate_socks5_proxy_url(raw_socks) {
             return (
                 StatusCode::BAD_REQUEST,
-                json!({"status":false, "error":"NNTP requires SOCKS5 or SOCKS5h, SOCKS4 is unsupported"}),
-            )
+                json!({ "status": false, "error": err }),
+            );
         }
-        Some("socks5" | "socks5h") => {}
-        _ if next_proxy.nntp_over_http_connect => {
-            let selected = [
-                next_proxy.https_proxy.as_deref(),
-                next_proxy.http_proxy.as_deref(),
-            ]
-            .into_iter()
-            .flatten()
-            .find(|s| !s.trim().is_empty());
-            if selected.is_some_and(|s| {
-                !url::Url::parse(s.trim())
-                    .is_ok_and(|u| u.scheme() == "http" && u.host_str().is_some())
-            }) {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    json!({"status":false, "error":"NNTP HTTP CONNECT requires an http:// proxy URL"}),
-                );
-            }
+    } else if next_proxy.nntp_over_http_connect {
+        let selected = [
+            next_proxy.https_proxy.as_deref(),
+            next_proxy.http_proxy.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|s| !s.trim().is_empty());
+        if selected.is_some_and(|s| {
+            !url::Url::parse(s.trim())
+                .is_ok_and(|u| u.scheme() == "http" && u.host_str().filter(|h| !h.is_empty()).is_some())
+        }) {
+            return (
+                StatusCode::BAD_REQUEST,
+                json!({"status":false, "error":"NNTP HTTP CONNECT requires an http:// proxy URL"}),
+            );
         }
-        _ => {}
     }
 
     engine.update_config(|cfg| {
@@ -1202,5 +1261,97 @@ fn handle_set_ui_prefs(
             StatusCode::INTERNAL_SERVER_ERROR,
             json!({ "status": false, "error": e.to_string() }),
         ),
+    }
+}
+
+#[cfg(test)]
+mod set_proxy_tests {
+    use super::*;
+
+    #[test]
+    fn validate_socks5_proxy_url_enforces_scheme_host_port_and_encoded_userinfo() {
+        for valid in [
+            "socks5://127.0.0.1:1080",
+            "socks5://127.0.0.1",
+            "socks5h://user:p%40ss@proxy.example.com:1080",
+            "SOCKS5://[::1]:1080",
+        ] {
+            assert!(
+                validate_socks5_proxy_url(valid).is_ok(),
+                "expected {valid:?} to be accepted"
+            );
+        }
+
+        for invalid in [
+            "127.0.0.1:1080",
+            "socks5://",
+            "socks5://:1080",
+            "socks5://user:p@ss@127.0.0.1:1080",
+            "socks4://127.0.0.1:1080",
+            "socks4a://127.0.0.1:1080",
+            "socks://127.0.0.1:1080",
+            "http://127.0.0.1:8080",
+            "https://127.0.0.1:8443",
+            "socks5://127.0.0.1:",
+            "socks5://127.0.0.1:0",
+            "socks5://127.0.0.1:70000",
+            "socks5://127.0.0.1:abc",
+        ] {
+            let err = validate_socks5_proxy_url(invalid)
+                .expect_err(&format!("expected {invalid:?} to fail validation"));
+            assert!(!err.contains("p@ss"));
+        }
+    }
+
+    #[tokio::test]
+    async fn set_proxy_and_set_config_reject_malformed_socks5_urls_with_400() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::with_base_dir(dir.path());
+        let engine = NzbEngine::new(cfg).unwrap();
+        let state = ApiState::new(engine.clone());
+
+        for bad in [
+            "socks5://user:p@ss@127.0.0.1:1080",
+            "socks://127.0.0.1:1080",
+            "socks4://127.0.0.1:1080",
+            "socks5://:1080",
+            "socks5://",
+            "127.0.0.1:1080",
+            "socks5://127.0.0.1:99999",
+            "http://127.0.0.1:8080",
+        ] {
+            let mut params = HashMap::new();
+            params.insert("socks5_url".to_string(), bad.to_string());
+            let (code, body) = handle_set_proxy(&engine, &params);
+            assert_eq!(code, StatusCode::BAD_REQUEST, "set_proxy accepted {bad:?}");
+            assert_eq!(body["status"], false);
+            assert!(engine.config_snapshot().proxy.socks5_url.is_none());
+
+            let mut cfg_params = HashMap::new();
+            cfg_params.insert("mode".to_string(), "set_config".to_string());
+            cfg_params.insert("section".to_string(), "misc".to_string());
+            cfg_params.insert("keyword".to_string(), "socks5_proxy_url".to_string());
+            cfg_params.insert("value".to_string(), bad.to_string());
+            let resp = crate::host::call_api(&state, cfg_params, None).await;
+            assert_eq!(
+                resp.status,
+                StatusCode::BAD_REQUEST.as_u16(),
+                "set_config socks5_proxy_url accepted {bad:?}"
+            );
+            assert_eq!(resp.body["status"], false);
+            assert!(engine.config_snapshot().proxy.socks5_url.is_none());
+        }
+
+        let mut ok_params = HashMap::new();
+        ok_params.insert(
+            "socks5_url".to_string(),
+            "socks5h://user:p%40ss@127.0.0.1:1080".to_string(),
+        );
+        let (code_ok, _) = handle_set_proxy(&engine, &ok_params);
+        assert_eq!(code_ok, StatusCode::OK);
+        assert_eq!(
+            engine.config_snapshot().proxy.socks5_url.as_deref(),
+            Some("socks5h://user:p%40ss@127.0.0.1:1080")
+        );
     }
 }

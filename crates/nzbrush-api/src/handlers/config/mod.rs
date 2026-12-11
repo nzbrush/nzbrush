@@ -369,6 +369,12 @@ pub(super) fn handle_set_config(
             } else {
                 Ok(Some(v.to_string()))
             };
+            let resolved = resolved.and_then(|opt| {
+                if let Some(ref s) = opt {
+                    web_api::validate_socks5_proxy_url(s)?;
+                }
+                Ok(opt)
+            });
             match resolved {
                 Ok(next) => {
                     engine.update_config(|c| c.proxy.socks5_url = next);
