@@ -23,8 +23,8 @@ use crate::fault::FaultInjector;
 use crate::scripts::{run_post_proc_script, PostProcScriptContext};
 use nzbrush_core::archive::{
     detect_archive_format, parse_7z_volume_path, parse_rar_volume_name,
-    resolve_password_candidates, ArchiveFormat, ExtractOptions, ExtractOutcome, ExtractReport,
-    PasswordCandidate,
+    resolve_password_candidates, strip_dedup_numeric_suffix, ArchiveFormat, ExtractOptions,
+    ExtractOutcome, ExtractReport, PasswordCandidate,
 };
 use nzbrush_core::config::{Config, EncryptedArchivePolicy, PostProcessLevel, UnwantedExtAction};
 use nzbrush_core::error::{NzbError, Result};
@@ -44,8 +44,8 @@ use nzbrush_core::sorting::{
     unwrap_single_wrapper_dir,
 };
 use nzbrush_core::state::{
-    JobRecord, JobSegmentRecord, JobStatus, PostProcCheckpoint, PostProcCheckpointFile,
-    ScriptLogRecord, SegmentState, StageLogEntry, StateStore,
+    strip_dedup_filename_suffix, JobRecord, JobSegmentRecord, JobStatus, PostProcCheckpoint,
+    PostProcCheckpointFile, ScriptLogRecord, SegmentState, StageLogEntry, StateStore,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -174,46 +174,116 @@ fn path_matches_path_set(set: &HashSet<PathBuf>, path: &Path) -> bool {
     false
 }
 
-fn is_positive_dedup_counter(s: &str) -> bool {
-    !s.is_empty()
-        && !s.starts_with('0')
-        && s.bytes().all(|b| b.is_ascii_digit())
-        && s.parse::<usize>().is_ok_and(|n| n >= 1)
+fn paths_refer_to_same_dir(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
 }
 
-/// Strip a positive decimal deduplication suffix (`.1`, `.2`, ...) inserted by
-/// `deduplicate_job_filename`, returning the unsuffixed base relative path.
-pub(super) fn strip_dedup_filename_suffix(rel_name: &str) -> Option<String> {
-    let (dir_prefix, leaf) = match rel_name.rfind(['/', '\\']) {
-        Some(pos) => (&rel_name[..=pos], &rel_name[pos + 1..]),
-        None => ("", rel_name),
-    };
-    let dot_pos = leaf.rfind('.')?;
-    if dot_pos == 0 || dot_pos + 1 >= leaf.len() {
-        return None;
+/// Returns `true` when an absent (`!work_dir.join(filename).exists()`) incomplete NZB file entry
+/// is a numeric-dedup sibling of a volume already extracted as part of a multi-volume RAR set in
+/// the same directory (e.g. absent `nr.part2.rar` rescued by extracted `nr.part2.1.rar`, or
+/// absent redundant duplicate `nr.part4.1.rar` alongside extracted `nr.part4.rar`).
+///
+/// Safety invariants:
+/// - Never exempts any file that exists on disk (even damaged or zero-byte).
+/// - Never exempts standalone single-volume archives (e.g. `pack.rar` vs `pack.1.rar`): the
+///   extracted set in `archive_source_files` must contain at least 2 distinct volume orders
+///   sharing the same `(scheme, stem)` in the same directory.
+/// - Never exempts a missing volume of an unextracted distinct multi-volume archive set (e.g.
+///   absent `nr.part4.1.rar` when unextracted `nr.part1.1.rar`..`nr.part3.1.rar` sit on disk
+///   outside `archive_source_files`, or absent `nr.part4.rar` when unextracted `nr.part1..3.rar`
+///   sit on disk outside `archive_source_files`).
+pub(super) fn is_absent_multivolume_archive_dedup_sibling(
+    work_dir: &Path,
+    filename: &str,
+    archive_source_files: &HashSet<PathBuf>,
+) -> bool {
+    let fpath = work_dir.join(filename);
+    if fpath.exists() {
+        return false;
     }
-    let before_dot = &leaf[..dot_pos];
-    let ext = &leaf[dot_pos + 1..];
-    // `<stem>.<N>.<ext>` (e.g. `x.1.bin` -> `x.bin`, `sub/a.b.2.rar` -> `sub/a.b.rar`).
-    if let Some(inner_dot) = before_dot.rfind('.') {
-        if inner_dot > 0 {
-            let counter = &before_dot[inner_dot + 1..];
-            if is_positive_dedup_counter(counter) {
-                return Some(format!("{dir_prefix}{}.{ext}", &before_dot[..inner_dot]));
+    let f_parent = fpath.parent().unwrap_or(work_dir);
+    let Some(f_leaf) = fpath.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let f_leaf_lower = f_leaf.to_ascii_lowercase();
+    let f_base_lower = match strip_dedup_numeric_suffix(&f_leaf_lower) {
+        Some((base, _)) => base,
+        None => f_leaf_lower.clone(),
+    };
+    let Some(f_parsed) = parse_rar_volume_name(&f_base_lower) else {
+        return false;
+    };
+
+    let mut has_extracted_sibling = false;
+    let mut extracted_set_orders: HashSet<usize> = HashSet::new();
+    for src in archive_source_files {
+        let src_parent = src.parent().unwrap_or_else(|| Path::new(""));
+        if !paths_refer_to_same_dir(src_parent, f_parent) {
+            continue;
+        }
+        let Some(src_leaf_lower) = src
+            .file_name()
+            .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        else {
+            continue;
+        };
+        let src_base_lower = match strip_dedup_numeric_suffix(&src_leaf_lower) {
+            Some((base, _)) => base,
+            None => src_leaf_lower.clone(),
+        };
+        if let Some(sp) = parse_rar_volume_name(&src_base_lower) {
+            if sp.scheme == f_parsed.scheme && sp.stem.eq_ignore_ascii_case(f_parsed.stem) {
+                extracted_set_orders.insert(sp.order);
+            }
+        }
+        if src_base_lower == f_base_lower && src_leaf_lower != f_leaf_lower {
+            has_extracted_sibling = true;
+        }
+    }
+
+    if !has_extracted_sibling || extracted_set_orders.len() < 2 {
+        return false;
+    }
+
+    // Reject if any unextracted volume of the same RAR set remains on disk outside
+    // `archive_source_files` (protecting incomplete distinct 2nd archive sets such as
+    // `nr.part1.1..part3.1.rar` on disk with absent `nr.part4.1.rar`).
+    let Ok(entries) = std::fs::read_dir(f_parent) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let entry_path = entry.path();
+        if !entry_path.is_file() {
+            continue;
+        }
+        if path_matches_path_set(archive_source_files, &entry_path) {
+            continue;
+        }
+        let entry_leaf_lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        let entry_base_lower = match strip_dedup_numeric_suffix(&entry_leaf_lower) {
+            Some((base, _)) => base,
+            None => entry_leaf_lower,
+        };
+        if let Some(ep) = parse_rar_volume_name(&entry_base_lower) {
+            if ep.scheme == f_parsed.scheme && ep.stem.eq_ignore_ascii_case(f_parsed.stem) {
+                return false;
             }
         }
     }
-    // `<stem>.<N>` for extensionless or dotfiles (e.g. `payload.1` -> `payload`, `.hidden.1` -> `.hidden`).
-    if is_positive_dedup_counter(ext) {
-        return Some(format!("{dir_prefix}{before_dot}"));
-    }
-    None
+
+    true
 }
 
 /// Verify byte-for-byte that an incomplete duplicate file `dup_path` is genuinely a duplicate
 /// copy of `base_path` (same or smaller length, matching `actual_total_size` when known, and
 /// every `SegmentState::Verified` range—or every non-zero 512-byte block if no verified ranges
-/// are recorded—matches `base_path` byte-for-byte).
+/// are recorded—matches `base_path` byte-for-byte with at least one matched non-zero byte).
 pub(super) fn is_content_verified_duplicate_of_base(
     dup_path: &Path,
     base_path: &Path,
@@ -267,6 +337,8 @@ pub(super) fn is_content_verified_duplicate_of_base(
 
     if !verified_ranges.is_empty() && !any_verified_missing_bounds {
         verified_ranges.sort_unstable_by_key(|&(off, _)| off);
+        let mut matched_bytes: u64 = 0;
+        let mut matched_nonzero_bytes: u64 = 0;
         for (off, dlen) in verified_ranges {
             let Some(end) = off.checked_add(dlen) else {
                 return false;
@@ -290,10 +362,13 @@ pub(super) fn is_content_verified_duplicate_of_base(
                 if dup_buf[..n] != base_buf[..n] {
                     return false;
                 }
+                matched_bytes = matched_bytes.saturating_add(n as u64);
+                matched_nonzero_bytes = matched_nonzero_bytes
+                    .saturating_add(dup_buf[..n].iter().filter(|&&b| b != 0).count() as u64);
                 rem -= n as u64;
             }
         }
-        return true;
+        return matched_bytes > 0 && matched_nonzero_bytes > 0;
     }
 
     // Fallback when segment offsets/decoded_len were not recorded: verify every non-zero
@@ -3726,27 +3801,44 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                         }
                     }
                 }
-            } else if !fpath.exists() && verified_ok && !par2_verify_reports.is_empty() {
-                // Absent file reconstructed from scratch under its canonical PAR2 filename using
-                // recovery blocks (requires matching name or extensionless obfuscated name AND
-                // realistic yEnc wire-size compatibility).
-                if consume_matching_reconstructed_spec(
-                    &mut remaining_reconstructed_specs,
+            } else if !fpath.exists() {
+                if is_absent_multivolume_archive_dedup_sibling(
+                    &job.work_dir,
                     &f.filename,
-                    f.declared_bytes,
-                    segs.len(),
+                    &archive_source_files,
                 ) {
+                    tracing::info!(
+                        component = "postproc",
+                        nzo_id = %job.nzo_id,
+                        file = %f.filename,
+                        incomplete_segs,
+                        total_segs = segs.len(),
+                        "Exempted absent multi-volume archive dedup sibling replaced by extracted volume"
+                    );
                     continue;
                 }
-                // Absent extensionless obfuscated PAR2 index file for an obfuscated PAR2 set that
-                // had no on-disk index-only PAR2 file (bounded per-set by estimated index size).
-                if Path::new(&f.filename).extension().is_none() {
-                    if let Some(idx) = remaining_obf_index_caps
-                        .iter()
-                        .position(|&cap| f.declared_bytes <= cap)
-                    {
-                        remaining_obf_index_caps.remove(idx);
+                if verified_ok && !par2_verify_reports.is_empty() {
+                    // Absent file reconstructed from scratch under its canonical PAR2 filename using
+                    // recovery blocks (requires matching name or extensionless obfuscated name AND
+                    // realistic yEnc wire-size compatibility).
+                    if consume_matching_reconstructed_spec(
+                        &mut remaining_reconstructed_specs,
+                        &f.filename,
+                        f.declared_bytes,
+                        segs.len(),
+                    ) {
                         continue;
+                    }
+                    // Absent extensionless obfuscated PAR2 index file for an obfuscated PAR2 set that
+                    // had no on-disk index-only PAR2 file (bounded per-set by estimated index size).
+                    if Path::new(&f.filename).extension().is_none() {
+                        if let Some(idx) = remaining_obf_index_caps
+                            .iter()
+                            .position(|&cap| f.declared_bytes <= cap)
+                        {
+                            remaining_obf_index_caps.remove(idx);
+                            continue;
+                        }
                     }
                 }
             }
