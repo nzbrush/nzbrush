@@ -8840,3 +8840,713 @@ async fn test_q1_q2_q3_q5_g4_rar5_rr_repair_pp_levels_and_uncovered_failures() {
         srv.abort();
     }
 }
+
+#[tokio::test]
+async fn test_duplicate_rar_without_par2_download_continuation_and_fallback_d2_v1_through_v14_svd_mvd(
+) {
+    use nzbrush_core::archive::create_rar5_volumes;
+
+    let tmp_src = tempfile::tempdir().unwrap();
+    let src_dir = tmp_src.path().join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+
+    // 4-volume RAR5 set with ZERO PAR2 files and ZERO embedded RR.
+    let payload = test_deterministic_payload(0x4432_0001, 64 * 1024);
+    let vol_names: Vec<String> = (1..=4).map(|i| format!("nr.part{i}.rar")).collect();
+    let vols = create_rar5_volumes(
+        &[("payload.bin", payload.as_slice())],
+        &src_dir,
+        &vol_names,
+        false,
+        None,
+    )
+    .unwrap();
+    let v1 = std::fs::read(&vols[0]).unwrap();
+    let v2 = std::fs::read(&vols[1]).unwrap();
+    let v3 = std::fs::read(&vols[2]).unwrap();
+    let v4 = std::fs::read(&vols[3]).unwrap();
+
+    // Two distinct single-volume RAR5 archives for svd4/svd5/svd6.
+    let sv_dir_a = src_dir.join("sv_a");
+    let sv_dir_b = src_dir.join("sv_b");
+    std::fs::create_dir_all(&sv_dir_a).unwrap();
+    std::fs::create_dir_all(&sv_dir_b).unwrap();
+    let payload_a = test_deterministic_payload(0x5356_0001, 48 * 1024);
+    let payload_b = test_deterministic_payload(0x5356_0002, 48 * 1024);
+    let sv_a_vols = create_rar5_volumes(
+        &[("payload_a.bin", payload_a.as_slice())],
+        &sv_dir_a,
+        &["pack.rar".to_string()],
+        false,
+        None,
+    )
+    .unwrap();
+    let sv_b_vols = create_rar5_volumes(
+        &[("payload_b.bin", payload_b.as_slice())],
+        &sv_dir_b,
+        &["pack.rar".to_string()],
+        false,
+        None,
+    )
+    .unwrap();
+    let sv_a = std::fs::read(&sv_a_vols[0]).unwrap();
+    let sv_b = std::fs::read(&sv_b_vols[0]).unwrap();
+
+    enum DropSpec {
+        Single(usize, usize),
+    }
+
+    // Success cases: intact duplicate sibling exists in the same NZB (NO PAR2, NO RAR RR).
+    #[allow(clippy::type_complexity)]
+    let success_cases: Vec<(
+        &str,
+        PostProcessLevel,
+        Vec<(&str, &[u8])>,
+        Vec<DropSpec>,
+        &str,
+        &[u8],
+    )> = vec![
+        (
+            "d2_part2_first_holed",
+            PostProcessLevel::Delete,
+            vec![
+                ("nr.part1.rar", v1.as_slice()),
+                ("nr.part2.rar", v2.as_slice()),
+                ("nr.part2.rar", v2.as_slice()),
+                ("nr.part3.rar", v3.as_slice()),
+                ("nr.part4.rar", v4.as_slice()),
+            ],
+            vec![DropSpec::Single(1, 2)],
+            "payload.bin",
+            payload.as_slice(),
+        ),
+        (
+            "d2_part2_first_holed_pp_unpack",
+            PostProcessLevel::Unpack,
+            vec![
+                ("nr.part1.rar", v1.as_slice()),
+                ("nr.part2.rar", v2.as_slice()),
+                ("nr.part2.rar", v2.as_slice()),
+                ("nr.part3.rar", v3.as_slice()),
+                ("nr.part4.rar", v4.as_slice()),
+            ],
+            vec![DropSpec::Single(1, 2)],
+            "payload.bin",
+            payload.as_slice(),
+        ),
+        (
+            "d2b_part2_second_holed",
+            PostProcessLevel::Delete,
+            vec![
+                ("nr.part1.rar", v1.as_slice()),
+                ("nr.part2.rar", v2.as_slice()),
+                ("nr.part2.rar", v2.as_slice()),
+                ("nr.part3.rar", v3.as_slice()),
+                ("nr.part4.rar", v4.as_slice()),
+            ],
+            vec![DropSpec::Single(2, 2)],
+            "payload.bin",
+            payload.as_slice(),
+        ),
+        (
+            "v1_part2_first_seg0_missing",
+            PostProcessLevel::Delete,
+            vec![
+                ("nr.part1.rar", v1.as_slice()),
+                ("nr.part2.rar", v2.as_slice()),
+                ("nr.part2.rar", v2.as_slice()),
+                ("nr.part3.rar", v3.as_slice()),
+                ("nr.part4.rar", v4.as_slice()),
+            ],
+            vec![DropSpec::Single(1, 0)],
+            "payload.bin",
+            payload.as_slice(),
+        ),
+        (
+            "v2_part1_first_seg0_missing",
+            PostProcessLevel::Delete,
+            vec![
+                ("nr.part1.rar", v1.as_slice()),
+                ("nr.part1.rar", v1.as_slice()),
+                ("nr.part2.rar", v2.as_slice()),
+                ("nr.part3.rar", v3.as_slice()),
+                ("nr.part4.rar", v4.as_slice()),
+            ],
+            vec![DropSpec::Single(0, 0)],
+            "payload.bin",
+            payload.as_slice(),
+        ),
+        (
+            "v3_part3_first_seg0_missing",
+            PostProcessLevel::Delete,
+            vec![
+                ("nr.part1.rar", v1.as_slice()),
+                ("nr.part2.rar", v2.as_slice()),
+                ("nr.part3.rar", v3.as_slice()),
+                ("nr.part3.rar", v3.as_slice()),
+                ("nr.part4.rar", v4.as_slice()),
+            ],
+            vec![DropSpec::Single(2, 0)],
+            "payload.bin",
+            payload.as_slice(),
+        ),
+        (
+            "v4_part4_first_seg0_missing",
+            PostProcessLevel::Delete,
+            vec![
+                ("nr.part1.rar", v1.as_slice()),
+                ("nr.part2.rar", v2.as_slice()),
+                ("nr.part3.rar", v3.as_slice()),
+                ("nr.part4.rar", v4.as_slice()),
+                ("nr.part4.rar", v4.as_slice()),
+            ],
+            vec![DropSpec::Single(3, 0)],
+            "payload.bin",
+            payload.as_slice(),
+        ),
+        (
+            "v6_three_copies_first_two_holed",
+            PostProcessLevel::Delete,
+            vec![
+                ("nr.part1.rar", v1.as_slice()),
+                ("nr.part2.rar", v2.as_slice()),
+                ("nr.part2.rar", v2.as_slice()),
+                ("nr.part2.rar", v2.as_slice()),
+                ("nr.part3.rar", v3.as_slice()),
+                ("nr.part4.rar", v4.as_slice()),
+            ],
+            vec![DropSpec::Single(1, 1), DropSpec::Single(2, 2)],
+            "payload.bin",
+            payload.as_slice(),
+        ),
+        (
+            "v10_part1_second_seg0_missing",
+            PostProcessLevel::Delete,
+            vec![
+                ("nr.part1.rar", v1.as_slice()),
+                ("nr.part1.rar", v1.as_slice()),
+                ("nr.part2.rar", v2.as_slice()),
+                ("nr.part3.rar", v3.as_slice()),
+                ("nr.part4.rar", v4.as_slice()),
+            ],
+            vec![DropSpec::Single(1, 0)],
+            "payload.bin",
+            payload.as_slice(),
+        ),
+        (
+            "v13_part2_second_seg0_missing",
+            PostProcessLevel::Delete,
+            vec![
+                ("nr.part1.rar", v1.as_slice()),
+                ("nr.part2.rar", v2.as_slice()),
+                ("nr.part2.rar", v2.as_slice()),
+                ("nr.part3.rar", v3.as_slice()),
+                ("nr.part4.rar", v4.as_slice()),
+            ],
+            vec![DropSpec::Single(2, 0)],
+            "payload.bin",
+            payload.as_slice(),
+        ),
+        (
+            "mvd10_full_dup_set_part2_holed",
+            PostProcessLevel::Delete,
+            vec![
+                ("nr.part1.rar", v1.as_slice()),
+                ("nr.part2.rar", v2.as_slice()),
+                ("nr.part3.rar", v3.as_slice()),
+                ("nr.part4.rar", v4.as_slice()),
+                ("nr.part1.rar", v1.as_slice()),
+                ("nr.part2.rar", v2.as_slice()),
+                ("nr.part3.rar", v3.as_slice()),
+                ("nr.part4.rar", v4.as_slice()),
+            ],
+            vec![DropSpec::Single(1, 2)],
+            "payload.bin",
+            payload.as_slice(),
+        ),
+        (
+            "svd4_single_vol_first_holed",
+            PostProcessLevel::Delete,
+            vec![("pack.rar", sv_a.as_slice()), ("pack.rar", sv_a.as_slice())],
+            vec![DropSpec::Single(0, 2)],
+            "payload_a.bin",
+            payload_a.as_slice(),
+        ),
+        (
+            "svd5_single_vol_first_seg0_missing",
+            PostProcessLevel::Delete,
+            vec![("pack.rar", sv_a.as_slice()), ("pack.rar", sv_a.as_slice())],
+            vec![DropSpec::Single(0, 0)],
+            "payload_a.bin",
+            payload_a.as_slice(),
+        ),
+    ];
+
+    for (tag, pp_level, entries, drops, expected_name, expected_payload) in success_cases {
+        let tmp = tempfile::tempdir().unwrap();
+        let fixture_files: Vec<(&str, &[u8], usize)> = entries
+            .iter()
+            .map(|&(name, bytes)| (name, bytes, 4096))
+            .collect();
+        let (nzb_xml, mut bodies, file_mids) = build_multi_seg_nzb_fixture(tag, &fixture_files);
+        for drop in drops {
+            match drop {
+                DropSpec::Single(fidx, sidx) => {
+                    assert!(
+                        bodies.remove(&file_mids[fidx][sidx]).is_some(),
+                        "{tag}: missing expected segment ({fidx}, {sidx})"
+                    );
+                }
+            }
+        }
+
+        let (port, _reqs, srv) = spawn_obf_par2_mock_nntp(bodies).await;
+        let engine = NzbEngine::new(make_obf_par2_test_config(
+            &tmp.path().join("data"),
+            port,
+            true,
+        ))
+        .unwrap();
+        let nzo_id = engine
+            .add_nzb_bytes(
+                &format!("{tag}.nzb"),
+                nzb_xml.as_bytes(),
+                AddJobOptions {
+                    name: Some(format!("Case_{tag}")),
+                    pp: Some(pp_level),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .nzo_ids[0]
+            .clone();
+
+        engine.run_until_idle().await.unwrap();
+        let done = engine.get_job(&nzo_id).unwrap().unwrap();
+        assert_eq!(
+            done.status,
+            JobStatus::Completed,
+            "{tag}: expected Completed via intact dedup sibling: fail={:?}, stage_log={:?}",
+            done.fail_message,
+            done.stage_log
+        );
+        assert!(done.fail_message.is_empty());
+        assert!(done.published);
+        let final_dir = done.final_dir.unwrap();
+        let bin_files: Vec<PathBuf> = std::fs::read_dir(&final_dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("bin"))
+            .collect();
+        assert_eq!(
+            bin_files.len(),
+            1,
+            "{tag}: expected 1 extracted .bin file ({expected_name}) in {final_dir:?}, got {bin_files:?}"
+        );
+        assert_eq!(
+            std::fs::read(&bin_files[0]).unwrap(),
+            expected_payload,
+            "{tag}: extracted payload must be byte-exact"
+        );
+        srv.abort();
+    }
+
+    // Full E2E absent-volume cases `v7`, `v8`, `v14`: ALL segments of one duplicate copy are
+    // missing (absent primary or secondary volume on disk) while its dedup sibling is intact.
+    // The download phase MUST continue into PostProc and PostProc MUST extract byte-exact!
+    #[allow(clippy::type_complexity)]
+    let absent_vol_cases: Vec<(&str, Vec<(&str, &[u8])>, usize, &str, &[u8])> = vec![
+        (
+            "v7_part2_first_all_missing",
+            vec![
+                ("nr.part1.rar", v1.as_slice()),
+                ("nr.part2.rar", v2.as_slice()),
+                ("nr.part2.rar", v2.as_slice()),
+                ("nr.part3.rar", v3.as_slice()),
+                ("nr.part4.rar", v4.as_slice()),
+            ],
+            1,
+            "payload.bin",
+            payload.as_slice(),
+        ),
+        (
+            "v8_part1_first_all_missing",
+            vec![
+                ("nr.part1.rar", v1.as_slice()),
+                ("nr.part1.rar", v1.as_slice()),
+                ("nr.part2.rar", v2.as_slice()),
+                ("nr.part3.rar", v3.as_slice()),
+                ("nr.part4.rar", v4.as_slice()),
+            ],
+            0,
+            "payload.bin",
+            payload.as_slice(),
+        ),
+        (
+            "v14_part2_second_all_missing",
+            vec![
+                ("nr.part1.rar", v1.as_slice()),
+                ("nr.part2.rar", v2.as_slice()),
+                ("nr.part2.rar", v2.as_slice()),
+                ("nr.part3.rar", v3.as_slice()),
+                ("nr.part4.rar", v4.as_slice()),
+            ],
+            2,
+            "payload.bin",
+            payload.as_slice(),
+        ),
+    ];
+    for (tag, entries, absent_fidx, expected_name, expected_payload) in absent_vol_cases {
+        let tmp = tempfile::tempdir().unwrap();
+        let fixture_files: Vec<(&str, &[u8], usize)> = entries
+            .iter()
+            .map(|&(name, bytes)| (name, bytes, 4096))
+            .collect();
+        let (nzb_xml, mut bodies, file_mids) = build_multi_seg_nzb_fixture(tag, &fixture_files);
+        for mid in &file_mids[absent_fidx] {
+            assert!(bodies.remove(mid).is_some());
+        }
+
+        let (port, _reqs, srv) = spawn_obf_par2_mock_nntp(bodies).await;
+        let engine = NzbEngine::new(make_obf_par2_test_config(
+            &tmp.path().join("data"),
+            port,
+            true,
+        ))
+        .unwrap();
+        let nzo_id = engine
+            .add_nzb_bytes(
+                &format!("{tag}.nzb"),
+                nzb_xml.as_bytes(),
+                AddJobOptions {
+                    name: Some(format!("Case_{tag}")),
+                    pp: Some(PostProcessLevel::Delete),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .nzo_ids[0]
+            .clone();
+
+        engine.run_until_idle().await.unwrap();
+        let done = engine.get_job(&nzo_id).unwrap().unwrap();
+        assert_eq!(
+            done.status,
+            JobStatus::Completed,
+            "{tag}: absent duplicate volume must complete via intact dedup sibling: fail={:?}, stage_log={:?}",
+            done.fail_message,
+            done.stage_log
+        );
+        assert!(done.fail_message.is_empty());
+        assert!(done.published);
+        let final_dir = done.final_dir.unwrap();
+        let bin_files: Vec<PathBuf> = std::fs::read_dir(&final_dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("bin"))
+            .collect();
+        assert_eq!(
+            bin_files.len(),
+            1,
+            "{tag}: expected 1 extracted .bin file ({expected_name}) in {final_dir:?}, got {bin_files:?}"
+        );
+        assert_eq!(
+            std::fs::read(&bin_files[0]).unwrap(),
+            expected_payload,
+            "{tag}: extracted payload must be byte-exact"
+        );
+        srv.abort();
+    }
+
+    // Failure case `v5`: BOTH copies of `nr.part2.rar` holed on different segments -> MUST FAIL
+    // cleanly at download phase ("Download failed - Not on your server(s)").
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let (nzb_xml, mut bodies, file_mids) = build_multi_seg_nzb_fixture(
+            "v5_both_copies_holed",
+            &[
+                ("nr.part1.rar", v1.as_slice(), 4096),
+                ("nr.part2.rar", v2.as_slice(), 4096),
+                ("nr.part2.rar", v2.as_slice(), 4096),
+                ("nr.part3.rar", v3.as_slice(), 4096),
+                ("nr.part4.rar", v4.as_slice(), 4096),
+            ],
+        );
+        assert!(bodies.remove(&file_mids[1][1]).is_some());
+        assert!(bodies.remove(&file_mids[2][2]).is_some());
+
+        let (port, _reqs, srv) = spawn_obf_par2_mock_nntp(bodies).await;
+        let cfg = make_obf_par2_test_config(&tmp.path().join("data"), port, true);
+        let complete_dir = cfg.complete_dir.clone();
+        let engine = NzbEngine::new(cfg).unwrap();
+        let nzo_id = engine
+            .add_nzb_bytes(
+                "v5.nzb",
+                nzb_xml.as_bytes(),
+                AddJobOptions {
+                    name: Some("Case_v5".into()),
+                    pp: Some(PostProcessLevel::Delete),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .nzo_ids[0]
+            .clone();
+
+        engine.run_until_idle().await.unwrap();
+        let failed = engine.get_job(&nzo_id).unwrap().unwrap();
+        assert_eq!(
+            failed.status,
+            JobStatus::Failed,
+            "v5: both copies holed must FAIL: stage_log={:?}",
+            failed.stage_log
+        );
+        assert_eq!(
+            failed.fail_message,
+            "Download failed - Not on your server(s)"
+        );
+        assert!(!failed.published);
+        assert!(
+            !complete_dir.exists() || std::fs::read_dir(&complete_dir).unwrap().next().is_none()
+        );
+        srv.abort();
+    }
+
+    // Failure case `svd6`: two DISTINCT single-volume archives with the same filename
+    // (`pack.rar` [A, seg0 missing] + `pack.rar` [B, intact]) -> MUST FAIL cleanly.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let (nzb_xml, mut bodies, file_mids) = build_multi_seg_nzb_fixture(
+            "svd6_distinct_single_vol",
+            &[
+                ("pack.rar", sv_a.as_slice(), 4096),
+                ("pack.rar", sv_b.as_slice(), 4096),
+            ],
+        );
+        assert!(bodies.remove(&file_mids[0][0]).is_some());
+
+        let (port, _reqs, srv) = spawn_obf_par2_mock_nntp(bodies).await;
+        let cfg = make_obf_par2_test_config(&tmp.path().join("data"), port, true);
+        let complete_dir = cfg.complete_dir.clone();
+        let engine = NzbEngine::new(cfg).unwrap();
+        let nzo_id = engine
+            .add_nzb_bytes(
+                "svd6.nzb",
+                nzb_xml.as_bytes(),
+                AddJobOptions {
+                    name: Some("Case_svd6".into()),
+                    pp: Some(PostProcessLevel::Delete),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .nzo_ids[0]
+            .clone();
+
+        engine.run_until_idle().await.unwrap();
+        let failed = engine.get_job(&nzo_id).unwrap().unwrap();
+        assert_eq!(
+            failed.status,
+            JobStatus::Failed,
+            "svd6: distinct damaged single-volume archive must FAIL: stage_log={:?}",
+            failed.stage_log
+        );
+        assert!(!failed.published);
+        assert!(
+            !complete_dir.exists() || std::fs::read_dir(&complete_dir).unwrap().next().is_none()
+        );
+        srv.abort();
+    }
+
+    // Failure case: duplicate RAR without PAR2/RR at `pp=Repair` (< Unpack) MUST FAIL cleanly
+    // instead of continuing into PostProc without unpack fallback.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let (nzb_xml, mut bodies, file_mids) = build_multi_seg_nzb_fixture(
+            "d2_pp_repair_expect_fail",
+            &[
+                ("nr.part1.rar", v1.as_slice(), 4096),
+                ("nr.part2.rar", v2.as_slice(), 4096),
+                ("nr.part2.rar", v2.as_slice(), 4096),
+                ("nr.part3.rar", v3.as_slice(), 4096),
+                ("nr.part4.rar", v4.as_slice(), 4096),
+            ],
+        );
+        assert!(bodies.remove(&file_mids[1][2]).is_some());
+
+        let (port, _reqs, srv) = spawn_obf_par2_mock_nntp(bodies).await;
+        let cfg = make_obf_par2_test_config(&tmp.path().join("data"), port, true);
+        let complete_dir = cfg.complete_dir.clone();
+        let engine = NzbEngine::new(cfg).unwrap();
+        let nzo_id = engine
+            .add_nzb_bytes(
+                "d2_pp_repair.nzb",
+                nzb_xml.as_bytes(),
+                AddJobOptions {
+                    name: Some("Case_d2_pp_repair".into()),
+                    pp: Some(PostProcessLevel::Repair),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .nzo_ids[0]
+            .clone();
+
+        engine.run_until_idle().await.unwrap();
+        let failed = engine.get_job(&nzo_id).unwrap().unwrap();
+        assert_eq!(failed.status, JobStatus::Failed);
+        assert_eq!(
+            failed.fail_message,
+            "Download failed - Not on your server(s)"
+        );
+        assert!(!failed.published);
+        assert!(
+            !complete_dir.exists() || std::fs::read_dir(&complete_dir).unwrap().next().is_none()
+        );
+        srv.abort();
+    }
+}
+
+#[tokio::test]
+async fn test_q7_rr5_pp_download_fails_instead_of_publishing_damaged_rar() {
+    use nzbrush_core::archive::create_rar5_volumes;
+    use nzbrush_core::rar_recovery::append_rar5_recovery_record;
+
+    let tmp_src = tempfile::tempdir().unwrap();
+    let src_dir = tmp_src.path().join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+
+    let payload = test_deterministic_payload(0x5137_0001, 64 * 1024);
+    let vol_names: Vec<String> = (1..=4).map(|i| format!("rr.part{i}.rar")).collect();
+    let vols = create_rar5_volumes(
+        &[("payload.bin", payload.as_slice())],
+        &src_dir,
+        &vol_names,
+        false,
+        None,
+    )
+    .unwrap();
+    for v in &vols {
+        append_rar5_recovery_record(v, 6).unwrap();
+    }
+    let v1 = std::fs::read(&vols[0]).unwrap();
+    let v2 = std::fs::read(&vols[1]).unwrap();
+    let v3 = std::fs::read(&vols[2]).unwrap();
+    let v4 = std::fs::read(&vols[3]).unwrap();
+
+    // `q7`: 4-volume RAR5 with embedded RR, ZERO PAR2 files, 1 segment missing from `rr.part2.rar`,
+    // `pp=Download` -> MUST FAIL instead of skipping Step 1 Repair and publishing a damaged RAR!
+    let tmp = tempfile::tempdir().unwrap();
+    let (nzb_xml, mut bodies, file_mids) = build_multi_seg_nzb_fixture(
+        "q7_rr5_pp_download",
+        &[
+            ("rr.part1.rar", v1.as_slice(), 4096),
+            ("rr.part2.rar", v2.as_slice(), 4096),
+            ("rr.part3.rar", v3.as_slice(), 4096),
+            ("rr.part4.rar", v4.as_slice(), 4096),
+        ],
+    );
+    assert!(file_mids[1].len() >= 4);
+    assert!(bodies.remove(&file_mids[1][2]).is_some());
+
+    let (port, _reqs, srv) = spawn_obf_par2_mock_nntp(bodies).await;
+    let cfg = make_obf_par2_test_config(&tmp.path().join("data"), port, true);
+    let complete_dir = cfg.complete_dir.clone();
+    let engine = NzbEngine::new(cfg).unwrap();
+    let nzo_id = engine
+        .add_nzb_bytes(
+            "q7.nzb",
+            nzb_xml.as_bytes(),
+            AddJobOptions {
+                name: Some("Case_q7_pp_download".into()),
+                pp: Some(PostProcessLevel::Download),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .nzo_ids[0]
+        .clone();
+
+    engine.run_until_idle().await.unwrap();
+    let failed = engine.get_job(&nzo_id).unwrap().unwrap();
+    assert_eq!(
+        failed.status,
+        JobStatus::Failed,
+        "q7: pp=Download with missing segment on RAR5 RR must FAIL instead of publishing damaged RAR: stage_log={:?}",
+        failed.stage_log
+    );
+    assert_eq!(
+        failed.fail_message,
+        "Download failed - Not on your server(s)"
+    );
+    assert!(!failed.published);
+    assert!(
+        !complete_dir.exists() || std::fs::read_dir(&complete_dir).unwrap().next().is_none(),
+        "q7: complete_dir must remain empty on failed download"
+    );
+    srv.abort();
+
+    // `q7_obf`: obfuscated extensionless RAR5 with embedded RR + a trailing obfuscated file so
+    // `uninspected_recovery_candidates` reaches the download final safety net (`download.rs`).
+    // At `pp=Download`, the final safety net MUST also refuse embedded RR and FAIL cleanly.
+    {
+        let tmp_obf = tempfile::tempdir().unwrap();
+        let (nzb_xml_obf, mut bodies_obf, file_mids_obf) = build_multi_seg_nzb_fixture(
+            "q7_obf_rr5_pp_download",
+            &[
+                ("obf_alpha", v1.as_slice(), 4096),
+                ("obf_beta", v2.as_slice(), 4096),
+                ("obf_gamma", v3.as_slice(), 4096),
+                ("obf_delta", v4.as_slice(), 4096),
+            ],
+        );
+        assert!(bodies_obf.remove(&file_mids_obf[1][2]).is_some());
+
+        let (port_obf, _reqs_obf, srv_obf) = spawn_obf_par2_mock_nntp(bodies_obf).await;
+        let cfg_obf = make_obf_par2_test_config(&tmp_obf.path().join("data"), port_obf, true);
+        let complete_dir_obf = cfg_obf.complete_dir.clone();
+        let engine_obf = NzbEngine::new(cfg_obf).unwrap();
+        let nzo_obf = engine_obf
+            .add_nzb_bytes(
+                "q7_obf.nzb",
+                nzb_xml_obf.as_bytes(),
+                AddJobOptions {
+                    name: Some("Case_q7_obf_pp_download".into()),
+                    pp: Some(PostProcessLevel::Download),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .nzo_ids[0]
+            .clone();
+
+        engine_obf.run_until_idle().await.unwrap();
+        let failed_obf = engine_obf.get_job(&nzo_obf).unwrap().unwrap();
+        assert_eq!(
+            failed_obf.status,
+            JobStatus::Failed,
+            "q7_obf: pp=Download final safety net must reject RAR5 RR instead of publishing damaged archive: stage_log={:?}",
+            failed_obf.stage_log
+        );
+        assert_eq!(
+            failed_obf.fail_message,
+            "Download failed - Not on your server(s)"
+        );
+        assert!(!failed_obf.published);
+        assert!(
+            !complete_dir_obf.exists()
+                || std::fs::read_dir(&complete_dir_obf)
+                    .unwrap()
+                    .next()
+                    .is_none()
+        );
+        srv_obf.abort();
+    }
+}

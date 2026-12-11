@@ -629,6 +629,27 @@ impl NzbEngine {
             .await
             .unwrap_or(false);
         }
+        let can_repair_rr = job.pp_level.as_i32() >= PostProcessLevel::Repair.as_i32();
+        let can_unpack_dedup = job.pp_level.as_i32() >= PostProcessLevel::Unpack.as_i32();
+        let mut dedup_groups: HashMap<String, Vec<(usize, String)>> = HashMap::new();
+        for f in &all_files {
+            if f.deleted || f.is_par2 || f.is_par2_recovery {
+                continue;
+            }
+            dedup_groups
+                .entry(dedup_base_key(&f.filename))
+                .or_default()
+                .push((f.file_index, f.filename.clone()));
+        }
+        let dedup_sibling_indices: HashSet<usize> = if can_unpack_dedup {
+            dedup_groups
+                .values()
+                .filter(|group| group.len() >= 2)
+                .flat_map(|group| group.iter().map(|(fidx, _)| *fidx))
+                .collect()
+        } else {
+            HashSet::new()
+        };
         let mut uninspected_recovery_candidates: HashSet<usize> = pending_files
             .iter()
             .filter(|(_, f)| may_hide_obfuscated_recovery(f))
@@ -1080,6 +1101,7 @@ impl NzbEngine {
                             &mut has_confirmed_recovery,
                             &mut uninspected_recovery_candidates,
                             has_more_files,
+                            dedup_sibling_indices.contains(&af_idx),
                         )
                         .await?;
                         let missing_delta =
@@ -1669,6 +1691,7 @@ impl NzbEngine {
                                             &mut has_confirmed_recovery,
                                             &mut uninspected_recovery_candidates,
                                             has_more_files,
+                                            dedup_sibling_indices.contains(&af_idx),
                                         )
                                         .await?;
                                         let missing_delta = missing_data_segments
@@ -2152,6 +2175,7 @@ impl NzbEngine {
                                 &mut has_confirmed_recovery,
                                 &mut uninspected_recovery_candidates,
                                 has_more_files,
+                                dedup_sibling_indices.contains(&af_idx),
                             )
                             .await?;
                             let missing_delta =
@@ -2699,6 +2723,7 @@ impl NzbEngine {
                     &mut has_confirmed_recovery,
                     &mut uninspected_recovery_candidates,
                     has_more_files,
+                    dedup_sibling_indices.contains(&af_idx),
                 )
                 .await?;
                 let missing_delta = missing_data_segments.saturating_sub(missing_before) as u64;
@@ -2765,19 +2790,37 @@ impl NzbEngine {
 
         // Final safety net: before failing due to missing segments or unmatched deferred files,
         // scan `work_dir` off-thread for any regular file containing PAR2 recovery slices or
-        // `.rev` volumes, or verify that every incomplete file carries an embedded RAR4/RAR5
-        // recovery record so PostProc gets a chance to repair it.
+        // `.rev` volumes, or verify that every incomplete non-PAR2 file is covered either by an
+        // embedded RAR4/RAR5 recovery record (when `pp >= Repair`) or by an intact dedup sibling
+        // on disk (when `pp >= Unpack`) so PostProc gets a chance to repair/unpack it.
         if !has_confirmed_recovery && (missing_data_segments > 0 || !deferred_tentative.is_empty())
         {
             let work_dir_scan = job.work_dir.clone();
-            let incomplete_names: Vec<String> = if deferred_tentative.is_empty() {
+            let incomplete_files: Vec<(usize, String)> = if deferred_tentative.is_empty() {
                 file_missing_segs
-                    .values()
-                    .map(|(fname, _, _)| fname.clone())
+                    .iter()
+                    .map(|(&fidx, (fname, _, _))| (fidx, fname.clone()))
                     .collect()
             } else {
                 Vec::new()
             };
+            let incomplete_file_indices: HashSet<usize> =
+                incomplete_files.iter().map(|(fidx, _)| *fidx).collect();
+            let completed_file_indices: HashSet<usize> =
+                if can_unpack_dedup && !incomplete_files.is_empty() {
+                    self.store
+                        .get_job_files(&job.nzo_id)
+                        .map(|files| {
+                            files
+                                .into_iter()
+                                .filter(|f| !f.deleted && f.completed)
+                                .map(|f| f.file_index)
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                } else {
+                    HashSet::new()
+                };
             let intact_paths = crate::postproc::collect_intact_prefix_paths(
                 &self.store,
                 &job.nzo_id,
@@ -2799,10 +2842,13 @@ impl NzbEngine {
                         return true;
                     }
                 }
-                let non_par2_incomplete: Vec<PathBuf> = incomplete_names
-                    .iter()
-                    .map(|fname| work_dir_scan.join(fname))
-                    .filter(|p| {
+                let non_par2_incomplete: Vec<(usize, String, PathBuf)> = incomplete_files
+                    .into_iter()
+                    .map(|(fidx, fname)| {
+                        let p = work_dir_scan.join(&fname);
+                        (fidx, fname, p)
+                    })
+                    .filter(|(_, _, p)| {
                         if intact_paths.contains(p) {
                             !crate::postproc::is_primary_par2_file_path(p)
                         } else {
@@ -2811,9 +2857,19 @@ impl NzbEngine {
                     })
                     .collect();
                 !non_par2_incomplete.is_empty()
-                    && non_par2_incomplete.iter().all(|p| {
-                        p.is_file()
-                            && nzbrush_core::rar_recovery::file_has_embedded_rar_recovery_record(p)
+                    && non_par2_incomplete.iter().all(|(fidx, fname, p)| {
+                        (can_repair_rr
+                            && p.is_file()
+                            && nzbrush_core::rar_recovery::file_has_embedded_rar_recovery_record(p))
+                            || (can_unpack_dedup
+                                && dedup_group_has_intact_sibling_on_disk(
+                                    *fidx,
+                                    fname,
+                                    &dedup_groups,
+                                    &incomplete_file_indices,
+                                    &completed_file_indices,
+                                    &work_dir_scan,
+                                ))
                     })
             })
             .await
@@ -3199,6 +3255,33 @@ impl DirectUnpackTracker {
             }
         }
     }
+}
+
+fn dedup_base_key(filename: &str) -> String {
+    nzbrush_core::state::strip_dedup_filename_suffix(filename)
+        .unwrap_or_else(|| filename.to_string())
+        .replace('\\', "/")
+        .to_lowercase()
+}
+
+fn dedup_group_has_intact_sibling_on_disk(
+    file_index: usize,
+    filename: &str,
+    dedup_groups: &HashMap<String, Vec<(usize, String)>>,
+    incomplete_file_indices: &HashSet<usize>,
+    completed_file_indices: &HashSet<usize>,
+    work_dir: &Path,
+) -> bool {
+    let base_key = dedup_base_key(filename);
+    let Some(group) = dedup_groups.get(&base_key) else {
+        return false;
+    };
+    group.iter().any(|(other_idx, other_name)| {
+        *other_idx != file_index
+            && !incomplete_file_indices.contains(other_idx)
+            && completed_file_indices.contains(other_idx)
+            && work_dir.join(other_name).is_file()
+    })
 }
 
 fn record_file_missing(

@@ -3004,6 +3004,7 @@ pub(super) async fn finalize_or_defer_active_file(
     has_confirmed_recovery: &mut bool,
     uninspected_recovery_candidates: &mut HashSet<usize>,
     has_more_files: bool,
+    has_dedup_sibling: bool,
 ) -> Result<Option<DownloadPhaseOutcome>> {
     flush_segment_db_batches(
         store,
@@ -3376,13 +3377,16 @@ pub(super) async fn finalize_or_defer_active_file(
                 || af.file.is_par2_recovery
                 || effective_has_recovery
                 || (had_overlap_conflict && full_auth_verify)
+                || has_dedup_sibling
             {
                 Ok(None)
             } else {
                 // Cold-path check: if this incomplete file itself carries an embedded RAR4/RAR5
                 // recovery record (`{RB}`, `RR5\0`, or `Protect+`), defer failure to PostProc so
-                // `attempt_rar_recovery` can repair it even when no PAR2/`.rev` files exist.
-                let has_file_embedded_rr = if af.fpath.is_file() {
+                // `attempt_rar_recovery` can repair it even when no PAR2/`.rev` files exist —
+                // only when PostProc repair is enabled (`pp >= Repair`), because `pp=Download`
+                // skips Step 1 Repair and would otherwise publish a damaged archive.
+                let has_file_embedded_rr = if par2_verify_enabled && af.fpath.is_file() {
                     let p = af.fpath.clone();
                     let span = tracing::error_span!("checkpoint", nzo_id = %job.nzo_id);
                     tokio::task::spawn_blocking(move || {
