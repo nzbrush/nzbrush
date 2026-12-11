@@ -204,7 +204,7 @@ fn extract_zip_container(filename: &str, data: &[u8]) -> Result<Vec<ExtractedNzb
     let mut results = Vec::new();
     let mut remaining_budget = MAX_NZB_DECOMPRESSED_BYTES;
     for i in 0..archive.len() {
-        let entry = archive
+        let mut entry = archive
             .by_index(i)
             .map_err(|e| NzbError::Archive(format!("ZIP entry error: {e}")))?;
         if entry.is_dir() {
@@ -216,17 +216,24 @@ fn extract_zip_container(filename: &str, data: &[u8]) -> Result<Vec<ExtractedNzb
             continue;
         }
         if elower.ends_with(".nzb") {
+            let mut header = [0; 4];
+            let length = entry.size().min(4) as usize;
+            entry.read_exact(&mut header[..length])?;
+            if crate::archive::is_appledouble(&ename, &header[..length]) {
+                continue;
+            }
             if entry.size() > remaining_budget as u64 {
                 return Err(NzbError::Parse(format!(
                     "Decompressed NZB exceeds maximum allowed size ({MAX_NZB_DECOMPRESSED_BYTES} bytes)"
                 )));
             }
-            let buf = read_bounded_nzb_stream(entry, remaining_budget).map_err(|e| match e {
-                NzbError::Archive(msg) => {
-                    NzbError::Archive(format!("ZIP read error on '{ename}': {msg}"))
-                }
-                other => other,
-            })?;
+            let buf = read_bounded_nzb_stream(header[..length].chain(entry), remaining_budget)
+                .map_err(|e| match e {
+                    NzbError::Archive(msg) => {
+                        NzbError::Archive(format!("ZIP read error on '{ename}': {msg}"))
+                    }
+                    other => other,
+                })?;
             remaining_budget = remaining_budget.saturating_sub(buf.len());
             let base = ename
                 .rsplit(['/', '\\'])

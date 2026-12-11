@@ -1,0 +1,63 @@
+use nzbrush_core::config::{Config, ServerConfig};
+use nzbrush_core::nzb::NzbMeta;
+use nzbrush_engine::engine::{AddJobOptions, NzbEngine};
+use nzbrush_testkit::fixtures::{build_nzb_for_files, zip_entries};
+use nzbrush_testkit::mock_nntp::{MockNntpServer, MockNntpState};
+use std::sync::Arc;
+use tempfile::tempdir;
+
+async fn download(files: &[(&str, &[u8])]) -> (tempfile::TempDir, nzbrush_core::state::JobRecord) {
+    let dir = tempdir().unwrap();
+    let (nzb_xml, articles) = build_nzb_for_files(
+        "Release",
+        files,
+        8192,
+        NzbMeta::default(),
+        "alt.binaries.test",
+        1_700_000_000,
+    );
+    let st = Arc::new(MockNntpState::default());
+    st.insert_articles(articles);
+    let srv = MockNntpServer::start_plain(st).await;
+    let mut cfg = Config::with_base_dir(dir.path());
+    cfg.servers.push(ServerConfig {
+        name: "local".into(),
+        host: srv.addr.ip().to_string(),
+        port: srv.addr.port(),
+        connections: 2,
+        timeout_secs: 5,
+        ..Default::default()
+    });
+    let engine = NzbEngine::new(cfg).unwrap();
+    let add = engine
+        .add_nzb_bytes("single.nzb", nzb_xml.as_bytes(), AddJobOptions::default())
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), engine.run_until_idle())
+        .await
+        .unwrap()
+        .unwrap();
+    let job = engine.get_job(&add.nzo_ids[0]).unwrap().unwrap();
+    srv.shutdown();
+    (dir, job)
+}
+
+#[tokio::test]
+async fn recursive_unpack_ignores_appledouble_zip_sidecar() {
+    let inner = zip_entries(&[("payload.bin", b"contents")]);
+    let outer = zip_entries(&[
+        ("bundle.zip", &inner),
+        ("__MACOSX/._bundle.zip", b"\0\x05\x16\x07\0\x02\0\0"),
+    ]);
+    let (_root, job) = download(&[("outer.zip", &outer)]).await;
+    assert_eq!(
+        job.status,
+        nzbrush_core::state::JobStatus::Completed,
+        "{}",
+        job.fail_message
+    );
+    assert_eq!(
+        std::fs::read(job.final_dir.unwrap().join("payload.bin")).unwrap(),
+        b"contents"
+    );
+}

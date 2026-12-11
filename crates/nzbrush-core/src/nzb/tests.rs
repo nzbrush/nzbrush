@@ -749,3 +749,23 @@ fn test_real_gzip_and_corrupt_gzip_containers() {
         "expected corrupt bzip2 error, got {bz_err:?}"
     );
 }
+
+#[test]
+fn zip_nzb_skips_appledouble_without_hiding_real_dot_prefixed_entries() {
+    use std::io::Write;
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (name, data) in [
+        ("__MACOSX/._one.nzb", b"\0\x05\x16\x07\0\x02\0\0".as_slice()),
+        ("one.nzb", b"<nzb/>"),
+        ("._two.nzb", b"<nzb></nzb>"),
+    ] {
+        zip.start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(data).unwrap();
+    }
+    let bytes = zip.finish().unwrap().into_inner();
+    let entries = extract_nzbs_from_container("pack.zip", &bytes).unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].bytes, b"<nzb/>");
+    assert_eq!(entries[1].bytes, b"<nzb></nzb>");
+}

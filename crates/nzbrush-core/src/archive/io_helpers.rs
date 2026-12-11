@@ -356,6 +356,14 @@ pub fn is_7z_continuation_volume(path: &Path) -> bool {
     parse_7z_volume_path(path).is_some_and(|v| v.volume_number >= 2)
 }
 
+/// AppleDouble metadata inherits the original extension, including nested archives.
+pub(crate) fn is_appledouble(name: &str, header: &[u8]) -> bool {
+    name.rsplit(['/', '\\'])
+        .next()
+        .is_some_and(|leaf| leaf.starts_with("._"))
+        && header.starts_with(&[0, 5, 0x16, 7])
+}
+
 /// Detect archive format from magic bytes first, falling back to extension.
 pub fn detect_archive_format(path: &Path) -> Option<ArchiveFormat> {
     // RAR recovery volumes (`.rev`) may begin with the RAR5 signature; never treat them as data archives.
@@ -370,6 +378,13 @@ pub fn detect_archive_format(path: &Path) -> Option<ArchiveFormat> {
     let mut header = [0u8; 8];
     if let Ok(mut f) = File::open(path) {
         let n = f.read(&mut header).unwrap_or(0);
+        if path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|name| is_appledouble(name, &header[..n]))
+        {
+            return None;
+        }
         if n >= 8 && &header[..8] == b"Rar!\x1a\x07\x01\x00" {
             return Some(ArchiveFormat::Rar5);
         }

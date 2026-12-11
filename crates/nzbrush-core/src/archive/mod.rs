@@ -7,6 +7,7 @@ mod sevenz;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use io_helpers::is_appledouble;
 pub use io_helpers::{
     detect_archive_format, resolve_password_candidates, safe_join_extract_path, ArchiveFormat,
     ExtractOptions, ExtractOutcome, ExtractReport, PasswordCandidate,
