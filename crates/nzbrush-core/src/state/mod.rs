@@ -463,6 +463,8 @@ impl StateStore {
                 is_par2_recovery INTEGER NOT NULL,
                 completed INTEGER NOT NULL DEFAULT 0,
                 deleted INTEGER NOT NULL DEFAULT 0,
+                has_unverified_part_crc INTEGER NOT NULL DEFAULT 0,
+                declared_file_crc_conflicted INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (nzo_id, file_index),
                 FOREIGN KEY (nzo_id) REFERENCES jobs(nzo_id) ON DELETE CASCADE
             );
@@ -535,6 +537,8 @@ impl StateStore {
                 total_size INTEGER,
                 declared_crc32 INTEGER,
                 ranges_json TEXT NOT NULL,
+                has_unverified_part_crc INTEGER NOT NULL DEFAULT 0,
+                declared_file_crc_conflicted INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (nzo_id, file_index),
                 FOREIGN KEY (nzo_id) REFERENCES jobs(nzo_id) ON DELETE CASCADE
             );
@@ -663,6 +667,48 @@ impl StateStore {
         if !existing_cols.contains("ctime_nsec") {
             conn.execute(
                 "ALTER TABLE clean_restart_files ADD COLUMN ctime_nsec INTEGER",
+                [],
+            )
+            .map_err(|e| NzbError::Database(e.to_string()))?;
+        }
+        if !existing_cols.contains("has_unverified_part_crc") {
+            conn.execute(
+                "ALTER TABLE clean_restart_files ADD COLUMN has_unverified_part_crc INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .map_err(|e| NzbError::Database(e.to_string()))?;
+        }
+        if !existing_cols.contains("declared_file_crc_conflicted") {
+            conn.execute(
+                "ALTER TABLE clean_restart_files ADD COLUMN declared_file_crc_conflicted INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .map_err(|e| NzbError::Database(e.to_string()))?;
+        }
+
+        // Idempotent schema upgrade for pre-existing databases lacking job_files CRC flags.
+        let mut job_file_cols = std::collections::HashSet::new();
+        {
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(job_files)")
+                .map_err(|e| NzbError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .map_err(|e| NzbError::Database(e.to_string()))?;
+            for row in rows {
+                job_file_cols.insert(row.map_err(|e| NzbError::Database(e.to_string()))?);
+            }
+        }
+        if !job_file_cols.contains("has_unverified_part_crc") {
+            conn.execute(
+                "ALTER TABLE job_files ADD COLUMN has_unverified_part_crc INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .map_err(|e| NzbError::Database(e.to_string()))?;
+        }
+        if !job_file_cols.contains("declared_file_crc_conflicted") {
+            conn.execute(
+                "ALTER TABLE job_files ADD COLUMN declared_file_crc_conflicted INTEGER NOT NULL DEFAULT 0",
                 [],
             )
             .map_err(|e| NzbError::Database(e.to_string()))?;
@@ -2480,5 +2526,180 @@ mod tests {
             content_hash: String::new(),
         };
         assert_eq!(nzb_deduplicated_declared_bytes(&empty_nzb), 0);
+    }
+
+    #[test]
+    fn test_crc_flags_persistence_and_schema_migration() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("crc_flags.db");
+
+        // Pre-populate legacy schema lacking CRC flag columns to verify idempotent ALTER TABLE upgrade.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE jobs (
+                    nzo_id TEXT PRIMARY KEY, name TEXT NOT NULL, source_json TEXT NOT NULL,
+                    category TEXT NOT NULL, priority INTEGER NOT NULL, pp_level INTEGER NOT NULL,
+                    script TEXT NOT NULL, password TEXT, status TEXT NOT NULL, paused INTEGER NOT NULL,
+                    fail_message TEXT NOT NULL, recovered_incomplete INTEGER NOT NULL,
+                    recovered_files INTEGER NOT NULL, recovered_segments INTEGER NOT NULL,
+                    warnings_json TEXT NOT NULL, content_hash TEXT NOT NULL, failure_url TEXT,
+                    work_dir TEXT NOT NULL, final_dir TEXT, queue_order INTEGER NOT NULL,
+                    created_at INTEGER NOT NULL, completed_at INTEGER, bytes_total INTEGER NOT NULL,
+                    bytes_downloaded INTEGER NOT NULL, post_date INTEGER,
+                    retry_count INTEGER NOT NULL DEFAULT 0, pre_check_done INTEGER NOT NULL DEFAULT 0,
+                    duplicate_of TEXT, published INTEGER NOT NULL DEFAULT 0,
+                    stage_log_json TEXT NOT NULL DEFAULT '[]', nzb_xml TEXT
+                );
+                CREATE TABLE job_files (
+                    nzo_id TEXT NOT NULL, file_index INTEGER NOT NULL, file_order INTEGER NOT NULL DEFAULT 0,
+                    filename TEXT NOT NULL, subject TEXT NOT NULL, poster TEXT NOT NULL,
+                    post_date INTEGER NOT NULL, declared_bytes INTEGER NOT NULL,
+                    actual_total_size INTEGER, declared_crc32 INTEGER, groups_json TEXT NOT NULL,
+                    is_par2 INTEGER NOT NULL, is_par2_recovery INTEGER NOT NULL,
+                    completed INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (nzo_id, file_index)
+                );
+                CREATE TABLE clean_restart_files (
+                    nzo_id TEXT NOT NULL, file_index INTEGER NOT NULL, filename TEXT NOT NULL,
+                    completed INTEGER NOT NULL DEFAULT 0, file_len INTEGER NOT NULL,
+                    mtime_sec INTEGER, mtime_nsec INTEGER, dev INTEGER, ino INTEGER,
+                    verified_segment_count INTEGER NOT NULL, total_size INTEGER,
+                    declared_crc32 INTEGER, ranges_json TEXT NOT NULL,
+                    PRIMARY KEY (nzo_id, file_index)
+                );
+                "#,
+            )
+            .unwrap();
+        }
+
+        let store = StateStore::open(&db_path).unwrap();
+        let job = JobRecord {
+            nzo_id: "nzo_crc_flags".into(),
+            name: "CrcFlagsJob".into(),
+            source: JobSource {
+                kind: "file".into(),
+                origin: "crc.nzb".into(),
+                original_filename: Some("crc.nzb".into()),
+            },
+            category: "Default".into(),
+            priority: Priority::Normal,
+            pp_level: PostProcessLevel::Delete,
+            script: "None".into(),
+            password: None,
+            status: JobStatus::Queued,
+            paused: false,
+            fail_message: String::new(),
+            recovered_incomplete: false,
+            recovered_files: 0,
+            recovered_segments: 0,
+            warnings: Vec::new(),
+            content_hash: String::new(),
+            failure_url: None,
+            work_dir: dir.path().join("work"),
+            final_dir: None,
+            queue_order: 1,
+            created_at: 1_700_000_000,
+            completed_at: None,
+            bytes_total: 2048,
+            bytes_downloaded: 0,
+            post_date: None,
+            retry_count: 0,
+            pre_check_done: false,
+            duplicate_of: None,
+            published: false,
+            stage_log: Vec::new(),
+        };
+        let nzb = crate::nzb::NzbDocument {
+            files: vec![crate::nzb::NzbFile {
+                poster: "p".into(),
+                date: 1_700_000_000,
+                subject: "\"payload.bin\" (1/2)".into(),
+                filename: "payload.bin".into(),
+                groups: vec!["alt.binaries.test".into()],
+                segments: vec![crate::nzb::NzbSegment {
+                    number: 1,
+                    bytes: 1024,
+                    message_id: "seg1@ex".into(),
+                }],
+            }],
+            meta: Default::default(),
+            content_hash: String::new(),
+        };
+        store.insert_job(&job, &nzb).unwrap();
+
+        assert!(store
+            .get_job_file_crc_flags(&job.nzo_id)
+            .unwrap()
+            .is_empty());
+
+        // Monotonic updates: setting unverified then conflicted retains both.
+        store
+            .update_job_file_crc_flags(&job.nzo_id, 0, true, false)
+            .unwrap();
+        assert_eq!(
+            store.get_job_file_crc_flags(&job.nzo_id).unwrap().get(&0),
+            Some(&(true, false))
+        );
+        store
+            .update_job_file_crc_flags(&job.nzo_id, 0, false, true)
+            .unwrap();
+        assert_eq!(
+            store.get_job_file_crc_flags(&job.nzo_id).unwrap().get(&0),
+            Some(&(true, true))
+        );
+
+        // Explicit reset clears both flags.
+        store.reset_job_file_crc_flags(&job.nzo_id, 0).unwrap();
+        assert!(store
+            .get_job_file_crc_flags(&job.nzo_id)
+            .unwrap()
+            .is_empty());
+
+        // Clean restart checkpoint CRC flags roundtrip and one-shot consumption.
+        let rec = CleanRestartFileRecord {
+            file_index: 0,
+            filename: "payload.bin".into(),
+            completed: false,
+            file_len: 1024,
+            mtime_sec: Some(1_700_000_123),
+            mtime_nsec: Some(0),
+            ctime_sec: Some(1_700_000_123),
+            ctime_nsec: Some(0),
+            dev: Some(1),
+            ino: Some(2),
+            verified_segment_count: 1,
+            total_size: Some(2048),
+            declared_crc32: None,
+            ranges: vec![(0, 1024)],
+        };
+        let mut clean_flags = HashMap::new();
+        clean_flags.insert(0usize, (true, false));
+        store
+            .save_clean_restart_state_with_crc_flags(
+                &job.nzo_id,
+                std::slice::from_ref(&rec),
+                &clean_flags,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .get_clean_restart_file_crc_flags(&job.nzo_id)
+                .unwrap()
+                .get(&0),
+            Some(&(true, false))
+        );
+
+        let (files, taken_flags, _snap) = store
+            .take_clean_restart_state_with_crc_flags(&job.nzo_id)
+            .unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(taken_flags.get(&0), Some(&(true, false)));
+        assert!(store
+            .get_clean_restart_file_crc_flags(&job.nzo_id)
+            .unwrap()
+            .is_empty());
     }
 }

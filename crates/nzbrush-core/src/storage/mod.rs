@@ -934,6 +934,8 @@ impl FileAssembler {
             ranges,
             total_size: self.total_size,
             declared_crc32: self.declared_file_crc32,
+            has_unverified_part_crc: self.has_unverified_part_crc,
+            declared_file_crc_conflicted: self.declared_file_crc_conflicted,
         })
     }
 
@@ -945,10 +947,39 @@ impl FileAssembler {
         self.cached_bytes
     }
 
+    pub fn has_unverified_part_crc(&self) -> bool {
+        self.has_unverified_part_crc
+    }
+
+    pub fn declared_file_crc_conflicted(&self) -> bool {
+        self.declared_file_crc_conflicted
+    }
+
     /// Record that an accepted segment lacked a per-part `pcrc32=` (or single-part `crc32=`)
     /// checksum in its `=yend` trailer, keeping whole-file `crc32=` enforcement active on finalize.
     pub fn mark_missing_part_crc(&mut self) {
         self.has_unverified_part_crc = true;
+    }
+
+    /// Record that segments reported conflicting whole-file `=yend crc32=` trailers.
+    pub fn mark_declared_file_crc_conflicted(&mut self) {
+        self.declared_file_crc_conflicted = true;
+        self.yenc_headers_conflicted = true;
+    }
+
+    /// Restore persisted per-file CRC flags across restart/resume paths.
+    pub fn restore_crc_flags(
+        &mut self,
+        has_unverified_part_crc: bool,
+        declared_file_crc_conflicted: bool,
+    ) {
+        if has_unverified_part_crc {
+            self.has_unverified_part_crc = true;
+        }
+        if declared_file_crc_conflicted {
+            self.declared_file_crc_conflicted = true;
+            self.yenc_headers_conflicted = true;
+        }
     }
 
     /// Accept a verified decoded segment. Idempotent if the same segment/range was already verified
@@ -1442,16 +1473,16 @@ impl FileAssembler {
         persisted_segments: Vec<VerifiedSegmentRecord>,
         par2_spec: Option<&crate::par2::Par2FileSpec>,
     ) -> Result<ReconcileReport> {
+        let size_mismatch_with_par2 =
+            par2_spec.is_some_and(|spec| total_size.is_some_and(|ts| ts != spec.length));
         self.open_file = None;
         self.tentative_yenc_size = total_size;
         self.tentative_size_conflict = None;
         self.overlap_conflict = None;
-        self.declared_file_crc_conflicted = false;
-        self.has_unverified_part_crc = false;
         if let Some(spec) = par2_spec {
             self.authoritative_size = Some(spec.length);
             self.total_size = Some(spec.length);
-            if total_size.is_some_and(|ts| ts != spec.length) {
+            if size_mismatch_with_par2 {
                 self.yenc_headers_conflicted = true;
             }
         } else {
@@ -1469,6 +1500,9 @@ impl FileAssembler {
         let mut par2_fragments = Vec::new();
 
         if !self.path.exists() {
+            self.has_unverified_part_crc = false;
+            self.declared_file_crc_conflicted = false;
+            self.yenc_headers_conflicted = size_mismatch_with_par2;
             for seg in persisted_segments {
                 invalidated_bytes = invalidated_bytes.saturating_add(seg.len);
                 invalidated.push(seg.seg_number);
@@ -1559,6 +1593,12 @@ impl FileAssembler {
             }
         }
 
+        if kept.is_empty() {
+            self.has_unverified_part_crc = false;
+            self.declared_file_crc_conflicted = false;
+            self.yenc_headers_conflicted = size_mismatch_with_par2;
+        }
+
         self.seq_cursor = self.written_ranges.contiguous_prefix();
 
         Ok(ReconcileReport {
@@ -1601,6 +1641,8 @@ pub struct FileResumeCheckpoint {
     pub ranges: Vec<(u64, u64)>,
     pub total_size: Option<u64>,
     pub declared_crc32: Option<u32>,
+    pub has_unverified_part_crc: bool,
+    pub declared_file_crc_conflicted: bool,
 }
 
 impl Drop for FileAssembler {

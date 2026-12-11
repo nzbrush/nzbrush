@@ -75,8 +75,13 @@ impl NzbEngine {
                 .filter(|f| !f.deleted)
                 .map(|f| f.filename.as_str()),
         );
-        let (mut persisted_clean_files, persisted_par2_json) =
-            self.store.take_clean_restart_state(&job.nzo_id)?;
+        let (mut persisted_clean_files, mut persisted_clean_crc_flags, persisted_par2_json) = self
+            .store
+            .take_clean_restart_state_with_crc_flags(&job.nzo_id)?;
+        let job_file_crc_flags = self
+            .store
+            .get_job_file_crc_flags(&job.nzo_id)
+            .unwrap_or_default();
         if !from_in_memory_cache && cfg.par2_streaming_verify {
             if let Some(ref snap_json) = persisted_par2_json {
                 if let Ok(snap) = serde_json::from_str::<StreamingPar2Snapshot>(snap_json) {
@@ -578,6 +583,7 @@ impl NzbEngine {
                 &mut empty_active,
                 &mut empty_deferred,
                 persisted_clean_files,
+                persisted_clean_crc_flags,
                 &mut streaming_par2,
             );
             self.store.update_job(job)?;
@@ -854,6 +860,18 @@ impl NzbEngine {
                         .lock()
                         .remove(&(job.nzo_id.clone(), file.file_index));
                     let persisted_clean = persisted_clean_files.remove(&file.file_index);
+                    let (clean_unverified, clean_conflicted) = persisted_clean_crc_flags
+                        .remove(&file.file_index)
+                        .unwrap_or((false, false));
+                    let (db_unverified, db_conflicted) = job_file_crc_flags
+                        .get(&file.file_index)
+                        .copied()
+                        .unwrap_or((false, false));
+                    if persisted_verified.is_empty() && (db_unverified || db_conflicted) {
+                        let _ = self
+                            .store
+                            .reset_job_file_crc_flags(&job.nzo_id, file.file_index);
+                    }
                     if !persisted_verified.is_empty() {
                         let mut restored_clean = false;
                         let mut resume_mode = "disk_reconcile";
@@ -871,6 +889,11 @@ impl NzbEngine {
                                     {
                                         if let Some(cached_asm) = cached.assembler.take() {
                                             assembler = cached_asm;
+                                            assembler.restore_crc_flags(
+                                                cached.has_unverified_part_crc || db_unverified,
+                                                cached.declared_file_crc_conflicted
+                                                    || db_conflicted,
+                                            );
                                             restored_clean = true;
                                             resume_mode = "clean_memory_cache";
                                         }
@@ -885,6 +908,11 @@ impl NzbEngine {
                                             assembler.set_expected_meta(
                                                 cached.total_size.or(file.actual_total_size),
                                                 cached.declared_crc32.or(file.declared_crc32),
+                                            );
+                                            assembler.restore_crc_flags(
+                                                cached.has_unverified_part_crc || db_unverified,
+                                                cached.declared_file_crc_conflicted
+                                                    || db_conflicted,
                                             );
                                             restored_clean = true;
                                             resume_mode = "clean_memory_cache";
@@ -913,6 +941,10 @@ impl NzbEngine {
                                             rec.total_size.or(file.actual_total_size),
                                             rec.declared_crc32.or(file.declared_crc32),
                                         );
+                                        assembler.restore_crc_flags(
+                                            clean_unverified || db_unverified,
+                                            clean_conflicted || db_conflicted,
+                                        );
                                         restored_clean = true;
                                         resume_mode = "clean_restart_checkpoint";
                                     } else {
@@ -932,6 +964,7 @@ impl NzbEngine {
                             if cfg.par2_streaming_verify {
                                 streaming_par2.clear_file_state(&file.filename);
                             }
+                            assembler.restore_crc_flags(db_unverified, db_conflicted);
                             let reconcile_par2_spec = matched_par2_spec.clone();
                             let file_total_size = file.actual_total_size;
                             let file_declared_crc32 = file.declared_crc32;
@@ -953,6 +986,11 @@ impl NzbEngine {
                                 })??;
                             assembler = reconciled_assembler;
                             verified_segment_count = rep.kept_segments.len();
+                            if rep.kept_segments.is_empty() && (db_unverified || db_conflicted) {
+                                let _ = self
+                                    .store
+                                    .reset_job_file_crc_flags(&job.nzo_id, file.file_index);
+                            }
                             invalidated_segs.extend(rep.invalidated_segments);
                             invalidated_bytes =
                                 invalidated_bytes.saturating_add(rep.invalidated_bytes);
@@ -1075,12 +1113,17 @@ impl NzbEngine {
                         .collect();
 
                     if pending.is_empty() {
+                        let last_has_unverified_part_crc = assembler.has_unverified_part_crc();
+                        let last_declared_file_crc_conflicted =
+                            assembler.declared_file_crc_conflicted();
                         let af = ActiveFileState {
                             order_idx,
                             last_total_size: assembler.total_size().or(file.actual_total_size),
                             last_declared_crc32: assembler
                                 .declared_file_crc32()
                                 .or(file.declared_crc32),
+                            last_has_unverified_part_crc,
+                            last_declared_file_crc_conflicted,
                             file,
                             fpath,
                             assembler,
@@ -1207,6 +1250,9 @@ impl NzbEngine {
                     let last_total_size = assembler.total_size().or(file.actual_total_size);
                     let last_declared_crc32 =
                         assembler.declared_file_crc32().or(file.declared_crc32);
+                    let last_has_unverified_part_crc = assembler.has_unverified_part_crc();
+                    let last_declared_file_crc_conflicted =
+                        assembler.declared_file_crc_conflicted();
                     active_files.insert(
                         file_index,
                         ActiveFileState {
@@ -1224,6 +1270,8 @@ impl NzbEngine {
                             pending_delta_bytes: 0,
                             last_total_size,
                             last_declared_crc32,
+                            last_has_unverified_part_crc,
+                            last_declared_file_crc_conflicted,
                             file_meta_dirty: false,
                             cached_prefix_16k_md5: None,
                             last_bind_attempt_key: None,
@@ -1347,6 +1395,8 @@ impl NzbEngine {
                                     &mut af.file_meta_dirty,
                                     af.last_total_size,
                                     af.last_declared_crc32,
+                                    af.last_has_unverified_part_crc,
+                                    af.last_declared_file_crc_conflicted,
                                 )?;
                             }
                         }
@@ -1511,6 +1561,8 @@ impl NzbEngine {
                                                 &mut af.file_meta_dirty,
                                                 af.last_total_size,
                                                 af.last_declared_crc32,
+                                                af.last_has_unverified_part_crc,
+                                                af.last_declared_file_crc_conflicted,
                                             )?;
                                             let is_par2 = af.file.is_par2;
                                             self.save_clean_resume_state_for_file(
@@ -1674,6 +1726,8 @@ impl NzbEngine {
                                             &mut af.file_meta_dirty,
                                             af.last_total_size,
                                             af.last_declared_crc32,
+                                            af.last_has_unverified_part_crc,
+                                            af.last_declared_file_crc_conflicted,
                                         )?;
                                         let is_par2 = af.file.is_par2;
                                         self.save_clean_resume_state_for_file(
@@ -1946,11 +2000,21 @@ impl NzbEngine {
 
                                     let effective_total = af.assembler.total_size();
                                     let effective_crc = af.assembler.declared_file_crc32();
+                                    let effective_unverified =
+                                        af.assembler.has_unverified_part_crc();
+                                    let effective_crc_conflicted =
+                                        af.assembler.declared_file_crc_conflicted();
                                     if af.last_total_size != effective_total
                                         || af.last_declared_crc32 != effective_crc
+                                        || af.last_has_unverified_part_crc != effective_unverified
+                                        || af.last_declared_file_crc_conflicted
+                                            != effective_crc_conflicted
                                     {
                                         af.last_total_size = effective_total;
                                         af.last_declared_crc32 = effective_crc;
+                                        af.last_has_unverified_part_crc = effective_unverified;
+                                        af.last_declared_file_crc_conflicted =
+                                            effective_crc_conflicted;
                                         af.file_meta_dirty = true;
                                     }
                                     af.pending_db_verified.push((
@@ -2168,6 +2232,8 @@ impl NzbEngine {
                                 &mut af.file_meta_dirty,
                                 af.last_total_size,
                                 af.last_declared_crc32,
+                                af.last_has_unverified_part_crc,
+                                af.last_declared_file_crc_conflicted,
                             )?;
                             let is_par2 = af.file.is_par2;
                             self.save_clean_resume_state_for_file(
@@ -2261,6 +2327,8 @@ impl NzbEngine {
                             &mut af.file_meta_dirty,
                             af.last_total_size,
                             af.last_declared_crc32,
+                            af.last_has_unverified_part_crc,
+                            af.last_declared_file_crc_conflicted,
                         )?;
                     }
                     last_db_flush = Instant::now();
@@ -2313,6 +2381,8 @@ impl NzbEngine {
                 &mut af.file_meta_dirty,
                 af.last_total_size,
                 af.last_declared_crc32,
+                af.last_has_unverified_part_crc,
+                af.last_declared_file_crc_conflicted,
             )?;
         }
         if stats_dirty_segs > 0 {
@@ -2638,6 +2708,7 @@ impl NzbEngine {
                 &mut active_files,
                 &mut deferred_tentative,
                 persisted_clean_files,
+                persisted_clean_crc_flags,
                 &mut streaming_par2,
             );
             self.store.update_job(job)?;

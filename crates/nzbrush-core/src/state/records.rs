@@ -735,6 +735,23 @@ impl StateStore {
         files: &[CleanRestartFileRecord],
         par2_snapshot_json: Option<&str>,
     ) -> Result<()> {
+        self.save_clean_restart_state_with_crc_flags(
+            nzo_id,
+            files,
+            &HashMap::new(),
+            par2_snapshot_json,
+        )
+    }
+
+    /// Persist clean-shutdown file checkpoints, per-file CRC flags, and streaming PAR2 snapshot
+    /// for a job atomically.
+    pub fn save_clean_restart_state_with_crc_flags(
+        &self,
+        nzo_id: &str,
+        files: &[CleanRestartFileRecord],
+        crc_flags: &HashMap<usize, (bool, bool)>,
+        par2_snapshot_json: Option<&str>,
+    ) -> Result<()> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction().map_err(db_err)?;
         delete_clean_restart_rows(&tx, nzo_id)?;
@@ -745,13 +762,18 @@ impl StateStore {
                     "INSERT INTO clean_restart_files (
                         nzo_id, file_index, filename, completed, file_len,
                         mtime_sec, mtime_nsec, ctime_sec, ctime_nsec, dev, ino,
-                        verified_segment_count, total_size, declared_crc32, ranges_json
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                        verified_segment_count, total_size, declared_crc32, ranges_json,
+                        has_unverified_part_crc, declared_file_crc_conflicted
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
                 )
                 .map_err(db_err)?;
             for rec in files {
                 let ranges_json = serde_json::to_string(&rec.ranges)
                     .map_err(|e| NzbError::Database(e.to_string()))?;
+                let (unverified, conflicted) = crc_flags
+                    .get(&rec.file_index)
+                    .copied()
+                    .unwrap_or((false, false));
                 stmt.execute(params![
                     nzo_id,
                     rec.file_index as i64,
@@ -768,6 +790,8 @@ impl StateStore {
                     rec.total_size.map(|v| v as i64),
                     rec.declared_crc32.map(|v| v as i64),
                     ranges_json,
+                    i32::from(unverified),
+                    i32::from(conflicted),
                 ])
                 .map_err(db_err)?;
             }
@@ -785,26 +809,76 @@ impl StateStore {
         Ok(())
     }
 
+    /// Read persisted `(has_unverified_part_crc, declared_file_crc_conflicted)` flags from
+    /// `clean_restart_files` for `nzo_id` without consuming the checkpoint rows.
+    pub fn get_clean_restart_file_crc_flags(
+        &self,
+        nzo_id: &str,
+    ) -> Result<HashMap<usize, (bool, bool)>> {
+        let conn = self.conn.lock();
+        let rows = query_rows(
+            &conn,
+            "SELECT file_index, has_unverified_part_crc, declared_file_crc_conflicted
+             FROM clean_restart_files
+             WHERE nzo_id = ?1
+               AND (has_unverified_part_crc != 0 OR declared_file_crc_conflicted != 0)",
+            params![nzo_id],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)? as usize,
+                    (r.get::<_, i32>(1)? != 0, r.get::<_, i32>(2)? != 0),
+                ))
+            },
+        )?;
+        Ok(rows.into_iter().collect())
+    }
+
     /// Atomically load and consume (delete) any persisted clean-shutdown state for `nzo_id`.
     /// When no checkpoint exists, performs read-only queries with zero SQLite writes.
     pub fn take_clean_restart_state(
         &self,
         nzo_id: &str,
     ) -> Result<(HashMap<usize, CleanRestartFileRecord>, Option<String>)> {
+        let (files, _crc_flags, snapshot_json) =
+            self.take_clean_restart_state_with_crc_flags(nzo_id)?;
+        Ok((files, snapshot_json))
+    }
+
+    /// Atomically load and consume (delete) any persisted clean-shutdown state and per-file CRC
+    /// flags for `nzo_id`. When no checkpoint exists, performs read-only queries with zero writes.
+    #[allow(clippy::type_complexity)]
+    pub fn take_clean_restart_state_with_crc_flags(
+        &self,
+        nzo_id: &str,
+    ) -> Result<(
+        HashMap<usize, CleanRestartFileRecord>,
+        HashMap<usize, (bool, bool)>,
+        Option<String>,
+    )> {
         let mut conn = self.conn.lock();
         let file_rows = query_rows(
             &conn,
             "SELECT file_index, filename, completed, file_len,
                     mtime_sec, mtime_nsec, ctime_sec, ctime_nsec, dev, ino,
-                    verified_segment_count, total_size, declared_crc32, ranges_json
+                    verified_segment_count, total_size, declared_crc32, ranges_json,
+                    has_unverified_part_crc, declared_file_crc_conflicted
              FROM clean_restart_files WHERE nzo_id = ?1",
             params![nzo_id],
-            row_to_clean_restart_file,
+            |r| {
+                let rec = row_to_clean_restart_file(r)?;
+                let unverified = r.get::<_, i32>(14)? != 0;
+                let conflicted = r.get::<_, i32>(15)? != 0;
+                Ok((rec, (unverified, conflicted)))
+            },
         )?;
-        let files: HashMap<usize, CleanRestartFileRecord> = file_rows
-            .into_iter()
-            .map(|rec| (rec.file_index, rec))
-            .collect();
+        let mut files = HashMap::with_capacity(file_rows.len());
+        let mut crc_flags = HashMap::new();
+        for (rec, flags) in file_rows {
+            if flags.0 || flags.1 {
+                crc_flags.insert(rec.file_index, flags);
+            }
+            files.insert(rec.file_index, rec);
+        }
 
         let snapshot_json: Option<String> = conn
             .query_row(
@@ -816,14 +890,14 @@ impl StateStore {
             .map_err(db_err)?;
 
         if files.is_empty() && snapshot_json.is_none() {
-            return Ok((files, None));
+            return Ok((files, crc_flags, None));
         }
 
         let tx = conn.transaction().map_err(db_err)?;
         delete_clean_restart_rows(&tx, nzo_id)?;
         tx.commit().map_err(db_err)?;
 
-        Ok((files, snapshot_json))
+        Ok((files, crc_flags, snapshot_json))
     }
 
     /// Delete any persisted clean-shutdown state for `nzo_id`. Performs zero SQLite writes when

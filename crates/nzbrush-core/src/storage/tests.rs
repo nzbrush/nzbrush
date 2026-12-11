@@ -757,3 +757,189 @@ fn test_single_part_wrong_declared_file_crc_still_fails() {
         "got {err}"
     );
 }
+
+#[test]
+fn test_crc_flags_preserved_across_clean_checkpoint_and_reconcile_and_cleared_on_empty_reconcile() {
+    let dir = tempdir().unwrap();
+    let payload: Vec<u8> = (0..3072)
+        .map(|i| (((i * 43) ^ (((i >> 8) * 19) + 17)) & 0xFF) as u8)
+        .collect();
+    let whole_crc = crc32fast::hash(&payload);
+
+    // Corrupt 1 bit in segment 1 (which lacked `pcrc32=`, so its decoder-computed CRC matches the
+    // corrupt wire bytes rather than the original payload).
+    let mut s1_corrupt = payload[0..1024].to_vec();
+    s1_corrupt[42] ^= 0x01;
+    let c1_corrupt = crc32fast::hash(&s1_corrupt);
+    let s2 = payload[1024..2048].to_vec();
+    let c2 = crc32fast::hash(&s2);
+    let s3 = payload[2048..3072].to_vec();
+    let c3 = crc32fast::hash(&s3);
+
+    // 1. Clean checkpoint restore preserves `has_unverified_part_crc` and still catches corruption.
+    {
+        let path = dir.path().join("clean_resume_unverified.bin");
+        let metrics = Arc::new(StorageMetrics::default());
+        let mut asm = FileAssembler::new(path.clone(), true, 64 * 1024, metrics.clone());
+        assert!(asm
+            .write_segment(1, 0, s1_corrupt.clone(), c1_corrupt, 3072, None)
+            .unwrap());
+        asm.mark_missing_part_crc();
+        assert!(asm.has_unverified_part_crc());
+        assert!(!asm.declared_file_crc_conflicted());
+        asm.flush_all().unwrap();
+        let cp = asm.resume_checkpoint().unwrap();
+        assert!(cp.has_unverified_part_crc);
+        assert!(!cp.declared_file_crc_conflicted);
+        let persisted: Vec<VerifiedSegmentRecord> =
+            asm.verified_segments().values().cloned().collect();
+        drop(asm);
+
+        let mut asm2 = FileAssembler::new(path, false, 16 * 1024, metrics);
+        assert!(asm2.restore_verified_segments(persisted).is_empty());
+        asm2.mark_preexisting_ranges(&cp.ranges);
+        asm2.set_expected_meta(cp.total_size, cp.declared_crc32);
+        asm2.restore_crc_flags(cp.has_unverified_part_crc, cp.declared_file_crc_conflicted);
+        assert!(asm2.has_unverified_part_crc());
+        assert!(asm2
+            .write_segment(2, 1024, s2.clone(), c2, 3072, None)
+            .unwrap());
+        assert!(asm2
+            .write_segment(3, 2048, s3.clone(), c3, 3072, Some(whole_crc))
+            .unwrap());
+
+        let err = asm2.finalize().unwrap_err();
+        assert!(
+            err.to_string().contains("Whole-file CRC32 mismatch"),
+            "clean restore must still catch 1-bit corruption: {err}"
+        );
+    }
+
+    // 2. Crash recovery (`reconcile_from_disk`) preserves `has_unverified_part_crc` when segments
+    //    survive reconciliation, and catches the 1-bit corruption on finalize.
+    {
+        let path = dir.path().join("crash_reconcile_unverified.bin");
+        let metrics = Arc::new(StorageMetrics::default());
+        let mut asm = FileAssembler::new(path.clone(), true, 64 * 1024, metrics.clone());
+        assert!(asm
+            .write_segment(1, 0, s1_corrupt.clone(), c1_corrupt, 3072, None)
+            .unwrap());
+        asm.mark_missing_part_crc();
+        asm.flush_all().unwrap();
+        let persisted: Vec<VerifiedSegmentRecord> =
+            asm.verified_segments().values().cloned().collect();
+        drop(asm);
+
+        let mut asm2 = FileAssembler::new(path, true, 64 * 1024, metrics);
+        asm2.restore_crc_flags(true, false);
+        let rep = asm2
+            .reconcile_from_disk(Some(3072), None, persisted)
+            .unwrap();
+        assert_eq!(rep.kept_segments, vec![1]);
+        assert!(asm2.has_unverified_part_crc());
+        assert!(asm2
+            .write_segment(2, 1024, s2.clone(), c2, 3072, None)
+            .unwrap());
+        assert!(asm2
+            .write_segment(3, 2048, s3.clone(), c3, 3072, Some(whole_crc))
+            .unwrap());
+
+        let err = asm2.finalize().unwrap_err();
+        assert!(
+            err.to_string().contains("Whole-file CRC32 mismatch"),
+            "crash reconcile must still catch 1-bit corruption: {err}"
+        );
+    }
+
+    // 3. Invalidated-on-disk reconcile (`kept.is_empty()`) clears stale flags cleanly.
+    {
+        let path = dir.path().join("invalidated_reconcile.bin");
+        let metrics = Arc::new(StorageMetrics::default());
+        let mut asm = FileAssembler::new(path.clone(), true, 64 * 1024, metrics.clone());
+        assert!(asm
+            .write_segment(1, 0, s1_corrupt.clone(), c1_corrupt, 3072, None)
+            .unwrap());
+        asm.mark_missing_part_crc();
+        asm.mark_declared_file_crc_conflicted();
+        asm.flush_all().unwrap();
+        let persisted: Vec<VerifiedSegmentRecord> =
+            asm.verified_segments().values().cloned().collect();
+        drop(asm);
+
+        // Corrupt the on-disk file so every persisted segment fails reconcile CRC check.
+        std::fs::write(&path, vec![0xFFu8; 1024]).unwrap();
+        let mut asm2 = FileAssembler::new(path.clone(), true, 64 * 1024, metrics.clone());
+        asm2.restore_crc_flags(true, true);
+        let rep = asm2
+            .reconcile_from_disk(Some(3072), None, persisted.clone())
+            .unwrap();
+        assert!(rep.kept_segments.is_empty());
+        assert!(!asm2.has_unverified_part_crc());
+        assert!(!asm2.declared_file_crc_conflicted());
+
+        // Missing file on disk also clears stale flags cleanly.
+        std::fs::remove_file(&path).unwrap();
+        let mut asm3 = FileAssembler::new(path, true, 64 * 1024, metrics);
+        asm3.restore_crc_flags(true, true);
+        let rep3 = asm3
+            .reconcile_from_disk(Some(3072), None, persisted)
+            .unwrap();
+        assert!(rep3.kept_segments.is_empty());
+        assert!(!asm3.has_unverified_part_crc());
+        assert!(!asm3.declared_file_crc_conflicted());
+    }
+
+    // 4. `declared_file_crc_conflicted` is exported by checkpoint and preserved across restore/reconcile.
+    {
+        let path = dir.path().join("conflicted_crc_resume.bin");
+        let metrics = Arc::new(StorageMetrics::default());
+        let s1 = payload[0..1024].to_vec();
+        let c1 = crc32fast::hash(&s1);
+        assert_ne!(c1, c2);
+        assert_ne!(c2, whole_crc);
+        let mut asm = FileAssembler::new(path.clone(), true, 64 * 1024, metrics.clone());
+        assert!(asm
+            .write_segment(1, 0, s1.clone(), c1, 3072, Some(c1))
+            .unwrap());
+        assert!(asm
+            .write_segment(2, 1024, s2.clone(), c2, 3072, Some(c2))
+            .unwrap());
+        assert!(asm.declared_file_crc_conflicted());
+        asm.flush_all().unwrap();
+        let cp = asm.resume_checkpoint().unwrap();
+        assert!(!cp.has_unverified_part_crc);
+        assert!(cp.declared_file_crc_conflicted);
+        let persisted: Vec<VerifiedSegmentRecord> =
+            asm.verified_segments().values().cloned().collect();
+        drop(asm);
+
+        // Clean restore with conflicting flag preserved even when seg 3 repeats `Some(c2)`.
+        let mut asm_clean = FileAssembler::new(path.clone(), false, 16 * 1024, metrics.clone());
+        assert!(asm_clean
+            .restore_verified_segments(persisted.clone())
+            .is_empty());
+        asm_clean.mark_preexisting_ranges(&cp.ranges);
+        asm_clean.set_expected_meta(cp.total_size, cp.declared_crc32);
+        asm_clean.restore_crc_flags(cp.has_unverified_part_crc, cp.declared_file_crc_conflicted);
+        assert!(asm_clean.declared_file_crc_conflicted());
+        assert!(asm_clean
+            .write_segment(3, 2048, s3.clone(), c3, 3072, Some(c2))
+            .unwrap());
+        let fin = asm_clean.finalize().unwrap();
+        assert_eq!(fin.computed_crc32, Some(whole_crc));
+
+        // Crash reconcile also preserves `declared_file_crc_conflicted`.
+        let mut asm_reconcile = FileAssembler::new(path, true, 64 * 1024, metrics);
+        asm_reconcile.restore_crc_flags(false, true);
+        let rep = asm_reconcile
+            .reconcile_from_disk(Some(3072), Some(c2), persisted)
+            .unwrap();
+        assert_eq!(rep.kept_segments, vec![1, 2]);
+        assert!(asm_reconcile.declared_file_crc_conflicted());
+        assert!(asm_reconcile
+            .write_segment(3, 2048, s3, c3, 3072, Some(c2))
+            .unwrap());
+        let fin2 = asm_reconcile.finalize().unwrap();
+        assert_eq!(fin2.computed_crc32, Some(whole_crc));
+    }
+}

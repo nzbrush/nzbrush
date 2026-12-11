@@ -1868,6 +1868,11 @@ impl EnginePar2Fetcher {
         let mut work_meta: Vec<RecoverySegMeta> = Vec::new();
         let mut default_group: Option<String> = None;
 
+        let job_file_crc_flags = self
+            .store
+            .get_job_file_crc_flags(&self.nzo_id)
+            .unwrap_or_default();
+
         for (vol_idx, vol) in batch_vols.iter().enumerate() {
             let segs = self.store.get_file_segments(&self.nzo_id, vol.file_index)?;
             let grp = vol.groups.first().cloned();
@@ -1884,8 +1889,13 @@ impl EnginePar2Fetcher {
             let persisted_verified = self
                 .store
                 .get_verified_segments_for_file(&self.nzo_id, vol.file_index)?;
+            let (db_unverified, db_conflicted) = job_file_crc_flags
+                .get(&vol.file_index)
+                .copied()
+                .unwrap_or((false, false));
             let mut kept_segs: HashSet<u32> = HashSet::new();
             if !persisted_verified.is_empty() {
+                asm.restore_crc_flags(db_unverified, db_conflicted);
                 let file_total_size = vol.actual_total_size;
                 let file_declared_crc32 = vol.declared_crc32;
                 let span = tracing::Span::current();
@@ -1906,6 +1916,11 @@ impl EnginePar2Fetcher {
                 for seg_num in rep.kept_segments {
                     kept_segs.insert(seg_num);
                 }
+                if kept_segs.is_empty() && (db_unverified || db_conflicted) {
+                    let _ = self
+                        .store
+                        .reset_job_file_crc_flags(&self.nzo_id, vol.file_index);
+                }
                 if !rep.invalidated_segments.is_empty() {
                     let reset_batch: Vec<(u32, SegmentState, u32)> = rep
                         .invalidated_segments
@@ -1918,6 +1933,10 @@ impl EnginePar2Fetcher {
                         &reset_batch,
                     )?;
                 }
+            } else if db_unverified || db_conflicted {
+                let _ = self
+                    .store
+                    .reset_job_file_crc_flags(&self.nzo_id, vol.file_index);
             }
             vol_prior_verified[vol_idx] = kept_segs.len();
             assemblers.push(asm);
@@ -2402,6 +2421,14 @@ impl EnginePar2Fetcher {
                 {
                     let vbatch = &verified_batches[vol_idx];
                     let vbytes = vol_bytes[vol_idx];
+                    if asm.has_unverified_part_crc() || asm.declared_file_crc_conflicted() {
+                        let _ = self.store.update_job_file_crc_flags(
+                            &self.nzo_id,
+                            vol.file_index,
+                            asm.has_unverified_part_crc(),
+                            asm.declared_file_crc_conflicted(),
+                        );
+                    }
                     if !vbatch.is_empty() || vbytes > 0 {
                         let _ = self.store.mark_segments_verified_batch(
                             &self.nzo_id,
@@ -2459,6 +2486,14 @@ impl EnginePar2Fetcher {
         for (vol_idx, (vol, mut asm)) in batch_vols.into_iter().zip(assemblers).enumerate() {
             let vbatch = &verified_batches[vol_idx];
             let vbytes = vol_bytes[vol_idx];
+            if asm.has_unverified_part_crc() || asm.declared_file_crc_conflicted() {
+                let _ = self.store.update_job_file_crc_flags(
+                    &self.nzo_id,
+                    vol.file_index,
+                    asm.has_unverified_part_crc(),
+                    asm.declared_file_crc_conflicted(),
+                );
+            }
             if !vbatch.is_empty() || vbytes > 0 {
                 let _ = self.store.mark_segments_verified_batch(
                     &self.nzo_id,

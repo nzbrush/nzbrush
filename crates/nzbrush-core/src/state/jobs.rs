@@ -485,6 +485,71 @@ impl StateStore {
         Ok(())
     }
 
+    /// Load persisted `(has_unverified_part_crc, declared_file_crc_conflicted)` flags
+    /// for all files of `nzo_id` where either flag is set.
+    pub fn get_job_file_crc_flags(&self, nzo_id: &str) -> Result<HashMap<usize, (bool, bool)>> {
+        let conn = self.conn.lock();
+        let rows = query_rows(
+            &conn,
+            "SELECT file_index, has_unverified_part_crc, declared_file_crc_conflicted
+             FROM job_files
+             WHERE nzo_id = ?1
+               AND (has_unverified_part_crc != 0 OR declared_file_crc_conflicted != 0)",
+            params![nzo_id],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)? as usize,
+                    (r.get::<_, i32>(1)? != 0, r.get::<_, i32>(2)? != 0),
+                ))
+            },
+        )?;
+        Ok(rows.into_iter().collect())
+    }
+
+    /// Monotonically set `has_unverified_part_crc` / `declared_file_crc_conflicted` on `job_files`.
+    /// Never clears a previously persisted `true` flag; use [`Self::reset_job_file_crc_flags`]
+    /// when all persisted segments for a file are invalidated during disk reconciliation.
+    pub fn update_job_file_crc_flags(
+        &self,
+        nzo_id: &str,
+        file_index: usize,
+        has_unverified_part_crc: bool,
+        declared_file_crc_conflicted: bool,
+    ) -> Result<()> {
+        if !has_unverified_part_crc && !declared_file_crc_conflicted {
+            return Ok(());
+        }
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE job_files
+             SET has_unverified_part_crc = MAX(has_unverified_part_crc, ?3),
+                 declared_file_crc_conflicted = MAX(declared_file_crc_conflicted, ?4)
+             WHERE nzo_id = ?1 AND file_index = ?2",
+            params![
+                nzo_id,
+                file_index as i64,
+                i32::from(has_unverified_part_crc),
+                i32::from(declared_file_crc_conflicted),
+            ],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Clear persisted CRC flags for a file whose persisted on-disk segments were all invalidated.
+    pub fn reset_job_file_crc_flags(&self, nzo_id: &str, file_index: usize) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE job_files
+             SET has_unverified_part_crc = 0,
+                 declared_file_crc_conflicted = 0
+             WHERE nzo_id = ?1 AND file_index = ?2",
+            params![nzo_id, file_index as i64],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
     pub fn mark_job_file_deleted(&self, nzo_id: &str, file_index: usize) -> Result<()> {
         let conn = self.conn.lock();
         conn.execute(

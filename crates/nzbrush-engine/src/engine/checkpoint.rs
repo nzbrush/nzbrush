@@ -16,6 +16,8 @@ pub(super) struct ActiveFileState {
     pub(super) pending_delta_bytes: u64,
     pub(super) last_total_size: Option<u64>,
     pub(super) last_declared_crc32: Option<u32>,
+    pub(super) last_has_unverified_part_crc: bool,
+    pub(super) last_declared_file_crc_conflicted: bool,
     pub(super) file_meta_dirty: bool,
     /// Cached MD5 of the verified leading 16,384 bytes (computed at most once per file).
     pub(super) cached_prefix_16k_md5: Option<[u8; 16]>,
@@ -1637,30 +1639,19 @@ pub(super) async fn apply_par2_spec_to_active_file(
     missing_data_segments: &mut usize,
     metrics: &Arc<nzbrush_core::storage::StorageMetrics>,
 ) -> Result<()> {
-    if af.file_meta_dirty {
-        store.update_job_file_meta(
-            &job.nzo_id,
-            af.file.file_index,
-            af.last_total_size,
-            af.last_declared_crc32,
-            false,
-        )?;
-        af.file_meta_dirty = false;
-    }
-    if !af.pending_db_verified.is_empty() || af.pending_delta_bytes > 0 {
-        store.mark_segments_verified_batch(
-            &job.nzo_id,
-            af.file.file_index,
-            &af.pending_db_verified,
-            af.pending_delta_bytes,
-        )?;
-        af.pending_db_verified.clear();
-        af.pending_delta_bytes = 0;
-    }
-    if !af.pending_db_states.is_empty() {
-        store.mark_segments_state_batch(&job.nzo_id, af.file.file_index, &af.pending_db_states)?;
-        af.pending_db_states.clear();
-    }
+    flush_segment_db_batches(
+        store,
+        &job.nzo_id,
+        af.file.file_index,
+        &mut af.pending_db_verified,
+        &mut af.pending_delta_bytes,
+        &mut af.pending_db_states,
+        &mut af.file_meta_dirty,
+        af.last_total_size,
+        af.last_declared_crc32,
+        af.last_has_unverified_part_crc,
+        af.last_declared_file_crc_conflicted,
+    )?;
 
     let already_auth = af.assembler.authoritative_size() == Some(spec.length);
     let rep = af.assembler.apply_authoritative_size(spec.length)?;
@@ -1737,6 +1728,8 @@ pub(super) struct CleanFileResumeState {
     dev_ino: Option<(u64, u64)>,
     pub(super) total_size: Option<u64>,
     pub(super) declared_crc32: Option<u32>,
+    pub(super) has_unverified_part_crc: bool,
+    pub(super) declared_file_crc_conflicted: bool,
     pub(super) direct_write: bool,
     pub(super) cache_limit_bytes: usize,
 }
@@ -2082,6 +2075,7 @@ impl NzbEngine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn persist_clean_restart_checkpoint(
         &self,
         job: &JobRecord,
@@ -2089,11 +2083,13 @@ impl NzbEngine {
         active_files: &mut HashMap<usize, ActiveFileState>,
         deferred_tentative: &mut Vec<DeferredTentativeFile>,
         mut leftover_clean_files: HashMap<usize, CleanRestartFileRecord>,
+        mut leftover_clean_crc_flags: HashMap<usize, (bool, bool)>,
         streaming_par2: &mut StreamingPar2Verifier,
     ) {
         let nzo_id = &job.nzo_id;
         let work_dir = &job.work_dir;
         let mut records_by_idx: HashMap<usize, CleanRestartFileRecord> = HashMap::new();
+        let mut crc_flags_by_idx: HashMap<usize, (bool, bool)> = HashMap::new();
 
         // 1. Flush and close every active partial file, capturing exact post-flush disk signatures.
         let keys: Vec<usize> = active_files.keys().copied().collect();
@@ -2101,6 +2097,19 @@ impl NzbEngine {
         for file_idx in keys {
             if let Some(mut af) = active_files.remove(&file_idx) {
                 leftover_clean_files.remove(&file_idx);
+                leftover_clean_crc_flags.remove(&file_idx);
+                let has_unverified_part_crc =
+                    af.assembler.has_unverified_part_crc() || af.last_has_unverified_part_crc;
+                let declared_file_crc_conflicted = af.assembler.declared_file_crc_conflicted()
+                    || af.last_declared_file_crc_conflicted;
+                if has_unverified_part_crc || declared_file_crc_conflicted {
+                    let _ = self.store.update_job_file_crc_flags(
+                        nzo_id,
+                        file_idx,
+                        has_unverified_part_crc,
+                        declared_file_crc_conflicted,
+                    );
+                }
                 let flush_ok = af.assembler.flush_all().is_ok() && af.assembler.cached_bytes() == 0;
                 af.assembler.close_open_file();
                 if !flush_ok {
@@ -2135,6 +2144,12 @@ impl NzbEngine {
                 };
                 let total_size = checkpoint.total_size.or(af.last_total_size);
                 let declared_crc32 = checkpoint.declared_crc32.or(af.last_declared_crc32);
+                let cp_unverified = checkpoint.has_unverified_part_crc || has_unverified_part_crc;
+                let cp_conflicted =
+                    checkpoint.declared_file_crc_conflicted || declared_file_crc_conflicted;
+                if cp_unverified || cp_conflicted {
+                    crc_flags_by_idx.insert(file_idx, (cp_unverified, cp_conflicted));
+                }
                 records_by_idx.insert(
                     file_idx,
                     CleanRestartFileRecord {
@@ -2160,6 +2175,17 @@ impl NzbEngine {
         for mut df in deferred_tentative.drain(..) {
             let file_idx = df.file.file_index;
             leftover_clean_files.remove(&file_idx);
+            leftover_clean_crc_flags.remove(&file_idx);
+            let has_unverified_part_crc = df.assembler.has_unverified_part_crc();
+            let declared_file_crc_conflicted = df.assembler.declared_file_crc_conflicted();
+            if has_unverified_part_crc || declared_file_crc_conflicted {
+                let _ = self.store.update_job_file_crc_flags(
+                    nzo_id,
+                    file_idx,
+                    has_unverified_part_crc,
+                    declared_file_crc_conflicted,
+                );
+            }
             let flush_ok = df.assembler.flush_all().is_ok() && df.assembler.cached_bytes() == 0;
             df.assembler.close_open_file();
             if !flush_ok || df.verified_segment_count == 0 {
@@ -2191,6 +2217,12 @@ impl NzbEngine {
                 streaming_par2.clear_file_state(&df.file.filename);
                 continue;
             };
+            let cp_unverified = checkpoint.has_unverified_part_crc || has_unverified_part_crc;
+            let cp_conflicted =
+                checkpoint.declared_file_crc_conflicted || declared_file_crc_conflicted;
+            if cp_unverified || cp_conflicted {
+                crc_flags_by_idx.insert(file_idx, (cp_unverified, cp_conflicted));
+            }
             records_by_idx.insert(
                 file_idx,
                 CleanRestartFileRecord {
@@ -2215,7 +2247,16 @@ impl NzbEngine {
         // 2. Preserve any unadmitted clean partial file checkpoints from an earlier clean shutdown.
         for (file_idx, rec) in leftover_clean_files {
             if !rec.completed {
-                records_by_idx.entry(file_idx).or_insert(rec);
+                if let std::collections::hash_map::Entry::Vacant(entry) =
+                    records_by_idx.entry(file_idx)
+                {
+                    entry.insert(rec);
+                    if let Some(flags) = leftover_clean_crc_flags.remove(&file_idx) {
+                        if flags.0 || flags.1 {
+                            crc_flags_by_idx.insert(file_idx, flags);
+                        }
+                    }
+                }
             }
         }
 
@@ -2271,10 +2312,12 @@ impl NzbEngine {
         if !records.is_empty() || snap_json.is_some() {
             let partial_files = records.iter().filter(|r| !r.completed).count();
             let completed_files = records.len().saturating_sub(partial_files);
-            match self
-                .store
-                .save_clean_restart_state(nzo_id, &records, snap_json.as_deref())
-            {
+            match self.store.save_clean_restart_state_with_crc_flags(
+                nzo_id,
+                &records,
+                &crc_flags_by_idx,
+                snap_json.as_deref(),
+            ) {
                 Ok(()) => {
                     tracing::debug!(
                         component = "checkpoint",
@@ -2331,6 +2374,10 @@ impl NzbEngine {
         };
         let total_size = checkpoint.total_size.or(af.last_total_size);
         let declared_crc32 = checkpoint.declared_crc32.or(af.last_declared_crc32);
+        let has_unverified_part_crc =
+            checkpoint.has_unverified_part_crc || af.last_has_unverified_part_crc;
+        let declared_file_crc_conflicted =
+            checkpoint.declared_file_crc_conflicted || af.last_declared_file_crc_conflicted;
         let mut cache = self.clean_resume_cache.lock();
         let open_assemblers = cache.values().filter(|v| v.assembler.is_some()).count();
         let keep_assembler = if open_assemblers < MAX_CACHED_ASSEMBLERS {
@@ -2361,6 +2408,8 @@ impl NzbEngine {
                 },
                 total_size,
                 declared_crc32,
+                has_unverified_part_crc,
+                declared_file_crc_conflicted,
                 direct_write,
                 cache_limit_bytes,
             },
@@ -2419,6 +2468,8 @@ impl NzbEngine {
                 },
                 total_size,
                 declared_crc32,
+                has_unverified_part_crc: checkpoint.has_unverified_part_crc,
+                declared_file_crc_conflicted: checkpoint.declared_file_crc_conflicted,
                 direct_write,
                 cache_limit_bytes,
             },
@@ -2516,8 +2567,13 @@ impl NzbEngine {
             let sv_opt = paused_par2.remove(&nzo_id);
             let mut cleared_files: HashSet<String> = HashSet::new();
             let mut records_by_idx: HashMap<usize, CleanRestartFileRecord> = HashMap::new();
+            let mut crc_flags_by_idx: HashMap<usize, (bool, bool)> = HashMap::new();
             for (file_idx, mut st) in entries {
+                let mut has_unverified_part_crc = st.has_unverified_part_crc;
+                let mut declared_file_crc_conflicted = st.declared_file_crc_conflicted;
                 if let Some(mut asm) = st.assembler.take() {
+                    has_unverified_part_crc |= asm.has_unverified_part_crc();
+                    declared_file_crc_conflicted |= asm.declared_file_crc_conflicted();
                     let _ = asm.flush_all();
                     asm.close_open_file();
                 }
@@ -2544,6 +2600,18 @@ impl NzbEngine {
                     cleared_files.insert(st.filename);
                     continue;
                 };
+                if has_unverified_part_crc || declared_file_crc_conflicted {
+                    crc_flags_by_idx.insert(
+                        file_idx,
+                        (has_unverified_part_crc, declared_file_crc_conflicted),
+                    );
+                    let _ = self.store.update_job_file_crc_flags(
+                        &nzo_id,
+                        file_idx,
+                        has_unverified_part_crc,
+                        declared_file_crc_conflicted,
+                    );
+                }
                 records_by_idx.insert(
                     file_idx,
                     CleanRestartFileRecord {
@@ -2617,10 +2685,12 @@ impl NzbEngine {
                 None
             };
             if !records.is_empty() || snap_json.is_some() {
-                match self
-                    .store
-                    .save_clean_restart_state(&nzo_id, &records, snap_json.as_deref())
-                {
+                match self.store.save_clean_restart_state_with_crc_flags(
+                    &nzo_id,
+                    &records,
+                    &crc_flags_by_idx,
+                    snap_json.as_deref(),
+                ) {
                     Ok(()) => {
                         tracing::debug!(
                             component = "checkpoint",
@@ -2757,6 +2827,8 @@ pub(super) fn flush_segment_db_batches(
     file_meta_dirty: &mut bool,
     last_total_size: Option<u64>,
     last_declared_crc32: Option<u32>,
+    has_unverified_part_crc: bool,
+    declared_file_crc_conflicted: bool,
 ) -> Result<()> {
     if *file_meta_dirty {
         store.update_job_file_meta(
@@ -2766,6 +2838,14 @@ pub(super) fn flush_segment_db_batches(
             last_declared_crc32,
             false,
         )?;
+        if has_unverified_part_crc || declared_file_crc_conflicted {
+            store.update_job_file_crc_flags(
+                nzo_id,
+                file_index,
+                has_unverified_part_crc,
+                declared_file_crc_conflicted,
+            )?;
+        }
         *file_meta_dirty = false;
     }
     if !pending_verified.is_empty() || *pending_delta_bytes > 0 {
@@ -3018,6 +3098,8 @@ pub(super) async fn finalize_or_defer_active_file(
         &mut af.file_meta_dirty,
         af.last_total_size,
         af.last_declared_crc32,
+        af.last_has_unverified_part_crc,
+        af.last_declared_file_crc_conflicted,
     )?;
 
     // Flush pending bytes so we can detect obfuscated PAR2 magic or perform a final `hash_16k` check.
