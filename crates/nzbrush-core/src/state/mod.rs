@@ -2,9 +2,9 @@ mod jobs;
 mod records;
 mod sql;
 
-pub use sql::deduplicate_job_filename;
 pub(crate) use sql::split_dedup_stem_and_suffix;
 use sql::{collect_par2_flag_updates, db_err};
+pub use sql::{deduplicate_job_filename, strip_dedup_filename_suffix};
 
 use crate::config::{PostProcessLevel, Priority};
 use crate::error::{NzbError, Result};
@@ -1643,5 +1643,392 @@ mod tests {
         );
         let unique_lower: HashSet<String> = after_append.iter().map(|s| s.to_lowercase()).collect();
         assert_eq!(unique_lower.len(), after_append.len());
+    }
+
+    #[test]
+    fn exact_duplicate_nzb_files_are_dropped_in_insert_replace_and_merge_retry() {
+        let make_file_segs = |filename: &str, segs: &[(&str, u32, u64)]| crate::nzb::NzbFile {
+            poster: "tester@example.com".into(),
+            date: 1_700_000_000,
+            subject: format!("\"{filename}\" yEnc (1/{})", segs.len().max(1)),
+            filename: filename.into(),
+            groups: vec!["alt.binaries.test".into()],
+            segments: segs
+                .iter()
+                .map(|&(mid, number, bytes)| crate::nzb::NzbSegment {
+                    number,
+                    bytes,
+                    message_id: mid.into(),
+                })
+                .collect(),
+        };
+
+        let make_job =
+            |nzo_id: &str, work_dir: PathBuf, status: JobStatus, bytes_total: u64| JobRecord {
+                nzo_id: nzo_id.into(),
+                name: format!("Job-{nzo_id}"),
+                source: JobSource {
+                    kind: "file".into(),
+                    origin: "exact_dup.nzb".into(),
+                    original_filename: Some("exact_dup.nzb".into()),
+                },
+                category: "Default".into(),
+                priority: Priority::Normal,
+                pp_level: PostProcessLevel::Delete,
+                script: "None".into(),
+                password: None,
+                status,
+                paused: false,
+                fail_message: String::new(),
+                recovered_incomplete: false,
+                recovered_files: 0,
+                recovered_segments: 0,
+                warnings: Vec::new(),
+                content_hash: String::new(),
+                failure_url: None,
+                work_dir,
+                final_dir: None,
+                queue_order: 1,
+                created_at: 1_700_000_000,
+                completed_at: None,
+                bytes_total,
+                bytes_downloaded: 0,
+                post_date: None,
+                retry_count: 0,
+                pre_check_done: false,
+                duplicate_of: None,
+                published: false,
+                stage_log: Vec::new(),
+            };
+
+        let dir = tempdir().unwrap();
+        let store = StateStore::open(dir.path().join("state.db")).unwrap();
+
+        // 1. `insert_job`: exact duplicates (same order, permuted order, angle-bracket/whitespace
+        //    variants, or different filename with identical message-ids) are dropped completely,
+        //    do not consume dedup suffix slots, keep `file_index` contiguous, and adjust
+        //    `bytes_total` accurately. Meanwhile, distinct same-name files (`same.bin`) and
+        //    empty-segment synthetic files are preserved.
+        let nzb = crate::nzb::NzbDocument {
+            meta: Default::default(),
+            files: vec![
+                // x.bin (kept, fidx=0, 1500 B)
+                make_file_segs("x.bin", &[("x-1@ex", 1, 1000), ("x-2@ex", 2, 500)]),
+                // exact duplicate of x.bin in same order (dropped)
+                make_file_segs("x.bin", &[("x-1@ex", 1, 1000), ("x-2@ex", 2, 500)]),
+                // exact duplicate of x.bin with permuted order + whitespace/brackets (dropped)
+                make_file_segs("x.bin", &[(" <x-2@ex> ", 1, 500), ("x-1@ex", 2, 1000)]),
+                // exact duplicate of x.bin under a different filename (dropped)
+                make_file_segs("x_alias.bin", &[("x-2@ex", 2, 500), ("x-1@ex", 1, 1000)]),
+                // RAR part1 (kept, fidx=1, 2000 B) + exact dup (dropped -> no nr.part1.1.rar!)
+                make_file_segs("nr.part1.rar", &[("r1-1@ex", 1, 2000)]),
+                make_file_segs("nr.part1.rar", &[("r1-1@ex", 1, 2000)]),
+                // Non-exact duplicate same-name files (BOTH kept: same.bin fidx=2, same.1.bin fidx=3)
+                // with an exact dup in between that must NOT consume `.1`!
+                make_file_segs("same.bin", &[("c1@ex", 1, 700)]),
+                make_file_segs("same.bin", &[("c1@ex", 1, 700)]),
+                make_file_segs("same.bin", &[("c2@ex", 1, 800)]),
+                // Synthetic empty-segment fixtures must NOT be dropped as duplicates of each other.
+                make_file_segs("empty_a.bin", &[]),
+                make_file_segs("empty_b.bin", &[]),
+            ],
+            content_hash: "h_exact".into(),
+        };
+        assert_eq!(nzb.total_declared_bytes(), 12_200);
+
+        let mut job = make_job(
+            "nzo_exact_1",
+            dir.path().join("w_exact_1"),
+            JobStatus::Queued,
+            nzb.total_declared_bytes(),
+        );
+        job.bytes_downloaded = 9_999; // ensure clamping to adjusted `bytes_total`
+        store.insert_job(&job, &nzb).unwrap();
+
+        let stored_job = store.get_job("nzo_exact_1").unwrap().unwrap();
+        // Kept bytes = 1500 (x.bin) + 2000 (nr.part1.rar) + 700 (same.bin) + 800 (same.1.bin) = 5000
+        assert_eq!(stored_job.bytes_total, 5_000);
+        assert_eq!(stored_job.bytes_downloaded, 5_000);
+        assert_eq!(
+            stored_job
+                .bytes_total
+                .saturating_sub(stored_job.bytes_downloaded),
+            0
+        );
+
+        let files = store.get_job_files("nzo_exact_1").unwrap();
+        let names_and_indices: Vec<(usize, &str)> = files
+            .iter()
+            .map(|f| (f.file_index, f.filename.as_str()))
+            .collect();
+        assert_eq!(
+            names_and_indices,
+            vec![
+                (0, "x.bin"),
+                (1, "nr.part1.rar"),
+                (2, "same.bin"),
+                (3, "same.1.bin"),
+                (4, "empty_a.bin"),
+                (5, "empty_b.bin"),
+            ]
+        );
+        assert_eq!(store.get_file_segments("nzo_exact_1", 0).unwrap().len(), 2);
+        assert_eq!(store.get_file_segments("nzo_exact_1", 1).unwrap().len(), 1);
+        assert_eq!(store.get_file_segments("nzo_exact_1", 2).unwrap().len(), 1);
+        assert_eq!(store.get_file_segments("nzo_exact_1", 3).unwrap().len(), 1);
+
+        // 2. `replace_placeholder_job_with_nzb`: drops exact duplicates and updates `bytes_total`.
+        let mut ph = make_job(
+            "nzo_exact_ph",
+            dir.path().join("w_exact_ph"),
+            JobStatus::Fetching,
+            0,
+        );
+        store.insert_placeholder_job(&ph).unwrap();
+        let ph_nzb = crate::nzb::NzbDocument {
+            meta: Default::default(),
+            files: vec![
+                make_file_segs("x.bin", &[("px-1@ex", 1, 600), ("px-2@ex", 2, 400)]),
+                make_file_segs("x.bin", &[("px-2@ex", 1, 400), ("px-1@ex", 2, 600)]),
+                make_file_segs("same.bin", &[("ps-1@ex", 1, 300)]),
+                make_file_segs("same.bin", &[("ps-2@ex", 1, 500)]),
+            ],
+            content_hash: "h_exact_ph".into(),
+        };
+        ph.status = JobStatus::Failed;
+        ph.bytes_total = ph_nzb.total_declared_bytes(); // 2800 before dedup
+        assert!(store
+            .replace_placeholder_job_with_nzb(&ph, &ph_nzb)
+            .unwrap());
+
+        let stored_ph = store.get_job("nzo_exact_ph").unwrap().unwrap();
+        assert_eq!(stored_ph.bytes_total, 1_800); // 1000 + 300 + 500
+        assert_eq!(stored_ph.bytes_downloaded, 0);
+        let ph_files: Vec<(usize, String)> = store
+            .get_job_files("nzo_exact_ph")
+            .unwrap()
+            .into_iter()
+            .map(|f| (f.file_index, f.filename))
+            .collect();
+        assert_eq!(
+            ph_files,
+            vec![
+                (0, "x.bin".into()),
+                (1, "same.bin".into()),
+                (2, "same.1.bin".into()),
+            ]
+        );
+
+        // Mark `x.bin`'s segment 2 missing so we can verify retry resets it to pending
+        // even when the retried NZB is skipped as an exact duplicate of existing `x.bin`.
+        store
+            .mark_segments_state_batch("nzo_exact_ph", 0, &[(2, SegmentState::Missing, 3)])
+            .unwrap();
+
+        // 3a. `merge_retry_nzb` re-uploading the exact same NZB (including permuted exact dup)
+        //     must insert ZERO duplicate rows, keep `bytes_total` unchanged, and reset missing
+        //     segments back to pending.
+        let added = store.merge_retry_nzb("nzo_exact_ph", &ph_nzb).unwrap();
+        assert_eq!(added, 0);
+        let after_exact_retry: Vec<(usize, String)> = store
+            .get_job_files("nzo_exact_ph")
+            .unwrap()
+            .into_iter()
+            .map(|f| (f.file_index, f.filename))
+            .collect();
+        assert_eq!(after_exact_retry, ph_files);
+        assert_eq!(
+            store.get_job("nzo_exact_ph").unwrap().unwrap().bytes_total,
+            1_800
+        );
+        let x_segs = store.get_file_segments("nzo_exact_ph", 0).unwrap();
+        assert!(x_segs
+            .iter()
+            .all(|s| s.state == SegmentState::Pending && s.attempts == 0));
+
+        // 3a-ii. `merge_retry_nzb_in_place_tx` (on the now-Queued job) also drops exact duplicates.
+        let in_place_added = store
+            .merge_retry_nzb_in_place_tx("nzo_exact_ph", &ph_nzb, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(in_place_added, 0);
+        assert_eq!(store.get_job_files("nzo_exact_ph").unwrap().len(), 3);
+
+        // 3b. `merge_retry_nzb` with a mixed retry NZB containing:
+        //     - exact dup of existing `same.bin` (`ps-1@ex`) twice (must NOT clobber or duplicate)
+        //     - replacement for existing `same.1.bin` (`ps-2-new@ex`) (must map to `same.1.bin`)
+        //     - brand new file `z.bin` + intra-NZB exact dup of `z.bin` + distinct `z.bin`
+        //       (must become `z.bin` and `z.1.bin` with no skipped suffix slot!)
+        let mixed_retry_nzb = crate::nzb::NzbDocument {
+            meta: Default::default(),
+            files: vec![
+                make_file_segs("same.bin", &[("ps-1@ex", 1, 300)]),
+                make_file_segs("same.bin", &[("ps-1@ex", 1, 300)]),
+                make_file_segs("same.bin", &[("ps-2-new@ex", 1, 550)]),
+                make_file_segs("z.bin", &[("z1@ex", 1, 200)]),
+                make_file_segs("z.bin", &[("z1@ex", 1, 200)]),
+                make_file_segs("z.bin", &[("z2@ex", 1, 250)]),
+            ],
+            content_hash: "h_mixed_retry".into(),
+        };
+        store
+            .merge_retry_nzb("nzo_exact_ph", &mixed_retry_nzb)
+            .unwrap();
+        let after_mixed: Vec<(usize, String)> = store
+            .get_job_files("nzo_exact_ph")
+            .unwrap()
+            .into_iter()
+            .map(|f| (f.file_index, f.filename))
+            .collect();
+        assert_eq!(
+            after_mixed,
+            vec![
+                (0, "x.bin".into()),
+                (1, "same.bin".into()),
+                (2, "same.1.bin".into()),
+                (3, "z.bin".into()),
+                (4, "z.1.bin".into()),
+            ]
+        );
+        // `same.bin` kept `ps-1@ex`, while `same.1.bin` got updated to `ps-2-new@ex`.
+        assert_eq!(
+            store.get_file_segments("nzo_exact_ph", 1).unwrap()[0].message_id,
+            "ps-1@ex"
+        );
+        assert_eq!(
+            store.get_file_segments("nzo_exact_ph", 2).unwrap()[0].message_id,
+            "ps-2-new@ex"
+        );
+        // Total = 1000 (x.bin) + 300 (same.bin) + 550 (same.1.bin) + 200 (z.bin) + 250 (z.1.bin)
+        assert_eq!(
+            store.get_job("nzo_exact_ph").unwrap().unwrap().bytes_total,
+            2_300
+        );
+
+        // 3c. Existing file marked `deleted = 1` does NOT block retrying those message-ids
+        //     under a fresh filename in `merge_retry_nzb`.
+        store.mark_job_file_deleted("nzo_exact_ph", 3).unwrap(); // delete `z.bin` (`z1@ex`)
+        let restore_nzb = crate::nzb::NzbDocument {
+            meta: Default::default(),
+            files: vec![make_file_segs("z_restored.bin", &[("z1@ex", 1, 200)])],
+            content_hash: "h_restore".into(),
+        };
+        let restored = store.merge_retry_nzb("nzo_exact_ph", &restore_nzb).unwrap();
+        assert_eq!(restored, 1);
+        let final_names: Vec<String> = store
+            .get_job_files("nzo_exact_ph")
+            .unwrap()
+            .into_iter()
+            .map(|f| f.filename)
+            .collect();
+        assert!(final_names.contains(&"z_restored.bin".to_string()));
+    }
+
+    #[test]
+    fn strip_dedup_filename_suffix_inverts_dedup_and_rejects_legitimate_numbers() {
+        use std::collections::HashSet;
+
+        // Positive cases
+        let positive_cases = [
+            ("x.1.bin", "x.bin"),
+            ("x.2.bin", "x.bin"),
+            ("x.12.bin", "x.bin"),
+            ("nr.part1.1.rar", "nr.part1.rar"),
+            ("nr.part01.1.rar", "nr.part01.rar"),
+            ("set.1.par2", "set.par2"),
+            ("set.1.vol0+8.par2", "set.vol0+8.par2"),
+            ("SET.2.VOL0+8.PAR2", "SET.VOL0+8.PAR2"),
+            ("set.1.vol00-08.par2", "set.vol00-08.par2"),
+            ("payload.1", "payload"),
+            ("PAYLOAD.2", "PAYLOAD"),
+            (".hidden.1", ".hidden"),
+            (".hidden.1.txt", ".hidden.txt"),
+            ("sub/x.2.bin", "sub/x.bin"),
+            ("sub\\X.3.BIN", "sub\\X.BIN"),
+            ("sub/payload.1", "sub/payload"),
+            ("sub/set.1.vol0+8.par2", "sub/set.vol0+8.par2"),
+            ("same.1.1.bin", "same.1.bin"),
+            ("archive.7z.1.001", "archive.7z.001"),
+            ("archive.1.r01", "archive.r01"),
+            ("foo.1.1", "foo.1"),
+            ("foo..1", "foo."),
+        ];
+        for (input, expected) in positive_cases {
+            assert_eq!(
+                strip_dedup_filename_suffix(input).as_deref(),
+                Some(expected),
+                "expected strip_dedup_filename_suffix({input:?}) == Some({expected:?})"
+            );
+        }
+
+        // Negative cases (must NEVER be stripped)
+        let negative_cases = [
+            "x.bin",
+            "nr.part1.rar",
+            "nr.part01.rar",
+            "set.par2",
+            "set.vol0+8.par2",
+            "archive.001",
+            "archive.7z.001",
+            "archive.r00",
+            "archive.r01",
+            "file.0.bin",
+            "file.01.bin",
+            "file.001.bin",
+            ".1",
+            ".1.bin",
+            ".1.vol0+8.par2",
+            "sub/.1",
+            "sub/",
+            "",
+            "payload",
+            ".hidden",
+            "foo.1.",
+            "x.999999999999999999999999999999.bin",
+        ];
+        for input in negative_cases {
+            assert_eq!(
+                strip_dedup_filename_suffix(input),
+                None,
+                "expected strip_dedup_filename_suffix({input:?}) == None"
+            );
+        }
+
+        // Exact inverse property over `deduplicate_job_filename` for diverse filenames.
+        let originals = [
+            "x.bin",
+            "nr.part1.rar",
+            "same.1.bin",
+            "payload",
+            ".hidden",
+            ".hidden.txt",
+            "sub/same.bin",
+            "sub\\SAME.BIN",
+            "set.par2",
+            "set.vol0+8.par2",
+            "SET.VOL0+8.PAR2",
+            "set.vol00-08.par2",
+            "archive.7z.001",
+            "archive.r01",
+            "foo.1",
+            "foo.",
+        ];
+        for orig in originals {
+            let mut used = HashSet::new();
+            let first = deduplicate_job_filename(orig, &mut used);
+            let second = deduplicate_job_filename(orig, &mut used);
+            let third = deduplicate_job_filename(orig, &mut used);
+            assert_eq!(first, orig);
+            assert_eq!(
+                strip_dedup_filename_suffix(&second).as_deref(),
+                Some(orig),
+                "second dedup {second:?} did not invert to {orig:?}"
+            );
+            assert_eq!(
+                strip_dedup_filename_suffix(&third).as_deref(),
+                Some(orig),
+                "third dedup {third:?} did not invert to {orig:?}"
+            );
+        }
     }
 }

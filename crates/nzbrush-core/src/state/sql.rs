@@ -443,6 +443,82 @@ pub fn deduplicate_job_filename(raw_name: &str, used_lower: &mut HashSet<String>
     }
 }
 
+fn is_valid_dedup_counter(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('0')
+        && s.bytes().all(|b| b.is_ascii_digit())
+        && s.parse::<usize>().is_ok_and(|n| n >= 1)
+}
+
+/// Inverse of [`deduplicate_job_filename`]: if `filename` has a numeric dedup suffix
+/// (e.g. `"x.1.bin"` -> `"x.bin"`, `"nr.part1.1.rar"` -> `"nr.part1.rar"`,
+/// `"set.1.vol0+8.par2"` -> `"set.vol0+8.par2"`, `"foo.1"` -> `"foo"`),
+/// return the unsuffixed base filename.
+///
+/// Preserves directory prefixes and rejects leading-zero or non-positive numbers so
+/// split-archive extensions (`.001`, `.r01`, `.7z.001`), zero suffixes (`file.0.bin`),
+/// and dotfiles (`.1`) are never stripped.
+pub fn strip_dedup_filename_suffix(filename: &str) -> Option<String> {
+    let (dir_prefix, leaf) = match filename.rfind(['/', '\\']) {
+        Some(pos) => (&filename[..=pos], &filename[pos + 1..]),
+        None => ("", filename),
+    };
+    if leaf.is_empty() {
+        return None;
+    }
+    let (stem, suffix) = split_dedup_stem_and_suffix(leaf);
+
+    // 1. Standard case: `<base>.<N><suffix>` (e.g. `x.1.bin`, `nr.part1.1.rar`,
+    //    `set.1.vol0+8.par2`, `archive.7z.1.001`, `.hidden.1.txt`).
+    if let Some((base_stem, counter)) = stem.rsplit_once('.') {
+        if !base_stem.is_empty() && is_valid_dedup_counter(counter) {
+            return Some(format!("{dir_prefix}{base_stem}{suffix}"));
+        }
+    }
+
+    // 2. Extensionless / dotfile case: `<base>.<N>` (e.g. `payload.1`, `.hidden.1`).
+    //    `split_dedup_stem_and_suffix` splits these into `(base, ".<N>")`.
+    if let Some(counter) = suffix.strip_prefix('.') {
+        if !stem.is_empty() && is_valid_dedup_counter(counter) {
+            return Some(format!("{dir_prefix}{stem}"));
+        }
+    }
+
+    None
+}
+
+/// Canonical non-empty sorted & deduplicated set of normalized segment Message-IDs for a file.
+///
+/// Returns `None` when no non-empty Message-IDs are present so synthetic empty-segment fixtures
+/// are never dropped as exact duplicates.
+pub(super) fn canonical_message_id_set<'a>(
+    message_ids: impl IntoIterator<Item = &'a str>,
+) -> Option<Vec<String>> {
+    let mut ids: Vec<String> = message_ids
+        .into_iter()
+        .map(|id| id.trim().trim_matches(|c| c == '<' || c == '>').trim())
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .collect();
+    if ids.is_empty() {
+        return None;
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    Some(ids)
+}
+
+pub(super) fn nzb_file_message_id_set(file: &NzbFile) -> Option<Vec<String>> {
+    canonical_message_id_set(file.segments.iter().map(|s| s.message_id.as_str()))
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct InsertedNzbStats {
+    pub kept_files: usize,
+    pub dropped_duplicate_files: usize,
+    pub kept_bytes: u64,
+}
+
 pub(super) fn insert_job_file_row(
     tx: &Transaction<'_>,
     nzo_id: &str,
@@ -472,16 +548,28 @@ pub(super) fn insert_nzb_files_and_segments(
     tx: &Transaction<'_>,
     nzo_id: &str,
     nzb: &NzbDocument,
-) -> Result<()> {
+) -> Result<InsertedNzbStats> {
     let mut file_stmt = tx.prepare_cached(INSERT_JOB_FILE_SQL).map_err(db_err)?;
     let mut seg16_stmt = tx
         .prepare_cached(INSERT_JOB_SEGMENTS_16_SQL)
         .map_err(db_err)?;
     let mut seg1_stmt = tx.prepare_cached(INSERT_JOB_SEGMENT_SQL).map_err(db_err)?;
     let mut used_lower: HashSet<String> = HashSet::with_capacity(nzb.files.len());
+    let mut seen_msg_id_sets: HashSet<Vec<String>> = HashSet::with_capacity(nzb.files.len());
+    let mut stats = InsertedNzbStats::default();
 
-    for (fidx, file) in nzb.files.iter().enumerate() {
-        let fidx_i64 = fidx as i64;
+    for file in &nzb.files {
+        if let Some(msg_id_set) = nzb_file_message_id_set(file) {
+            if !seen_msg_id_sets.insert(msg_id_set) {
+                stats.dropped_duplicate_files += 1;
+                continue;
+            }
+        }
+        let fidx_i64 = stats.kept_files as i64;
+        stats.kept_files += 1;
+        let declared_bytes = file.declared_bytes();
+        stats.kept_bytes = stats.kept_bytes.saturating_add(declared_bytes);
+
         let dedup_filename = deduplicate_job_filename(&file.filename, &mut used_lower);
         let groups_json = serde_json::to_string(&file.groups).unwrap_or_else(|_| "[]".into());
         file_stmt
@@ -492,7 +580,7 @@ pub(super) fn insert_nzb_files_and_segments(
                 file.subject,
                 file.poster,
                 file.date,
-                file.declared_bytes() as i64,
+                declared_bytes as i64,
                 groups_json,
                 file.is_par2() as i32,
                 file.is_par2_recovery_volume() as i32,
@@ -568,7 +656,7 @@ pub(super) fn insert_nzb_files_and_segments(
                 .map_err(db_err)?;
         }
     }
-    Ok(())
+    Ok(stats)
 }
 
 pub(super) fn persist_job_file_order(

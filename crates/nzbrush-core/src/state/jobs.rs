@@ -1,7 +1,8 @@
 use super::sql::{
-    db_err, deduplicate_job_filename, insert_job_file_row, insert_job_row,
-    insert_nzb_files_and_segments, normalized_filename_key, persist_job_file_order, query_rows,
-    row_to_fetching_job, row_to_job, row_to_job_file, row_to_segment, JOB_SELECT_COLS,
+    canonical_message_id_set, db_err, deduplicate_job_filename, insert_job_file_row,
+    insert_job_row, insert_nzb_files_and_segments, normalized_filename_key,
+    nzb_file_message_id_set, persist_job_file_order, query_rows, row_to_fetching_job, row_to_job,
+    row_to_job_file, row_to_segment, JOB_SELECT_COLS,
 };
 use super::*;
 use std::collections::HashSet;
@@ -12,7 +13,14 @@ impl StateStore {
         let tx = conn.transaction().map_err(db_err)?;
         let nzb_xml = nzb.to_xml();
         insert_job_row(&tx, job, &nzb_xml)?;
-        insert_nzb_files_and_segments(&tx, &job.nzo_id, nzb)?;
+        let stats = insert_nzb_files_and_segments(&tx, &job.nzo_id, nzb)?;
+        if stats.dropped_duplicate_files > 0 {
+            tx.execute(
+                "UPDATE jobs SET bytes_total = ?2, bytes_downloaded = MIN(bytes_downloaded, ?2) WHERE nzo_id = ?1",
+                params![job.nzo_id, stats.kept_bytes as i64],
+            )
+            .map_err(db_err)?;
+        }
         tx.commit().map_err(db_err)?;
         Ok(())
     }
@@ -158,7 +166,14 @@ impl StateStore {
         )
         .map_err(db_err)?;
 
-        insert_nzb_files_and_segments(&tx, &job.nzo_id, nzb)?;
+        let stats = insert_nzb_files_and_segments(&tx, &job.nzo_id, nzb)?;
+        if stats.dropped_duplicate_files > 0 {
+            tx.execute(
+                "UPDATE jobs SET bytes_total = ?2, bytes_downloaded = MIN(bytes_downloaded, ?2) WHERE nzo_id = ?1",
+                params![job.nzo_id, stats.kept_bytes as i64],
+            )
+            .map_err(db_err)?;
+        }
         tx.commit().map_err(db_err)?;
         Ok(true)
     }
@@ -849,6 +864,36 @@ impl StateStore {
             .map(|f| normalized_filename_key(&f.filename))
             .collect();
         let mut new_nzb_used_lower: HashSet<String> = HashSet::with_capacity(new_nzb.files.len());
+        let existing_segment_rows: Vec<(usize, String)> = query_rows(
+            tx,
+            "SELECT s.file_index, s.message_id
+             FROM job_segments s
+             INNER JOIN job_files f
+                 ON f.nzo_id = s.nzo_id AND f.file_index = s.file_index
+             WHERE s.nzo_id = ?1 AND f.deleted = 0",
+            params![nzo_id],
+            |r| Ok((r.get::<_, i64>(0)? as usize, r.get::<_, String>(1)?)),
+        )?;
+        let mut existing_ids_by_fidx: HashMap<usize, Vec<String>> = HashMap::new();
+        for (fidx, msg_id) in existing_segment_rows {
+            existing_ids_by_fidx.entry(fidx).or_default().push(msg_id);
+        }
+        let mut existing_msg_id_sets: HashMap<Vec<String>, String> =
+            HashMap::with_capacity(existing_ids_by_fidx.len());
+        for f in &existing_files {
+            if f.deleted {
+                continue;
+            }
+            if let Some(raw_ids) = existing_ids_by_fidx.get(&f.file_index) {
+                if let Some(sig) = canonical_message_id_set(raw_ids.iter().map(String::as_str)) {
+                    existing_msg_id_sets
+                        .entry(sig)
+                        .or_insert_with(|| f.filename.clone());
+                }
+            }
+        }
+        let mut new_nzb_seen_msg_id_sets: HashSet<Vec<String>> =
+            HashSet::with_capacity(new_nzb.files.len());
         let mut next_fidx = existing_files
             .iter()
             .map(|f| f.file_index + 1)
@@ -872,6 +917,20 @@ impl StateStore {
                 .map_err(db_err)?;
 
             for file in &new_nzb.files {
+                if let Some(msg_id_set) = nzb_file_message_id_set(file) {
+                    if !new_nzb_seen_msg_id_sets.insert(msg_id_set.clone()) {
+                        // Exact duplicate `<file>` within `new_nzb` — skip completely
+                        // without consuming a filename dedup suffix slot.
+                        continue;
+                    }
+                    if let Some(existing_filename) = existing_msg_id_sets.get(&msg_id_set) {
+                        // Already present as a non-deleted file in this job. Reserve its
+                        // existing filename in `new_nzb_used_lower` so any distinct later
+                        // same-named file in `new_nzb` maps to the next dedup slot.
+                        new_nzb_used_lower.insert(normalized_filename_key(existing_filename));
+                        continue;
+                    }
+                }
                 let candidate_name =
                     deduplicate_job_filename(&file.filename, &mut new_nzb_used_lower);
                 let fidx = if let Some(&idx) = by_name.get(&candidate_name) {
@@ -937,7 +996,8 @@ impl StateStore {
         }
 
         tx.execute(
-            "UPDATE jobs SET bytes_total = ?2, status = 'Queued', paused = 0, fail_message = '',
+            "UPDATE jobs SET bytes_total = ?2, bytes_downloaded = MIN(bytes_downloaded, ?2),
+                             status = 'Queued', paused = 0, fail_message = '',
                              completed_at = NULL, published = 0, retry_count = retry_count + 1
              WHERE nzo_id = ?1 AND published = 0",
             params![nzo_id, total],
