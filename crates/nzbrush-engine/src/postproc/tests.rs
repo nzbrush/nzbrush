@@ -4172,3 +4172,889 @@ async fn file_has_incomplete_assembly_and_step1b_rar5_rr_unit_coverage() {
         other => panic!("expected Completed after Step 1b RAR5 RR repair, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn completeness_gate_blocks_incomplete_files_at_pp_download() {
+    use nzbrush_core::config::Priority;
+    use nzbrush_core::nzb::{NzbDocument, NzbFile, NzbMeta, NzbSegment};
+    use nzbrush_core::par2::create_par2_set;
+    use nzbrush_core::state::{JobSource, SegmentState};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let orig: Vec<u8> = (0..12_288).map(|i| ((i * 59 + 19) & 0xFF) as u8).collect();
+
+    let make_env = |tag: &str, file_specs: &[(&str, &[u32])]| {
+        let base = tmp.path().join(tag);
+        let cfg = Config::with_base_dir(&base);
+        let work_dir = cfg.download_dir.join(tag);
+        std::fs::create_dir_all(&work_dir).unwrap();
+        std::fs::create_dir_all(&cfg.complete_dir).unwrap();
+        std::fs::create_dir_all(&cfg.admin_dir).unwrap();
+        let store = Arc::new(StateStore::open(cfg.admin_dir.join("state.sqlite")).unwrap());
+        let job = JobRecord {
+            nzo_id: format!("nzo_{tag}"),
+            name: tag.to_string(),
+            source: JobSource {
+                kind: "local".into(),
+                origin: "test".into(),
+                original_filename: Some(format!("{tag}.nzb")),
+            },
+            category: "Default".into(),
+            priority: Priority::Normal,
+            pp_level: PostProcessLevel::Download,
+            script: "None".into(),
+            password: None,
+            status: JobStatus::Verifying,
+            paused: false,
+            fail_message: String::new(),
+            recovered_incomplete: false,
+            recovered_files: 0,
+            recovered_segments: 0,
+            warnings: Vec::new(),
+            content_hash: format!("hash_{tag}"),
+            failure_url: None,
+            work_dir,
+            final_dir: None,
+            queue_order: 0,
+            created_at: 1_700_000_000,
+            completed_at: None,
+            bytes_total: 0,
+            bytes_downloaded: 0,
+            post_date: None,
+            retry_count: 0,
+            pre_check_done: false,
+            duplicate_of: None,
+            published: false,
+            stage_log: Vec::new(),
+        };
+        let files: Vec<NzbFile> = file_specs
+            .iter()
+            .enumerate()
+            .map(|(fidx, (fname, seg_nums))| NzbFile {
+                poster: "t@e".into(),
+                date: 1_700_000_000,
+                subject: format!("\"{fname}\" yEnc (1/{})", seg_nums.len()),
+                filename: (*fname).to_string(),
+                groups: vec!["alt.binaries.test".into()],
+                segments: seg_nums
+                    .iter()
+                    .map(|&snum| NzbSegment {
+                        number: snum,
+                        bytes: 4096,
+                        message_id: format!("{tag}_f{fidx}_s{snum}@test"),
+                    })
+                    .collect(),
+            })
+            .collect();
+        let nzb = NzbDocument {
+            meta: NzbMeta::default(),
+            files,
+            content_hash: format!("hash_{tag}"),
+        };
+        store.insert_job(&job, &nzb).unwrap();
+        (cfg, store, job)
+    };
+
+    // 1. Missing NNTP segment at `pp=Download` MUST fail even when PAR2 index + recovery exist,
+    //    and MUST NOT repair, delete, or mutate files in `work_dir`.
+    {
+        let (cfg, store, mut job) = make_env(
+            "pp_dl_missing_seg",
+            &[
+                ("x.bin", &[1, 2, 3]),
+                ("x.par2", &[1]),
+                ("x.vol0+4.par2", &[1]),
+            ],
+        );
+        let x_path = job.work_dir.join("x.bin");
+        std::fs::write(&x_path, &orig).unwrap();
+        create_par2_set(
+            std::slice::from_ref(&x_path),
+            &job.work_dir,
+            "x",
+            2048,
+            &[(0, 4)],
+        )
+        .unwrap();
+        let mut damaged = orig.clone();
+        damaged[4096..8192].fill(0);
+        std::fs::write(&x_path, &damaged).unwrap();
+        store
+            .mark_segments_verified_batch(
+                &job.nzo_id,
+                0,
+                &[(1, 0, 4096, 0), (3, 8192, 4096, 0)],
+                8192,
+            )
+            .unwrap();
+        store
+            .mark_segments_state_batch(&job.nzo_id, 0, &[(2, SegmentState::Missing, 1)])
+            .unwrap();
+        store
+            .update_job_file_meta(&job.nzo_id, 0, Some(orig.len() as u64), None, false)
+            .unwrap();
+
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            10,
+            orig.len() as u64,
+            None,
+            None,
+            None,
+            &NoopPar2Fetcher,
+            &FaultInjector::new(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+        match res {
+            PostProcResult::Failed { reason, .. } => {
+                assert!(
+                    reason.contains("x.bin") && reason.contains("1/3 segments missing"),
+                    "unexpected failure reason: {reason}"
+                );
+                assert_eq!(
+                    std::fs::read(&x_path).unwrap(),
+                    damaged,
+                    "pp=Download must not mutate or repair x.bin"
+                );
+                assert!(job.work_dir.join("x.par2").is_file());
+            }
+            other => panic!("expected Failed at pp=Download for missing segment, got {other:?}"),
+        }
+    }
+
+    // 2. Incomplete assembly (`!completed && all_listed_segs_verified`) at `pp=Download` MUST fail
+    //    even when PAR2 files exist in `work_dir`, and preserve files untouched.
+    {
+        let (cfg, store, mut job) = make_env(
+            "pp_dl_incomplete_asm",
+            &[
+                ("x.bin", &[1, 3]),
+                ("x.par2", &[1]),
+                ("x.vol0+4.par2", &[1]),
+            ],
+        );
+        let x_path = job.work_dir.join("x.bin");
+        std::fs::write(&x_path, &orig).unwrap();
+        create_par2_set(
+            std::slice::from_ref(&x_path),
+            &job.work_dir,
+            "x",
+            2048,
+            &[(0, 4)],
+        )
+        .unwrap();
+        let mut damaged = orig.clone();
+        damaged[4096..8192].fill(0);
+        std::fs::write(&x_path, &damaged).unwrap();
+        store
+            .mark_segments_verified_batch(
+                &job.nzo_id,
+                0,
+                &[(1, 0, 4096, 0), (3, 8192, 4096, 0)],
+                8192,
+            )
+            .unwrap();
+        store
+            .update_job_file_meta(&job.nzo_id, 0, Some(orig.len() as u64), None, false)
+            .unwrap();
+
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            10,
+            orig.len() as u64,
+            None,
+            None,
+            None,
+            &NoopPar2Fetcher,
+            &FaultInjector::new(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+        match res {
+            PostProcResult::Failed { reason, .. } => {
+                assert!(
+                    reason.contains("x.bin") && reason.contains("incomplete assembly"),
+                    "unexpected failure reason: {reason}"
+                );
+                assert_eq!(
+                    std::fs::read(&x_path).unwrap(),
+                    damaged,
+                    "pp=Download must not mutate x.bin on incomplete assembly"
+                );
+            }
+            other => {
+                panic!("expected Failed at pp=Download for incomplete assembly, got {other:?}")
+            }
+        }
+    }
+
+    // 3. At `pp=Download`, damaged duplicate `x.1.bin` alongside intact `x.bin` MUST FAIL without
+    //    deleting or renaming either file (no repair/dup-cleanup mutations at `pp=Download`).
+    {
+        let (cfg, store, mut job) = make_env(
+            "pp_dl_no_dup_mutation",
+            &[("x.bin", &[1, 2, 3]), ("x.bin", &[1, 2, 3])],
+        );
+        let base_path = job.work_dir.join("x.bin");
+        let dup_path = job.work_dir.join("x.1.bin");
+        let mut damaged = orig.clone();
+        damaged[4096..8192].fill(0);
+        std::fs::write(&base_path, &orig).unwrap();
+        std::fs::write(&dup_path, &damaged).unwrap();
+
+        store
+            .mark_segments_verified_batch(
+                &job.nzo_id,
+                0,
+                &[(1, 0, 4096, 0), (2, 4096, 4096, 0), (3, 8192, 4096, 0)],
+                orig.len() as u64,
+            )
+            .unwrap();
+        store
+            .update_job_file_meta(&job.nzo_id, 0, Some(orig.len() as u64), None, true)
+            .unwrap();
+        store
+            .mark_segments_verified_batch(
+                &job.nzo_id,
+                1,
+                &[(1, 0, 4096, 0), (3, 8192, 4096, 0)],
+                8192,
+            )
+            .unwrap();
+        store
+            .mark_segments_state_batch(&job.nzo_id, 1, &[(2, SegmentState::Missing, 1)])
+            .unwrap();
+        store
+            .update_job_file_meta(&job.nzo_id, 1, Some(orig.len() as u64), None, false)
+            .unwrap();
+
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            10,
+            (orig.len() * 2) as u64,
+            None,
+            None,
+            None,
+            &NoopPar2Fetcher,
+            &FaultInjector::new(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+        match res {
+            PostProcResult::Failed { reason, .. } => {
+                assert!(reason.contains("x.1.bin"), "unexpected reason: {reason}");
+                assert_eq!(std::fs::read(&base_path).unwrap(), orig);
+                assert_eq!(
+                    std::fs::read(&dup_path).unwrap(),
+                    damaged,
+                    "pp=Download must never delete or mutate duplicate files"
+                );
+            }
+            other => panic!("expected Failed at pp=Download for damaged duplicate, got {other:?}"),
+        }
+    }
+
+    // 4. Intact completed data file alongside missing ignored `.nfo` and missing `.par2`
+    //    succeeds cleanly at `pp=Download`.
+    {
+        let (cfg, store, mut job) = make_env(
+            "pp_dl_intact_ok",
+            &[("x.bin", &[1, 2, 3]), ("notes.nfo", &[1]), ("x.par2", &[1])],
+        );
+        std::fs::write(job.work_dir.join("x.bin"), &orig).unwrap();
+        store
+            .mark_segments_verified_batch(
+                &job.nzo_id,
+                0,
+                &[(1, 0, 4096, 0), (2, 4096, 4096, 0), (3, 8192, 4096, 0)],
+                orig.len() as u64,
+            )
+            .unwrap();
+        store
+            .update_job_file_meta(&job.nzo_id, 0, Some(orig.len() as u64), None, true)
+            .unwrap();
+        store
+            .mark_segments_state_batch(&job.nzo_id, 1, &[(1, SegmentState::Missing, 1)])
+            .unwrap();
+        store
+            .mark_segments_state_batch(&job.nzo_id, 2, &[(1, SegmentState::Missing, 1)])
+            .unwrap();
+
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            10,
+            orig.len() as u64,
+            None,
+            None,
+            None,
+            &NoopPar2Fetcher,
+            &FaultInjector::new(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+        match res {
+            PostProcResult::Completed { final_dir, .. } => {
+                assert_eq!(std::fs::read(final_dir.join("x.bin")).unwrap(), orig);
+            }
+            other => panic!("expected Completed at pp=Download for intact x.bin, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn completeness_gate_recovers_intact_dedup_duplicate_without_par2_dm10_dm11_dm12() {
+    use nzbrush_core::config::Priority;
+    use nzbrush_core::nzb::{NzbDocument, NzbFile, NzbMeta, NzbSegment};
+    use nzbrush_core::state::{JobSource, SegmentState};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let content_a: Vec<u8> = (0..16_384).map(|i| ((i * 43 + 7) & 0xFF) as u8).collect();
+    let content_b: Vec<u8> = (0..16_384).map(|i| ((i * 97 + 29) & 0xFF) as u8).collect();
+
+    let make_env = |tag: &str, pp_level: PostProcessLevel, file_specs: &[(&str, &[u32])]| {
+        let base = tmp.path().join(tag);
+        let cfg = Config::with_base_dir(&base);
+        let work_dir = cfg.download_dir.join(tag);
+        std::fs::create_dir_all(&work_dir).unwrap();
+        std::fs::create_dir_all(&cfg.complete_dir).unwrap();
+        std::fs::create_dir_all(&cfg.admin_dir).unwrap();
+        let store = Arc::new(StateStore::open(cfg.admin_dir.join("state.sqlite")).unwrap());
+        let job = JobRecord {
+            nzo_id: format!("nzo_{tag}"),
+            name: tag.to_string(),
+            source: JobSource {
+                kind: "local".into(),
+                origin: "test".into(),
+                original_filename: Some(format!("{tag}.nzb")),
+            },
+            category: "Default".into(),
+            priority: Priority::Normal,
+            pp_level,
+            script: "None".into(),
+            password: None,
+            status: JobStatus::Verifying,
+            paused: false,
+            fail_message: String::new(),
+            recovered_incomplete: false,
+            recovered_files: 0,
+            recovered_segments: 0,
+            warnings: Vec::new(),
+            content_hash: format!("hash_{tag}"),
+            failure_url: None,
+            work_dir,
+            final_dir: None,
+            queue_order: 0,
+            created_at: 1_700_000_000,
+            completed_at: None,
+            bytes_total: 0,
+            bytes_downloaded: 0,
+            post_date: None,
+            retry_count: 0,
+            pre_check_done: false,
+            duplicate_of: None,
+            published: false,
+            stage_log: Vec::new(),
+        };
+        let files: Vec<NzbFile> = file_specs
+            .iter()
+            .enumerate()
+            .map(|(fidx, (fname, seg_nums))| NzbFile {
+                poster: "t@e".into(),
+                date: 1_700_000_000,
+                subject: format!("\"{fname}\" yEnc (1/{})", seg_nums.len()),
+                filename: (*fname).to_string(),
+                groups: vec!["alt.binaries.test".into()],
+                segments: seg_nums
+                    .iter()
+                    .map(|&snum| NzbSegment {
+                        number: snum,
+                        bytes: 4096,
+                        message_id: format!("{tag}_f{fidx}_s{snum}@test"),
+                    })
+                    .collect(),
+            })
+            .collect();
+        let nzb = NzbDocument {
+            meta: NzbMeta::default(),
+            files,
+            content_hash: format!("hash_{tag}"),
+        };
+        store.insert_job(&job, &nzb).unwrap();
+        (cfg, store, job)
+    };
+
+    let mark_intact_4seg = |store: &StateStore, nzo_id: &str, file_index: usize| {
+        store
+            .mark_segments_verified_batch(
+                nzo_id,
+                file_index,
+                &[
+                    (1, 0, 4096, 0),
+                    (2, 4096, 4096, 0),
+                    (3, 8192, 4096, 0),
+                    (4, 12_288, 4096, 0),
+                ],
+                16_384,
+            )
+            .unwrap();
+        store
+            .update_job_file_meta(nzo_id, file_index, Some(16_384), None, true)
+            .unwrap();
+    };
+
+    // 1. dm10: `x.bin` intact completed, `x.1.bin` missing seg 3, NO PAR2 -> removes damaged
+    //    `x.1.bin` and publishes clean `x.bin`.
+    {
+        let (cfg, store, mut job) = make_env(
+            "dm10_no_par2",
+            PostProcessLevel::Delete,
+            &[("x.bin", &[1, 2, 3, 4]), ("x.bin", &[1, 2, 3, 4])],
+        );
+        let mut damaged = content_a.clone();
+        damaged[8192..12_288].fill(0);
+        std::fs::write(job.work_dir.join("x.bin"), &content_a).unwrap();
+        std::fs::write(job.work_dir.join("x.1.bin"), &damaged).unwrap();
+        mark_intact_4seg(&store, &job.nzo_id, 0);
+        store
+            .mark_segments_verified_batch(
+                &job.nzo_id,
+                1,
+                &[(1, 0, 4096, 0), (2, 4096, 4096, 0), (4, 12_288, 4096, 0)],
+                12_288,
+            )
+            .unwrap();
+        store
+            .mark_segments_state_batch(&job.nzo_id, 1, &[(3, SegmentState::Missing, 1)])
+            .unwrap();
+        store
+            .update_job_file_meta(&job.nzo_id, 1, Some(16_384), None, false)
+            .unwrap();
+
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            10,
+            32_768,
+            None,
+            None,
+            None,
+            &NoopPar2Fetcher,
+            &FaultInjector::new(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+        match res {
+            PostProcResult::Completed { final_dir, .. } => {
+                assert_eq!(std::fs::read(final_dir.join("x.bin")).unwrap(), content_a);
+                assert!(!final_dir.join("x.1.bin").exists());
+                let slog = serde_json::to_string(&job.stage_log).unwrap();
+                assert!(
+                    slog.contains("Removed damaged duplicate 'x.1.bin'"),
+                    "stage log should record dm10 cleanup: {slog}"
+                );
+            }
+            other => panic!("dm10: expected Completed, got {other:?}"),
+        }
+    }
+
+    // 2. dm11: `x.bin` missing seg 2, `x.1.bin` intact completed, NO PAR2 (at `pp=Repair`) ->
+    //    replaces damaged `x.bin` with intact `x.1.bin` and publishes byte-exact `x.bin`.
+    {
+        let (cfg, store, mut job) = make_env(
+            "dm11_no_par2",
+            PostProcessLevel::Repair,
+            &[("x.bin", &[1, 2, 3, 4]), ("x.bin", &[1, 2, 3, 4])],
+        );
+        let mut damaged = content_a.clone();
+        damaged[4096..8192].fill(0);
+        std::fs::write(job.work_dir.join("x.bin"), &damaged).unwrap();
+        std::fs::write(job.work_dir.join("x.1.bin"), &content_a).unwrap();
+        store
+            .mark_segments_verified_batch(
+                &job.nzo_id,
+                0,
+                &[(1, 0, 4096, 0), (3, 8192, 4096, 0), (4, 12_288, 4096, 0)],
+                12_288,
+            )
+            .unwrap();
+        store
+            .mark_segments_state_batch(&job.nzo_id, 0, &[(2, SegmentState::Missing, 1)])
+            .unwrap();
+        store
+            .update_job_file_meta(&job.nzo_id, 0, Some(16_384), None, false)
+            .unwrap();
+        mark_intact_4seg(&store, &job.nzo_id, 1);
+
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            10,
+            32_768,
+            None,
+            None,
+            None,
+            &NoopPar2Fetcher,
+            &FaultInjector::new(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+        match res {
+            PostProcResult::Completed { final_dir, .. } => {
+                assert_eq!(std::fs::read(final_dir.join("x.bin")).unwrap(), content_a);
+                assert!(!final_dir.join("x.1.bin").exists());
+                let slog = serde_json::to_string(&job.stage_log).unwrap();
+                assert!(
+                    slog.contains(
+                        "Replaced damaged 'x.bin' with verified intact duplicate 'x.1.bin'"
+                    ),
+                    "stage log should record dm11 replacement: {slog}"
+                );
+            }
+            other => panic!("dm11: expected Completed, got {other:?}"),
+        }
+    }
+
+    // 3. dm12: `x.bin` intact completed, `x.1.bin` incomplete assembly (omitted NZB seg 3, all
+    //    listed segs Verified, `completed=false`), NO PAR2 -> removes damaged `x.1.bin`.
+    {
+        let (cfg, store, mut job) = make_env(
+            "dm12_no_par2",
+            PostProcessLevel::Delete,
+            &[("x.bin", &[1, 2, 3, 4]), ("x.bin", &[1, 2, 4])],
+        );
+        let mut damaged = content_a.clone();
+        damaged[8192..12_288].fill(0);
+        std::fs::write(job.work_dir.join("x.bin"), &content_a).unwrap();
+        std::fs::write(job.work_dir.join("x.1.bin"), &damaged).unwrap();
+        mark_intact_4seg(&store, &job.nzo_id, 0);
+        store
+            .mark_segments_verified_batch(
+                &job.nzo_id,
+                1,
+                &[(1, 0, 4096, 0), (2, 4096, 4096, 0), (4, 12_288, 4096, 0)],
+                12_288,
+            )
+            .unwrap();
+        store
+            .update_job_file_meta(&job.nzo_id, 1, Some(16_384), None, false)
+            .unwrap();
+
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            10,
+            32_768,
+            None,
+            None,
+            None,
+            &NoopPar2Fetcher,
+            &FaultInjector::new(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+        match res {
+            PostProcResult::Completed { final_dir, .. } => {
+                assert_eq!(std::fs::read(final_dir.join("x.bin")).unwrap(), content_a);
+                assert!(!final_dir.join("x.1.bin").exists());
+                let slog = serde_json::to_string(&job.stage_log).unwrap();
+                assert!(
+                    slog.contains(
+                        "Removed damaged duplicate 'x.1.bin' (incomplete assembly / missing NZB segment; verified base 'x.bin')"
+                    ),
+                    "stage log should record dm12 cleanup: {slog}"
+                );
+            }
+            other => panic!("dm12: expected Completed, got {other:?}"),
+        }
+    }
+
+    // 4. 3-copy case: `x.bin` damaged, `x.1.bin` damaged, `x.2.bin` intact -> removes `x.1.bin`,
+    //    renames `x.2.bin -> x.bin`, and publishes a single clean `x.bin`.
+    {
+        let (cfg, store, mut job) = make_env(
+            "three_copy_no_par2",
+            PostProcessLevel::Delete,
+            &[
+                ("x.bin", &[1, 2, 3, 4]),
+                ("x.bin", &[1, 2, 3, 4]),
+                ("x.bin", &[1, 2, 3, 4]),
+            ],
+        );
+        let mut damaged_primary = content_a.clone();
+        damaged_primary[4096..8192].fill(0);
+        let mut damaged_dup = content_a.clone();
+        damaged_dup[8192..12_288].fill(0);
+        std::fs::write(job.work_dir.join("x.bin"), &damaged_primary).unwrap();
+        std::fs::write(job.work_dir.join("x.1.bin"), &damaged_dup).unwrap();
+        std::fs::write(job.work_dir.join("x.2.bin"), &content_a).unwrap();
+
+        store
+            .mark_segments_verified_batch(
+                &job.nzo_id,
+                0,
+                &[(1, 0, 4096, 0), (3, 8192, 4096, 0), (4, 12_288, 4096, 0)],
+                12_288,
+            )
+            .unwrap();
+        store
+            .mark_segments_state_batch(&job.nzo_id, 0, &[(2, SegmentState::Missing, 1)])
+            .unwrap();
+        store
+            .update_job_file_meta(&job.nzo_id, 0, Some(16_384), None, false)
+            .unwrap();
+
+        store
+            .mark_segments_verified_batch(
+                &job.nzo_id,
+                1,
+                &[(1, 0, 4096, 0), (2, 4096, 4096, 0), (4, 12_288, 4096, 0)],
+                12_288,
+            )
+            .unwrap();
+        store
+            .mark_segments_state_batch(&job.nzo_id, 1, &[(3, SegmentState::Missing, 1)])
+            .unwrap();
+        store
+            .update_job_file_meta(&job.nzo_id, 1, Some(16_384), None, false)
+            .unwrap();
+
+        mark_intact_4seg(&store, &job.nzo_id, 2);
+
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            10,
+            49_152,
+            None,
+            None,
+            None,
+            &NoopPar2Fetcher,
+            &FaultInjector::new(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+        match res {
+            PostProcResult::Completed {
+                final_dir,
+                final_files,
+                ..
+            } => {
+                assert_eq!(final_files.len(), 1, "must publish exactly one clean file");
+                assert_eq!(std::fs::read(final_dir.join("x.bin")).unwrap(), content_a);
+                assert!(!final_dir.join("x.1.bin").exists());
+                assert!(!final_dir.join("x.2.bin").exists());
+                let slog = serde_json::to_string(&job.stage_log).unwrap();
+                assert!(
+                    slog.contains("Removed damaged duplicate 'x.1.bin'"),
+                    "stage log should record Case A removal of x.1.bin: {slog}"
+                );
+                assert!(
+                    slog.contains(
+                        "Replaced damaged 'x.bin' with verified intact duplicate 'x.2.bin'"
+                    ),
+                    "stage log should record Case B replacement with x.2.bin: {slog}"
+                );
+            }
+            other => panic!("3-copy: expected Completed, got {other:?}"),
+        }
+    }
+
+    // 5a. Negative control (`dm5` without PAR2, Case A & Case B): different content -> MUST FAIL
+    //     and preserve BOTH files untouched.
+    for (tag, primary_damaged) in [("dm5_no_par2_case_a", false), ("dm5_no_par2_case_b", true)] {
+        let (cfg, store, mut job) = make_env(
+            tag,
+            PostProcessLevel::Delete,
+            &[("x.bin", &[1, 2, 3, 4]), ("x.bin", &[1, 2, 3, 4])],
+        );
+        let base_path = job.work_dir.join("x.bin");
+        let dup_path = job.work_dir.join("x.1.bin");
+        if primary_damaged {
+            let mut damaged_a = content_a.clone();
+            damaged_a[4096..8192].fill(0);
+            std::fs::write(&base_path, &damaged_a).unwrap();
+            std::fs::write(&dup_path, &content_b).unwrap();
+            store
+                .mark_segments_verified_batch(
+                    &job.nzo_id,
+                    0,
+                    &[(1, 0, 4096, 0), (3, 8192, 4096, 0), (4, 12_288, 4096, 0)],
+                    12_288,
+                )
+                .unwrap();
+            store
+                .mark_segments_state_batch(&job.nzo_id, 0, &[(2, SegmentState::Missing, 1)])
+                .unwrap();
+            store
+                .update_job_file_meta(&job.nzo_id, 0, Some(16_384), None, false)
+                .unwrap();
+            mark_intact_4seg(&store, &job.nzo_id, 1);
+        } else {
+            let mut damaged_b = content_b.clone();
+            damaged_b[8192..12_288].fill(0);
+            std::fs::write(&base_path, &content_a).unwrap();
+            std::fs::write(&dup_path, &damaged_b).unwrap();
+            mark_intact_4seg(&store, &job.nzo_id, 0);
+            store
+                .mark_segments_verified_batch(
+                    &job.nzo_id,
+                    1,
+                    &[(1, 0, 4096, 0), (2, 4096, 4096, 0), (4, 12_288, 4096, 0)],
+                    12_288,
+                )
+                .unwrap();
+            store
+                .mark_segments_state_batch(&job.nzo_id, 1, &[(3, SegmentState::Missing, 1)])
+                .unwrap();
+            store
+                .update_job_file_meta(&job.nzo_id, 1, Some(16_384), None, false)
+                .unwrap();
+        }
+
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            10,
+            32_768,
+            None,
+            None,
+            None,
+            &NoopPar2Fetcher,
+            &FaultInjector::new(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+        match res {
+            PostProcResult::Failed { reason, .. } => {
+                let expected = if primary_damaged { "x.bin" } else { "x.1.bin" };
+                assert!(reason.contains(expected), "{tag}: {reason}");
+                assert!(base_path.is_file(), "{tag}: x.bin must be preserved");
+                assert!(dup_path.is_file(), "{tag}: x.1.bin must be preserved");
+            }
+            other => panic!("{tag}: expected Failed for distinct content, got {other:?}"),
+        }
+    }
+
+    // 5b. Negative control (`z1` without PAR2, Case A & Case B): zero-only verified segment ->
+    //     MUST FAIL and preserve BOTH files untouched.
+    let mut base_with_zero_tail = content_a.clone();
+    base_with_zero_tail[12_288..16_384].fill(0);
+    let all_zero_file = vec![0u8; 16_384];
+    for (tag, primary_damaged) in [("z1_no_par2_case_a", false), ("z1_no_par2_case_b", true)] {
+        let (cfg, store, mut job) = make_env(
+            tag,
+            PostProcessLevel::Delete,
+            &[("same.bin", &[1, 2, 3, 4]), ("same.bin", &[1, 2, 3, 4])],
+        );
+        let base_path = job.work_dir.join("same.bin");
+        let dup_path = job.work_dir.join("same.1.bin");
+        let (intact_idx, damaged_idx) = if primary_damaged { (1, 0) } else { (0, 1) };
+        if primary_damaged {
+            std::fs::write(&base_path, &all_zero_file).unwrap();
+            std::fs::write(&dup_path, &base_with_zero_tail).unwrap();
+        } else {
+            std::fs::write(&base_path, &base_with_zero_tail).unwrap();
+            std::fs::write(&dup_path, &all_zero_file).unwrap();
+        }
+        mark_intact_4seg(&store, &job.nzo_id, intact_idx);
+        store
+            .mark_segments_state_batch(
+                &job.nzo_id,
+                damaged_idx,
+                &[
+                    (1, SegmentState::Missing, 1),
+                    (2, SegmentState::Missing, 1),
+                    (3, SegmentState::Missing, 1),
+                ],
+            )
+            .unwrap();
+        store
+            .mark_segments_verified_batch(&job.nzo_id, damaged_idx, &[(4, 12_288, 4096, 0)], 4096)
+            .unwrap();
+        store
+            .update_job_file_meta(&job.nzo_id, damaged_idx, Some(16_384), None, false)
+            .unwrap();
+
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            10,
+            32_768,
+            None,
+            None,
+            None,
+            &NoopPar2Fetcher,
+            &FaultInjector::new(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+        match res {
+            PostProcResult::Failed { reason, .. } => {
+                let expected = if primary_damaged {
+                    "same.bin"
+                } else {
+                    "same.1.bin"
+                };
+                assert!(reason.contains(expected), "{tag}: {reason}");
+                assert!(base_path.is_file(), "{tag}: same.bin must be preserved");
+                assert!(dup_path.is_file(), "{tag}: same.1.bin must be preserved");
+            }
+            other => panic!("{tag}: expected Failed for zero-only verified seg, got {other:?}"),
+        }
+    }
+}

@@ -499,6 +499,189 @@ fn append_repair_stage_actions(stages: &mut Vec<StageLogEntry>, actions: Vec<Str
     }
 }
 
+fn dedup_base_key(filename: &str) -> String {
+    strip_dedup_filename_suffix(filename)
+        .unwrap_or_else(|| filename.to_string())
+        .replace('\\', "/")
+        .to_lowercase()
+}
+
+#[derive(Clone)]
+struct IntactSiblingCandidate {
+    filename: String,
+    file_index: Option<usize>,
+    path: PathBuf,
+    is_par2_covered: bool,
+    is_rar_repaired: bool,
+}
+
+struct VerifiedDamagedDuplicate {
+    dup_name: String,
+    dup_file_index: usize,
+    ref_name: String,
+    dup_path: PathBuf,
+    incomplete_segs: usize,
+    total_segs: usize,
+    ref_is_par2: bool,
+}
+
+struct VerifiedPrimaryReplacement {
+    damaged_name: String,
+    damaged_file_index: usize,
+    damaged_path: PathBuf,
+    ref_name: String,
+    ref_file_index: Option<usize>,
+    ref_path: PathBuf,
+    incomplete_segs: usize,
+    total_segs: usize,
+    ref_is_par2: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_intact_sibling_candidates(
+    store: &StateStore,
+    nzo_id: &str,
+    work_dir: &Path,
+    job_files: &[JobFileRecord],
+    par2_covered_paths: &HashSet<PathBuf>,
+    rar_repaired_paths: &HashSet<PathBuf>,
+    broken_output_files: &HashSet<PathBuf>,
+    par2_broken_covered_paths: &HashSet<PathBuf>,
+    par2_detected_paths: &HashSet<PathBuf>,
+    claimed_protected_paths: &HashSet<PathBuf>,
+) -> Result<HashMap<String, Vec<IntactSiblingCandidate>>> {
+    let mut map: HashMap<String, Vec<IntactSiblingCandidate>> = HashMap::new();
+    let push_candidate = |buckets: &mut HashMap<String, Vec<IntactSiblingCandidate>>,
+                          key: String,
+                          cand: IntactSiblingCandidate| {
+        let bucket = buckets.entry(key).or_default();
+        if !bucket
+            .iter()
+            .any(|existing| paths_refer_to_same_file(&existing.path, &cand.path))
+        {
+            bucket.push(cand);
+        }
+    };
+
+    for other in job_files {
+        if other.deleted || other.is_par2 || other.is_par2_recovery {
+            continue;
+        }
+        if is_rar_rev_file(Path::new(&other.filename)) {
+            continue;
+        }
+        let other_path = work_dir.join(&other.filename);
+        if !other_path.is_file() {
+            continue;
+        }
+        if path_matches_path_set(broken_output_files, &other_path)
+            || path_matches_path_set(par2_broken_covered_paths, &other_path)
+        {
+            continue;
+        }
+        if path_matches_path_set(par2_detected_paths, &other_path)
+            && !path_matches_path_set(claimed_protected_paths, &other_path)
+        {
+            continue;
+        }
+        let is_par2_covered = path_matches_path_set(par2_covered_paths, &other_path);
+        let is_rar_repaired = path_matches_path_set(rar_repaired_paths, &other_path);
+        let is_completed_intact = if !is_par2_covered && !is_rar_repaired && other.completed {
+            let size_ok = std::fs::metadata(&other_path)
+                .map(|m| {
+                    m.is_file()
+                        && other
+                            .actual_total_size
+                            .map_or(m.len() > 0, |sz| sz > 0 && m.len() == sz)
+                })
+                .unwrap_or(false);
+            if size_ok {
+                let other_segs = store.get_file_segments(nzo_id, other.file_index)?;
+                count_incomplete_segments(&other_segs) == 0
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !(is_par2_covered || is_rar_repaired || is_completed_intact) {
+            continue;
+        }
+        let cand = IntactSiblingCandidate {
+            filename: other.filename.clone(),
+            file_index: Some(other.file_index),
+            path: other_path,
+            is_par2_covered,
+            is_rar_repaired,
+        };
+        let base_key = dedup_base_key(&other.filename);
+        let exact_key = other.filename.replace('\\', "/").to_lowercase();
+        push_candidate(&mut map, base_key.clone(), cand.clone());
+        if exact_key != base_key {
+            push_candidate(&mut map, exact_key, cand);
+        }
+    }
+
+    // Also include PAR2-covered regular files on disk under `work_dir` that may have been
+    // reconstructed from scratch under a canonical PAR2 filename not listed in `job_files`.
+    let canon_work_dir = std::fs::canonicalize(work_dir).ok();
+    let mut sorted_par2_covered: Vec<&PathBuf> = par2_covered_paths.iter().collect();
+    sorted_par2_covered.sort();
+    for p in sorted_par2_covered {
+        if !p.is_file()
+            || path_matches_path_set(broken_output_files, p)
+            || path_matches_path_set(par2_broken_covered_paths, p)
+        {
+            continue;
+        }
+        let Some(rel) = path_rel_forward_slash(work_dir, p).or_else(|| {
+            canon_work_dir
+                .as_deref()
+                .and_then(|cw| path_rel_forward_slash(cw, p))
+        }) else {
+            continue;
+        };
+        let cand_path = work_dir.join(&rel);
+        if !cand_path.is_file() {
+            continue;
+        }
+        let cand = IntactSiblingCandidate {
+            filename: rel.clone(),
+            file_index: None,
+            path: cand_path,
+            is_par2_covered: true,
+            is_rar_repaired: false,
+        };
+        let base_key = dedup_base_key(&rel);
+        let exact_key = rel.to_lowercase();
+        push_candidate(&mut map, base_key.clone(), cand.clone());
+        if exact_key != base_key {
+            push_candidate(&mut map, exact_key, cand);
+        }
+    }
+
+    for bucket in map.values_mut() {
+        bucket.sort_by(|a, b| {
+            b.is_par2_covered
+                .cmp(&a.is_par2_covered)
+                .then_with(|| b.is_rar_repaired.cmp(&a.is_rar_repaired))
+                .then_with(|| {
+                    let a_unsuffixed = strip_dedup_filename_suffix(&a.filename).is_none();
+                    let b_unsuffixed = strip_dedup_filename_suffix(&b.filename).is_none();
+                    b_unsuffixed.cmp(&a_unsuffixed)
+                })
+                .then_with(|| {
+                    a.file_index
+                        .unwrap_or(usize::MAX)
+                        .cmp(&b.file_index.unwrap_or(usize::MAX))
+                })
+                .then_with(|| a.filename.cmp(&b.filename))
+        });
+    }
+
+    Ok(map)
+}
+
 /// Record every source and canonical target path verified or repaired by `vrep` / `rrep` so the
 /// pre-publish completeness gate recognizes PAR2-remediated files (both before and after rename).
 fn record_par2_covered_paths(
@@ -3702,11 +3885,14 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
         }
     }
 
-    // Completeness Gate: refuse to publish any downloaded non-PAR2 file that suffered missing or
-    // failed articles unless it was verified/repaired by PAR2, unpacked cleanly (e.g. RAR RR/.rev),
-    // explicitly ignored via `quick_check_ext_ignore`, or already accounted for under
+    // Completeness Gate (runs at ALL `pp_level`s, including `PostProcessLevel::Download`):
+    // refuse to publish any downloaded non-PAR2 file that suffered missing/failed articles or
+    // incomplete assembly unless it was verified/repaired by PAR2, unpacked cleanly (e.g. RAR
+    // RR/.rev), explicitly ignored via `quick_check_ext_ignore`, recovered via a content-verified
+    // intact duplicate sibling (at `pp_level >= Repair`), or already accounted for under
     // `keep_broken_archives`.
-    if job.pp_level.as_i32() >= PostProcessLevel::Repair.as_i32() {
+    {
+        let allow_dup_cleanup = job.pp_level.as_i32() >= PostProcessLevel::Repair.as_i32();
         let job_files = store.get_job_files(&job.nzo_id)?;
         let non_par2_data_count = job_files
             .iter()
@@ -3737,8 +3923,11 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
         let mut remaining_obf_index_caps = missing_obf_index_max_bytes.clone();
         remaining_obf_index_caps.sort_unstable();
 
-        let mut verified_damaged_duplicates: Vec<(String, String, PathBuf, usize, usize)> =
-            Vec::new();
+        let mut intact_siblings_by_base: Option<HashMap<String, Vec<IntactSiblingCandidate>>> =
+            None;
+        let mut reserved_replacement_sources: HashSet<PathBuf> = HashSet::new();
+        let mut verified_damaged_duplicates: Vec<VerifiedDamagedDuplicate> = Vec::new();
+        let mut verified_primary_replacements: Vec<VerifiedPrimaryReplacement> = Vec::new();
         let mut uncovered_incomplete_files: Vec<String> = Vec::new();
         for f in &job_files {
             if f.deleted || f.is_par2 || f.is_par2_recovery {
@@ -3778,18 +3967,72 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                 {
                     continue;
                 }
-                // Damaged numeric-dedup duplicate copy (e.g. `x.1.bin`) whose unsuffixed base
-                // (`x.bin`) was verified/repaired by PAR2 and content-matches byte-for-byte on
-                // every verified segment: schedule removal of the redundant damaged copy so only
-                // intact `x.bin` is published.
-                if let Some(base_rel) = strip_dedup_filename_suffix(&f.filename) {
-                    let base_path = job.work_dir.join(&base_rel);
-                    if base_path.is_file()
-                        && path_matches_path_set(&par2_covered_paths, &base_path)
-                        && !paths_refer_to_same_file(&fpath, &base_path)
-                    {
+                // At `pp_level >= Repair`, recover damaged duplicate copies when a verified
+                // intact sibling (either PAR2/RAR-covered OR a 100% completed intact download)
+                // exists in the same dedup group and content-matches byte-for-byte on every
+                // verified segment (with non-zero verified bytes):
+                // - Case A (`f` is dedup-suffixed, e.g. `x.1.bin` damaged, `x.bin` or `x.2.bin`
+                //   intact): schedule removal of the redundant damaged copy.
+                // - Case B (`f` is unsuffixed primary, e.g. `x.bin` damaged, `x.1.bin` intact):
+                //   schedule atomic replacement of damaged `f` with the intact sibling.
+                if allow_dup_cleanup {
+                    if intact_siblings_by_base.is_none() {
+                        intact_siblings_by_base = Some(collect_intact_sibling_candidates(
+                            store,
+                            &job.nzo_id,
+                            &job.work_dir,
+                            &job_files,
+                            &par2_covered_paths,
+                            &rar_repaired_paths,
+                            &broken_output_files,
+                            &par2_broken_covered_paths,
+                            &par2_detected_paths,
+                            &claimed_protected_paths,
+                        )?);
+                    }
+                    let siblings_map = intact_siblings_by_base
+                        .as_ref()
+                        .expect("intact_siblings_by_base initialized above");
+                    let f_stripped = strip_dedup_filename_suffix(&f.filename);
+                    let f_exact_lower = f.filename.replace('\\', "/").to_lowercase();
+                    let f_base_key = dedup_base_key(&f.filename);
+
+                    let mut candidates: Vec<&IntactSiblingCandidate> = Vec::new();
+                    if let Some(list) = siblings_map.get(&f_base_key) {
+                        candidates.extend(list.iter());
+                    }
+                    if f_exact_lower != f_base_key {
+                        if let Some(list) = siblings_map.get(&f_exact_lower) {
+                            for cand in list {
+                                if !candidates
+                                    .iter()
+                                    .any(|c| paths_refer_to_same_file(&c.path, &cand.path))
+                                {
+                                    candidates.push(cand);
+                                }
+                            }
+                        }
+                    }
+
+                    let mut matched_recovery = false;
+                    for cand in candidates {
+                        if paths_refer_to_same_file(&fpath, &cand.path) {
+                            continue;
+                        }
+                        let cand_is_suffixed_child_of_f =
+                            strip_dedup_filename_suffix(&cand.filename).is_some_and(|b| {
+                                b.replace('\\', "/").to_lowercase() == f_exact_lower
+                            });
+                        let is_case_b_replace = f_stripped.is_none() || cand_is_suffixed_child_of_f;
+
+                        if is_case_b_replace
+                            && path_matches_path_set(&reserved_replacement_sources, &cand.path)
+                        {
+                            continue;
+                        }
+
                         let dup_p = fpath.clone();
-                        let base_p = base_path.clone();
+                        let ref_p = cand.path.clone();
                         let actual_total = f.actual_total_size;
                         let segs_c = segs.clone();
                         let span = tracing::Span::current();
@@ -3797,7 +4040,7 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                             let _enter = span.enter();
                             is_content_verified_duplicate_of_base(
                                 &dup_p,
-                                &base_p,
+                                &ref_p,
                                 actual_total,
                                 &segs_c,
                             )
@@ -3805,18 +4048,42 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                         .await
                         .unwrap_or(false);
                         if is_dup {
-                            verified_damaged_duplicates.push((
-                                f.filename.clone(),
-                                base_rel,
-                                fpath,
-                                incomplete_segs,
-                                segs.len(),
-                            ));
-                            continue;
+                            if is_case_b_replace {
+                                insert_normalized_path(
+                                    &mut reserved_replacement_sources,
+                                    cand.path.clone(),
+                                );
+                                verified_primary_replacements.push(VerifiedPrimaryReplacement {
+                                    damaged_name: f.filename.clone(),
+                                    damaged_file_index: f.file_index,
+                                    damaged_path: fpath.clone(),
+                                    ref_name: cand.filename.clone(),
+                                    ref_file_index: cand.file_index,
+                                    ref_path: cand.path.clone(),
+                                    incomplete_segs,
+                                    total_segs: segs.len(),
+                                    ref_is_par2: cand.is_par2_covered,
+                                });
+                            } else {
+                                verified_damaged_duplicates.push(VerifiedDamagedDuplicate {
+                                    dup_name: f.filename.clone(),
+                                    dup_file_index: f.file_index,
+                                    ref_name: cand.filename.clone(),
+                                    dup_path: fpath.clone(),
+                                    incomplete_segs,
+                                    total_segs: segs.len(),
+                                    ref_is_par2: cand.is_par2_covered,
+                                });
+                            }
+                            matched_recovery = true;
+                            break;
                         }
                     }
+                    if matched_recovery {
+                        continue;
+                    }
                 }
-            } else if !fpath.exists() {
+            } else if !fpath.exists() && allow_dup_cleanup {
                 if is_absent_multivolume_archive_dedup_sibling(
                     &job.work_dir,
                     &f.filename,
@@ -3873,31 +4140,44 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
             }
         }
 
-        if uncovered_incomplete_files.is_empty() && !verified_damaged_duplicates.is_empty() {
+        if allow_dup_cleanup
+            && uncovered_incomplete_files.is_empty()
+            && (!verified_damaged_duplicates.is_empty()
+                || !verified_primary_replacements.is_empty())
+        {
             let mut gate_cleanup_actions: Vec<String> = Vec::new();
-            for (dup_name, base_rel, dup_path, incomplete_segs, total_segs) in
-                verified_damaged_duplicates
-            {
-                match std::fs::remove_file(&dup_path) {
+            // Execute all Case A removals BEFORE Case B renames so any intact sibling scheduled
+            // for primary replacement remains untouched on disk until all removals succeed.
+            for dup in verified_damaged_duplicates {
+                match std::fs::remove_file(&dup.dup_path) {
                     Ok(()) => {
+                        let _ = store.mark_job_file_deleted(&job.nzo_id, dup.dup_file_index);
                         tracing::info!(
                             component = "postproc",
                             nzo_id = %job.nzo_id,
-                            duplicate = %dup_name,
-                            base = %base_rel,
-                            incomplete_segs,
-                            total_segs,
-                            "Removed damaged duplicate copy of PAR2-verified file"
+                            duplicate = %dup.dup_name,
+                            base = %dup.ref_name,
+                            ref_is_par2 = dup.ref_is_par2,
+                            incomplete_segs = dup.incomplete_segs,
+                            total_segs = dup.total_segs,
+                            "Removed damaged duplicate copy of verified intact file"
                         );
-                        let action = if incomplete_segs > 0 {
-                            format!(
-                                "Removed damaged duplicate '{}' (verified copy of PAR2-covered '{}')",
-                                dup_name, base_rel
-                            )
+                        let action = if dup.incomplete_segs > 0 {
+                            if dup.ref_is_par2 {
+                                format!(
+                                    "Removed damaged duplicate '{}' (verified copy of PAR2-covered '{}')",
+                                    dup.dup_name, dup.ref_name
+                                )
+                            } else {
+                                format!(
+                                    "Removed damaged duplicate '{}' (verified copy of intact '{}')",
+                                    dup.dup_name, dup.ref_name
+                                )
+                            }
                         } else {
                             format!(
                                 "Removed damaged duplicate '{}' (incomplete assembly / missing NZB segment; verified base '{}')",
-                                dup_name, base_rel
+                                dup.dup_name, dup.ref_name
                             )
                         };
                         gate_cleanup_actions.push(action);
@@ -3906,19 +4186,104 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                         tracing::warn!(
                             component = "postproc",
                             nzo_id = %job.nzo_id,
-                            duplicate = %dup_name,
-                            base = %base_rel,
+                            duplicate = %dup.dup_name,
+                            base = %dup.ref_name,
                             error = %e,
-                            "Failed to remove damaged duplicate copy of PAR2-verified file"
+                            "Failed to remove damaged duplicate copy of verified intact file"
                         );
-                        if incomplete_segs > 0 {
+                        if dup.incomplete_segs > 0 {
                             uncovered_incomplete_files.push(format!(
-                                "{dup_name} ({incomplete_segs}/{total_segs} segments missing)"
+                                "{} ({}/{} segments missing)",
+                                dup.dup_name, dup.incomplete_segs, dup.total_segs
                             ));
                         } else {
                             uncovered_incomplete_files.push(format!(
-                                "{dup_name} (incomplete assembly / missing NZB segment)"
+                                "{} (incomplete assembly / missing NZB segment)",
+                                dup.dup_name
                             ));
+                        }
+                    }
+                }
+            }
+            if uncovered_incomplete_files.is_empty() {
+                for rep in verified_primary_replacements {
+                    let ref_was_archive =
+                        path_matches_path_set(&archive_source_files, &rep.ref_path);
+                    let ref_was_claimed =
+                        path_matches_path_set(&claimed_protected_paths, &rep.ref_path);
+                    let ref_was_par2 = path_matches_path_set(&par2_covered_paths, &rep.ref_path);
+                    match std::fs::rename(&rep.ref_path, &rep.damaged_path) {
+                        Ok(()) => {
+                            let _ =
+                                store.mark_job_file_deleted(&job.nzo_id, rep.damaged_file_index);
+                            if rep.ref_file_index.is_some() {
+                                let _ = store.rename_job_file(
+                                    &job.nzo_id,
+                                    &rep.ref_name,
+                                    &rep.damaged_name,
+                                );
+                            }
+                            if ref_was_archive {
+                                insert_normalized_path(
+                                    &mut archive_source_files,
+                                    rep.damaged_path.clone(),
+                                );
+                            }
+                            if ref_was_claimed {
+                                insert_normalized_path(
+                                    &mut claimed_protected_paths,
+                                    rep.damaged_path.clone(),
+                                );
+                            }
+                            if ref_was_par2 {
+                                insert_normalized_path(
+                                    &mut par2_covered_paths,
+                                    rep.damaged_path.clone(),
+                                );
+                            }
+                            tracing::info!(
+                                component = "postproc",
+                                nzo_id = %job.nzo_id,
+                                damaged = %rep.damaged_name,
+                                replacement = %rep.ref_name,
+                                ref_is_par2 = rep.ref_is_par2,
+                                incomplete_segs = rep.incomplete_segs,
+                                total_segs = rep.total_segs,
+                                "Replaced damaged primary file with verified intact duplicate"
+                            );
+                            let action = if rep.incomplete_segs > 0 {
+                                format!(
+                                    "Replaced damaged '{}' with verified intact duplicate '{}'",
+                                    rep.damaged_name, rep.ref_name
+                                )
+                            } else {
+                                format!(
+                                    "Replaced damaged '{}' (incomplete assembly / missing NZB segment) with verified intact duplicate '{}'",
+                                    rep.damaged_name, rep.ref_name
+                                )
+                            };
+                            gate_cleanup_actions.push(action);
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                component = "postproc",
+                                nzo_id = %job.nzo_id,
+                                damaged = %rep.damaged_name,
+                                replacement = %rep.ref_name,
+                                error = %e,
+                                "Failed to replace damaged primary file with verified intact duplicate"
+                            );
+                            if rep.incomplete_segs > 0 {
+                                uncovered_incomplete_files.push(format!(
+                                    "{} ({}/{} segments missing)",
+                                    rep.damaged_name, rep.incomplete_segs, rep.total_segs
+                                ));
+                            } else {
+                                uncovered_incomplete_files.push(format!(
+                                    "{} (incomplete assembly / missing NZB segment)",
+                                    rep.damaged_name
+                                ));
+                            }
                         }
                     }
                 }
