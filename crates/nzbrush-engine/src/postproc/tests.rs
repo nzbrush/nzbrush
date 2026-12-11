@@ -3340,3 +3340,130 @@ async fn missing_index_bootstrap_invokes_fetcher_and_repairs_when_initial_par2_m
         other => panic!("expected Completed after missing-index bootstrap, got {other:?}"),
     }
 }
+
+#[test]
+fn dedup_suffix_stripping_content_verification_and_reconstructed_spec_matching() {
+    use nzbrush_core::state::{JobSegmentRecord, SegmentState};
+
+    // 1. Positive decimal dedup suffix stripping matches `deduplicate_job_filename` conventions.
+    assert_eq!(
+        strip_dedup_filename_suffix("x.1.bin").as_deref(),
+        Some("x.bin")
+    );
+    assert_eq!(
+        strip_dedup_filename_suffix("sub/a.b.12.rar").as_deref(),
+        Some("sub/a.b.rar")
+    );
+    assert_eq!(
+        strip_dedup_filename_suffix("payload.1").as_deref(),
+        Some("payload")
+    );
+    assert_eq!(
+        strip_dedup_filename_suffix(".hidden.2").as_deref(),
+        Some(".hidden")
+    );
+    // Reject leading zeros, zero, non-numeric, and unsuffixed names.
+    assert_eq!(strip_dedup_filename_suffix("x.0.bin"), None);
+    assert_eq!(strip_dedup_filename_suffix("x.01.bin"), None);
+    assert_eq!(strip_dedup_filename_suffix("release.001"), None);
+    assert_eq!(strip_dedup_filename_suffix("archive.part1.rar"), None);
+    assert_eq!(strip_dedup_filename_suffix(".1"), None);
+    assert_eq!(strip_dedup_filename_suffix("x.bin"), None);
+
+    // 2. Content verification requires matching verified segments & bounds, never different bytes.
+    let tmp = tempfile::tempdir().unwrap();
+    let content_a: Vec<u8> = (0..16_384).map(|i| ((i * 37 + 5) & 0xFF) as u8).collect();
+    let content_b: Vec<u8> = (0..16_384).map(|i| ((i * 91 + 17) & 0xFF) as u8).collect();
+    let base_path = tmp.path().join("x.bin");
+    let dup_ok = tmp.path().join("x.1.bin");
+    let dup_diff = tmp.path().join("x.2.bin");
+    std::fs::write(&base_path, &content_a).unwrap();
+
+    let mut damaged_a = content_a.clone();
+    damaged_a[8192..12_288].fill(0);
+    std::fs::write(&dup_ok, &damaged_a).unwrap();
+
+    let mut damaged_b = content_b.clone();
+    damaged_b[8192..12_288].fill(0);
+    std::fs::write(&dup_diff, &damaged_b).unwrap();
+
+    let make_seg =
+        |num: u32, state: SegmentState, off: Option<u64>, len: Option<u64>| JobSegmentRecord {
+            nzo_id: "nzo".into(),
+            file_index: 1,
+            seg_number: num,
+            message_id: format!("<m{num}>"),
+            declared_bytes: 4096,
+            state,
+            offset: off,
+            decoded_len: len,
+            crc32: None,
+            attempts: 1,
+        };
+    let segs = vec![
+        make_seg(1, SegmentState::Verified, Some(0), Some(4096)),
+        make_seg(2, SegmentState::Verified, Some(4096), Some(4096)),
+        make_seg(3, SegmentState::Missing, None, None),
+        make_seg(4, SegmentState::Verified, Some(12_288), Some(4096)),
+    ];
+
+    assert!(is_content_verified_duplicate_of_base(
+        &dup_ok,
+        &base_path,
+        Some(16_384),
+        &segs
+    ));
+    assert!(!is_content_verified_duplicate_of_base(
+        &dup_diff,
+        &base_path,
+        Some(16_384),
+        &segs
+    ));
+    assert!(!is_content_verified_duplicate_of_base(
+        &dup_ok,
+        &base_path,
+        Some(12_288),
+        &segs
+    ));
+    assert!(!is_content_verified_duplicate_of_base(
+        &base_path,
+        &base_path,
+        Some(16_384),
+        &segs
+    ));
+
+    // 3. Reconstructed spec matching enforces BOTH name compatibility AND realistic yEnc wire size.
+    let mut specs = vec![("nr.part4.rar".to_string(), 65_536u64)];
+    assert!(!consume_matching_reconstructed_spec(
+        &mut specs, "y.jpg", 65_536, 16
+    ));
+    assert!(!consume_matching_reconstructed_spec(
+        &mut specs,
+        "cover.jpg",
+        65_536,
+        16
+    ));
+    assert!(!consume_matching_reconstructed_spec(
+        &mut specs, "deadbeef", 2_048, 1
+    ));
+    assert!(!consume_matching_reconstructed_spec(
+        &mut specs, "deadbeef", 2_000_000, 16
+    ));
+    assert_eq!(specs.len(), 1);
+    assert!(consume_matching_reconstructed_spec(
+        &mut specs, "k5f6g7h8", 65_536, 16
+    ));
+    assert!(specs.is_empty());
+    assert!(!consume_matching_reconstructed_spec(
+        &mut specs, "k5f6g7h8", 65_536, 16
+    ));
+
+    let mut exact_specs = vec![("nr.part4.rar".to_string(), 65_536u64)];
+    assert!(consume_matching_reconstructed_spec(
+        &mut exact_specs,
+        "NR.PART4.RAR",
+        67_000,
+        16
+    ));
+    assert!(exact_specs.is_empty());
+}
