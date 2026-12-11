@@ -2660,94 +2660,13 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                 name: "Repair".into(),
                 actions: verify_actions,
             });
-        } else {
-            let mut consumed_verify_actions = false;
-            if cfg.sfv_check {
-                // SFV fallback when no PAR2 files are present
-                let sfv_files = find_sfv_files(&job.work_dir)?;
-                if !sfv_files.is_empty() {
-                    consumed_verify_actions = true;
-                    let sfv_names: Vec<String> = sfv_files
-                        .iter()
-                        .filter_map(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
-                        .collect();
-                    let work_dir_sfv = job.work_dir.clone();
-                    let sfv_start = Instant::now();
-                    let span = tracing::Span::current();
-                    let sfv_res = tokio::task::spawn_blocking(move || {
-                        let _enter = span.enter();
-                        verify_sfv_files(&work_dir_sfv, &sfv_files)
-                    })
-                    .await
-                    .map_err(|je| NzbError::Par2(format!("SFV worker panicked: {je}")))?;
-                    let sfv_elapsed_ms = sfv_start.elapsed().as_millis() as u64;
-                    match sfv_res {
-                        Ok(count) => {
-                            verified_ok = true;
-                            tracing::info!(
-                                component = "postproc",
-                                nzo_id = %job.nzo_id,
-                                sfv_files = %format_capped_list(&sfv_names, 10),
-                                checked_files = count,
-                                elapsed_ms = sfv_elapsed_ms,
-                                "SFV verification passed"
-                            );
-                            verify_actions.push(format!("SFV verified {count} file(s)"));
-                            stages.push(StageLogEntry {
-                                name: "Verify".into(),
-                                actions: verify_actions.clone(),
-                            });
-                        }
-                        Err(e) => {
-                            let reason = sanitize_error_paths_for_config(
-                                &format!("SFV verification failed: {e}"),
-                                cfg,
-                            );
-                            tracing::warn!(
-                                component = "postproc",
-                                nzo_id = %job.nzo_id,
-                                sfv_files = %format_capped_list(&sfv_names, 10),
-                                reason = %reason,
-                                elapsed_ms = sfv_elapsed_ms,
-                                "SFV verification failed"
-                            );
-                            verify_actions.push(reason.clone());
-                            stages.push(StageLogEntry {
-                                name: "Verify".into(),
-                                actions: verify_actions,
-                            });
-                            job.fail_message = reason.clone();
-                            let script_log = maybe_run_pp_script(
-                                cfg,
-                                job,
-                                &job.work_dir,
-                                1,
-                                false,
-                                &[],
-                                primary_group,
-                                &script_ctx,
-                                faults,
-                            )
-                            .await;
-                            return Ok(PostProcResult::Failed {
-                                reason,
-                                stages,
-                                script_log,
-                            });
-                        }
-                    }
-                }
-            }
-            if !consumed_verify_actions && !verify_actions.is_empty() {
-                stages.push(StageLogEntry {
-                    name: "Repair".into(),
-                    actions: verify_actions,
-                });
-            }
+        } else if !verify_actions.is_empty() {
+            append_repair_stage_actions(&mut stages, verify_actions);
         }
 
         // Step 1b: Attempt RAR Recovery Record / `.rev` repair when incomplete non-PAR2 file(s)
-        // remain uncovered after PAR2/SFV (e.g. `pp=Repair` with RAR5 `-rr` / `.rev` and no PAR2).
+        // remain uncovered after PAR2 (e.g. `pp=Repair` with RAR5 `-rr` / `.rev` and no PAR2),
+        // before running the SFV fallback so repaired RAR volumes pass SFV verification.
         if !outer_rar_recovery_attempted {
             let job_files_rr = store.get_job_files(&job.nzo_id)?;
             let non_par2_data_count_rr = job_files_rr
@@ -2828,6 +2747,164 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                             .collect();
                         append_repair_stage_actions(&mut stages, sanitized);
                     }
+                }
+            }
+        }
+
+        // Step 1c: SFV fallback when no PAR2 files are present (runs after Step 1b RAR `.rev`/RR
+        // repair so repaired RAR volumes pass SFV verification).
+        if par2_paths.is_empty() && cfg.sfv_check {
+            let sfv_files = find_sfv_files(&job.work_dir)?;
+            if !sfv_files.is_empty() {
+                let sfv_job_files = store.get_job_files(&job.nzo_id)?;
+                let mut incomplete_sfv_paths: HashSet<PathBuf> = HashSet::new();
+                for f in &sfv_job_files {
+                    if f.deleted || !f.filename.to_ascii_lowercase().ends_with(".sfv") {
+                        continue;
+                    }
+                    let segs = store.get_file_segments(&job.nzo_id, f.file_index)?;
+                    if count_incomplete_segments(&segs) > 0
+                        || file_has_incomplete_assembly(f, &segs)
+                    {
+                        insert_normalized_path(
+                            &mut incomplete_sfv_paths,
+                            job.work_dir.join(&f.filename),
+                        );
+                    }
+                }
+                let (skipped_incomplete_sfv_files, complete_sfv_files): (
+                    Vec<PathBuf>,
+                    Vec<PathBuf>,
+                ) = sfv_files
+                    .into_iter()
+                    .partition(|p| path_matches_path_set(&incomplete_sfv_paths, p));
+
+                let mut sfv_actions: Vec<String> = Vec::new();
+                if !skipped_incomplete_sfv_files.is_empty() {
+                    let skipped_names: Vec<String> = skipped_incomplete_sfv_files
+                        .iter()
+                        .filter_map(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
+                        .collect();
+                    tracing::warn!(
+                        component = "postproc",
+                        nzo_id = %job.nzo_id,
+                        skipped_sfv_files = %format_capped_list(&skipped_names, 10),
+                        "Skipping incomplete SFV file(s) during SFV verification"
+                    );
+                    sfv_actions.push(format!(
+                        "Skipped {} incomplete SFV file(s)",
+                        skipped_incomplete_sfv_files.len()
+                    ));
+                }
+
+                let has_non_aux_data_file = if !sfv_job_files.is_empty() {
+                    sfv_job_files.iter().any(|f| {
+                        !f.deleted
+                            && !f.is_par2
+                            && !f.is_par2_recovery
+                            && !is_rar_rev_file(Path::new(&f.filename))
+                            && !is_quick_check_ignored_file(
+                                &f.filename,
+                                &cfg.quick_check_ext_ignore,
+                            )
+                    })
+                } else {
+                    list_non_meta_files(&job.work_dir)?.iter().any(|p| {
+                        let name = p
+                            .file_name()
+                            .map(|s| s.to_string_lossy())
+                            .unwrap_or_default();
+                        !p.extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("par2"))
+                            && !is_rar_rev_file(p)
+                            && !is_quick_check_ignored_file(&name, &cfg.quick_check_ext_ignore)
+                    })
+                };
+
+                if !complete_sfv_files.is_empty() {
+                    let sfv_names: Vec<String> = complete_sfv_files
+                        .iter()
+                        .filter_map(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
+                        .collect();
+                    let work_dir_sfv = job.work_dir.clone();
+                    let ignore_exts = cfg.quick_check_ext_ignore.clone();
+                    let sfv_start = Instant::now();
+                    let span = tracing::Span::current();
+                    let sfv_res = tokio::task::spawn_blocking(move || {
+                        let _enter = span.enter();
+                        verify_sfv_files(
+                            &work_dir_sfv,
+                            &complete_sfv_files,
+                            &ignore_exts,
+                            has_non_aux_data_file,
+                        )
+                    })
+                    .await
+                    .map_err(|je| NzbError::Par2(format!("SFV worker panicked: {je}")))?;
+                    let sfv_elapsed_ms = sfv_start.elapsed().as_millis() as u64;
+                    match sfv_res {
+                        Ok(count) => {
+                            if count > 0 {
+                                verified_ok = true;
+                            }
+                            tracing::info!(
+                                component = "postproc",
+                                nzo_id = %job.nzo_id,
+                                sfv_files = %format_capped_list(&sfv_names, 10),
+                                checked_files = count,
+                                elapsed_ms = sfv_elapsed_ms,
+                                "SFV verification passed"
+                            );
+                            sfv_actions.push(format!("SFV verified {count} file(s)"));
+                            stages.push(StageLogEntry {
+                                name: "Verify".into(),
+                                actions: sfv_actions,
+                            });
+                        }
+                        Err(e) => {
+                            let reason = sanitize_error_paths_for_config(
+                                &format!("SFV verification failed: {e}"),
+                                cfg,
+                            );
+                            tracing::warn!(
+                                component = "postproc",
+                                nzo_id = %job.nzo_id,
+                                sfv_files = %format_capped_list(&sfv_names, 10),
+                                reason = %reason,
+                                elapsed_ms = sfv_elapsed_ms,
+                                "SFV verification failed"
+                            );
+                            sfv_actions.push(reason.clone());
+                            stages.push(StageLogEntry {
+                                name: "Verify".into(),
+                                actions: sfv_actions,
+                            });
+                            job.fail_message = reason.clone();
+                            let script_log = maybe_run_pp_script(
+                                cfg,
+                                job,
+                                &job.work_dir,
+                                1,
+                                false,
+                                &[],
+                                primary_group,
+                                &script_ctx,
+                                faults,
+                            )
+                            .await;
+                            return Ok(PostProcResult::Failed {
+                                reason,
+                                stages,
+                                script_log,
+                            });
+                        }
+                    }
+                } else if !sfv_actions.is_empty() {
+                    stages.push(StageLogEntry {
+                        name: "Verify".into(),
+                        actions: sfv_actions,
+                    });
                 }
             }
         }

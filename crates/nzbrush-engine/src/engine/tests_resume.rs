@@ -10831,3 +10831,302 @@ async fn test_ignorable_aux_and_rev_missing_segments_succeed_when_data_intact_p3
         srv.abort();
     }
 }
+
+#[tokio::test]
+async fn test_sfv_fallback_aux_exemption_incomplete_sfv_and_strict_data_s1_s3a_s6a() {
+    let x_data = test_deterministic_payload(0x5346_0001, 8 * 1024);
+    let nfo_data = test_deterministic_payload(0x5346_0002, 8 * 1024);
+    let x_crc = crc32fast::hash(&x_data);
+    let nfo_crc = crc32fast::hash(&nfo_data);
+    let wrong_x_crc = x_crc ^ 0xffff_ffff;
+    let wrong_nfo_crc = nfo_crc ^ 0xffff_ffff;
+
+    // s1: complete 1-segment SFV listing both `x.bin` and `x.nfo`.
+    let sfv_s1 =
+        format!("; Release SFV\r\nx.bin {x_crc:08x}\r\nx.nfo {nfo_crc:08x}\r\n").into_bytes();
+
+    // s3a (seg 1 / seg_idx=0 dropped): 3-segment SFV where 31-byte `;` comments cause byte 4096
+    // to land mid-comment (`ene comment padding_nonhex`), so a leading 4 KiB NUL hole wipes `;`
+    // and leaves a non-comment NUL-prefixed line while `x.bin <crc32>` sits intact in seg 3.
+    let mut sfv_s3a_seg1 = Vec::with_capacity(9 * 1024);
+    for _ in 0..270 {
+        sfv_s3a_seg1.extend_from_slice(b"; scene comment padding_nonhex\n");
+    }
+    sfv_s3a_seg1.extend_from_slice(format!("x.bin {x_crc:08x}\n").as_bytes());
+    assert!(sfv_s3a_seg1.len() > 8192 && sfv_s3a_seg1.len() < 12288);
+
+    // s3a (middle seg / seg_idx=1 dropped): 3-segment SFV where 32-byte `;` comments end cleanly
+    // at byte 4096 and byte 8192, so a middle 4 KiB NUL hole starts a fresh NUL-prefixed line
+    // while `x.bin <crc32>` sits intact in seg 3.
+    let mut sfv_s3a_mid = Vec::with_capacity(9 * 1024);
+    for _ in 0..257 {
+        sfv_s3a_mid.extend_from_slice(b"; scene comment padding_nonhex\r\n");
+    }
+    sfv_s3a_mid.extend_from_slice(format!("x.bin {x_crc:08x}\r\n").as_bytes());
+    assert!(sfv_s3a_mid.len() > 8192 && sfv_s3a_mid.len() < 12288);
+
+    // s6a: 3-segment SFV with repeated 15-byte `x.bin <crc32>\n` lines so byte 4096 and byte 8192
+    // slice right through `x.bin`, leaving a NUL-corrupted line with a valid 8-hex CRC at the hole
+    // boundary whether seg 1 (seg_idx=0) or seg 2 (seg_idx=1) returns 430.
+    let sfv_s6a_line = format!("x.bin {x_crc:08x}\n");
+    assert_eq!(sfv_s6a_line.len(), 15);
+    let mut sfv_s6a = Vec::with_capacity(9 * 1024);
+    for _ in 0..600 {
+        sfv_s6a.extend_from_slice(sfv_s6a_line.as_bytes());
+    }
+    assert!(sfv_s6a.len() > 8192 && sfv_s6a.len() < 12288);
+
+    // s_cp437: complete 1-segment SFV with a non-UTF8 CP437/Latin-1 `;` comment line + `x.bin`.
+    let mut sfv_cp437 = Vec::new();
+    sfv_cp437.extend_from_slice(b"; \xc4\xc4\xc4 scene \xc4\xc4\xc4\r\n");
+    sfv_cp437.extend_from_slice(format!("x.bin {x_crc:08x}\r\n").as_bytes());
+    assert!(std::str::from_utf8(&sfv_cp437).is_err());
+
+    // Negative-control SFVs.
+    let sfv_corrupt_data =
+        format!("; Release SFV\r\nx.bin {wrong_x_crc:08x}\r\nx.nfo {nfo_crc:08x}\r\n").into_bytes();
+    let sfv_solo_nfo_wrong =
+        format!("; Solo NFO SFV\r\nonly.nfo {wrong_nfo_crc:08x}\r\n").into_bytes();
+    let sfv_solo_nfo_good = format!("; Solo NFO SFV\r\nonly.nfo {nfo_crc:08x}\r\n").into_bytes();
+
+    #[allow(clippy::type_complexity)]
+    let pass_cases: Vec<(
+        &str,
+        PostProcessLevel,
+        Vec<(&str, &[u8])>,
+        Option<(usize, usize)>, // optional (file_idx, seg_idx) to drop -> 430
+        Vec<usize>,             // expected segment counts per file
+    )> = vec![
+        (
+            "s1_nfo_damaged_in_sfv_pp_repair",
+            PostProcessLevel::Repair,
+            vec![
+                ("x.bin", x_data.as_slice()),
+                ("x.nfo", nfo_data.as_slice()),
+                ("x.sfv", sfv_s1.as_slice()),
+            ],
+            Some((1, 1)),
+            vec![2, 2, 1],
+        ),
+        (
+            "s1_nfo_damaged_in_sfv_pp_delete",
+            PostProcessLevel::Delete,
+            vec![
+                ("x.bin", x_data.as_slice()),
+                ("x.nfo", nfo_data.as_slice()),
+                ("x.sfv", sfv_s1.as_slice()),
+            ],
+            Some((1, 1)),
+            vec![2, 2, 1],
+        ),
+        (
+            "s3a_incomplete_sfv_seg1_hole_pp_repair",
+            PostProcessLevel::Repair,
+            vec![
+                ("x.bin", x_data.as_slice()),
+                ("x.sfv", sfv_s3a_seg1.as_slice()),
+            ],
+            Some((1, 0)),
+            vec![2, 3],
+        ),
+        (
+            "s3a_incomplete_sfv_mid_hole_pp_repair",
+            PostProcessLevel::Repair,
+            vec![
+                ("x.bin", x_data.as_slice()),
+                ("x.sfv", sfv_s3a_mid.as_slice()),
+            ],
+            Some((1, 1)),
+            vec![2, 3],
+        ),
+        (
+            "s6a_incomplete_sfv_repeated_seg1_hole_pp_repair",
+            PostProcessLevel::Repair,
+            vec![("x.bin", x_data.as_slice()), ("x.sfv", sfv_s6a.as_slice())],
+            Some((1, 0)),
+            vec![2, 3],
+        ),
+        (
+            "s6a_incomplete_sfv_repeated_mid_hole_pp_repair",
+            PostProcessLevel::Repair,
+            vec![("x.bin", x_data.as_slice()), ("x.sfv", sfv_s6a.as_slice())],
+            Some((1, 1)),
+            vec![2, 3],
+        ),
+        (
+            "s_cp437_non_utf8_comment_sfv_pp_repair",
+            PostProcessLevel::Repair,
+            vec![
+                ("x.bin", x_data.as_slice()),
+                ("x.sfv", sfv_cp437.as_slice()),
+            ],
+            None,
+            vec![2, 1],
+        ),
+    ];
+
+    for (tag, pp_level, files, drop_seg, expected_seg_counts) in pass_cases {
+        let tmp = tempfile::tempdir().unwrap();
+        let fixture_specs: Vec<(&str, &[u8], usize)> = files
+            .iter()
+            .map(|(name, data)| (*name, *data, 4096))
+            .collect();
+        let (nzb_xml, mut bodies, file_mids) = build_multi_seg_nzb_fixture(tag, &fixture_specs);
+        for (fidx, expected_cnt) in expected_seg_counts.iter().enumerate() {
+            assert_eq!(
+                file_mids[fidx].len(),
+                *expected_cnt,
+                "{tag}: unexpected segment count for file index {fidx}"
+            );
+        }
+        if let Some((fidx, sidx)) = drop_seg {
+            assert!(
+                bodies.remove(&file_mids[fidx][sidx]).is_some(),
+                "{tag}: missing expected segment ({fidx}, {sidx})"
+            );
+        }
+
+        let (port, _reqs, srv) = spawn_obf_par2_mock_nntp(bodies).await;
+        let cfg = make_obf_par2_test_config(&tmp.path().join("data"), port, false);
+        assert!(cfg.sfv_check, "{tag}: sfv_check must default to true");
+        let engine = NzbEngine::new(cfg).unwrap();
+        let nzo_id = engine
+            .add_nzb_bytes(
+                &format!("{tag}.nzb"),
+                nzb_xml.as_bytes(),
+                AddJobOptions {
+                    name: Some(format!("Case_{tag}")),
+                    pp: Some(pp_level),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .nzo_ids[0]
+            .clone();
+
+        engine.run_until_idle().await.unwrap();
+        let done = engine.get_job(&nzo_id).unwrap().unwrap();
+        assert_eq!(
+            done.status,
+            JobStatus::Completed,
+            "{tag}: expected Completed via SFV fallback: fail={:?}, stage_log={:?}",
+            done.fail_message,
+            done.stage_log
+        );
+        assert!(
+            done.fail_message.is_empty(),
+            "{tag}: unexpected fail_message: {:?}",
+            done.fail_message
+        );
+        assert!(done.published, "{tag}: completed job must be published");
+        let final_dir = done.final_dir.unwrap();
+        assert_eq!(
+            std::fs::read(final_dir.join("x.bin")).unwrap(),
+            x_data,
+            "{tag}: published x.bin must match byte-for-byte"
+        );
+        srv.abort();
+    }
+
+    // Negative controls: corrupt data CRC in SFV (with 0 missing segments) AND solo damaged or
+    // wrong-CRC `.nfo` with no non-aux data file MUST FAIL cleanly and publish nothing.
+    #[allow(clippy::type_complexity)]
+    let fail_cases: Vec<(
+        &str,
+        Vec<(&str, &[u8])>,
+        Option<(usize, usize)>,
+        bool, // expect fail_message to mention "SFV"
+    )> = vec![
+        (
+            "s_corrupt_data_wrong_crc_pp_repair",
+            vec![
+                ("x.bin", x_data.as_slice()),
+                ("x.nfo", nfo_data.as_slice()),
+                ("x.sfv", sfv_corrupt_data.as_slice()),
+            ],
+            None,
+            true,
+        ),
+        (
+            "s_solo_nfo_wrong_crc_pp_repair",
+            vec![
+                ("only.nfo", nfo_data.as_slice()),
+                ("only.sfv", sfv_solo_nfo_wrong.as_slice()),
+            ],
+            None,
+            true,
+        ),
+        (
+            "s_solo_nfo_damaged_pp_repair",
+            vec![
+                ("only.nfo", nfo_data.as_slice()),
+                ("only.sfv", sfv_solo_nfo_good.as_slice()),
+            ],
+            Some((0, 1)),
+            false,
+        ),
+    ];
+
+    for (tag, files, drop_seg, expect_sfv_reason) in fail_cases {
+        let tmp = tempfile::tempdir().unwrap();
+        let fixture_specs: Vec<(&str, &[u8], usize)> = files
+            .iter()
+            .map(|(name, data)| (*name, *data, 4096))
+            .collect();
+        let (nzb_xml, mut bodies, file_mids) = build_multi_seg_nzb_fixture(tag, &fixture_specs);
+        if let Some((fidx, sidx)) = drop_seg {
+            assert!(
+                bodies.remove(&file_mids[fidx][sidx]).is_some(),
+                "{tag}: missing expected segment ({fidx}, {sidx})"
+            );
+        }
+
+        let (port, _reqs, srv) = spawn_obf_par2_mock_nntp(bodies).await;
+        let cfg = make_obf_par2_test_config(&tmp.path().join("data"), port, false);
+        assert!(cfg.sfv_check, "{tag}: sfv_check must default to true");
+        let complete_dir = cfg.complete_dir.clone();
+        let engine = NzbEngine::new(cfg).unwrap();
+        let nzo_id = engine
+            .add_nzb_bytes(
+                &format!("{tag}.nzb"),
+                nzb_xml.as_bytes(),
+                AddJobOptions {
+                    name: Some(format!("Case_{tag}")),
+                    pp: Some(PostProcessLevel::Repair),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .nzo_ids[0]
+            .clone();
+
+        engine.run_until_idle().await.unwrap();
+        let done = engine.get_job(&nzo_id).unwrap().unwrap();
+        assert_eq!(
+            done.status,
+            JobStatus::Failed,
+            "{tag}: negative control must FAIL: stage_log={:?}",
+            done.stage_log
+        );
+        if expect_sfv_reason {
+            assert!(
+                done.fail_message.contains("SFV"),
+                "{tag}: fail_message must mention SFV, got {:?}",
+                done.fail_message
+            );
+        } else {
+            assert!(
+                !done.fail_message.is_empty(),
+                "{tag}: failed job must record a fail_message"
+            );
+        }
+        assert!(!done.published, "{tag}: failed job must not be published");
+        assert!(
+            !complete_dir.exists() || std::fs::read_dir(&complete_dir).unwrap().next().is_none(),
+            "{tag}: complete_dir must remain empty on failed job"
+        );
+        srv.abort();
+    }
+}

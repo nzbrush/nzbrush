@@ -1768,35 +1768,77 @@ pub(super) fn find_sfv_files(dir: &Path) -> Result<Vec<PathBuf>> {
 }
 
 /// Verify files listed in `.sfv` files.
-pub(super) fn verify_sfv_files(dir: &Path, sfv_paths: &[PathBuf]) -> Result<usize> {
+pub(super) fn verify_sfv_files(
+    dir: &Path,
+    sfv_paths: &[PathBuf],
+    quick_check_ext_ignore: &[String],
+    has_non_aux_data_file: bool,
+) -> Result<usize> {
+    use std::io::Read;
+    use std::path::Component;
+
     let mut verified = 0usize;
+    let mut buf = vec![0u8; 64 * 1024];
     for sfv in sfv_paths {
-        let text = std::fs::read_to_string(sfv)?;
-        for line in text.lines() {
-            let trimmed = line.trim();
+        let raw = std::fs::read(sfv)?;
+        for raw_line in raw.split(|&b| b == b'\n') {
+            let raw_line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+            if raw_line.contains(&0) {
+                continue;
+            }
+            let decoded = String::from_utf8_lossy(raw_line);
+            let trimmed = decoded.strip_prefix('\u{feff}').unwrap_or(&decoded).trim();
             if trimmed.is_empty() || trimmed.starts_with(';') {
                 continue;
             }
-            if let Some((fname, hex_crc)) = trimmed.rsplit_once(|c: char| c.is_whitespace()) {
-                let expected = u32::from_str_radix(hex_crc.trim(), 16)
-                    .map_err(|_| NzbError::Integrity(format!("Invalid SFV CRC line: {trimmed}")))?;
-                let fpath = dir.join(fname.trim());
-                if !fpath.exists() {
-                    return Err(NzbError::Integrity(format!(
-                        "SFV target missing: {}",
-                        fname.trim()
-                    )));
-                }
-                let bytes = std::fs::read(&fpath)?;
-                let actual = crc32fast::hash(&bytes);
-                if actual != expected {
-                    return Err(NzbError::Integrity(format!(
-                        "SFV CRC mismatch for '{}': expected {expected:08x}, got {actual:08x}",
-                        fname.trim()
-                    )));
-                }
-                verified += 1;
+            let Some((fname_raw, hex_crc)) = trimmed.rsplit_once(|c: char| c.is_whitespace())
+            else {
+                continue;
+            };
+            let fname = fname_raw.trim();
+            let fname_norm = fname.replace('\\', "/");
+            if nzbrush_core::rar_recovery::is_rar_rev_file(Path::new(&fname_norm))
+                || (has_non_aux_data_file
+                    && nzbrush_core::par2::is_quick_check_ignored_file(
+                        &fname_norm,
+                        quick_check_ext_ignore,
+                    ))
+            {
+                continue;
             }
+            let rel_path = Path::new(&fname_norm);
+            if rel_path.components().any(|c| {
+                matches!(
+                    c,
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                )
+            }) {
+                return Err(NzbError::Integrity(format!(
+                    "Invalid SFV target path: {fname}"
+                )));
+            }
+            let expected = u32::from_str_radix(hex_crc.trim(), 16)
+                .map_err(|_| NzbError::Integrity(format!("Invalid SFV CRC line: {trimmed}")))?;
+            let fpath = dir.join(rel_path);
+            if !fpath.is_file() {
+                return Err(NzbError::Integrity(format!("SFV target missing: {fname}")));
+            }
+            let mut f = std::fs::File::open(&fpath)?;
+            let mut hasher = crc32fast::Hasher::new();
+            loop {
+                let n = f.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+            let actual = hasher.finalize();
+            if actual != expected {
+                return Err(NzbError::Integrity(format!(
+                    "SFV CRC mismatch for '{fname}': expected {expected:08x}, got {actual:08x}"
+                )));
+            }
+            verified += 1;
         }
     }
     Ok(verified)
