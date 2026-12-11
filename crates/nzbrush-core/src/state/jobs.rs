@@ -813,6 +813,20 @@ impl StateStore {
         )
     }
 
+    /// A remote-only pre-check cannot determine whether a resumed job is viable.
+    /// The download pipeline reconciles these records with the actual files on disk.
+    pub fn has_resume_progress(&self, nzo_id: &str) -> Result<bool> {
+        self.conn
+            .lock()
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM postproc_checkpoints WHERE nzo_id = ?1)
+                 OR EXISTS (SELECT 1 FROM job_segments WHERE nzo_id = ?1 AND state = 'verified')",
+                params![nzo_id],
+                |row| row.get(0),
+            )
+            .map_err(db_err)
+    }
+
     pub fn get_verified_segments_for_file(
         &self,
         nzo_id: &str,

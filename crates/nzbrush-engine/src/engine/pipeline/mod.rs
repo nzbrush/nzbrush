@@ -258,7 +258,7 @@ impl NzbEngine {
         let dl_span = tracing::error_span!("download", nzo_id = %job.nzo_id);
 
         // Optional Pre-Check (STAT sample check before full download)
-        if cfg.pre_check && !job.pre_check_done {
+        if cfg.pre_check && !job.pre_check_done && !self.store.has_resume_progress(&job.nzo_id)? {
             let ok = self
                 .run_pre_check(&mut job)
                 .instrument(dl_span.clone())

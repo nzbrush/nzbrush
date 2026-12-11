@@ -1627,3 +1627,49 @@ async fn resume_and_retry_clear_only_the_paused_priority() {
     }
     server.shutdown();
 }
+
+#[tokio::test]
+async fn pre_check_does_not_reject_a_retry_when_the_first_segment_is_local() {
+    let tmp = TempDir::new().unwrap();
+    let fix = build_three_part_fixture();
+    let first = Arc::new(MockNntpState::default());
+    first.insert_articles(fix.articles.clone());
+    first.articles.lock().remove("part2@nzbrush.invalid");
+    let server = MockNntpServer::start_plain(first).await;
+    let mut cfg = Config::with_base_dir(tmp.path());
+    cfg.servers = vec![local_srv("primary", server.addr.port(), 1, 0)];
+    cfg.pre_check = false;
+    let engine = NzbEngine::new(cfg).unwrap();
+    let id = engine
+        .add_nzb_bytes("demo.nzb", fix.nzb_xml.as_bytes(), Default::default())
+        .await
+        .unwrap()
+        .nzo_ids[0]
+        .clone();
+    engine.run_until_idle().await.unwrap();
+    assert_eq!(
+        engine.get_job(&id).unwrap().unwrap().status,
+        JobStatus::Failed
+    );
+    assert_eq!(
+        engine.get_file_segments(&id, 0).unwrap()[0].state,
+        SegmentState::Verified
+    );
+    let fill = Arc::new(MockNntpState::default());
+    fill.insert_articles(fix.articles);
+    fill.articles.lock().remove("part1@nzbrush.invalid");
+    let replacement = MockNntpServer::start_plain(fill.clone()).await;
+    engine.upsert_server(local_srv("primary", replacement.addr.port(), 1, 0));
+    engine.update_config(|cfg| cfg.pre_check = true);
+    let retry = engine.retry_job_async(&id, None, None).await.unwrap();
+    engine.run_until_idle().await.unwrap();
+    let job = engine.get_job(retry.started().unwrap()).unwrap().unwrap();
+    assert_eq!(job.status, JobStatus::Completed, "{}", job.fail_message);
+    assert_eq!(*fill.requested_ids.lock(), ["part2@nzbrush.invalid"]);
+    assert_eq!(
+        sha256_hex(&std::fs::read(job.final_dir.unwrap().join("payload.bin")).unwrap()),
+        THREE_PART_SHA256
+    );
+    server.shutdown();
+    replacement.shutdown();
+}
