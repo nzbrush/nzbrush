@@ -663,3 +663,361 @@ async fn queue_repair_target_fs_sweep_isolates_foreign_instances_and_busy_jobs()
     );
     assert!(!unpack_a.exists());
 }
+
+#[derive(Clone, Copy)]
+enum PreCheckStatMode {
+    Ok223,
+    DropConnection,
+    Reply(&'static str),
+    Missing430,
+}
+
+async fn spawn_pipeline_mock_nntp(
+    bodies: HashMap<String, Vec<u8>>,
+    stat_mode: PreCheckStatMode,
+) -> (
+    u16,
+    Arc<AtomicUsize>,
+    Arc<AtomicUsize>,
+    tokio::task::JoinHandle<()>,
+) {
+    use nzbrush_nntp::protocol::dot_stuff_body;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    let stat_calls = Arc::new(AtomicUsize::new(0));
+    let body_calls = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv_bodies = Arc::new(bodies);
+    let handle = tokio::spawn({
+        let stat_calls = Arc::clone(&stat_calls);
+        let body_calls = Arc::clone(&body_calls);
+        async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let srv_bodies = Arc::clone(&srv_bodies);
+                let stat_calls = Arc::clone(&stat_calls);
+                let body_calls = Arc::clone(&body_calls);
+                tokio::spawn(async move {
+                    let (r, mut w) = socket.into_split();
+                    if w.write_all(b"200 Ready\r\n").await.is_err() {
+                        return;
+                    }
+                    let _ = w.flush().await;
+                    let mut br = BufReader::new(r);
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        let Ok(n) = br.read_line(&mut line).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        let cmd = line.trim();
+                        if cmd.starts_with("QUIT") {
+                            let _ = w.write_all(b"205 Bye\r\n").await;
+                            break;
+                        } else if cmd.starts_with("GROUP ") {
+                            if w.write_all(b"211 0 0 0 alt.binaries.test\r\n")
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                            let _ = w.flush().await;
+                        } else if let Some(mid) = cmd.strip_prefix("STAT ") {
+                            stat_calls.fetch_add(1, Ordering::SeqCst);
+                            let mid = mid.trim();
+                            match stat_mode {
+                                PreCheckStatMode::DropConnection => {
+                                    // Abruptly close TCP connection before sending any reply.
+                                    break;
+                                }
+                                PreCheckStatMode::Reply(resp) => {
+                                    let _ = w.write_all(resp.as_bytes()).await;
+                                    let _ = w.flush().await;
+                                    break;
+                                }
+                                PreCheckStatMode::Missing430 => {
+                                    if w.write_all(b"430 Missing\r\n").await.is_err() {
+                                        break;
+                                    }
+                                    let _ = w.flush().await;
+                                }
+                                PreCheckStatMode::Ok223 => {
+                                    let resp = if srv_bodies.contains_key(mid) {
+                                        format!("223 0 {mid}\r\n")
+                                    } else {
+                                        "430 Missing\r\n".to_string()
+                                    };
+                                    if w.write_all(resp.as_bytes()).await.is_err() {
+                                        break;
+                                    }
+                                    let _ = w.flush().await;
+                                }
+                            }
+                        } else if let Some(mid) = cmd.strip_prefix("BODY ") {
+                            body_calls.fetch_add(1, Ordering::SeqCst);
+                            let mid = mid.trim();
+                            if let Some(body) = srv_bodies.get(mid) {
+                                let mut resp = format!("222 0 {mid}\r\n").into_bytes();
+                                resp.extend_from_slice(&dot_stuff_body(body));
+                                if w.write_all(&resp).await.is_err() {
+                                    break;
+                                }
+                                let _ = w.flush().await;
+                            } else {
+                                if w.write_all(b"430 Missing\r\n").await.is_err() {
+                                    break;
+                                }
+                                let _ = w.flush().await;
+                            }
+                        }
+                    }
+                });
+            }
+        }
+    });
+    (port, stat_calls, body_calls, handle)
+}
+
+fn build_single_file_yenc_nzb(
+    prefix: &str,
+    filename: &str,
+    payload: &[u8],
+) -> (String, HashMap<String, Vec<u8>>) {
+    use nzbrush_core::yenc::encode_yenc;
+
+    let mid = format!("{prefix}_seg1@engine.test");
+    let yenc = encode_yenc(payload, filename, 128, None);
+    let mut bodies = HashMap::new();
+    bodies.insert(format!("<{mid}>"), yenc);
+    let nzb_xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n\
+         \x20 <file poster=\"t\" date=\"1700000000\" subject=\"{prefix} [1/1] - &quot;{filename}&quot; yEnc (1/1)\">\n\
+         \x20   <groups><group>alt.binaries.test</group></groups>\n\
+         \x20   <segments>\n\
+         \x20     <segment bytes=\"{}\" number=\"1\">{mid}</segment>\n\
+         \x20   </segments>\n\
+         \x20 </file>\n\
+         </nzb>",
+        payload.len()
+    );
+    (nzb_xml, bodies)
+}
+
+#[tokio::test]
+async fn download_storage_io_error_pauses_job_and_recovers_on_resume() {
+    let payload = b"storage-io-error-recovery-payload-0123456789".to_vec();
+    let (nzb_xml, bodies) = build_single_file_yenc_nzb("ioerr", "sample.bin", &payload);
+    let (port, _stat_calls, _body_calls, srv) =
+        spawn_pipeline_mock_nntp(bodies, PreCheckStatMode::Ok223).await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+    cfg.servers = vec![ServerConfig {
+        name: "s_io".into(),
+        host: "127.0.0.1".into(),
+        port,
+        connections: 2,
+        ..Default::default()
+    }];
+    let engine = NzbEngine::new(cfg).unwrap();
+
+    let add = engine
+        .add_nzb_bytes(
+            "ioerr.nzb",
+            nzb_xml.as_bytes(),
+            AddJobOptions {
+                name: Some("StorageIoErrJob".into()),
+                pp: Some(PostProcessLevel::Download),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let nzo_id = add.nzo_ids[0].clone();
+
+    // Replace job.work_dir with a blocking regular file so `create_dir_all(&job.work_dir)`
+    // inside `prepare_download_phase` fails deterministically (even if tests run as root).
+    let work_dir = engine.store.get_job(&nzo_id).unwrap().unwrap().work_dir;
+    std::fs::remove_dir_all(&work_dir).unwrap();
+    std::fs::write(&work_dir, b"blocking-regular-file").unwrap();
+
+    assert!(
+        engine.download_next_job().await.unwrap(),
+        "download_next_job must handle recoverable I/O errors cleanly and return Ok(true)"
+    );
+
+    let persisted = engine.store.get_job(&nzo_id).unwrap().unwrap();
+    assert_eq!(
+        persisted.status,
+        JobStatus::Paused,
+        "job must transition to Paused instead of remaining stuck in Downloading"
+    );
+    assert!(persisted.paused, "paused flag must be persisted as true");
+    assert!(
+        !persisted.fail_message.is_empty(),
+        "fail_message must explain the recoverable I/O error"
+    );
+    assert!(
+        !engine.active_download_ids.lock().contains(&nzo_id),
+        "active_download_ids must release nzo_id on download error"
+    );
+    assert!(
+        !engine.download_next_job().await.unwrap(),
+        "paused job must not be re-selected until resumed"
+    );
+
+    // Clear the filesystem obstruction and resume the job; it must queue and complete cleanly.
+    std::fs::remove_file(&work_dir).unwrap();
+    assert!(
+        engine.resume_job(&nzo_id).unwrap(),
+        "resume_job must succeed for a Paused job"
+    );
+    let resumed = engine.store.get_job(&nzo_id).unwrap().unwrap();
+    assert_eq!(resumed.status, JobStatus::Queued);
+    assert!(!resumed.paused);
+
+    engine.run_until_idle().await.unwrap();
+
+    let hist = engine.store.get_history_item(&nzo_id).unwrap().unwrap();
+    assert_eq!(hist.status, "Completed");
+    assert_eq!(
+        std::fs::read(PathBuf::from(&hist.path).join("sample.bin")).unwrap(),
+        payload
+    );
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn pre_check_defers_on_stat_transport_error_and_still_fails_on_genuine_430() {
+    let payload = b"pre-check-defer-vs-430-payload-9876543210".to_vec();
+
+    // 1) Transport disconnect and transient protocol error on STAT must defer to main download
+    //    (without marking pre_check_done or failing a no-PAR2 job).
+    for (label, mode) in [
+        ("drop_on_stat", PreCheckStatMode::DropConnection),
+        (
+            "503_on_stat",
+            PreCheckStatMode::Reply("503 Server busy\r\n"),
+        ),
+    ] {
+        let (nzb_xml, bodies) = build_single_file_yenc_nzb(label, "payload.bin", &payload);
+        let (port, stat_calls, body_calls, srv) = spawn_pipeline_mock_nntp(bodies, mode).await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+        cfg.pre_check = true;
+        cfg.servers = vec![ServerConfig {
+            name: format!("s_{label}"),
+            host: "127.0.0.1".into(),
+            port,
+            connections: 2,
+            ..Default::default()
+        }];
+        let engine = NzbEngine::new(cfg).unwrap();
+
+        let add = engine
+            .add_nzb_bytes(
+                &format!("{label}.nzb"),
+                nzb_xml.as_bytes(),
+                AddJobOptions {
+                    name: Some(format!("PreCheck_{label}")),
+                    pp: Some(PostProcessLevel::Download),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let nzo_id = add.nzo_ids[0].clone();
+
+        engine.run_until_idle().await.unwrap();
+
+        assert!(
+            stat_calls.load(Ordering::SeqCst) >= 1,
+            "{label}: pre-check must issue STAT"
+        );
+        assert!(
+            body_calls.load(Ordering::SeqCst) >= 1,
+            "{label}: deferred pre-check must proceed to main BODY download"
+        );
+        let job = engine.store.get_job(&nzo_id).unwrap().unwrap();
+        assert_eq!(
+            job.status,
+            JobStatus::Completed,
+            "{label}: job must complete cleanly after STAT error deferral (fail={})",
+            job.fail_message
+        );
+        assert!(
+            !job.pre_check_done,
+            "{label}: deferred pre-check must not set pre_check_done=true"
+        );
+        let hist = engine.store.get_history_item(&nzo_id).unwrap().unwrap();
+        assert_eq!(hist.status, "Completed");
+        assert_eq!(
+            std::fs::read(PathBuf::from(&hist.path).join("payload.bin")).unwrap(),
+            payload
+        );
+
+        srv.abort();
+    }
+
+    // 2) Genuine 430 on all sampled non-recovery files of a no-PAR2 job must still fail early.
+    let (nzb_xml, bodies) = build_single_file_yenc_nzb("missing430", "missing.bin", &payload);
+    let (port, stat_calls, body_calls, srv) =
+        spawn_pipeline_mock_nntp(bodies, PreCheckStatMode::Missing430).await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+    cfg.pre_check = true;
+    cfg.servers = vec![ServerConfig {
+        name: "s_430".into(),
+        host: "127.0.0.1".into(),
+        port,
+        connections: 2,
+        ..Default::default()
+    }];
+    let engine = NzbEngine::new(cfg).unwrap();
+
+    let add = engine
+        .add_nzb_bytes(
+            "missing430.nzb",
+            nzb_xml.as_bytes(),
+            AddJobOptions {
+                name: Some("PreCheck_Missing430".into()),
+                pp: Some(PostProcessLevel::Download),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let nzo_id = add.nzo_ids[0].clone();
+
+    engine.run_until_idle().await.unwrap();
+
+    assert_eq!(stat_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        body_calls.load(Ordering::SeqCst),
+        0,
+        "genuine 430 pre-check failure must abort before fetching BODY"
+    );
+    let job = engine.store.get_job(&nzo_id).unwrap().unwrap();
+    assert_eq!(job.status, JobStatus::Failed);
+    assert!(job.pre_check_done);
+    let hist = engine.store.get_history_item(&nzo_id).unwrap().unwrap();
+    assert_eq!(hist.status, "Failed");
+    assert!(
+        hist.fail_message.contains("Pre-check"),
+        "expected Pre-check failure message, got {:?}",
+        hist.fail_message
+    );
+
+    srv.abort();
+}

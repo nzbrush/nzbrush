@@ -154,12 +154,7 @@ impl NzbEngine {
                     Ok(false) => {
                         missing += 1;
                     }
-                    Err(
-                        err @ (NntpError::ConnectionLimit(_)
-                        | NntpError::TemporaryAuthUnavailable(_)
-                        | NntpError::ProviderDeferred(_)
-                        | NntpError::AuthFailed(_)),
-                    ) => {
+                    Err(err) => {
                         let missing_pct = if checked == 0 {
                             0.0
                         } else {
@@ -173,14 +168,11 @@ impl NzbEngine {
                             missing_pct,
                             decision = "defer",
                             reason = %err,
-                            "Pre-check deferred to main download due to provider error"
+                            "Pre-check deferred to main download due to provider/network error"
                         );
-                        // Temporary connection/IP limit, temporary auth outage, or credential
-                        // rejection is not a missing article; defer to main download handling.
+                        // Any provider, auth, transport, timeout, TLS, or protocol error is not a
+                        // confirmed missing article; defer to main download retries and failover.
                         return Ok(true);
-                    }
-                    Err(_) => {
-                        missing += 1;
                     }
                 }
             }
@@ -294,19 +286,125 @@ impl NzbEngine {
         job.fail_message.clear();
         self.store.update_job(&job)?;
 
-        let dl_outcome = self
-            .download_job_files(&mut job)
-            .instrument(dl_span)
-            .await?;
+        let dl_res = self.download_job_files(&mut job).instrument(dl_span).await;
         let dl_elapsed = dl_start.elapsed();
         let download_time = dl_elapsed.as_secs();
         let download_duration_ms =
             (dl_elapsed.as_millis() as u64).max(if dl_elapsed.is_zero() { 0 } else { 1 });
 
-        // Sync live provider stats into SQLite
+        // Sync live provider stats into SQLite (including on error paths).
         for st in self.pool.all_stats() {
             let _ = self.store.upsert_server_stats(&st);
         }
+
+        let is_job_removed = || {
+            self.cancelled_jobs.lock().contains(&job.nzo_id)
+                || matches!(self.store.get_job(&job.nzo_id), Ok(None))
+        };
+
+        let dl_outcome = match dl_res {
+            Ok(outcome) => outcome,
+            Err(NzbError::Cancelled) => {
+                if is_job_removed() {
+                    tracing::info!(
+                        component = "pipeline",
+                        nzo_id = %job.nzo_id,
+                        elapsed_secs = download_time,
+                        "Download cancelled"
+                    );
+                } else {
+                    if self.paused_jobs.lock().contains(&job.nzo_id) {
+                        job.paused = true;
+                        job.status = JobStatus::Paused;
+                    } else {
+                        job.status = JobStatus::Queued;
+                    }
+                    self.store.update_job(&job)?;
+                    tracing::info!(
+                        component = "pipeline",
+                        nzo_id = %job.nzo_id,
+                        next_status = ?job.status,
+                        elapsed_secs = download_time,
+                        "Download cancelled before completion; restored job status"
+                    );
+                }
+                drop(_guard);
+                self.check_idle_and_end_of_queue().await?;
+                return Ok(true);
+            }
+            Err(NzbError::DiskFull(msg)) => {
+                if !is_job_removed() {
+                    let clean = sanitize_error_paths_for_config(&msg, &cfg);
+                    job.status = JobStatus::Paused;
+                    job.paused = true;
+                    job.fail_message = clean.clone();
+                    if let Err(update_err) = self.store.update_job(&job) {
+                        tracing::error!(
+                            component = "pipeline",
+                            nzo_id = %job.nzo_id,
+                            error = %update_err,
+                            reason = %clean,
+                            "Failed to persist Paused state after disk-full download error"
+                        );
+                        return Err(NzbError::DiskFull(msg));
+                    }
+                    tracing::warn!(
+                        component = "pipeline",
+                        nzo_id = %job.nzo_id,
+                        outcome = "Paused",
+                        reason = %clean,
+                        elapsed_secs = download_time,
+                        "Download paused: disk full"
+                    );
+                    self.notifier
+                        .dispatch(
+                            &cfg,
+                            NotifyEvent::DiskFull,
+                            "Disk Full",
+                            &clean,
+                            Some(&job.category),
+                            Some(&job.nzo_id),
+                        )
+                        .await;
+                }
+                drop(_guard);
+                self.check_idle_and_end_of_queue().await?;
+                return Ok(true);
+            }
+            Err(e) => {
+                if !is_job_removed() {
+                    let clean = sanitize_error_paths_for_config(&e.to_string(), &cfg);
+                    job.status = JobStatus::Paused;
+                    job.paused = true;
+                    job.fail_message = clean.clone();
+                    if let Err(update_err) = self.store.update_job(&job) {
+                        tracing::error!(
+                            component = "pipeline",
+                            nzo_id = %job.nzo_id,
+                            error = %update_err,
+                            reason = %clean,
+                            "Failed to persist Paused state after download error"
+                        );
+                        return Err(e);
+                    }
+                    tracing::warn!(
+                        component = "pipeline",
+                        nzo_id = %job.nzo_id,
+                        outcome = "Paused",
+                        reason = %clean,
+                        elapsed_secs = download_time,
+                        "Download paused on recoverable error"
+                    );
+                    let _ = self.store.record_warning(
+                        "WARNING",
+                        &format!("Download paused for '{}': {clean}", job.name),
+                    );
+                }
+                drop(_guard);
+                self.check_idle_and_end_of_queue().await?;
+                return Ok(true);
+            }
+        };
 
         match dl_outcome {
             DownloadPhaseOutcome::Cancelled => {
@@ -1249,7 +1347,17 @@ impl NzbEngine {
                             _ = tokio::time::sleep(Duration::from_secs(1)) => {}
                         }
                     }
-                    Err(_) => {
+                    Err(ref err) => {
+                        let clean = sanitize_error_paths_for_config(
+                            &err.to_string(),
+                            &dl_eng.config_snapshot(),
+                        );
+                        tracing::warn!(
+                            component = "pipeline",
+                            worker = "download",
+                            error = %clean,
+                            "Download worker loop error; backing off before retry"
+                        );
                         let shutdown = dl_eng.shutdown_notify.notified();
                         tokio::pin!(shutdown);
                         shutdown.as_mut().enable();
@@ -1291,7 +1399,17 @@ impl NzbEngine {
                             _ = tokio::time::sleep(Duration::from_secs(1)) => {}
                         }
                     }
-                    Err(_) => {
+                    Err(ref err) => {
+                        let clean = sanitize_error_paths_for_config(
+                            &err.to_string(),
+                            &pp_eng.config_snapshot(),
+                        );
+                        tracing::warn!(
+                            component = "pipeline",
+                            worker = "postproc",
+                            error = %clean,
+                            "Post-processing worker loop error; backing off before retry"
+                        );
                         let shutdown = pp_eng.shutdown_notify.notified();
                         tokio::pin!(shutdown);
                         shutdown.as_mut().enable();
