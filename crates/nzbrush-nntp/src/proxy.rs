@@ -29,7 +29,7 @@ pub fn is_no_proxy(host: &str, no_proxy: &[String]) -> bool {
     false
 }
 
-/// Returns `true` if `proxy_url` uses a supported SOCKS scheme (`socks4`, `socks4a`, `socks5`, `socks5h`).
+/// Returns `true` if `proxy_url` uses a recognized SOCKS scheme (`socks4`, `socks4a`, `socks5`, `socks5h`).
 pub fn is_socks_proxy_url(proxy_url: &str) -> bool {
     Url::parse(proxy_url.trim())
         .map(|u| {
@@ -45,8 +45,8 @@ pub fn is_socks_proxy_url(proxy_url: &str) -> bool {
 /// SOCKS5 or HTTP CONNECT when configured. NEVER silently falls back to direct
 /// connection if a configured proxy fails.
 ///
-/// `socks5_url` only routes NNTP when its scheme is `socks4`, `socks4a`, `socks5`, or `socks5h`
-/// (never `http://` or `https://`). `http_proxy`/`https_proxy` only route NNTP when
+/// `socks5_url` routes NNTP over SOCKS5. Reject SOCKS4/4a before opening a socket
+/// instead of falling back to a direct connection. `http_proxy`/`https_proxy` only route NNTP when
 /// `proxy.nntp_over_http_connect` is explicitly enabled (`false` by default).
 pub async fn connect_tcp_with_proxy(
     target_host: &str,
@@ -153,10 +153,10 @@ async fn connect_via_socks5(
     target_host: &str,
     target_port: u16,
 ) -> NntpResult<TcpStream> {
-    let parsed = Url::parse(proxy_url)
-        .map_err(|e| NntpError::Proxy(format!("Invalid SOCKS5 URL '{proxy_url}': {e}")))?;
+    let parsed =
+        Url::parse(proxy_url).map_err(|e| NntpError::Proxy(format!("Invalid SOCKS5 URL: {e}")))?;
     let scheme = parsed.scheme().to_ascii_lowercase();
-    if !matches!(scheme.as_str(), "socks4" | "socks4a" | "socks5" | "socks5h") {
+    if !matches!(scheme.as_str(), "socks5" | "socks5h") {
         return Err(NntpError::Proxy(format!(
             "Unsupported SOCKS proxy scheme '{scheme}' for NNTP"
         )));
@@ -331,7 +331,15 @@ async fn connect_via_http_connect(
     target_port: u16,
 ) -> NntpResult<TcpStream> {
     let parsed = Url::parse(proxy_url)
-        .map_err(|e| NntpError::Proxy(format!("Invalid HTTP proxy URL '{proxy_url}': {e}")))?;
+        .map_err(|e| NntpError::Proxy(format!("Invalid HTTP proxy URL: {e}")))?;
+    // This tunnel writes CONNECT and possibly proxy credentials directly to a
+    // TCP socket. Never downgrade an HTTPS proxy URL to a plaintext handshake.
+    if parsed.scheme() != "http" {
+        return Err(NntpError::Proxy(format!(
+            "Unsupported proxy scheme '{}' for NNTP HTTP CONNECT",
+            parsed.scheme()
+        )));
+    }
     let proxy_host = parsed
         .host_str()
         .ok_or_else(|| NntpError::Proxy("HTTP proxy URL missing host".into()))?;
@@ -431,6 +439,39 @@ mod tests {
         assert!(!is_socks_proxy_url("http://127.0.0.1:8080"));
         assert!(!is_socks_proxy_url("https://127.0.0.1:8443"));
         assert!(!is_socks_proxy_url("not-a-url"));
+    }
+
+    #[tokio::test]
+    async fn unsupported_proxy_protocols_fail_before_opening_a_socket() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        for scheme in ["https", "socks4", "socks4a"] {
+            let url = format!("{scheme}://user:secret@{addr}");
+            let mut config = ProxyConfig::default();
+            if scheme == "https" {
+                config.https_proxy = Some(url);
+                config.nntp_over_http_connect = true;
+            } else {
+                config.socks5_url = Some(url);
+            }
+            let err = connect_tcp_with_proxy(
+                "127.0.0.1",
+                addr.port(),
+                IpVersion::V4Only,
+                &config,
+                Duration::from_secs(1),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(&err, NntpError::Proxy(msg) if msg.contains("Unsupported") && msg.contains(scheme) && !msg.contains("secret"))
+            );
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), listener.accept())
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
