@@ -1,15 +1,15 @@
 use super::io_helpers::{
     check_cancelled, copy_cancellable_tracked, create_unique_extract_file, is_cancelled,
-    map_write_io_error, safe_join_extract_path, ArchiveFormat, CancellableReader,
-    CancellableWriter, CopySideError, ExtractOptions, ExtractOutcome, ExtractReport,
-    PasswordCandidate, COPY_CHUNK_BYTES,
+    map_write_io_error, safe_join_extract_path, strip_split_volume_dedup_suffix, ArchiveFormat,
+    CancellableReader, CancellableWriter, CopySideError, ExtractOptions, ExtractOutcome,
+    ExtractReport, PasswordCandidate, COPY_CHUNK_BYTES,
 };
 use crate::error::{NzbError, Result};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 const SEVEN_Z_SIGNATURE: [u8; 6] = [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C];
@@ -20,6 +20,13 @@ pub use super::io_helpers::{
     is_7z_continuation_volume, parse_7z_volume_name, parse_7z_volume_path, ParsedSevenZVolume,
 };
 
+fn sevenz_dedup_rank(path: &Path) -> usize {
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .and_then(strip_split_volume_dedup_suffix)
+        .map_or(0, |(_, rank)| rank)
+}
+
 /// Group split 7z volumes by `(parent_dir, stem_lowercase)` and return a deterministic
 /// representative entrypoint per set (`.001` when present, otherwise the lowest-numbered
 /// existing volume so extraction surfaces a clear missing-first-volume error).
@@ -27,13 +34,18 @@ pub use super::io_helpers::{
 /// Ordinary single-file `.7z` paths (and magic-detected obfuscated 7z files) are returned
 /// individually in their original relative order.
 pub fn select_7z_entrypoints(sevenz_files: &[PathBuf]) -> Vec<PathBuf> {
+    let any_exists = sevenz_files.iter().any(|p| p.exists());
+    type SevenZGroupMap = BTreeMap<(PathBuf, String), Vec<(u32, usize, PathBuf)>>;
     let mut order: Vec<Option<(PathBuf, String)>> = Vec::new();
     let mut singles: Vec<(usize, PathBuf)> = Vec::new();
-    let mut groups: BTreeMap<(PathBuf, String), Vec<(u32, PathBuf)>> = BTreeMap::new();
+    let mut groups: SevenZGroupMap = BTreeMap::new();
     let mut seen_groups: HashSet<(PathBuf, String)> = HashSet::new();
     let mut seen_singles: HashSet<PathBuf> = HashSet::new();
 
     for path in sevenz_files {
+        if any_exists && !path.exists() {
+            continue;
+        }
         if let Some(parsed) = parse_7z_volume_path(path) {
             let parent = path.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
             let key = (parent, parsed.stem.to_ascii_lowercase());
@@ -41,8 +53,8 @@ pub fn select_7z_entrypoints(sevenz_files: &[PathBuf]) -> Vec<PathBuf> {
                 order.push(Some(key.clone()));
             }
             let entry = groups.entry(key).or_default();
-            if !entry.iter().any(|(_, existing)| existing == path) {
-                entry.push((parsed.volume_number, path.clone()));
+            if !entry.iter().any(|(_, _, existing)| existing == path) {
+                entry.push((parsed.volume_number, sevenz_dedup_rank(path), path.clone()));
             }
         } else if seen_singles.insert(path.clone()) {
             let slot = order.len();
@@ -65,8 +77,12 @@ pub fn select_7z_entrypoints(sevenz_files: &[PathBuf]) -> Vec<PathBuf> {
             }
             Some(key) => {
                 if let Some(mut vols) = groups.remove(&key) {
-                    vols.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-                    if let Some((_, first)) = vols.into_iter().next() {
+                    vols.sort_by(|a, b| {
+                        a.0.cmp(&b.0)
+                            .then_with(|| a.1.cmp(&b.1))
+                            .then_with(|| a.2.cmp(&b.2))
+                    });
+                    if let Some((_, _, first)) = vols.into_iter().next() {
                         out.push(first);
                     }
                 }
@@ -157,29 +173,34 @@ impl std::fmt::Display for SevenZVolumeSetError {
     }
 }
 
-/// Discover and validate all volumes belonging to the 7z archive identified by `entrypoint`,
-/// using the caller-provided file list `all_dir_files`.
-///
-/// Ordinary `.7z` files (and non-split files) resolve to a single-element slice `[entrypoint]`.
-/// Split `.7z.001`..`.7z.NNN` volumes are matched in the same directory with the same base name
-/// (ASCII case-insensitive), sorted numerically, and checked for missing first volume, gaps,
-/// and duplicate volume numbers.
-pub fn discover_7z_volumes(
+fn discover_7z_volume_slots(
     entrypoint: &Path,
     all_dir_files: &[PathBuf],
-) -> std::result::Result<Vec<PathBuf>, SevenZVolumeSetError> {
+) -> std::result::Result<(Vec<Vec<PathBuf>>, Vec<PathBuf>), SevenZVolumeSetError> {
     let Some(ep_parsed) = parse_7z_volume_path(entrypoint) else {
-        return Ok(vec![entrypoint.to_path_buf()]);
+        let single = entrypoint.to_path_buf();
+        return Ok((vec![vec![single.clone()]], vec![single]));
     };
 
     let ep_dir = entrypoint.parent();
     let archive_name = format!("{}.7z", ep_parsed.stem);
+    let any_existing = entrypoint.exists()
+        || all_dir_files.iter().any(|p| {
+            p.parent() == ep_dir
+                && p.exists()
+                && parse_7z_volume_path(p)
+                    .is_some_and(|pv| pv.stem.eq_ignore_ascii_case(ep_parsed.stem))
+        });
+
     let mut seen_paths: HashSet<PathBuf> = HashSet::new();
-    let mut by_number: BTreeMap<u32, Vec<PathBuf>> = BTreeMap::new();
+    let mut by_number: BTreeMap<u32, Vec<(usize, PathBuf)>> = BTreeMap::new();
     let mut min_width = ep_parsed.suffix_width;
 
     let mut consider = |p: &Path| {
         if p.parent() != ep_dir {
+            return;
+        }
+        if any_existing && !p.exists() {
             return;
         }
         let Some(parsed) = parse_7z_volume_path(p) else {
@@ -193,21 +214,24 @@ pub fn discover_7z_volumes(
             by_number
                 .entry(parsed.volume_number)
                 .or_default()
-                .push(p.to_path_buf());
+                .push((sevenz_dedup_rank(p), p.to_path_buf()));
         }
     };
 
     for p in all_dir_files {
-        if p.exists() || p == entrypoint {
-            consider(p);
-        }
+        consider(p);
     }
     consider(entrypoint);
 
-    for (&vol_num, paths) in &mut by_number {
-        paths.sort();
-        if paths.len() > 1 {
-            let names = paths
+    for (&vol_num, cands) in &mut by_number {
+        cands.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let primaries: Vec<&PathBuf> = cands
+            .iter()
+            .filter(|(rank, _)| *rank == 0)
+            .map(|(_, p)| p)
+            .collect();
+        if primaries.len() > 1 {
+            let names = primaries
                 .iter()
                 .map(|p| {
                     p.file_name()
@@ -255,17 +279,39 @@ pub fn discover_7z_volumes(
         });
     }
 
-    Ok(by_number.into_values().map(|mut v| v.remove(0)).collect())
+    let mut slots = Vec::with_capacity(by_number.len());
+    let mut all_source_volumes = Vec::new();
+    for cands in by_number.into_values() {
+        let paths: Vec<PathBuf> = cands.into_iter().map(|(_, p)| p).collect();
+        all_source_volumes.extend(paths.iter().cloned());
+        slots.push(paths);
+    }
+    Ok((slots, all_source_volumes))
+}
+
+/// Discover and validate all volumes belonging to the 7z archive identified by `entrypoint`,
+/// using the caller-provided file list `all_dir_files`.
+///
+/// Ordinary `.7z` files (and non-split files) resolve to a single-element slice `[entrypoint]`.
+/// Split `.7z.001`..`.7z.NNN` volumes are matched in the same directory with the same base name
+/// (ASCII case-insensitive), sorted numerically, and checked for missing first volume, gaps,
+/// and duplicate volume numbers.
+pub fn discover_7z_volumes(
+    entrypoint: &Path,
+    all_dir_files: &[PathBuf],
+) -> std::result::Result<Vec<PathBuf>, SevenZVolumeSetError> {
+    let (slots, _) = discover_7z_volume_slots(entrypoint, all_dir_files)?;
+    Ok(slots.into_iter().map(|mut v| v.remove(0)).collect())
 }
 
 #[derive(Debug)]
-enum VolumeReadFault {
+pub(super) enum VolumeReadFault {
     Io { kind: ErrorKind, message: String },
     PrematureEof(String),
 }
 
 impl VolumeReadFault {
-    fn to_io_error(&self) -> std::io::Error {
+    pub(super) fn to_io_error(&self) -> std::io::Error {
         match self {
             Self::Io { kind, message } => std::io::Error::new(*kind, message.clone()),
             Self::PrematureEof(msg) => std::io::Error::new(ErrorKind::UnexpectedEof, msg.clone()),
@@ -285,6 +331,7 @@ pub(crate) struct MultiVolumeReader {
     pos: u64,
     open: Option<(usize, File, u64)>,
     fault: Arc<Mutex<Option<VolumeReadFault>>>,
+    eof_reached: Arc<AtomicBool>,
 }
 
 impl MultiVolumeReader {
@@ -316,6 +363,7 @@ impl MultiVolumeReader {
             pos: 0,
             open: None,
             fault: Arc::new(Mutex::new(None)),
+            eof_reached: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -323,8 +371,24 @@ impl MultiVolumeReader {
         self.total_len
     }
 
-    fn fault_handle(&self) -> Arc<Mutex<Option<VolumeReadFault>>> {
+    pub(super) fn volume_starts(&self) -> &[u64] {
+        &self.starts
+    }
+
+    pub(super) fn fault_handle(&self) -> Arc<Mutex<Option<VolumeReadFault>>> {
         Arc::clone(&self.fault)
+    }
+
+    pub(super) fn eof_flag_handle(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.eof_reached)
+    }
+
+    pub(super) fn clear_eof_flag(&self) {
+        self.eof_reached.store(false, Ordering::Relaxed);
+    }
+
+    pub(super) fn mark_eof_reached(&self) {
+        self.eof_reached.store(true, Ordering::Relaxed);
     }
 
     fn record_io_fault(&self, path: &Path, err: &std::io::Error) {
@@ -382,11 +446,16 @@ impl MultiVolumeReader {
 
 impl Read for MultiVolumeReader {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if buf.is_empty() || self.pos >= self.total_len {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.pos >= self.total_len {
+            self.mark_eof_reached();
             return Ok(0);
         }
         let idx = self.ends.partition_point(|&end| end <= self.pos);
         if idx >= self.volumes.len() {
+            self.mark_eof_reached();
             return Ok(0);
         }
         let local_offset = self.pos - self.starts[idx];
@@ -656,6 +725,45 @@ impl<W: Write> Write for Crc32Writer<W> {
     }
 }
 
+pub(super) fn build_alternate_volume_plans(slots: &[Vec<PathBuf>], cap: usize) -> Vec<Vec<PathBuf>> {
+    let primary: Vec<PathBuf> = slots.iter().map(|s| s[0].clone()).collect();
+    let best: Vec<PathBuf> = slots
+        .iter()
+        .map(|cands| {
+            cands
+                .iter()
+                .max_by_key(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+                .cloned()
+                .unwrap_or_else(|| cands[0].clone())
+        })
+        .collect();
+
+    let mut tried: HashSet<Vec<PathBuf>> = HashSet::new();
+    tried.insert(primary.clone());
+    let mut plans = Vec::new();
+    let mut push = |plan: Vec<PathBuf>| {
+        if plans.len() < cap && tried.insert(plan.clone()) {
+            plans.push(plan);
+        }
+    };
+    push(best.clone());
+    for (slot_idx, cands) in slots.iter().enumerate() {
+        if cands.len() <= 1 {
+            continue;
+        }
+        for cand in cands {
+            let mut from_prim = primary.clone();
+            from_prim[slot_idx] = cand.clone();
+            push(from_prim);
+
+            let mut from_best = best.clone();
+            from_best[slot_idx] = cand.clone();
+            push(from_best);
+        }
+    }
+    plans
+}
+
 /// Extract a single-volume (`.7z`) or multi-volume (`.7z.001`..`.7z.NNN`) 7z archive.
 pub(super) fn extract_7z_volumes(
     first_volume: &Path,
@@ -667,12 +775,111 @@ pub(super) fn extract_7z_volumes(
 ) -> Result<ExtractOutcome> {
     check_cancelled(cancel)?;
 
-    let volumes = match discover_7z_volumes(first_volume, all_dir_files) {
-        Ok(vols) => vols,
+    let (slots, all_source_volumes) = match discover_7z_volume_slots(first_volume, all_dir_files) {
+        Ok(res) => res,
         Err(err) => return Ok(ExtractOutcome::Corrupt(err.to_string())),
     };
 
-    match precheck_7z_structure(&volumes, cancel)? {
+    let primary: Vec<PathBuf> = slots.iter().map(|s| s[0].clone()).collect();
+    let has_alternates = slots.iter().any(|s| s.len() > 1);
+    if !has_alternates {
+        return extract_7z_plan(
+            &primary,
+            &all_source_volumes,
+            dest_dir,
+            options,
+            passwords,
+            cancel,
+        );
+    }
+
+    let clean_opts = ExtractOptions {
+        flat: options.flat,
+        keep_broken: false,
+    };
+    let primary_outcome = extract_7z_plan(
+        &primary,
+        &all_source_volumes,
+        dest_dir,
+        clean_opts,
+        passwords,
+        cancel,
+    )?;
+    if !matches!(primary_outcome, ExtractOutcome::Corrupt(_)) {
+        return Ok(primary_outcome);
+    }
+
+    let alt_plans = build_alternate_volume_plans(&slots, 16);
+    for plan in &alt_plans {
+        check_cancelled(cancel)?;
+        let outcome = extract_7z_plan(
+            plan,
+            &all_source_volumes,
+            dest_dir,
+            clean_opts,
+            passwords,
+            cancel,
+        )?;
+        if matches!(outcome, ExtractOutcome::Success(_)) {
+            return Ok(outcome);
+        }
+    }
+
+    if options.keep_broken {
+        let fallback_plan = alt_plans.first().unwrap_or(&primary);
+        return extract_7z_plan(
+            fallback_plan,
+            &all_source_volumes,
+            dest_dir,
+            options,
+            passwords,
+            cancel,
+        );
+    }
+
+    Ok(primary_outcome)
+}
+
+fn collect_kept_7z_files(
+    extracted: &[PathBuf],
+    completed: &HashSet<PathBuf>,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut kept = Vec::new();
+    for p in extracted {
+        if completed.contains(p) {
+            if p.is_file() {
+                kept.push(p.clone());
+            }
+            continue;
+        }
+        if let Ok(m) = std::fs::metadata(p) {
+            if m.is_file() && m.len() > 0 {
+                kept.push(p.clone());
+            } else if m.len() == 0 {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+    kept.sort();
+    let corrupt_files = kept
+        .iter()
+        .filter(|p| !completed.contains(*p))
+        .cloned()
+        .collect();
+    (kept, corrupt_files)
+}
+
+fn extract_7z_plan(
+    volumes: &[PathBuf],
+    all_source_volumes: &[PathBuf],
+    dest_dir: &Path,
+    options: ExtractOptions,
+    passwords: &[PasswordCandidate],
+    cancel: Option<&AtomicBool>,
+) -> Result<ExtractOutcome> {
+    check_cancelled(cancel)?;
+
+    match precheck_7z_structure(volumes, cancel)? {
         SevenZPrecheck::Ok => {}
         SevenZPrecheck::Corrupt(reason) => return Ok(ExtractOutcome::Corrupt(reason)),
     }
@@ -684,6 +891,7 @@ pub(super) fn extract_7z_volumes(
         reader_fault: Option<VolumeReadFault>,
         extracted: Vec<PathBuf>,
         completed: HashSet<PathBuf>,
+        completed_nonempty: usize,
         collision_renames: usize,
     }
 
@@ -698,10 +906,11 @@ pub(super) fn extract_7z_volumes(
                 reader_fault: None,
                 extracted: Vec::new(),
                 completed: HashSet::new(),
+                completed_nonempty: 0,
                 collision_renames: 0,
             }));
         }
-        let multi = match MultiVolumeReader::open(&volumes) {
+        let multi = match MultiVolumeReader::open(volumes) {
             Ok(r) => r,
             Err(e) => {
                 let fault = VolumeReadFault::Io {
@@ -715,6 +924,7 @@ pub(super) fn extract_7z_volumes(
                     reader_fault: Some(fault),
                     extracted: Vec::new(),
                     completed: HashSet::new(),
+                    completed_nonempty: 0,
                     collision_renames: 0,
                 }));
             }
@@ -722,6 +932,7 @@ pub(super) fn extract_7z_volumes(
         let fault_handle = multi.fault_handle();
         let mut extracted = Vec::new();
         let mut completed = HashSet::new();
+        let mut completed_nonempty = 0usize;
         let mut collision_renames = 0usize;
         let mut write_err: Option<std::io::Error> = None;
         let mut copy_buf = vec![0u8; COPY_CHUNK_BYTES];
@@ -821,6 +1032,9 @@ pub(super) fn extract_7z_volumes(
                 if was_renamed {
                     collision_renames += 1;
                 }
+                if entry.has_stream && expected_size > 0 {
+                    completed_nonempty += 1;
+                }
                 completed.insert(target.clone());
                 extracted.push(target);
                 Ok(true)
@@ -840,6 +1054,7 @@ pub(super) fn extract_7z_volumes(
                     reader_fault,
                     extracted,
                     completed,
+                    completed_nonempty,
                     collision_renames,
                 }))
             }
@@ -856,7 +1071,7 @@ pub(super) fn extract_7z_volumes(
                 extracted_files: extracted,
                 corrupt_files: Vec::new(),
                 collision_renames,
-                source_volumes: volumes,
+                source_volumes: all_source_volumes.to_vec(),
                 used_password_source: None,
                 encrypted: false,
             }));
@@ -892,30 +1107,16 @@ pub(super) fn extract_7z_volumes(
             _ => format_7z_error(&first_fail.err),
         };
         if options.keep_broken {
-            let mut kept: Vec<PathBuf> = Vec::new();
-            for p in &first_fail.extracted {
-                if let Ok(m) = std::fs::metadata(p) {
-                    if m.is_file() && m.len() > 0 {
-                        kept.push(p.clone());
-                    } else if m.len() == 0 {
-                        let _ = std::fs::remove_file(p);
-                    }
-                }
-            }
-            kept.sort();
+            let (kept, corrupt_files) =
+                collect_kept_7z_files(&first_fail.extracted, &first_fail.completed);
             if !kept.is_empty() {
-                let corrupt_files: Vec<PathBuf> = kept
-                    .iter()
-                    .filter(|p| !first_fail.completed.contains(*p))
-                    .cloned()
-                    .collect();
                 return Ok(ExtractOutcome::PartialCorrupt {
                     report: ExtractReport {
                         format: ArchiveFormat::SevenZ,
                         extracted_files: kept,
                         corrupt_files,
                         collision_renames: first_fail.collision_renames,
-                        source_volumes: volumes,
+                        source_volumes: all_source_volumes.to_vec(),
                         used_password_source: None,
                         encrypted: false,
                     },
@@ -929,6 +1130,7 @@ pub(super) fn extract_7z_volumes(
         return Ok(ExtractOutcome::Corrupt(reason));
     }
 
+    let unencrypted_nonempty = first_fail.completed_nonempty;
     // Confirmed password-protected archive: remove any unencrypted files extracted before
     // hitting the first encrypted stream so candidate-password retries start clean.
     for p in first_fail.extracted {
@@ -940,38 +1142,100 @@ pub(super) fn extract_7z_volumes(
     let mut non_password_corrupt: Option<String> = None;
     for cand in passwords {
         check_cancelled(cancel)?;
-        match run_extract(sevenz_rust::Password::from(cand.value.as_str()), false) {
+        match run_extract(
+            sevenz_rust::Password::from(cand.value.as_str()),
+            options.keep_broken,
+        ) {
             Ok((extracted, collision_renames)) => {
                 return Ok(ExtractOutcome::Success(ExtractReport {
                     format: ArchiveFormat::SevenZ,
                     extracted_files: extracted,
                     corrupt_files: Vec::new(),
                     collision_renames,
-                    source_volumes: volumes,
+                    source_volumes: all_source_volumes.to_vec(),
                     used_password_source: Some(cand.source.clone()),
                     encrypted: true,
                 }));
             }
             Err(fail) => {
-                for p in fail.extracted {
-                    let _ = std::fs::remove_file(p);
-                }
                 if fail.cancelled || is_cancelled(cancel) {
+                    for p in fail.extracted {
+                        let _ = std::fs::remove_file(p);
+                    }
                     return Err(NzbError::Cancelled);
                 }
                 if let Some(we) = fail.write_err {
+                    for p in fail.extracted {
+                        let _ = std::fs::remove_file(p);
+                    }
                     return Err(map_write_io_error(we));
                 }
+
+                let pw_confirmed = fail.completed_nonempty > unencrypted_nonempty;
                 // Preserve real volume I/O or truncation faults even when `sevenz-rust` wraps
                 // the underlying `io::Error` inside `Error::MaybeBadPassword`.
                 match fail.reader_fault {
                     Some(f @ VolumeReadFault::Io { .. }) => {
+                        for p in fail.extracted {
+                            let _ = std::fs::remove_file(p);
+                        }
                         return Err(NzbError::Io(f.to_io_error()));
                     }
                     Some(VolumeReadFault::PrematureEof(msg)) => {
+                        if options.keep_broken && pw_confirmed {
+                            let (kept, corrupt_files) =
+                                collect_kept_7z_files(&fail.extracted, &fail.completed);
+                            if !kept.is_empty() {
+                                return Ok(ExtractOutcome::PartialCorrupt {
+                                    report: ExtractReport {
+                                        format: ArchiveFormat::SevenZ,
+                                        extracted_files: kept,
+                                        corrupt_files,
+                                        collision_renames: fail.collision_renames,
+                                        source_volumes: all_source_volumes.to_vec(),
+                                        used_password_source: Some(cand.source.clone()),
+                                        encrypted: true,
+                                    },
+                                    reason: msg,
+                                });
+                            }
+                        }
+                        for p in fail.extracted {
+                            let _ = std::fs::remove_file(p);
+                        }
                         return Ok(ExtractOutcome::Corrupt(msg));
                     }
                     None => {}
+                }
+
+                if pw_confirmed {
+                    let reason = format_7z_error(&fail.err);
+                    if options.keep_broken {
+                        let (kept, corrupt_files) =
+                            collect_kept_7z_files(&fail.extracted, &fail.completed);
+                        if !kept.is_empty() {
+                            return Ok(ExtractOutcome::PartialCorrupt {
+                                report: ExtractReport {
+                                    format: ArchiveFormat::SevenZ,
+                                    extracted_files: kept,
+                                    corrupt_files,
+                                    collision_renames: fail.collision_renames,
+                                    source_volumes: all_source_volumes.to_vec(),
+                                    used_password_source: Some(cand.source.clone()),
+                                    encrypted: true,
+                                },
+                                reason,
+                            });
+                        }
+                    }
+                    for p in fail.extracted {
+                        let _ = std::fs::remove_file(p);
+                    }
+                    return Ok(ExtractOutcome::Corrupt(reason));
+                }
+
+                for p in fail.extracted {
+                    let _ = std::fs::remove_file(p);
                 }
                 match fail.err {
                     sevenz_rust::Error::UnsupportedCompressionMethod(_)

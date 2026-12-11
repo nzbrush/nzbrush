@@ -6,12 +6,13 @@ pub mod rar_recovery;
 mod sevenz;
 #[cfg(test)]
 mod tests;
+mod zip_split;
 
-pub(crate) use io_helpers::is_appledouble;
+pub(crate) use io_helpers::{is_appledouble, parse_z_split_volume_path};
 pub use io_helpers::{
     detect_archive_format, parse_zip_volume_path, resolve_password_candidates,
-    safe_join_extract_path, ArchiveFormat, ExtractOptions, ExtractOutcome, ExtractReport,
-    PasswordCandidate,
+    safe_join_extract_path, strip_split_volume_dedup_suffix, ArchiveFormat, ExtractOptions,
+    ExtractOutcome, ExtractReport, PasswordCandidate,
 };
 pub use rar::{create_rar4_volumes_real, create_rar5_volumes};
 pub use rar_extract::{

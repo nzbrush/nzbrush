@@ -112,10 +112,13 @@ fn group_obfuscated_multivolume_indices(entries: &[&ObfuscatedRarVolume]) -> Vec
         for j in (i + 1)..n {
             let a = entries[i];
             let b = entries[j];
+            if a.info.is_rar5 != b.info.is_rar5 {
+                continue;
+            }
             if a.info.volume_number.is_some() && a.info.volume_number == b.info.volume_number {
                 continue;
             }
-            if !a.info.is_rar5 && a.info.is_first_volume && b.info.is_first_volume {
+            if a.info.is_first_volume && b.info.is_first_volume {
                 continue;
             }
             if volumes_share_chunk_filename(&a.info, &b.info)
@@ -127,20 +130,156 @@ fn group_obfuscated_multivolume_indices(entries: &[&ObfuscatedRarVolume]) -> Vec
         }
     }
 
-    // Pass 2: for RAR4/RAR5 multi-volume archives whose files happen not to span volume
-    // boundaries, connect all volumes in the bucket when every volume carries a distinct
-    // `volume_number`.
-    if entries
-        .iter()
-        .all(|e| e.info.is_multivolume && e.info.volume_number.is_some())
+    // Pass 2: attach orphan file-boundary volumes (`!is_first_volume && !split_before`) to an
+    // existing compatible multi-volume group ONLY when `is_rar5` matches, the target group has
+    // an open tail (`has_next_volume` or `split_after`), and `volume_number` (when present) is
+    // contiguous and non-colliding with any other distinct RAR set in the directory.
     {
-        let mut seen_vns = std::collections::HashSet::with_capacity(n);
-        if entries
+        let collect_components = |dsu: &mut DisjointSet| -> Vec<Vec<usize>> {
+            let mut map: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+            let mut comps: Vec<Vec<usize>> = Vec::new();
+            for idx in 0..n {
+                let r = dsu.find(idx);
+                if let Some(&cidx) = map.get(&r) {
+                    comps[cidx].push(idx);
+                } else {
+                    let cidx = comps.len();
+                    map.insert(r, cidx);
+                    comps.push(vec![idx]);
+                }
+            }
+            comps
+        };
+
+        // 2a. Numbered volumes (RAR5 `MHFL_VOLNUMBER` / RAR4 `EARC_VOLNUMBER`): chain in ascending
+        //     `min_vn` order so multi-file non-split sets (vn = 0 -> 1 -> 2) connect cleanly while
+        //     never merging across a closed set (`!has_next_volume`), a colliding vn, or a gap into
+        //     a second distinct archive set.
+        loop {
+            let comps = collect_components(&mut dsu);
+            let mut merged_any = false;
+            let mut orphan_candidates: Vec<(u64, usize, usize)> = Vec::new();
+            for (cidx, comp) in comps.iter().enumerate() {
+                if !comp
+                    .iter()
+                    .all(|&i| entries[i].info.is_multivolume && entries[i].info.volume_number.is_some())
+                {
+                    continue;
+                }
+                let has_first = comp.iter().any(|&i| {
+                    entries[i].info.is_first_volume || entries[i].info.volume_number == Some(0)
+                });
+                if has_first {
+                    continue;
+                }
+                let (lead_idx, min_vn) = comp
+                    .iter()
+                    .filter_map(|&i| entries[i].info.volume_number.map(|vn| (i, vn)))
+                    .min_by_key(|&(_, vn)| vn)
+                    .expect("all numbered");
+                let lead_info = &entries[lead_idx].info;
+                if lead_info.is_first_volume
+                    || lead_info.chunks.first().is_some_and(|c| c.split_before)
+                {
+                    continue;
+                }
+                orphan_candidates.push((min_vn, cidx, lead_idx));
+            }
+            orphan_candidates.sort_by_key(|&(vn, cidx, _)| (vn, cidx));
+
+            for (min_vn, orphan_cidx, lead_idx) in orphan_candidates {
+                let orphan_comp = &comps[orphan_cidx];
+                let want_rar5 = entries[lead_idx].info.is_rar5;
+                let orphan_vns: std::collections::HashSet<u64> = orphan_comp
+                    .iter()
+                    .filter_map(|&i| entries[i].info.volume_number)
+                    .collect();
+
+                let mut compatible_targets: Vec<usize> = Vec::new();
+                for (t_cidx, target_comp) in comps.iter().enumerate() {
+                    if t_cidx == orphan_cidx {
+                        continue;
+                    }
+                    if !target_comp.iter().all(|&i| {
+                        entries[i].info.is_rar5 == want_rar5
+                            && entries[i].info.is_multivolume
+                            && entries[i].info.volume_number.is_some()
+                    }) {
+                        continue;
+                    }
+                    if target_comp
+                        .iter()
+                        .filter_map(|&i| entries[i].info.volume_number)
+                        .any(|vn| orphan_vns.contains(&vn))
+                    {
+                        continue;
+                    }
+                    let (tail_idx, max_vn) = target_comp
+                        .iter()
+                        .filter_map(|&i| entries[i].info.volume_number.map(|vn| (i, vn)))
+                        .max_by_key(|&(_, vn)| vn)
+                        .expect("all numbered");
+                    let tail_info = &entries[tail_idx].info;
+                    let tail_open = tail_info.has_next_volume
+                        || tail_info.chunks.last().is_some_and(|c| c.split_after);
+                    if tail_open && max_vn.saturating_add(1) == min_vn {
+                        compatible_targets.push(tail_idx);
+                    }
+                }
+
+                if compatible_targets.len() == 1 {
+                    dsu.union(compatible_targets[0], lead_idx);
+                    merged_any = true;
+                    break;
+                }
+            }
+
+            if !merged_any {
+                break;
+            }
+        }
+
+        // 2b. Unnumbered RAR4 multi-volume sets (`!is_rar5 && volume_number.is_none()`): attach
+        //     orphan `!is_first_volume && !split_before` volumes only when there is a unique
+        //     open-tailed unnumbered RAR4 group in this bucket.
+        let comps = collect_components(&mut dsu);
+        let unnumbered_rar4_first_groups: Vec<usize> = comps
             .iter()
-            .all(|e| e.info.volume_number.is_some_and(|vn| seen_vns.insert(vn)))
-        {
-            for i in 1..n {
-                dsu.union(0, i);
+            .enumerate()
+            .filter(|(_, comp)| {
+                comp.iter().all(|&i| {
+                    !entries[i].info.is_rar5
+                        && entries[i].info.is_multivolume
+                        && entries[i].info.volume_number.is_none()
+                }) && comp.iter().any(|&i| entries[i].info.is_first_volume)
+                    && comp.iter().any(|&i| {
+                        entries[i].info.has_next_volume
+                            && !entries[i].info.chunks.last().is_some_and(|c| c.split_after)
+                    })
+            })
+            .map(|(cidx, _)| cidx)
+            .collect();
+        if unnumbered_rar4_first_groups.len() == 1 {
+            let target_rep = comps[unnumbered_rar4_first_groups[0]][0];
+            for (cidx, comp) in comps.iter().enumerate() {
+                if cidx == unnumbered_rar4_first_groups[0] {
+                    continue;
+                }
+                let is_unnumbered_orphan = comp.iter().all(|&i| {
+                    !entries[i].info.is_rar5
+                        && entries[i].info.is_multivolume
+                        && entries[i].info.volume_number.is_none()
+                        && !entries[i].info.is_first_volume
+                }) && comp.iter().any(|&i| {
+                    !entries[i]
+                        .info
+                        .chunks
+                        .first()
+                        .is_some_and(|c| c.split_before)
+                });
+                if is_unnumbered_orphan {
+                    dsu.union(target_rep, comp[0]);
+                }
             }
         }
     }
@@ -1350,11 +1489,15 @@ pub(super) fn select_obfuscated_group_entrypoints(
         }
     }
 
-    let mut bucket_order: Vec<(bool, Option<String>)> = Vec::new();
-    let mut buckets: std::collections::HashMap<(bool, Option<String>), Vec<usize>> =
+    let mut bucket_order: Vec<(bool, bool, Option<String>)> = Vec::new();
+    let mut buckets: std::collections::HashMap<(bool, bool, Option<String>), Vec<usize>> =
         std::collections::HashMap::new();
     for (idx, entry) in unlocked_multi.iter().enumerate() {
-        let bkey = (entry.info.header_encrypted, entry.unlocked_pw.clone());
+        let bkey = (
+            entry.info.is_rar5,
+            entry.info.header_encrypted,
+            entry.unlocked_pw.clone(),
+        );
         if !buckets.contains_key(&bkey) {
             bucket_order.push(bkey.clone());
         }

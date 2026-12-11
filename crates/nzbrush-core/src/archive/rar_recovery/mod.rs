@@ -35,3 +35,45 @@ pub use records::{
 pub use rev::{
     attempt_rar_recovery, create_rar4_rev_volumes, create_rar5_rev_volumes, repair_rar_rev_volumes,
 };
+
+/// Strip a numeric deduplication suffix `.N` (`N >= 1`, ASCII digits with no leading zero)
+/// produced by `deduplicate_job_filename` — either before the final extension
+/// (e.g. `nr.part1.1.rar` -> `("nr.part1.rar", 1)`, `foo.1.r00` -> `("foo.r00", 1)`,
+/// `foo.1.rar` -> `("foo.rar", 1)`, `obf.1.bin` -> `("obf.bin", 1)`) or at the end of an
+/// extensionless filename (e.g. `obf.1` -> `("obf", 1)`, `.hidden.1` -> `(".hidden", 1)`).
+///
+/// Rejects leading-zero tokens (`.0`, `.01`, `.001`) and RAR legacy extensions (`.r00`) so
+/// numbered split sets (`.7z.001`, `.part01.rar`) are never misclassified.
+pub fn strip_dedup_numeric_suffix(leaf: &str) -> Option<(String, usize)> {
+    fn parse_positive_no_leading_zero(s: &str) -> Option<usize> {
+        let bytes = s.as_bytes();
+        if bytes.is_empty() || bytes[0] == b'0' || !bytes.iter().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        s.parse::<usize>().ok().filter(|&n| n >= 1)
+    }
+
+    let dot_pos = leaf.rfind('.')?;
+    if dot_pos == 0 || dot_pos + 1 >= leaf.len() {
+        return None;
+    }
+
+    let before_ext = &leaf[..dot_pos];
+    let ext = &leaf[dot_pos..];
+
+    // Primary pattern: `<stem>.<N>.<ext>` (e.g. `nr.part1.1.rar`, `foo.1.r00`, `obf.1.bin`).
+    if let Some(d2) = before_ext.rfind('.') {
+        if d2 > 0 {
+            if let Some(num) = parse_positive_no_leading_zero(&before_ext[d2 + 1..]) {
+                return Some((format!("{}{}", &before_ext[..d2], ext), num));
+            }
+        }
+    }
+
+    // Secondary pattern: extensionless `<stem>.<N>` or `.hidden.<N>`.
+    if let Some(num) = parse_positive_no_leading_zero(&ext[1..]) {
+        return Some((before_ext.to_string(), num));
+    }
+
+    None
+}

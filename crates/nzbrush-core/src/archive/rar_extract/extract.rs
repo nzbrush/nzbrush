@@ -6,15 +6,16 @@ use super::super::io_helpers::{
     PasswordCandidate,
 };
 use super::super::rar::{
-    create_rar4_volumes_real, decode_rar_file_payload_ex, decode_rar_file_to_file_with_options,
+    create_rar4_volumes_real, decode_rar_file_payload_ex, decode_rar_file_to_file_confirmed,
     parse_any_rar_volume, parse_rar_volume_headers_from_file_cached,
     parse_rar_volume_headers_from_file_cancellable, Rar5EncryptionInfo, RarArchiveDecoderState,
     RarChunkDiskSlice, RarDecodeFailure, RarFileStreamSpec, RarKeyCache, RarVolumeHeaderInfo,
 };
 use super::discovery::{compare_file_overlap, DiscoveredRarSet};
 use super::naming::{
-    is_compatible_renamed_split_continuation, is_header_unlocked, parse_rar_volume_with_candidates,
-    path_basename, rar_format_label,
+    is_compatible_renamed_split_continuation, is_header_unlocked,
+    parse_rar_volume_name_stripping_dedup, parse_rar_volume_with_candidates, path_basename,
+    rar_format_label,
 };
 use crate::error::{NzbError, Result};
 use std::path::{Path, PathBuf};
@@ -604,9 +605,8 @@ fn extract_rar_volumes(
     // A missing leading volume may end on a file boundary. In that case
     // the split-before check below has no continuation member to flag.
     if parsed_vols.first().is_some_and(|v| {
-        !v.is_first_volume
-            && v.is_multivolume
-            && v.volume_number.is_some_and(|n| n > 0)
+        v.is_multivolume
+            && (!v.is_first_volume || v.volume_number.is_some_and(|n| n > 0))
             && !v.chunks.first().is_some_and(|c| c.split_before)
     }) {
         let msg = "Missing first volume of multi-volume RAR set".to_string();
@@ -628,16 +628,22 @@ fn extract_rar_volumes(
     for (vol_index, info) in parsed_vols.iter().enumerate() {
         check_cancelled(cancel)?;
         let vol_path_for_log = volumes.get(vol_index).unwrap_or(&volumes[0]);
-        if vol_index > 0 {
+        if vol_index > 0 && info.is_multivolume {
             if let (Some(prev_vol_num), Some(next_vol_num)) =
                 (parsed_vols[vol_index - 1].volume_number, info.volume_number)
             {
                 let expected_vol_num = prev_vol_num.saturating_add(1);
-                if info.is_rar5 && info.is_multivolume && next_vol_num > expected_vol_num {
-                    let msg = format!(
-                        "Incomplete multi-volume RAR5 set: missing volume(s) between {} and {} (expected {})",
-                        prev_vol_num, next_vol_num, expected_vol_num
-                    );
+                if next_vol_num != expected_vol_num {
+                    let fmt_label = rar_format_label(fmt);
+                    let msg = if next_vol_num > expected_vol_num {
+                        format!(
+                            "Incomplete multi-volume {fmt_label} set: missing volume(s) between {prev_vol_num} and {next_vol_num} (expected {expected_vol_num})"
+                        )
+                    } else {
+                        format!(
+                            "Out-of-order multi-volume {fmt_label} set: got volume {next_vol_num} after {prev_vol_num} (expected {expected_vol_num})"
+                        )
+                    };
                     tracing::warn!(
                         component = "unpack",
                         volume = %path_basename(vol_path_for_log),
@@ -650,12 +656,42 @@ fn extract_rar_volumes(
                         written_bytes = 0u64,
                         expected_bytes = 0u64,
                         reason = %msg,
-                        "RAR5 volume sequence gap detected (missing middle volume)"
+                        "RAR volume sequence discontinuity detected"
                     );
                     if options.keep_broken {
                         initial_error.get_or_insert(msg);
                     } else {
                         return Ok(ExtractOutcome::Corrupt(msg));
+                    }
+                }
+            } else if let (Some(prev_path), Some(cur_path)) =
+                (volumes.get(vol_index - 1), volumes.get(vol_index))
+            {
+                let prev_base = path_basename(prev_path);
+                let cur_base = path_basename(cur_path);
+                if let (Some((prev_sc, prev_st, prev_ord)), Some((cur_sc, cur_st, cur_ord))) = (
+                    parse_rar_volume_name_stripping_dedup(&prev_base),
+                    parse_rar_volume_name_stripping_dedup(&cur_base),
+                ) {
+                    if prev_sc == cur_sc && prev_st == cur_st {
+                        let expected_ord = prev_ord.saturating_add(1);
+                        if cur_ord != expected_ord {
+                            let fmt_label = rar_format_label(fmt);
+                            let msg = if cur_ord > expected_ord {
+                                format!(
+                                    "Incomplete multi-volume {fmt_label} set: missing volume(s) between '{prev_base}' and '{cur_base}'"
+                                )
+                            } else {
+                                format!(
+                                    "Out-of-order multi-volume {fmt_label} set: '{cur_base}' arrived after '{prev_base}'"
+                                )
+                            };
+                            if options.keep_broken {
+                                initial_error.get_or_insert(msg);
+                            } else {
+                                return Ok(ExtractOutcome::Corrupt(msg));
+                            }
+                        }
                     }
                 }
             }
@@ -887,6 +923,28 @@ fn extract_rar_volumes(
         } else {
             return Ok(ExtractOutcome::Corrupt(msg));
         }
+    } else if parsed_vols
+        .last()
+        .is_some_and(|v| v.is_multivolume && v.has_next_volume)
+    {
+        let last_vol = volumes.last().unwrap_or(&volumes[0]);
+        let msg = "Incomplete multi-volume RAR set: missing trailing volume".to_string();
+        tracing::warn!(
+            component = "unpack",
+            volume = %path_basename(last_vol),
+            vol_index = volumes.len().saturating_sub(1),
+            member_name = "<endarc>",
+            method = 0u8,
+            written_bytes = 0u64,
+            expected_bytes = 0u64,
+            reason = %msg,
+            "RAR set missing trailing volume at file boundary (EARC_NEXT_VOLUME)"
+        );
+        if options.keep_broken {
+            initial_error.get_or_insert(msg);
+        } else {
+            return Ok(ExtractOutcome::Corrupt(msg));
+        }
     }
 
     let mut try_pws: Vec<Option<&PasswordCandidate>> = Vec::new();
@@ -926,6 +984,7 @@ fn extract_rar_volumes(
         std::mem::swap(&mut dec_state.key_cache, &mut key_cache);
         let mut first_error: Option<String> = initial_error.clone();
         let mut solid_chain_broken = false;
+        let mut password_confirmed = header_pw_used.is_some();
 
         for fname in &file_order {
             if is_cancelled(cancel) {
@@ -970,7 +1029,7 @@ fn extract_rar_volumes(
                 confirmed_rar350_mode,
             };
 
-            match decode_rar_file_to_file_with_options(
+            match decode_rar_file_to_file_confirmed(
                 &entry.slices,
                 &spec,
                 pw_opt.map(|p| p.value.as_str()),
@@ -978,10 +1037,17 @@ fn extract_rar_volumes(
                 &mut dec_state,
                 cancel,
                 options.keep_broken,
+                password_confirmed,
             ) {
                 Ok(()) => {
                     if was_renamed {
                         collision_renames += 1;
+                    }
+                    if entry.encrypted
+                        && entry.unpacked_size > 0
+                        && (entry.has_crc32 || entry.blake2sp.is_some())
+                    {
+                        password_confirmed = true;
                     }
                     if entry.trailing_incomplete {
                         corrupt_files.push(target.clone());

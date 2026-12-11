@@ -1190,6 +1190,7 @@ pub struct RarArchiveDecoderState {
     pub rar29: Rar29Decoder,
     pub rar20: Rar20Decoder,
     pub(crate) key_cache: super::crypto::RarKeyCache,
+    pub(crate) confirmed_rar350_mode: Option<bool>,
 }
 
 impl Default for RarArchiveDecoderState {
@@ -1205,6 +1206,7 @@ impl RarArchiveDecoderState {
             rar29: Rar29Decoder::new(),
             rar20: Rar20Decoder::new(),
             key_cache: super::crypto::RarKeyCache::default(),
+            confirmed_rar350_mode: None,
         }
     }
 }

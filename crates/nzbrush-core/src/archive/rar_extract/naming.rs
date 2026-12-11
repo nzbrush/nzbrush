@@ -2,8 +2,9 @@
 
 use super::super::io_helpers::{check_cancelled, ArchiveFormat, PasswordCandidate};
 use super::super::rar::{
-    parse_rar_volume_headers_from_file, parse_rar_volume_headers_from_file_cached,
-    Rar5EncryptionInfo, RarChunkHeaderRef, RarKeyCache, RarVolumeHeaderInfo,
+    is_plausible_rar4_file_chunk_fields, parse_rar_volume_headers_from_file,
+    parse_rar_volume_headers_from_file_cached, Rar5EncryptionInfo, RarChunkHeaderRef, RarKeyCache,
+    RarVolumeHeaderInfo,
 };
 use crate::error::{NzbError, Result};
 use std::path::Path;
@@ -67,7 +68,19 @@ pub(super) fn is_compatible_renamed_split_continuation(
 }
 
 pub(super) fn is_header_unlocked(info: &RarVolumeHeaderInfo) -> bool {
-    !info.header_encrypted || info.header_decrypted_ok || !info.chunks.is_empty()
+    if !info.header_encrypted {
+        return true;
+    }
+    if !info.header_decrypted_ok {
+        return false;
+    }
+    if !info.is_rar5 {
+        return info
+            .chunks
+            .iter()
+            .all(|c| is_plausible_rar4_file_chunk_fields(c.unp_ver, c.method, &c.filename));
+    }
+    true
 }
 
 pub(super) fn parse_rar_volume_with_candidates(
@@ -124,47 +137,7 @@ pub(super) fn parse_rar_volume_with_candidates(
     Ok((info, None))
 }
 
-/// Strip a numeric deduplication suffix `.N` (`N >= 1`, ASCII digits with no leading zero)
-/// produced by `deduplicate_job_filename` — either before the final extension
-/// (e.g. `nr.part1.1.rar` -> `("nr.part1.rar", 1)`, `foo.1.r00` -> `("foo.r00", 1)`,
-/// `foo.1.rar` -> `("foo.rar", 1)`, `obf.1.bin` -> `("obf.bin", 1)`) or at the end of an
-/// extensionless filename (e.g. `obf.1` -> `("obf", 1)`, `.hidden.1` -> `(".hidden", 1)`).
-///
-/// Rejects leading-zero tokens (`.0`, `.01`, `.001`) and RAR legacy extensions (`.r00`) so
-/// numbered split sets (`.7z.001`, `.part01.rar`) are never misclassified.
-pub fn strip_dedup_numeric_suffix(leaf: &str) -> Option<(String, usize)> {
-    fn parse_positive_no_leading_zero(s: &str) -> Option<usize> {
-        let bytes = s.as_bytes();
-        if bytes.is_empty() || bytes[0] == b'0' || !bytes.iter().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        s.parse::<usize>().ok().filter(|&n| n >= 1)
-    }
-
-    let dot_pos = leaf.rfind('.')?;
-    if dot_pos == 0 || dot_pos + 1 >= leaf.len() {
-        return None;
-    }
-
-    let before_ext = &leaf[..dot_pos];
-    let ext = &leaf[dot_pos..];
-
-    // Primary pattern: `<stem>.<N>.<ext>` (e.g. `nr.part1.1.rar`, `foo.1.r00`, `obf.1.bin`).
-    if let Some(d2) = before_ext.rfind('.') {
-        if d2 > 0 {
-            if let Some(num) = parse_positive_no_leading_zero(&before_ext[d2 + 1..]) {
-                return Some((format!("{}{}", &before_ext[..d2], ext), num));
-            }
-        }
-    }
-
-    // Secondary pattern: extensionless `<stem>.<N>` or `.hidden.<N>`.
-    if let Some(num) = parse_positive_no_leading_zero(&ext[1..]) {
-        return Some((before_ext.to_string(), num));
-    }
-
-    None
-}
+pub use super::super::rar_recovery::strip_dedup_numeric_suffix;
 
 /// RAR multi-volume naming scheme recognised from a file name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -245,6 +218,27 @@ pub fn rar_volume_order(name: &str) -> usize {
         .unwrap_or(usize::MAX)
 }
 
+pub(super) fn parse_rar_volume_name_stripping_dedup(
+    leaf: &str,
+) -> Option<(RarVolumeScheme, String, usize)> {
+    if let Some((base_name, _)) = strip_dedup_numeric_suffix(leaf) {
+        if let Some(p) = parse_rar_volume_name(&base_name) {
+            return Some((p.scheme, p.stem.to_ascii_lowercase(), p.order));
+        }
+    }
+    parse_rar_volume_name(leaf).map(|p| (p.scheme, p.stem.to_ascii_lowercase(), p.order))
+}
+
+fn is_first_rar_header(info: &RarVolumeHeaderInfo) -> bool {
+    if info.is_rar5 && info.header_encrypted && !info.header_decrypted_ok {
+        return false;
+    }
+    if info.is_multivolume {
+        return info.is_first_volume && !info.volume_number.is_some_and(|n| n > 0);
+    }
+    info.is_first_volume || !info.chunks.is_empty()
+}
+
 /// Returns true if `path` is the first volume of a RAR4 or RAR5 archive set.
 pub fn is_first_rar_volume(path: &Path) -> bool {
     if super::super::rar_recovery::is_rar_rev_file(path) {
@@ -264,15 +258,8 @@ pub fn is_first_rar_volume(path: &Path) -> bool {
                     if let Some(base_parsed) = parse_rar_volume_name(&base_name) {
                         if base_parsed.scheme == RarVolumeScheme::NewPart && base_parsed.order != 1
                         {
-                            return parse_rar_volume_headers_from_file(path, None).is_ok_and(
-                                |info| {
-                                    !(info.is_rar5
-                                        && info.header_encrypted
-                                        && !info.header_decrypted_ok)
-                                        && (info.is_first_volume
-                                            || (!info.is_multivolume && !info.chunks.is_empty()))
-                                },
-                            );
+                            return parse_rar_volume_headers_from_file(path, None)
+                                .is_ok_and(|info| is_first_rar_header(&info));
                         }
                     }
                 }
@@ -281,26 +268,14 @@ pub fn is_first_rar_volume(path: &Path) -> bool {
             // A set posted without `.rar` starts at `.r00`; only trust the archive's own
             // first-volume marker so a regular `.r00` continuation is never an entrypoint.
             RarVolumeScheme::Legacy if parsed.order == 1 => {
-                parse_rar_volume_headers_from_file(path, None).is_ok_and(|info| {
-                    !(info.is_rar5 && info.header_encrypted && !info.header_decrypted_ok)
-                        && (info.is_first_volume
-                            || (!info.is_multivolume && !info.chunks.is_empty()))
-                })
+                parse_rar_volume_headers_from_file(path, None)
+                    .is_ok_and(|info| is_first_rar_header(&info))
             }
             RarVolumeScheme::Legacy => false,
         };
     }
     if let Ok(info) = parse_rar_volume_headers_from_file(path, None) {
-        if info.is_rar5 && info.header_encrypted && !info.header_decrypted_ok {
-            return false;
-        }
-        return info.is_first_volume
-            || (!info.is_multivolume && !info.chunks.is_empty())
-            || info
-                .chunks
-                .first()
-                .map(|c| !c.split_before)
-                .unwrap_or(false);
+        return is_first_rar_header(&info);
     }
     false
 }

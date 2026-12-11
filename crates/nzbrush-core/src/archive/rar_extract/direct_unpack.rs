@@ -12,8 +12,9 @@ use super::super::rar::{
 };
 use super::discovery::is_confirmed_rar_volume_duplicate;
 use super::naming::{
-    is_compatible_renamed_split_continuation, parse_rar_volume_name, path_basename,
-    rar_format_label, strip_dedup_numeric_suffix, RarVolumeScheme,
+    is_compatible_renamed_split_continuation, parse_rar_volume_name,
+    parse_rar_volume_name_stripping_dedup, path_basename, rar_format_label,
+    strip_dedup_numeric_suffix, RarVolumeScheme,
 };
 use crate::error::{NzbError, Result};
 use std::fs::File;
@@ -76,7 +77,11 @@ pub struct DirectUnpacker {
     progress: Arc<AtomicUsize>,
     active_files: std::collections::HashMap<String, DirectUnpackActiveFile>,
     open_splits: Vec<(String, usize)>,
-    last_rar5_vol_number: Option<u64>,
+    started_is_multivolume: bool,
+    started_rar_set: Option<(RarVolumeScheme, String)>,
+    last_vol_number: Option<u64>,
+    last_parsed_order: Option<usize>,
+    last_vol_has_next_volume: bool,
     finished_files: Vec<PathBuf>,
     collision_renames: usize,
     expecting_more_volumes: bool,
@@ -111,7 +116,11 @@ impl DirectUnpacker {
             progress: Arc::new(AtomicUsize::new(0)),
             active_files: std::collections::HashMap::new(),
             open_splits: Vec::new(),
-            last_rar5_vol_number: None,
+            started_is_multivolume: false,
+            started_rar_set: None,
+            last_vol_number: None,
+            last_parsed_order: None,
+            last_vol_has_next_volume: false,
             finished_files: Vec::new(),
             collision_renames: 0,
             expecting_more_volumes: false,
@@ -453,9 +462,13 @@ impl DirectUnpacker {
         let Some(info) = self.scan_volume_headers(volume_path) else {
             return Ok(false);
         };
+        let cur_parsed = parse_rar_volume_name_stripping_dedup(&vol_name);
 
         if !self.started {
-            if !info.is_first_volume && info.chunks.first().map(|c| c.split_before).unwrap_or(true)
+            if (info.is_multivolume && !info.is_first_volume)
+                || info.volume_number.is_some_and(|n| n > 0)
+                || (!info.is_first_volume
+                    && info.chunks.first().map(|c| c.split_before).unwrap_or(true))
             {
                 let first_member = info.chunks.first().map(|c| c.filename.as_str());
                 let first_expected = info.chunks.first().map(|c| c.unpacked_size).unwrap_or(0);
@@ -480,32 +493,31 @@ impl DirectUnpacker {
             } else {
                 ArchiveFormat::Rar4
             };
+            self.started_is_multivolume = info.is_multivolume;
+            self.started_rar_set = cur_parsed.as_ref().map(|(sc, st, _)| (*sc, st.clone()));
             self.started = true;
-        }
+        } else if !self.consumed_volumes.is_empty() {
+            let cur_set_key = cur_parsed.as_ref().map(|(sc, st, _)| (*sc, st.as_str()));
+            let started_set_key = self
+                .started_rar_set
+                .as_ref()
+                .map(|(sc, st)| (*sc, st.as_str()));
+            let is_dedup_sibling_of_started_single = !self.started_is_multivolume
+                && !info.is_multivolume
+                && strip_dedup_numeric_suffix(&vol_name).is_some()
+                && cur_set_key.is_some()
+                && cur_set_key == started_set_key;
 
-        if let (Some(prev_vol_num), Some(next_vol_num)) =
-            (self.last_rar5_vol_number, info.volume_number)
-        {
-            let expected_vol_num = prev_vol_num.saturating_add(1);
-            if info.is_rar5 && info.is_multivolume && next_vol_num > expected_vol_num {
-                let msg = format!(
-                    "Incomplete multi-volume RAR5 stream: missing volume(s) between {} and {} (expected {})",
-                    prev_vol_num, next_vol_num, expected_vol_num
-                );
-                tracing::warn!(
-                    component = "unpack",
-                    volume = %vol_name,
-                    vol_index,
-                    prev_vol_num,
-                    next_vol_num,
-                    expected_vol_num,
-                    member_name = "<volume>",
-                    method = 0u8,
-                    written_bytes = 0u64,
-                    expected_bytes = 0u64,
-                    reason = %msg,
-                    "DirectUnpack RAR5 volume sequence gap detected (missing middle volume)"
-                );
+            let is_different_set = !is_dedup_sibling_of_started_single
+                && (!self.started_is_multivolume
+                    || !info.is_multivolume
+                    || info.is_first_volume
+                    || info.volume_number == Some(0)
+                    || info.is_rar5 != (self.format == ArchiveFormat::Rar5)
+                    || ((started_set_key.is_some() || cur_set_key.is_some())
+                        && started_set_key != cur_set_key)
+                    || (self.open_splits.is_empty() && !self.last_vol_has_next_volume));
+            if is_different_set {
                 let (active_member, written_bytes, expected_bytes) = self.active_member_snapshot();
                 self.abort_with_context(
                     vol_index,
@@ -513,10 +525,84 @@ impl DirectUnpacker {
                     active_member.as_deref(),
                     written_bytes,
                     expected_bytes,
-                    &msg,
+                    "Multiple RAR sets require full post-processing unpack",
                     None,
                 );
                 return Ok(false);
+            }
+        }
+
+        if info.is_multivolume && vol_index > 0 {
+            if let (Some(prev_vol_num), Some(next_vol_num)) =
+                (self.last_vol_number, info.volume_number)
+            {
+                let expected_vol_num = prev_vol_num.saturating_add(1);
+                if next_vol_num != expected_vol_num {
+                    let fmt_label = rar_format_label(self.format);
+                    let msg = if next_vol_num > expected_vol_num {
+                        format!(
+                            "Incomplete multi-volume {fmt_label} stream: missing volume(s) between {prev_vol_num} and {next_vol_num} (expected {expected_vol_num})"
+                        )
+                    } else {
+                        format!(
+                            "Out-of-order multi-volume {fmt_label} stream: got volume {next_vol_num} after {prev_vol_num} (expected {expected_vol_num})"
+                        )
+                    };
+                    tracing::warn!(
+                        component = "unpack",
+                        volume = %vol_name,
+                        vol_index,
+                        prev_vol_num,
+                        next_vol_num,
+                        expected_vol_num,
+                        member_name = "<volume>",
+                        method = 0u8,
+                        written_bytes = 0u64,
+                        expected_bytes = 0u64,
+                        reason = %msg,
+                        "DirectUnpack RAR volume sequence discontinuity detected"
+                    );
+                    let (active_member, written_bytes, expected_bytes) =
+                        self.active_member_snapshot();
+                    self.abort_with_context(
+                        vol_index,
+                        &vol_name,
+                        active_member.as_deref(),
+                        written_bytes,
+                        expected_bytes,
+                        &msg,
+                        None,
+                    );
+                    return Ok(false);
+                }
+            } else if let (Some(prev_order), Some((_, _, cur_order))) =
+                (self.last_parsed_order, cur_parsed.as_ref())
+            {
+                let expected_order = prev_order.saturating_add(1);
+                if *cur_order != expected_order {
+                    let fmt_label = rar_format_label(self.format);
+                    let msg = if *cur_order > expected_order {
+                        format!(
+                            "Incomplete multi-volume {fmt_label} stream: missing volume(s) between order {prev_order} and {cur_order} (expected {expected_order})"
+                        )
+                    } else {
+                        format!(
+                            "Out-of-order multi-volume {fmt_label} stream: got volume order {cur_order} after {prev_order} (expected {expected_order})"
+                        )
+                    };
+                    let (active_member, written_bytes, expected_bytes) =
+                        self.active_member_snapshot();
+                    self.abort_with_context(
+                        vol_index,
+                        &vol_name,
+                        active_member.as_deref(),
+                        written_bytes,
+                        expected_bytes,
+                        &msg,
+                        None,
+                    );
+                    return Ok(false);
+                }
             }
         }
 
@@ -1194,10 +1280,13 @@ impl DirectUnpacker {
             return Ok(false);
         }
 
-        if info.is_rar5 && info.is_multivolume {
-            self.last_rar5_vol_number = info.volume_number;
+        if info.is_multivolume {
+            self.last_vol_number = info.volume_number;
         }
-        self.expecting_more_volumes = !self.open_splits.is_empty();
+        self.last_parsed_order = cur_parsed.map(|(_, _, ord)| ord);
+        self.last_vol_has_next_volume = info.is_multivolume && info.has_next_volume;
+        self.expecting_more_volumes =
+            !self.open_splits.is_empty() || self.last_vol_has_next_volume;
         self.consumed_volumes.push(volume_path.to_path_buf());
         self.progress
             .store(self.consumed_volumes.len(), Ordering::Relaxed);
@@ -1223,6 +1312,7 @@ impl DirectUnpacker {
         if !self.started
             || self.aborted
             || self.expecting_more_volumes
+            || self.last_vol_has_next_volume
             || !self.active_files.is_empty()
         {
             if self.started && !self.aborted {

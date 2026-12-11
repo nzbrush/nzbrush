@@ -1682,3 +1682,70 @@ fn test_rar5_rb_real_rar_cli_interop() {
         assert_eq!(fs::read(extract_dir.join("mv_data.bin")).unwrap(), payload);
     }
 }
+
+#[test]
+fn test_rev_reconstructs_rev_only_set_alongside_other_rar_set_and_dedup_rar_names() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. `.rev`-only set `setB.part1.rev`, `setB.part2.rev` (0 `.rar` volumes of `setB` on disk!)
+    //    alongside an intact `setA.part1.rar`, `setA.part2.rar` passed in `archive_files` MUST
+    //    reconstruct `setB.part1.rar` and `setB.part2.rar`!
+    let dir1 = tmp.path().join("rev_only_with_sibling_set");
+    fs::create_dir_all(&dir1).unwrap();
+    let payload_a: Vec<u8> = (0..4096).map(|i| ((i * 19 + 3) & 0xFF) as u8).collect();
+    let payload_b: Vec<u8> = (0..4096).map(|i| ((i * 71 + 11) & 0xFF) as u8).collect();
+
+    let set_a_names = vec!["setA.part1.rar".to_string(), "setA.part2.rar".to_string()];
+    let set_a = create_rar5_volumes(&[("a.bin", &payload_a)], &dir1, &set_a_names, false, None)
+        .unwrap();
+
+    let set_b_names = vec!["setB.part1.rar".to_string(), "setB.part2.rar".to_string()];
+    let set_b = create_rar5_volumes(&[("b.bin", &payload_b)], &dir1, &set_b_names, false, None)
+        .unwrap();
+    let orig_b0 = fs::read(&set_b[0]).unwrap();
+    let orig_b1 = fs::read(&set_b[1]).unwrap();
+    let revs_b = create_rar5_rev_volumes(&set_b, 2).unwrap();
+    assert_eq!(revs_b.len(), 2);
+    fs::remove_file(&set_b[0]).unwrap();
+    fs::remove_file(&set_b[1]).unwrap();
+
+    // Caller only knows about existing `.rar` files on disk (`set_a`)!
+    let rep1 = repair_rar_rev_volumes(&dir1, &set_a, None).unwrap();
+    assert_eq!(
+        rep1.reconstructed_volumes.len(),
+        2,
+        "setB must be reconstructed from .rev-only files even when caller_stems={set_a:?}: {rep1:?}"
+    );
+    assert_eq!(fs::read(&set_b[0]).unwrap(), orig_b0);
+    assert_eq!(fs::read(&set_b[1]).unwrap(), orig_b1);
+
+    // 2. Dedup-suffixed surviving RAR volume `movie.part2.1.rar` (with `movie.part2.rar` absent
+    //    and `movie.part3.rar` missing) + 1 `.rev` file `movie.part1.rev` MUST strip `.1` so
+    //    `movie.part2.1.rar` is recognized as slot 1 of `"movie"` and `movie.part3.rar` reconstructs!
+    let dir2 = tmp.path().join("rev_with_dedup_rar_volume");
+    fs::create_dir_all(&dir2).unwrap();
+    let movie_names = vec![
+        "movie.part1.rar".to_string(),
+        "movie.part2.rar".to_string(),
+        "movie.part3.rar".to_string(),
+    ];
+    let movie_vols =
+        create_rar5_volumes(&[("movie.bin", &payload_b)], &dir2, &movie_names, false, None)
+            .unwrap();
+    let orig_m3 = fs::read(&movie_vols[2]).unwrap();
+    let _movie_revs = create_rar5_rev_volumes(&movie_vols, 1).unwrap();
+
+    // Rename `movie.part2.rar` -> `movie.part2.1.rar` and delete `movie.part3.rar`
+    let dedup_p2 = dir2.join("movie.part2.1.rar");
+    fs::rename(&movie_vols[1], &dedup_p2).unwrap();
+    fs::remove_file(&movie_vols[2]).unwrap();
+
+    let caller_files = vec![movie_vols[0].clone(), dedup_p2];
+    let rep2 = repair_rar_rev_volumes(&dir2, &caller_files, None).unwrap();
+    assert_eq!(
+        rep2.reconstructed_volumes,
+        vec![movie_vols[2].clone()],
+        "movie.part2.1.rar must count as slot 1 so 1 .rev reconstructs movie.part3.rar: {rep2:?}"
+    );
+    assert_eq!(fs::read(&movie_vols[2]).unwrap(), orig_m3);
+}

@@ -7,6 +7,7 @@ mod codec;
 mod crypto;
 mod decode;
 mod headers;
+mod headers_write;
 pub mod lz;
 mod ppmd;
 #[cfg(test)]
@@ -25,17 +26,20 @@ pub use crypto::{
     Rar5DerivedKeys,
 };
 pub(crate) use crypto::{rar4_derive_aes128_key_iv_cached, rar5_derive_keys_cached, RarKeyCache};
+pub(crate) use decode::decode_rar_file_to_file_confirmed;
 pub use decode::{
     decode_rar_file_payload, decode_rar_file_payload_ex, decode_rar_file_to_file,
     decode_rar_file_to_file_cancellable, decode_rar_file_to_file_with_options, RarDecodeFailure,
     RarFileStreamSpec,
 };
-pub(crate) use headers::parse_rar_volume_headers_from_file_cached;
-pub use headers::{
-    create_rar4_volumes_real, create_rar5_volumes, parse_any_rar_volume,
-    parse_any_rar_volume_with_password, parse_rar4_unified, parse_rar4_unified_with_password,
-    parse_rar5_volume, parse_rar5_volume_with_password, parse_rar_volume_headers_from_file,
-    parse_rar_volume_headers_from_file_cancellable, MultiVolumeChunkReader, Rar5EncryptionInfo,
-    RarChunkDiskSlice, RarChunkHeaderRef, RarVolumeHeaderInfo, UnifiedRarChunk, UnifiedRarVolume,
-    RAR4_SIGNATURE, RAR5_SIGNATURE,
+pub(crate) use headers::{
+    is_plausible_rar4_file_chunk_fields, parse_rar_volume_headers_from_file_cached,
 };
+pub use headers::{
+    parse_any_rar_volume, parse_any_rar_volume_with_password, parse_rar4_unified,
+    parse_rar4_unified_with_password, parse_rar5_volume, parse_rar5_volume_with_password,
+    parse_rar_volume_headers_from_file, parse_rar_volume_headers_from_file_cancellable,
+    MultiVolumeChunkReader, Rar5EncryptionInfo, RarChunkDiskSlice, RarChunkHeaderRef,
+    RarVolumeHeaderInfo, UnifiedRarChunk, UnifiedRarVolume, RAR4_SIGNATURE, RAR5_SIGNATURE,
+};
+pub use headers_write::{create_rar4_volumes_real, create_rar5_volumes};

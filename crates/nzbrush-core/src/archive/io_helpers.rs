@@ -308,6 +308,128 @@ pub fn resolve_password_candidates(
     out
 }
 
+fn parse_dedup_counter(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || bytes[0] == b'0' || !bytes.iter().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<usize>().ok().filter(|&n| n >= 1)
+}
+
+fn parse_split_digits_min2(digits: &str) -> Option<u32> {
+    if digits.len() < 2 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u32>().ok().filter(|&n| n >= 1)
+}
+
+fn parse_z_split_token(token: &str) -> Option<u32> {
+    let bytes = token.as_bytes();
+    if bytes.len() < 3 || !matches!(bytes[0], b'z' | b'Z') {
+        return None;
+    }
+    parse_split_digits_min2(&token[1..])
+}
+
+/// Strip a `deduplicate_job_filename` numeric suffix `.N` (`N >= 1`, no leading zero) from a
+/// split 7z, byte-split ZIP, or PKWARE `.zNN` split-ZIP volume filename:
+/// - `<stem>.7z.<N>.<digits>` or `<stem>.7z.<digits>.<N>` -> `("<stem>.7z.<digits>", N)`
+/// - `<stem>.zip.<N>.<digits>` or `<stem>.zip.<digits>.<N>` -> `("<stem>.zip.<digits>", N)`
+/// - `<stem>.<N>.z<digits>` or `<stem>.z<digits>.<N>` -> `("<stem>.z<digits>", N)`
+///
+/// Preserves any leading directory prefix and requires `<digits>` to have `>= 2` ASCII digits
+/// representing volume `>= 1` so ordinary `.01` vs `.001` widths are never confused with dedup copies.
+pub fn strip_split_volume_dedup_suffix(filename: &str) -> Option<(String, usize)> {
+    let (dir_prefix, leaf) = match filename.rfind(['/', '\\']) {
+        Some(pos) => (&filename[..=pos], &filename[pos + 1..]),
+        None => ("", filename),
+    };
+    let (before_last, last) = leaf.rsplit_once('.')?;
+    if before_last.is_empty() || last.is_empty() {
+        return None;
+    }
+
+    // 1. Primary `deduplicate_job_filename` form:
+    //    - `<stem>.(7z|zip).<N>.<digits>`
+    //    - `<stem>.<N>.z<digits>`
+    if parse_split_digits_min2(last).is_some() {
+        if let Some((base_with_ext, mid)) = before_last.rsplit_once('.') {
+            if let Some(dedup_n) = parse_dedup_counter(mid) {
+                if let Some((stem, ext)) = base_with_ext.rsplit_once('.') {
+                    if !stem.is_empty()
+                        && (ext.eq_ignore_ascii_case("7z") || ext.eq_ignore_ascii_case("zip"))
+                    {
+                        return Some((format!("{dir_prefix}{base_with_ext}.{last}"), dedup_n));
+                    }
+                }
+            }
+        }
+    }
+    if parse_z_split_token(last).is_some() {
+        if let Some((stem, mid)) = before_last.rsplit_once('.') {
+            if !stem.is_empty() {
+                if let Some(dedup_n) = parse_dedup_counter(mid) {
+                    return Some((format!("{dir_prefix}{stem}.{last}"), dedup_n));
+                }
+            }
+        }
+    }
+
+    // 2. Trailing dedup form:
+    //    - `<stem>.(7z|zip).<digits>.<N>`
+    //    - `<stem>.z<digits>.<N>`
+    if let Some(dedup_n) = parse_dedup_counter(last) {
+        if let Some((base_or_stem, vol_tok)) = before_last.rsplit_once('.') {
+            if parse_split_digits_min2(vol_tok).is_some() {
+                if let Some((stem, ext)) = base_or_stem.rsplit_once('.') {
+                    if !stem.is_empty()
+                        && (ext.eq_ignore_ascii_case("7z") || ext.eq_ignore_ascii_case("zip"))
+                    {
+                        return Some((format!("{dir_prefix}{before_last}"), dedup_n));
+                    }
+                }
+            }
+            if !base_or_stem.is_empty() && parse_z_split_token(vol_tok).is_some() {
+                return Some((format!("{dir_prefix}{before_last}"), dedup_n));
+            }
+        }
+    }
+
+    None
+}
+
+/// Parse a PKWARE split-ZIP companion filename (`<stem>.z01`..`<stem>.zNN`, plus dedup siblings
+/// `<stem>.1.z01` / `<stem>.z01.1`), returning `(stem, volume_number, dedup_rank)`.
+pub(crate) fn parse_z_split_volume_name(filename: &str) -> Option<(&str, u32, Option<usize>)> {
+    let (before_last, last) = filename.rsplit_once('.')?;
+    if before_last.is_empty() {
+        return None;
+    }
+    if let Some(vol_num) = parse_z_split_token(last) {
+        if let Some((stem, mid)) = before_last.rsplit_once('.') {
+            if !stem.is_empty() {
+                if let Some(dedup_n) = parse_dedup_counter(mid) {
+                    return Some((stem, vol_num, Some(dedup_n)));
+                }
+            }
+        }
+        return Some((before_last, vol_num, None));
+    }
+    if let Some(dedup_n) = parse_dedup_counter(last) {
+        let (stem, ztok) = before_last.rsplit_once('.')?;
+        if !stem.is_empty() {
+            if let Some(vol_num) = parse_z_split_token(ztok) {
+                return Some((stem, vol_num, Some(dedup_n)));
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn parse_z_split_volume_path(path: &Path) -> Option<(&str, u32, Option<usize>)> {
+    parse_z_split_volume_name(path.file_name()?.to_str()?)
+}
+
 /// Parsed multi-volume 7z filename (`<stem>.7z.<digits>`, 1-based volume numbering).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ParsedSevenZVolume<'a> {
@@ -316,16 +438,7 @@ pub struct ParsedSevenZVolume<'a> {
     pub suffix_width: usize,
 }
 
-/// Parse a split 7z volume filename such as `movie.7z.001` or `Archive.7Z.041`.
-/// Ordinary single-file `.7z` archives return `None`.
-pub fn parse_7z_volume_name(filename: &str) -> Option<ParsedSevenZVolume<'_>> {
-    let dot_idx = filename.rfind('.')?;
-    let digits = &filename[dot_idx + 1..];
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let volume_number = digits.parse::<u32>().ok().filter(|&n| n >= 1)?;
-    let before_digits = &filename[..dot_idx];
+fn match_7z_base_stem(before_digits: &str) -> Option<&str> {
     let bytes = before_digits.as_bytes();
     if bytes.len() <= 3 {
         return None;
@@ -335,14 +448,56 @@ pub fn parse_7z_volume_name(filename: &str) -> Option<ParsedSevenZVolume<'_>> {
         return None;
     }
     let stem = &before_digits[..ext_start];
-    if stem.is_empty() {
-        return None;
+    (!stem.is_empty()).then_some(stem)
+}
+
+/// Parse a split 7z volume filename such as `movie.7z.001`, `Archive.7Z.041`, or dedup siblings
+/// `movie.7z.1.001` / `movie.7z.001.1`. Ordinary single-file `.7z` archives return `None`.
+pub fn parse_7z_volume_name(filename: &str) -> Option<ParsedSevenZVolume<'_>> {
+    let dot_idx = filename.rfind('.')?;
+    let last = &filename[dot_idx + 1..];
+    let before_last = &filename[..dot_idx];
+
+    // Direct `<stem>.7z.<digits>`
+    if !last.is_empty() && last.bytes().all(|b| b.is_ascii_digit()) {
+        if let Some(volume_number) = last.parse::<u32>().ok().filter(|&n| n >= 1) {
+            if let Some(stem) = match_7z_base_stem(before_last) {
+                return Some(ParsedSevenZVolume {
+                    stem,
+                    volume_number,
+                    suffix_width: last.len(),
+                });
+            }
+            // Dedup `<stem>.7z.<N>.<digits>` (`digits.len() >= 2`)
+            if last.len() >= 2 {
+                if let Some((base_7z, mid)) = before_last.rsplit_once('.') {
+                    if parse_dedup_counter(mid).is_some() {
+                        if let Some(stem) = match_7z_base_stem(base_7z) {
+                            return Some(ParsedSevenZVolume {
+                                stem,
+                                volume_number,
+                                suffix_width: last.len(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
     }
-    Some(ParsedSevenZVolume {
-        stem,
-        volume_number,
-        suffix_width: digits.len(),
-    })
+
+    // Trailing dedup `<stem>.7z.<digits>.<N>` (`digits.len() >= 2`)
+    if parse_dedup_counter(last).is_some() {
+        let (base_7z, digits) = before_last.rsplit_once('.')?;
+        let volume_number = parse_split_digits_min2(digits)?;
+        let stem = match_7z_base_stem(base_7z)?;
+        return Some(ParsedSevenZVolume {
+            stem,
+            volume_number,
+            suffix_width: digits.len(),
+        });
+    }
+
+    None
 }
 
 /// Parse a split 7z volume from a filesystem path's final component.
@@ -356,19 +511,38 @@ pub fn is_7z_continuation_volume(path: &Path) -> bool {
     parse_7z_volume_path(path).is_some_and(|v| v.volume_number >= 2)
 }
 
-/// Byte-split ZIP names (.zip.001), not spanned .z01 archives.
-pub fn parse_zip_volume_path(path: &Path) -> Option<(&str, u32)> {
-    let (base, digits) = path.file_name()?.to_str()?.rsplit_once('.')?;
+fn match_zip_base(base: &str) -> Option<&str> {
     let (stem, ext) = base.rsplit_once('.')?;
-    if stem.is_empty()
-        || !ext.eq_ignore_ascii_case("zip")
-        || digits.len() < 3
-        || !digits.bytes().all(|b| b.is_ascii_digit())
-    {
-        return None;
+    (!stem.is_empty() && ext.eq_ignore_ascii_case("zip")).then_some(base)
+}
+
+/// Byte-split ZIP names (`.zip.01`, `.zip.001`, and dedup `.zip.1.001` / `.zip.001.1`),
+/// not spanned `.z01` archives.
+pub fn parse_zip_volume_path(path: &Path) -> Option<(&str, u32)> {
+    let fname = path.file_name()?.to_str()?;
+    let (before_last, last) = fname.rsplit_once('.')?;
+
+    if let Some(number) = parse_split_digits_min2(last) {
+        if let Some(base) = match_zip_base(before_last) {
+            return Some((base, number));
+        }
+        if let Some((base_cand, mid)) = before_last.rsplit_once('.') {
+            if parse_dedup_counter(mid).is_some() {
+                if let Some(base) = match_zip_base(base_cand) {
+                    return Some((base, number));
+                }
+            }
+        }
     }
-    let number = digits.parse::<u32>().ok()?;
-    (number != 0).then_some((base, number))
+
+    if parse_dedup_counter(last).is_some() {
+        let (base_cand, digits) = before_last.rsplit_once('.')?;
+        let number = parse_split_digits_min2(digits)?;
+        let base = match_zip_base(base_cand)?;
+        return Some((base, number));
+    }
+
+    None
 }
 
 /// AppleDouble metadata inherits the original extension, including nested archives.
@@ -385,22 +559,27 @@ pub fn detect_archive_format(path: &Path) -> Option<ArchiveFormat> {
     if super::rar_recovery::is_rar_rev_file(path) {
         return None;
     }
-    // Split 7z continuation volumes (`.7z.002`, `.7z.003`, ...) contain raw payload slices and
+    let mut header = [0u8; 8];
+    let mut opened = File::open(path).ok();
+    let n = opened
+        .as_mut()
+        .and_then(|f| f.read(&mut header).ok())
+        .unwrap_or(0);
+    if opened.is_some()
+        && path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|name| is_appledouble(name, &header[..n]))
+    {
+        return None;
+    }
+    // Split 7z continuation volumes (`.7z.002`, `.7z.1.002`, ...) contain raw payload slices and
     // must never be misclassified as ZIP/RAR/TAR if their leading bytes happen to match another magic.
     if is_7z_continuation_volume(path) {
         return Some(ArchiveFormat::SevenZ);
     }
-    let mut header = [0u8; 8];
-    if let Ok(mut f) = File::open(path) {
-        let n = f.read(&mut header).unwrap_or(0);
-        if path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .is_some_and(|name| is_appledouble(name, &header[..n]))
-        {
-            return None;
-        }
-        // A continuation can start with arbitrary bytes, including another archive signature.
+    if let Some(ref mut f) = opened {
+        // A byte-split ZIP volume or continuation can start with arbitrary bytes.
         if parse_zip_volume_path(path).is_some() {
             return Some(ArchiveFormat::Zip);
         }
@@ -410,7 +589,13 @@ pub fn detect_archive_format(path: &Path) -> Option<ArchiveFormat> {
         if n >= 7 && &header[..7] == b"Rar!\x1a\x07\x00" {
             return Some(ArchiveFormat::Rar4);
         }
-        if n >= 4 && &header[..4] == b"PK\x03\x04" {
+        // PKWARE split-ZIP companion volumes (`.z01`..`.zNN`) are opened via `<stem>.zip` and
+        // must not be treated as standalone entrypoints even if `.z01` starts with `PK\x03\x04`.
+        // (Rolled-over legacy RAR `.z00`..`.z99` volumes were already matched by RAR magic above.)
+        if parse_z_split_volume_path(path).is_some() {
+            return None;
+        }
+        if n >= 4 && (&header[..4] == b"PK\x03\x04" || &header[..4] == b"PK\x05\x06") {
             return Some(ArchiveFormat::Zip);
         }
         if n >= 6 && header[..6] == [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C] {
@@ -441,6 +626,9 @@ pub fn detect_archive_format(path: &Path) -> Option<ArchiveFormat> {
             }
         }
     }
+    if parse_z_split_volume_path(path).is_some() {
+        return None;
+    }
     let lower = path
         .file_name()
         .map(|s| s.to_string_lossy().to_ascii_lowercase())
@@ -451,7 +639,7 @@ pub fn detect_archive_format(path: &Path) -> Option<ArchiveFormat> {
         Some(ArchiveFormat::TarBz2)
     } else if lower.ends_with(".tar") {
         Some(ArchiveFormat::Tar)
-    } else if lower.ends_with(".zip") {
+    } else if lower.ends_with(".zip") || parse_zip_volume_path(path).is_some() {
         Some(ArchiveFormat::Zip)
     } else if lower.ends_with(".7z") || parse_7z_volume_name(&lower).is_some() {
         Some(ArchiveFormat::SevenZ)

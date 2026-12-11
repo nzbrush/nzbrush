@@ -441,9 +441,21 @@ fn split_part_suffix(name_without_ext: &str) -> Option<(&str, &str, usize, usize
     Some((&name_without_ext[..dot], prefix, digits.len(), part_num))
 }
 
+fn is_dedup_rar_filename(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .and_then(super::strip_dedup_numeric_suffix)
+        .is_some()
+}
+
 /// Extracts `(normalized_base_stem, naming_scheme, zero_based_index)` for a RAR volume.
 fn classify_rar_volume(path: &Path) -> Option<(String, VolumeNamingScheme, usize)> {
-    let fname = path.file_name()?.to_str()?;
+    let raw_fname = path.file_name()?.to_str()?;
+    let stripped = super::strip_dedup_numeric_suffix(raw_fname);
+    let fname = stripped
+        .as_ref()
+        .map(|(s, _)| s.as_str())
+        .unwrap_or(raw_fname);
     let dot = fname.rfind('.')?;
     let base = &fname[..dot];
     let ext = &fname[dot + 1..];
@@ -498,7 +510,18 @@ fn classify_rev_file(path: &Path) -> Option<(String, String, Option<usize>)> {
     if !is_rar_rev_file(path) {
         return None;
     }
-    let fname = path.file_name()?.to_str()?;
+    let raw_fname = path.file_name()?.to_str()?;
+    let dot = raw_fname.rfind('.')?;
+    let raw_base = &raw_fname[..dot];
+
+    if let Some((stem, _tag, width, _num)) = split_part_suffix(raw_base) {
+        return Some((stem.to_ascii_lowercase(), stem.to_string(), Some(width)));
+    }
+    let stripped = super::super::rar_extract::strip_dedup_numeric_suffix(raw_fname);
+    let fname = stripped
+        .as_ref()
+        .map(|(s, _)| s.as_str())
+        .unwrap_or(raw_fname);
     let dot = fname.rfind('.')?;
     let base = &fname[..dot];
 
@@ -835,7 +858,8 @@ pub fn repair_rar_rev_volumes(
 
     for (norm_stem, mut rev_entries) in rev_groups {
         check_cancel(cancel)?;
-        if !caller_stems.is_empty() && !caller_stems.contains(&norm_stem) {
+        let has_rar_on_disk = rar_by_stem.get(&norm_stem).is_some_and(|v| !v.is_empty());
+        if !caller_stems.is_empty() && !caller_stems.contains(&norm_stem) && has_rar_on_disk {
             continue;
         }
         rev_entries.sort_by(|a, b| a.0.cmp(&b.0));
@@ -906,11 +930,19 @@ pub fn repair_rar_rev_volumes(
         let orig_sizes = &valid_revs[0].orig_sizes;
         let vol_crc32s = &valid_revs[0].vol_crc32s;
 
-        // Determine volume naming scheme from surviving RAR volumes or `.rev` stem.
+        // Determine volume naming scheme from surviving RAR volumes or `.rev` stem,
+        // preferring primary non-dedup volume paths over dedup-suffixed copies.
         let mut existing_by_idx: HashMap<usize, PathBuf> = HashMap::new();
         let mut detected_scheme: Option<VolumeNamingScheme> = None;
         if let Some(rars) = rar_by_stem.get(&norm_stem) {
-            for (p, scheme, idx) in rars {
+            let mut ordered_rars: Vec<&(PathBuf, VolumeNamingScheme, usize)> = rars.iter().collect();
+            ordered_rars.sort_by(|a, b| {
+                is_dedup_rar_filename(&a.0)
+                    .cmp(&is_dedup_rar_filename(&b.0))
+                    .then_with(|| a.2.cmp(&b.2))
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            for (p, scheme, idx) in ordered_rars {
                 if *idx < data_count {
                     existing_by_idx.entry(*idx).or_insert_with(|| p.clone());
                 }

@@ -12,6 +12,7 @@ mod extraction_and_keep_broken;
 mod obfuscated_rar_multifile_and_dedup;
 mod obfuscated_rar_ordering;
 mod rar_volumes_and_splits;
+mod regression_audit;
 mod sevenz_and_passwords;
 
 /// Helper to build genuine RAR4 `-hp` (encrypted headers + encrypted file data) multi-volume archives
