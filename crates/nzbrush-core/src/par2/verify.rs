@@ -160,6 +160,10 @@ pub struct Par2RepairReport {
     /// without modifying file contents.
     #[serde(default)]
     pub zero_copy_renames: Vec<(PathBuf, PathBuf)>,
+    /// Exact misnamed/extra source files intentionally deleted after their slices were copied or
+    /// reconstructed into canonical target files.
+    #[serde(default)]
+    pub removed_extra_sources: Vec<PathBuf>,
     /// `true` iff this repair performed zero slice repairs, zero byte-copy/shift reconstructions,
     /// zero extra-file deletions, and overwrote zero distinct pre-existing target files (i.e. only
     /// pure zero-copy atomic renames, if any, were executed).

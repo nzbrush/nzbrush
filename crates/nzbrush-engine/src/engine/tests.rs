@@ -3000,4 +3000,22 @@ async fn queue_repair_target_fs_sweep_isolates_foreign_instances_and_busy_jobs()
     eng_a.queue_repair().unwrap();
     assert!(!unpack_a.exists());
     assert!(!publish_a.exists());
+
+    // 4. `sweep_target_fs_staging_for_job` (used by `delete_job` and `delete_history_item_detailed`)
+    //    uses the same lock-guarded atomic trash-rename closure: protected when busy, cleaned when idle.
+    std::fs::create_dir_all(&unpack_a).unwrap();
+    std::fs::write(unpack_a.join("movie.mkv"), b"history-del").unwrap();
+    let cfg_a_snap = eng_a.config_snapshot();
+    eng_a.active_postproc_ids.lock().insert(nzo_a.clone());
+    assert_eq!(
+        eng_a.sweep_target_fs_staging_for_job(&cfg_a_snap, &nzo_a),
+        0
+    );
+    assert!(unpack_a.is_dir());
+    eng_a.active_postproc_ids.lock().remove(&nzo_a);
+    assert_eq!(
+        eng_a.sweep_target_fs_staging_for_job(&cfg_a_snap, &nzo_a),
+        1
+    );
+    assert!(!unpack_a.exists());
 }

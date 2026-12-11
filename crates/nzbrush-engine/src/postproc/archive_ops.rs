@@ -17,8 +17,9 @@ use nzbrush_core::config::{Config, PostProcessLevel};
 use nzbrush_core::error::{NzbError, Result};
 use nzbrush_core::par2::{
     apply_quick_check_ext_ignore, load_par2_files, par2_report_owned_paths,
-    repair_par2_set_cancellable, verify_par2_set_phase1_with_threads_cancellable,
-    verify_par2_set_phase2_cancellable, verify_par2_set_with_exclusions_and_threads_cancellable,
+    repair_par2_set_cancellable, safe_par2_target_path,
+    verify_par2_set_phase1_with_threads_cancellable, verify_par2_set_phase2_cancellable,
+    verify_par2_set_with_exclusions_and_threads_cancellable,
     verify_par2_set_with_threads_cancellable, Par2RepairReport, Par2Set, Par2VerifyReport,
 };
 use nzbrush_core::rar_recovery::{attempt_rar_recovery, is_rar_rev_file, RarRecoveryReport};
@@ -51,8 +52,17 @@ pub(super) fn record_extract_password_meta(
     }
 }
 
+#[derive(Debug, Default)]
+pub(super) struct NestedPar2Mutations {
+    /// Paths intentionally deleted or renamed away by nested PAR2 (cleaned `.par2` files,
+    /// zero-copy rename sources, consumed misnamed extra sources).
+    pub removed_paths: Vec<PathBuf>,
+    /// Canonical paths newly created or renamed into place by nested PAR2 or nested RAR recovery.
+    pub added_paths: Vec<PathBuf>,
+}
+
 pub(super) enum NestedPar2Outcome {
-    Ok,
+    Ok(NestedPar2Mutations),
     Failed(String),
 }
 
@@ -92,7 +102,7 @@ pub(super) async fn run_nested_par2_verify_and_repair(
     }
 
     if par2_by_dir.is_empty() {
-        return Ok(NestedPar2Outcome::Ok);
+        return Ok(NestedPar2Outcome::Ok(NestedPar2Mutations::default()));
     }
 
     let total_nested_par2_files: usize = par2_by_dir.values().map(Vec::len).sum();
@@ -105,6 +115,7 @@ pub(super) async fn run_nested_par2_verify_and_repair(
     );
 
     let mut nested_actions: Vec<String> = Vec::new();
+    let mut mutations = NestedPar2Mutations::default();
     for (dir, mut par2_paths) in par2_by_dir {
         if cancel.load(Ordering::Relaxed) {
             return Err(NzbError::Cancelled);
@@ -359,6 +370,9 @@ pub(super) async fn run_nested_par2_verify_and_repair(
                         );
                         let rrep = run_rar_recovery_in_dir(&dir, rar_cands, cancel).await?;
                         if rrep.did_repair() {
+                            for name in &rrep.reconstructed_volumes {
+                                mutations.added_paths.push(dir.join(name));
+                            }
                             for act in &rrep.actions {
                                 nested_actions.push(sanitize_error_paths_for_config(act, cfg));
                             }
@@ -561,6 +575,18 @@ pub(super) async fn run_nested_par2_verify_and_repair(
                             total_read_bytes
                         ));
                     }
+                    for (src, dst) in &rrep.zero_copy_renames {
+                        mutations.removed_paths.push(src.clone());
+                        mutations.added_paths.push(dst.clone());
+                    }
+                    for extra in &rrep.removed_extra_sources {
+                        mutations.removed_paths.push(extra.clone());
+                    }
+                    for fname in &rrep.repaired_files {
+                        if let Ok(target) = safe_par2_target_path(&dir, fname) {
+                            mutations.added_paths.push(target);
+                        }
+                    }
                     par2_repair_reports.push(rrep);
                 }
             }
@@ -571,7 +597,9 @@ pub(super) async fn run_nested_par2_verify_and_repair(
         // Remove verified/repaired nested `.par2` metadata files so they do not clutter published output.
         if all_dir_sets_ok && job.pp_level.as_i32() >= PostProcessLevel::Unpack.as_i32() {
             for p in &par2_paths {
-                let _ = std::fs::remove_file(p);
+                if std::fs::remove_file(p).is_ok() {
+                    mutations.removed_paths.push(p.clone());
+                }
             }
         }
     }
@@ -583,7 +611,7 @@ pub(super) async fn run_nested_par2_verify_and_repair(
         });
     }
 
-    Ok(NestedPar2Outcome::Ok)
+    Ok(NestedPar2Outcome::Ok(mutations))
 }
 
 pub(super) async fn run_extract_in_blocking(

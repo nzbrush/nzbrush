@@ -3,16 +3,18 @@ mod fs_ops;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+pub(crate) use fs_ops::cleanup_target_fs_staging_dirs_for_job;
 pub(crate) use fs_ops::{
-    cleanup_target_fs_staging_dirs_for_job, collect_intact_prefix_paths,
-    collect_intact_prefix_paths_for_files, is_par2_file_path, is_primary_par2_file_path,
-    sanitize_error_paths_for_config, sweep_orphaned_target_fs_staging_dirs,
+    collect_intact_prefix_paths, collect_intact_prefix_paths_for_files, is_par2_file_path,
+    is_primary_par2_file_path, sanitize_error_paths_for_config,
+    sweep_orphaned_target_fs_staging_dirs,
 };
 
 use archive_ops::{
     collect_rar_candidates, find_archive_entrypoints_with_passwords, needs_pre_unpack_rar_recovery,
     record_extract_password_meta, run_extract_in_blocking, run_nested_par2_verify_and_repair,
-    run_rar_recovery_in_dir, NestedPar2Outcome,
+    run_rar_recovery_in_dir, NestedPar2Mutations, NestedPar2Outcome,
 };
 use fs_ops::{
     append_broken_suffix, collect_damaged_par2_paths, find_par2_files_with_intact, find_sfv_files,
@@ -1884,6 +1886,24 @@ fn paths_overlap(a: &Path, b: &Path) -> bool {
 ///
 /// Returns `Some(remote_unpack_dir)` only when all security, non-overlap, cross-FS, and
 /// writability checks succeed; returns `None` to fall back cleanly to local `work_dir/_UNPACK_`.
+fn apply_nested_par2_mutations(
+    expected_extracted_files: &mut Vec<PathBuf>,
+    mutations: NestedPar2Mutations,
+) {
+    if !mutations.removed_paths.is_empty() {
+        let mut removed_set: HashSet<PathBuf> = HashSet::new();
+        for p in mutations.removed_paths {
+            insert_normalized_path(&mut removed_set, p);
+        }
+        expected_extracted_files.retain(|p| !path_matches_path_set(&removed_set, p));
+    }
+    for p in mutations.added_paths {
+        if !expected_extracted_files.iter().any(|e| e == &p) {
+            expected_extracted_files.push(p);
+        }
+    }
+}
+
 fn try_prepare_target_fs_unpack_staging(
     cfg: &Config,
     job: &JobRecord,
@@ -4289,7 +4309,6 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
         // Nested PAR2 verification & repair inside `_UNPACK_` (before recursive unpack or publish).
         let mut processed_inner_par2_sets: HashSet<(PathBuf, [u8; 16])> = HashSet::new();
         if extracted_any && unpack_staging.exists() {
-            let repairs_before_nested = par2_repair_reports.len();
             match run_nested_par2_verify_and_repair(
                 cfg,
                 store,
@@ -4306,11 +4325,8 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
             )
             .await
             {
-                Ok(NestedPar2Outcome::Ok) => {
-                    if par2_repair_reports.len() > repairs_before_nested && unpack_staging.is_dir()
-                    {
-                        expected_extracted_files = collect_files_recursive(&unpack_staging)?;
-                    }
+                Ok(NestedPar2Outcome::Ok(mutations)) => {
+                    apply_nested_par2_mutations(&mut expected_extracted_files, mutations);
                 }
                 Ok(NestedPar2Outcome::Failed(msg)) => {
                     let _ = std::fs::remove_dir_all(&unpack_staging);
@@ -4806,7 +4822,6 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                 }
 
                 // Verify and repair any newly extracted inner PAR2 sets before the next unpack depth.
-                let repairs_before_round = par2_repair_reports.len();
                 match run_nested_par2_verify_and_repair(
                     cfg,
                     store,
@@ -4823,12 +4838,8 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                 )
                 .await
                 {
-                    Ok(NestedPar2Outcome::Ok) => {
-                        if par2_repair_reports.len() > repairs_before_round
-                            && unpack_staging.is_dir()
-                        {
-                            expected_extracted_files = collect_files_recursive(&unpack_staging)?;
-                        }
+                    Ok(NestedPar2Outcome::Ok(mutations)) => {
+                        apply_nested_par2_mutations(&mut expected_extracted_files, mutations);
                     }
                     Ok(NestedPar2Outcome::Failed(msg)) => {
                         let _ = std::fs::remove_dir_all(&unpack_staging);
@@ -5878,7 +5889,11 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
             None => collect_files_recursive(&dest_c)?,
         };
         if final_files.len() < expected_publish_count {
-            if !omit_subdir {
+            if omit_subdir {
+                for f in &final_files {
+                    let _ = std::fs::remove_file(f);
+                }
+            } else {
                 let _ = std::fs::remove_dir_all(&dest_c);
             }
             return Err(NzbError::Storage(format!(

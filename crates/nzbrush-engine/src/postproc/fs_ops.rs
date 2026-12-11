@@ -2809,6 +2809,7 @@ where
 /// any `.nzbrush_trash_<id>.__*` leftovers) for a specific job across allowed target directories
 /// (e.g., when a job or history item is deleted after a crash).
 /// Never follows symlinks and never touches non-directory entries.
+#[cfg(test)]
 pub(crate) fn cleanup_target_fs_staging_dirs_for_job(cfg: &Config, nzo_id: &str) -> usize {
     let safe_id = nzbrush_core::nzb::sanitize_filename(nzo_id);
     if safe_id.is_empty() {

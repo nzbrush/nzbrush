@@ -9328,6 +9328,7 @@ fn direct_unpack_reuse_guard_unit_invariants() {
         verified_after_repair: true,
         disk_read_bytes: 0,
         zero_copy_renames: renames,
+        removed_extra_sources: Vec::new(),
         all_zero_copy_renames: true,
         stripes: 0,
         stripe_size: 0,
@@ -11715,5 +11716,238 @@ async fn vanished_extracted_or_staging_dir_aborts_instead_of_silent_data_loss() 
                 other => panic!("unexpected result: {other:?}"),
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn nested_par2_clean_verify_and_exact_mutation_tracking() {
+    use nzbrush_core::archive::create_rar5_volumes;
+    use nzbrush_core::par2::create_par2_set;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut state: u64 = 0x1234_5678_9abc_def0;
+    let payload: Vec<u8> = (0..48 * 1024)
+        .map(|_| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 32) as u8
+        })
+        .collect();
+
+    // Unit verification for `apply_nested_par2_mutations`:
+    // Only intentionally removed `.par2`, zero-copy rename sources, and consumed extra sources are
+    // dropped; unrelated extracted files remain expected (so concurrent external deletion cannot be
+    // masked by a disk rescan after nested repair).
+    {
+        let base = tmp.path().join("mut_unit");
+        let p_par2 = base.join("inner.par2");
+        let p_obf = base.join("obf_alias");
+        let p_extra = base.join("extra_dup");
+        let p_canon = base.join("repaired.bin");
+        let p_unrelated = base.join("unrelated.bin");
+        let mut expected = vec![
+            p_par2.clone(),
+            p_obf.clone(),
+            p_extra.clone(),
+            p_unrelated.clone(),
+        ];
+        apply_nested_par2_mutations(
+            &mut expected,
+            NestedPar2Mutations {
+                removed_paths: vec![p_par2.clone(), p_obf.clone(), p_extra.clone()],
+                added_paths: vec![p_canon.clone()],
+            },
+        );
+        assert!(expected.contains(&p_unrelated));
+        assert!(expected.contains(&p_canon));
+        assert!(!expected.contains(&p_par2));
+        assert!(!expected.contains(&p_obf));
+        assert!(!expected.contains(&p_extra));
+    }
+
+    // Case 1: Outer archive containing intact payload + nested `.par2` (verifies OK with NO repair).
+    // Tested across pp=Delete and pp=Unpack, both local and simulated cross-FS staging.
+    for (pp_level, cross_fs) in [
+        (PostProcessLevel::Delete, false),
+        (PostProcessLevel::Delete, true),
+        (PostProcessLevel::Unpack, false),
+        (PostProcessLevel::Unpack, true),
+    ] {
+        let tag = format!("nested_par2_clean_{pp_level:?}_{cross_fs}");
+        let src_dir = tmp.path().join(format!("{tag}_src"));
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let data_file = src_dir.join("payload.bin");
+        std::fs::write(&data_file, &payload).unwrap();
+        let par2_paths = create_par2_set(
+            std::slice::from_ref(&data_file),
+            &src_dir,
+            "payload",
+            8192,
+            &[(0, 2)],
+        )
+        .unwrap();
+        let par2_idx_bytes = std::fs::read(&par2_paths[0]).unwrap();
+        let par2_vol_bytes = std::fs::read(&par2_paths[1]).unwrap();
+        let par2_idx_name = par2_paths[0]
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let par2_vol_name = par2_paths[1]
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        let nzb_files = ["outer.rar"];
+        let (mut cfg, store, mut job) =
+            make_postproc_test_env(&tmp.path().join(&tag), &tag, &nzb_files);
+        cfg.deobfuscate_final_filenames = false;
+        job.pp_level = pp_level;
+        store.update_job(&job).unwrap();
+
+        create_rar5_volumes(
+            &[
+                ("payload.bin", payload.as_slice()),
+                (par2_idx_name.as_str(), par2_idx_bytes.as_slice()),
+                (par2_vol_name.as_str(), par2_vol_bytes.as_slice()),
+            ],
+            &job.work_dir,
+            &["outer.rar".to_string()],
+            false,
+            None,
+        )
+        .unwrap();
+        mark_all_nzb_files_completed(&store, &job.nzo_id, &job.work_dir, &nzb_files);
+
+        let faults = FaultInjector::new();
+        faults
+            .simulate_different_target_fs
+            .store(cross_fs, Ordering::SeqCst);
+
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            4,
+            payload.len() as u64,
+            None,
+            None,
+            None,
+            &NoopPar2Fetcher,
+            &faults,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+        match res {
+            PostProcResult::Completed { final_files, .. } => {
+                let names: Vec<String> = final_files
+                    .iter()
+                    .filter_map(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
+                    .collect();
+                assert!(
+                    names.contains(&"payload.bin".to_string()),
+                    "{tag}: expected payload.bin in {names:?}"
+                );
+                assert!(
+                    !names.iter().any(|n| n.ends_with(".par2")),
+                    "{tag}: verified nested .par2 should be cleaned, got {names:?}"
+                );
+            }
+            other => panic!("{tag}: expected Completed, got {other:?}"),
+        }
+        assert_no_hidden_nzbrush_staging_dirs(&cfg.complete_dir);
+    }
+
+    // Case 2: Outer archive containing an inner RAR + intact inner `.par2` (recursive unpack +
+    // clean nested PAR2 deletion without repair).
+    for cross_fs in [false, true] {
+        let tag = format!("nested_rar_plus_clean_par2_{cross_fs}");
+        let inner_dir = tmp.path().join(format!("{tag}_inner"));
+        std::fs::create_dir_all(&inner_dir).unwrap();
+        create_rar5_volumes(
+            &[("episode.mkv", payload.as_slice())],
+            &inner_dir,
+            &["inner.rar".to_string()],
+            false,
+            None,
+        )
+        .unwrap();
+        let inner_rar = inner_dir.join("inner.rar");
+        let par2_paths = create_par2_set(
+            std::slice::from_ref(&inner_rar),
+            &inner_dir,
+            "inner",
+            8192,
+            &[(0, 2)],
+        )
+        .unwrap();
+        let inner_rar_bytes = std::fs::read(&inner_rar).unwrap();
+        let par2_idx_bytes = std::fs::read(&par2_paths[0]).unwrap();
+        let par2_idx_name = par2_paths[0]
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        let nzb_files = ["outer.rar"];
+        let (mut cfg, store, mut job) =
+            make_postproc_test_env(&tmp.path().join(&tag), &tag, &nzb_files);
+        cfg.deobfuscate_final_filenames = false;
+        job.pp_level = PostProcessLevel::Delete;
+        store.update_job(&job).unwrap();
+
+        create_rar5_volumes(
+            &[
+                ("inner.rar", inner_rar_bytes.as_slice()),
+                (par2_idx_name.as_str(), par2_idx_bytes.as_slice()),
+            ],
+            &job.work_dir,
+            &["outer.rar".to_string()],
+            false,
+            None,
+        )
+        .unwrap();
+        mark_all_nzb_files_completed(&store, &job.nzo_id, &job.work_dir, &nzb_files);
+
+        let faults = FaultInjector::new();
+        faults
+            .simulate_different_target_fs
+            .store(cross_fs, Ordering::SeqCst);
+
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            4,
+            payload.len() as u64,
+            None,
+            None,
+            None,
+            &NoopPar2Fetcher,
+            &faults,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+        match res {
+            PostProcResult::Completed { final_files, .. } => {
+                let names: Vec<String> = final_files
+                    .iter()
+                    .filter_map(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
+                    .collect();
+                assert_eq!(names, vec!["episode.mkv".to_string()]);
+            }
+            other => panic!("{tag}: expected Completed, got {other:?}"),
+        }
+        assert_no_hidden_nzbrush_staging_dirs(&cfg.complete_dir);
     }
 }

@@ -355,7 +355,7 @@ impl NzbEngine {
                     }
                 }
             }
-            let _ = crate::postproc::cleanup_target_fs_staging_dirs_for_job(&cfg, nzo_id);
+            let _ = self.sweep_target_fs_staging_for_job(&cfg, nzo_id);
         }
 
         let safe_job_name = sanitize_log_filename(&job.name);
@@ -494,11 +494,7 @@ impl NzbEngine {
                     }
                 }
             }
-            let is_busy = self.active_download_ids.lock().contains(nzo_id)
-                || self.active_postproc_ids.lock().contains(nzo_id);
-            if !is_busy {
-                let _ = crate::postproc::cleanup_target_fs_staging_dirs_for_job(&cfg, nzo_id);
-            }
+            let _ = self.sweep_target_fs_staging_for_job(&cfg, nzo_id);
         }
 
         if let Some(ref err) = file_error {
@@ -1965,6 +1961,42 @@ impl NzbEngine {
         Ok(retried)
     }
 
+    fn claim_target_fs_staging_for_trash(
+        &self,
+        raw_nzo_id: &str,
+        src_path: &Path,
+        trash_path: &Path,
+    ) -> bool {
+        let active_dl = self.active_download_ids.lock();
+        let active_pp = self.active_postproc_ids.lock();
+        if active_dl.contains(raw_nzo_id) || active_pp.contains(raw_nzo_id) {
+            return false;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(src_path) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return false;
+        }
+        std::fs::rename(src_path, trash_path).is_ok()
+    }
+
+    pub(super) fn sweep_target_fs_staging_for_job(&self, cfg: &Config, nzo_id: &str) -> usize {
+        let safe_id = nzbrush_core::nzb::sanitize_filename(nzo_id);
+        if safe_id.is_empty() {
+            return 0;
+        }
+        let mut known_job_ids = HashMap::with_capacity(1);
+        known_job_ids.insert(safe_id, nzo_id.to_string());
+        crate::postproc::sweep_orphaned_target_fs_staging_dirs(
+            cfg,
+            &known_job_ids,
+            |raw_nzo_id, src_path, trash_path| {
+                self.claim_target_fs_staging_for_trash(raw_nzo_id, src_path, trash_path)
+            },
+        )
+    }
+
     pub fn queue_repair(&self) -> Result<QueueRepairReport> {
         let cfg = self.config_snapshot();
         let dl_dir = cfg.download_dir.clone();
@@ -2004,18 +2036,7 @@ impl NzbEngine {
             &cfg,
             &known_job_ids,
             |raw_nzo_id, src_path, trash_path| {
-                let active_dl = self.active_download_ids.lock();
-                let active_pp = self.active_postproc_ids.lock();
-                if active_dl.contains(raw_nzo_id) || active_pp.contains(raw_nzo_id) {
-                    return false;
-                }
-                let Ok(meta) = std::fs::symlink_metadata(src_path) else {
-                    return false;
-                };
-                if meta.file_type().is_symlink() || !meta.is_dir() {
-                    return false;
-                }
-                std::fs::rename(src_path, trash_path).is_ok()
+                self.claim_target_fs_staging_for_trash(raw_nzo_id, src_path, trash_path)
             },
         );
         if swept_target_staging > 0 {

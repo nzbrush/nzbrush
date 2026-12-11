@@ -766,6 +766,7 @@ pub fn repair_par2_set_cancellable(
             verified_after_repair: true,
             disk_read_bytes: 0,
             zero_copy_renames: Vec::new(),
+            removed_extra_sources: Vec::new(),
             all_zero_copy_renames: true,
             stripes: 0,
             stripe_size: 0,
@@ -1108,16 +1109,17 @@ pub fn repair_par2_set_cancellable(
             }
         }
         repaired_files.sort();
-        let mut deleted_extra_sources = false;
+        let mut removed_extra_sources = Vec::new();
         for extra in &consumed_extra_sources {
             if !protected_targets
                 .iter()
                 .any(|target| paths_refer_to_same_file_or_eq(extra, target))
+                && std::fs::remove_file(extra).is_ok()
             {
-                deleted_extra_sources = true;
-                let _ = std::fs::remove_file(extra);
+                removed_extra_sources.push(extra.clone());
             }
         }
+        let deleted_extra_sources = !removed_extra_sources.is_empty();
         let all_zero_copy_renames = !had_byte_copy
             && !deleted_extra_sources
             && !overwrote_distinct_target
@@ -1132,6 +1134,7 @@ pub fn repair_par2_set_cancellable(
             verified_after_repair: true,
             disk_read_bytes,
             zero_copy_renames: applied_zero_copy_renames,
+            removed_extra_sources,
             all_zero_copy_renames,
             stripes: 0,
             stripe_size: 0,
@@ -2640,12 +2643,14 @@ pub fn repair_par2_set_cancellable(
 
     // Only after all target files are successfully written & verified, remove consumed extra files
     // (never deleting any path that equals or aliases a protected target file).
+    let mut removed_extra_sources = Vec::new();
     for extra in &consumed_extra_sources {
         if !protected_targets
             .iter()
             .any(|target| paths_refer_to_same_file_or_eq(extra, target))
+            && std::fs::remove_file(extra).is_ok()
         {
-            let _ = std::fs::remove_file(extra);
+            removed_extra_sources.push(extra.clone());
         }
     }
 
@@ -2657,6 +2662,7 @@ pub fn repair_par2_set_cancellable(
         verified_after_repair: verified_after,
         disk_read_bytes,
         zero_copy_renames: applied_zero_copy_renames,
+        removed_extra_sources,
         all_zero_copy_renames: false,
         stripes,
         stripe_size,
