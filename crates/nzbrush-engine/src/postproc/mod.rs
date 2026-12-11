@@ -29,9 +29,9 @@ use nzbrush_core::archive::{
 use nzbrush_core::config::{Config, EncryptedArchivePolicy, PostProcessLevel, UnwantedExtAction};
 use nzbrush_core::error::{NzbError, Result};
 use nzbrush_core::par2::{
-    apply_quick_check_ext_ignore, compute_file_prefix_16k_md5, is_quick_check_ignored_file,
-    load_par2_files, par2_report_owned_paths, refresh_recovery_slices, repair_par2_set_cancellable,
-    safe_par2_target_path, update_report_recovery_slices,
+    apply_quick_check_ext_ignore, compute_file_prefix_16k_md5, disambiguate_par2_target_filenames,
+    is_quick_check_ignored_file, load_par2_files, par2_report_owned_paths, refresh_recovery_slices,
+    repair_par2_set_cancellable, safe_par2_target_path, update_report_recovery_slices,
     verify_par2_set_phase1_with_threads_cancellable, verify_par2_set_phase2_cancellable,
     verify_par2_set_with_exclusions_and_threads_cancellable,
     verify_par2_set_with_threads_cancellable, Par2RecoverySliceData, Par2RepairReport, Par2Set,
@@ -297,6 +297,156 @@ fn record_claimed_protected_paths(
                 claimed.insert(target_path);
             }
         }
+    }
+}
+
+/// Return normalized lowercase target filenames declared by two or more distinct PAR2 sets in
+/// `sets`, so per-set disambiguation protects colliding canonical paths on disk.
+fn collect_colliding_par2_targets(
+    work_dir: &Path,
+    sets: &HashMap<[u8; 16], Par2Set>,
+) -> HashSet<String> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for set in sets.values() {
+        let mut seen_in_set: HashSet<String> = HashSet::new();
+        for fid in &set.recovery_file_ids {
+            if let Some(desc) = set.files.get(fid) {
+                let norm = safe_par2_target_path(work_dir, &desc.filename)
+                    .ok()
+                    .and_then(|p| path_rel_forward_slash(work_dir, &p))
+                    .unwrap_or_else(|| desc.filename.replace('\\', "/"))
+                    .to_lowercase();
+                if seen_in_set.insert(norm.clone()) {
+                    *counts.entry(norm).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    counts
+        .into_iter()
+        .filter_map(|(name, cnt)| (cnt >= 2).then_some(name))
+        .collect()
+}
+
+/// Build the per-set Phase 1 canonical ownership map for a multi-set batch.
+///
+/// Only files present on disk with at least one valid slice (`par2_report_owned_paths`) qualify.
+/// When multiple sets declare the same colliding canonical path and more than one reports valid
+/// slices (e.g. an accidental shared zero slice), ownership is granted solely to the set with the
+/// strongest Phase 1 match `(intact, valid_bytes, valid_slices)` so a weaker set never excludes
+/// the true owner's canonical file.
+fn resolve_multi_set_owned_paths(
+    work_dir: &Path,
+    prepared_sets: &[([u8; 16], Par2Set, Par2VerifyReport, u64)],
+) -> HashMap<[u8; 16], Vec<PathBuf>> {
+    struct OwnedPathClaim {
+        sid: [u8; 16],
+        path: PathBuf,
+        score: (bool, u64, usize),
+    }
+
+    let mut best_by_norm_path: HashMap<String, OwnedPathClaim> = HashMap::new();
+    for (sid, set, vrep, _) in prepared_sets {
+        let eligible: HashSet<PathBuf> = par2_report_owned_paths(work_dir, vrep)
+            .into_iter()
+            .collect();
+        if eligible.is_empty() {
+            continue;
+        }
+        for st in &vrep.files {
+            if st.unsafe_path || !st.present || st.valid_slices == 0 {
+                continue;
+            }
+            let Ok(path) = safe_par2_target_path(work_dir, &st.filename) else {
+                continue;
+            };
+            if !eligible.contains(&path) {
+                continue;
+            }
+            let norm_key = path_rel_forward_slash(work_dir, &path)
+                .unwrap_or_else(|| path.to_string_lossy().replace('\\', "/"))
+                .to_lowercase();
+            let is_intact = st.damaged_slices.is_empty() && st.valid_slices == st.total_slices;
+            let valid_bytes = (st.valid_slices as u64).saturating_mul(set.slice_size);
+            let score = (is_intact, valid_bytes, st.valid_slices);
+            match best_by_norm_path.get(&norm_key) {
+                Some(prev) if score <= prev.score => {}
+                _ => {
+                    best_by_norm_path.insert(
+                        norm_key,
+                        OwnedPathClaim {
+                            sid: *sid,
+                            path,
+                            score,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    let mut owned_by_set: HashMap<[u8; 16], Vec<PathBuf>> = HashMap::new();
+    for claim in best_by_norm_path.into_values() {
+        owned_by_set.entry(claim.sid).or_default().push(claim.path);
+    }
+    owned_by_set
+}
+
+#[allow(clippy::too_many_arguments)]
+fn maybe_disambiguate_par2_set(
+    nzo_id: &str,
+    index_file: &str,
+    work_dir: &Path,
+    sid: [u8; 16],
+    set: &mut Par2Set,
+    vrep: &mut Par2VerifyReport,
+    colliding_targets_lower: &HashSet<String>,
+    claimed_protected_paths: &HashSet<PathBuf>,
+    owned_by_set: &HashMap<[u8; 16], Vec<PathBuf>>,
+    verify_actions: &mut Vec<String>,
+) {
+    if !vrep.needs_repair {
+        return;
+    }
+    let has_other_owned = owned_by_set
+        .iter()
+        .any(|(other_sid, paths)| *other_sid != sid && !paths.is_empty());
+    if colliding_targets_lower.is_empty() && claimed_protected_paths.is_empty() && !has_other_owned
+    {
+        return;
+    }
+    let mut effective_claimed = claimed_protected_paths.clone();
+    for (other_sid, paths) in owned_by_set {
+        if *other_sid != sid {
+            effective_claimed.extend(paths.iter().cloned());
+        }
+    }
+    let disambiguated = disambiguate_par2_target_filenames(
+        set,
+        vrep,
+        work_dir,
+        colliding_targets_lower,
+        &effective_claimed,
+    );
+    if !disambiguated.is_empty() {
+        let pairs: Vec<String> = disambiguated
+            .iter()
+            .map(|(old, new)| format!("{old} -> {new}"))
+            .collect();
+        let set_short = &vrep.set_id[..vrep.set_id.len().min(8)];
+        tracing::info!(
+            component = "par2",
+            nzo_id = %nzo_id,
+            set_id = %set_short,
+            index_file = %index_file,
+            renames = %format_capped_list(&pairs, 15),
+            needs_repair = vrep.needs_repair,
+            "Disambiguated colliding PAR2 target filename(s)"
+        );
+        verify_actions.push(format!(
+            "PAR2 set {set_short}: disambiguated colliding target(s): {}",
+            pairs.join(", ")
+        ));
     }
 }
 
@@ -1125,6 +1275,7 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
             let par2_verify_threads = cfg.par2_threads;
             let mut all_sets_ok = true;
             let mut any_recovery_fetched = false;
+            let colliding_targets_lower = collect_colliding_par2_targets(&job.work_dir, &sets);
 
             // Process primary PAR2 sets first so any obfuscated container misclassified as a
             // zero-prefixed heuristic PAR2 file (e.g. missing seg 0 + container header before an
@@ -1208,12 +1359,9 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                             NzbError::Par2(format!("PAR2 verify worker panicked: {je}"))
                         })??;
                         let phase1_ms = verify_start.elapsed().as_millis() as u64;
-                        let owned = par2_report_owned_paths(&job.work_dir, &vrep);
-                        if !owned.is_empty() {
-                            owned_by_set.insert(sid, owned);
-                        }
                         prepared_sets.push((sid, set, vrep, phase1_ms));
                     }
+                    owned_by_set = resolve_multi_set_owned_paths(&job.work_dir, &prepared_sets);
                 } else {
                     for &sid in &batch_set_ids {
                         if cancel.load(Ordering::Relaxed) {
@@ -1265,6 +1413,7 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                 }
 
                 for (sid, mut set, mut vrep, mut verify_elapsed_ms) in prepared_sets {
+                    owned_by_set.remove(&sid);
                     if cancel.load(Ordering::Relaxed) {
                         return Err(NzbError::Cancelled);
                     }
@@ -1326,6 +1475,18 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                         set = s2;
                         vrep = v2;
                     }
+                    maybe_disambiguate_par2_set(
+                        &job.nzo_id,
+                        &index_file,
+                        &job.work_dir,
+                        sid,
+                        &mut set,
+                        &mut vrep,
+                        &colliding_targets_lower,
+                        &claimed_protected_paths,
+                        &owned_by_set,
+                        &mut verify_actions,
+                    );
                     verify_actions.push(format!(
                         "PAR2 set {}: {}/{} slices valid (reread={}B)",
                         &vrep.set_id[..8],
@@ -1556,6 +1717,18 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                                     {
                                         update_report_recovery_slices(&set, &mut vrep);
                                     }
+                                    maybe_disambiguate_par2_set(
+                                        &job.nzo_id,
+                                        &index_file,
+                                        &job.work_dir,
+                                        sid,
+                                        &mut set,
+                                        &mut vrep,
+                                        &colliding_targets_lower,
+                                        &claimed_protected_paths,
+                                        &owned_by_set,
+                                        &mut verify_actions,
+                                    );
                                     verify_actions.push(format!(
                                         "PAR2 re-verify after RAR recovery ({}): {}/{} slices valid",
                                         &vrep.set_id[..8],
