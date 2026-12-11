@@ -4,7 +4,8 @@ use nzbrush_core::error::{NzbError, Result};
 use nzbrush_core::par2::Par2VerifyReport;
 use nzbrush_core::sorting::collect_files_recursive;
 use nzbrush_core::state::{JobFileRecord, SegmentState, StateStore};
-use std::collections::HashSet;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -1767,26 +1768,287 @@ pub(super) fn find_sfv_files(dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(out)
 }
 
+const CP1252_80_9F: [char; 32] = [
+    '\u{20AC}', '\u{FFFD}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}',
+    '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{FFFD}', '\u{017D}', '\u{FFFD}',
+    '\u{FFFD}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}', '\u{2013}', '\u{2014}',
+    '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}', '\u{0153}', '\u{FFFD}', '\u{017E}', '\u{0178}',
+];
+
+pub(super) fn split_sfv_lines(raw: &[u8]) -> Vec<&[u8]> {
+    let mut lines = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < raw.len() {
+        match raw[i] {
+            b'\n' => {
+                lines.push(&raw[start..i]);
+                i += 1;
+                start = i;
+            }
+            b'\r' => {
+                lines.push(&raw[start..i]);
+                if i + 1 < raw.len() && raw[i + 1] == b'\n' {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                start = i;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    if start < raw.len() {
+        lines.push(&raw[start..]);
+    }
+    lines
+}
+
+pub(super) fn decode_cp1252(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        let ch = match b {
+            0x80..=0x9F => CP1252_80_9F[(b - 0x80) as usize],
+            _ => char::from(b),
+        };
+        out.push(ch);
+    }
+    out
+}
+
+pub(super) fn has_unsafe_sfv_path(fname_norm: &str) -> bool {
+    use std::path::Component;
+
+    let bytes = fname_norm.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return true;
+    }
+    Path::new(fname_norm).components().any(|c| {
+        matches!(
+            c,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        )
+    })
+}
+
+fn is_sfv_auxiliary_file(
+    name: &str,
+    path: &Path,
+    has_non_aux_data_file: bool,
+    quick_check_ext_ignore: &[String],
+) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".sfv")
+        || lower.ends_with(".par2")
+        || nzbrush_core::rar_recovery::is_rar_rev_file(path)
+        || (has_non_aux_data_file
+            && nzbrush_core::par2::is_quick_check_ignored_file(name, quick_check_ext_ignore))
+}
+
+fn is_dedup_sibling_name(cand_name: &str, target_leaf: &str) -> bool {
+    let cand_key = super::dedup_base_key(cand_name);
+    let target_key = super::dedup_base_key(target_leaf);
+    let target_lower = target_leaf.to_lowercase();
+    let cand_lower = cand_name.to_lowercase();
+    cand_key == target_key || cand_key == target_lower || cand_lower == target_key
+}
+
+fn crc32_file_cached(
+    path: &Path,
+    crc_cache: &mut HashMap<PathBuf, u32>,
+    buf: &mut [u8],
+) -> Result<u32> {
+    use std::io::Read;
+
+    let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if let Some(&cached) = crc_cache.get(&key) {
+        return Ok(cached);
+    }
+    let mut f = std::fs::File::open(path)?;
+    let mut hasher = crc32fast::Hasher::new();
+    loop {
+        let n = f.read(buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let crc = hasher.finalize();
+    crc_cache.insert(key, crc);
+    Ok(crc)
+}
+
+struct ParsedSfvEntry {
+    fname: String,
+    fname_norm: String,
+    expected: u32,
+}
+
+pub(super) fn select_best_case_insensitive_match(
+    candidates: &[PathBuf],
+    expected_crc: u32,
+    incomplete_job_paths: &HashSet<PathBuf>,
+    crc_cache: &mut HashMap<PathBuf, u32>,
+    buf: &mut [u8],
+) -> Result<Option<PathBuf>> {
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    if candidates.len() == 1 {
+        return Ok(Some(candidates[0].clone()));
+    }
+    for cand in candidates {
+        if super::path_matches_path_set(incomplete_job_paths, cand) {
+            continue;
+        }
+        if crc32_file_cached(cand, crc_cache, buf)? == expected_crc {
+            return Ok(Some(cand.clone()));
+        }
+    }
+    for cand in candidates {
+        if crc32_file_cached(cand, crc_cache, buf)? == expected_crc {
+            return Ok(Some(cand.clone()));
+        }
+    }
+    Ok(Some(candidates[0].clone()))
+}
+
+fn resolve_sfv_entry_by_name(
+    dir: &Path,
+    entry: &ParsedSfvEntry,
+    lower_index: &HashMap<String, Vec<PathBuf>>,
+    incomplete_job_paths: &HashSet<PathBuf>,
+    crc_cache: &mut HashMap<PathBuf, u32>,
+    buf: &mut [u8],
+) -> Result<Option<PathBuf>> {
+    if entry.fname_norm.is_empty() || entry.fname_norm.ends_with('/') {
+        return Err(NzbError::Integrity(format!(
+            "SFV target missing: {}",
+            entry.fname
+        )));
+    }
+
+    // 1. Exact relative path inside `dir`.
+    let exact = dir.join(&entry.fname_norm);
+    if exact.is_file() {
+        return Ok(Some(exact));
+    }
+    if exact.is_dir() {
+        return Err(NzbError::Integrity(format!(
+            "SFV target missing: {}",
+            entry.fname
+        )));
+    }
+
+    let Some(leaf_os) = Path::new(&entry.fname_norm).file_name() else {
+        return Err(NzbError::Integrity(format!(
+            "SFV target missing: {}",
+            entry.fname
+        )));
+    };
+    let leaf = leaf_os.to_string_lossy();
+    let leaf_lower = leaf.to_lowercase();
+
+    // 2. When the SFV entry includes a subdirectory, check case-insensitively inside that
+    //    subdirectory (if present) and then fall back to the flattened basename in `dir`.
+    if entry.fname_norm.contains('/') {
+        if let Some(parent) = exact.parent() {
+            if parent.is_dir() && !super::paths_refer_to_same_dir(parent, dir) {
+                let mut sub_matches: Vec<PathBuf> = Vec::new();
+                for dent in std::fs::read_dir(parent)? {
+                    let dent = dent?;
+                    let p = dent.path();
+                    if p.is_file()
+                        && dent.file_name().to_string_lossy().to_lowercase() == leaf_lower
+                    {
+                        sub_matches.push(p);
+                    }
+                }
+                sub_matches.sort();
+                if let Some(found) = select_best_case_insensitive_match(
+                    &sub_matches,
+                    entry.expected,
+                    incomplete_job_paths,
+                    crc_cache,
+                    buf,
+                )? {
+                    return Ok(Some(found));
+                }
+            }
+        }
+        let flat = dir.join(leaf_os);
+        if flat.is_file() {
+            return Ok(Some(flat));
+        }
+    }
+
+    // 3. Case-insensitive lookup in `dir`.
+    if let Some(matches) = lower_index.get(&leaf_lower) {
+        return select_best_case_insensitive_match(
+            matches,
+            entry.expected,
+            incomplete_job_paths,
+            crc_cache,
+            buf,
+        );
+    }
+
+    Ok(None)
+}
+
 /// Verify files listed in `.sfv` files.
 pub(super) fn verify_sfv_files(
     dir: &Path,
     sfv_paths: &[PathBuf],
     quick_check_ext_ignore: &[String],
     has_non_aux_data_file: bool,
+    incomplete_job_paths: &HashSet<PathBuf>,
 ) -> Result<usize> {
-    use std::io::Read;
-    use std::path::Component;
+    let mut dir_files: Vec<(String, PathBuf)> = Vec::new();
+    if dir.exists() {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("__nzbrush_")
+                || name.starts_with("._nzbrush_")
+                || name.starts_with("_UNPACK_")
+                || name.starts_with("_PUBLISH_")
+            {
+                continue;
+            }
+            dir_files.push((name, path));
+        }
+    }
+    dir_files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
-    let mut verified = 0usize;
-    let mut buf = vec![0u8; 64 * 1024];
+    let mut lower_index: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    for (name, path) in &dir_files {
+        lower_index
+            .entry(name.to_lowercase())
+            .or_default()
+            .push(path.clone());
+    }
+
+    // Parse all SFV entries up front so Pass 1 claims all name-matched targets before Pass 2
+    // performs unclaimed CRC fallback.
+    let mut entries: Vec<ParsedSfvEntry> = Vec::new();
     for sfv in sfv_paths {
         let raw = std::fs::read(sfv)?;
-        for raw_line in raw.split(|&b| b == b'\n') {
-            let raw_line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        for raw_line in split_sfv_lines(&raw) {
             if raw_line.contains(&0) {
                 continue;
             }
-            let decoded = String::from_utf8_lossy(raw_line);
+            let raw_line = raw_line.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(raw_line);
+            let decoded = match std::str::from_utf8(raw_line) {
+                Ok(s) => Cow::Borrowed(s),
+                Err(_) => Cow::Owned(decode_cp1252(raw_line)),
+            };
             let trimmed = decoded.strip_prefix('\u{feff}').unwrap_or(&decoded).trim();
             if trimmed.is_empty() || trimmed.starts_with(';') {
                 continue;
@@ -1806,41 +2068,152 @@ pub(super) fn verify_sfv_files(
             {
                 continue;
             }
-            let rel_path = Path::new(&fname_norm);
-            if rel_path.components().any(|c| {
-                matches!(
-                    c,
-                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
-                )
-            }) {
+            if has_unsafe_sfv_path(&fname_norm) {
                 return Err(NzbError::Integrity(format!(
                     "Invalid SFV target path: {fname}"
                 )));
             }
             let expected = u32::from_str_radix(hex_crc.trim(), 16)
                 .map_err(|_| NzbError::Integrity(format!("Invalid SFV CRC line: {trimmed}")))?;
-            let fpath = dir.join(rel_path);
-            if !fpath.is_file() {
-                return Err(NzbError::Integrity(format!("SFV target missing: {fname}")));
-            }
-            let mut f = std::fs::File::open(&fpath)?;
-            let mut hasher = crc32fast::Hasher::new();
-            loop {
-                let n = f.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                hasher.update(&buf[..n]);
-            }
-            let actual = hasher.finalize();
-            if actual != expected {
-                return Err(NzbError::Integrity(format!(
-                    "SFV CRC mismatch for '{fname}': expected {expected:08x}, got {actual:08x}"
-                )));
-            }
-            verified += 1;
+            entries.push(ParsedSfvEntry {
+                fname: fname.to_string(),
+                fname_norm,
+                expected,
+            });
         }
     }
+
+    let mut crc_cache: HashMap<PathBuf, u32> = HashMap::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut claimed_paths: HashSet<PathBuf> = HashSet::new();
+    let mut verified = 0usize;
+    let mut unmatched: Vec<ParsedSfvEntry> = Vec::new();
+
+    // Pass 1: Name-matched entries (exact path, flattened basename, or case-insensitive match).
+    for entry in entries {
+        if let Some(resolved) = resolve_sfv_entry_by_name(
+            dir,
+            &entry,
+            &lower_index,
+            incomplete_job_paths,
+            &mut crc_cache,
+            &mut buf,
+        )? {
+            let actual = crc32_file_cached(&resolved, &mut crc_cache, &mut buf)?;
+            if actual == entry.expected {
+                super::insert_normalized_path(&mut claimed_paths, resolved);
+                verified += 1;
+            } else if super::path_matches_path_set(incomplete_job_paths, &resolved) {
+                let resolved_leaf = resolved
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let mut sibling_found: Option<PathBuf> = None;
+                if resolved
+                    .parent()
+                    .is_some_and(|p| super::paths_refer_to_same_dir(p, dir))
+                {
+                    for (cand_name, cand_path) in &dir_files {
+                        if cand_path == &resolved
+                            || super::paths_refer_to_same_file(&resolved, cand_path)
+                            || super::path_matches_path_set(incomplete_job_paths, cand_path)
+                            || is_sfv_auxiliary_file(
+                                cand_name,
+                                cand_path,
+                                has_non_aux_data_file,
+                                quick_check_ext_ignore,
+                            )
+                            || !is_dedup_sibling_name(cand_name, &resolved_leaf)
+                        {
+                            continue;
+                        }
+                        if crc32_file_cached(cand_path, &mut crc_cache, &mut buf)? == entry.expected
+                        {
+                            sibling_found = Some(cand_path.clone());
+                            break;
+                        }
+                    }
+                }
+                if let Some(sibling) = sibling_found {
+                    super::insert_normalized_path(&mut claimed_paths, sibling);
+                    verified += 1;
+                } else {
+                    return Err(NzbError::Integrity(format!(
+                        "SFV CRC mismatch for '{}': expected {:08x}, got {:08x}",
+                        entry.fname, entry.expected, actual
+                    )));
+                }
+            } else {
+                return Err(NzbError::Integrity(format!(
+                    "SFV CRC mismatch for '{}': expected {:08x}, got {:08x}",
+                    entry.fname, entry.expected, actual
+                )));
+            }
+        } else {
+            unmatched.push(entry);
+        }
+    }
+
+    // Pass 2: Name-unmatched entries — CRC fallback over unclaimed intact regular files.
+    for entry in unmatched {
+        let entry_leaf = Path::new(&entry.fname_norm)
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| entry.fname_norm.clone());
+
+        let mut matched_path: Option<PathBuf> = None;
+        // Prefer an intact unclaimed dedup sibling (e.g. absent `nr.part2.rar` + intact `nr.part2.1.rar`).
+        for (cand_name, cand_path) in &dir_files {
+            if super::path_matches_path_set(&claimed_paths, cand_path)
+                || super::path_matches_path_set(incomplete_job_paths, cand_path)
+                || is_sfv_auxiliary_file(
+                    cand_name,
+                    cand_path,
+                    has_non_aux_data_file,
+                    quick_check_ext_ignore,
+                )
+                || !is_dedup_sibling_name(cand_name, &entry_leaf)
+            {
+                continue;
+            }
+            if crc32_file_cached(cand_path, &mut crc_cache, &mut buf)? == entry.expected {
+                matched_path = Some(cand_path.clone());
+                break;
+            }
+        }
+
+        // Otherwise match any unclaimed intact non-auxiliary file by CRC (obfuscated filenames).
+        if matched_path.is_none() {
+            for (cand_name, cand_path) in &dir_files {
+                if super::path_matches_path_set(&claimed_paths, cand_path)
+                    || super::path_matches_path_set(incomplete_job_paths, cand_path)
+                    || is_sfv_auxiliary_file(
+                        cand_name,
+                        cand_path,
+                        has_non_aux_data_file,
+                        quick_check_ext_ignore,
+                    )
+                {
+                    continue;
+                }
+                if crc32_file_cached(cand_path, &mut crc_cache, &mut buf)? == entry.expected {
+                    matched_path = Some(cand_path.clone());
+                    break;
+                }
+            }
+        }
+
+        if let Some(found) = matched_path {
+            super::insert_normalized_path(&mut claimed_paths, found);
+            verified += 1;
+        } else {
+            return Err(NzbError::Integrity(format!(
+                "SFV target missing: {}",
+                entry.fname
+            )));
+        }
+    }
+
     Ok(verified)
 }
 

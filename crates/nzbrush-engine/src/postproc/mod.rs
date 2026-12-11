@@ -2757,19 +2757,20 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
             let sfv_files = find_sfv_files(&job.work_dir)?;
             if !sfv_files.is_empty() {
                 let sfv_job_files = store.get_job_files(&job.nzo_id)?;
-                let mut incomplete_sfv_paths: HashSet<PathBuf> = HashSet::new();
+                let mut incomplete_job_paths: HashSet<PathBuf> = HashSet::new();
                 for f in &sfv_job_files {
-                    if f.deleted || !f.filename.to_ascii_lowercase().ends_with(".sfv") {
+                    if f.deleted {
+                        continue;
+                    }
+                    let fpath = job.work_dir.join(&f.filename);
+                    if path_matches_path_set(&rar_repaired_paths, &fpath) {
                         continue;
                     }
                     let segs = store.get_file_segments(&job.nzo_id, f.file_index)?;
                     if count_incomplete_segments(&segs) > 0
                         || file_has_incomplete_assembly(f, &segs)
                     {
-                        insert_normalized_path(
-                            &mut incomplete_sfv_paths,
-                            job.work_dir.join(&f.filename),
-                        );
+                        insert_normalized_path(&mut incomplete_job_paths, fpath);
                     }
                 }
                 let (skipped_incomplete_sfv_files, complete_sfv_files): (
@@ -2777,7 +2778,7 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                     Vec<PathBuf>,
                 ) = sfv_files
                     .into_iter()
-                    .partition(|p| path_matches_path_set(&incomplete_sfv_paths, p));
+                    .partition(|p| path_matches_path_set(&incomplete_job_paths, p));
 
                 let mut sfv_actions: Vec<String> = Vec::new();
                 if !skipped_incomplete_sfv_files.is_empty() {
@@ -2829,6 +2830,7 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                         .collect();
                     let work_dir_sfv = job.work_dir.clone();
                     let ignore_exts = cfg.quick_check_ext_ignore.clone();
+                    let incomplete_job_paths_sfv = incomplete_job_paths.clone();
                     let sfv_start = Instant::now();
                     let span = tracing::Span::current();
                     let sfv_res = tokio::task::spawn_blocking(move || {
@@ -2838,6 +2840,7 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                             &complete_sfv_files,
                             &ignore_exts,
                             has_non_aux_data_file,
+                            &incomplete_job_paths_sfv,
                         )
                     })
                     .await
