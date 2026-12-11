@@ -68,188 +68,321 @@ pub fn read_bounded_nzb_stream<R: Read>(mut reader: R, max_bytes: usize) -> Resu
     Ok(out)
 }
 
-/// Extract one or more NZB payloads from raw `.nzb`, `.gz`, `.bz2`, `.zip`, `.7z`, or `.rar`.
-/// Ignores `.nfo` files inside containers.
-pub fn extract_nzbs_from_container(filename: &str, data: &[u8]) -> Result<Vec<ExtractedNzbEntry>> {
-    let lower = filename.to_ascii_lowercase();
+const GZIP_MAGIC: &[u8] = &[0x1F, 0x8B];
+const BZIP2_MAGIC: &[u8] = b"BZh";
+const ZIP_MAGIC: &[u8] = &[0x50, 0x4B, 0x03, 0x04];
+const SEVENZ_MAGIC: &[u8] = &[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C];
+const RAR_MAGIC: &[u8] = b"Rar!\x1a\x07";
 
-    // Detect by magic bytes first, then by extension
-    if data.starts_with(&[0x1F, 0x8B]) || lower.ends_with(".gz") || lower.ends_with(".gzip") {
-        let decoder = GzDecoder::new(data);
-        let out =
-            read_bounded_nzb_stream(decoder, MAX_NZB_DECOMPRESSED_BYTES).map_err(|e| match e {
+fn has_container_magic(data: &[u8]) -> bool {
+    data.starts_with(GZIP_MAGIC)
+        || data.starts_with(BZIP2_MAGIC)
+        || data.starts_with(ZIP_MAGIC)
+        || data.starts_with(SEVENZ_MAGIC)
+        || data.starts_with(RAR_MAGIC)
+}
+
+fn starts_with_ascii_ignore_case(haystack: &[u8], prefix: &[u8]) -> bool {
+    haystack
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+/// Returns true if `data` appears to already be plain NZB XML rather than compressed bytes.
+pub(super) fn looks_like_plain_nzb_xml(data: &[u8]) -> bool {
+    const HEADER_SCAN_LIMIT: usize = 64 * 1024;
+    if has_container_magic(data) {
+        return false;
+    }
+    let header = &data[..data.len().min(HEADER_SCAN_LIMIT)];
+    if header.contains(&0u8) {
+        return false;
+    }
+    let after_bom = data.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(data);
+    let scan_end = after_bom.len().min(HEADER_SCAN_LIMIT);
+    let Some(start) = after_bom[..scan_end]
+        .iter()
+        .position(|&b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+    else {
+        return false;
+    };
+    let rest = &after_bom[start..];
+    starts_with_ascii_ignore_case(rest, b"<?xml")
+        || starts_with_ascii_ignore_case(rest, b"<nzb")
+        || starts_with_ascii_ignore_case(rest, b"<!doctype nzb")
+}
+
+/// Strip an ASCII suffix case-insensitively without slicing across UTF-8 character boundaries.
+pub(super) fn strip_ascii_suffix_ignore_case<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+    if !suffix.is_ascii() {
+        return None;
+    }
+    let split = s.len().checked_sub(suffix.len())?;
+    if s.as_bytes()[split..].eq_ignore_ascii_case(suffix.as_bytes()) {
+        Some(&s[..split])
+    } else {
+        None
+    }
+}
+
+fn strip_container_suffix(filename: &str, suffixes: &[&str]) -> String {
+    for suffix in suffixes {
+        if let Some(stripped) = strip_ascii_suffix_ignore_case(filename, suffix) {
+            return if stripped.is_empty() {
+                "archive.nzb".to_string()
+            } else {
+                stripped.to_string()
+            };
+        }
+    }
+    "archive.nzb".to_string()
+}
+
+fn extract_plain_xml_slice(
+    filename: &str,
+    data: &[u8],
+    suffixes: &[&str],
+) -> Result<Vec<ExtractedNzbEntry>> {
+    if data.len() > MAX_NZB_DECOMPRESSED_BYTES {
+        return Err(NzbError::Parse(format!(
+            "Decompressed NZB exceeds maximum allowed size ({MAX_NZB_DECOMPRESSED_BYTES} bytes)"
+        )));
+    }
+    Ok(vec![ExtractedNzbEntry {
+        name: strip_container_suffix(filename, suffixes),
+        bytes: data.to_vec(),
+    }])
+}
+
+fn extract_plain_xml_owned(
+    filename: &str,
+    data: Vec<u8>,
+    suffixes: &[&str],
+) -> Result<Vec<ExtractedNzbEntry>> {
+    if data.len() > MAX_NZB_DECOMPRESSED_BYTES {
+        return Err(NzbError::Parse(format!(
+            "Decompressed NZB exceeds maximum allowed size ({MAX_NZB_DECOMPRESSED_BYTES} bytes)"
+        )));
+    }
+    Ok(vec![ExtractedNzbEntry {
+        name: strip_container_suffix(filename, suffixes),
+        bytes: data,
+    }])
+}
+
+fn extract_gzip_container(filename: &str, data: &[u8]) -> Result<Vec<ExtractedNzbEntry>> {
+    let decoder = GzDecoder::new(data);
+    let out =
+        read_bounded_nzb_stream(decoder, MAX_NZB_DECOMPRESSED_BYTES).map_err(|e| match e {
+            NzbError::Archive(msg) => {
+                NzbError::Archive(format!("Corrupt gzip container '{filename}': {msg}"))
+            }
+            other => other,
+        })?;
+    let inner_name = strip_container_suffix(filename, &[".gz", ".gzip"]);
+    Ok(vec![ExtractedNzbEntry {
+        name: inner_name,
+        bytes: out,
+    }])
+}
+
+fn extract_bzip2_container(filename: &str, data: &[u8]) -> Result<Vec<ExtractedNzbEntry>> {
+    let decoder = BzDecoder::new(data);
+    let out =
+        read_bounded_nzb_stream(decoder, MAX_NZB_DECOMPRESSED_BYTES).map_err(|e| match e {
+            NzbError::Archive(msg) => {
+                NzbError::Archive(format!("Corrupt bzip2 container '{filename}': {msg}"))
+            }
+            other => other,
+        })?;
+    let inner_name = strip_container_suffix(filename, &[".bz2"]);
+    Ok(vec![ExtractedNzbEntry {
+        name: inner_name,
+        bytes: out,
+    }])
+}
+
+fn extract_zip_container(filename: &str, data: &[u8]) -> Result<Vec<ExtractedNzbEntry>> {
+    let cursor = std::io::Cursor::new(data);
+    let mut archive = zip::ZipArchive::new(cursor)
+        .map_err(|e| NzbError::Archive(format!("Corrupt ZIP container '{filename}': {e}")))?;
+    let mut results = Vec::new();
+    let mut remaining_budget = MAX_NZB_DECOMPRESSED_BYTES;
+    for i in 0..archive.len() {
+        let entry = archive
+            .by_index(i)
+            .map_err(|e| NzbError::Archive(format!("ZIP entry error: {e}")))?;
+        if entry.is_dir() {
+            continue;
+        }
+        let ename = entry.name().to_string();
+        let elower = ename.to_ascii_lowercase();
+        if elower.ends_with(".nfo") {
+            continue;
+        }
+        if elower.ends_with(".nzb") {
+            if entry.size() > remaining_budget as u64 {
+                return Err(NzbError::Parse(format!(
+                    "Decompressed NZB exceeds maximum allowed size ({MAX_NZB_DECOMPRESSED_BYTES} bytes)"
+                )));
+            }
+            let buf = read_bounded_nzb_stream(entry, remaining_budget).map_err(|e| match e {
                 NzbError::Archive(msg) => {
-                    NzbError::Archive(format!("Corrupt gzip container '{filename}': {msg}"))
+                    NzbError::Archive(format!("ZIP read error on '{ename}': {msg}"))
                 }
                 other => other,
             })?;
-        let inner_name = filename
-            .strip_suffix(".gz")
-            .or_else(|| filename.strip_suffix(".GZ"))
-            .unwrap_or("archive.nzb")
-            .to_string();
-        return Ok(vec![ExtractedNzbEntry {
-            name: inner_name,
-            bytes: out,
-        }]);
+            remaining_budget = remaining_budget.saturating_sub(buf.len());
+            let base = ename
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(&ename)
+                .to_string();
+            results.push(ExtractedNzbEntry {
+                name: base,
+                bytes: buf,
+            });
+        }
     }
-
-    if data.starts_with(b"BZh") || lower.ends_with(".bz2") {
-        let decoder = BzDecoder::new(data);
-        let out =
-            read_bounded_nzb_stream(decoder, MAX_NZB_DECOMPRESSED_BYTES).map_err(|e| match e {
-                NzbError::Archive(msg) => {
-                    NzbError::Archive(format!("Corrupt bzip2 container '{filename}': {msg}"))
-                }
-                other => other,
-            })?;
-        let inner_name = filename
-            .strip_suffix(".bz2")
-            .or_else(|| filename.strip_suffix(".BZ2"))
-            .unwrap_or("archive.nzb")
-            .to_string();
-        return Ok(vec![ExtractedNzbEntry {
-            name: inner_name,
-            bytes: out,
-        }]);
+    if results.is_empty() {
+        return Err(NzbError::Archive(format!(
+            "ZIP container '{filename}' contains no .nzb files"
+        )));
     }
+    Ok(results)
+}
 
-    if data.starts_with(&[0x50, 0x4B, 0x03, 0x04]) || lower.ends_with(".zip") {
-        let cursor = std::io::Cursor::new(data);
-        let mut archive = zip::ZipArchive::new(cursor)
-            .map_err(|e| NzbError::Archive(format!("Corrupt ZIP container '{filename}': {e}")))?;
-        let mut results = Vec::new();
-        let mut remaining_budget = MAX_NZB_DECOMPRESSED_BYTES;
-        for i in 0..archive.len() {
-            let entry = archive
-                .by_index(i)
-                .map_err(|e| NzbError::Archive(format!("ZIP entry error: {e}")))?;
-            if entry.is_dir() {
-                continue;
+fn extract_7z_container(filename: &str, data: &[u8]) -> Result<Vec<ExtractedNzbEntry>> {
+    let mut results = Vec::new();
+    let mut remaining_budget = MAX_NZB_DECOMPRESSED_BYTES;
+    let mut bound_err: Option<NzbError> = None;
+    let cursor = std::io::Cursor::new(data);
+    let extract_res = sevenz_rust::decompress_with_extract_fn(
+        cursor,
+        std::path::Path::new("."),
+        |entry, reader, _| {
+            if entry.is_directory() {
+                return Ok(true);
             }
             let ename = entry.name().to_string();
             let elower = ename.to_ascii_lowercase();
             if elower.ends_with(".nfo") {
-                continue;
+                return Ok(true);
             }
             if elower.ends_with(".nzb") {
                 if entry.size() > remaining_budget as u64 {
-                    return Err(NzbError::Parse(format!(
+                    bound_err = Some(NzbError::Parse(format!(
                         "Decompressed NZB exceeds maximum allowed size ({MAX_NZB_DECOMPRESSED_BYTES} bytes)"
                     )));
+                    return Err(sevenz_rust::Error::other("bounded decompression limit"));
                 }
-                let buf =
-                    read_bounded_nzb_stream(entry, remaining_budget).map_err(|e| match e {
-                        NzbError::Archive(msg) => {
-                            NzbError::Archive(format!("ZIP read error on '{ename}': {msg}"))
-                        }
-                        other => other,
-                    })?;
-                remaining_budget = remaining_budget.saturating_sub(buf.len());
-                let base = ename
-                    .rsplit(['/', '\\'])
-                    .next()
-                    .unwrap_or(&ename)
-                    .to_string();
-                results.push(ExtractedNzbEntry {
-                    name: base,
-                    bytes: buf,
-                });
-            }
-        }
-        if results.is_empty() {
-            return Err(NzbError::Archive(format!(
-                "ZIP container '{filename}' contains no .nzb files"
-            )));
-        }
-        return Ok(results);
-    }
-
-    if data.starts_with(&[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C]) || lower.ends_with(".7z") {
-        let mut results = Vec::new();
-        let mut remaining_budget = MAX_NZB_DECOMPRESSED_BYTES;
-        let mut bound_err: Option<NzbError> = None;
-        let cursor = std::io::Cursor::new(data);
-        let extract_res = sevenz_rust::decompress_with_extract_fn(
-            cursor,
-            std::path::Path::new("."),
-            |entry, reader, _| {
-                if entry.is_directory() {
-                    return Ok(true);
-                }
-                let ename = entry.name().to_string();
-                let elower = ename.to_ascii_lowercase();
-                if elower.ends_with(".nfo") {
-                    return Ok(true);
-                }
-                if elower.ends_with(".nzb") {
-                    if entry.size() > remaining_budget as u64 {
-                        bound_err = Some(NzbError::Parse(format!(
-                            "Decompressed NZB exceeds maximum allowed size ({MAX_NZB_DECOMPRESSED_BYTES} bytes)"
-                        )));
-                        return Err(sevenz_rust::Error::other("bounded decompression limit"));
+                match read_bounded_nzb_stream(reader, remaining_budget) {
+                    Ok(buf) => {
+                        remaining_budget = remaining_budget.saturating_sub(buf.len());
+                        let base = ename
+                            .rsplit(['/', '\\'])
+                            .next()
+                            .unwrap_or(&ename)
+                            .to_string();
+                        results.push(ExtractedNzbEntry {
+                            name: base,
+                            bytes: buf,
+                        });
                     }
-                    match read_bounded_nzb_stream(reader, remaining_budget) {
-                        Ok(buf) => {
-                            remaining_budget = remaining_budget.saturating_sub(buf.len());
-                            let base = ename
-                                .rsplit(['/', '\\'])
-                                .next()
-                                .unwrap_or(&ename)
-                                .to_string();
-                            results.push(ExtractedNzbEntry {
-                                name: base,
-                                bytes: buf,
-                            });
-                        }
-                        Err(e) => {
-                            bound_err = Some(e);
-                            return Err(sevenz_rust::Error::other("bounded decompression aborted"));
-                        }
+                    Err(e) => {
+                        bound_err = Some(e);
+                        return Err(sevenz_rust::Error::other("bounded decompression aborted"));
                     }
                 }
-                Ok(true)
-            },
-        );
-        if let Some(e) = bound_err {
-            return Err(e);
+            }
+            Ok(true)
+        },
+    );
+    if let Some(e) = bound_err {
+        return Err(e);
+    }
+    extract_res
+        .map_err(|e| NzbError::Archive(format!("Corrupt 7z container '{filename}': {e}")))?;
+    if results.is_empty() {
+        return Err(NzbError::Archive(format!(
+            "7z container '{filename}' contains no .nzb files"
+        )));
+    }
+    Ok(results)
+}
+
+fn extract_rar_container(filename: &str, data: &[u8]) -> Result<Vec<ExtractedNzbEntry>> {
+    let entries = crate::archive::read_rar_stored_entries(data)?;
+    let mut results = Vec::new();
+    for (ename, ebytes) in entries {
+        let elower = ename.to_ascii_lowercase();
+        if elower.ends_with(".nfo") {
+            continue;
         }
-        extract_res
-            .map_err(|e| NzbError::Archive(format!("Corrupt 7z container '{filename}': {e}")))?;
-        if results.is_empty() {
-            return Err(NzbError::Archive(format!(
-                "7z container '{filename}' contains no .nzb files"
-            )));
+        if elower.ends_with(".nzb") {
+            let base = ename
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(&ename)
+                .to_string();
+            results.push(ExtractedNzbEntry {
+                name: base,
+                bytes: ebytes,
+            });
         }
-        return Ok(results);
+    }
+    if results.is_empty() {
+        return Err(NzbError::Archive(format!(
+            "RAR container '{filename}' contains no .nzb files"
+        )));
+    }
+    Ok(results)
+}
+
+/// Extract one or more NZB payloads from raw `.nzb`, `.gz`, `.bz2`, `.zip`, `.7z`, or `.rar`.
+/// Ignores `.nfo` files inside containers.
+pub fn extract_nzbs_from_container(filename: &str, data: &[u8]) -> Result<Vec<ExtractedNzbEntry>> {
+    // Check actual magic bytes first so container content wins over misleading extensions.
+    if data.starts_with(GZIP_MAGIC) {
+        return extract_gzip_container(filename, data);
+    }
+    if data.starts_with(BZIP2_MAGIC) {
+        return extract_bzip2_container(filename, data);
+    }
+    if data.starts_with(ZIP_MAGIC) {
+        return extract_zip_container(filename, data);
+    }
+    if data.starts_with(SEVENZ_MAGIC) {
+        return extract_7z_container(filename, data);
+    }
+    if data.starts_with(RAR_MAGIC) {
+        return extract_rar_container(filename, data);
     }
 
-    if data.starts_with(b"Rar!\x1a\x07") || lower.ends_with(".rar") {
-        let entries = crate::archive::read_rar_stored_entries(data)?;
-        let mut results = Vec::new();
-        for (ename, ebytes) in entries {
-            let elower = ename.to_ascii_lowercase();
-            if elower.ends_with(".nfo") {
-                continue;
-            }
-            if elower.ends_with(".nzb") {
-                let base = ename
-                    .rsplit(['/', '\\'])
-                    .next()
-                    .unwrap_or(&ename)
-                    .to_string();
-                results.push(ExtractedNzbEntry {
-                    name: base,
-                    bytes: ebytes,
-                });
-            }
+    let lower = filename.to_ascii_lowercase();
+    if lower.ends_with(".gz") || lower.ends_with(".gzip") {
+        // Transparent HTTP Content-Encoding decoding can yield plain NZB XML with a `.nzb.gz`
+        // filename; avoid double-decompressing already decoded XML while preserving corrupt-gzip
+        // errors for non-XML payloads.
+        if looks_like_plain_nzb_xml(data) {
+            return extract_plain_xml_slice(filename, data, &[".gz", ".gzip"]);
         }
-        if results.is_empty() {
-            return Err(NzbError::Archive(format!(
-                "RAR container '{filename}' contains no .nzb files"
-            )));
+        return extract_gzip_container(filename, data);
+    }
+    if lower.ends_with(".bz2") {
+        if looks_like_plain_nzb_xml(data) {
+            return extract_plain_xml_slice(filename, data, &[".bz2"]);
         }
-        return Ok(results);
+        return extract_bzip2_container(filename, data);
+    }
+    if lower.ends_with(".zip") {
+        return extract_zip_container(filename, data);
+    }
+    if lower.ends_with(".7z") {
+        return extract_7z_container(filename, data);
+    }
+    if lower.ends_with(".rar") {
+        return extract_rar_container(filename, data);
     }
 
     // Raw NZB
@@ -265,23 +398,27 @@ pub fn extract_nzbs_from_container_owned(
     filename: &str,
     data: Vec<u8>,
 ) -> Result<Vec<ExtractedNzbEntry>> {
-    let lower = filename.to_ascii_lowercase();
-    let is_container = data.starts_with(&[0x1f, 0x8b])
-        || lower.ends_with(".gz")
-        || data.starts_with(b"BZh")
-        || lower.ends_with(".bz2")
-        || data.starts_with(&[0x50, 0x4B, 0x03, 0x04])
-        || lower.ends_with(".zip")
-        || data.starts_with(&[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C])
-        || lower.ends_with(".7z")
-        || data.starts_with(b"Rar!\x1a\x07")
-        || lower.ends_with(".rar");
-    if is_container {
-        extract_nzbs_from_container(filename, &data)
-    } else {
-        Ok(vec![ExtractedNzbEntry {
-            name: filename.to_string(),
-            bytes: data,
-        }])
+    if has_container_magic(&data) {
+        return extract_nzbs_from_container(filename, &data);
     }
+    let lower = filename.to_ascii_lowercase();
+    if lower.ends_with(".gz") || lower.ends_with(".gzip") {
+        if looks_like_plain_nzb_xml(&data) {
+            return extract_plain_xml_owned(filename, data, &[".gz", ".gzip"]);
+        }
+        return extract_gzip_container(filename, &data);
+    }
+    if lower.ends_with(".bz2") {
+        if looks_like_plain_nzb_xml(&data) {
+            return extract_plain_xml_owned(filename, data, &[".bz2"]);
+        }
+        return extract_bzip2_container(filename, &data);
+    }
+    if lower.ends_with(".zip") || lower.ends_with(".7z") || lower.ends_with(".rar") {
+        return extract_nzbs_from_container(filename, &data);
+    }
+    Ok(vec![ExtractedNzbEntry {
+        name: filename.to_string(),
+        bytes: data,
+    }])
 }

@@ -576,3 +576,158 @@ fn test_multiple_meta_categories_preserve_order_and_roundtrip() {
         vec!["Unmapped > Misc", "MOVIE > HD"]
     );
 }
+
+#[test]
+fn test_strip_ascii_suffix_ignore_case_utf8_safe() {
+    use super::container::strip_ascii_suffix_ignore_case;
+
+    assert_eq!(
+        strip_ascii_suffix_ignore_case("release.nzb.gz", ".gz"),
+        Some("release.nzb")
+    );
+    assert_eq!(
+        strip_ascii_suffix_ignore_case("release.NZB.GZ", ".gz"),
+        Some("release.NZB")
+    );
+    assert_eq!(
+        strip_ascii_suffix_ignore_case("release.nzb.GZIP", ".gzip"),
+        Some("release.nzb")
+    );
+    assert_eq!(
+        strip_ascii_suffix_ignore_case("测试.gz", ".gz"),
+        Some("测试")
+    );
+    assert_eq!(
+        strip_ascii_suffix_ignore_case("测试.GZIP", ".gzip"),
+        Some("测试")
+    );
+    assert_eq!(strip_ascii_suffix_ignore_case("测试", ".gz"), None);
+    assert_eq!(strip_ascii_suffix_ignore_case("中", ".gzip"), None);
+    assert_eq!(strip_ascii_suffix_ignore_case(".gz", ".gz"), Some(""));
+}
+
+#[test]
+fn test_looks_like_plain_nzb_xml_detection() {
+    use super::container::looks_like_plain_nzb_xml;
+
+    assert!(looks_like_plain_nzb_xml(
+        b"<?xml version=\"1.0\"?><nzb></nzb>"
+    ));
+    assert!(looks_like_plain_nzb_xml(
+        b"\xEF\xBB\xBF \t\r\n<?XML version=\"1.0\"?><nzb/>"
+    ));
+    assert!(looks_like_plain_nzb_xml(b"\n  <NZB xmlns=\"x\">"));
+    assert!(looks_like_plain_nzb_xml(
+        b"<!DOCTYPE nzb PUBLIC \"-//newzBin//DTD NZB 1.1//EN\" \"http://www.newzbin.com/DTD/nzb/nzb-1.1.dtd\"><nzb/>"
+    ));
+
+    assert!(!looks_like_plain_nzb_xml(b""));
+    assert!(!looks_like_plain_nzb_xml(b"   \r\n\t "));
+    assert!(!looks_like_plain_nzb_xml(b"not valid gzip garbage"));
+    assert!(!looks_like_plain_nzb_xml(b"<html><body>404</body></html>"));
+    assert!(!looks_like_plain_nzb_xml(b"<?xml\0<nzb/>"));
+    assert!(!looks_like_plain_nzb_xml(&[0x1F, 0x8B, 0x08, 0x00]));
+    assert!(!looks_like_plain_nzb_xml(b"BZh91AY&SY"));
+}
+
+#[test]
+fn test_plain_nzb_xml_with_compressed_extension_not_double_decompressed() {
+    let base_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+  <file poster="p" date="1700000000" subject='"sample.bin" yEnc (1/1)'>
+    <groups><group>alt.binaries.test</group></groups>
+    <segments><segment bytes="1234" number="1">seg1@test</segment></segments>
+  </file>
+</nzb>"#;
+
+    let mut bom_ws_xml = Vec::from(b"\xEF\xBB\xBF\r\n  ".as_slice());
+    bom_ws_xml.extend_from_slice(base_xml);
+
+    let root_only_xml = br#"  <NZB>
+  <file poster="p" date="1700000000" subject='"root.bin" yEnc (1/1)'>
+    <groups><group>alt.binaries.test</group></groups>
+    <segments><segment bytes="100" number="1">r1@test</segment></segments>
+  </file>
+</NZB>"#;
+
+    let doctype_xml = br#"<!DOCTYPE nzb PUBLIC "-//newzBin//DTD NZB 1.1//EN" "http://www.newzbin.com/DTD/nzb/nzb-1.1.dtd">
+<nzb>
+  <file poster="p" date="1700000000" subject='"doc.bin" yEnc (1/1)'>
+    <groups><group>alt.binaries.test</group></groups>
+    <segments><segment bytes="100" number="1">d1@test</segment></segments>
+  </file>
+</nzb>"#;
+
+    let cases: &[(&str, &[u8], &str)] = &[
+        ("release.nzb.gz", base_xml, "release.nzb"),
+        ("release.nzb.gzip", base_xml, "release.nzb"),
+        ("release.NZB.GZ", &bom_ws_xml, "release.NZB"),
+        ("测试.gz", root_only_xml, "测试"),
+        (".gz", doctype_xml, "archive.nzb"),
+        ("release.nzb.bz2", base_xml, "release.nzb"),
+    ];
+
+    for &(filename, payload, expected_name) in cases {
+        let entries = extract_nzbs_from_container(filename, payload).unwrap();
+        assert_eq!(entries.len(), 1, "case {filename}");
+        assert_eq!(entries[0].name, expected_name, "case {filename}");
+        assert_eq!(entries[0].bytes, payload, "case {filename}");
+        let parsed = parse_nzb(&entries[0].bytes, false).unwrap();
+        assert_eq!(parsed.document.files.len(), 1, "case {filename}");
+
+        let owned = extract_nzbs_from_container_owned(filename, payload.to_vec()).unwrap();
+        assert_eq!(owned.len(), 1, "owned case {filename}");
+        assert_eq!(owned[0].name, expected_name, "owned case {filename}");
+        assert_eq!(owned[0].bytes, payload, "owned case {filename}");
+    }
+}
+
+#[test]
+fn test_real_gzip_and_corrupt_gzip_containers() {
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+
+    let xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<nzb><file poster="p" date="1700000000" subject='"ok.bin" yEnc (1/1)'>
+  <groups><group>alt.binaries.test</group></groups>
+  <segments><segment bytes="512" number="1">ok1@test</segment></segments>
+</file></nzb>"#;
+
+    let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+    enc.write_all(xml).unwrap();
+    let gz_bytes = enc.finish().unwrap();
+
+    for (filename, expected_name) in [
+        ("release.nzb.gz", "release.nzb"),
+        ("release.nzb.gzip", "release.nzb"),
+        ("release.NZB.GZIP", "release.NZB"),
+        ("测试.gz", "测试"),
+        ("download.bin", "archive.nzb"),
+    ] {
+        let entries = extract_nzbs_from_container(filename, &gz_bytes).unwrap();
+        assert_eq!(entries.len(), 1, "gzip case {filename}");
+        assert_eq!(entries[0].name, expected_name, "gzip case {filename}");
+        assert_eq!(entries[0].bytes, xml, "gzip case {filename}");
+
+        let owned = extract_nzbs_from_container_owned(filename, gz_bytes.clone()).unwrap();
+        assert_eq!(owned[0].name, expected_name, "owned gzip case {filename}");
+        assert_eq!(owned[0].bytes, xml, "owned gzip case {filename}");
+    }
+
+    for corrupt_gz_name in ["broken.nzb.gz", "broken.nzb.gzip"] {
+        let err =
+            extract_nzbs_from_container(corrupt_gz_name, b"corrupt non-xml bytes").unwrap_err();
+        assert!(
+            matches!(err, NzbError::Archive(ref m) if m.contains("Corrupt gzip container")),
+            "expected corrupt gzip error for {corrupt_gz_name}, got {err:?}"
+        );
+    }
+
+    let bz_err =
+        extract_nzbs_from_container("broken.nzb.bz2", b"corrupt non-xml bytes").unwrap_err();
+    assert!(
+        matches!(bz_err, NzbError::Archive(ref m) if m.contains("Corrupt bzip2 container")),
+        "expected corrupt bzip2 error, got {bz_err:?}"
+    );
+}

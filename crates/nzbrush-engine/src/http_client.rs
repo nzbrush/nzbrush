@@ -1043,4 +1043,153 @@ mod tests {
         // 5. Both absent is not an error.
         assert!(!is_dnzb_error_header(None, None));
     }
+
+    /// Encode a payload (<= 65535 bytes) as a standard RFC 1952 gzip stream using an uncompressed
+    /// RFC 1951 DEFLATE stored block, avoiding an extra dev-dependency in `nzbrush-engine`.
+    fn gzip_stored_frame(payload: &[u8]) -> Vec<u8> {
+        let len = u16::try_from(payload.len()).expect("test payload fits in one DEFLATE block");
+        let mut out = Vec::with_capacity(10 + 5 + payload.len() + 8);
+        out.extend_from_slice(&[0x1F, 0x8B, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0xFF]);
+        out.push(0x01); // BFINAL=1, BTYPE=00 (stored)
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&(!len).to_le_bytes());
+        out.extend_from_slice(payload);
+        out.extend_from_slice(&crc32fast::hash(payload).to_le_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out
+    }
+
+    #[tokio::test]
+    async fn fetch_nzb_url_content_encoding_gzip_with_nzb_gz_filename_succeeds() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let nzb_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+  <file poster="poster@example.test" date="1700000000" subject='"release.bin" yEnc (1/1)'>
+    <groups><group>alt.binaries.test</group></groups>
+    <segments><segment bytes="4096" number="1">seg1@example.test</segment></segments>
+  </file>
+</nzb>"#;
+        let single_gz = gzip_stored_frame(nzb_xml);
+        let double_gz = gzip_stored_frame(&single_gz);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let single_body = single_gz.clone();
+        let double_body = double_gz.clone();
+        let raw_gz_body = single_gz.clone();
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let single_body = single_body.clone();
+                let double_body = double_body.clone();
+                let raw_gz_body = raw_gz_body.clone();
+                tokio::spawn(async move {
+                    let mut req_buf = [0u8; 2048];
+                    let n = sock.read(&mut req_buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&req_buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/");
+
+                    let (headers, body) = match path {
+                        "/single" => (
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Type: application/x-nzb\r\nContent-Disposition: attachment; filename=\"release.nzb.gz\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                single_body.len()
+                            ),
+                            single_body,
+                        ),
+                        "/double" => (
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Type: application/gzip\r\nContent-Disposition: attachment; filename=\"double.nzb.gz\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                double_body.len()
+                            ),
+                            double_body,
+                        ),
+                        "/raw-gz" => (
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/gzip\r\nContent-Disposition: attachment; filename=\"archive.nzb.gz\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                raw_gz_body.len()
+                            ),
+                            raw_gz_body,
+                        ),
+                        _ => (
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                .to_string(),
+                            Vec::new(),
+                        ),
+                    };
+
+                    let _ = sock.write_all(headers.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                    let _ = sock.flush().await;
+                });
+            }
+        });
+
+        let proxy = ProxyConfig {
+            no_proxy: vec!["127.0.0.1".into()],
+            ..Default::default()
+        };
+
+        // 1. Single-compressed HTTP response (`Content-Encoding: gzip`) with `.nzb.gz` filename:
+        //    reqwest transparently decodes to plain XML and container extraction avoids double-gunzip.
+        let single_url = format!("http://127.0.0.1:{port}/single");
+        let fetched_single = fetch_nzb_url(&single_url, &proxy, 1, 10).await.unwrap();
+        assert_eq!(fetched_single.filename.as_deref(), Some("release.nzb.gz"));
+        assert!(
+            fetched_single.bytes.starts_with(b"<?xml"),
+            "reqwest should transparently decode HTTP Content-Encoding: gzip"
+        );
+        let single_entries = nzbrush_core::nzb::extract_nzbs_from_container(
+            fetched_single.filename.as_deref().unwrap(),
+            &fetched_single.bytes,
+        )
+        .unwrap();
+        assert_eq!(single_entries.len(), 1);
+        assert_eq!(single_entries[0].name, "release.nzb");
+        let parsed_single = nzbrush_core::nzb::parse_nzb(&single_entries[0].bytes, false).unwrap();
+        assert_eq!(parsed_single.document.files.len(), 1);
+        assert_eq!(parsed_single.document.files[0].filename, "release.bin");
+
+        // 2. Genuinely double-gzipped HTTP response (`Content-Encoding: gzip` wrapping `.nzb.gz`):
+        //    reqwest strips outer HTTP gzip; container extraction sees 0x1F 0x8B and decompresses inner gzip.
+        let double_url = format!("http://127.0.0.1:{port}/double");
+        let fetched_double = fetch_nzb_url(&double_url, &proxy, 1, 10).await.unwrap();
+        assert_eq!(fetched_double.filename.as_deref(), Some("double.nzb.gz"));
+        assert!(fetched_double.bytes.starts_with(&[0x1F, 0x8B]));
+        let double_entries = nzbrush_core::nzb::extract_nzbs_from_container(
+            fetched_double.filename.as_deref().unwrap(),
+            &fetched_double.bytes,
+        )
+        .unwrap();
+        assert_eq!(double_entries.len(), 1);
+        assert_eq!(double_entries[0].name, "double.nzb");
+        let parsed_double = nzbrush_core::nzb::parse_nzb(&double_entries[0].bytes, false).unwrap();
+        assert_eq!(parsed_double.document.files[0].filename, "release.bin");
+
+        // 3. No `Content-Encoding` + genuine `.nzb.gz` archive body:
+        let raw_gz_url = format!("http://127.0.0.1:{port}/raw-gz");
+        let fetched_raw_gz = fetch_nzb_url(&raw_gz_url, &proxy, 1, 10).await.unwrap();
+        assert_eq!(fetched_raw_gz.filename.as_deref(), Some("archive.nzb.gz"));
+        assert!(fetched_raw_gz.bytes.starts_with(&[0x1F, 0x8B]));
+        let raw_gz_entries = nzbrush_core::nzb::extract_nzbs_from_container(
+            fetched_raw_gz.filename.as_deref().unwrap(),
+            &fetched_raw_gz.bytes,
+        )
+        .unwrap();
+        assert_eq!(raw_gz_entries.len(), 1);
+        assert_eq!(raw_gz_entries[0].name, "archive.nzb");
+        let parsed_raw_gz = nzbrush_core::nzb::parse_nzb(&raw_gz_entries[0].bytes, false).unwrap();
+        assert_eq!(parsed_raw_gz.document.files[0].filename, "release.bin");
+
+        srv.abort();
+    }
 }
