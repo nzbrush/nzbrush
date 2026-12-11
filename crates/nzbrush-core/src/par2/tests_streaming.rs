@@ -2863,6 +2863,35 @@ fn test_disk_signature_freshness_guard_phase1_and_phase2() {
             assert_eq!(vrep_ino.files[0].damaged_slices, vec![3]);
             assert!(!vrep_ino.files[0].verified_without_reread);
             assert!(vrep_ino.disk_reread_bytes >= 16_384 + data.len() as u64);
+
+            // Same inode, identical length, and RESTORED identical mtime (`touch -r` / `rsync -t`
+            // pattern): Unix `ctime` still advances on write + utimensat and invalidates the cache.
+            std::fs::write(&obf, &data).unwrap();
+            sv.record_file_disk_signature(obf_name, &obf);
+            let ctime_base_meta = std::fs::metadata(&obf).unwrap();
+            let ctime_base_mtime = ctime_base_meta.modified().unwrap();
+            let ctime_base_ino = ctime_base_meta.ino();
+            let ctime_base_pair = (ctime_base_meta.ctime(), ctime_base_meta.ctime_nsec());
+            std::thread::sleep(Duration::from_millis(5));
+            let ctime_off = 2 * slice_size + 777;
+            {
+                let mut f = OpenOptions::new().write(true).open(&obf).unwrap();
+                f.seek(SeekFrom::Start(ctime_off)).unwrap();
+                f.write_all(&[data[ctime_off as usize] ^ 0xAA]).unwrap();
+                f.set_modified(ctime_base_mtime).unwrap();
+            }
+            let ctime_after_meta = std::fs::metadata(&obf).unwrap();
+            assert_eq!(ctime_after_meta.len(), data.len() as u64);
+            assert_eq!(ctime_after_meta.ino(), ctime_base_ino);
+            assert_eq!(ctime_after_meta.modified().unwrap(), ctime_base_mtime);
+            if (ctime_after_meta.ctime(), ctime_after_meta.ctime_nsec()) != ctime_base_pair {
+                let vrep_ctime =
+                    verify_par2_set_cancellable(&set, dir.path(), Some(&sv), false, None).unwrap();
+                assert_eq!(vrep_ctime.missing_or_damaged_slices, 1);
+                assert_eq!(vrep_ctime.files[0].damaged_slices, vec![2]);
+                assert!(!vrep_ctime.files[0].verified_without_reread);
+                assert!(vrep_ctime.disk_reread_bytes >= 16_384 + data.len() as u64);
+            }
         }
     }
 }

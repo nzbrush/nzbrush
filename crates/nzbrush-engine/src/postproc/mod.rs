@@ -4,8 +4,9 @@ mod fs_ops;
 mod tests;
 
 pub(crate) use fs_ops::{
-    collect_intact_prefix_paths, collect_intact_prefix_paths_for_files, is_par2_file_path,
-    is_primary_par2_file_path, sanitize_error_paths_for_config,
+    cleanup_target_fs_staging_dirs_for_job, collect_intact_prefix_paths,
+    collect_intact_prefix_paths_for_files, is_par2_file_path, is_primary_par2_file_path,
+    sanitize_error_paths_for_config, sweep_orphaned_target_fs_staging_dirs,
 };
 
 use archive_ops::{

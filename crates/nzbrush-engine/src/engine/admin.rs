@@ -355,6 +355,7 @@ impl NzbEngine {
                     }
                 }
             }
+            let _ = crate::postproc::cleanup_target_fs_staging_dirs_for_job(&cfg, nzo_id);
         }
 
         let safe_job_name = sanitize_log_filename(&job.name);
@@ -1960,13 +1961,21 @@ impl NzbEngine {
     }
 
     pub fn queue_repair(&self) -> Result<QueueRepairReport> {
-        let (dl_dir, script_can_fail) = {
-            let cfg = self.config.lock();
-            (cfg.download_dir.clone(), cfg.script_can_fail)
-        };
+        let cfg = self.config_snapshot();
+        let dl_dir = cfg.download_dir.clone();
+        let script_can_fail = cfg.script_can_fail;
         // Jobs a worker holds right now are not interrupted; leave them to it.
         let mut busy = self.active_download_ids.lock().clone();
         busy.extend(self.active_postproc_ids.lock().iter().cloned());
+        let swept_target_staging =
+            crate::postproc::sweep_orphaned_target_fs_staging_dirs(&cfg, &busy);
+        if swept_target_staging > 0 {
+            tracing::info!(
+                component = "admin",
+                swept_target_staging,
+                "Swept orphaned target-filesystem post-processing staging directories"
+            );
+        }
         let report = self
             .store
             .queue_repair_with(&dl_dir, &busy, script_can_fail)?;

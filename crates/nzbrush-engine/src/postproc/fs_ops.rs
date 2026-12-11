@@ -2,7 +2,7 @@ use nzbrush_core::category::resolve_category_dir;
 use nzbrush_core::config::Config;
 use nzbrush_core::error::{NzbError, Result};
 use nzbrush_core::par2::Par2VerifyReport;
-use nzbrush_core::sorting::collect_files_recursive;
+use nzbrush_core::sorting::{assert_within_allowed_roots, collect_files_recursive};
 use nzbrush_core::state::{JobFileRecord, SegmentState, StateStore};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -2628,7 +2628,8 @@ pub(super) fn nearest_existing_ancestor(path: &Path) -> Option<PathBuf> {
 
 /// RAII guard that removes tracked hidden staging directories on drop unless explicitly disarmed.
 /// Guarantees zero leaked `.nzbrush_unpack_*` / `.nzbrush_publish_*` directories in `target_base`
-/// across all early-return, pause, error, cancellation, and panic paths.
+/// across all in-process early-return, pause, error, cancellation, and panic paths (hard-crash
+/// leftovers after `SIGKILL`/power loss are swept by [`sweep_orphaned_target_fs_staging_dirs`]).
 #[derive(Debug, Default)]
 pub(super) struct StagingDirGuard {
     paths: Vec<PathBuf>,
@@ -2689,4 +2690,101 @@ pub(super) fn stage_file_for_publish(
 /// is unsupported (e.g., exFAT/FAT32 or cross-device). Always preserves `src`.
 pub(super) fn stage_file_hardlink_or_copy(src: &Path, dest: &Path) -> std::io::Result<()> {
     stage_file_for_publish(src, dest, false)
+}
+
+fn collect_allowed_target_dirs(cfg: &Config) -> Vec<PathBuf> {
+    let allowed_roots = cfg.effective_root_dirs();
+    let mut dirs = Vec::new();
+    let mut seen = HashSet::new();
+    let mut consider = |dir: PathBuf| {
+        if !dir.is_dir() {
+            return;
+        }
+        if assert_within_allowed_roots(&dir, &allowed_roots).is_err() {
+            return;
+        }
+        let key = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        if seen.insert(key) {
+            dirs.push(dir);
+        }
+    };
+    consider(cfg.complete_dir.clone());
+    for cat in &cfg.categories {
+        let (dir, _) = resolve_category_dir(&cfg.complete_dir, &cat.dir);
+        consider(dir);
+    }
+    dirs
+}
+
+/// Sweep orphaned `.nzbrush_unpack_<id>` and `.nzbrush_publish_<id>` staging directories left
+/// behind in configured target/category directories after a hard crash (`SIGKILL` / power loss),
+/// skipping any directory belonging to an active job in `busy_nzo_ids` and never following
+/// symlinks or deleting non-directory entries.
+pub(crate) fn sweep_orphaned_target_fs_staging_dirs(
+    cfg: &Config,
+    busy_nzo_ids: &HashSet<String>,
+) -> usize {
+    let busy_sanitized: HashSet<String> = busy_nzo_ids
+        .iter()
+        .map(|id| nzbrush_core::nzb::sanitize_filename(id))
+        .collect();
+    let mut removed = 0usize;
+    for dir in collect_allowed_target_dirs(cfg) {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() || !ft.is_dir() {
+                continue;
+            }
+            let os_name = entry.file_name();
+            let name = os_name.to_string_lossy();
+            let Some(suffix) = name
+                .strip_prefix(".nzbrush_unpack_")
+                .or_else(|| name.strip_prefix(".nzbrush_publish_"))
+            else {
+                continue;
+            };
+            if suffix.is_empty() || busy_sanitized.contains(suffix) {
+                continue;
+            }
+            if std::fs::remove_dir_all(entry.path()).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
+/// Remove any leftover `.nzbrush_unpack_<id>` / `.nzbrush_publish_<id>` staging directory for a
+/// specific job across allowed target directories (e.g., when a job is deleted after a crash).
+/// Never follows symlinks and never touches non-directory entries.
+pub(crate) fn cleanup_target_fs_staging_dirs_for_job(cfg: &Config, nzo_id: &str) -> usize {
+    let safe_id = nzbrush_core::nzb::sanitize_filename(nzo_id);
+    if safe_id.is_empty() {
+        return 0;
+    }
+    let names = [
+        format!(".nzbrush_unpack_{safe_id}"),
+        format!(".nzbrush_publish_{safe_id}"),
+    ];
+    let mut removed = 0usize;
+    for dir in collect_allowed_target_dirs(cfg) {
+        for name in &names {
+            let candidate = dir.join(name);
+            let Ok(meta) = std::fs::symlink_metadata(&candidate) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                continue;
+            }
+            if std::fs::remove_dir_all(&candidate).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
 }

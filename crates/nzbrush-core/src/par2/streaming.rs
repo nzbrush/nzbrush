@@ -705,6 +705,10 @@ struct DiskFileSignature {
     mtime_sec: i64,
     mtime_nsec: u32,
     #[cfg(unix)]
+    ctime_sec: i64,
+    #[cfg(unix)]
+    ctime_nsec: u32,
+    #[cfg(unix)]
     dev: u64,
     #[cfg(unix)]
     ino: u64,
@@ -717,11 +721,13 @@ impl DiskFileSignature {
             return None;
         }
         #[cfg(unix)]
-        let (mtime_sec, mtime_nsec, dev, ino) = {
+        let (mtime_sec, mtime_nsec, ctime_sec, ctime_nsec, dev, ino) = {
             use std::os::unix::fs::MetadataExt;
             (
                 meta.mtime(),
                 u32::try_from(meta.mtime_nsec()).unwrap_or(0),
+                meta.ctime(),
+                u32::try_from(meta.ctime_nsec()).unwrap_or(0),
                 meta.dev(),
                 meta.ino(),
             )
@@ -745,6 +751,10 @@ impl DiskFileSignature {
             len: meta.len(),
             mtime_sec,
             mtime_nsec,
+            #[cfg(unix)]
+            ctime_sec,
+            #[cfg(unix)]
+            ctime_nsec,
             #[cfg(unix)]
             dev,
             #[cfg(unix)]

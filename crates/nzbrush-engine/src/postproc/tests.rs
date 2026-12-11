@@ -11339,3 +11339,101 @@ async fn opt4_cross_fs_direct_unpack_and_publish_negative_e2e() {
         }
     }
 }
+
+#[test]
+fn sweep_orphaned_target_fs_staging_dirs_protects_busy_symlinks_and_files() {
+    use nzbrush_core::config::CategoryConfig;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().join("sandbox");
+    let mut cfg = Config::with_base_dir(&base);
+    let tv_dir = base.join("tv");
+    let outside_dir = tmp.path().join("outside_unallowed");
+    std::fs::create_dir_all(&cfg.complete_dir).unwrap();
+    std::fs::create_dir_all(&tv_dir).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+
+    cfg.categories.push(CategoryConfig {
+        name: "tv".into(),
+        dir: tv_dir.to_string_lossy().into_owned(),
+        ..Default::default()
+    });
+    cfg.categories.push(CategoryConfig {
+        name: "outside".into(),
+        dir: "../../outside_unallowed".into(),
+        ..Default::default()
+    });
+
+    // Orphaned directories in complete_dir and tv_dir (must be swept).
+    let orphan_unpack = cfg.complete_dir.join(".nzbrush_unpack_NZBrush_nzo_old1");
+    let orphan_publish = tv_dir.join(".nzbrush_publish_NZBrush_nzo_old2");
+    std::fs::create_dir_all(&orphan_unpack).unwrap();
+    std::fs::write(orphan_unpack.join("partial.mkv"), b"junk").unwrap();
+    std::fs::create_dir_all(&orphan_publish).unwrap();
+    std::fs::write(orphan_publish.join("partial.mkv"), b"junk").unwrap();
+
+    // Busy job staging directories (must be preserved).
+    let busy_unpack = cfg.complete_dir.join(".nzbrush_unpack_NZBrush_nzo_busy");
+    let busy_publish = tv_dir.join(".nzbrush_publish_NZBrush_nzo_busy");
+    std::fs::create_dir_all(&busy_unpack).unwrap();
+    std::fs::create_dir_all(&busy_publish).unwrap();
+
+    // Regular file and unrelated hidden dir (must be preserved).
+    let reg_file = cfg.complete_dir.join(".nzbrush_unpack_regular_file");
+    std::fs::write(&reg_file, b"keep-user-file").unwrap();
+    let other_hidden = cfg.complete_dir.join(".other_hidden");
+    std::fs::create_dir_all(&other_hidden).unwrap();
+
+    // Outside allowed_root_dirs (must never be touched).
+    let outside_orphan = outside_dir.join(".nzbrush_unpack_NZBrush_nzo_outside");
+    std::fs::create_dir_all(&outside_orphan).unwrap();
+
+    // Symlink named like an orphan staging dir pointing to external dir (must never be followed/removed).
+    #[cfg(unix)]
+    let ext_target = {
+        let ext = tmp.path().join("external_user_data");
+        std::fs::create_dir_all(&ext).unwrap();
+        std::fs::write(ext.join("precious.txt"), b"do-not-delete").unwrap();
+        std::os::unix::fs::symlink(&ext, tv_dir.join(".nzbrush_unpack_NZBrush_nzo_sym")).unwrap();
+        ext
+    };
+
+    let mut busy = HashSet::new();
+    busy.insert("NZBrush_nzo_busy".to_string());
+
+    let swept = sweep_orphaned_target_fs_staging_dirs(&cfg, &busy);
+    assert_eq!(swept, 2);
+    assert!(!orphan_unpack.exists());
+    assert!(!orphan_publish.exists());
+    assert!(busy_unpack.is_dir());
+    assert!(busy_publish.is_dir());
+    assert_eq!(std::fs::read(&reg_file).unwrap(), b"keep-user-file");
+    assert!(other_hidden.is_dir());
+    assert!(outside_orphan.is_dir());
+    #[cfg(unix)]
+    {
+        assert!(tv_dir.join(".nzbrush_unpack_NZBrush_nzo_sym").is_symlink());
+        assert_eq!(
+            std::fs::read(ext_target.join("precious.txt")).unwrap(),
+            b"do-not-delete"
+        );
+    }
+
+    // Per-job cleanup removes ONLY the specified job's directories (and skips symlinks/files).
+    let cleaned = cleanup_target_fs_staging_dirs_for_job(&cfg, "NZBrush_nzo_busy");
+    assert_eq!(cleaned, 2);
+    assert!(!busy_unpack.exists());
+    assert!(!busy_publish.exists());
+    assert_eq!(std::fs::read(&reg_file).unwrap(), b"keep-user-file");
+    #[cfg(unix)]
+    {
+        assert_eq!(
+            cleanup_target_fs_staging_dirs_for_job(&cfg, "NZBrush_nzo_sym"),
+            0
+        );
+        assert_eq!(
+            std::fs::read(ext_target.join("precious.txt")).unwrap(),
+            b"do-not-delete"
+        );
+    }
+}
