@@ -2973,7 +2973,8 @@ pub(super) async fn reconcile_newly_registered_par2(
                     next_du_order,
                     DirectUnpacker::feed_volume,
                 );
-                if !has_par2_recovery && !(had_overlap && full_auth_verify) {
+                if !(par2_verify_enabled && has_par2_recovery) && !(had_overlap && full_auth_verify)
+                {
                     still_deferred.extend(drained);
                     *deferred_tentative = still_deferred;
                     return Ok(Some(DownloadPhaseOutcome::Failed(
@@ -3079,16 +3080,17 @@ pub(super) async fn finalize_or_defer_active_file(
         } else {
             (false, None, false)
         };
+    let par2_verify_enabled = job.pp_level.as_i32() >= PostProcessLevel::Repair.as_i32();
     if is_par2_on_disk && af.counted_missing_data_segs > 0 {
         *missing_data_segments = missing_data_segments.saturating_sub(af.counted_missing_data_segs);
         af.counted_missing_data_segs = 0;
     }
-    if file_has_recovery_slices {
+    if par2_verify_enabled && file_has_recovery_slices {
         *has_confirmed_recovery = true;
     }
     uninspected_recovery_candidates.remove(&af.file.file_index);
-    let mut effective_has_recovery =
-        *has_confirmed_recovery || !uninspected_recovery_candidates.is_empty();
+    let mut effective_has_recovery = par2_verify_enabled
+        && (*has_confirmed_recovery || !uninspected_recovery_candidates.is_empty());
 
     if is_par2_on_disk
         && af.assembler.has_tentative_size_conflict()
@@ -3277,7 +3279,7 @@ pub(super) async fn finalize_or_defer_active_file(
                 if detected_now {
                     is_par2_on_disk = true;
                     loaded_par2_sets = sets_now;
-                    if has_rec_now {
+                    if par2_verify_enabled && has_rec_now {
                         *has_confirmed_recovery = true;
                         effective_has_recovery = true;
                     }
@@ -3315,7 +3317,6 @@ pub(super) async fn finalize_or_defer_active_file(
                 }
             }
 
-            let par2_verify_enabled = job.pp_level.as_i32() >= PostProcessLevel::Repair.as_i32();
             let auth_size = af.assembler.authoritative_size();
             let full_auth_verify = par2_verify_enabled
                 && auth_size.is_some_and(|len| af.assembler.has_complete_written_coverage(len));
@@ -3377,7 +3378,7 @@ pub(super) async fn finalize_or_defer_active_file(
                 || af.file.is_par2_recovery
                 || effective_has_recovery
                 || (had_overlap_conflict && full_auth_verify)
-                || has_dedup_sibling
+                || (par2_verify_enabled && has_dedup_sibling)
             {
                 Ok(None)
             } else {
@@ -3447,9 +3448,11 @@ pub(super) fn finalize_unmatched_deferred_files(
             next_du_order,
             DirectUnpacker::feed_volume,
         );
+        let par2_verify_enabled = job.pp_level.as_i32() >= PostProcessLevel::Repair.as_i32();
         let file_missing_hash16k_prefix =
             df.assembler.contiguous_verified_prefix() < 16384 && df.verified_segment_count > 0;
-        let can_attempt_par2_rolling_rescue = file_missing_hash16k_prefix
+        let can_attempt_par2_rolling_rescue = par2_verify_enabled
+            && file_missing_hash16k_prefix
             && has_par2_recovery
             && streaming_par2.has_registered_specs();
         if !can_attempt_par2_rolling_rescue {

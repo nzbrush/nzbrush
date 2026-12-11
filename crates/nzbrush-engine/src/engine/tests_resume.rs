@@ -9362,12 +9362,12 @@ async fn test_duplicate_rar_without_par2_download_continuation_and_fallback_d2_v
         srv.abort();
     }
 
-    // Failure case: duplicate RAR without PAR2/RR at `pp=Repair` (< Unpack) MUST FAIL cleanly
-    // instead of continuing into PostProc without unpack fallback.
+    // Failure case: duplicate RAR without PAR2/RR at `pp=Download` (< Repair) MUST FAIL cleanly
+    // instead of continuing into PostProc when repair/dedup recovery is disabled.
     {
         let tmp = tempfile::tempdir().unwrap();
         let (nzb_xml, mut bodies, file_mids) = build_multi_seg_nzb_fixture(
-            "d2_pp_repair_expect_fail",
+            "d2_pp_download_expect_fail",
             &[
                 ("nr.part1.rar", v1.as_slice(), 4096),
                 ("nr.part2.rar", v2.as_slice(), 4096),
@@ -9384,11 +9384,11 @@ async fn test_duplicate_rar_without_par2_download_continuation_and_fallback_d2_v
         let engine = NzbEngine::new(cfg).unwrap();
         let nzo_id = engine
             .add_nzb_bytes(
-                "d2_pp_repair.nzb",
+                "d2_pp_download.nzb",
                 nzb_xml.as_bytes(),
                 AddJobOptions {
-                    name: Some("Case_d2_pp_repair".into()),
-                    pp: Some(PostProcessLevel::Repair),
+                    name: Some("Case_d2_pp_download".into()),
+                    pp: Some(PostProcessLevel::Download),
                     ..Default::default()
                 },
             )
@@ -10130,6 +10130,329 @@ async fn test_e26z_z1_and_w13_end_to_end() {
                 .all(|p| p.extension().and_then(|e| e.to_str()) != Some("rar")),
             "w13: Delete mode must clean up source RAR volumes, got {entries:?}"
         );
+        srv.abort();
+    }
+}
+
+#[tokio::test]
+async fn test_pp_download_fails_on_missing_or_omitted_segments_even_when_par2_present_k4_through_k8_c5d_c6d(
+) {
+    use nzbrush_core::archive::create_rar5_volumes;
+    use nzbrush_core::par2::create_par2_set;
+
+    let x_data = test_deterministic_payload(0x4B34_0001, 32 * 1024);
+    let y_data = test_deterministic_payload(0x4B34_0002, 32 * 1024);
+    let rar_payload = test_deterministic_payload(0x4B37_0001, 64 * 1024);
+
+    let tmp_src = tempfile::tempdir().unwrap();
+    let src_dir = tmp_src.path().join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+
+    // PAR2 set covering `x.bin` only (leaving `y.bin` uncovered).
+    let x_path = src_dir.join("x.bin");
+    std::fs::write(&x_path, &x_data).unwrap();
+    let x_par2 = create_par2_set(
+        std::slice::from_ref(&x_path),
+        &src_dir,
+        "x",
+        4096,
+        &[(0, 8)],
+    )
+    .unwrap();
+    let px = std::fs::read(&x_par2[0]).unwrap();
+    let vx = std::fs::read(&x_par2[1]).unwrap();
+
+    // Multi-volume RAR5 set + PAR2 covering all 4 volumes (for `k7` and `k7_rev`).
+    let rar_dir = tmp_src.path().join("rar");
+    std::fs::create_dir_all(&rar_dir).unwrap();
+    let vol_names: Vec<String> = (1..=4).map(|i| format!("nr.part{i}.rar")).collect();
+    let vols = create_rar5_volumes(
+        &[("payload.bin", rar_payload.as_slice())],
+        &rar_dir,
+        &vol_names,
+        false,
+        None,
+    )
+    .unwrap();
+    let set_par2 = create_par2_set(&vols, &rar_dir, "set", 4096, &[(0, 8)]).unwrap();
+    let v1 = std::fs::read(&vols[0]).unwrap();
+    let v2 = std::fs::read(&vols[1]).unwrap();
+    let v3 = std::fs::read(&vols[2]).unwrap();
+    let v4 = std::fs::read(&vols[3]).unwrap();
+    let p_set = std::fs::read(&set_par2[0]).unwrap();
+    let v_set = std::fs::read(&set_par2[1]).unwrap();
+    let fake_rev = test_deterministic_payload(0x5245_5601, 16 * 1024);
+
+    enum FaultKind {
+        MissingNntp { file_idx: usize, seg_idx: usize },
+        OmitNzbSeg { file_idx: usize, seg_idx: usize },
+    }
+
+    #[allow(clippy::type_complexity)]
+    let fail_cases: Vec<(
+        &str,
+        Vec<(&str, &[u8])>,
+        FaultKind,
+        Option<usize>, // optional `.vol` file index that must NEVER be fetched
+    )> = vec![
+        // k4: uncovered `y.bin` missing 1 NNTP segment while `x.par2` + `x.vol` exist
+        (
+            "k4_uncovered_nntp_missing",
+            vec![
+                ("x.bin", x_data.as_slice()),
+                ("y.bin", y_data.as_slice()),
+                ("x.par2", px.as_slice()),
+                ("x.vol0+8.par2", vx.as_slice()),
+            ],
+            FaultKind::MissingNntp {
+                file_idx: 1,
+                seg_idx: 2,
+            },
+            Some(3),
+        ),
+        // c5d: uncovered `y.bin` omitted middle NZB segment while `x.par2` + `x.vol` exist
+        (
+            "c5d_uncovered_omitted_mid",
+            vec![
+                ("x.bin", x_data.as_slice()),
+                ("y.bin", y_data.as_slice()),
+                ("x.par2", px.as_slice()),
+                ("x.vol0+8.par2", vx.as_slice()),
+            ],
+            FaultKind::OmitNzbSeg {
+                file_idx: 1,
+                seg_idx: 2,
+            },
+            Some(3),
+        ),
+        // c6d: uncovered `y.bin` omitted trailing NZB segment while `x.par2` + `x.vol` exist
+        (
+            "c6d_uncovered_omitted_tail",
+            vec![
+                ("x.bin", x_data.as_slice()),
+                ("y.bin", y_data.as_slice()),
+                ("x.par2", px.as_slice()),
+                ("x.vol0+8.par2", vx.as_slice()),
+            ],
+            FaultKind::OmitNzbSeg {
+                file_idx: 1,
+                seg_idx: 7,
+            },
+            Some(3),
+        ),
+        // k5: PAR2-covered `x.bin` missing 1 NNTP segment with `x.par2` + `x.vol`
+        (
+            "k5_covered_nntp_missing",
+            vec![
+                ("x.bin", x_data.as_slice()),
+                ("x.par2", px.as_slice()),
+                ("x.vol0+8.par2", vx.as_slice()),
+            ],
+            FaultKind::MissingNntp {
+                file_idx: 0,
+                seg_idx: 2,
+            },
+            Some(2),
+        ),
+        // k5_obf: PAR2-covered `x.bin` missing 1 NNTP segment with obfuscated recovery volume
+        (
+            "k5_obf_recovery_nntp_missing",
+            vec![
+                ("obf_rec_blob", vx.as_slice()),
+                ("x.bin", x_data.as_slice()),
+                ("x.par2", px.as_slice()),
+            ],
+            FaultKind::MissingNntp {
+                file_idx: 1,
+                seg_idx: 2,
+            },
+            None,
+        ),
+        // k6: PAR2-covered `x.bin` omitted middle NZB segment with `x.par2` + `x.vol`
+        (
+            "k6_covered_omitted_mid",
+            vec![
+                ("x.bin", x_data.as_slice()),
+                ("x.par2", px.as_slice()),
+                ("x.vol0+8.par2", vx.as_slice()),
+            ],
+            FaultKind::OmitNzbSeg {
+                file_idx: 0,
+                seg_idx: 2,
+            },
+            Some(2),
+        ),
+        // k7: multi-volume RAR `nr.part2.rar` missing 1 NNTP segment with `set.par2` + `set.vol`
+        (
+            "k7_rar_par2_nntp_missing",
+            vec![
+                ("nr.part1.rar", v1.as_slice()),
+                ("nr.part2.rar", v2.as_slice()),
+                ("nr.part3.rar", v3.as_slice()),
+                ("nr.part4.rar", v4.as_slice()),
+                ("set.par2", p_set.as_slice()),
+                ("set.vol0+8.par2", v_set.as_slice()),
+            ],
+            FaultKind::MissingNntp {
+                file_idx: 1,
+                seg_idx: 2,
+            },
+            Some(5),
+        ),
+        // k7_rev: multi-volume RAR `nr.part2.rar` missing 1 NNTP segment with `.rev` file present
+        (
+            "k7_rar_rev_nntp_missing",
+            vec![
+                ("nr.part1.rar", v1.as_slice()),
+                ("nr.part2.rar", v2.as_slice()),
+                ("nr.part3.rar", v3.as_slice()),
+                ("nr.part4.rar", v4.as_slice()),
+                ("nr.part01.rev", fake_rev.as_slice()),
+            ],
+            FaultKind::MissingNntp {
+                file_idx: 1,
+                seg_idx: 2,
+            },
+            None,
+        ),
+        // k8: control (no PAR2), `x.bin` missing 1 NNTP segment
+        (
+            "k8_no_par2_nntp_missing",
+            vec![("x.bin", x_data.as_slice())],
+            FaultKind::MissingNntp {
+                file_idx: 0,
+                seg_idx: 2,
+            },
+            None,
+        ),
+    ];
+
+    for (tag, files, fault, vol_idx) in fail_cases {
+        let tmp = tempfile::tempdir().unwrap();
+        let fixture_specs: Vec<(&str, &[u8], usize)> = files
+            .iter()
+            .map(|(name, data)| (*name, *data, 4096))
+            .collect();
+        let (mut nzb_xml, mut bodies, file_mids) = build_multi_seg_nzb_fixture(tag, &fixture_specs);
+        match fault {
+            FaultKind::MissingNntp { file_idx, seg_idx } => {
+                assert!(bodies.remove(&file_mids[file_idx][seg_idx]).is_some());
+            }
+            FaultKind::OmitNzbSeg { file_idx, seg_idx } => {
+                nzb_xml = omit_nzb_segment_mid(&nzb_xml, &file_mids[file_idx][seg_idx]);
+            }
+        }
+
+        let (port, reqs, srv) = spawn_obf_par2_mock_nntp(bodies).await;
+        let cfg = make_obf_par2_test_config(&tmp.path().join("data"), port, false);
+        let complete_dir = cfg.complete_dir.clone();
+        let engine = NzbEngine::new(cfg).unwrap();
+        let nzo_id = engine
+            .add_nzb_bytes(
+                &format!("{tag}.nzb"),
+                nzb_xml.as_bytes(),
+                AddJobOptions {
+                    name: Some(format!("Case_{tag}")),
+                    pp: Some(PostProcessLevel::Download),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .nzo_ids[0]
+            .clone();
+
+        engine.run_until_idle().await.unwrap();
+        let done = engine.get_job(&nzo_id).unwrap().unwrap();
+        assert_eq!(
+            done.status,
+            JobStatus::Failed,
+            "{tag}: pp=Download with missing/omitted segment must FAIL even if PAR2/REV exists: stage_log={:?}",
+            done.stage_log
+        );
+        assert_eq!(
+            done.fail_message, "Download failed - Not on your server(s)",
+            "{tag}: unexpected fail_message"
+        );
+        assert!(!done.published, "{tag}: failed job must not be published");
+        assert!(
+            !complete_dir.exists() || std::fs::read_dir(&complete_dir).unwrap().next().is_none(),
+            "{tag}: complete_dir must remain empty on failed download"
+        );
+        if let Some(v_idx) = vol_idx {
+            let fetched = reqs.lock().clone();
+            for vol_mid in &file_mids[v_idx] {
+                assert!(
+                    !fetched.iter().any(|r| r == vol_mid),
+                    "{tag}: pp=Download must never fetch PAR2 recovery volume segment {vol_mid}"
+                );
+            }
+        }
+        srv.abort();
+    }
+
+    // Positive controls at `pp=Download`:
+    // 1. Intact `x.bin` + `x.par2` + `x.vol0+8.par2` -> MUST COMPLETE byte-exact without fetching `.vol`.
+    // 2. Intact `x.bin` + `x.par2` (missing 1 NNTP seg) + `x.vol0+8.par2` -> MUST COMPLETE byte-exact without fetching `.vol`.
+    for (tag, drop_par2_index_seg) in [
+        ("pos_ctrl_intact_with_par2", false),
+        ("pos_ctrl_intact_data_missing_par2_seg", true),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (nzb_xml, mut bodies, file_mids) = build_multi_seg_nzb_fixture(
+            tag,
+            &[
+                ("x.bin", x_data.as_slice(), 4096),
+                ("x.par2", px.as_slice(), 4096),
+                ("x.vol0+8.par2", vx.as_slice(), 4096),
+            ],
+        );
+        if drop_par2_index_seg {
+            assert!(bodies.remove(&file_mids[1][0]).is_some());
+        }
+
+        let (port, reqs, srv) = spawn_obf_par2_mock_nntp(bodies).await;
+        let cfg = make_obf_par2_test_config(&tmp.path().join("data"), port, false);
+        let engine = NzbEngine::new(cfg).unwrap();
+        let nzo_id = engine
+            .add_nzb_bytes(
+                &format!("{tag}.nzb"),
+                nzb_xml.as_bytes(),
+                AddJobOptions {
+                    name: Some(format!("Case_{tag}")),
+                    pp: Some(PostProcessLevel::Download),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .nzo_ids[0]
+            .clone();
+
+        engine.run_until_idle().await.unwrap();
+        let done = engine.get_job(&nzo_id).unwrap().unwrap();
+        assert_eq!(
+            done.status,
+            JobStatus::Completed,
+            "{tag}: intact data at pp=Download must complete: fail={:?}, stage_log={:?}",
+            done.fail_message,
+            done.stage_log
+        );
+        assert!(done.fail_message.is_empty());
+        assert!(done.published);
+        let final_dir = done.final_dir.unwrap();
+        assert_eq!(
+            std::fs::read(final_dir.join("x.bin")).unwrap(),
+            x_data,
+            "{tag}: published x.bin must match byte-for-byte"
+        );
+        let fetched = reqs.lock().clone();
+        for vol_mid in &file_mids[2] {
+            assert!(
+                !fetched.iter().any(|r| r == vol_mid),
+                "{tag}: pp=Download must never fetch PAR2 recovery volume segment {vol_mid}"
+            );
+        }
         srv.abort();
     }
 }

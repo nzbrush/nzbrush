@@ -611,12 +611,14 @@ impl NzbEngine {
 
         let mut missing_data_segments = 0usize;
         let mut total_bytes_tried: u64 = 0;
-        let mut has_confirmed_recovery = all_files.iter().any(|f| {
-            !f.deleted
-                && (f.is_par2_recovery
-                    || nzbrush_core::rar_recovery::is_rar_rev_file(Path::new(&f.filename)))
-        });
-        if !has_confirmed_recovery && !completed_recovery_candidates.is_empty() {
+        let can_repair = job.pp_level.as_i32() >= PostProcessLevel::Repair.as_i32();
+        let mut has_confirmed_recovery = can_repair
+            && all_files.iter().any(|f| {
+                !f.deleted
+                    && (f.is_par2_recovery
+                        || nzbrush_core::rar_recovery::is_rar_rev_file(Path::new(&f.filename)))
+            });
+        if can_repair && !has_confirmed_recovery && !completed_recovery_candidates.is_empty() {
             let span = tracing::error_span!("download", nzo_id = %job.nzo_id);
             has_confirmed_recovery = tokio::task::spawn_blocking(move || {
                 let _enter = span.enter();
@@ -629,8 +631,7 @@ impl NzbEngine {
             .await
             .unwrap_or(false);
         }
-        let can_repair_rr = job.pp_level.as_i32() >= PostProcessLevel::Repair.as_i32();
-        let can_unpack_dedup = job.pp_level.as_i32() >= PostProcessLevel::Unpack.as_i32();
+        let can_recover_dedup = can_repair;
         let mut dedup_groups: HashMap<String, Vec<(usize, String)>> = HashMap::new();
         for f in &all_files {
             if f.deleted || f.is_par2 || f.is_par2_recovery {
@@ -641,7 +642,7 @@ impl NzbEngine {
                 .or_default()
                 .push((f.file_index, f.filename.clone()));
         }
-        let dedup_sibling_indices: HashSet<usize> = if can_unpack_dedup {
+        let dedup_sibling_indices: HashSet<usize> = if can_recover_dedup {
             dedup_groups
                 .values()
                 .filter(|group| group.len() >= 2)
@@ -650,11 +651,15 @@ impl NzbEngine {
         } else {
             HashSet::new()
         };
-        let mut uninspected_recovery_candidates: HashSet<usize> = pending_files
-            .iter()
-            .filter(|(_, f)| may_hide_obfuscated_recovery(f))
-            .map(|(_, f)| f.file_index)
-            .collect();
+        let mut uninspected_recovery_candidates: HashSet<usize> = if can_repair {
+            pending_files
+                .iter()
+                .filter(|(_, f)| may_hide_obfuscated_recovery(f))
+                .map(|(_, f)| f.file_index)
+                .collect()
+        } else {
+            HashSet::new()
+        };
         let max_conns_concurrency: usize = cfg
             .servers
             .iter()
@@ -2791,9 +2796,11 @@ impl NzbEngine {
         // Final safety net: before failing due to missing segments or unmatched deferred files,
         // scan `work_dir` off-thread for any regular file containing PAR2 recovery slices or
         // `.rev` volumes, or verify that every incomplete non-PAR2 file is covered either by an
-        // embedded RAR4/RAR5 recovery record (when `pp >= Repair`) or by an intact dedup sibling
-        // on disk (when `pp >= Unpack`) so PostProc gets a chance to repair/unpack it.
-        if !has_confirmed_recovery && (missing_data_segments > 0 || !deferred_tentative.is_empty())
+        // embedded RAR4/RAR5 recovery record or by an intact dedup sibling on disk (all only when
+        // `pp >= Repair`) so PostProc gets a chance to repair/unpack it.
+        if can_repair
+            && !has_confirmed_recovery
+            && (missing_data_segments > 0 || !deferred_tentative.is_empty())
         {
             let work_dir_scan = job.work_dir.clone();
             let incomplete_files: Vec<(usize, String)> = if deferred_tentative.is_empty() {
@@ -2807,7 +2814,7 @@ impl NzbEngine {
             let incomplete_file_indices: HashSet<usize> =
                 incomplete_files.iter().map(|(fidx, _)| *fidx).collect();
             let completed_file_indices: HashSet<usize> =
-                if can_unpack_dedup && !incomplete_files.is_empty() {
+                if can_recover_dedup && !incomplete_files.is_empty() {
                     self.store
                         .get_job_files(&job.nzo_id)
                         .map(|files| {
@@ -2858,10 +2865,10 @@ impl NzbEngine {
                     .collect();
                 !non_par2_incomplete.is_empty()
                     && non_par2_incomplete.iter().all(|(fidx, fname, p)| {
-                        (can_repair_rr
+                        (can_repair
                             && p.is_file()
                             && nzbrush_core::rar_recovery::file_has_embedded_rar_recovery_record(p))
-                            || (can_unpack_dedup
+                            || (can_recover_dedup
                                 && dedup_group_has_intact_sibling_on_disk(
                                     *fidx,
                                     fname,
