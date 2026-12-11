@@ -998,6 +998,50 @@ async fn test_stat_article_returns_err_on_single_provider_disconnect_and_protoco
 }
 
 #[tokio::test]
+async fn test_stat_article_auth_failure_only_invalidates_primary_misses() {
+    for failing_priority in [Some(0), Some(1), None] {
+        let mut servers = Vec::new();
+        let mut tasks = Vec::new();
+        for (priority, name) in [(0, "primary"), (1, "backup")] {
+            let mut bodies = HashMap::new();
+            if priority == 1 {
+                bodies.insert("<hit@test>".to_owned(), b"ok\r\n".to_vec());
+            }
+            let mut state = MockServerState::new(bodies);
+            let fails = failing_priority == Some(priority);
+            Arc::get_mut(&mut state).unwrap().auth_fail_502 = fails;
+            let (port, task) = spawn_mock_nntp(state).await;
+            tasks.push(task);
+            let mut cfg = make_server_cfg(name, port, priority, 1, 2);
+            if fails {
+                cfg.username = "alice".into();
+                cfg.password = "wrong".into();
+            }
+            servers.push(cfg);
+        }
+        let pool = ProviderPool::new(servers, ProxyConfig::default(), 2, 1, 0, &[]);
+        // The second request sees the auth lock left by the first.
+        for id in ["<missing@test>", "<also-missing@test>"] {
+            let result = pool.stat_article(id, None, None).await;
+            if failing_priority == Some(0) {
+                assert!(
+                    matches!(result, Err(NntpError::AuthFailed(_))),
+                    "{result:?}"
+                );
+            } else {
+                assert!(matches!(result, Ok(false)), "{result:?}");
+            }
+        }
+        if failing_priority == Some(0) {
+            assert!(pool.stat_article("<hit@test>", None, None).await.unwrap());
+        }
+        for task in tasks {
+            task.abort();
+        }
+    }
+}
+
+#[tokio::test]
 async fn test_stat_article_returns_err_when_primary_430_and_backup_disconnects() {
     // 1) Primary returns 430 while backup disconnects on STAT -> must return Err (backup might have it).
     let (primary_port, primary_srv) = spawn_mock_nntp(MockServerState::new(HashMap::new())).await;

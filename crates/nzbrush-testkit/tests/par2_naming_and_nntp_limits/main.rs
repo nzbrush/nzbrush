@@ -1040,6 +1040,15 @@ async fn test_healthy_primary_430_with_optional_or_backup_auth_failure_does_not_
 /// instead the queue pauses with the primary's verbatim credential error and segments remain `Pending`.
 #[tokio::test]
 async fn test_primary_auth_failure_with_backup_430_surfaces_auth_error_not_missing() {
+    check_primary_auth_backup_miss(false).await;
+}
+
+#[tokio::test]
+async fn test_pre_check_primary_auth_failure_with_backup_430_recovers() {
+    check_primary_auth_backup_miss(true).await;
+}
+
+async fn check_primary_auth_backup_miss(pre_check: bool) {
     let tmp = TempDir::new().unwrap();
     let fix = build_three_part_fixture();
 
@@ -1052,9 +1061,14 @@ async fn test_primary_auth_failure_with_backup_430_surfaces_auth_error_not_missi
     let backup_state = Arc::new(MockNntpState::default());
     backup_state.insert_articles(fix.articles.clone());
     backup_state.articles.lock().remove("part2@nzbrush.invalid");
+    if pre_check {
+        // STAT samples the first segment of each file.
+        backup_state.articles.lock().remove("part1@nzbrush.invalid");
+    }
     let backup = MockNntpServer::start_plain(backup_state.clone()).await;
 
     let mut cfg = Config::with_base_dir(tmp.path().join("primary_auth_backup_430"));
+    cfg.pre_check = pre_check;
     let mut srv_primary = local_srv("primary_auth_fail", primary.addr.port(), 2, 0);
     srv_primary.username = "alice".into();
     srv_primary.password = "wrong".into();

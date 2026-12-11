@@ -376,16 +376,18 @@ impl ProviderPool {
         if cfg.optional {
             return true;
         }
-        let min_enabled_prio = self
-            .providers
+        self.min_enabled_priority()
+            .is_some_and(|min| cfg.priority > min)
+    }
+
+    fn min_enabled_priority(&self) -> Option<u8> {
+        self.providers
             .lock()
             .iter()
             .map(|p| p.config_snapshot())
             .filter(|c| c.enabled)
             .map(|c| c.priority)
             .min()
-            .unwrap_or(cfg.priority);
-        cfg.priority > min_enabled_prio
     }
 
     /// Returns `true` if another provider in the pool is genuinely eligible to serve an article

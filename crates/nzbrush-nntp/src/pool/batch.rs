@@ -46,7 +46,6 @@ impl ProviderPool {
             }
             return Ok(false);
         }
-        let mut saw_healthy_miss = false;
         let mut last_limit_err: Option<NntpError> = None;
         let mut last_primary_auth_err: Option<NntpError> = None;
         let mut last_transport_err: Option<NntpError> = None;
@@ -91,7 +90,6 @@ impl ProviderPool {
                         return Ok(true);
                     }
                     Ok(false) => {
-                        saw_healthy_miss = true;
                         self.checkin_conn(&provider, conn);
                         drop(permit);
                     }
@@ -117,9 +115,19 @@ impl ProviderPool {
         if let Some(err) = last_limit_err {
             return Err(err);
         }
-        if !saw_healthy_miss {
-            if let Some(err) = last_primary_auth_err {
-                return Err(err);
+        // A backup miss cannot confirm absence on an inaccessible primary.
+        if let Some(err) = last_primary_auth_err {
+            return Err(err);
+        }
+        // Earlier STAT calls may already have locked the primary out of priority_groups.
+        // Include only the top priority tier, never backups on an auth cooldown.
+        if let Some(priority) = self.min_enabled_priority() {
+            if let Some(af) = self.auth_failure_from_disabled_providers(
+                post_date,
+                &article_ctx.excluded_servers,
+                priority.checked_add(1),
+            ) {
+                return Err(NntpError::AuthFailed(af.reason));
             }
         }
         if let Some(err) = last_transport_err {
