@@ -6329,3 +6329,398 @@ async fn sfv_fallback_exempts_ignored_aux_skips_incomplete_sfv_and_keeps_strict_
         }
     }
 }
+
+#[tokio::test]
+async fn completeness_gate_d2_unpack_cleans_damaged_duplicate_archive_volumes() {
+    use nzbrush_core::archive::create_rar5_volumes;
+    use nzbrush_core::config::Priority;
+    use nzbrush_core::nzb::{NzbDocument, NzbFile, NzbMeta, NzbSegment};
+    use nzbrush_core::state::{JobSource, SegmentState};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let payload: Vec<u8> = (0..(64 * 1024))
+        .map(|i| ((i * 59 + 31) & 0xFF) as u8)
+        .collect();
+
+    // Generate a 4-volume RAR5 archive so each volume is ~16 KiB (> 8 KiB for multi-segment holes).
+    let src_dir = tmp.path().join("rar_src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    let vol_names = vec![
+        "nr.part1.rar".to_string(),
+        "nr.part2.rar".to_string(),
+        "nr.part3.rar".to_string(),
+        "nr.part4.rar".to_string(),
+    ];
+    let vols = create_rar5_volumes(
+        &[("payload.bin", payload.as_slice())],
+        &src_dir,
+        &vol_names,
+        false,
+        None,
+    )
+    .unwrap();
+    let v_bytes: Vec<Vec<u8>> = vols.iter().map(|p| std::fs::read(p).unwrap()).collect();
+    assert!(
+        v_bytes[1].len() > 8192,
+        "expected part2 volume > 8 KiB, got {} bytes",
+        v_bytes[1].len()
+    );
+    let mut damaged_v2 = v_bytes[1].clone();
+    damaged_v2[..4096].fill(0);
+
+    let make_env = |tag: &str, file_specs: &[(&str, &[u32])]| {
+        let base = tmp.path().join(tag);
+        let mut cfg = Config::with_base_dir(&base);
+        cfg.deobfuscate_final_filenames = false;
+        let work_dir = cfg.download_dir.join(tag);
+        std::fs::create_dir_all(&work_dir).unwrap();
+        std::fs::create_dir_all(&cfg.complete_dir).unwrap();
+        std::fs::create_dir_all(&cfg.admin_dir).unwrap();
+        let store = Arc::new(StateStore::open(cfg.admin_dir.join("state.sqlite")).unwrap());
+        let job = JobRecord {
+            nzo_id: format!("nzo_{tag}"),
+            name: tag.to_string(),
+            source: JobSource {
+                kind: "local".into(),
+                origin: "test".into(),
+                original_filename: Some(format!("{tag}.nzb")),
+            },
+            category: "Default".into(),
+            priority: Priority::Normal,
+            pp_level: PostProcessLevel::Unpack,
+            script: "None".into(),
+            password: None,
+            status: JobStatus::Verifying,
+            paused: false,
+            fail_message: String::new(),
+            recovered_incomplete: false,
+            recovered_files: 0,
+            recovered_segments: 0,
+            warnings: Vec::new(),
+            content_hash: format!("hash_{tag}"),
+            failure_url: None,
+            work_dir,
+            final_dir: None,
+            queue_order: 0,
+            created_at: 1_700_000_000,
+            completed_at: None,
+            bytes_total: 0,
+            bytes_downloaded: 0,
+            post_date: None,
+            retry_count: 0,
+            pre_check_done: false,
+            duplicate_of: None,
+            published: false,
+            stage_log: Vec::new(),
+        };
+        let files: Vec<NzbFile> = file_specs
+            .iter()
+            .enumerate()
+            .map(|(fidx, (fname, seg_nums))| NzbFile {
+                poster: "t@e".into(),
+                date: 1_700_000_000,
+                subject: format!("\"{fname}\" yEnc (1/{})", seg_nums.len()),
+                filename: (*fname).to_string(),
+                groups: vec!["alt.binaries.test".into()],
+                segments: seg_nums
+                    .iter()
+                    .map(|&snum| NzbSegment {
+                        number: snum,
+                        bytes: 4096,
+                        message_id: format!("{tag}_f{fidx}_s{snum}@test"),
+                    })
+                    .collect(),
+            })
+            .collect();
+        let nzb = NzbDocument {
+            meta: NzbMeta::default(),
+            files,
+            content_hash: format!("hash_{tag}"),
+        };
+        store.insert_job(&job, &nzb).unwrap();
+        (cfg, store, job)
+    };
+
+    let mark_intact_1seg = |store: &StateStore, nzo_id: &str, fidx: usize, len: u64| {
+        store
+            .mark_segments_verified_batch(nzo_id, fidx, &[(1, 0, len, 0)], len)
+            .unwrap();
+        store
+            .update_job_file_meta(nzo_id, fidx, Some(len), None, true)
+            .unwrap();
+    };
+    let mark_damaged_v2 = |store: &StateStore, nzo_id: &str, fidx: usize, total_len: u64| {
+        store
+            .mark_segments_state_batch(nzo_id, fidx, &[(1, SegmentState::Missing, 1)])
+            .unwrap();
+        store
+            .mark_segments_verified_batch(
+                nzo_id,
+                fidx,
+                &[(2, 4096, total_len - 4096, 0)],
+                total_len - 4096,
+            )
+            .unwrap();
+        store
+            .update_job_file_meta(nzo_id, fidx, Some(total_len), None, false)
+            .unwrap();
+    };
+
+    // 1. d2@Unpack (Case B): damaged primary `nr.part2.rar` (4 KiB hole in seg 1) + intact dedup
+    //    sibling `nr.part2.1.rar` at `pp=Unpack` -> extracts `payload.bin` AND atomically replaces
+    //    damaged `nr.part2.rar` with intact `nr.part2.1.rar` so ONLY intact `nr.part1..4.rar` +
+    //    `payload.bin` are published.
+    {
+        let (cfg, store, mut job) = make_env(
+            "d2_unpack_case_b",
+            &[
+                ("nr.part1.rar", &[1]),
+                ("nr.part2.rar", &[1, 2]),
+                ("nr.part2.rar", &[1]),
+                ("nr.part3.rar", &[1]),
+                ("nr.part4.rar", &[1]),
+            ],
+        );
+        std::fs::write(job.work_dir.join("nr.part1.rar"), &v_bytes[0]).unwrap();
+        std::fs::write(job.work_dir.join("nr.part2.rar"), &damaged_v2).unwrap();
+        std::fs::write(job.work_dir.join("nr.part2.1.rar"), &v_bytes[1]).unwrap();
+        std::fs::write(job.work_dir.join("nr.part3.rar"), &v_bytes[2]).unwrap();
+        std::fs::write(job.work_dir.join("nr.part4.rar"), &v_bytes[3]).unwrap();
+
+        mark_intact_1seg(&store, &job.nzo_id, 0, v_bytes[0].len() as u64);
+        mark_damaged_v2(&store, &job.nzo_id, 1, v_bytes[1].len() as u64);
+        mark_intact_1seg(&store, &job.nzo_id, 2, v_bytes[1].len() as u64);
+        mark_intact_1seg(&store, &job.nzo_id, 3, v_bytes[2].len() as u64);
+        mark_intact_1seg(&store, &job.nzo_id, 4, v_bytes[3].len() as u64);
+
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            10,
+            payload.len() as u64,
+            None,
+            None,
+            None,
+            &NoopPar2Fetcher,
+            &FaultInjector::new(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+        match res {
+            PostProcResult::Completed { final_dir, .. } => {
+                let entries: Vec<String> = std::fs::read_dir(&final_dir)
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                    .collect();
+                assert!(
+                    final_dir.join("payload.bin").is_file(),
+                    "d2@Unpack Case B missing payload.bin; final_dir={entries:?}, stage_log={:?}",
+                    job.stage_log
+                );
+                assert_eq!(
+                    std::fs::read(final_dir.join("payload.bin")).unwrap(),
+                    payload
+                );
+                assert_eq!(
+                    std::fs::read(final_dir.join("nr.part1.rar")).unwrap(),
+                    v_bytes[0]
+                );
+                assert_eq!(
+                    std::fs::read(final_dir.join("nr.part2.rar")).unwrap(),
+                    v_bytes[1],
+                    "d2@Unpack must publish intact nr.part2.rar instead of the 4 KiB-hole copy"
+                );
+                assert_eq!(
+                    std::fs::read(final_dir.join("nr.part3.rar")).unwrap(),
+                    v_bytes[2]
+                );
+                assert_eq!(
+                    std::fs::read(final_dir.join("nr.part4.rar")).unwrap(),
+                    v_bytes[3]
+                );
+                assert!(
+                    !final_dir.join("nr.part2.1.rar").exists(),
+                    "d2@Unpack must not leave redundant nr.part2.1.rar behind after replacing nr.part2.rar"
+                );
+                assert!(
+                    job.stage_log.iter().any(|s| s.name == "Repair"
+                        && s.actions
+                            .iter()
+                            .any(|a| a.contains("Replaced damaged 'nr.part2.rar'"))),
+                    "d2@Unpack Case B must record replacement in Repair stage, got {:?}",
+                    job.stage_log
+                );
+            }
+            other => panic!("d2@Unpack Case B: expected Completed, got {other:?}"),
+        }
+    }
+
+    // 1b. d2@Unpack (Case B, middle 4 KiB hole in seg 2 while seg 1 header & seg 3 are intact):
+    //     both `nr.part2.rar` and `nr.part2.1.rar` have valid RAR5 headers and land in
+    //     `archive_source_files`; `pp=Unpack` must still replace damaged `nr.part2.rar` with
+    //     intact `nr.part2.1.rar`.
+    {
+        let mut damaged_mid_v2 = v_bytes[1].clone();
+        damaged_mid_v2[4096..8192].fill(0);
+        let total_v2 = v_bytes[1].len() as u64;
+        let (cfg, store, mut job) = make_env(
+            "d2_unpack_case_b_mid_hole",
+            &[
+                ("nr.part1.rar", &[1]),
+                ("nr.part2.rar", &[1, 2, 3]),
+                ("nr.part2.rar", &[1]),
+                ("nr.part3.rar", &[1]),
+                ("nr.part4.rar", &[1]),
+            ],
+        );
+        std::fs::write(job.work_dir.join("nr.part1.rar"), &v_bytes[0]).unwrap();
+        std::fs::write(job.work_dir.join("nr.part2.rar"), &damaged_mid_v2).unwrap();
+        std::fs::write(job.work_dir.join("nr.part2.1.rar"), &v_bytes[1]).unwrap();
+        std::fs::write(job.work_dir.join("nr.part3.rar"), &v_bytes[2]).unwrap();
+        std::fs::write(job.work_dir.join("nr.part4.rar"), &v_bytes[3]).unwrap();
+
+        mark_intact_1seg(&store, &job.nzo_id, 0, v_bytes[0].len() as u64);
+        store
+            .mark_segments_verified_batch(
+                &job.nzo_id,
+                1,
+                &[(1, 0, 4096, 0), (3, 8192, total_v2 - 8192, 0)],
+                total_v2 - 4096,
+            )
+            .unwrap();
+        store
+            .mark_segments_state_batch(&job.nzo_id, 1, &[(2, SegmentState::Missing, 1)])
+            .unwrap();
+        store
+            .update_job_file_meta(&job.nzo_id, 1, Some(total_v2), None, false)
+            .unwrap();
+        mark_intact_1seg(&store, &job.nzo_id, 2, total_v2);
+        mark_intact_1seg(&store, &job.nzo_id, 3, v_bytes[2].len() as u64);
+        mark_intact_1seg(&store, &job.nzo_id, 4, v_bytes[3].len() as u64);
+
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            10,
+            payload.len() as u64,
+            None,
+            None,
+            None,
+            &NoopPar2Fetcher,
+            &FaultInjector::new(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+        match res {
+            PostProcResult::Completed { final_dir, .. } => {
+                assert_eq!(
+                    std::fs::read(final_dir.join("payload.bin")).unwrap(),
+                    payload
+                );
+                assert_eq!(
+                    std::fs::read(final_dir.join("nr.part2.rar")).unwrap(),
+                    v_bytes[1],
+                    "d2@Unpack mid-hole must publish intact nr.part2.rar"
+                );
+                assert!(
+                    !final_dir.join("nr.part2.1.rar").exists(),
+                    "d2@Unpack mid-hole must not leave nr.part2.1.rar behind"
+                );
+            }
+            other => panic!("d2@Unpack Case B mid-hole: expected Completed, got {other:?}"),
+        }
+    }
+
+    // 2. d2@Unpack (Case A): intact primary `nr.part2.rar` + damaged dedup sibling `nr.part2.1.rar`
+    //    at `pp=Unpack` -> extracts `payload.bin` AND deletes damaged `nr.part2.1.rar` so ONLY
+    //    intact `nr.part1..4.rar` + `payload.bin` are published.
+    {
+        let (cfg, store, mut job) = make_env(
+            "d2_unpack_case_a",
+            &[
+                ("nr.part1.rar", &[1]),
+                ("nr.part2.rar", &[1]),
+                ("nr.part2.rar", &[1, 2]),
+                ("nr.part3.rar", &[1]),
+                ("nr.part4.rar", &[1]),
+            ],
+        );
+        std::fs::write(job.work_dir.join("nr.part1.rar"), &v_bytes[0]).unwrap();
+        std::fs::write(job.work_dir.join("nr.part2.rar"), &v_bytes[1]).unwrap();
+        std::fs::write(job.work_dir.join("nr.part2.1.rar"), &damaged_v2).unwrap();
+        std::fs::write(job.work_dir.join("nr.part3.rar"), &v_bytes[2]).unwrap();
+        std::fs::write(job.work_dir.join("nr.part4.rar"), &v_bytes[3]).unwrap();
+
+        mark_intact_1seg(&store, &job.nzo_id, 0, v_bytes[0].len() as u64);
+        mark_intact_1seg(&store, &job.nzo_id, 1, v_bytes[1].len() as u64);
+        mark_damaged_v2(&store, &job.nzo_id, 2, v_bytes[1].len() as u64);
+        mark_intact_1seg(&store, &job.nzo_id, 3, v_bytes[2].len() as u64);
+        mark_intact_1seg(&store, &job.nzo_id, 4, v_bytes[3].len() as u64);
+
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            10,
+            payload.len() as u64,
+            None,
+            None,
+            None,
+            &NoopPar2Fetcher,
+            &FaultInjector::new(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+        match res {
+            PostProcResult::Completed { final_dir, .. } => {
+                assert_eq!(
+                    std::fs::read(final_dir.join("payload.bin")).unwrap(),
+                    payload
+                );
+                assert_eq!(
+                    std::fs::read(final_dir.join("nr.part1.rar")).unwrap(),
+                    v_bytes[0]
+                );
+                assert_eq!(
+                    std::fs::read(final_dir.join("nr.part2.rar")).unwrap(),
+                    v_bytes[1]
+                );
+                assert_eq!(
+                    std::fs::read(final_dir.join("nr.part3.rar")).unwrap(),
+                    v_bytes[2]
+                );
+                assert_eq!(
+                    std::fs::read(final_dir.join("nr.part4.rar")).unwrap(),
+                    v_bytes[3]
+                );
+                assert!(
+                    !final_dir.join("nr.part2.1.rar").exists(),
+                    "d2@Unpack Case A must delete damaged nr.part2.1.rar before publishing"
+                );
+                assert!(
+                    job.stage_log.iter().any(|s| s.name == "Repair"
+                        && s.actions
+                            .iter()
+                            .any(|a| a.contains("Removed damaged duplicate 'nr.part2.1.rar'"))),
+                    "d2@Unpack Case A must record removal in Repair stage, got {:?}",
+                    job.stage_log
+                );
+            }
+            other => panic!("d2@Unpack Case A: expected Completed, got {other:?}"),
+        }
+    }
+}

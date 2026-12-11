@@ -4058,9 +4058,10 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
         let mut uncovered_incomplete_files: Vec<String> = Vec::new();
         for (f, segs, incomplete_segs, incomplete_assembly) in incomplete_candidates {
             let fpath = job.work_dir.join(&f.filename);
+            let in_archive_sources = path_matches_path_set(&archive_source_files, &fpath);
             if path_matches_path_set(&par2_covered_paths, &fpath)
                 || path_matches_path_set(&rar_repaired_paths, &fpath)
-                || path_matches_path_set(&archive_source_files, &fpath)
+                || (in_archive_sources && job.pp_level != PostProcessLevel::Unpack)
                 || path_matches_path_set(&broken_output_files, &fpath)
                 || path_matches_path_set(&par2_broken_covered_paths, &fpath)
             {
@@ -4238,6 +4239,9 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                 }
             }
 
+            if in_archive_sources {
+                continue;
+            }
             if incomplete_segs > 0 {
                 uncovered_incomplete_files.push(format!(
                     "{} ({}/{} segments missing)",

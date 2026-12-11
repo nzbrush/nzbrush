@@ -11130,3 +11130,183 @@ async fn test_sfv_fallback_aux_exemption_incomplete_sfv_and_strict_data_s1_s3a_s
         srv.abort();
     }
 }
+
+#[tokio::test]
+async fn test_d2_unpack_replaces_damaged_duplicate_rar_volume_without_publishing_hole() {
+    use nzbrush_core::archive::create_rar5_volumes;
+
+    let tmp_src = tempfile::tempdir().unwrap();
+    let src_dir = tmp_src.path().join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+
+    // 4-volume RAR5 set with NO PAR2 files and NO embedded recovery record.
+    let payload = test_deterministic_payload(0x4432_1701, 64 * 1024);
+    let vol_names: Vec<String> = (1..=4).map(|i| format!("nr.part{i}.rar")).collect();
+    let vols = create_rar5_volumes(
+        &[("payload.bin", payload.as_slice())],
+        &src_dir,
+        &vol_names,
+        false,
+        None,
+    )
+    .unwrap();
+    let v1 = std::fs::read(&vols[0]).unwrap();
+    let v2 = std::fs::read(&vols[1]).unwrap();
+    let v3 = std::fs::read(&vols[2]).unwrap();
+    let v4 = std::fs::read(&vols[3]).unwrap();
+
+    // Case B (`d2@Unpack`): damaged `nr.part2.rar` + intact duplicate `nr.part2.1.rar` ->
+    // `nr.part2.1.rar` must replace damaged `nr.part2.rar` before publish so no 4 KiB zero hole
+    // is published and no stray `nr.part2.1.rar` remains.
+    // Case A (`d2_reverse@Unpack`): intact `nr.part2.rar` + damaged `nr.part2.1.rar` ->
+    // damaged `nr.part2.1.rar` must be removed before publish (exercised with Direct Unpack both
+    // enabled and disabled so PostProc `archive_source_files` contains `nr.part2.1.rar`).
+    let cases: Vec<(
+        &str,
+        &str,  // NZB filename of the 3rd entry (`nr.part2.1.rar` or duplicate `nr.part2.rar`)
+        usize, // file index whose segment returns 430 (1 = primary, 2 = duplicate)
+        usize, // segment index to drop (0 = seg 1 / leading hole, 1 = seg 2 / middle hole)
+        bool,  // cfg.direct_unpack
+    )> = vec![
+        ("d2_unpack_mid_hole", "nr.part2.1.rar", 1, 1, true),
+        ("d2_unpack_seg0_hole", "nr.part2.1.rar", 1, 0, true),
+        (
+            "d2_unpack_same_name_dup_mid_hole",
+            "nr.part2.rar",
+            1,
+            1,
+            false,
+        ),
+        (
+            "d2_reverse_unpack_mid_hole_du_on",
+            "nr.part2.1.rar",
+            2,
+            1,
+            true,
+        ),
+        (
+            "d2_reverse_unpack_mid_hole_du_off",
+            "nr.part2.1.rar",
+            2,
+            1,
+            false,
+        ),
+        (
+            "d2_reverse_unpack_seg0_hole_du_off",
+            "nr.part2.1.rar",
+            2,
+            0,
+            false,
+        ),
+    ];
+
+    for (tag, dup_nzb_name, drop_fidx, drop_sidx, direct_unpack) in cases {
+        let tmp = tempfile::tempdir().unwrap();
+        let (nzb_xml, mut bodies, file_mids) = build_multi_seg_nzb_fixture(
+            tag,
+            &[
+                ("nr.part1.rar", v1.as_slice(), 4096),
+                ("nr.part2.rar", v2.as_slice(), 4096),
+                (dup_nzb_name, v2.as_slice(), 4096),
+                ("nr.part3.rar", v3.as_slice(), 4096),
+                ("nr.part4.rar", v4.as_slice(), 4096),
+            ],
+        );
+        assert!(
+            file_mids[drop_fidx].len() >= 3,
+            "{tag}: expected >= 3 segments in file {drop_fidx} so dropping seg {drop_sidx} leaves a 4 KiB hole"
+        );
+        assert!(
+            bodies.remove(&file_mids[drop_fidx][drop_sidx]).is_some(),
+            "{tag}: missing expected segment ({drop_fidx}, {drop_sidx})"
+        );
+
+        let (port, _reqs, srv) = spawn_obf_par2_mock_nntp(bodies).await;
+        let mut cfg = make_obf_par2_test_config(&tmp.path().join("data"), port, true);
+        cfg.direct_unpack = direct_unpack;
+        let engine = NzbEngine::new(cfg).unwrap();
+        let nzo_id = engine
+            .add_nzb_bytes(
+                &format!("{tag}.nzb"),
+                nzb_xml.as_bytes(),
+                AddJobOptions {
+                    name: Some(format!("Case_{tag}")),
+                    pp: Some(PostProcessLevel::Unpack),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .nzo_ids[0]
+            .clone();
+
+        engine.run_until_idle().await.unwrap();
+        let done = engine.get_job(&nzo_id).unwrap().unwrap();
+        assert_eq!(
+            done.status,
+            JobStatus::Completed,
+            "{tag}: expected Completed at pp=Unpack: fail={:?}, stage_log={:?}",
+            done.fail_message,
+            done.stage_log
+        );
+        assert!(
+            done.fail_message.is_empty(),
+            "{tag}: unexpected fail_message: {:?}",
+            done.fail_message
+        );
+        assert!(done.published, "{tag}: completed job must be published");
+        let final_dir = done.final_dir.unwrap();
+
+        let entries: Vec<PathBuf> = std::fs::read_dir(&final_dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        let bin_files: Vec<&PathBuf> = entries
+            .iter()
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("bin"))
+            .collect();
+        assert_eq!(
+            bin_files.len(),
+            1,
+            "{tag}: expected 1 extracted .bin file in {final_dir:?}, got {entries:?}"
+        );
+        assert_eq!(
+            std::fs::read(bin_files[0]).unwrap(),
+            payload,
+            "{tag}: extracted payload must be byte-exact"
+        );
+        for (vol_name, expected_bytes) in [
+            ("nr.part1.rar", &v1),
+            ("nr.part2.rar", &v2),
+            ("nr.part3.rar", &v3),
+            ("nr.part4.rar", &v4),
+        ] {
+            assert_eq!(
+                std::fs::read(final_dir.join(vol_name)).unwrap(),
+                *expected_bytes,
+                "{tag}: published {vol_name} must match intact original volume byte-for-byte (no 4 KiB hole)"
+            );
+        }
+        assert!(
+            !final_dir.join("nr.part2.1.rar").exists(),
+            "{tag}: published dir must NOT contain stray nr.part2.1.rar"
+        );
+        let mut published_rars: Vec<String> = std::fs::read_dir(&final_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".rar"))
+            .collect();
+        published_rars.sort();
+        assert_eq!(
+            published_rars,
+            vec![
+                "nr.part1.rar",
+                "nr.part2.rar",
+                "nr.part3.rar",
+                "nr.part4.rar",
+            ],
+            "{tag}: published dir must contain only the 4 canonical intact RAR volumes"
+        );
+        srv.abort();
+    }
+}
