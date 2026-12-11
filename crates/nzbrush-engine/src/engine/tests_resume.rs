@@ -11970,3 +11970,1159 @@ async fn test_sfv_fallback_filename_encoding_subpath_cr_and_crc_fallback_o_lat1_
         srv.abort();
     }
 }
+
+#[tokio::test]
+async fn test_sfv_duplicate_entries_and_flattened_cd_subpaths_f1_f3() {
+    use nzbrush_core::archive::create_rar5_volumes;
+
+    let x_data = test_deterministic_payload(0x5346_1901, 8 * 1024);
+    let x_crc = crc32fast::hash(&x_data);
+    let wrong_x_crc = x_crc ^ 0xffff_ffff;
+    assert_ne!(x_crc, wrong_x_crc);
+
+    let sfv_x = format!("; Release SFV\r\nx.bin {x_crc:08x}\r\n").into_bytes();
+    let sfv_x_dupl =
+        format!("; Duplicate entry SFV\r\nx.bin {x_crc:08x}\r\nx.bin {x_crc:08x}\r\n").into_bytes();
+    let sfv_x_wrong = format!("; Conflicting SFV\r\nx.bin {wrong_x_crc:08x}\r\n").into_bytes();
+
+    // F1 (`v_obf2sfv`, `v_obf2name`, `v_obfdupl`): obfuscated `9f8e7d6c5b4a.bin` (intact) with
+    // duplicate identical SFV entries across duplicate/multiple SFV files or repeated lines in a
+    // single SFV -> Completed with byte-exact published file (NO PAR2, `sfv_check = true`).
+    #[allow(clippy::type_complexity)]
+    let f1_obf_cases: Vec<(&str, Vec<(&str, &[u8])>)> = vec![
+        (
+            "v_obf2sfv",
+            vec![
+                ("9f8e7d6c5b4a.bin", x_data.as_slice()),
+                ("x.sfv", sfv_x.as_slice()),
+                ("x.sfv", sfv_x.as_slice()),
+            ],
+        ),
+        (
+            "v_obf2name",
+            vec![
+                ("9f8e7d6c5b4a.bin", x_data.as_slice()),
+                ("x.sfv", sfv_x.as_slice()),
+                ("release.sfv", sfv_x.as_slice()),
+            ],
+        ),
+        (
+            "v_obfdupl",
+            vec![
+                ("9f8e7d6c5b4a.bin", x_data.as_slice()),
+                ("x.sfv", sfv_x_dupl.as_slice()),
+            ],
+        ),
+    ];
+
+    for (tag, files) in f1_obf_cases {
+        let tmp = tempfile::tempdir().unwrap();
+        let fixture_specs: Vec<(&str, &[u8], usize)> = files
+            .iter()
+            .map(|(name, data)| (*name, *data, 4096))
+            .collect();
+        let (nzb_xml, bodies, _file_mids) = build_multi_seg_nzb_fixture(tag, &fixture_specs);
+
+        let (port, _reqs, srv) = spawn_obf_par2_mock_nntp(bodies).await;
+        let mut cfg = make_obf_par2_test_config(&tmp.path().join("data"), port, false);
+        cfg.sfv_check = true;
+        let engine = NzbEngine::new(cfg).unwrap();
+        let nzo_id = engine
+            .add_nzb_bytes(
+                &format!("{tag}.nzb"),
+                nzb_xml.as_bytes(),
+                AddJobOptions {
+                    name: Some(format!("Case_{tag}")),
+                    pp: Some(PostProcessLevel::Repair),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .nzo_ids[0]
+            .clone();
+
+        engine.run_until_idle().await.unwrap();
+        let done = engine.get_job(&nzo_id).unwrap().unwrap();
+        assert_eq!(
+            done.status,
+            JobStatus::Completed,
+            "{tag}: expected Completed via deduped SFV entries: fail={:?}, stage_log={:?}",
+            done.fail_message,
+            done.stage_log
+        );
+        assert!(
+            done.fail_message.is_empty(),
+            "{tag}: unexpected fail_message: {:?}",
+            done.fail_message
+        );
+        assert!(done.published, "{tag}: completed job must be published");
+        assert!(
+            done.stage_log.iter().any(|s| {
+                s.name == "Verify" && s.actions.iter().any(|a| a.contains("SFV verified"))
+            }),
+            "{tag}: expected Verify stage containing SFV verified, got {:?}",
+            done.stage_log
+        );
+        let final_dir = done.final_dir.unwrap();
+        let bin_files: Vec<PathBuf> = std::fs::read_dir(&final_dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("bin"))
+            .collect();
+        assert_eq!(
+            bin_files.len(),
+            1,
+            "{tag}: expected 1 published .bin file in {final_dir:?}, got {bin_files:?}"
+        );
+        let published_name = bin_files[0]
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            published_name == "9f8e7d6c5b4a.bin" || published_name == "x.bin",
+            "{tag}: unexpected published filename {published_name:?}"
+        );
+        assert_eq!(
+            std::fs::read(&bin_files[0]).unwrap(),
+            x_data,
+            "{tag}: published file must match byte-for-byte"
+        );
+        srv.abort();
+    }
+
+    // F1 (`v_miss2sfv`): 4-volume RAR5 (`nr.part1..4.rar`) + duplicate `nr.part2.rar` + TWO
+    // `nr.sfv` files; ALL segments of primary `nr.part2.rar` return 430 (absent on disk) while
+    // `nr.part2.1.rar` is intact -> Completed across Repair, Unpack, and Delete.
+    {
+        let tmp_src = tempfile::tempdir().unwrap();
+        let src_dir = tmp_src.path().join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+
+        let payload = test_deterministic_payload(0x5346_1902, 64 * 1024);
+        let vol_names: Vec<String> = (1..=4).map(|i| format!("nr.part{i}.rar")).collect();
+        let vols = create_rar5_volumes(
+            &[("payload.bin", payload.as_slice())],
+            &src_dir,
+            &vol_names,
+            false,
+            None,
+        )
+        .unwrap();
+        let v1 = std::fs::read(&vols[0]).unwrap();
+        let v2 = std::fs::read(&vols[1]).unwrap();
+        let v3 = std::fs::read(&vols[2]).unwrap();
+        let v4 = std::fs::read(&vols[3]).unwrap();
+        let nr_sfv = format!(
+            "; RAR5 set SFV\r\n\
+             nr.part1.rar {:08x}\r\n\
+             nr.part2.rar {:08x}\r\n\
+             nr.part3.rar {:08x}\r\n\
+             nr.part4.rar {:08x}\r\n",
+            crc32fast::hash(&v1),
+            crc32fast::hash(&v2),
+            crc32fast::hash(&v3),
+            crc32fast::hash(&v4),
+        )
+        .into_bytes();
+
+        for pp_level in [
+            PostProcessLevel::Repair,
+            PostProcessLevel::Unpack,
+            PostProcessLevel::Delete,
+        ] {
+            let pp_tag = match pp_level {
+                PostProcessLevel::Repair => "repair",
+                PostProcessLevel::Unpack => "unpack",
+                PostProcessLevel::Delete => "delete",
+                _ => unreachable!(),
+            };
+            let tag = format!("v_miss2sfv_{pp_tag}");
+
+            let tmp = tempfile::tempdir().unwrap();
+            let (nzb_xml, mut bodies, file_mids) = build_multi_seg_nzb_fixture(
+                &tag,
+                &[
+                    ("nr.part1.rar", v1.as_slice(), 4096),
+                    ("nr.part2.rar", v2.as_slice(), 4096),
+                    ("nr.part2.rar", v2.as_slice(), 4096),
+                    ("nr.part3.rar", v3.as_slice(), 4096),
+                    ("nr.part4.rar", v4.as_slice(), 4096),
+                    ("nr.sfv", nr_sfv.as_slice(), 4096),
+                    ("nr.sfv", nr_sfv.as_slice(), 4096),
+                ],
+            );
+            assert!(
+                file_mids[1].len() >= 3,
+                "{tag}: expected >= 3 segments in primary nr.part2.rar"
+            );
+            for mid in &file_mids[1] {
+                assert!(
+                    bodies.remove(mid).is_some(),
+                    "{tag}: missing expected segment {mid} for primary nr.part2.rar"
+                );
+            }
+
+            let (port, _reqs, srv) = spawn_obf_par2_mock_nntp(bodies).await;
+            let mut cfg = make_obf_par2_test_config(&tmp.path().join("data"), port, true);
+            cfg.direct_unpack = false;
+            cfg.sfv_check = true;
+            let engine = NzbEngine::new(cfg).unwrap();
+            let nzo_id = engine
+                .add_nzb_bytes(
+                    &format!("{tag}.nzb"),
+                    nzb_xml.as_bytes(),
+                    AddJobOptions {
+                        name: Some(format!("Case_{tag}")),
+                        pp: Some(pp_level),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap()
+                .nzo_ids[0]
+                .clone();
+
+            engine.run_until_idle().await.unwrap();
+            let done = engine.get_job(&nzo_id).unwrap().unwrap();
+            assert_eq!(
+                done.status,
+                JobStatus::Completed,
+                "{tag}: expected Completed with absent primary + duplicate SFV: fail={:?}, stage_log={:?}",
+                done.fail_message,
+                done.stage_log
+            );
+            assert!(
+                done.fail_message.is_empty(),
+                "{tag}: unexpected fail_message: {:?}",
+                done.fail_message
+            );
+            assert!(done.published, "{tag}: completed job must be published");
+            let final_dir = done.final_dir.unwrap();
+
+            let entries: Vec<PathBuf> = std::fs::read_dir(&final_dir)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .collect();
+            let bin_files: Vec<&PathBuf> = entries
+                .iter()
+                .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("bin"))
+                .collect();
+            let mut published_rars: Vec<String> = entries
+                .iter()
+                .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .filter(|name| name.ends_with(".rar"))
+                .collect();
+            published_rars.sort();
+
+            assert!(
+                !final_dir.join("nr.part2.1.rar").exists(),
+                "{tag}: published dir must NOT contain stray nr.part2.1.rar"
+            );
+
+            match pp_level {
+                PostProcessLevel::Repair => {
+                    assert!(
+                        bin_files.is_empty(),
+                        "{tag}: pp=Repair must not unpack .bin files, got {bin_files:?}"
+                    );
+                    assert_eq!(
+                        published_rars,
+                        vec![
+                            "nr.part1.rar",
+                            "nr.part2.rar",
+                            "nr.part3.rar",
+                            "nr.part4.rar",
+                        ],
+                        "{tag}: pp=Repair must publish only the 4 canonical RAR volumes"
+                    );
+                    for (vol_name, expected_bytes) in [
+                        ("nr.part1.rar", &v1),
+                        ("nr.part2.rar", &v2),
+                        ("nr.part3.rar", &v3),
+                        ("nr.part4.rar", &v4),
+                    ] {
+                        assert_eq!(
+                            std::fs::read(final_dir.join(vol_name)).unwrap(),
+                            *expected_bytes,
+                            "{tag}: published {vol_name} must match intact original byte-for-byte"
+                        );
+                    }
+                }
+                PostProcessLevel::Unpack => {
+                    assert_eq!(
+                        bin_files.len(),
+                        1,
+                        "{tag}: expected 1 extracted .bin file in {final_dir:?}, got {entries:?}"
+                    );
+                    assert_eq!(
+                        std::fs::read(bin_files[0]).unwrap(),
+                        payload,
+                        "{tag}: extracted payload must be byte-exact"
+                    );
+                    assert_eq!(
+                        published_rars,
+                        vec![
+                            "nr.part1.rar",
+                            "nr.part2.rar",
+                            "nr.part3.rar",
+                            "nr.part4.rar",
+                        ],
+                        "{tag}: pp=Unpack must publish only the 4 canonical RAR volumes"
+                    );
+                    for (vol_name, expected_bytes) in [
+                        ("nr.part1.rar", &v1),
+                        ("nr.part2.rar", &v2),
+                        ("nr.part3.rar", &v3),
+                        ("nr.part4.rar", &v4),
+                    ] {
+                        assert_eq!(
+                            std::fs::read(final_dir.join(vol_name)).unwrap(),
+                            *expected_bytes,
+                            "{tag}: published {vol_name} must match intact original byte-for-byte"
+                        );
+                    }
+                }
+                PostProcessLevel::Delete => {
+                    assert_eq!(
+                        bin_files.len(),
+                        1,
+                        "{tag}: expected 1 extracted .bin file in {final_dir:?}, got {entries:?}"
+                    );
+                    assert_eq!(
+                        std::fs::read(bin_files[0]).unwrap(),
+                        payload,
+                        "{tag}: extracted payload must be byte-exact"
+                    );
+                    assert!(
+                        published_rars.is_empty(),
+                        "{tag}: pp=Delete must remove all .rar files, got {published_rars:?}"
+                    );
+                }
+                _ => unreachable!(),
+            }
+            srv.abort();
+        }
+    }
+
+    // F1 negative control: conflicting CRCs for `x.bin` across `a.sfv` (right CRC) and `b.sfv`
+    // (wrong CRC) MUST FAIL with SFV error and publish nothing.
+    {
+        let tag = "f1_conflicting_sfv_crcs_fails";
+        let tmp = tempfile::tempdir().unwrap();
+        let (nzb_xml, bodies, _file_mids) = build_multi_seg_nzb_fixture(
+            tag,
+            &[
+                ("x.bin", x_data.as_slice(), 4096),
+                ("a.sfv", sfv_x.as_slice(), 4096),
+                ("b.sfv", sfv_x_wrong.as_slice(), 4096),
+            ],
+        );
+
+        let (port, _reqs, srv) = spawn_obf_par2_mock_nntp(bodies).await;
+        let mut cfg = make_obf_par2_test_config(&tmp.path().join("data"), port, false);
+        cfg.sfv_check = true;
+        let complete_dir = cfg.complete_dir.clone();
+        let engine = NzbEngine::new(cfg).unwrap();
+        let nzo_id = engine
+            .add_nzb_bytes(
+                &format!("{tag}.nzb"),
+                nzb_xml.as_bytes(),
+                AddJobOptions {
+                    name: Some(format!("Case_{tag}")),
+                    pp: Some(PostProcessLevel::Repair),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .nzo_ids[0]
+            .clone();
+
+        engine.run_until_idle().await.unwrap();
+        let done = engine.get_job(&nzo_id).unwrap().unwrap();
+        assert_eq!(
+            done.status,
+            JobStatus::Failed,
+            "{tag}: conflicting SFV CRCs must FAIL: stage_log={:?}",
+            done.stage_log
+        );
+        assert!(
+            done.fail_message.contains("SFV"),
+            "{tag}: fail_message must mention SFV, got {:?}",
+            done.fail_message
+        );
+        assert!(!done.published, "{tag}: failed job must not be published");
+        assert!(
+            !complete_dir.exists() || std::fs::read_dir(&complete_dir).unwrap().next().is_none(),
+            "{tag}: complete_dir must remain empty on failed job"
+        );
+        srv.abort();
+    }
+
+    // F3 (`o_cd` & `o_cdr`): NZB delivers two distinct files both named `x.bin` (`t1` and `t2`,
+    // auto-deduped to `x.bin` and `x.1.bin`) + `release.sfv` listing `CD1\x.bin <crc(t1)>` and
+    // `CD2\x.bin <crc(t2)>` in both orderings -> Completed with both files byte-exact.
+    let t1 = test_deterministic_payload(0x5346_1903, 8 * 1024);
+    let t2 = test_deterministic_payload(0x5346_1904, 8 * 1024);
+    let t1_crc = crc32fast::hash(&t1);
+    let t2_crc = crc32fast::hash(&t2);
+    assert_ne!(t1, t2);
+    assert_ne!(t1_crc, t2_crc);
+
+    let sfv_cd =
+        format!("; Multi-CD SFV\r\nCD1\\x.bin {t1_crc:08x}\r\nCD2\\x.bin {t2_crc:08x}\r\n")
+            .into_bytes();
+
+    for (tag, first_bytes, second_bytes) in [
+        ("o_cd", t1.as_slice(), t2.as_slice()),
+        ("o_cdr", t2.as_slice(), t1.as_slice()),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (nzb_xml, bodies, _file_mids) = build_multi_seg_nzb_fixture(
+            tag,
+            &[
+                ("x.bin", first_bytes, 4096),
+                ("x.bin", second_bytes, 4096),
+                ("release.sfv", sfv_cd.as_slice(), 4096),
+            ],
+        );
+
+        let (port, _reqs, srv) = spawn_obf_par2_mock_nntp(bodies).await;
+        let mut cfg = make_obf_par2_test_config(&tmp.path().join("data"), port, false);
+        cfg.sfv_check = true;
+        let engine = NzbEngine::new(cfg).unwrap();
+        let nzo_id = engine
+            .add_nzb_bytes(
+                &format!("{tag}.nzb"),
+                nzb_xml.as_bytes(),
+                AddJobOptions {
+                    name: Some(format!("Case_{tag}")),
+                    pp: Some(PostProcessLevel::Repair),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .nzo_ids[0]
+            .clone();
+
+        engine.run_until_idle().await.unwrap();
+        let done = engine.get_job(&nzo_id).unwrap().unwrap();
+        assert_eq!(
+            done.status,
+            JobStatus::Completed,
+            "{tag}: expected Completed for flattened multi-CD subpaths: fail={:?}, stage_log={:?}",
+            done.fail_message,
+            done.stage_log
+        );
+        assert!(
+            done.fail_message.is_empty(),
+            "{tag}: unexpected fail_message: {:?}",
+            done.fail_message
+        );
+        assert!(done.published, "{tag}: completed job must be published");
+        assert!(
+            done.stage_log.iter().any(|s| {
+                s.name == "Verify" && s.actions.iter().any(|a| a.contains("SFV verified"))
+            }),
+            "{tag}: expected Verify stage containing SFV verified, got {:?}",
+            done.stage_log
+        );
+        let final_dir = done.final_dir.unwrap();
+        assert_eq!(
+            std::fs::read(final_dir.join("x.bin")).unwrap(),
+            first_bytes,
+            "{tag}: published x.bin must match byte-for-byte"
+        );
+        assert_eq!(
+            std::fs::read(final_dir.join("x.1.bin")).unwrap(),
+            second_bytes,
+            "{tag}: published x.1.bin must match byte-for-byte"
+        );
+        srv.abort();
+    }
+
+    // F3 negative control: NZB delivers ONLY ONE `x.bin` (`t1`) + `release.sfv` listing both
+    // `CD1\x.bin <crc(t1)>` and `CD2\x.bin <crc(t1)>` (missing second copy with same CRC) -> MUST
+    // FAIL with SFV error and publish nothing.
+    {
+        let tag = "f3_cd_missing_second_copy_same_crc_fails";
+        let sfv_cd_same_crc = format!(
+            "; Multi-CD same CRC\r\nCD1\\x.bin {t1_crc:08x}\r\nCD2\\x.bin {t1_crc:08x}\r\n"
+        )
+        .into_bytes();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (nzb_xml, bodies, _file_mids) = build_multi_seg_nzb_fixture(
+            tag,
+            &[
+                ("x.bin", t1.as_slice(), 4096),
+                ("release.sfv", sfv_cd_same_crc.as_slice(), 4096),
+            ],
+        );
+
+        let (port, _reqs, srv) = spawn_obf_par2_mock_nntp(bodies).await;
+        let mut cfg = make_obf_par2_test_config(&tmp.path().join("data"), port, false);
+        cfg.sfv_check = true;
+        let complete_dir = cfg.complete_dir.clone();
+        let engine = NzbEngine::new(cfg).unwrap();
+        let nzo_id = engine
+            .add_nzb_bytes(
+                &format!("{tag}.nzb"),
+                nzb_xml.as_bytes(),
+                AddJobOptions {
+                    name: Some(format!("Case_{tag}")),
+                    pp: Some(PostProcessLevel::Repair),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .nzo_ids[0]
+            .clone();
+
+        engine.run_until_idle().await.unwrap();
+        let done = engine.get_job(&nzo_id).unwrap().unwrap();
+        assert_eq!(
+            done.status,
+            JobStatus::Failed,
+            "{tag}: missing second CD copy with same CRC must FAIL: stage_log={:?}",
+            done.stage_log
+        );
+        assert!(
+            done.fail_message.contains("SFV"),
+            "{tag}: fail_message must mention SFV, got {:?}",
+            done.fail_message
+        );
+        assert!(!done.published, "{tag}: failed job must not be published");
+        assert!(
+            !complete_dir.exists() || std::fs::read_dir(&complete_dir).unwrap().next().is_none(),
+            "{tag}: complete_dir must remain empty on failed job"
+        );
+        srv.abort();
+    }
+}
+
+#[tokio::test]
+async fn test_sfv_absent_primary_and_all_zero_verified_primary_recovery_f2_f2b() {
+    use nzbrush_core::archive::create_rar5_volumes;
+
+    // F2 (`v_dm_miss`): non-archive `x.bin` posted twice (8 segments each); ALL 8/8 segments of
+    // primary `x.bin` return 430 (absent on disk), `x.1.bin` intact + `x.sfv` listing `x.bin <crc>`
+    // -> Completed at Repair, Unpack, and Delete with canonical `x.bin` byte-exact and NO `x.1.bin`.
+    let x_data = test_deterministic_payload(0x5346_1911, 32 * 1024);
+    let x_crc = crc32fast::hash(&x_data);
+    let x_sfv = format!("; Non-archive SFV\r\nx.bin {x_crc:08x}\r\n").into_bytes();
+
+    for pp_level in [
+        PostProcessLevel::Repair,
+        PostProcessLevel::Unpack,
+        PostProcessLevel::Delete,
+    ] {
+        let pp_tag = match pp_level {
+            PostProcessLevel::Repair => "repair",
+            PostProcessLevel::Unpack => "unpack",
+            PostProcessLevel::Delete => "delete",
+            _ => unreachable!(),
+        };
+        let tag = format!("v_dm_miss_{pp_tag}");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (nzb_xml, mut bodies, file_mids) = build_multi_seg_nzb_fixture(
+            &tag,
+            &[
+                ("x.bin", x_data.as_slice(), 4096),
+                ("x.bin", x_data.as_slice(), 4096),
+                ("x.sfv", x_sfv.as_slice(), 4096),
+            ],
+        );
+        assert_eq!(file_mids[0].len(), 8);
+        assert_eq!(file_mids[1].len(), 8);
+        for mid in &file_mids[0] {
+            assert!(
+                bodies.remove(mid).is_some(),
+                "{tag}: missing expected segment {mid} for primary x.bin"
+            );
+        }
+
+        let (port, _reqs, srv) = spawn_obf_par2_mock_nntp(bodies).await;
+        let mut cfg = make_obf_par2_test_config(&tmp.path().join("data"), port, false);
+        cfg.sfv_check = true;
+        let engine = NzbEngine::new(cfg).unwrap();
+        let nzo_id = engine
+            .add_nzb_bytes(
+                &format!("{tag}.nzb"),
+                nzb_xml.as_bytes(),
+                AddJobOptions {
+                    name: Some(format!("Case_{tag}")),
+                    pp: Some(pp_level),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .nzo_ids[0]
+            .clone();
+
+        engine.run_until_idle().await.unwrap();
+        let done = engine.get_job(&nzo_id).unwrap().unwrap();
+        assert_eq!(
+            done.status,
+            JobStatus::Completed,
+            "{tag}: expected Completed via SFV absent-primary sibling recovery: fail={:?}, stage_log={:?}",
+            done.fail_message,
+            done.stage_log
+        );
+        assert!(
+            done.fail_message.is_empty(),
+            "{tag}: unexpected fail_message: {:?}",
+            done.fail_message
+        );
+        assert!(done.published, "{tag}: completed job must be published");
+        let final_dir = done.final_dir.unwrap();
+        assert_eq!(
+            std::fs::read(final_dir.join("x.bin")).unwrap(),
+            x_data,
+            "{tag}: published canonical x.bin must match byte-for-byte"
+        );
+        assert!(
+            !final_dir.join("x.1.bin").exists(),
+            "{tag}: published dir must NOT contain stray x.1.bin"
+        );
+        srv.abort();
+    }
+
+    // F2 negative (`o_dm_miss_nosfv`): same absent primary `x.bin` + intact `x.1.bin` WITHOUT
+    // `x.sfv` (and no PAR2) at `pp=Delete` -> MUST FAIL and publish nothing.
+    {
+        let tag = "o_dm_miss_nosfv";
+        let tmp = tempfile::tempdir().unwrap();
+        let (nzb_xml, mut bodies, file_mids) = build_multi_seg_nzb_fixture(
+            tag,
+            &[
+                ("x.bin", x_data.as_slice(), 4096),
+                ("x.bin", x_data.as_slice(), 4096),
+            ],
+        );
+        assert_eq!(file_mids[0].len(), 8);
+        assert_eq!(file_mids[1].len(), 8);
+        for mid in &file_mids[0] {
+            assert!(
+                bodies.remove(mid).is_some(),
+                "{tag}: missing expected segment {mid} for primary x.bin"
+            );
+        }
+
+        let (port, _reqs, srv) = spawn_obf_par2_mock_nntp(bodies).await;
+        let mut cfg = make_obf_par2_test_config(&tmp.path().join("data"), port, false);
+        cfg.sfv_check = true;
+        let complete_dir = cfg.complete_dir.clone();
+        let engine = NzbEngine::new(cfg).unwrap();
+        let nzo_id = engine
+            .add_nzb_bytes(
+                &format!("{tag}.nzb"),
+                nzb_xml.as_bytes(),
+                AddJobOptions {
+                    name: Some(format!("Case_{tag}")),
+                    pp: Some(PostProcessLevel::Delete),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .nzo_ids[0]
+            .clone();
+
+        engine.run_until_idle().await.unwrap();
+        let done = engine.get_job(&nzo_id).unwrap().unwrap();
+        assert_eq!(
+            done.status,
+            JobStatus::Failed,
+            "{tag}: absent primary without SFV/PAR2 must FAIL: stage_log={:?}",
+            done.stage_log
+        );
+        assert!(
+            !done.fail_message.is_empty(),
+            "{tag}: failed job must record a fail_message"
+        );
+        assert!(!done.published, "{tag}: failed job must not be published");
+        assert!(
+            !complete_dir.exists() || std::fs::read_dir(&complete_dir).unwrap().next().is_none(),
+            "{tag}: complete_dir must remain empty on failed job"
+        );
+        srv.abort();
+    }
+
+    // F2 (`v_miss`, `v_case_miss`, `v_sub_miss`): 4-vol RAR5 with ALL segments of primary
+    // `nr.part2.rar` returning 430 (absent on disk), `nr.part2.1.rar` intact + `nr.sfv` listing
+    // `nr.part2.rar` / `NR.PART2.RAR` / `sub\nr.part2.rar` -> Completed across Repair/Unpack/Delete
+    // with direct_unpack off and on.
+    {
+        let tmp_src = tempfile::tempdir().unwrap();
+        let src_dir = tmp_src.path().join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+
+        let payload = test_deterministic_payload(0x5346_1912, 64 * 1024);
+        let vol_names: Vec<String> = (1..=4).map(|i| format!("nr.part{i}.rar")).collect();
+        let vols = create_rar5_volumes(
+            &[("payload.bin", payload.as_slice())],
+            &src_dir,
+            &vol_names,
+            false,
+            None,
+        )
+        .unwrap();
+        let v1 = std::fs::read(&vols[0]).unwrap();
+        let v2 = std::fs::read(&vols[1]).unwrap();
+        let v3 = std::fs::read(&vols[2]).unwrap();
+        let v4 = std::fs::read(&vols[3]).unwrap();
+        let c1 = crc32fast::hash(&v1);
+        let c2 = crc32fast::hash(&v2);
+        let c3 = crc32fast::hash(&v3);
+        let c4 = crc32fast::hash(&v4);
+
+        let sfv_miss = format!(
+            "; RAR5 exact SFV\r\n\
+             nr.part1.rar {c1:08x}\r\n\
+             nr.part2.rar {c2:08x}\r\n\
+             nr.part3.rar {c3:08x}\r\n\
+             nr.part4.rar {c4:08x}\r\n"
+        )
+        .into_bytes();
+        let sfv_case_miss = format!(
+            "; RAR5 uppercase SFV\r\n\
+             NR.PART1.RAR {c1:08x}\r\n\
+             NR.PART2.RAR {c2:08x}\r\n\
+             NR.PART3.RAR {c3:08x}\r\n\
+             NR.PART4.RAR {c4:08x}\r\n"
+        )
+        .into_bytes();
+        let sfv_sub_miss = format!(
+            "; RAR5 subpath SFV\r\n\
+             sub\\nr.part1.rar {c1:08x}\r\n\
+             sub\\nr.part2.rar {c2:08x}\r\n\
+             sub\\nr.part3.rar {c3:08x}\r\n\
+             sub\\nr.part4.rar {c4:08x}\r\n"
+        )
+        .into_bytes();
+
+        for (sfv_tag, sfv_bytes) in [
+            ("v_miss", sfv_miss.as_slice()),
+            ("v_case_miss", sfv_case_miss.as_slice()),
+            ("v_sub_miss", sfv_sub_miss.as_slice()),
+        ] {
+            for pp_level in [
+                PostProcessLevel::Repair,
+                PostProcessLevel::Unpack,
+                PostProcessLevel::Delete,
+            ] {
+                for direct_unpack in [false, true] {
+                    let pp_tag = match pp_level {
+                        PostProcessLevel::Repair => "repair",
+                        PostProcessLevel::Unpack => "unpack",
+                        PostProcessLevel::Delete => "delete",
+                        _ => unreachable!(),
+                    };
+                    let du_tag = if direct_unpack { "du_on" } else { "du_off" };
+                    let tag = format!("{sfv_tag}_{pp_tag}_{du_tag}");
+
+                    let tmp = tempfile::tempdir().unwrap();
+                    let (nzb_xml, mut bodies, file_mids) = build_multi_seg_nzb_fixture(
+                        &tag,
+                        &[
+                            ("nr.part1.rar", v1.as_slice(), 4096),
+                            ("nr.part2.rar", v2.as_slice(), 4096),
+                            ("nr.part2.rar", v2.as_slice(), 4096),
+                            ("nr.part3.rar", v3.as_slice(), 4096),
+                            ("nr.part4.rar", v4.as_slice(), 4096),
+                            ("nr.sfv", sfv_bytes, 4096),
+                        ],
+                    );
+                    assert!(
+                        file_mids[1].len() >= 3,
+                        "{tag}: expected >= 3 segments in primary nr.part2.rar"
+                    );
+                    for mid in &file_mids[1] {
+                        assert!(
+                            bodies.remove(mid).is_some(),
+                            "{tag}: missing expected segment {mid} for primary nr.part2.rar"
+                        );
+                    }
+
+                    let (port, _reqs, srv) = spawn_obf_par2_mock_nntp(bodies).await;
+                    let mut cfg = make_obf_par2_test_config(&tmp.path().join("data"), port, true);
+                    cfg.direct_unpack = direct_unpack;
+                    cfg.sfv_check = true;
+                    let engine = NzbEngine::new(cfg).unwrap();
+                    let nzo_id = engine
+                        .add_nzb_bytes(
+                            &format!("{tag}.nzb"),
+                            nzb_xml.as_bytes(),
+                            AddJobOptions {
+                                name: Some(format!("Case_{tag}")),
+                                pp: Some(pp_level),
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .unwrap()
+                        .nzo_ids[0]
+                        .clone();
+
+                    engine.run_until_idle().await.unwrap();
+                    let done = engine.get_job(&nzo_id).unwrap().unwrap();
+                    assert_eq!(
+                        done.status,
+                        JobStatus::Completed,
+                        "{tag}: expected Completed via SFV absent-primary RAR recovery: fail={:?}, stage_log={:?}",
+                        done.fail_message,
+                        done.stage_log
+                    );
+                    assert!(
+                        done.fail_message.is_empty(),
+                        "{tag}: unexpected fail_message: {:?}",
+                        done.fail_message
+                    );
+                    assert!(done.published, "{tag}: completed job must be published");
+                    let final_dir = done.final_dir.unwrap();
+
+                    let entries: Vec<PathBuf> = std::fs::read_dir(&final_dir)
+                        .unwrap()
+                        .map(|e| e.unwrap().path())
+                        .collect();
+                    let bin_files: Vec<&PathBuf> = entries
+                        .iter()
+                        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("bin"))
+                        .collect();
+                    let mut published_rars: Vec<String> = entries
+                        .iter()
+                        .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                        .filter(|name| name.ends_with(".rar"))
+                        .collect();
+                    published_rars.sort();
+
+                    assert!(
+                        !final_dir.join("nr.part2.1.rar").exists(),
+                        "{tag}: published dir must NOT contain stray nr.part2.1.rar"
+                    );
+
+                    match pp_level {
+                        PostProcessLevel::Repair => {
+                            assert!(
+                                bin_files.is_empty(),
+                                "{tag}: pp=Repair must not unpack .bin files, got {bin_files:?}"
+                            );
+                            assert_eq!(
+                                published_rars,
+                                vec![
+                                    "nr.part1.rar",
+                                    "nr.part2.rar",
+                                    "nr.part3.rar",
+                                    "nr.part4.rar",
+                                ],
+                                "{tag}: pp=Repair must publish only the 4 canonical RAR volumes"
+                            );
+                            for (vol_name, expected_bytes) in [
+                                ("nr.part1.rar", &v1),
+                                ("nr.part2.rar", &v2),
+                                ("nr.part3.rar", &v3),
+                                ("nr.part4.rar", &v4),
+                            ] {
+                                assert_eq!(
+                                    std::fs::read(final_dir.join(vol_name)).unwrap(),
+                                    *expected_bytes,
+                                    "{tag}: published {vol_name} must match intact original byte-for-byte"
+                                );
+                            }
+                        }
+                        PostProcessLevel::Unpack => {
+                            assert_eq!(
+                                bin_files.len(),
+                                1,
+                                "{tag}: expected 1 extracted .bin file in {final_dir:?}, got {entries:?}"
+                            );
+                            assert_eq!(
+                                std::fs::read(bin_files[0]).unwrap(),
+                                payload,
+                                "{tag}: extracted payload must be byte-exact"
+                            );
+                            assert_eq!(
+                                published_rars,
+                                vec![
+                                    "nr.part1.rar",
+                                    "nr.part2.rar",
+                                    "nr.part3.rar",
+                                    "nr.part4.rar",
+                                ],
+                                "{tag}: pp=Unpack must publish only the 4 canonical RAR volumes"
+                            );
+                            for (vol_name, expected_bytes) in [
+                                ("nr.part1.rar", &v1),
+                                ("nr.part2.rar", &v2),
+                                ("nr.part3.rar", &v3),
+                                ("nr.part4.rar", &v4),
+                            ] {
+                                assert_eq!(
+                                    std::fs::read(final_dir.join(vol_name)).unwrap(),
+                                    *expected_bytes,
+                                    "{tag}: published {vol_name} must match intact original byte-for-byte"
+                                );
+                            }
+                        }
+                        PostProcessLevel::Delete => {
+                            assert_eq!(
+                                bin_files.len(),
+                                1,
+                                "{tag}: expected 1 extracted .bin file in {final_dir:?}, got {entries:?}"
+                            );
+                            assert_eq!(
+                                std::fs::read(bin_files[0]).unwrap(),
+                                payload,
+                                "{tag}: extracted payload must be byte-exact"
+                            );
+                            assert!(
+                                published_rars.is_empty(),
+                                "{tag}: pp=Delete must remove all .rar files, got {published_rars:?}"
+                            );
+                        }
+                        _ => unreachable!(),
+                    }
+                    srv.abort();
+                }
+            }
+        }
+    }
+
+    // F2b (`x_zz0` & `x_zz1`): 8-segment `x.bin` whose first 4 segments (0..16 KiB) are ALL ZERO
+    // bytes and last 4 segments (16..32 KiB) are non-zero, posted twice + `x.sfv` listing
+    // `x.bin <crc>`. When primary `x.bin` drops segs 4..7 (`x_zz0`) or segs 3..7 (`x_zz1`), all
+    // verified segments on disk are all-zero yet match SFV-verified `x.1.bin` -> Completed with
+    // canonical `x.bin` byte-exact and NO `x.1.bin`.
+    let mut zz_data = vec![0u8; 32 * 1024];
+    let zz_tail = test_deterministic_payload(0x5346_192b, 16 * 1024);
+    assert!(zz_tail.iter().any(|&b| b != 0));
+    zz_data[16 * 1024..].copy_from_slice(&zz_tail);
+    let zz_crc = crc32fast::hash(&zz_data);
+    let zz_sfv = format!("; Zero-prefix SFV\r\nx.bin {zz_crc:08x}\r\n").into_bytes();
+
+    for (case_tag, drop_range) in [("x_zz0", 4..8), ("x_zz1", 3..8)] {
+        for pp_level in [PostProcessLevel::Repair, PostProcessLevel::Delete] {
+            let pp_tag = match pp_level {
+                PostProcessLevel::Repair => "repair",
+                PostProcessLevel::Delete => "delete",
+                _ => unreachable!(),
+            };
+            let tag = format!("{case_tag}_{pp_tag}");
+
+            let tmp = tempfile::tempdir().unwrap();
+            let (nzb_xml, mut bodies, file_mids) = build_multi_seg_nzb_fixture(
+                &tag,
+                &[
+                    ("x.bin", zz_data.as_slice(), 4096),
+                    ("x.bin", zz_data.as_slice(), 4096),
+                    ("x.sfv", zz_sfv.as_slice(), 4096),
+                ],
+            );
+            assert_eq!(file_mids[0].len(), 8);
+            assert_eq!(file_mids[1].len(), 8);
+            for sidx in drop_range.clone() {
+                assert!(
+                    bodies.remove(&file_mids[0][sidx]).is_some(),
+                    "{tag}: missing expected segment (0, {sidx})"
+                );
+            }
+
+            let (port, _reqs, srv) = spawn_obf_par2_mock_nntp(bodies).await;
+            let mut cfg = make_obf_par2_test_config(&tmp.path().join("data"), port, false);
+            cfg.sfv_check = true;
+            let engine = NzbEngine::new(cfg).unwrap();
+            let nzo_id = engine
+                .add_nzb_bytes(
+                    &format!("{tag}.nzb"),
+                    nzb_xml.as_bytes(),
+                    AddJobOptions {
+                        name: Some(format!("Case_{tag}")),
+                        pp: Some(pp_level),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap()
+                .nzo_ids[0]
+                .clone();
+
+            engine.run_until_idle().await.unwrap();
+            let done = engine.get_job(&nzo_id).unwrap().unwrap();
+            assert_eq!(
+                done.status,
+                JobStatus::Completed,
+                "{tag}: expected Completed via SFV all-zero verified primary recovery: fail={:?}, stage_log={:?}",
+                done.fail_message,
+                done.stage_log
+            );
+            assert!(
+                done.fail_message.is_empty(),
+                "{tag}: unexpected fail_message: {:?}",
+                done.fail_message
+            );
+            assert!(done.published, "{tag}: completed job must be published");
+            let final_dir = done.final_dir.unwrap();
+            assert_eq!(
+                std::fs::read(final_dir.join("x.bin")).unwrap(),
+                zz_data,
+                "{tag}: published canonical x.bin must match byte-for-byte"
+            );
+            assert!(
+                !final_dir.join("x.1.bin").exists(),
+                "{tag}: published dir must NOT contain stray x.1.bin"
+            );
+            srv.abort();
+        }
+    }
+
+    // F2b negative control (`o_zab0_nosfv`): same `x_zz0` layout (primary drops segs 4..7,
+    // `x.1.bin` intact) WITHOUT `x.sfv` -> MUST FAIL and publish nothing.
+    for pp_level in [PostProcessLevel::Repair, PostProcessLevel::Delete] {
+        let pp_tag = match pp_level {
+            PostProcessLevel::Repair => "repair",
+            PostProcessLevel::Delete => "delete",
+            _ => unreachable!(),
+        };
+        let tag = format!("o_zab0_nosfv_{pp_tag}");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (nzb_xml, mut bodies, file_mids) = build_multi_seg_nzb_fixture(
+            &tag,
+            &[
+                ("x.bin", zz_data.as_slice(), 4096),
+                ("x.bin", zz_data.as_slice(), 4096),
+            ],
+        );
+        assert_eq!(file_mids[0].len(), 8);
+        assert_eq!(file_mids[1].len(), 8);
+        for (sidx, mid) in file_mids[0].iter().enumerate().skip(4) {
+            assert!(
+                bodies.remove(mid).is_some(),
+                "{tag}: missing expected segment (0, {sidx})"
+            );
+        }
+
+        let (port, _reqs, srv) = spawn_obf_par2_mock_nntp(bodies).await;
+        let mut cfg = make_obf_par2_test_config(&tmp.path().join("data"), port, false);
+        cfg.sfv_check = true;
+        let complete_dir = cfg.complete_dir.clone();
+        let engine = NzbEngine::new(cfg).unwrap();
+        let nzo_id = engine
+            .add_nzb_bytes(
+                &format!("{tag}.nzb"),
+                nzb_xml.as_bytes(),
+                AddJobOptions {
+                    name: Some(format!("Case_{tag}")),
+                    pp: Some(pp_level),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .nzo_ids[0]
+            .clone();
+
+        engine.run_until_idle().await.unwrap();
+        let done = engine.get_job(&nzo_id).unwrap().unwrap();
+        assert_eq!(
+            done.status,
+            JobStatus::Failed,
+            "{tag}: all-zero verified primary without SFV must FAIL: stage_log={:?}",
+            done.stage_log
+        );
+        assert!(
+            !done.fail_message.is_empty(),
+            "{tag}: failed job must record a fail_message"
+        );
+        assert!(!done.published, "{tag}: failed job must not be published");
+        assert!(
+            !complete_dir.exists() || std::fs::read_dir(&complete_dir).unwrap().next().is_none(),
+            "{tag}: complete_dir must remain empty on failed job"
+        );
+        srv.abort();
+    }
+
+    // F2b negative control (`w_zab_mismatch_with_sfv`): primary `x.bin` drops segs 4..7 and has
+    // different bytes in verified segment 0 than `x.1.bin`, plus `x.sfv` matching `x.1.bin` ->
+    // MUST FAIL and publish nothing.
+    {
+        let mut zz_primary_mismatch = zz_data.clone();
+        zz_primary_mismatch[128] = 0x5a;
+        assert_ne!(&zz_primary_mismatch[..4096], &zz_data[..4096]);
+        assert_ne!(crc32fast::hash(&zz_primary_mismatch), zz_crc);
+
+        for pp_level in [PostProcessLevel::Repair, PostProcessLevel::Delete] {
+            let pp_tag = match pp_level {
+                PostProcessLevel::Repair => "repair",
+                PostProcessLevel::Delete => "delete",
+                _ => unreachable!(),
+            };
+            let tag = format!("w_zab_mismatch_with_sfv_{pp_tag}");
+
+            let tmp = tempfile::tempdir().unwrap();
+            let (nzb_xml, mut bodies, file_mids) = build_multi_seg_nzb_fixture(
+                &tag,
+                &[
+                    ("x.bin", zz_primary_mismatch.as_slice(), 4096),
+                    ("x.bin", zz_data.as_slice(), 4096),
+                    ("x.sfv", zz_sfv.as_slice(), 4096),
+                ],
+            );
+            assert_eq!(file_mids[0].len(), 8);
+            assert_eq!(file_mids[1].len(), 8);
+            for (sidx, mid) in file_mids[0].iter().enumerate().skip(4) {
+                assert!(
+                    bodies.remove(mid).is_some(),
+                    "{tag}: missing expected segment (0, {sidx})"
+                );
+            }
+
+            let (port, _reqs, srv) = spawn_obf_par2_mock_nntp(bodies).await;
+            let mut cfg = make_obf_par2_test_config(&tmp.path().join("data"), port, false);
+            cfg.sfv_check = true;
+            let complete_dir = cfg.complete_dir.clone();
+            let engine = NzbEngine::new(cfg).unwrap();
+            let nzo_id = engine
+                .add_nzb_bytes(
+                    &format!("{tag}.nzb"),
+                    nzb_xml.as_bytes(),
+                    AddJobOptions {
+                        name: Some(format!("Case_{tag}")),
+                        pp: Some(pp_level),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap()
+                .nzo_ids[0]
+                .clone();
+
+            engine.run_until_idle().await.unwrap();
+            let done = engine.get_job(&nzo_id).unwrap().unwrap();
+            assert_eq!(
+                done.status,
+                JobStatus::Failed,
+                "{tag}: primary with mismatched verified segment 0 must FAIL even with matching SFV sibling: stage_log={:?}",
+                done.stage_log
+            );
+            assert!(
+                !done.fail_message.is_empty(),
+                "{tag}: failed job must record a fail_message"
+            );
+            assert!(!done.published, "{tag}: failed job must not be published");
+            assert!(
+                !complete_dir.exists()
+                    || std::fs::read_dir(&complete_dir).unwrap().next().is_none(),
+                "{tag}: complete_dir must remain empty on failed job"
+            );
+            srv.abort();
+        }
+    }
+}

@@ -6256,17 +6256,16 @@ async fn sfv_fallback_exempts_ignored_aux_skips_incomplete_sfv_and_keeps_strict_
         raw.extend_from_slice(b"\0\0\0broken line\n");
         raw.extend_from_slice(format!("sample.bin {:x}\n", sample_crc).as_bytes());
         std::fs::write(&sfv_ok, &raw).unwrap();
-        assert_eq!(
-            verify_sfv_files(
-                &d,
-                std::slice::from_ref(&sfv_ok),
-                &["nfo".into()],
-                true,
-                &HashSet::new(),
-            )
-            .unwrap(),
-            1
-        );
+        let ok_rep = verify_sfv_files(
+            &d,
+            std::slice::from_ref(&sfv_ok),
+            &["nfo".into()],
+            true,
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert_eq!(ok_rep.verified_count, 1);
+        assert!(ok_rep.verified_sibling_matches.is_empty());
 
         // Absolute path rejected.
         let sfv_abs = d.join("abs.sfv");
@@ -7044,6 +7043,11 @@ async fn sfv_fallback_p3_dedup_siblings_encodings_resolution_and_cr_lines() {
                     std::fs::read(final_dir.join("payload.bin")).unwrap(),
                     payload
                 );
+                assert_eq!(
+                    std::fs::read(final_dir.join("nr.part2.rar")).unwrap(),
+                    v_bytes[1]
+                );
+                assert!(!final_dir.join("nr.part2.1.rar").exists());
                 assert!(
                     job.stage_log.iter().any(|s| s.name == "Verify"
                         && s.actions.iter().any(|a| a == "SFV verified 4 file(s)")),
@@ -7514,17 +7518,16 @@ async fn sfv_fallback_p3_dedup_siblings_encodings_resolution_and_cr_lines() {
         std::fs::write(case_dir.join("X.BIN"), &x_bin).unwrap();
         let sfv_case = case_dir.join("case.sfv");
         std::fs::write(&sfv_case, format!("x.bin {x_bin_crc:08x}\n")).unwrap();
-        assert_eq!(
-            verify_sfv_files(
-                &case_dir,
-                std::slice::from_ref(&sfv_case),
-                &[],
-                true,
-                &HashSet::new(),
-            )
-            .unwrap(),
-            1
-        );
+        let case_rep = verify_sfv_files(
+            &case_dir,
+            std::slice::from_ref(&sfv_case),
+            &[],
+            true,
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert_eq!(case_rep.verified_count, 1);
+        assert!(case_rep.verified_sibling_matches.is_empty());
 
         // Multi-match case-insensitive tie-break helper (exercises Linux case-sensitive branch
         // deterministically even on case-insensitive macOS APFS).
@@ -7631,5 +7634,848 @@ async fn sfv_fallback_p3_dedup_siblings_encodings_resolution_and_cr_lines() {
                 "unsafe path {bad_target} unexpected err: {err}"
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn sfv_round18_f1_f2_f2b_f3_dedup_absent_zero_and_flattened_cd() {
+    use nzbrush_core::archive::create_rar5_volumes;
+    use nzbrush_core::config::Priority;
+    use nzbrush_core::nzb::{NzbDocument, NzbFile, NzbMeta, NzbSegment};
+    use nzbrush_core::state::{JobSource, SegmentState};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let payload: Vec<u8> = (0..(64 * 1024))
+        .map(|i| ((i * 61 + 23) & 0xFF) as u8)
+        .collect();
+    let t1: Vec<u8> = (0..(12 * 1024))
+        .map(|i| ((i * 37 + 9) & 0xFF) as u8)
+        .collect();
+    let t2: Vec<u8> = (0..(12 * 1024))
+        .map(|i| ((i * 73 + 19) & 0xFF) as u8)
+        .collect();
+    let t1_crc = crc32fast::hash(&t1);
+    let t2_crc = crc32fast::hash(&t2);
+
+    let rar_src = tmp.path().join("rar_src");
+    std::fs::create_dir_all(&rar_src).unwrap();
+    let vol_names = vec![
+        "nr.part1.rar".to_string(),
+        "nr.part2.rar".to_string(),
+        "nr.part3.rar".to_string(),
+        "nr.part4.rar".to_string(),
+    ];
+    let vols = create_rar5_volumes(
+        &[("payload.bin", payload.as_slice())],
+        &rar_src,
+        &vol_names,
+        false,
+        None,
+    )
+    .unwrap();
+    let v_bytes: Vec<Vec<u8>> = vols.iter().map(|p| std::fs::read(p).unwrap()).collect();
+    let nr_sfv_bytes = format!(
+        "nr.part1.rar {:08x}\r\nnr.part2.rar {:08x}\r\nnr.part3.rar {:08x}\r\nnr.part4.rar {:08x}\r\n",
+        crc32fast::hash(&v_bytes[0]),
+        crc32fast::hash(&v_bytes[1]),
+        crc32fast::hash(&v_bytes[2]),
+        crc32fast::hash(&v_bytes[3]),
+    )
+    .into_bytes();
+
+    let make_env = |tag: &str, pp_level: PostProcessLevel, file_specs: &[(&str, &[u32])]| {
+        let base = tmp.path().join(tag);
+        let mut cfg = Config::with_base_dir(&base);
+        cfg.deobfuscate_final_filenames = false;
+        let work_dir = cfg.download_dir.join(tag);
+        std::fs::create_dir_all(&work_dir).unwrap();
+        std::fs::create_dir_all(&cfg.complete_dir).unwrap();
+        std::fs::create_dir_all(&cfg.admin_dir).unwrap();
+        let store = Arc::new(StateStore::open(cfg.admin_dir.join("state.sqlite")).unwrap());
+        let job = JobRecord {
+            nzo_id: format!("nzo_{tag}"),
+            name: tag.to_string(),
+            source: JobSource {
+                kind: "local".into(),
+                origin: "test".into(),
+                original_filename: Some(format!("{tag}.nzb")),
+            },
+            category: "Default".into(),
+            priority: Priority::Normal,
+            pp_level,
+            script: "None".into(),
+            password: None,
+            status: JobStatus::Verifying,
+            paused: false,
+            fail_message: String::new(),
+            recovered_incomplete: false,
+            recovered_files: 0,
+            recovered_segments: 0,
+            warnings: Vec::new(),
+            content_hash: format!("hash_{tag}"),
+            failure_url: None,
+            work_dir,
+            final_dir: None,
+            queue_order: 0,
+            created_at: 1_700_000_000,
+            completed_at: None,
+            bytes_total: 0,
+            bytes_downloaded: 0,
+            post_date: None,
+            retry_count: 0,
+            pre_check_done: false,
+            duplicate_of: None,
+            published: false,
+            stage_log: Vec::new(),
+        };
+        let files: Vec<NzbFile> = file_specs
+            .iter()
+            .enumerate()
+            .map(|(fidx, (fname, seg_nums))| NzbFile {
+                poster: "t@e".into(),
+                date: 1_700_000_000,
+                subject: format!("\"{fname}\" yEnc (1/{})", seg_nums.len()),
+                filename: (*fname).to_string(),
+                groups: vec!["alt.binaries.test".into()],
+                segments: seg_nums
+                    .iter()
+                    .map(|&snum| NzbSegment {
+                        number: snum,
+                        bytes: 4096,
+                        message_id: format!("{tag}_f{fidx}_s{snum}@test"),
+                    })
+                    .collect(),
+            })
+            .collect();
+        let nzb = NzbDocument {
+            meta: NzbMeta::default(),
+            files,
+            content_hash: format!("hash_{tag}"),
+        };
+        store.insert_job(&job, &nzb).unwrap();
+        (cfg, store, job)
+    };
+
+    let mark_intact_1seg = |store: &StateStore, nzo_id: &str, fidx: usize, len: u64| {
+        store
+            .mark_segments_verified_batch(nzo_id, fidx, &[(1, 0, len, 0)], len)
+            .unwrap();
+        store
+            .update_job_file_meta(nzo_id, fidx, Some(len), None, true)
+            .unwrap();
+    };
+
+    // ==================== F1: Duplicate SFV entries ====================
+    {
+        let d = tmp.path().join("f1_dups");
+        std::fs::create_dir_all(&d).unwrap();
+        let obf = d.join("f00dbabe1234");
+        std::fs::write(&obf, &t1).unwrap();
+
+        // `v_obf2sfv` / `v_obf2name`: two SFVs with same entry (different case + repeated line)
+        let sfv1 = d.join("a.sfv");
+        let sfv2 = d.join("a.1.sfv");
+        std::fs::write(
+            &sfv1,
+            format!("release.bin {t1_crc:08x}\r\nrelease.bin {t1_crc:08x}\r\n"),
+        )
+        .unwrap();
+        std::fs::write(&sfv2, format!("RELEASE.BIN {t1_crc:08X}\r\n")).unwrap();
+        let rep = verify_sfv_files(&d, &[sfv1.clone(), sfv2], &[], true, &HashSet::new()).unwrap();
+        assert_eq!(rep.verified_count, 1);
+        assert!(rep.verified_sibling_matches.is_empty());
+
+        // Conflicting CRCs across 2 SFVs for the same filename MUST still fail.
+        let sfv_conflict = d.join("conflict.sfv");
+        std::fs::write(&sfv_conflict, format!("release.bin {t2_crc:08x}\r\n")).unwrap();
+        let err = verify_sfv_files(
+            &d,
+            &[sfv1.clone(), sfv_conflict],
+            &[],
+            true,
+            &HashSet::new(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("SFV target missing: release.bin"),
+            "conflicting CRC across 2 SFVs (obf) unexpected err: {err}"
+        );
+
+        // Conflicting CRCs for a named file on disk MUST fail with CRC mismatch.
+        let d_named = tmp.path().join("f1_named_conflict");
+        std::fs::create_dir_all(&d_named).unwrap();
+        std::fs::write(d_named.join("x.bin"), &t1).unwrap();
+        let s1 = d_named.join("x.sfv");
+        let s2 = d_named.join("x.1.sfv");
+        std::fs::write(&s1, format!("x.bin {t1_crc:08x}\n")).unwrap();
+        std::fs::write(&s2, format!("x.bin {t2_crc:08x}\n")).unwrap();
+        let err = verify_sfv_files(&d_named, &[s1.clone(), s2], &[], true, &HashSet::new())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("SFV CRC mismatch for 'x.bin'"),
+            "conflicting CRC named file unexpected err: {err}"
+        );
+
+        // Invalid path in second SFV is still validated and rejected.
+        let s_unsafe = d_named.join("bad.sfv");
+        std::fs::write(&s_unsafe, format!("../escape.bin {t1_crc:08x}\n")).unwrap();
+        let err = verify_sfv_files(&d_named, &[s1, s_unsafe], &[], true, &HashSet::new())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("Invalid SFV target path"),
+            "unsafe path in 2nd SFV unexpected err: {err}"
+        );
+    }
+
+    // ==================== F2: Absent primary + intact dedup sibling ====================
+    // 2a. `v_dm_miss` at Repair and Delete (plus 2 SFVs `v_dm_miss2sfv`): non-archive absent
+    //     `x.bin` + intact `x.1.bin` + `x.sfv` (+ `x.1.sfv`) -> Completed, canonical `x.bin`.
+    for (tag, pp_level, two_sfvs) in [
+        ("f2_v_dm_miss_repair", PostProcessLevel::Repair, false),
+        ("f2_v_dm_miss_delete", PostProcessLevel::Delete, true),
+    ] {
+        let mut specs: Vec<(&str, &[u32])> =
+            vec![("x.bin", &[1]), ("x.bin", &[1]), ("x.sfv", &[1])];
+        if two_sfvs {
+            specs.push(("x.sfv", &[1]));
+        }
+        let (cfg, store, mut job) = make_env(tag, pp_level, &specs);
+        let sfv_bytes = format!("x.bin {t1_crc:08x}\r\n").into_bytes();
+        // `x.bin` absent on disk; `x.1.bin` intact.
+        std::fs::write(job.work_dir.join("x.1.bin"), &t1).unwrap();
+        std::fs::write(job.work_dir.join("x.sfv"), &sfv_bytes).unwrap();
+        if two_sfvs {
+            std::fs::write(job.work_dir.join("x.1.sfv"), &sfv_bytes).unwrap();
+        }
+        store
+            .mark_segments_state_batch(&job.nzo_id, 0, &[(1, SegmentState::Missing, 1)])
+            .unwrap();
+        mark_intact_1seg(&store, &job.nzo_id, 1, t1.len() as u64);
+        mark_intact_1seg(&store, &job.nzo_id, 2, sfv_bytes.len() as u64);
+        if two_sfvs {
+            mark_intact_1seg(&store, &job.nzo_id, 3, sfv_bytes.len() as u64);
+        }
+
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            10,
+            t1.len() as u64,
+            None,
+            None,
+            None,
+            &NoopPar2Fetcher,
+            &FaultInjector::new(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+        match res {
+            PostProcResult::Completed { final_dir, .. } => {
+                assert_eq!(std::fs::read(final_dir.join("x.bin")).unwrap(), t1);
+                assert!(!final_dir.join("x.1.bin").exists());
+                assert!(
+                    job.stage_log.iter().any(|s| s.name == "Verify"
+                        && s.actions.iter().any(|a| a == "SFV verified 1 file(s)")),
+                    "{tag}: expected SFV verified 1 file(s), got {:?}",
+                    job.stage_log
+                );
+            }
+            other => panic!("{tag}: expected Completed, got {other:?}"),
+        }
+    }
+
+    // 2b. `v_miss@R`, `v_miss@U`, `v_miss@X` (Delete): absent `nr.part2.rar` + intact
+    //     `nr.part2.1.rar` + `nr.sfv`.
+    for (tag, pp_level) in [
+        ("f2_v_miss_repair", PostProcessLevel::Repair),
+        ("f2_v_miss_unpack", PostProcessLevel::Unpack),
+        ("f2_v_miss_delete", PostProcessLevel::Delete),
+    ] {
+        let (cfg, store, mut job) = make_env(
+            tag,
+            pp_level,
+            &[
+                ("nr.part1.rar", &[1]),
+                ("nr.part2.rar", &[1]),
+                ("nr.part2.rar", &[1]),
+                ("nr.part3.rar", &[1]),
+                ("nr.part4.rar", &[1]),
+                ("nr.sfv", &[1]),
+            ],
+        );
+        std::fs::write(job.work_dir.join("nr.part1.rar"), &v_bytes[0]).unwrap();
+        // `nr.part2.rar` intentionally absent
+        std::fs::write(job.work_dir.join("nr.part2.1.rar"), &v_bytes[1]).unwrap();
+        std::fs::write(job.work_dir.join("nr.part3.rar"), &v_bytes[2]).unwrap();
+        std::fs::write(job.work_dir.join("nr.part4.rar"), &v_bytes[3]).unwrap();
+        std::fs::write(job.work_dir.join("nr.sfv"), &nr_sfv_bytes).unwrap();
+
+        mark_intact_1seg(&store, &job.nzo_id, 0, v_bytes[0].len() as u64);
+        store
+            .mark_segments_state_batch(&job.nzo_id, 1, &[(1, SegmentState::Missing, 1)])
+            .unwrap();
+        mark_intact_1seg(&store, &job.nzo_id, 2, v_bytes[1].len() as u64);
+        mark_intact_1seg(&store, &job.nzo_id, 3, v_bytes[2].len() as u64);
+        mark_intact_1seg(&store, &job.nzo_id, 4, v_bytes[3].len() as u64);
+        mark_intact_1seg(&store, &job.nzo_id, 5, nr_sfv_bytes.len() as u64);
+
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            10,
+            payload.len() as u64,
+            None,
+            None,
+            None,
+            &NoopPar2Fetcher,
+            &FaultInjector::new(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+        match res {
+            PostProcResult::Completed { final_dir, .. } => {
+                assert!(!final_dir.join("nr.part2.1.rar").exists());
+                match pp_level {
+                    PostProcessLevel::Repair => {
+                        for (i, name) in vol_names.iter().enumerate() {
+                            assert_eq!(std::fs::read(final_dir.join(name)).unwrap(), v_bytes[i]);
+                        }
+                    }
+                    PostProcessLevel::Unpack => {
+                        assert_eq!(
+                            std::fs::read(final_dir.join("payload.bin")).unwrap(),
+                            payload
+                        );
+                        for (i, name) in vol_names.iter().enumerate() {
+                            assert_eq!(std::fs::read(final_dir.join(name)).unwrap(), v_bytes[i]);
+                        }
+                    }
+                    PostProcessLevel::Delete => {
+                        assert_eq!(
+                            std::fs::read(final_dir.join("payload.bin")).unwrap(),
+                            payload
+                        );
+                        for name in &vol_names {
+                            assert!(!final_dir.join(name).exists());
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            other => panic!("{tag}: expected Completed, got {other:?}"),
+        }
+    }
+
+    // 2c. `v_case_miss` & `v_sub_miss`: absent `X.BIN` + intact `x.1.bin` + SFV with
+    //     `sub\x.bin <crc>` -> Completed, canonical `X.BIN` published, no `x.1.bin`.
+    {
+        let (cfg, store, mut job) = make_env(
+            "f2_v_sub_case_miss",
+            PostProcessLevel::Repair,
+            &[("X.BIN", &[1]), ("x.bin", &[1]), ("x.sfv", &[1])],
+        );
+        let sfv_bytes = format!("sub\\x.bin {t1_crc:08x}\r\n").into_bytes();
+        // `X.BIN` absent; deduped second entry is `x.1.bin`.
+        std::fs::write(job.work_dir.join("x.1.bin"), &t1).unwrap();
+        std::fs::write(job.work_dir.join("x.sfv"), &sfv_bytes).unwrap();
+        store
+            .mark_segments_state_batch(&job.nzo_id, 0, &[(1, SegmentState::Missing, 1)])
+            .unwrap();
+        mark_intact_1seg(&store, &job.nzo_id, 1, t1.len() as u64);
+        mark_intact_1seg(&store, &job.nzo_id, 2, sfv_bytes.len() as u64);
+
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            10,
+            t1.len() as u64,
+            None,
+            None,
+            None,
+            &NoopPar2Fetcher,
+            &FaultInjector::new(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+        match res {
+            PostProcResult::Completed { final_dir, .. } => {
+                assert_eq!(std::fs::read(final_dir.join("X.BIN")).unwrap(), t1);
+                assert!(!final_dir.join("x.1.bin").exists());
+            }
+            other => panic!("v_sub_case_miss: expected Completed, got {other:?}"),
+        }
+    }
+
+    // 2d. `d2b@Unpack`: absent `nr.part2.rar` + intact `nr.part2.1.rar` WITHOUT SFV at
+    //     `pp=Unpack` -> extracts `payload.bin` AND publishes canonical `nr.part1..4.rar`.
+    {
+        let (cfg, store, mut job) = make_env(
+            "f2_d2b_unpack_nosfv",
+            PostProcessLevel::Unpack,
+            &[
+                ("nr.part1.rar", &[1]),
+                ("nr.part2.rar", &[1]),
+                ("nr.part2.rar", &[1]),
+                ("nr.part3.rar", &[1]),
+                ("nr.part4.rar", &[1]),
+            ],
+        );
+        std::fs::write(job.work_dir.join("nr.part1.rar"), &v_bytes[0]).unwrap();
+        std::fs::write(job.work_dir.join("nr.part2.1.rar"), &v_bytes[1]).unwrap();
+        std::fs::write(job.work_dir.join("nr.part3.rar"), &v_bytes[2]).unwrap();
+        std::fs::write(job.work_dir.join("nr.part4.rar"), &v_bytes[3]).unwrap();
+
+        mark_intact_1seg(&store, &job.nzo_id, 0, v_bytes[0].len() as u64);
+        store
+            .mark_segments_state_batch(&job.nzo_id, 1, &[(1, SegmentState::Missing, 1)])
+            .unwrap();
+        mark_intact_1seg(&store, &job.nzo_id, 2, v_bytes[1].len() as u64);
+        mark_intact_1seg(&store, &job.nzo_id, 3, v_bytes[2].len() as u64);
+        mark_intact_1seg(&store, &job.nzo_id, 4, v_bytes[3].len() as u64);
+
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            10,
+            payload.len() as u64,
+            None,
+            None,
+            None,
+            &NoopPar2Fetcher,
+            &FaultInjector::new(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+        match res {
+            PostProcResult::Completed { final_dir, .. } => {
+                assert_eq!(
+                    std::fs::read(final_dir.join("payload.bin")).unwrap(),
+                    payload
+                );
+                for (i, name) in vol_names.iter().enumerate() {
+                    assert_eq!(std::fs::read(final_dir.join(name)).unwrap(), v_bytes[i]);
+                }
+                assert!(!final_dir.join("nr.part2.1.rar").exists());
+            }
+            other => panic!("d2b@Unpack: expected Completed, got {other:?}"),
+        }
+    }
+
+    // 2e. Negative control `o_dm_miss_nosfv`: absent non-archive `x.bin` + intact `x.1.bin`
+    //     WITHOUT SFV -> MUST FAIL!
+    {
+        let (cfg, store, mut job) = make_env(
+            "f2_neg_o_dm_miss_nosfv",
+            PostProcessLevel::Repair,
+            &[("x.bin", &[1]), ("x.bin", &[1])],
+        );
+        std::fs::write(job.work_dir.join("x.1.bin"), &t1).unwrap();
+        store
+            .mark_segments_state_batch(&job.nzo_id, 0, &[(1, SegmentState::Missing, 1)])
+            .unwrap();
+        mark_intact_1seg(&store, &job.nzo_id, 1, t1.len() as u64);
+
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            10,
+            t1.len() as u64,
+            None,
+            None,
+            None,
+            &NoopPar2Fetcher,
+            &FaultInjector::new(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            matches!(res, PostProcResult::Failed { .. }),
+            "o_dm_miss_nosfv must fail without SFV, got {res:?}"
+        );
+    }
+
+    // ==================== F2b: All-zero verified segments + SFV proof ====================
+    // 3a. `x_zz0`: all-zero file (`[0u8; 8192]`) where seg 1 is missing (sparse zero hole so
+    //     on-disk CRC matches!) and seg 2 is verified (all zeros) + intact `x.1.bin` + `x.sfv`.
+    {
+        let all_zero = vec![0u8; 8192];
+        let all_zero_crc = crc32fast::hash(&all_zero);
+        let (cfg, store, mut job) = make_env(
+            "f2b_x_zz0",
+            PostProcessLevel::Repair,
+            &[("x.bin", &[1, 2]), ("x.bin", &[1]), ("x.sfv", &[1])],
+        );
+        let sfv_bytes = format!("x.bin {all_zero_crc:08x}\r\n").into_bytes();
+        std::fs::write(job.work_dir.join("x.bin"), &all_zero).unwrap();
+        std::fs::write(job.work_dir.join("x.1.bin"), &all_zero).unwrap();
+        std::fs::write(job.work_dir.join("x.sfv"), &sfv_bytes).unwrap();
+
+        store
+            .mark_segments_state_batch(&job.nzo_id, 0, &[(1, SegmentState::Missing, 1)])
+            .unwrap();
+        store
+            .mark_segments_verified_batch(&job.nzo_id, 0, &[(2, 4096, 4096, 0)], 4096)
+            .unwrap();
+        store
+            .update_job_file_meta(&job.nzo_id, 0, Some(8192), None, false)
+            .unwrap();
+        mark_intact_1seg(&store, &job.nzo_id, 1, 8192);
+        mark_intact_1seg(&store, &job.nzo_id, 2, sfv_bytes.len() as u64);
+
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            10,
+            8192,
+            None,
+            None,
+            None,
+            &NoopPar2Fetcher,
+            &FaultInjector::new(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+        match res {
+            PostProcResult::Completed { final_dir, .. } => {
+                assert_eq!(std::fs::read(final_dir.join("x.bin")).unwrap(), all_zero);
+                assert!(!final_dir.join("x.1.bin").exists());
+            }
+            other => panic!("x_zz0: expected Completed, got {other:?}"),
+        }
+    }
+
+    // 3b. `x_zz1`: `[0u8; 4096] ++ non_zero_4096` where seg 1 (all zeros) is verified, seg 2 is
+    //     missing + intact `x.1.bin` + `x.sfv` -> Completed, canonical `x.bin`.
+    let mut half_zero = vec![0u8; 8192];
+    half_zero[4096..].copy_from_slice(&t1[..4096]);
+    let half_zero_crc = crc32fast::hash(&half_zero);
+    {
+        let (cfg, store, mut job) = make_env(
+            "f2b_x_zz1",
+            PostProcessLevel::Repair,
+            &[("x.bin", &[1, 2]), ("x.bin", &[1]), ("x.sfv", &[1])],
+        );
+        let sfv_bytes = format!("x.bin {half_zero_crc:08x}\r\n").into_bytes();
+        std::fs::write(job.work_dir.join("x.bin"), vec![0u8; 4096]).unwrap();
+        std::fs::write(job.work_dir.join("x.1.bin"), &half_zero).unwrap();
+        std::fs::write(job.work_dir.join("x.sfv"), &sfv_bytes).unwrap();
+
+        store
+            .mark_segments_verified_batch(&job.nzo_id, 0, &[(1, 0, 4096, 0)], 4096)
+            .unwrap();
+        store
+            .mark_segments_state_batch(&job.nzo_id, 0, &[(2, SegmentState::Missing, 1)])
+            .unwrap();
+        store
+            .update_job_file_meta(&job.nzo_id, 0, Some(8192), None, false)
+            .unwrap();
+        mark_intact_1seg(&store, &job.nzo_id, 1, 8192);
+        mark_intact_1seg(&store, &job.nzo_id, 2, sfv_bytes.len() as u64);
+
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            10,
+            8192,
+            None,
+            None,
+            None,
+            &NoopPar2Fetcher,
+            &FaultInjector::new(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+        match res {
+            PostProcResult::Completed { final_dir, .. } => {
+                assert_eq!(std::fs::read(final_dir.join("x.bin")).unwrap(), half_zero);
+                assert!(!final_dir.join("x.1.bin").exists());
+            }
+            other => panic!("x_zz1: expected Completed, got {other:?}"),
+        }
+    }
+
+    // 3c. Negative `o_zab0` (NO SFV): all-zero verified seg + missing seg + intact `x.1.bin`
+    //     WITHOUT SFV -> MUST FAIL!
+    {
+        let (cfg, store, mut job) = make_env(
+            "f2b_neg_o_zab0",
+            PostProcessLevel::Repair,
+            &[("x.bin", &[1, 2]), ("x.bin", &[1])],
+        );
+        std::fs::write(job.work_dir.join("x.bin"), vec![0u8; 4096]).unwrap();
+        std::fs::write(job.work_dir.join("x.1.bin"), &half_zero).unwrap();
+
+        store
+            .mark_segments_verified_batch(&job.nzo_id, 0, &[(1, 0, 4096, 0)], 4096)
+            .unwrap();
+        store
+            .mark_segments_state_batch(&job.nzo_id, 0, &[(2, SegmentState::Missing, 1)])
+            .unwrap();
+        store
+            .update_job_file_meta(&job.nzo_id, 0, Some(8192), None, false)
+            .unwrap();
+        mark_intact_1seg(&store, &job.nzo_id, 1, 8192);
+
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            10,
+            8192,
+            None,
+            None,
+            None,
+            &NoopPar2Fetcher,
+            &FaultInjector::new(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            matches!(res, PostProcResult::Failed { .. }),
+            "o_zab0 must fail without SFV, got {res:?}"
+        );
+    }
+
+    // 3d. Negative `w_zab` (WITH SFV, mismatching verified byte): even when `x.sfv` confirms
+    //     `x.1.bin`, ANY mismatching byte in `x.bin`'s verified segment MUST FAIL!
+    {
+        let (cfg, store, mut job) = make_env(
+            "f2b_neg_w_zab",
+            PostProcessLevel::Repair,
+            &[("x.bin", &[1, 2]), ("x.bin", &[1]), ("x.sfv", &[1])],
+        );
+        let sfv_bytes = format!("x.bin {half_zero_crc:08x}\r\n").into_bytes();
+        let mut wrong_seg1 = vec![0u8; 4096];
+        wrong_seg1[100] = 0x55;
+        std::fs::write(job.work_dir.join("x.bin"), &wrong_seg1).unwrap();
+        std::fs::write(job.work_dir.join("x.1.bin"), &half_zero).unwrap();
+        std::fs::write(job.work_dir.join("x.sfv"), &sfv_bytes).unwrap();
+
+        store
+            .mark_segments_verified_batch(&job.nzo_id, 0, &[(1, 0, 4096, 0)], 4096)
+            .unwrap();
+        store
+            .mark_segments_state_batch(&job.nzo_id, 0, &[(2, SegmentState::Missing, 1)])
+            .unwrap();
+        store
+            .update_job_file_meta(&job.nzo_id, 0, Some(8192), None, false)
+            .unwrap();
+        mark_intact_1seg(&store, &job.nzo_id, 1, 8192);
+        mark_intact_1seg(&store, &job.nzo_id, 2, sfv_bytes.len() as u64);
+
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            10,
+            8192,
+            None,
+            None,
+            None,
+            &NoopPar2Fetcher,
+            &FaultInjector::new(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            matches!(res, PostProcResult::Failed { .. }),
+            "w_zab must fail when verified bytes differ from x.1.bin, got {res:?}"
+        );
+    }
+
+    // 3e. Negative all-zero incomplete file with SFV and NO intact sibling MUST FAIL (must never
+    //     accept an incomplete file just because a sparse zero hole matches the expected CRC).
+    {
+        let all_zero = vec![0u8; 8192];
+        let all_zero_crc = crc32fast::hash(&all_zero);
+        let (cfg, store, mut job) = make_env(
+            "f2b_neg_all_zero_no_sibling",
+            PostProcessLevel::Repair,
+            &[("x.bin", &[1, 2]), ("x.sfv", &[1])],
+        );
+        let sfv_bytes = format!("x.bin {all_zero_crc:08x}\r\n").into_bytes();
+        std::fs::write(job.work_dir.join("x.bin"), &all_zero).unwrap();
+        std::fs::write(job.work_dir.join("x.sfv"), &sfv_bytes).unwrap();
+
+        store
+            .mark_segments_state_batch(&job.nzo_id, 0, &[(1, SegmentState::Missing, 1)])
+            .unwrap();
+        store
+            .mark_segments_verified_batch(&job.nzo_id, 0, &[(2, 4096, 4096, 0)], 4096)
+            .unwrap();
+        store
+            .update_job_file_meta(&job.nzo_id, 0, Some(8192), None, false)
+            .unwrap();
+        mark_intact_1seg(&store, &job.nzo_id, 1, sfv_bytes.len() as u64);
+
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            10,
+            8192,
+            None,
+            None,
+            None,
+            &NoopPar2Fetcher,
+            &FaultInjector::new(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            matches!(res, PostProcResult::Failed { .. }),
+            "incomplete all-zero file without sibling must fail, got {res:?}"
+        );
+    }
+
+    // ==================== F3: Flattened basename CRC selection (`o_cd`, `o_cdr`) ====================
+    // 4a. `o_cd` (normal order) and `o_cdr` (reversed order) both pass SFV and complete.
+    for (tag, first_bytes, second_bytes) in [("f3_o_cd", &t1, &t2), ("f3_o_cdr", &t2, &t1)] {
+        let (cfg, store, mut job) = make_env(
+            tag,
+            PostProcessLevel::Repair,
+            &[("x.bin", &[1]), ("x.bin", &[1]), ("x.sfv", &[1])],
+        );
+        let sfv_bytes =
+            format!("CD1\\x.bin {t1_crc:08x}\r\nCD2\\x.bin {t2_crc:08x}\r\n").into_bytes();
+        std::fs::write(job.work_dir.join("x.bin"), first_bytes).unwrap();
+        std::fs::write(job.work_dir.join("x.1.bin"), second_bytes).unwrap();
+        std::fs::write(job.work_dir.join("x.sfv"), &sfv_bytes).unwrap();
+
+        mark_intact_1seg(&store, &job.nzo_id, 0, first_bytes.len() as u64);
+        mark_intact_1seg(&store, &job.nzo_id, 1, second_bytes.len() as u64);
+        mark_intact_1seg(&store, &job.nzo_id, 2, sfv_bytes.len() as u64);
+
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            10,
+            (first_bytes.len() + second_bytes.len()) as u64,
+            None,
+            None,
+            None,
+            &NoopPar2Fetcher,
+            &FaultInjector::new(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+        match res {
+            PostProcResult::Completed { final_dir, .. } => {
+                assert_eq!(
+                    std::fs::read(final_dir.join("x.bin")).unwrap(),
+                    *first_bytes
+                );
+                assert_eq!(
+                    std::fs::read(final_dir.join("x.1.bin")).unwrap(),
+                    *second_bytes
+                );
+                assert!(
+                    job.stage_log.iter().any(|s| s.name == "Verify"
+                        && s.actions.iter().any(|a| a == "SFV verified 2 file(s)")),
+                    "{tag}: expected SFV verified 2 file(s), got {:?}",
+                    job.stage_log
+                );
+            }
+            other => panic!("{tag}: expected Completed, got {other:?}"),
+        }
+    }
+
+    // 4b. Negative F3: missing `CD2\x.bin` with IDENTICAL CRC to `CD1\x.bin` (only `x.bin` on
+    //     disk) MUST fail with `SFV target missing: CD2\x.bin`.
+    {
+        let d = tmp.path().join("f3_neg_missing_cd2_same_crc");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("x.bin"), &t1).unwrap();
+        let sfv = d.join("cd.sfv");
+        std::fs::write(
+            &sfv,
+            format!("CD1\\x.bin {t1_crc:08x}\r\nCD2\\x.bin {t1_crc:08x}\r\n"),
+        )
+        .unwrap();
+        let err = verify_sfv_files(&d, &[sfv], &[], true, &HashSet::new())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("SFV target missing: CD2\\x.bin"),
+            "missing CD2 with same CRC unexpected err: {err}"
+        );
+    }
+
+    // 4c. Negative F3: corrupt flattened sibling `x.1.bin` fails with `SFV CRC mismatch`.
+    {
+        let d = tmp.path().join("f3_neg_corrupt_cd2");
+        std::fs::create_dir_all(&d).unwrap();
+        let mut corrupt_t2 = t2.clone();
+        corrupt_t2[64] ^= 0xFF;
+        std::fs::write(d.join("x.bin"), &t1).unwrap();
+        std::fs::write(d.join("x.1.bin"), &corrupt_t2).unwrap();
+        let sfv = d.join("cd.sfv");
+        std::fs::write(
+            &sfv,
+            format!("CD1\\x.bin {t1_crc:08x}\r\nCD2\\x.bin {t2_crc:08x}\r\n"),
+        )
+        .unwrap();
+        let err = verify_sfv_files(&d, &[sfv], &[], true, &HashSet::new())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("SFV CRC mismatch for 'CD2\\x.bin'"),
+            "corrupt CD2 sibling unexpected err: {err}"
+        );
     }
 }

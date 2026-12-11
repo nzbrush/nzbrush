@@ -285,11 +285,32 @@ pub(super) fn is_absent_multivolume_archive_dedup_sibling(
 /// copy of `base_path` (same or smaller length, matching `actual_total_size` when known, and
 /// every `SegmentState::Verified` range—or every non-zero 512-byte block if no verified ranges
 /// are recorded—matches `base_path` byte-for-byte with at least one matched non-zero byte).
+#[cfg(test)]
 pub(super) fn is_content_verified_duplicate_of_base(
     dup_path: &Path,
     base_path: &Path,
     actual_total_size: Option<u64>,
     segs: &[JobSegmentRecord],
+) -> bool {
+    is_content_verified_duplicate_of_base_with_zero_opt(
+        dup_path,
+        base_path,
+        actual_total_size,
+        segs,
+        false,
+    )
+}
+
+/// Like [`is_content_verified_duplicate_of_base`], but when `allow_all_zero_verified` is `true`
+/// (only when an SFV file independently proved `base_path` matches the canonical target's exact
+/// CRC32), allows the verified-segment branch to succeed even if every verified byte is `0x00`
+/// (while still verifying every verified segment byte-for-byte against `base_path`).
+pub(super) fn is_content_verified_duplicate_of_base_with_zero_opt(
+    dup_path: &Path,
+    base_path: &Path,
+    actual_total_size: Option<u64>,
+    segs: &[JobSegmentRecord],
+    allow_all_zero_verified: bool,
 ) -> bool {
     use std::io::{Read, Seek, SeekFrom};
 
@@ -369,7 +390,7 @@ pub(super) fn is_content_verified_duplicate_of_base(
                 rem -= n as u64;
             }
         }
-        return matched_bytes > 0 && matched_nonzero_bytes > 0;
+        return matched_bytes > 0 && (allow_all_zero_verified || matched_nonzero_bytes > 0);
     }
 
     // Fallback when segment offsets/decoded_len were not recorded: verify every non-zero
@@ -680,6 +701,30 @@ fn collect_intact_sibling_candidates(
     }
 
     Ok(map)
+}
+
+fn lookup_intact_siblings<'a>(
+    siblings_map: &'a HashMap<String, Vec<IntactSiblingCandidate>>,
+    f_base_key: &str,
+    f_exact_lower: &str,
+) -> Vec<&'a IntactSiblingCandidate> {
+    let mut candidates: Vec<&IntactSiblingCandidate> = Vec::new();
+    if let Some(list) = siblings_map.get(f_base_key) {
+        candidates.extend(list.iter());
+    }
+    if f_exact_lower != f_base_key {
+        if let Some(list) = siblings_map.get(f_exact_lower) {
+            for cand in list {
+                if !candidates
+                    .iter()
+                    .any(|c| paths_refer_to_same_file(&c.path, &cand.path))
+                {
+                    candidates.push(cand);
+                }
+            }
+        }
+    }
+    candidates
 }
 
 /// Record every source and canonical target path verified or repaired by `vrep` / `rrep` so the
@@ -1739,6 +1784,7 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
     let mut par2_broken_covered_paths: HashSet<PathBuf> = HashSet::new();
     let mut par2_detected_paths: HashSet<PathBuf> = HashSet::new();
     let mut rar_repaired_paths: HashSet<PathBuf> = HashSet::new();
+    let mut sfv_verified_siblings: HashMap<String, PathBuf> = HashMap::new();
     let mut par2_reconstructed_from_scratch_specs: Vec<(String, u64)> = Vec::new();
     let mut missing_obf_index_max_bytes: Vec<u64> = Vec::new();
     let mut any_par2_set_failed = false;
@@ -2847,7 +2893,9 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                     .map_err(|je| NzbError::Par2(format!("SFV worker panicked: {je}")))?;
                     let sfv_elapsed_ms = sfv_start.elapsed().as_millis() as u64;
                     match sfv_res {
-                        Ok(count) => {
+                        Ok(report) => {
+                            let count = report.verified_count;
+                            sfv_verified_siblings = report.verified_sibling_matches;
                             if count > 0 {
                                 verified_ok = true;
                             }
@@ -4113,23 +4161,13 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                     let f_stripped = strip_dedup_filename_suffix(&f.filename);
                     let f_exact_lower = f.filename.replace('\\', "/").to_lowercase();
                     let f_base_key = dedup_base_key(&f.filename);
+                    let f_leaf_lower = Path::new(&f.filename)
+                        .file_name()
+                        .map(|s| s.to_string_lossy().to_lowercase())
+                        .unwrap_or_else(|| f_exact_lower.clone());
 
-                    let mut candidates: Vec<&IntactSiblingCandidate> = Vec::new();
-                    if let Some(list) = siblings_map.get(&f_base_key) {
-                        candidates.extend(list.iter());
-                    }
-                    if f_exact_lower != f_base_key {
-                        if let Some(list) = siblings_map.get(&f_exact_lower) {
-                            for cand in list {
-                                if !candidates
-                                    .iter()
-                                    .any(|c| paths_refer_to_same_file(&c.path, &cand.path))
-                                {
-                                    candidates.push(cand);
-                                }
-                            }
-                        }
-                    }
+                    let candidates =
+                        lookup_intact_siblings(siblings_map, &f_base_key, &f_exact_lower);
 
                     let mut matched_recovery = false;
                     for cand in candidates {
@@ -4148,6 +4186,10 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                             continue;
                         }
 
+                        let sfv_confirms_cand = sfv_verified_siblings
+                            .get(&f_leaf_lower)
+                            .is_some_and(|p| paths_refer_to_same_file(p, &cand.path));
+
                         let dup_p = fpath.clone();
                         let ref_p = cand.path.clone();
                         let actual_total = f.actual_total_size;
@@ -4155,11 +4197,12 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                         let span = tracing::Span::current();
                         let is_dup = tokio::task::spawn_blocking(move || {
                             let _enter = span.enter();
-                            is_content_verified_duplicate_of_base(
+                            is_content_verified_duplicate_of_base_with_zero_opt(
                                 &dup_p,
                                 &ref_p,
                                 actual_total,
                                 &segs_c,
+                                sfv_confirms_cand,
                             )
                         })
                         .await
@@ -4201,11 +4244,134 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                     }
                 }
             } else if !fpath.exists() && allow_dup_cleanup {
+                let f_stripped = strip_dedup_filename_suffix(&f.filename);
+                let f_exact_lower = f.filename.replace('\\', "/").to_lowercase();
+                let f_base_key = dedup_base_key(&f.filename);
+                let f_leaf_lower = Path::new(&f.filename)
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_lowercase())
+                    .unwrap_or_else(|| f_exact_lower.clone());
+
+                // Priority 1: SFV-confirmed absent primary (e.g. `v_dm_miss`, `v_miss@R/U/X`,
+                // `v_case_miss`, `v_sub_miss`) — replace absent primary with the SFV-verified
+                // intact dedup sibling so canonical filenames are published cleanly.
+                if let Some(sfv_sib_path) = sfv_verified_siblings.get(&f_leaf_lower) {
+                    if intact_siblings_by_base.is_none() {
+                        intact_siblings_by_base = Some(collect_intact_sibling_candidates(
+                            store,
+                            &job.nzo_id,
+                            &job.work_dir,
+                            &job_files,
+                            &par2_covered_paths,
+                            &rar_repaired_paths,
+                            &broken_output_files,
+                            &par2_broken_covered_paths,
+                            &par2_detected_paths,
+                            &claimed_protected_paths,
+                        )?);
+                    }
+                    let siblings_map = intact_siblings_by_base
+                        .as_ref()
+                        .expect("intact_siblings_by_base initialized above");
+                    let candidates =
+                        lookup_intact_siblings(siblings_map, &f_base_key, &f_exact_lower);
+                    let mut matched_sfv_sibling = false;
+                    for cand in candidates {
+                        if !paths_refer_to_same_file(&cand.path, sfv_sib_path)
+                            || path_matches_path_set(&reserved_replacement_sources, &cand.path)
+                        {
+                            continue;
+                        }
+                        let cand_is_suffixed_child_of_f =
+                            strip_dedup_filename_suffix(&cand.filename).is_some_and(|b| {
+                                b.replace('\\', "/").to_lowercase() == f_exact_lower
+                            });
+                        if f_stripped.is_none() || cand_is_suffixed_child_of_f {
+                            insert_normalized_path(
+                                &mut reserved_replacement_sources,
+                                cand.path.clone(),
+                            );
+                            verified_primary_replacements.push(VerifiedPrimaryReplacement {
+                                damaged_name: f.filename.clone(),
+                                damaged_file_index: f.file_index,
+                                damaged_path: fpath.clone(),
+                                ref_name: cand.filename.clone(),
+                                ref_file_index: cand.file_index,
+                                ref_path: cand.path.clone(),
+                                incomplete_segs,
+                                total_segs: segs.len(),
+                                ref_is_par2: cand.is_par2_covered,
+                            });
+                            matched_sfv_sibling = true;
+                            break;
+                        }
+                    }
+                    if matched_sfv_sibling {
+                        continue;
+                    }
+                }
+
+                // Priority 2: Multi-volume extracted archive dedup sibling.
                 if is_absent_multivolume_archive_dedup_sibling(
                     &job.work_dir,
                     &f.filename,
                     &archive_source_files,
                 ) {
+                    if job.pp_level == PostProcessLevel::Unpack && f_stripped.is_none() {
+                        if intact_siblings_by_base.is_none() {
+                            intact_siblings_by_base = Some(collect_intact_sibling_candidates(
+                                store,
+                                &job.nzo_id,
+                                &job.work_dir,
+                                &job_files,
+                                &par2_covered_paths,
+                                &rar_repaired_paths,
+                                &broken_output_files,
+                                &par2_broken_covered_paths,
+                                &par2_detected_paths,
+                                &claimed_protected_paths,
+                            )?);
+                        }
+                        let siblings_map = intact_siblings_by_base
+                            .as_ref()
+                            .expect("intact_siblings_by_base initialized above");
+                        let candidates =
+                            lookup_intact_siblings(siblings_map, &f_base_key, &f_exact_lower);
+                        let mut scheduled_rename = false;
+                        for cand in candidates {
+                            if !path_matches_path_set(&archive_source_files, &cand.path)
+                                || path_matches_path_set(&reserved_replacement_sources, &cand.path)
+                            {
+                                continue;
+                            }
+                            let cand_is_suffixed_child_of_f =
+                                strip_dedup_filename_suffix(&cand.filename).is_some_and(|b| {
+                                    b.replace('\\', "/").to_lowercase() == f_exact_lower
+                                });
+                            if cand_is_suffixed_child_of_f {
+                                insert_normalized_path(
+                                    &mut reserved_replacement_sources,
+                                    cand.path.clone(),
+                                );
+                                verified_primary_replacements.push(VerifiedPrimaryReplacement {
+                                    damaged_name: f.filename.clone(),
+                                    damaged_file_index: f.file_index,
+                                    damaged_path: fpath.clone(),
+                                    ref_name: cand.filename.clone(),
+                                    ref_file_index: cand.file_index,
+                                    ref_path: cand.path.clone(),
+                                    incomplete_segs,
+                                    total_segs: segs.len(),
+                                    ref_is_par2: cand.is_par2_covered,
+                                });
+                                scheduled_rename = true;
+                                break;
+                            }
+                        }
+                        if scheduled_rename {
+                            continue;
+                        }
+                    }
                     tracing::info!(
                         component = "postproc",
                         nzo_id = %job.nzo_id,
