@@ -388,8 +388,13 @@ pub struct FileAssembler {
     tentative_size_conflict: Option<String>,
     /// Diagnostic reason if two segments covered overlapping byte ranges with conflicting content.
     overlap_conflict: Option<String>,
-    /// Whether yEnc segment headers exhibited size conflicts (`=ybegin size` mismatch or `end > size`).
+    /// Whether yEnc segment headers exhibited size or CRC32 conflicts (`=ybegin size` mismatch,
+    /// `end > size`, or conflicting `=yend crc32=` values).
     yenc_headers_conflicted: bool,
+    /// Whether segments reported conflicting `=yend crc32=` whole-file CRC32 trailers.
+    declared_file_crc_conflicted: bool,
+    /// Whether any accepted segment lacked a per-part `=yend pcrc32=` (or single-part `crc32=`).
+    has_unverified_part_crc: bool,
     declared_file_crc32: Option<u32>,
     /// Persistent open file handle (opened lazily without truncating existing data).
     open_file: Option<File>,
@@ -429,6 +434,8 @@ impl FileAssembler {
             tentative_size_conflict: None,
             overlap_conflict: None,
             yenc_headers_conflicted: false,
+            declared_file_crc_conflicted: false,
+            has_unverified_part_crc: false,
             declared_file_crc32: None,
             open_file: None,
             pending_cache: BTreeMap::new(),
@@ -938,6 +945,12 @@ impl FileAssembler {
         self.cached_bytes
     }
 
+    /// Record that an accepted segment lacked a per-part `pcrc32=` (or single-part `crc32=`)
+    /// checksum in its `=yend` trailer, keeping whole-file `crc32=` enforcement active on finalize.
+    pub fn mark_missing_part_crc(&mut self) {
+        self.has_unverified_part_crc = true;
+    }
+
     /// Accept a verified decoded segment. Idempotent if the same segment/range was already verified
     /// with identical bounds and CRC32.
     /// Returns `true` if new bytes were accepted, `false` if exact idempotent duplicate.
@@ -1005,6 +1018,7 @@ impl FileAssembler {
             if let Some(prev_fcrc) = self.declared_file_crc32 {
                 if prev_fcrc != fcrc {
                     self.yenc_headers_conflicted = true;
+                    self.declared_file_crc_conflicted = true;
                 }
             }
             self.declared_file_crc32 = Some(fcrc);
@@ -1360,27 +1374,44 @@ impl FileAssembler {
 
         // Verify whole-file CRC32 if declared in yEnc — combine per-segment CRC32s mathematically
         // with ZERO disk re-read whenever verified segments partition [0, total_size) cleanly!
-        // When authoritative PAR2 size governs a stream with conflicted/obfuscated yEnc headers,
-        // whole-file yEnc `crc32=` trailers are untrusted and superseded by PAR2 verification.
-        let verify_whole_crc = self.declared_file_crc32.is_some()
+        // Matches SABnzbd / NZBGet behavior for buggy multi-part posters that write per-part
+        // `crc32=` values or an incorrect whole-file `crc32=` trailer even though every part's
+        // `pcrc32=` verified cleanly and `[0, total_size)` is 100% covered.
+        // Whole-file `crc32=` remains strictly enforced for single-part files and for multi-part
+        // files where any segment lacked `pcrc32=` (unless conflicted or superseded by PAR2).
+        let is_multipart = self.verified_segments.len() > 1;
+        let allow_whole_crc_reread = self.declared_file_crc32.is_some()
+            && !self.declared_file_crc_conflicted
             && !(self.authoritative_size.is_some() && self.yenc_headers_conflicted);
-        let computed_crc32 = if verify_whole_crc {
-            let crc = match self.try_combine_segment_crc32(total_size) {
-                Some(combined) => combined,
-                None => compute_file_crc32(&self.path, &self.metrics)?,
-            };
-            if let Some(expected) = self.declared_file_crc32 {
-                if crc != expected {
+        let computed_crc32 = match self.try_combine_segment_crc32(total_size) {
+            Some(combined) => Some(combined),
+            None if allow_whole_crc_reread => Some(compute_file_crc32(&self.path, &self.metrics)?),
+            None => None,
+        };
+        let enforce_whole_crc =
+            allow_whole_crc_reread && (!is_multipart || self.has_unverified_part_crc);
+        if let (Some(expected), Some(crc)) = (self.declared_file_crc32, computed_crc32) {
+            if crc != expected {
+                if enforce_whole_crc {
                     return Err(NzbError::Integrity(format!(
                         "Whole-file CRC32 mismatch on '{}': expected {expected:08x}, got {crc:08x}",
                         self.path.display()
                     )));
                 }
+                tracing::warn!(
+                    component = "storage",
+                    path = %self.path.display(),
+                    expected_crc32 = %format_args!("{expected:08x}"),
+                    computed_crc32 = %format_args!("{crc:08x}"),
+                    declared_file_crc_conflicted = self.declared_file_crc_conflicted,
+                    yenc_headers_conflicted = self.yenc_headers_conflicted,
+                    authoritative_size = ?self.authoritative_size,
+                    is_multipart,
+                    has_unverified_part_crc = self.has_unverified_part_crc,
+                    "Ignoring mismatched/conflicted yEnc whole-file crc32= trailer; every part pcrc32= verified cleanly and coverage is complete"
+                );
             }
-            Some(crc)
-        } else {
-            None
-        };
+        }
 
         Ok(FileFinalizeReport {
             path: self.path.clone(),
@@ -1415,6 +1446,8 @@ impl FileAssembler {
         self.tentative_yenc_size = total_size;
         self.tentative_size_conflict = None;
         self.overlap_conflict = None;
+        self.declared_file_crc_conflicted = false;
+        self.has_unverified_part_crc = false;
         if let Some(spec) = par2_spec {
             self.authoritative_size = Some(spec.length);
             self.total_size = Some(spec.length);

@@ -1903,6 +1903,7 @@ impl NzbEngine {
                                 }
                             }
 
+                            let missing_part_crc = frame.declared_part_crc32.is_none();
                             match af.assembler.write_segment(
                                 meta.seg_number,
                                 frame_offset,
@@ -1912,6 +1913,9 @@ impl NzbEngine {
                                 frame.declared_file_crc32,
                             ) {
                                 Ok(accepted_new) => {
+                                    if missing_part_crc {
+                                        af.assembler.mark_missing_part_crc();
+                                    }
                                     if starts_with_par2_magic && !af.detected_par2_payload {
                                         af.detected_par2_payload = true;
                                         if af.counted_missing_data_segs > 0 {

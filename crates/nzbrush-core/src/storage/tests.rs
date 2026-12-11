@@ -541,3 +541,219 @@ fn test_authoritative_size_late_revalidation_and_overlap_conflicts() {
         assert!(asm.finalize().is_err());
     }
 }
+
+#[test]
+fn test_multipart_conflicting_per_part_file_crc_without_par2_succeeds() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("z_pc1.bin");
+    let metrics = Arc::new(StorageMetrics::default());
+
+    let payload: Vec<u8> = (0..3072)
+        .map(|i| (((i * 53) ^ (((i >> 8) * 17) + 11)) & 0xFF) as u8)
+        .collect();
+    let whole_crc = crc32fast::hash(&payload);
+    let s1 = payload[0..1024].to_vec();
+    let s2 = payload[1024..2048].to_vec();
+    let s3 = payload[2048..3072].to_vec();
+    let c1 = crc32fast::hash(&s1);
+    let c2 = crc32fast::hash(&s2);
+    let c3 = crc32fast::hash(&s3);
+    assert_ne!(c1, c2);
+    assert_ne!(c2, c3);
+    assert_ne!(c1, c3);
+    assert_ne!(c3, whole_crc);
+
+    // Buggy poster writes `crc32=<part_crc>` on every part without PAR2 (`z_pc1_*`).
+    let mut asm = FileAssembler::new(path.clone(), true, 64 * 1024, metrics.clone());
+    assert!(asm.write_segment(1, 0, s1, c1, 3072, Some(c1)).unwrap());
+    assert!(asm.write_segment(2, 1024, s2, c2, 3072, Some(c2)).unwrap());
+    assert!(asm.write_segment(3, 2048, s3, c3, 3072, Some(c3)).unwrap());
+
+    let fin = asm.finalize().unwrap();
+    assert_eq!(fin.total_size, 3072);
+    assert_eq!(fin.computed_crc32, Some(whole_crc));
+    assert_eq!(metrics.total_bytes_read.load(Ordering::Relaxed), 0);
+    assert_eq!(std::fs::read(&path).unwrap(), payload);
+}
+
+#[test]
+fn test_multipart_non_final_bad_file_crc_order_independent() {
+    let dir = tempdir().unwrap();
+    let payload: Vec<u8> = (0..3072).map(|i| ((i * 37 + 23) & 0xFF) as u8).collect();
+    let whole_crc = crc32fast::hash(&payload);
+    let parts = [
+        (
+            1u32,
+            0u64,
+            payload[0..1024].to_vec(),
+            Some(whole_crc ^ 0xBAD1_0001),
+        ),
+        (2u32, 1024u64, payload[1024..2048].to_vec(), None),
+        (3u32, 2048u64, payload[2048..3072].to_vec(), Some(whole_crc)),
+    ];
+
+    // Forward (1, 2, 3) and reversed (3, 2, 1) arrival orders must both succeed deterministically (`z_pc2_x`).
+    for (label, order) in [("forward", [0usize, 1, 2]), ("reversed", [2usize, 1, 0])] {
+        let path = dir.path().join(format!("z_pc2_{label}.bin"));
+        let metrics = Arc::new(StorageMetrics::default());
+        let mut asm = FileAssembler::new(path.clone(), true, 64 * 1024, metrics.clone());
+        for idx in order {
+            let (seg_no, off, ref bytes, fcrc) = parts[idx];
+            assert!(asm
+                .write_segment(
+                    seg_no,
+                    off,
+                    bytes.clone(),
+                    crc32fast::hash(bytes),
+                    3072,
+                    fcrc
+                )
+                .unwrap());
+        }
+        let fin = asm.finalize().unwrap();
+        assert_eq!(fin.total_size, 3072, "order={label}");
+        assert_eq!(fin.computed_crc32, Some(whole_crc), "order={label}");
+        assert_eq!(
+            metrics.total_bytes_read.load(Ordering::Relaxed),
+            0,
+            "order={label}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), payload, "order={label}");
+    }
+}
+
+#[test]
+fn test_multipart_bad_final_whole_file_crc_with_valid_parts_succeeds() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("y_bcrc.bin");
+    let metrics = Arc::new(StorageMetrics::default());
+
+    let payload: Vec<u8> = (0..3072).map(|i| ((i * 61 + 5) & 0xFF) as u8).collect();
+    let whole_crc = crc32fast::hash(&payload);
+    let bogus_whole_crc = whole_crc ^ 0xDEAD_BEEF;
+
+    // Only the final part declares a wrong whole-file `crc32=`, while every part verified `pcrc32=`.
+    let mut asm = FileAssembler::new(path.clone(), true, 64 * 1024, metrics.clone());
+    let s1 = payload[0..1024].to_vec();
+    let s2 = payload[1024..2048].to_vec();
+    let s3 = payload[2048..3072].to_vec();
+    assert!(asm
+        .write_segment(1, 0, s1.clone(), crc32fast::hash(&s1), 3072, None)
+        .unwrap());
+    assert!(asm
+        .write_segment(2, 1024, s2.clone(), crc32fast::hash(&s2), 3072, None)
+        .unwrap());
+    assert!(asm
+        .write_segment(
+            3,
+            2048,
+            s3.clone(),
+            crc32fast::hash(&s3),
+            3072,
+            Some(bogus_whole_crc)
+        )
+        .unwrap());
+
+    let fin = asm.finalize().unwrap();
+    assert_eq!(fin.total_size, 3072);
+    assert_eq!(fin.computed_crc32, Some(whole_crc));
+    assert_eq!(fin.declared_crc32, Some(bogus_whole_crc));
+    assert_eq!(metrics.total_bytes_read.load(Ordering::Relaxed), 0);
+    assert_eq!(std::fs::read(&path).unwrap(), payload);
+}
+
+#[test]
+fn test_multipart_missing_part_crc_still_enforces_whole_file_crc() {
+    let dir = tempdir().unwrap();
+    let payload: Vec<u8> = (0..3072).map(|i| ((i * 19 + 7) & 0xFF) as u8).collect();
+    let whole_crc = crc32fast::hash(&payload);
+    let bogus_whole_crc = whole_crc ^ 0x1234_5678;
+
+    // Negative control 1: if any multi-part segment lacked `pcrc32=`, a mismatched non-conflicting
+    // whole-file `crc32=` must still fail `finalize()`.
+    {
+        let path = dir.path().join("missing_pcrc_bad.bin");
+        let metrics = Arc::new(StorageMetrics::default());
+        let mut asm = FileAssembler::new(path, true, 64 * 1024, metrics);
+        let s1 = payload[0..1024].to_vec();
+        let s2 = payload[1024..2048].to_vec();
+        let s3 = payload[2048..3072].to_vec();
+        assert!(asm
+            .write_segment(1, 0, s1.clone(), crc32fast::hash(&s1), 3072, None)
+            .unwrap());
+        assert!(asm
+            .write_segment(2, 1024, s2.clone(), crc32fast::hash(&s2), 3072, None)
+            .unwrap());
+        asm.mark_missing_part_crc();
+        assert!(asm
+            .write_segment(
+                3,
+                2048,
+                s3.clone(),
+                crc32fast::hash(&s3),
+                3072,
+                Some(bogus_whole_crc)
+            )
+            .unwrap());
+
+        let err = asm.finalize().unwrap_err();
+        assert!(
+            err.to_string().contains("Whole-file CRC32 mismatch"),
+            "got {err}"
+        );
+    }
+
+    // Matching whole-file `crc32=` still succeeds even when a part lacked `pcrc32=`.
+    {
+        let path = dir.path().join("missing_pcrc_ok.bin");
+        let metrics = Arc::new(StorageMetrics::default());
+        let mut asm = FileAssembler::new(path.clone(), true, 64 * 1024, metrics);
+        let s1 = payload[0..1024].to_vec();
+        let s2 = payload[1024..2048].to_vec();
+        let s3 = payload[2048..3072].to_vec();
+        assert!(asm
+            .write_segment(1, 0, s1.clone(), crc32fast::hash(&s1), 3072, None)
+            .unwrap());
+        assert!(asm
+            .write_segment(2, 1024, s2.clone(), crc32fast::hash(&s2), 3072, None)
+            .unwrap());
+        asm.mark_missing_part_crc();
+        assert!(asm
+            .write_segment(
+                3,
+                2048,
+                s3.clone(),
+                crc32fast::hash(&s3),
+                3072,
+                Some(whole_crc)
+            )
+            .unwrap());
+
+        let fin = asm.finalize().unwrap();
+        assert_eq!(fin.computed_crc32, Some(whole_crc));
+        assert_eq!(std::fs::read(&path).unwrap(), payload);
+    }
+}
+
+#[test]
+fn test_single_part_wrong_declared_file_crc_still_fails() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("single_part_bad_crc.bin");
+    let metrics = Arc::new(StorageMetrics::default());
+
+    let payload: Vec<u8> = (0..1024).map(|i| ((i * 29 + 3) & 0xFF) as u8).collect();
+    let whole_crc = crc32fast::hash(&payload);
+    let bogus_crc = whole_crc ^ 0xCAFE_BABE;
+
+    // Negative control 2: single-part file with wrong whole-file `crc32=` must still fail `finalize()`.
+    let mut asm = FileAssembler::new(path, true, 64 * 1024, metrics);
+    assert!(asm
+        .write_segment(1, 0, payload, whole_crc, 1024, Some(bogus_crc))
+        .unwrap());
+
+    let err = asm.finalize().unwrap_err();
+    assert!(
+        err.to_string().contains("Whole-file CRC32 mismatch"),
+        "got {err}"
+    );
+}

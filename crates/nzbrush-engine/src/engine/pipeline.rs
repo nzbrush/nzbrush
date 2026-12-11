@@ -2316,6 +2316,7 @@ impl EnginePar2Fetcher {
 
                 if let Some(frame) = decoded_frame {
                     let decoded_len = frame.data.len() as u64;
+                    let missing_part_crc = frame.declared_part_crc32.is_none();
                     if let Ok(accepted_new) = assemblers[meta.vol_idx].write_segment(
                         meta.seg_number,
                         frame.offset,
@@ -2324,6 +2325,9 @@ impl EnginePar2Fetcher {
                         frame.total_size,
                         frame.declared_file_crc32,
                     ) {
+                        if missing_part_crc {
+                            assemblers[meta.vol_idx].mark_missing_part_crc();
+                        }
                         verified_batches[meta.vol_idx].push((
                             meta.seg_number,
                             frame.offset,
