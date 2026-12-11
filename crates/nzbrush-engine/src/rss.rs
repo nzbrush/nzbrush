@@ -62,75 +62,24 @@ pub fn parse_rss_xml(xml: &str) -> Result<Vec<ParsedRssEntry>> {
     let mut text_buf = String::new();
 
     loop {
-        match reader.read_event() {
-            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
-                let is_empty =
-                    matches!(e.name().as_ref(), b"enclosure" | b"newznab:attr" | b"attr");
-                let local = String::from_utf8_lossy(e.local_name().as_ref()).to_ascii_lowercase();
-                if local == "item" {
-                    in_item = true;
-                    title.clear();
-                    link.clear();
-                    enclosure_url.clear();
-                    guid.clear();
-                    category.clear();
-                    pub_date = 0;
-                    size_bytes = 0;
-                } else if in_item {
-                    if local == "enclosure" {
-                        for attr in e.attributes().flatten() {
-                            let k = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
-                            let v = attr
-                                .unescape_value()
-                                .map(|s| s.into_owned())
-                                .unwrap_or_default();
-                            if k == "url" && !v.is_empty() {
-                                enclosure_url = v;
-                            } else if k == "length" {
-                                if let Ok(sz) = v.parse::<u64>() {
-                                    size_bytes = sz;
-                                }
-                            }
-                        }
-                    } else if local == "attr" {
-                        let mut aname = String::new();
-                        let mut aval = String::new();
-                        for attr in e.attributes().flatten() {
-                            let k = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
-                            let v = attr
-                                .unescape_value()
-                                .map(|s| s.into_owned())
-                                .unwrap_or_default();
-                            if k == "name" {
-                                aname = v.to_ascii_lowercase();
-                            } else if k == "value" {
-                                aval = v;
-                            }
-                        }
-                        if aname == "size" {
-                            if let Ok(sz) = aval.parse::<u64>() {
-                                size_bytes = sz;
-                            }
-                        } else if aname == "category" && category.is_empty() {
-                            category = aval;
-                        }
-                    } else if !is_empty {
-                        cur_tag = local;
-                        text_buf.clear();
-                    }
-                }
-            }
+        let (e, is_empty_event) = match reader.read_event() {
+            Ok(Event::Start(e)) => (e, false),
+            Ok(Event::Empty(e)) => (e, true),
             Ok(Event::Text(e)) => {
                 if in_item && !cur_tag.is_empty() {
-                    if let Ok(t) = e.unescape() {
-                        text_buf.push_str(&t);
-                    }
+                    let s = e
+                        .unescape()
+                        .map(|t| t.into_owned())
+                        .unwrap_or_else(|_| unescape_xml_lenient(&String::from_utf8_lossy(e.as_ref())));
+                    text_buf.push_str(&s);
                 }
+                continue;
             }
             Ok(Event::CData(e)) => {
                 if in_item && !cur_tag.is_empty() {
                     text_buf.push_str(&String::from_utf8_lossy(e.as_ref()));
                 }
+                continue;
             }
             Ok(Event::End(e)) => {
                 let local = String::from_utf8_lossy(e.local_name().as_ref()).to_ascii_lowercase();
@@ -184,14 +133,117 @@ pub fn parse_rss_xml(xml: &str) -> Result<Vec<ParsedRssEntry>> {
                     cur_tag.clear();
                     text_buf.clear();
                 }
+                continue;
             }
             Ok(Event::Eof) => break,
             Err(e) => return Err(NzbError::Parse(format!("RSS XML error: {e}"))),
-            _ => {}
+            _ => continue,
+        };
+
+        let local = String::from_utf8_lossy(e.local_name().as_ref()).to_ascii_lowercase();
+        if local == "item" {
+            if !is_empty_event {
+                in_item = true;
+                cur_tag.clear();
+                text_buf.clear();
+                title.clear();
+                link.clear();
+                enclosure_url.clear();
+                guid.clear();
+                category.clear();
+                pub_date = 0;
+                size_bytes = 0;
+            }
+        } else if in_item {
+            if local == "enclosure" {
+                for attr in e.attributes().flatten() {
+                    let k = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
+                    let v = attr
+                        .unescape_value()
+                        .map(|s| s.into_owned())
+                        .unwrap_or_else(|_| {
+                            unescape_xml_lenient(&String::from_utf8_lossy(attr.value.as_ref()))
+                        });
+                    if k == "url" && !v.is_empty() {
+                        enclosure_url = v;
+                    } else if k == "length" {
+                        if let Ok(sz) = v.parse::<u64>() {
+                            size_bytes = sz;
+                        }
+                    }
+                }
+            } else if local == "attr" {
+                let mut aname = String::new();
+                let mut aval = String::new();
+                for attr in e.attributes().flatten() {
+                    let k = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
+                    let v = attr
+                        .unescape_value()
+                        .map(|s| s.into_owned())
+                        .unwrap_or_else(|_| {
+                            unescape_xml_lenient(&String::from_utf8_lossy(attr.value.as_ref()))
+                        });
+                    if k == "name" {
+                        aname = v.to_ascii_lowercase();
+                    } else if k == "value" {
+                        aval = v;
+                    }
+                }
+                if aname == "size" {
+                    if let Ok(sz) = aval.parse::<u64>() {
+                        size_bytes = sz;
+                    }
+                } else if aname == "category" && category.is_empty() {
+                    category = aval;
+                }
+            } else if !is_empty_event {
+                cur_tag = local;
+                text_buf.clear();
+            }
         }
     }
 
     Ok(entries)
+}
+
+fn unescape_xml_lenient(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(amp_idx) = rest.find('&') {
+        out.push_str(&rest[..amp_idx]);
+        let after = &rest[amp_idx + 1..];
+        if let Some(semi) = after.find(';') {
+            let entity = &after[..semi];
+            if !entity.is_empty() && entity.len() <= 16 && !entity.contains(['&', ' ', '\t', '\r', '\n']) {
+                let decoded = match entity {
+                    "amp" => Some('&'),
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    "quot" => Some('"'),
+                    "apos" => Some('\''),
+                    _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                        u32::from_str_radix(&entity[2..], 16)
+                            .ok()
+                            .and_then(char::from_u32)
+                    }
+                    _ if entity.starts_with('#') => entity[1..]
+                        .parse::<u32>()
+                        .ok()
+                        .and_then(char::from_u32),
+                    _ => None,
+                };
+                if let Some(ch) = decoded {
+                    out.push(ch);
+                    rest = &after[semi + 1..];
+                    continue;
+                }
+            }
+        }
+        out.push('&');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Evaluate ordered RSS filter rules on an entry.
@@ -485,6 +537,7 @@ async fn fetch_single_rss_url(
     feed_name: &str,
     url: &str,
 ) -> Result<Vec<ParsedRssEntry>> {
+    let url = url.trim();
     let client = build_http_client(&cfg.proxy, url, 20)?;
     let resp = client.get(url).send().await.map_err(|e| {
         NzbError::Storage(format!(
@@ -554,4 +607,36 @@ pub fn reevaluate_stored_feed_items(
         }
     }
     Ok(matched)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_rss_xml_handles_unescaped_ampersands_and_inline_empty_elements() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/">
+  <channel>
+    <item>
+      <title>Tom & Jerry <br/> S01E01 &quot;Pilot&quot;</title>
+      <guid>item-1&sub=2</guid>
+      <enclosure url="https://idx.example/get?id=1&apikey=secret&cat=5000" length="1048576" type="application/x-nzb" />
+      <newznab:attr name="category" value="TV & Animation" />
+      <newznab:attr name="size" value="2097152" />
+    </item>
+  </channel>
+</rss>"#;
+
+        let entries = parse_rss_xml(xml).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].title, "Tom & Jerry  S01E01 \"Pilot\"");
+        assert_eq!(entries[0].guid, "item-1&sub=2");
+        assert_eq!(
+            entries[0].url,
+            "https://idx.example/get?id=1&apikey=secret&cat=5000"
+        );
+        assert_eq!(entries[0].category, "TV & Animation");
+        assert_eq!(entries[0].size_bytes, 2_097_152);
+    }
 }

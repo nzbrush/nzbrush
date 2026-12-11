@@ -62,9 +62,23 @@ pub struct ProxyRouteExplanation {
     pub reason: String,
 }
 
+fn is_https_url(url: &str) -> bool {
+    url.trim()
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+}
+
+fn is_http_or_https_url(url: &str) -> bool {
+    let t = url.trim();
+    t.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        || t.get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+}
+
 /// Explain the exact effective HTTP route selected by [`build_http_client`] for `target_url`,
 /// with proxy credentials redacted.
 pub fn explain_http_proxy_route(proxy: &ProxyConfig, target_url: &str) -> ProxyRouteExplanation {
+    let target_url = target_url.trim();
     let parsed_target = Url::parse(target_url).ok();
     let target_host = parsed_target
         .as_ref()
@@ -136,7 +150,7 @@ pub fn explain_http_proxy_route(proxy: &ProxyConfig, target_url: &str) -> ProxyR
                 };
             }
         }
-        let is_https = target_url.starts_with("https://");
+        let is_https = is_https_url(target_url);
         let selected = if is_https {
             proxy
                 .https_proxy
@@ -193,21 +207,13 @@ pub fn build_http_client(
     target_url: &str,
     timeout_secs: u64,
 ) -> Result<reqwest::Client> {
+    let target_url = target_url.trim();
     let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(timeout_secs.max(1)))
         .gzip(true)
         // Always disable implicit OS GUI proxy auto-discovery so proxy routing is 100% deterministic
         // from `ProxyConfig` and standard proxy environment variables.
         .no_proxy();
-
-    let parsed_target = Url::parse(target_url).ok();
-    let target_host = parsed_target
-        .as_ref()
-        .and_then(|u| u.host_str().map(String::from))
-        .unwrap_or_default();
-    let target_port = parsed_target
-        .as_ref()
-        .and_then(|u| u.port_or_known_default());
 
     let has_explicit_socks = proxy
         .socks5_url
@@ -226,60 +232,125 @@ pub fn build_http_client(
         .unwrap_or(false);
     let has_explicit_proxy = has_explicit_socks || has_explicit_http || has_explicit_https;
 
-    let env_no_proxy = if has_explicit_proxy {
-        Vec::new()
-    } else {
-        parse_env_no_proxy()
-    };
+    // Attach `reqwest::Proxy` + `reqwest::NoProxy` unconditionally (unless `*` bypasses all hosts)
+    // even when the initial `target_url` matches `no_proxy` (e.g. local `127.0.0.1` Prowlarr), so
+    // the initial request bypasses the proxy while a `302` redirect to an external indexer routes
+    // through the configured proxy.
+    if has_explicit_proxy {
+        let all_bypassed = proxy.no_proxy.iter().any(|s| s.trim() == "*");
+        if !all_bypassed {
+            let no_proxy_csv: String = proxy
+                .no_proxy
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(",");
+            let reqwest_no_proxy = if no_proxy_csv.is_empty() {
+                None
+            } else {
+                reqwest::NoProxy::from_string(&no_proxy_csv)
+            };
 
-    let bypassed = !target_host.is_empty()
-        && (is_no_proxy(&target_host, &proxy.no_proxy)
-            || is_env_no_proxy(&target_host, target_port, &env_no_proxy));
-
-    if !bypassed {
-        if has_explicit_proxy {
-            if let Some(ref socks) = proxy.socks5_url {
-                if !socks.trim().is_empty() {
-                    // Force remote DNS resolution by using socks5h:// when socks5:// is given
-                    let normalized = normalize_socks5_url(socks);
-                    let safe_proxy = redact_url_secrets(&normalized);
-                    let p = reqwest::Proxy::all(&normalized).map_err(|e| {
+            if let Some(socks) = proxy.socks5_url.as_deref().filter(|s| !s.trim().is_empty()) {
+                // Force remote DNS resolution by using socks5h:// when socks5:// is given
+                let normalized = normalize_socks5_url(socks);
+                let safe_proxy = redact_url_secrets(&normalized);
+                let p = reqwest::Proxy::all(&normalized)
+                    .map_err(|e| {
                         let clean = sanitize_reqwest_error(e, &normalized, &safe_proxy);
                         NzbError::Config(format!("Invalid SOCKS5 proxy URL {safe_proxy}: {clean}"))
-                    })?;
-                    builder = builder.proxy(p);
-                }
+                    })?
+                    .no_proxy(reqwest_no_proxy);
+                builder = builder.proxy(p);
             } else {
-                let is_https = target_url.starts_with("https://");
-                let selected = if is_https {
-                    proxy
-                        .https_proxy
-                        .as_deref()
-                        .filter(|s| !s.trim().is_empty())
-                        .or_else(|| proxy.http_proxy.as_deref().filter(|s| !s.trim().is_empty()))
-                } else {
-                    proxy.http_proxy.as_deref().filter(|s| !s.trim().is_empty())
-                };
-                if let Some(pu) = selected {
+                let http_pu = proxy.http_proxy.as_deref().filter(|s| !s.trim().is_empty());
+                let https_pu = proxy
+                    .https_proxy
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .or(http_pu);
+                if let Some(pu) = http_pu {
                     let normalized = normalize_socks5_url(pu);
                     let safe_proxy = redact_url_secrets(&normalized);
-                    let p = reqwest::Proxy::all(&normalized).map_err(|e| {
-                        let clean = sanitize_reqwest_error(e, &normalized, &safe_proxy);
-                        NzbError::Config(format!("Invalid HTTP proxy URL {safe_proxy}: {clean}"))
-                    })?;
+                    let p = reqwest::Proxy::http(&normalized)
+                        .map_err(|e| {
+                            let clean = sanitize_reqwest_error(e, &normalized, &safe_proxy);
+                            NzbError::Config(format!(
+                                "Invalid HTTP proxy URL {safe_proxy}: {clean}"
+                            ))
+                        })?
+                        .no_proxy(reqwest_no_proxy.clone());
+                    builder = builder.proxy(p);
+                }
+                if let Some(pu) = https_pu {
+                    let normalized = normalize_socks5_url(pu);
+                    let safe_proxy = redact_url_secrets(&normalized);
+                    let p = reqwest::Proxy::https(&normalized)
+                        .map_err(|e| {
+                            let clean = sanitize_reqwest_error(e, &normalized, &safe_proxy);
+                            NzbError::Config(format!(
+                                "Invalid HTTP proxy URL {safe_proxy}: {clean}"
+                            ))
+                        })?
+                        .no_proxy(reqwest_no_proxy);
                     builder = builder.proxy(p);
                 }
             }
-        } else if let Some(env_proxy) = resolve_env_proxy(target_url) {
-            let normalized = normalize_socks5_url(&env_proxy);
-            let safe_proxy = redact_url_secrets(&normalized);
-            let p = reqwest::Proxy::all(&normalized).map_err(|e| {
-                let clean = sanitize_reqwest_error(e, &normalized, &safe_proxy);
-                NzbError::Config(format!(
-                    "Invalid environment proxy URL {safe_proxy}: {clean}"
-                ))
-            })?;
-            builder = builder.proxy(p);
+        }
+    } else {
+        let mut combined_no_proxy: Vec<String> = proxy
+            .no_proxy
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        for entry in parse_env_no_proxy() {
+            if !combined_no_proxy
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&entry))
+            {
+                combined_no_proxy.push(entry);
+            }
+        }
+        let all_env_bypassed = combined_no_proxy.iter().any(|s| s == "*");
+        let _ = target_url;
+        if !all_env_bypassed {
+            let env_np = if combined_no_proxy.is_empty() {
+                None
+            } else {
+                reqwest::NoProxy::from_string(&combined_no_proxy.join(","))
+            };
+            let env_http =
+                env_var_nonempty(&["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]);
+            let env_https =
+                env_var_nonempty(&["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]);
+            if let Some(pu) = env_http {
+                let normalized = normalize_socks5_url(&pu);
+                let safe_proxy = redact_url_secrets(&normalized);
+                let p = reqwest::Proxy::http(&normalized)
+                    .map_err(|e| {
+                        let clean = sanitize_reqwest_error(e, &normalized, &safe_proxy);
+                        NzbError::Config(format!(
+                            "Invalid environment proxy URL {safe_proxy}: {clean}"
+                        ))
+                    })?
+                    .no_proxy(env_np.clone());
+                builder = builder.proxy(p);
+            }
+            if let Some(pu) = env_https {
+                let normalized = normalize_socks5_url(&pu);
+                let safe_proxy = redact_url_secrets(&normalized);
+                let p = reqwest::Proxy::https(&normalized)
+                    .map_err(|e| {
+                        let clean = sanitize_reqwest_error(e, &normalized, &safe_proxy);
+                        NzbError::Config(format!(
+                            "Invalid environment proxy URL {safe_proxy}: {clean}"
+                        ))
+                    })?
+                    .no_proxy(env_np);
+                builder = builder.proxy(p);
+            }
         }
     }
 
@@ -290,8 +361,11 @@ pub fn build_http_client(
 
 fn normalize_socks5_url(raw: &str) -> String {
     let trimmed = raw.trim();
-    if trimmed.starts_with("socks5://") {
-        trimmed.replacen("socks5://", "socks5h://", 1)
+    if trimmed
+        .get(..9)
+        .is_some_and(|p| p.eq_ignore_ascii_case("socks5://"))
+    {
+        format!("socks5h://{}", &trimmed[9..])
     } else {
         trimmed.to_string()
     }
@@ -310,7 +384,7 @@ fn env_var_nonempty(names: &[&str]) -> Option<String> {
 }
 
 fn resolve_env_proxy(target_url: &str) -> Option<String> {
-    let is_https = target_url.starts_with("https://");
+    let is_https = is_https_url(target_url);
     if is_https {
         env_var_nonempty(&["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"])
     } else {
@@ -407,7 +481,13 @@ async fn fetch_nzb_url_with_limit(
     base_backoff_ms: u64,
     max_bytes: usize,
 ) -> Result<FetchedNzb> {
+    let url = url.trim();
     let safe_url = redact_url_secrets(url);
+    if !is_http_or_https_url(url) {
+        return Err(NzbError::Config(format!(
+            "Unsupported URL scheme for {safe_url}; expected http:// or https://"
+        )));
+    }
     let route = explain_http_proxy_route(proxy, url);
     let client = build_http_client(proxy, url, 30).inspect_err(|e| {
         tracing::warn!(
@@ -451,12 +531,8 @@ async fn fetch_nzb_url_with_limit(
                     let category_headers = extract_category_headers(&headers);
                     let dnzb_failure_url = header_str(&headers, "x-dnzb-failure");
                     let dnzb_password = header_str(&headers, "x-dnzb-password");
-                    let filename = extract_content_disposition_filename(&headers).or_else(|| {
-                        Url::parse(url)
-                            .ok()
-                            .and_then(|u| u.path_segments()?.next_back().map(String::from))
-                            .filter(|s| !s.is_empty())
-                    });
+                    let filename = extract_content_disposition_filename(&headers)
+                        .or_else(|| derive_url_filename(url, resp.url()));
                     if is_dnzb_error_header(dnzb_rcode.as_deref(), dnzb_rtext.as_deref()) {
                         tracing::warn!(
                             component = "http",
@@ -667,16 +743,178 @@ fn extract_category_headers(headers: &reqwest::header::HeaderMap) -> Vec<String>
 
 fn extract_content_disposition_filename(headers: &reqwest::header::HeaderMap) -> Option<String> {
     let cd = header_str(headers, "content-disposition")?;
-    for part in cd.split(';') {
+    parse_content_disposition_filename(&cd)
+}
+
+fn parse_content_disposition_filename(cd: &str) -> Option<String> {
+    let mut filename_star: Option<String> = None;
+    let mut filename_plain: Option<String> = None;
+
+    for part in split_semicolon_quote_aware(cd) {
         let trimmed = part.trim();
-        if let Some(rest) = trimmed.strip_prefix("filename=") {
-            let clean = rest.trim_matches('"').trim_matches('\'').trim();
+        let Some((raw_key, raw_val)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = raw_key.trim();
+        let val = raw_val.trim();
+        if key.eq_ignore_ascii_case("filename*") {
+            let unquoted = unquote_cd_value(val);
+            if let Some(decoded) = decode_rfc5987_value(&unquoted) {
+                let clean = decoded.trim();
+                if !clean.is_empty() {
+                    filename_star = Some(clean.to_string());
+                }
+            }
+        } else if key.eq_ignore_ascii_case("filename") && filename_plain.is_none() {
+            let clean = unquote_cd_value(val);
+            let clean = clean.trim();
             if !clean.is_empty() {
-                return Some(clean.to_string());
+                filename_plain = Some(clean.to_string());
             }
         }
     }
-    None
+
+    filename_star.or(filename_plain)
+}
+
+fn split_semicolon_quote_aware(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut start = 0usize;
+    for (idx, ch) in s.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_quotes {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quotes = false;
+            }
+        } else if ch == '"' {
+            in_quotes = true;
+        } else if ch == ';' {
+            parts.push(&s[start..idx]);
+            start = idx + 1;
+        }
+    }
+    parts.push(&s[start..]);
+    parts
+}
+
+fn unquote_cd_value(val: &str) -> String {
+    let trimmed = val.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut escaped = false;
+        for ch in inner.chars() {
+            if escaped {
+                out.push(ch);
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else {
+                out.push(ch);
+            }
+        }
+        if escaped {
+            out.push('\\');
+        }
+        out
+    } else if trimmed.len() >= 2 && trimmed.starts_with('\'') && trimmed.ends_with('\'') {
+        trimmed[1..trimmed.len() - 1].to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn decode_rfc5987_value(val: &str) -> Option<String> {
+    let (charset, rest) = match val.split_once('\'') {
+        Some((cs, after_first)) => match after_first.split_once('\'') {
+            Some((_lang, encoded)) => (cs.trim(), encoded),
+            None => ("utf-8", val),
+        },
+        None => ("utf-8", val),
+    };
+    let raw_bytes = percent_decode_bytes(rest);
+    if charset.eq_ignore_ascii_case("iso-8859-1") || charset.eq_ignore_ascii_case("latin1") {
+        Some(raw_bytes.into_iter().map(|b| b as char).collect())
+    } else {
+        Some(
+            String::from_utf8(raw_bytes)
+                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
+        )
+    }
+}
+
+fn percent_decode_bytes(s: &str) -> Vec<u8> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn url_last_path_filename(u: &Url) -> Option<String> {
+    let seg = u.path_segments()?.rfind(|s| !s.is_empty())?;
+    let decoded = percent_decode_bytes(seg);
+    let s = String::from_utf8(decoded).unwrap_or_else(|_| seg.to_string());
+    let trimmed = s.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn has_nzb_or_container_ext(name: &str) -> bool {
+    let l = name.to_ascii_lowercase();
+    l.ends_with(".nzb")
+        || l.ends_with(".gz")
+        || l.ends_with(".gzip")
+        || l.ends_with(".bz2")
+        || l.ends_with(".zip")
+        || l.ends_with(".7z")
+        || l.ends_with(".rar")
+}
+
+fn derive_url_filename(initial_url: &str, final_url: &Url) -> Option<String> {
+    let final_seg = url_last_path_filename(final_url);
+    let init_seg = Url::parse(initial_url)
+        .ok()
+        .as_ref()
+        .and_then(url_last_path_filename);
+    if final_seg
+        .as_deref()
+        .is_some_and(has_nzb_or_container_ext)
+    {
+        return final_seg;
+    }
+    if init_seg
+        .as_deref()
+        .is_some_and(has_nzb_or_container_ext)
+    {
+        return init_seg;
+    }
+    final_seg.or(init_seg)
 }
 
 #[cfg(test)]
@@ -1226,5 +1464,125 @@ mod tests {
         assert_eq!(parsed_raw_gz.document.files[0].filename, "release.bin");
 
         srv.abort();
+    }
+
+    #[test]
+    fn content_disposition_quote_aware_and_rfc5987_and_case_insensitive_scheme() {
+        use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+
+        // Embedded semicolon + escaped quote inside quoted filename
+        let mut h1 = HeaderMap::new();
+        h1.insert(
+            HeaderName::from_static("content-disposition"),
+            HeaderValue::from_static("attachment; FILENAME=\"Movie; Part 1 {{Pw;1}}.nzb\""),
+        );
+        assert_eq!(
+            extract_content_disposition_filename(&h1).as_deref(),
+            Some("Movie; Part 1 {{Pw;1}}.nzb")
+        );
+
+        // RFC 5987 `filename*` takes precedence over legacy `filename` fallback
+        let mut h2 = HeaderMap::new();
+        h2.insert(
+            HeaderName::from_static("content-disposition"),
+            HeaderValue::from_static(
+                "attachment; filename=\"fallback.nzb\"; filename*=UTF-8''%E6%B5%8B%E8%AF%95%20Release%7B%7BSecret%7D%7D.nzb",
+            ),
+        );
+        assert_eq!(
+            extract_content_disposition_filename(&h2).as_deref(),
+            Some("测试 Release{{Secret}}.nzb")
+        );
+
+        // Case-insensitive & trimmed HTTP/HTTPS scheme routing
+        let proxy = ProxyConfig {
+            https_proxy: Some("SOCKS5://127.0.0.1:1080".into()),
+            ..Default::default()
+        };
+        let route = explain_http_proxy_route(&proxy, "  HTTPS://indexer.example/get.nzb  ");
+        assert_eq!(route.mode, "https_proxy");
+        assert_eq!(route.proxy_url.as_deref(), Some("socks5h://127.0.0.1:1080"));
+        assert!(is_http_or_https_url("  HTTP://example.com/a.nzb "));
+        assert!(is_http_or_https_url("HtTpS://example.com/a.nzb"));
+        assert!(!is_http_or_https_url("ftp://example.com/a.nzb"));
+    }
+
+    #[tokio::test]
+    async fn fetch_nzb_url_local_no_proxy_302_redirect_uses_proxy_and_redirect_filename() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let direct_hits = Arc::new(AtomicUsize::new(0));
+        let proxy_hits = Arc::new(AtomicUsize::new(0));
+
+        // 1. Simulated HTTP forward proxy serving `http://external-indexer.invalid/...`
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+        let proxy_hits_srv = Arc::clone(&proxy_hits);
+        let proxy_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = proxy_listener.accept().await else {
+                    break;
+                };
+                let proxy_hits_srv = Arc::clone(&proxy_hits_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    assert!(
+                        req.starts_with("GET http://external-indexer.invalid/"),
+                        "expected forward-proxy request for external host, got: {req}"
+                    );
+                    proxy_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    let body = b"<nzb/>";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/x-nzb\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.write_all(body).await;
+                });
+            }
+        });
+
+        // 2. Local Prowlarr-like redirector on `127.0.0.1` (bypassed via `no_proxy`)
+        let local_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local_port = local_listener.local_addr().unwrap().port();
+        let direct_hits_srv = Arc::clone(&direct_hits);
+        let local_srv = tokio::spawn(async move {
+            let Ok((mut sock, _)) = local_listener.accept().await else {
+                return;
+            };
+            direct_hits_srv.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 2048];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(
+                req.starts_with("GET /1/dl?"),
+                "local 127.0.0.1 target must bypass proxy and send origin-form GET, got: {req}"
+            );
+            let resp = "HTTP/1.1 302 Found\r\nLocation: http://external-indexer.invalid/files/Redirected.Movie%7B%7BPw77%7D%7D.nzb\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+
+        let proxy = ProxyConfig {
+            http_proxy: Some(format!("http://127.0.0.1:{proxy_port}")),
+            no_proxy: vec!["127.0.0.1".into()],
+            ..Default::default()
+        };
+        let url = format!("  HTTP://127.0.0.1:{local_port}/1/dl?apikey=LocalKey  ");
+        let fetched = fetch_nzb_url(&url, &proxy, 1, 10).await.unwrap();
+        assert_eq!(direct_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            fetched.filename.as_deref(),
+            Some("Redirected.Movie{{Pw77}}.nzb")
+        );
+        assert_eq!(fetched.bytes, b"<nzb/>");
+
+        local_srv.abort();
+        proxy_srv.abort();
     }
 }
