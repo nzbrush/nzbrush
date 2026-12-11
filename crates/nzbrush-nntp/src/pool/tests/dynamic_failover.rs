@@ -1374,3 +1374,62 @@ async fn test_flush_group_stragglers_whitebox_routes_without_polluting_tried_pro
     assert!(matches!(res1.outcome, Err(NntpError::ArticleNotFound)));
     assert_eq!(res1.tried_providers, vec!["prov_a".to_string()]);
 }
+
+#[tokio::test]
+async fn stat_auth_lock_on_equal_primary_survives_dynamic_failover() {
+    let mut bad = MockServerState::new(HashMap::new());
+    Arc::get_mut(&mut bad).unwrap().auth_fail_502 = true;
+    let (port, bad_server) = spawn_mock_nntp(bad).await;
+    let mut locked = make_server_cfg("locked", port, 0, 1, 1);
+    locked.username = "alice".into();
+    locked.password = "wrong".into();
+    let mut bodies = HashMap::new();
+    bodies.insert("<hit@test>".to_owned(), b"ok\r\n".to_vec());
+    let (peer_port, peer_server) = spawn_mock_nntp(MockServerState::new(bodies)).await;
+    let peer = make_server_cfg("peer", peer_port, 0, 1, 1);
+    let pool = Arc::new(ProviderPool::new(
+        vec![locked, peer],
+        ProxyConfig::default(),
+        1,
+        1,
+        0,
+        &[],
+    ));
+    assert!(matches!(
+        pool.stat_article("<miss@test>", None, None).await,
+        Err(NntpError::AuthFailed(_))
+    ));
+    for mid in ["<hit@test>", "<miss@test>"] {
+        let (tx, rx) = mpsc::channel(1);
+        let (res_tx, mut results) = mpsc::channel(1);
+        tx.send(DynamicWorkItem {
+            item: FetchWorkItem {
+                id: 0,
+                message_id: mid.into(),
+                expected_bytes: 0,
+            },
+            group: None,
+            excluded_servers: vec![],
+        })
+        .await
+        .unwrap();
+        drop(tx);
+        let summary = pool
+            .fetch_stream_dynamic(
+                rx,
+                FetchStreamOptions::default(),
+                res_tx,
+                StreamControl::new(),
+            )
+            .await;
+        if mid == "<hit@test>" {
+            assert!(summary.auth_failure.is_none());
+            assert!(results.recv().await.unwrap().outcome.is_ok());
+        } else {
+            assert_eq!(summary.auth_failure.unwrap().server_name, "locked");
+            assert!(results.recv().await.is_none());
+        }
+    }
+    bad_server.abort();
+    peer_server.abort();
+}

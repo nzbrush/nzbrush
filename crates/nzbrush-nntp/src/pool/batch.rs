@@ -125,7 +125,7 @@ impl ProviderPool {
             if let Some(af) = self.auth_failure_from_disabled_providers(
                 post_date,
                 &article_ctx.excluded_servers,
-                priority.checked_add(1),
+                Some(priority),
             ) {
                 return Err(NntpError::AuthFailed(af.reason));
             }

@@ -827,7 +827,7 @@ impl ProviderPool {
         &self,
         post_date: Option<i64>,
         excluded_servers: &HashSet<String>,
-        strictly_higher_priority_than: Option<u8>,
+        first_live_priority: Option<u8>,
     ) -> Option<ProviderAuthFailure> {
         let providers = self.providers.lock().clone();
         let mut best: Option<(u8, String, String)> = None;
@@ -843,8 +843,10 @@ impl ProviderPool {
             let Some(reason) = p.auth_lock_reason() else {
                 continue;
             };
-            if let Some(live_prio) = strictly_higher_priority_than {
-                if cfg.priority >= live_prio {
+            if let Some(live_prio) = first_live_priority {
+                // A healthy primary can only report its own miss. Preserve credential
+                // failures on its peers even if STAT already locked those accounts.
+                if cfg.priority >= live_prio && Some(cfg.priority) != self.min_enabled_priority() {
                     continue;
                 }
             }
