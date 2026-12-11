@@ -9,8 +9,9 @@ use super::{
 use crate::scripts::PostProcScriptContext;
 use nzbrush_core::archive::{
     detect_archive_format, extract_archive_set_with_options, parse_rar_volume_name,
-    select_7z_entrypoints, select_rar_entrypoints_with_passwords, ArchiveFormat, ExtractOptions,
-    ExtractOutcome, ExtractReport, PasswordCandidate, RarVolumeScheme,
+    select_7z_entrypoints, select_rar_entrypoints_with_passwords, strip_dedup_numeric_suffix,
+    ArchiveFormat, ExtractOptions, ExtractOutcome, ExtractReport, PasswordCandidate,
+    RarVolumeScheme,
 };
 use nzbrush_core::config::{Config, PostProcessLevel};
 use nzbrush_core::error::{NzbError, Result};
@@ -758,15 +759,48 @@ fn extract_rev_base_stem(path: &Path) -> Option<String> {
     Some(without_rev.to_string())
 }
 
-fn extract_rar_entrypoint_stem(path: &Path) -> Option<String> {
+fn extract_rar_entrypoint_stems(path: &Path) -> Vec<String> {
     let lower = path
         .file_name()
         .map(|s| s.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
-    parse_rar_volume_name(&lower).map(|v| v.stem.to_string())
+    let mut out = Vec::new();
+    if let Some(v) = parse_rar_volume_name(&lower) {
+        out.push(v.stem.to_string());
+    }
+    if let Some((base, _)) = strip_dedup_numeric_suffix(&lower) {
+        if let Some(v) = parse_rar_volume_name(&base) {
+            let stem = v.stem.to_string();
+            if !out.contains(&stem) {
+                out.push(stem);
+            }
+        }
+    }
+    out
 }
 
 pub(super) fn needs_pre_unpack_rar_recovery(files: &[PathBuf], entrypoints: &[PathBuf]) -> bool {
+    // Pre-index valid-magic RAR files (and their unsuffixed bases when dedup-suffixed) per parent
+    // directory so a damaged redundant duplicate (`nr.part2.1.rar` when `nr.part2.rar` is intact)
+    // or a damaged primary rescued by an intact duplicate (`nr.part2.rar` when `nr.part2.1.rar`
+    // has valid magic) does not falsely burn the one-shot pre-unpack RAR recovery attempt.
+    let mut valid_rar_by_dir_lower: HashSet<(PathBuf, String)> = HashSet::new();
+    let mut valid_rar_stripped_bases: HashSet<(PathBuf, String)> = HashSet::new();
+    for p in files {
+        let fmt = detect_archive_format(p);
+        if matches!(fmt, Some(ArchiveFormat::Rar4 | ArchiveFormat::Rar5)) {
+            let parent = p.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
+            let lower = p
+                .file_name()
+                .map(|s| s.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            if let Some((base_lower, _)) = strip_dedup_numeric_suffix(&lower) {
+                valid_rar_stripped_bases.insert((parent.clone(), base_lower));
+            }
+            valid_rar_by_dir_lower.insert((parent, lower));
+        }
+    }
+
     // 1. Any `.rar` file whose magic signature itself is corrupted (unrecognized by magic probe),
     //    or a legacy `.r00`..`.z99` volume with an unrecognized signature whose set still has a
     //    recognizable RAR volume. The set check keeps PAR2 or unrelated data that obfuscated
@@ -778,14 +812,30 @@ pub(super) fn needs_pre_unpack_rar_recovery(files: &[PathBuf], entrypoints: &[Pa
             .file_name()
             .map(|s| s.to_string_lossy().to_ascii_lowercase())
             .unwrap_or_default();
+        let parent = p.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
+        let has_valid_dedup_counterpart = || -> bool {
+            if let Some((base_lower, _)) = strip_dedup_numeric_suffix(&lower) {
+                if valid_rar_by_dir_lower.contains(&(parent.clone(), base_lower)) {
+                    return true;
+                }
+            }
+            valid_rar_stripped_bases.contains(&(parent.clone(), lower.clone()))
+        };
+
         let Some(vol) = parse_rar_volume_name(&lower) else {
-            if lower.ends_with(".rar") && detect_archive_format(p).is_none() {
+            if lower.ends_with(".rar")
+                && detect_archive_format(p).is_none()
+                && !has_valid_dedup_counterpart()
+            {
                 return true;
             }
             continue;
         };
         let fmt = detect_archive_format(p);
         if lower.ends_with(".rar") && fmt.is_none() {
+            if has_valid_dedup_counterpart() {
+                continue;
+            }
             return true;
         }
         if vol.scheme != RarVolumeScheme::Legacy {
@@ -793,7 +843,11 @@ pub(super) fn needs_pre_unpack_rar_recovery(files: &[PathBuf], entrypoints: &[Pa
         }
         if matches!(fmt, Some(ArchiveFormat::Rar4 | ArchiveFormat::Rar5)) {
             legacy_rar_stems.insert(vol.stem.to_string());
-        } else if fmt.is_none() && vol.order > 0 && !is_par2_file_path(p) {
+        } else if fmt.is_none()
+            && vol.order > 0
+            && !is_par2_file_path(p)
+            && !has_valid_dedup_counterpart()
+        {
             legacy_corrupt_stems.push(vol.stem.to_string());
         }
     }
@@ -813,7 +867,7 @@ pub(super) fn needs_pre_unpack_rar_recovery(files: &[PathBuf], entrypoints: &[Pa
                 Some(ArchiveFormat::Rar4 | ArchiveFormat::Rar5)
             )
         })
-        .filter_map(|p| extract_rar_entrypoint_stem(p))
+        .flat_map(|p| extract_rar_entrypoint_stems(p))
         .collect();
 
     files
@@ -877,4 +931,51 @@ pub(super) fn find_archive_entrypoints_with_passwords(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod duplicate_rar_ops_tests {
+    use super::*;
+    use nzbrush_core::archive::create_rar5_volumes;
+
+    #[test]
+    fn needs_pre_unpack_rar_recovery_skips_damaged_redundant_or_rescued_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let payload: Vec<u8> = (0..8192usize)
+            .map(|i| (i.wrapping_mul(31) & 0xFF) as u8)
+            .collect();
+        let names: Vec<String> = (1..=4).map(|i| format!("nr.part{i}.rar")).collect();
+        let vols = create_rar5_volumes(
+            &[("payload.bin", &payload)],
+            dir.path(),
+            &names,
+            false,
+            None,
+        )
+        .unwrap();
+
+        // r5 / d2b: intact `nr.part1..4.rar` + damaged zeroed-seg0 `nr.part2.1.rar` must NOT
+        // trigger pre-unpack RAR recovery.
+        let dup_p2 = dir.path().join("nr.part2.1.rar");
+        let mut p2_bytes = std::fs::read(&vols[1]).unwrap();
+        p2_bytes[..128].fill(0);
+        std::fs::write(&dup_p2, &p2_bytes).unwrap();
+        let mut files_r5 = vols.clone();
+        files_r5.push(dup_p2.clone());
+        let eps_r5 = find_archive_entrypoints(&files_r5);
+        assert_eq!(eps_r5, vec![vols[0].clone()]);
+        assert!(!needs_pre_unpack_rar_recovery(&files_r5, &eps_r5));
+
+        // d2: damaged zeroed-seg0 `nr.part2.rar` rescued by intact `nr.part2.1.rar` must NOT
+        // burn pre-unpack recovery either.
+        std::fs::copy(&vols[1], &dup_p2).unwrap();
+        std::fs::write(&vols[1], &p2_bytes).unwrap();
+        let eps_d2 = find_archive_entrypoints(&files_r5);
+        assert_eq!(eps_d2, vec![vols[0].clone()]);
+        assert!(!needs_pre_unpack_rar_recovery(&files_r5, &eps_d2));
+
+        // Truly damaged primary with NO duplicate counterpart STILL triggers pre-unpack recovery.
+        std::fs::remove_file(&dup_p2).unwrap();
+        assert!(needs_pre_unpack_rar_recovery(&vols, &eps_d2));
+    }
 }
