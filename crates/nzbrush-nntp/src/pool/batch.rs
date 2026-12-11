@@ -49,6 +49,7 @@ impl ProviderPool {
         let mut saw_healthy_miss = false;
         let mut last_limit_err: Option<NntpError> = None;
         let mut last_primary_auth_err: Option<NntpError> = None;
+        let mut last_transport_err: Option<NntpError> = None;
         let article_ctx = ArticleProviderContext {
             post_date,
             excluded_servers: Arc::new(HashSet::new()),
@@ -70,6 +71,8 @@ impl ProviderPool {
                             if !is_backup && last_primary_auth_err.is_none() {
                                 last_primary_auth_err = Some(e);
                             }
+                        } else {
+                            last_transport_err = Some(e);
                         }
                         drop(permit);
                         continue;
@@ -102,6 +105,8 @@ impl ProviderPool {
                             if !is_backup && last_primary_auth_err.is_none() {
                                 last_primary_auth_err = Some(e);
                             }
+                        } else {
+                            last_transport_err = Some(e);
                         }
                         provider.record_conn_closed();
                         drop(permit);
@@ -116,6 +121,9 @@ impl ProviderPool {
             if let Some(err) = last_primary_auth_err {
                 return Err(err);
             }
+        }
+        if let Some(err) = last_transport_err {
+            return Err(err);
         }
         Ok(false)
     }

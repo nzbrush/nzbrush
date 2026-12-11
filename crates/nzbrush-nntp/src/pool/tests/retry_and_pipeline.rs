@@ -875,3 +875,177 @@ async fn test_fetch_stream_dynamic_high_priority_preempts_normal_within_connecti
     );
     srv.abort();
 }
+
+#[derive(Clone, Copy)]
+enum StatMockMode {
+    CloseBeforeGreeting,
+    CloseOnStat,
+    ReplyOnStat(&'static str),
+}
+
+async fn spawn_stat_mock_nntp(mode: StatMockMode) -> (u16, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                if matches!(mode, StatMockMode::CloseBeforeGreeting) {
+                    drop(socket);
+                    return;
+                }
+                let (read_half, mut write_half) = socket.into_split();
+                if write_half
+                    .write_all(b"200 Mock NNTP Ready\r\n")
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let _ = write_half.flush().await;
+                let mut br = BufReader::new(read_half);
+                let mut line = String::new();
+                if br.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                if let StatMockMode::ReplyOnStat(resp) = mode {
+                    let _ = write_half.write_all(resp.as_bytes()).await;
+                    let _ = write_half.flush().await;
+                }
+            });
+        }
+    });
+    (port, handle)
+}
+
+#[tokio::test]
+async fn test_stat_article_returns_err_on_single_provider_disconnect_and_protocol_error() {
+    // 1) Clean 430 still returns Ok(false).
+    let (miss_port, miss_srv) = spawn_mock_nntp(MockServerState::new(HashMap::new())).await;
+    let miss_pool = ProviderPool::new(
+        vec![make_server_cfg("primary", miss_port, 0, 1, 2)],
+        ProxyConfig::default(),
+        2,
+        1,
+        0,
+        &[],
+    );
+    assert!(!miss_pool
+        .stat_article("<missing@test>", None, None)
+        .await
+        .expect("clean 430 must return Ok(false)"));
+    miss_srv.abort();
+
+    // 2) Provider disconnecting on STAT returns Err(ConnectionClosed), not Ok(false).
+    let (drop_port, drop_srv) = spawn_stat_mock_nntp(StatMockMode::CloseOnStat).await;
+    let drop_pool = ProviderPool::new(
+        vec![make_server_cfg("primary", drop_port, 0, 1, 2)],
+        ProxyConfig::default(),
+        2,
+        1,
+        0,
+        &[],
+    );
+    let err = drop_pool
+        .stat_article("<drop@test>", None, None)
+        .await
+        .expect_err("disconnect on STAT must return Err, not Ok(false)");
+    assert!(
+        matches!(err, NntpError::ConnectionClosed),
+        "expected ConnectionClosed, got {err:?}"
+    );
+    drop_srv.abort();
+
+    // 3) Provider dropping during connect/greeting (checkout_conn error) returns Err.
+    let (greet_port, greet_srv) = spawn_stat_mock_nntp(StatMockMode::CloseBeforeGreeting).await;
+    let greet_pool = ProviderPool::new(
+        vec![make_server_cfg("primary", greet_port, 0, 1, 2)],
+        ProxyConfig::default(),
+        2,
+        1,
+        0,
+        &[],
+    );
+    let err = greet_pool
+        .stat_article("<greet-drop@test>", None, None)
+        .await
+        .expect_err("disconnect during checkout_conn must return Err, not Ok(false)");
+    assert!(
+        matches!(err, NntpError::ConnectionClosed),
+        "expected ConnectionClosed, got {err:?}"
+    );
+    greet_srv.abort();
+
+    // 4) Transient 503 response on STAT returns Err(ServiceUnavailable), not Ok(false).
+    let (busy_port, busy_srv) =
+        spawn_stat_mock_nntp(StatMockMode::ReplyOnStat("503 Server busy\r\n")).await;
+    let busy_pool = ProviderPool::new(
+        vec![make_server_cfg("primary", busy_port, 0, 1, 2)],
+        ProxyConfig::default(),
+        2,
+        1,
+        0,
+        &[],
+    );
+    let err = busy_pool
+        .stat_article("<busy@test>", None, None)
+        .await
+        .expect_err("503 on STAT must return Err, not Ok(false)");
+    assert!(
+        matches!(err, NntpError::ServiceUnavailable(_)),
+        "expected ServiceUnavailable, got {err:?}"
+    );
+    busy_srv.abort();
+}
+
+#[tokio::test]
+async fn test_stat_article_returns_err_when_primary_430_and_backup_disconnects() {
+    // 1) Primary returns 430 while backup disconnects on STAT -> must return Err (backup might have it).
+    let (primary_port, primary_srv) = spawn_mock_nntp(MockServerState::new(HashMap::new())).await;
+    let (backup_port, backup_srv) = spawn_stat_mock_nntp(StatMockMode::CloseOnStat).await;
+    let pool = ProviderPool::new(
+        vec![
+            make_server_cfg("primary", primary_port, 0, 1, 2),
+            make_server_cfg("backup", backup_port, 1, 1, 2),
+        ],
+        ProxyConfig::default(),
+        2,
+        1,
+        0,
+        &[],
+    );
+    let err = pool
+        .stat_article("<maybe-on-backup@test>", None, None)
+        .await
+        .expect_err("primary 430 + backup disconnect must return Err, not Ok(false)");
+    assert!(
+        matches!(err, NntpError::ConnectionClosed),
+        "expected ConnectionClosed, got {err:?}"
+    );
+    primary_srv.abort();
+    backup_srv.abort();
+
+    // 2) Primary disconnects on STAT while backup confirms 223 -> still returns Ok(true).
+    let (drop_primary_port, drop_primary_srv) =
+        spawn_stat_mock_nntp(StatMockMode::CloseOnStat).await;
+    let mut backup_bodies = HashMap::new();
+    backup_bodies.insert("<on-backup@test>".to_string(), b"ok\r\n".to_vec());
+    let (hit_backup_port, hit_backup_srv) =
+        spawn_mock_nntp(MockServerState::new(backup_bodies)).await;
+    let failover_pool = ProviderPool::new(
+        vec![
+            make_server_cfg("primary", drop_primary_port, 0, 1, 2),
+            make_server_cfg("backup", hit_backup_port, 1, 1, 2),
+        ],
+        ProxyConfig::default(),
+        2,
+        1,
+        0,
+        &[],
+    );
+    assert!(failover_pool
+        .stat_article("<on-backup@test>", None, None)
+        .await
+        .expect("backup 223 must succeed despite primary disconnect"));
+    drop_primary_srv.abort();
+    hit_backup_srv.abort();
+}
