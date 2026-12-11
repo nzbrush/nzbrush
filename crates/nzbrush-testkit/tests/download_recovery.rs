@@ -929,3 +929,25 @@ async fn retry_follows_new_attempt_ids_and_replays_url_requests() {
     http.shutdown();
     nntp.shutdown();
 }
+
+#[tokio::test]
+async fn zip_ingest_salvages_valid_entries_in_either_order() {
+    let fixture = build_three_part_fixture();
+    let good = ("valid.nzb", fixture.nzb_xml.as_bytes());
+    let bad = ("bad.nzb", b"<nzb><file".as_slice());
+    for entries in [[bad, good], [good, bad]] {
+        let dir = tempdir().unwrap();
+        let engine = NzbEngine::new(Config::with_base_dir(dir.path())).unwrap();
+        let add = engine
+            .add_nzb_bytes_owned("pack.zip", zip_entries(&entries), Default::default())
+            .await
+            .unwrap();
+        assert_eq!(add.nzo_ids.len(), 1);
+        assert!(add.warnings.iter().any(|s| s.contains("bad.nzb")));
+        let invalid = zip_entries(&[bad, ("empty.nzb", b"<nzb/>")]);
+        assert!(engine
+            .add_nzb_bytes("invalid.zip", &invalid, Default::default())
+            .await
+            .is_err());
+    }
+}

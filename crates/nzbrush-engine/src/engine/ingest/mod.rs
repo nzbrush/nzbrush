@@ -85,6 +85,7 @@ impl NzbEngine {
         let mut all_warnings = Vec::new();
         let mut last_rejection = None;
 
+        let mut first_error = None;
         for entry in entries {
             let mut single_opts = opts.clone();
             if single_opts.original_filename.is_none() {
@@ -102,9 +103,6 @@ impl NzbEngine {
                     }
                 }
                 Err(e) => {
-                    if entries_count_is_one(&all_ids, &all_warnings) {
-                        return Err(e);
-                    }
                     let safe_entry = sanitize_log_filename(&entry.name);
                     let safe_err = sanitize_log_filename(&e.to_string());
                     tracing::warn!(
@@ -113,20 +111,22 @@ impl NzbEngine {
                         error = %safe_err,
                         "Skipped invalid NZB entry from container"
                     );
+                    first_error.get_or_insert(e);
                     all_warnings.push(format!("Skipped '{safe_entry}': {safe_err}"));
                 }
             }
         }
 
+        if all_ids.is_empty() && last_rejection.is_none() {
+            if let Some(err) = first_error {
+                return Err(err);
+            }
+        }
         Ok(AddJobOutcome {
             accepted: !all_ids.is_empty(),
             nzo_ids: all_ids,
             warnings: all_warnings,
-            rejected_reason: if last_rejection.is_some() {
-                last_rejection
-            } else {
-                None
-            },
+            rejected_reason: last_rejection,
         })
     }
 
@@ -896,10 +896,6 @@ impl NzbEngine {
             rejected_reason: None,
         })
     }
-}
-
-fn entries_count_is_one(ids: &[String], warnings: &[String]) -> bool {
-    ids.is_empty() && warnings.is_empty()
 }
 
 fn classify_dup_type(reason: &str) -> &'static str {
