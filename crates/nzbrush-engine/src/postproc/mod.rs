@@ -44,8 +44,9 @@ use nzbrush_core::sorting::{
     unwrap_single_wrapper_dir,
 };
 use nzbrush_core::state::{
-    strip_dedup_filename_suffix, JobRecord, JobSegmentRecord, JobStatus, PostProcCheckpoint,
-    PostProcCheckpointFile, ScriptLogRecord, SegmentState, StageLogEntry, StateStore,
+    strip_dedup_filename_suffix, JobFileRecord, JobRecord, JobSegmentRecord, JobStatus,
+    PostProcCheckpoint, PostProcCheckpointFile, ScriptLogRecord, SegmentState, StageLogEntry,
+    StateStore,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -415,6 +416,17 @@ fn count_incomplete_segments(segs: &[JobSegmentRecord]) -> usize {
         } else {
             0
         }
+}
+
+/// Returns true when every NZB-listed segment of `file` downloaded and passed yEnc segment
+/// verification, yet `FileAssembler::finalize()` never marked the file completed (for example,
+/// when an NZB omits middle/trailing `<segment>` entries leaving a coverage gap, or whole-file
+/// CRC32 / size-conflict verification failed).
+pub(super) fn file_has_incomplete_assembly(
+    file: &JobFileRecord,
+    segs: &[JobSegmentRecord],
+) -> bool {
+    !file.completed && !segs.is_empty() && segs.iter().all(|s| s.state == SegmentState::Verified)
 }
 
 fn reconstructed_size_compatible(declared_bytes: u64, seg_count: usize, recon_len: u64) -> bool {
@@ -2574,7 +2586,8 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                     continue;
                 }
                 let segs = store.get_file_segments(&job.nzo_id, f.file_index)?;
-                if count_incomplete_segments(&segs) == 0 {
+                if count_incomplete_segments(&segs) == 0 && !file_has_incomplete_assembly(f, &segs)
+                {
                     continue;
                 }
                 let fpath = job.work_dir.join(&f.filename);
@@ -3736,7 +3749,9 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
             }
             let segs = store.get_file_segments(&job.nzo_id, f.file_index)?;
             let incomplete_segs = count_incomplete_segments(&segs);
-            if incomplete_segs == 0 {
+            let incomplete_assembly =
+                incomplete_segs == 0 && file_has_incomplete_assembly(f, &segs);
+            if incomplete_segs == 0 && !incomplete_assembly {
                 continue;
             }
 
@@ -3843,12 +3858,19 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                 }
             }
 
-            uncovered_incomplete_files.push(format!(
-                "{} ({}/{} segments missing)",
-                f.filename,
-                incomplete_segs,
-                segs.len()
-            ));
+            if incomplete_segs > 0 {
+                uncovered_incomplete_files.push(format!(
+                    "{} ({}/{} segments missing)",
+                    f.filename,
+                    incomplete_segs,
+                    segs.len()
+                ));
+            } else {
+                uncovered_incomplete_files.push(format!(
+                    "{} (incomplete assembly / missing NZB segment)",
+                    f.filename
+                ));
+            }
         }
 
         if uncovered_incomplete_files.is_empty() && !verified_damaged_duplicates.is_empty() {
@@ -3863,12 +3885,22 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                             nzo_id = %job.nzo_id,
                             duplicate = %dup_name,
                             base = %base_rel,
+                            incomplete_segs,
+                            total_segs,
                             "Removed damaged duplicate copy of PAR2-verified file"
                         );
-                        gate_cleanup_actions.push(format!(
-                            "Removed damaged duplicate '{}' (verified copy of PAR2-covered '{}')",
-                            dup_name, base_rel
-                        ));
+                        let action = if incomplete_segs > 0 {
+                            format!(
+                                "Removed damaged duplicate '{}' (verified copy of PAR2-covered '{}')",
+                                dup_name, base_rel
+                            )
+                        } else {
+                            format!(
+                                "Removed damaged duplicate '{}' (incomplete assembly / missing NZB segment; verified base '{}')",
+                                dup_name, base_rel
+                            )
+                        };
+                        gate_cleanup_actions.push(action);
                     }
                     Err(e) => {
                         tracing::warn!(
@@ -3879,9 +3911,15 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                             error = %e,
                             "Failed to remove damaged duplicate copy of PAR2-verified file"
                         );
-                        uncovered_incomplete_files.push(format!(
-                            "{dup_name} ({incomplete_segs}/{total_segs} segments missing)"
-                        ));
+                        if incomplete_segs > 0 {
+                            uncovered_incomplete_files.push(format!(
+                                "{dup_name} ({incomplete_segs}/{total_segs} segments missing)"
+                            ));
+                        } else {
+                            uncovered_incomplete_files.push(format!(
+                                "{dup_name} (incomplete assembly / missing NZB segment)"
+                            ));
+                        }
                     }
                 }
             }

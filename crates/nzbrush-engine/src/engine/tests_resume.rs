@@ -9550,3 +9550,586 @@ async fn test_q7_rr5_pp_download_fails_instead_of_publishing_damaged_rar() {
         srv_obf.abort();
     }
 }
+
+fn omit_nzb_segment_mid(nzb_xml: &str, bracketed_mid: &str) -> String {
+    let bare_mid = bracketed_mid
+        .strip_prefix('<')
+        .and_then(|s| s.strip_suffix('>'))
+        .unwrap_or(bracketed_mid);
+    let needle = format!(">{bare_mid}</segment>");
+    let mut removed = 0usize;
+    let out: String = nzb_xml
+        .lines()
+        .filter(|line| {
+            if line.contains(&needle) {
+                removed += 1;
+                false
+            } else {
+                true
+            }
+        })
+        .map(|line| format!("{line}\n"))
+        .collect();
+    assert_eq!(
+        removed, 1,
+        "expected to omit exactly 1 <segment> for {bare_mid}, removed {removed}"
+    );
+    out
+}
+
+#[tokio::test]
+async fn test_nzb_omitted_segment_coverage_gap_gated_and_repaired_ctl1_through_ctl6_and_sub5_sub6()
+{
+    use nzbrush_core::archive::create_rar5_volumes;
+    use nzbrush_core::par2::create_par2_set;
+    use nzbrush_core::rar_recovery::append_rar5_recovery_record;
+
+    let x_data = test_deterministic_payload(0x4354_0001, 32 * 1024);
+    let y_data = test_deterministic_payload(0x4354_0002, 32 * 1024);
+    let diff_data = test_deterministic_payload(0x4354_0003, 32 * 1024);
+
+    let tmp_src = tempfile::tempdir().unwrap();
+    let src_dir = tmp_src.path().join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    let x_path = src_dir.join("x.bin");
+    std::fs::write(&x_path, &x_data).unwrap();
+    let par2_files = create_par2_set(
+        std::slice::from_ref(&x_path),
+        &src_dir,
+        "x",
+        4096,
+        &[(0, 8)],
+    )
+    .unwrap();
+    let px = std::fs::read(&par2_files[0]).unwrap();
+    let vx = std::fs::read(&par2_files[1]).unwrap();
+
+    // 1. ctl1 (omitted middle segment, no PAR2) & ctl2 (omitted trailing segment, no PAR2): MUST FAIL.
+    for (tag, omit_seg_idx) in [("ctl1_omitted_mid", 2usize), ("ctl2_omitted_tail", 7usize)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (nzb_xml, bodies, file_mids) =
+            build_multi_seg_nzb_fixture(tag, &[("x.bin", x_data.as_slice(), 4096)]);
+        let nzb_xml = omit_nzb_segment_mid(&nzb_xml, &file_mids[0][omit_seg_idx]);
+
+        let (port, _reqs, srv) = spawn_obf_par2_mock_nntp(bodies).await;
+        let cfg = make_obf_par2_test_config(&tmp.path().join("data"), port, false);
+        let complete_dir = cfg.complete_dir.clone();
+        let engine = NzbEngine::new(cfg).unwrap();
+        let nzo_id = engine
+            .add_nzb_bytes(
+                &format!("{tag}.nzb"),
+                nzb_xml.as_bytes(),
+                AddJobOptions {
+                    name: Some(format!("Case_{tag}")),
+                    pp: Some(PostProcessLevel::Delete),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .nzo_ids[0]
+            .clone();
+
+        engine.run_until_idle().await.unwrap();
+        let done = engine.get_job(&nzo_id).unwrap().unwrap();
+        assert_eq!(
+            done.status,
+            JobStatus::Failed,
+            "{tag}: omitted segment without PAR2 must FAIL: stage_log={:?}",
+            done.stage_log
+        );
+        assert!(!done.published);
+        assert!(
+            !complete_dir.exists() || std::fs::read_dir(&complete_dir).unwrap().next().is_none(),
+            "{tag}: complete_dir must remain empty on failed job"
+        );
+        srv.abort();
+    }
+
+    // 2. ctl3 (`x.bin` + `x.par2` + `x.vol0+8.par2`, omitted middle segment): PAR2 repairs & Completed byte-exact.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let (nzb_xml, bodies, file_mids) = build_multi_seg_nzb_fixture(
+            "ctl3_par2_repaired",
+            &[
+                ("x.bin", x_data.as_slice(), 4096),
+                ("x.par2", px.as_slice(), 4096),
+                ("x.vol0+8.par2", vx.as_slice(), 4096),
+            ],
+        );
+        let nzb_xml = omit_nzb_segment_mid(&nzb_xml, &file_mids[0][2]);
+
+        let (port, _reqs, srv) = spawn_obf_par2_mock_nntp(bodies).await;
+        let cfg = make_obf_par2_test_config(&tmp.path().join("data"), port, false);
+        let engine = NzbEngine::new(cfg).unwrap();
+        let nzo_id = engine
+            .add_nzb_bytes(
+                "ctl3.nzb",
+                nzb_xml.as_bytes(),
+                AddJobOptions {
+                    name: Some("Case_ctl3".into()),
+                    pp: Some(PostProcessLevel::Delete),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .nzo_ids[0]
+            .clone();
+
+        engine.run_until_idle().await.unwrap();
+        let done = engine.get_job(&nzo_id).unwrap().unwrap();
+        assert_eq!(
+            done.status,
+            JobStatus::Completed,
+            "ctl3: PAR2-covered omitted segment must repair & complete: fail={:?}, stage_log={:?}",
+            done.fail_message,
+            done.stage_log
+        );
+        assert!(done.published);
+        let final_dir = done.final_dir.unwrap();
+        assert_eq!(std::fs::read(final_dir.join("x.bin")).unwrap(), x_data);
+        srv.abort();
+    }
+
+    // 3. ctl5 (uncovered `y.bin` omitted middle seg) & ctl6 (uncovered `y.bin` omitted trailing seg)
+    //    alongside PAR2-covered `x.bin`: MUST FAIL and NEVER publish `y.bin` with a zero hole!
+    for (tag, omit_seg_idx) in [
+        ("ctl5_uncovered_omitted_mid", 2usize),
+        ("ctl6_uncovered_omitted_tail", 7usize),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (nzb_xml, bodies, file_mids) = build_multi_seg_nzb_fixture(
+            tag,
+            &[
+                ("x.bin", x_data.as_slice(), 4096),
+                ("y.bin", y_data.as_slice(), 4096),
+                ("x.par2", px.as_slice(), 4096),
+                ("x.vol0+8.par2", vx.as_slice(), 4096),
+            ],
+        );
+        let nzb_xml = omit_nzb_segment_mid(&nzb_xml, &file_mids[1][omit_seg_idx]);
+
+        let (port, _reqs, srv) = spawn_obf_par2_mock_nntp(bodies).await;
+        let cfg = make_obf_par2_test_config(&tmp.path().join("data"), port, false);
+        let complete_dir = cfg.complete_dir.clone();
+        let engine = NzbEngine::new(cfg).unwrap();
+        let nzo_id = engine
+            .add_nzb_bytes(
+                &format!("{tag}.nzb"),
+                nzb_xml.as_bytes(),
+                AddJobOptions {
+                    name: Some(format!("Case_{tag}")),
+                    pp: Some(PostProcessLevel::Delete),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .nzo_ids[0]
+            .clone();
+
+        engine.run_until_idle().await.unwrap();
+        let done = engine.get_job(&nzo_id).unwrap().unwrap();
+        assert_eq!(
+            done.status,
+            JobStatus::Failed,
+            "{tag}: uncovered y.bin with omitted NZB segment must FAIL: stage_log={:?}",
+            done.stage_log
+        );
+        assert!(!done.published);
+        assert!(
+            done.fail_message.contains("y.bin")
+                && done
+                    .fail_message
+                    .contains("incomplete assembly / missing NZB segment"),
+            "{tag}: unexpected fail_message: {:?}",
+            done.fail_message
+        );
+        assert!(
+            !complete_dir.exists() || std::fs::read_dir(&complete_dir).unwrap().next().is_none(),
+            "{tag}: complete_dir must remain empty when uncovered y.bin has a zero hole"
+        );
+        srv.abort();
+    }
+
+    // 4. sub5_diff_mids (middle gap inside and outside 16 KiB prefix) & sub6_diff_mids (trailing gap):
+    //    second copy `x.1.bin` with DIFFERENT message-ids and omitted NZB segment -> Completed,
+    //    damaged `x.1.bin` removed, ONLY intact `x.bin` published byte-exact!
+    for (tag, omit_seg_idx) in [
+        ("sub5_diff_mids_mid_in_16k", 2usize),
+        ("sub5_diff_mids_mid_post_16k", 4usize),
+        ("sub6_diff_mids_tail", 7usize),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (nzb_xml, bodies, file_mids) = build_multi_seg_nzb_fixture(
+            tag,
+            &[
+                ("x.bin", x_data.as_slice(), 4096),
+                ("x.bin", x_data.as_slice(), 4096),
+                ("x.par2", px.as_slice(), 4096),
+                ("x.vol0+8.par2", vx.as_slice(), 4096),
+            ],
+        );
+        let nzb_xml = omit_nzb_segment_mid(&nzb_xml, &file_mids[1][omit_seg_idx]);
+
+        let (port, _reqs, srv) = spawn_obf_par2_mock_nntp(bodies).await;
+        let cfg = make_obf_par2_test_config(&tmp.path().join("data"), port, false);
+        let engine = NzbEngine::new(cfg).unwrap();
+        let nzo_id = engine
+            .add_nzb_bytes(
+                &format!("{tag}.nzb"),
+                nzb_xml.as_bytes(),
+                AddJobOptions {
+                    name: Some(format!("Case_{tag}")),
+                    pp: Some(PostProcessLevel::Delete),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .nzo_ids[0]
+            .clone();
+
+        engine.run_until_idle().await.unwrap();
+        let done = engine.get_job(&nzo_id).unwrap().unwrap();
+        assert_eq!(
+            done.status,
+            JobStatus::Completed,
+            "{tag}: damaged duplicate x.1.bin with omitted NZB segment must clean up & complete: fail={:?}, stage_log={:?}",
+            done.fail_message,
+            done.stage_log
+        );
+        assert!(done.fail_message.is_empty());
+        assert!(done.published);
+        let final_dir = done.final_dir.unwrap();
+        assert_eq!(std::fs::read(final_dir.join("x.bin")).unwrap(), x_data);
+        assert!(
+            !final_dir.join("x.1.bin").exists(),
+            "{tag}: damaged duplicate x.1.bin must be removed and never published"
+        );
+        let slog = serde_json::to_string(&done.stage_log).unwrap();
+        assert!(
+            slog.contains(
+                "Removed damaged duplicate 'x.1.bin' (incomplete assembly / missing NZB segment; verified base 'x.bin')"
+            ),
+            "{tag}: stage log must explain incomplete-assembly duplicate removal: {slog}"
+        );
+        srv.abort();
+    }
+
+    // 5. sub5_diff_content_expect_fail: DIFFERENT-content `x.1.bin` with omitted middle segment -> MUST FAIL!
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let (nzb_xml, bodies, file_mids) = build_multi_seg_nzb_fixture(
+            "sub5_diff_content",
+            &[
+                ("x.bin", x_data.as_slice(), 4096),
+                ("x.bin", diff_data.as_slice(), 4096),
+                ("x.par2", px.as_slice(), 4096),
+                ("x.vol0+8.par2", vx.as_slice(), 4096),
+            ],
+        );
+        let nzb_xml = omit_nzb_segment_mid(&nzb_xml, &file_mids[1][2]);
+
+        let (port, _reqs, srv) = spawn_obf_par2_mock_nntp(bodies).await;
+        let cfg = make_obf_par2_test_config(&tmp.path().join("data"), port, false);
+        let complete_dir = cfg.complete_dir.clone();
+        let engine = NzbEngine::new(cfg).unwrap();
+        let nzo_id = engine
+            .add_nzb_bytes(
+                "sub5_diff_content.nzb",
+                nzb_xml.as_bytes(),
+                AddJobOptions {
+                    name: Some("Case_sub5_diff_content".into()),
+                    pp: Some(PostProcessLevel::Delete),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .nzo_ids[0]
+            .clone();
+
+        engine.run_until_idle().await.unwrap();
+        let done = engine.get_job(&nzo_id).unwrap().unwrap();
+        assert_eq!(
+            done.status,
+            JobStatus::Failed,
+            "sub5_diff_content: different-content x.1.bin with omitted segment must FAIL: stage_log={:?}",
+            done.stage_log
+        );
+        assert!(!done.published);
+        assert!(
+            done.fail_message.contains("x.1.bin")
+                && done
+                    .fail_message
+                    .contains("incomplete assembly / missing NZB segment"),
+            "sub5_diff_content: unexpected fail_message: {:?}",
+            done.fail_message
+        );
+        assert!(
+            !complete_dir.exists() || std::fs::read_dir(&complete_dir).unwrap().next().is_none(),
+            "sub5_diff_content: complete_dir must remain empty on failure"
+        );
+        srv.abort();
+    }
+
+    // 6. Step 1b RAR5 RR E2E: RAR5 volume with embedded RR, NO PAR2, omitted middle NZB segment,
+    //    `pp=Repair` -> Step 1b detects incomplete assembly, repairs via RR, publishes byte-exact!
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let rr_src = tmp.path().join("rr_src");
+        std::fs::create_dir_all(&rr_src).unwrap();
+        let payload = test_deterministic_payload(0x5252_0005, 64 * 1024);
+        let vol_names: Vec<String> = (1..=4).map(|i| format!("rr.part{i}.rar")).collect();
+        let vols = create_rar5_volumes(
+            &[("payload.bin", payload.as_slice())],
+            &rr_src,
+            &vol_names,
+            false,
+            None,
+        )
+        .unwrap();
+        for v in &vols {
+            append_rar5_recovery_record(v, 6).unwrap();
+        }
+        let v1 = std::fs::read(&vols[0]).unwrap();
+        let v2 = std::fs::read(&vols[1]).unwrap();
+        let v3 = std::fs::read(&vols[2]).unwrap();
+        let v4 = std::fs::read(&vols[3]).unwrap();
+
+        let (nzb_xml, bodies, file_mids) = build_multi_seg_nzb_fixture(
+            "rr5_omitted_seg_repair",
+            &[
+                ("rr.part1.rar", v1.as_slice(), 4096),
+                ("rr.part2.rar", v2.as_slice(), 4096),
+                ("rr.part3.rar", v3.as_slice(), 4096),
+                ("rr.part4.rar", v4.as_slice(), 4096),
+            ],
+        );
+        let nzb_xml = omit_nzb_segment_mid(&nzb_xml, &file_mids[1][2]);
+
+        let (port, _reqs, srv) = spawn_obf_par2_mock_nntp(bodies).await;
+        let cfg = make_obf_par2_test_config(&tmp.path().join("data"), port, false);
+        let engine = NzbEngine::new(cfg).unwrap();
+        let nzo_id = engine
+            .add_nzb_bytes(
+                "rr5_omitted_seg.nzb",
+                nzb_xml.as_bytes(),
+                AddJobOptions {
+                    name: Some("Case_rr5_omitted_seg".into()),
+                    pp: Some(PostProcessLevel::Repair),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .nzo_ids[0]
+            .clone();
+
+        engine.run_until_idle().await.unwrap();
+        let done = engine.get_job(&nzo_id).unwrap().unwrap();
+        assert_eq!(
+            done.status,
+            JobStatus::Completed,
+            "rr5_omitted_seg: Step 1b RR must repair omitted NZB segment at pp=Repair: fail={:?}, stage_log={:?}",
+            done.fail_message,
+            done.stage_log
+        );
+        assert!(done.published);
+        let final_dir = done.final_dir.unwrap();
+        assert_eq!(std::fs::read(final_dir.join("rr.part2.rar")).unwrap(), v2);
+        srv.abort();
+    }
+}
+
+#[tokio::test]
+async fn test_e26z_z1_and_w13_end_to_end() {
+    use nzbrush_core::archive::create_rar5_volumes;
+    use nzbrush_core::par2::create_par2_set;
+
+    // 1. `e26z_z1`: distinct `same.1.bin` (`z2`) whose ONLY verified segment is an all-zero slice
+    //    shared with PAR2-covered `same.bin` (`z1`) -> MUST FAIL and NEVER silently delete `same.1.bin`!
+    //    Verify both NNTP-missing segments (1..7 absent on server) and NZB-omitted segments (1..7 omitted).
+    let mut z1 = test_deterministic_payload(0x4532_6001, 32 * 1024);
+    let mut z2 = test_deterministic_payload(0x4532_6002, 32 * 1024);
+    z1[28_672..32_768].fill(0);
+    z2[28_672..32_768].fill(0);
+
+    let tmp_src = tempfile::tempdir().unwrap();
+    let src_dir = tmp_src.path().join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    let z1_path = src_dir.join("same.bin");
+    std::fs::write(&z1_path, &z1).unwrap();
+    let par2_files = create_par2_set(
+        std::slice::from_ref(&z1_path),
+        &src_dir,
+        "same",
+        4096,
+        &[(0, 8)],
+    )
+    .unwrap();
+    let p_same = std::fs::read(&par2_files[0]).unwrap();
+    let v_same = std::fs::read(&par2_files[1]).unwrap();
+
+    for (tag, omit_in_nzb) in [
+        ("e26z_z1_missing_segs", false),
+        ("e26z_z1_omitted_segs", true),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut nzb_xml, mut bodies, file_mids) = build_multi_seg_nzb_fixture(
+            tag,
+            &[
+                ("same.bin", z1.as_slice(), 4096),
+                ("same.bin", z2.as_slice(), 4096),
+                ("same.par2", p_same.as_slice(), 4096),
+                ("same.vol0+8.par2", v_same.as_slice(), 4096),
+            ],
+        );
+        // Leave ONLY segment 8 (index 7, the all-zero slice) available for `same.1.bin`.
+        for mid in &file_mids[1][0..7] {
+            if omit_in_nzb {
+                nzb_xml = omit_nzb_segment_mid(&nzb_xml, mid);
+            } else {
+                assert!(bodies.remove(mid).is_some());
+            }
+        }
+
+        let (port, _reqs, srv) = spawn_obf_par2_mock_nntp(bodies).await;
+        let cfg = make_obf_par2_test_config(&tmp.path().join("data"), port, false);
+        let complete_dir = cfg.complete_dir.clone();
+        let engine = NzbEngine::new(cfg).unwrap();
+        let nzo_id = engine
+            .add_nzb_bytes(
+                &format!("{tag}.nzb"),
+                nzb_xml.as_bytes(),
+                AddJobOptions {
+                    name: Some(format!("Case_{tag}")),
+                    pp: Some(PostProcessLevel::Delete),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .nzo_ids[0]
+            .clone();
+
+        engine.run_until_idle().await.unwrap();
+        let done = engine.get_job(&nzo_id).unwrap().unwrap();
+        assert_eq!(
+            done.status,
+            JobStatus::Failed,
+            "{tag}: zero-only verified segment must NEVER allow deleting distinct same.1.bin: stage_log={:?}",
+            done.stage_log
+        );
+        assert!(!done.published);
+        assert!(
+            done.fail_message.contains("same.1.bin"),
+            "{tag}: fail_message must identify same.1.bin: {:?}",
+            done.fail_message
+        );
+        assert!(
+            done.work_dir.join("same.1.bin").is_file(),
+            "{tag}: distinct same.1.bin must NOT be deleted on failure"
+        );
+        assert!(
+            !complete_dir.exists() || std::fs::read_dir(&complete_dir).unwrap().next().is_none(),
+            "{tag}: complete_dir must remain empty on failure"
+        );
+        srv.abort();
+    }
+
+    // 2. `w13`: 4-volume RAR5 set with NO PAR2 and NO RR; `nr.part1.rar` is 100% absent on NNTP,
+    //    while duplicate `nr.part1.1.rar` is intact -> MUST COMPLETE byte-exact!
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let rar_src = tmp.path().join("rar_src");
+        std::fs::create_dir_all(&rar_src).unwrap();
+        let payload = test_deterministic_payload(0x5731_3001, 64 * 1024);
+        let vol_names: Vec<String> = (1..=4).map(|i| format!("nr.part{i}.rar")).collect();
+        let vols = create_rar5_volumes(
+            &[("payload.bin", payload.as_slice())],
+            &rar_src,
+            &vol_names,
+            false,
+            None,
+        )
+        .unwrap();
+        let v1 = std::fs::read(&vols[0]).unwrap();
+        let v2 = std::fs::read(&vols[1]).unwrap();
+        let v3 = std::fs::read(&vols[2]).unwrap();
+        let v4 = std::fs::read(&vols[3]).unwrap();
+
+        let (nzb_xml, mut bodies, file_mids) = build_multi_seg_nzb_fixture(
+            "w13_part1_absent",
+            &[
+                ("nr.part1.rar", v1.as_slice(), 4096),
+                ("nr.part1.rar", v1.as_slice(), 4096),
+                ("nr.part2.rar", v2.as_slice(), 4096),
+                ("nr.part3.rar", v3.as_slice(), 4096),
+                ("nr.part4.rar", v4.as_slice(), 4096),
+            ],
+        );
+        // Drop ALL segments of `nr.part1.rar` so it is 100% absent on disk.
+        for mid in &file_mids[0] {
+            assert!(bodies.remove(mid).is_some());
+        }
+
+        let (port, _reqs, srv) = spawn_obf_par2_mock_nntp(bodies).await;
+        let cfg = make_obf_par2_test_config(&tmp.path().join("data"), port, true);
+        let engine = NzbEngine::new(cfg).unwrap();
+        let nzo_id = engine
+            .add_nzb_bytes(
+                "w13.nzb",
+                nzb_xml.as_bytes(),
+                AddJobOptions {
+                    name: Some("Case_w13".into()),
+                    pp: Some(PostProcessLevel::Delete),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .nzo_ids[0]
+            .clone();
+
+        engine.run_until_idle().await.unwrap();
+        let done = engine.get_job(&nzo_id).unwrap().unwrap();
+        assert_eq!(
+            done.status,
+            JobStatus::Completed,
+            "w13: 100% absent nr.part1.rar with intact nr.part1.1.rar must complete: fail={:?}, stage_log={:?}",
+            done.fail_message,
+            done.stage_log
+        );
+        assert!(done.fail_message.is_empty());
+        assert!(done.published);
+        let final_dir = done.final_dir.unwrap();
+        let entries: Vec<PathBuf> = std::fs::read_dir(&final_dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        let bin_files: Vec<&PathBuf> = entries
+            .iter()
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("bin"))
+            .collect();
+        assert_eq!(
+            bin_files.len(),
+            1,
+            "w13: expected 1 extracted .bin file in {final_dir:?}, got {entries:?}"
+        );
+        assert_eq!(
+            std::fs::read(bin_files[0]).unwrap(),
+            payload,
+            "w13: extracted payload must match byte-for-byte"
+        );
+        assert!(
+            entries
+                .iter()
+                .all(|p| p.extension().and_then(|e| e.to_str()) != Some("rar")),
+            "w13: Delete mode must clean up source RAR volumes, got {entries:?}"
+        );
+        srv.abort();
+    }
+}

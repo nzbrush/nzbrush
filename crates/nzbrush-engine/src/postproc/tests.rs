@@ -3137,6 +3137,9 @@ async fn completeness_gate_fails_uncovered_incomplete_file_and_respects_quick_ch
             .mark_segments_verified_batch(&job.nzo_id, 0, &[(1, 0, 8192, 0)], 8192)
             .unwrap();
         store
+            .update_job_file_meta(&job.nzo_id, 0, Some(8192), None, true)
+            .unwrap();
+        store
             .mark_segments_state_batch(&job.nzo_id, 1, &[(1, SegmentState::Missing, 1)])
             .unwrap();
 
@@ -3188,6 +3191,9 @@ async fn completeness_gate_fails_uncovered_incomplete_file_and_respects_quick_ch
         create_par2_set(std::slice::from_ref(&x_path), &job.work_dir, "x", 2048, &[]).unwrap();
         store
             .mark_segments_verified_batch(&job.nzo_id, 0, &[(1, 0, 8192, 0)], 8192)
+            .unwrap();
+        store
+            .update_job_file_meta(&job.nzo_id, 0, Some(8192), None, true)
             .unwrap();
         store
             .mark_segments_state_batch(&job.nzo_id, 1, &[(1, SegmentState::Missing, 1)])
@@ -3839,6 +3845,9 @@ async fn completeness_gate_enforces_zero_only_dup_and_absent_multivolume_rar_rul
             )
             .unwrap();
         store
+            .update_job_file_meta(&job.nzo_id, 0, Some(8192), None, true)
+            .unwrap();
+        store
             .mark_segments_state_batch(&job.nzo_id, 1, &[(1, SegmentState::Missing, 1)])
             .unwrap();
         store
@@ -3961,6 +3970,9 @@ async fn completeness_gate_enforces_zero_only_dup_and_absent_multivolume_rar_rul
                 store
                     .mark_segments_verified_batch(&job.nzo_id, idx, &[(1, 0, 12, 0)], 12)
                     .unwrap();
+                store
+                    .update_job_file_meta(&job.nzo_id, idx, Some(12), None, true)
+                    .unwrap();
             }
         }
         let unpack_staging = job.work_dir.join(format!("_UNPACK_{}", job.nzo_id));
@@ -4016,5 +4028,147 @@ async fn completeness_gate_enforces_zero_only_dup_and_absent_multivolume_rar_rul
                 other => panic!("{tag}: expected Failed, got {other:?}"),
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn file_has_incomplete_assembly_and_step1b_rar5_rr_unit_coverage() {
+    use nzbrush_core::archive::create_rar5_volumes;
+    use nzbrush_core::rar_recovery::append_rar5_recovery_record;
+    use nzbrush_core::state::{JobFileRecord, JobSegmentRecord, SegmentState};
+
+    let make_file = |completed: bool| JobFileRecord {
+        nzo_id: "nzo_inc_asm".into(),
+        file_index: 0,
+        filename: "y.bin".into(),
+        subject: "\"y.bin\" yEnc (1/2)".into(),
+        poster: "test@example.com".into(),
+        post_date: 1_700_000_000,
+        declared_bytes: 8192,
+        actual_total_size: Some(12_288),
+        declared_crc32: None,
+        groups: vec!["alt.binaries.test".into()],
+        is_par2: false,
+        is_par2_recovery: false,
+        deleted: false,
+        completed,
+    };
+    let make_seg = |num: u32, state: SegmentState| JobSegmentRecord {
+        nzo_id: "nzo_inc_asm".into(),
+        file_index: 0,
+        seg_number: num,
+        message_id: format!("<inc_{num}@test>"),
+        declared_bytes: 4096,
+        state,
+        offset: (state == SegmentState::Verified).then_some((num as u64 - 1) * 4096),
+        decoded_len: (state == SegmentState::Verified).then_some(4096),
+        crc32: None,
+        attempts: 1,
+    };
+
+    // Truth table for `file_has_incomplete_assembly`.
+    assert!(file_has_incomplete_assembly(
+        &make_file(false),
+        &[
+            make_seg(1, SegmentState::Verified),
+            make_seg(3, SegmentState::Verified),
+        ]
+    ));
+    assert!(!file_has_incomplete_assembly(
+        &make_file(true),
+        &[
+            make_seg(1, SegmentState::Verified),
+            make_seg(2, SegmentState::Verified),
+        ]
+    ));
+    assert!(!file_has_incomplete_assembly(&make_file(false), &[]));
+    assert!(!file_has_incomplete_assembly(
+        &make_file(false),
+        &[
+            make_seg(1, SegmentState::Pending),
+            make_seg(2, SegmentState::Pending),
+        ]
+    ));
+    assert!(!file_has_incomplete_assembly(
+        &make_file(false),
+        &[
+            make_seg(1, SegmentState::Verified),
+            make_seg(2, SegmentState::Missing),
+        ]
+    ));
+
+    // Step 1b RAR5 RR triggers at `pp=Repair` when every listed segment is `Verified`
+    // (`count_incomplete_segments == 0`) yet `completed == false` (omitted NZB segment hole).
+    let tmp = tempfile::tempdir().unwrap();
+    let payload: Vec<u8> = (0..(48 * 1024))
+        .map(|i| ((i * 67 + 13) & 0xFF) as u8)
+        .collect();
+    let (cfg, store, mut job) = make_postproc_test_env(
+        &tmp.path().join("rr5_step1b"),
+        "rr5_step1b",
+        &["rr.part1.rar", "rr.part2.rar"],
+    );
+    job.pp_level = PostProcessLevel::Repair;
+    store.update_job(&job).unwrap();
+
+    let vols = create_rar5_volumes(
+        &[("payload.bin", payload.as_slice())],
+        &job.work_dir,
+        &["rr.part1.rar".to_string(), "rr.part2.rar".to_string()],
+        false,
+        None,
+    )
+    .unwrap();
+    for v in &vols {
+        append_rar5_recovery_record(v, 6).unwrap();
+    }
+    let intact_v2 = std::fs::read(&vols[1]).unwrap();
+    let mut damaged_v2 = intact_v2.clone();
+    damaged_v2[4096..8192].fill(0);
+    std::fs::write(&vols[1], &damaged_v2).unwrap();
+
+    let v1_len = std::fs::metadata(&vols[0]).unwrap().len();
+    let v2_len = intact_v2.len() as u64;
+    store
+        .mark_segments_verified_batch(&job.nzo_id, 0, &[(1, 0, v1_len, 0)], v1_len)
+        .unwrap();
+    store
+        .update_job_file_meta(&job.nzo_id, 0, Some(v1_len), None, true)
+        .unwrap();
+    // `rr.part2.rar` has all listed segments Verified, but `completed == false` (omitted NZB seg).
+    store
+        .mark_segments_verified_batch(&job.nzo_id, 1, &[(1, 0, 4096, 0)], 4096)
+        .unwrap();
+    store
+        .update_job_file_meta(&job.nzo_id, 1, Some(v2_len), None, false)
+        .unwrap();
+
+    let res = run_post_processing(
+        &cfg,
+        &store,
+        &mut job,
+        "alt.binaries.test",
+        1,
+        10,
+        v1_len + v2_len,
+        None,
+        None,
+        None,
+        &NoopPar2Fetcher,
+        &FaultInjector::new(),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .await
+    .unwrap();
+
+    match res {
+        PostProcResult::Completed { final_dir, .. } => {
+            assert_eq!(
+                std::fs::read(final_dir.join("rr.part2.rar")).unwrap(),
+                intact_v2,
+                "Step 1b must repair RAR5 RR volume with incomplete assembly at pp=Repair"
+            );
+        }
+        other => panic!("expected Completed after Step 1b RAR5 RR repair, got {other:?}"),
     }
 }
