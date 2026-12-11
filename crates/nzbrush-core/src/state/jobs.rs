@@ -1,9 +1,10 @@
 use super::sql::{
-    db_err, insert_job_file_row, insert_job_row, insert_nzb_files_and_segments,
-    persist_job_file_order, query_rows, row_to_fetching_job, row_to_job, row_to_job_file,
-    row_to_segment, JOB_SELECT_COLS,
+    db_err, deduplicate_job_filename, insert_job_file_row, insert_job_row,
+    insert_nzb_files_and_segments, normalized_filename_key, persist_job_file_order, query_rows,
+    row_to_fetching_job, row_to_job, row_to_job_file, row_to_segment, JOB_SELECT_COLS,
 };
 use super::*;
+use std::collections::HashSet;
 
 impl StateStore {
     pub fn insert_job(&self, job: &JobRecord, nzb: &NzbDocument) -> Result<()> {
@@ -843,6 +844,11 @@ impl StateStore {
             .iter()
             .map(|f| (f.filename.clone(), f.file_index))
             .collect();
+        let mut used_lower: HashSet<String> = existing_files
+            .iter()
+            .map(|f| normalized_filename_key(&f.filename))
+            .collect();
+        let mut new_nzb_used_lower: HashSet<String> = HashSet::with_capacity(new_nzb.files.len());
         let mut next_fidx = existing_files
             .iter()
             .map(|f| f.file_index + 1)
@@ -866,13 +872,16 @@ impl StateStore {
                 .map_err(db_err)?;
 
             for file in &new_nzb.files {
-                let fidx = if let Some(&idx) = by_name.get(&file.filename) {
+                let candidate_name =
+                    deduplicate_job_filename(&file.filename, &mut new_nzb_used_lower);
+                let fidx = if let Some(&idx) = by_name.get(&candidate_name) {
                     idx
                 } else {
+                    let final_name = deduplicate_job_filename(&candidate_name, &mut used_lower);
                     let idx = next_fidx;
                     next_fidx += 1;
-                    by_name.insert(file.filename.clone(), idx);
-                    insert_job_file_row(tx, nzo_id, idx, file)?;
+                    by_name.insert(final_name.clone(), idx);
+                    insert_job_file_row(tx, nzo_id, idx, file, &final_name)?;
                     idx
                 };
                 let fidx_i64 = fidx as i64;

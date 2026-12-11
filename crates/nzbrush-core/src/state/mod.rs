@@ -2,6 +2,8 @@ mod jobs;
 mod records;
 mod sql;
 
+pub use sql::deduplicate_job_filename;
+pub(crate) use sql::split_dedup_stem_and_suffix;
 use sql::{collect_par2_flag_updates, db_err};
 
 use crate::config::{PostProcessLevel, Priority};
@@ -1341,5 +1343,305 @@ mod tests {
             .unwrap()
             .unwrap()
             .contains("<meta type=\"password\">meta-pw</meta>"));
+    }
+
+    #[test]
+    fn deduplicate_job_filename_handles_duplicates_case_and_special_paths() {
+        use std::collections::HashSet;
+
+        // Basic duplicates + case-insensitive collision.
+        let mut used = HashSet::new();
+        let names = ["same.bin", "same.bin", "SAME.BIN"];
+        let got: Vec<String> = names
+            .iter()
+            .map(|n| deduplicate_job_filename(n, &mut used))
+            .collect();
+        assert_eq!(got, vec!["same.bin", "same.1.bin", "SAME.2.BIN"]);
+
+        // Avoid colliding with an existing `same.1.bin`.
+        let mut used = HashSet::new();
+        let names = ["same.bin", "same.1.bin", "same.bin"];
+        let got: Vec<String> = names
+            .iter()
+            .map(|n| deduplicate_job_filename(n, &mut used))
+            .collect();
+        assert_eq!(got, vec!["same.bin", "same.1.bin", "same.2.bin"]);
+
+        // Reverse order: `same.1.bin` arriving after dedup already claimed `same.1.bin`.
+        let mut used = HashSet::new();
+        let names = ["same.bin", "same.bin", "same.1.bin"];
+        let got: Vec<String> = names
+            .iter()
+            .map(|n| deduplicate_job_filename(n, &mut used))
+            .collect();
+        assert_eq!(got, vec!["same.bin", "same.1.bin", "same.1.1.bin"]);
+
+        // No extension and dotfiles.
+        let mut used = HashSet::new();
+        let names = [
+            "payload",
+            "payload",
+            "PAYLOAD",
+            ".hidden",
+            ".hidden",
+            ".hidden.txt",
+            ".hidden.txt",
+        ];
+        let got: Vec<String> = names
+            .iter()
+            .map(|n| deduplicate_job_filename(n, &mut used))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                "payload",
+                "payload.1",
+                "PAYLOAD.2",
+                ".hidden",
+                ".hidden.1",
+                ".hidden.txt",
+                ".hidden.1.txt",
+            ]
+        );
+
+        // Subdirectories and mixed path separators.
+        let mut used = HashSet::new();
+        let names = ["sub/same.bin", "sub/same.bin", "sub\\SAME.BIN"];
+        let got: Vec<String> = names
+            .iter()
+            .map(|n| deduplicate_job_filename(n, &mut used))
+            .collect();
+        assert_eq!(
+            got,
+            vec!["sub/same.bin", "sub/same.1.bin", "sub\\SAME.2.BIN"]
+        );
+
+        // PAR2 index files and recovery volumes preserve PAR2 classification & slice counts.
+        let mut used = HashSet::new();
+        let names = [
+            "set.par2",
+            "set.par2",
+            "set.vol0+8.par2",
+            "set.vol0+8.par2",
+            "SET.VOL0+8.PAR2",
+            "set.vol00-08.par2",
+            "set.vol00-08.par2",
+        ];
+        let got: Vec<String> = names
+            .iter()
+            .map(|n| deduplicate_job_filename(n, &mut used))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                "set.par2",
+                "set.1.par2",
+                "set.vol0+8.par2",
+                "set.1.vol0+8.par2",
+                "SET.2.VOL0+8.PAR2",
+                "set.vol00-08.par2",
+                "set.1.vol00-08.par2",
+            ]
+        );
+        assert!(crate::nzb::is_par2_filename(&got[1]));
+        assert!(!crate::nzb::is_par2_recovery_filename(&got[1]));
+        assert_eq!(
+            crate::nzb::par2_base_stem(&got[1]).as_deref(),
+            Some("set.1")
+        );
+
+        for rec in [&got[3], &got[4], &got[6]] {
+            assert!(crate::nzb::is_par2_filename(rec), "{rec} must stay is_par2");
+            assert!(
+                crate::nzb::is_par2_recovery_filename(rec),
+                "{rec} must stay is_par2_recovery"
+            );
+            assert_eq!(crate::nzb::par2_volume_slice_count(rec), Some(8));
+        }
+        assert_eq!(
+            crate::nzb::par2_base_stem(&got[3]).as_deref(),
+            Some("set.1")
+        );
+        assert_eq!(
+            crate::nzb::par2_base_stem(&got[4]).as_deref(),
+            Some("set.2")
+        );
+    }
+
+    #[test]
+    fn insert_job_replace_placeholder_and_merge_retry_deduplicate_filenames() {
+        use std::collections::HashSet;
+
+        let make_file = |filename: &str, msg_id: &str| crate::nzb::NzbFile {
+            poster: "tester@example.com".into(),
+            date: 1_700_000_000,
+            subject: format!("\"{filename}\" yEnc (1/1)"),
+            filename: filename.into(),
+            groups: vec!["alt.binaries.test".into()],
+            segments: vec![crate::nzb::NzbSegment {
+                number: 1,
+                bytes: 1024,
+                message_id: msg_id.into(),
+            }],
+        };
+
+        let make_job = |nzo_id: &str, work_dir: PathBuf, status: JobStatus| JobRecord {
+            nzo_id: nzo_id.into(),
+            name: format!("Job-{nzo_id}"),
+            source: JobSource {
+                kind: "file".into(),
+                origin: "dup.nzb".into(),
+                original_filename: Some("dup.nzb".into()),
+            },
+            category: "Default".into(),
+            priority: Priority::Normal,
+            pp_level: PostProcessLevel::Delete,
+            script: "None".into(),
+            password: None,
+            status,
+            paused: false,
+            fail_message: String::new(),
+            recovered_incomplete: false,
+            recovered_files: 0,
+            recovered_segments: 0,
+            warnings: Vec::new(),
+            content_hash: String::new(),
+            failure_url: None,
+            work_dir,
+            final_dir: None,
+            queue_order: 1,
+            created_at: 1_700_000_000,
+            completed_at: None,
+            bytes_total: 4096,
+            bytes_downloaded: 0,
+            post_date: None,
+            retry_count: 0,
+            pre_check_done: false,
+            duplicate_of: None,
+            published: false,
+            stage_log: Vec::new(),
+        };
+
+        let dir = tempdir().unwrap();
+        let store = StateStore::open(dir.path().join("state.db")).unwrap();
+
+        let nzb = crate::nzb::NzbDocument {
+            meta: Default::default(),
+            files: vec![
+                make_file("same.bin", "m1@example"),
+                make_file("same.bin", "m2@example"),
+                make_file("SAME.BIN", "m3@example"),
+                make_file("s.par2", "m4@example"),
+                make_file("s.par2", "m5@example"),
+                make_file("s.vol0+4.par2", "m6@example"),
+                make_file("s.vol0+4.par2", "m7@example"),
+            ],
+            content_hash: "h_dup".into(),
+        };
+
+        // 1. `insert_job` deduplicates all colliding filenames and preserves PAR2 flags.
+        let job = make_job("nzo_dup_1", dir.path().join("w1"), JobStatus::Failed);
+        store.insert_job(&job, &nzb).unwrap();
+        let files = store.get_job_files("nzo_dup_1").unwrap();
+        let fnames: Vec<&str> = files.iter().map(|f| f.filename.as_str()).collect();
+        assert_eq!(
+            fnames,
+            vec![
+                "same.bin",
+                "same.1.bin",
+                "SAME.2.BIN",
+                "s.par2",
+                "s.1.par2",
+                "s.vol0+4.par2",
+                "s.1.vol0+4.par2",
+            ]
+        );
+        assert!(files[3].is_par2 && !files[3].is_par2_recovery);
+        assert!(files[4].is_par2 && !files[4].is_par2_recovery);
+        assert!(files[5].is_par2 && files[5].is_par2_recovery);
+        assert!(files[6].is_par2 && files[6].is_par2_recovery);
+        assert_eq!(
+            store
+                .reconcile_par2_recovery_flags(Some("nzo_dup_1"))
+                .unwrap(),
+            0
+        );
+
+        // 2. `replace_placeholder_job_with_nzb` also deduplicates filenames.
+        let mut ph = make_job("nzo_dup_ph", dir.path().join("w_ph"), JobStatus::Fetching);
+        store.insert_placeholder_job(&ph).unwrap();
+        ph.status = JobStatus::Queued;
+        let ph_nzb = crate::nzb::NzbDocument {
+            meta: Default::default(),
+            files: vec![
+                make_file("same.bin", "p1@example"),
+                make_file("same.bin", "p2@example"),
+            ],
+            content_hash: "h_ph".into(),
+        };
+        assert!(store
+            .replace_placeholder_job_with_nzb(&ph, &ph_nzb)
+            .unwrap());
+        let ph_files: Vec<String> = store
+            .get_job_files("nzo_dup_ph")
+            .unwrap()
+            .into_iter()
+            .map(|f| f.filename)
+            .collect();
+        assert_eq!(ph_files, vec!["same.bin", "same.1.bin"]);
+
+        // 3a. `merge_retry_nzb` retrying the same duplicate-filename pair matches existing
+        //     `same.bin` and `same.1.bin` without duplicating rows.
+        let retry_same_nzb = crate::nzb::NzbDocument {
+            meta: Default::default(),
+            files: vec![
+                make_file("same.bin", "r1@example"),
+                make_file("same.bin", "r2@example"),
+            ],
+            content_hash: "h_r1".into(),
+        };
+        store
+            .merge_retry_nzb("nzo_dup_ph", &retry_same_nzb)
+            .unwrap();
+        let after_same_retry: Vec<String> = store
+            .get_job_files("nzo_dup_ph")
+            .unwrap()
+            .into_iter()
+            .map(|f| f.filename)
+            .collect();
+        assert_eq!(after_same_retry, vec!["same.bin", "same.1.bin"]);
+
+        // 3b. `merge_retry_nzb` appending new duplicates + a case-only collision (`SAME.BIN`)
+        //     against existing `same.bin`/`same.1.bin` never introduces duplicate case-folded names.
+        let append_nzb = crate::nzb::NzbDocument {
+            meta: Default::default(),
+            files: vec![
+                make_file("SAME.BIN", "a0@example"),
+                make_file("extra.bin", "a1@example"),
+                make_file("extra.bin", "a2@example"),
+                make_file("EXTRA.BIN", "a3@example"),
+            ],
+            content_hash: "h_append".into(),
+        };
+        store.merge_retry_nzb("nzo_dup_ph", &append_nzb).unwrap();
+        let after_append: Vec<String> = store
+            .get_job_files("nzo_dup_ph")
+            .unwrap()
+            .into_iter()
+            .map(|f| f.filename)
+            .collect();
+        assert_eq!(
+            after_append,
+            vec![
+                "same.bin",
+                "same.1.bin",
+                "SAME.2.BIN",
+                "extra.bin",
+                "extra.1.bin",
+                "EXTRA.2.BIN",
+            ]
+        );
+        let unique_lower: HashSet<String> = after_append.iter().map(|s| s.to_lowercase()).collect();
+        assert_eq!(unique_lower.len(), after_append.len());
     }
 }

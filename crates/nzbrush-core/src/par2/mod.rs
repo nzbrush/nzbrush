@@ -17,7 +17,8 @@ pub use packets::{
     Par2RecoverySlice, Par2RecoverySliceData, Par2Set, Par2SliceChecksum,
 };
 pub use repair::{
-    create_par2_set, repair_par2_set, repair_par2_set_cancellable, repair_par2_set_with_limits,
+    create_par2_set, disambiguate_par2_target_filenames, repair_par2_set,
+    repair_par2_set_cancellable, repair_par2_set_with_limits,
 };
 pub use streaming::{
     compute_par2_range_crc_fragments, compute_slice_crc32, safe_par2_target_path,

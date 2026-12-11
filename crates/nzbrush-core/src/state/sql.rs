@@ -1,6 +1,7 @@
 use super::*;
 use crate::nzb::NzbFile;
 use rusqlite::{Params, Row, Transaction};
+use std::collections::HashSet;
 
 pub(super) const JOB_SELECT_COLS: &str =
     "nzo_id, name, source_json, category, priority, pp_level, script, password,
@@ -385,18 +386,76 @@ const INSERT_JOB_SEGMENTS_16_SQL: &str = r#"
         (?1, ?2, ?48, ?49, ?50, 'pending')
 "#;
 
+pub(crate) fn normalized_filename_key(name: &str) -> String {
+    name.replace('\\', "/").to_lowercase()
+}
+
+/// Split a filename leaf (no directory separators) into `(stem, suffix)` so a numeric
+/// deduplication suffix `.{n}` can be inserted before the extension—or before `.vol...par2`
+/// for PAR2 recovery volumes so PAR2 volume parsing (`is_par2_recovery_filename`,
+/// `par2_volume_slice_count`, `par2_base_stem`) remains intact.
+pub(crate) fn split_dedup_stem_and_suffix(leaf: &str) -> (&str, &str) {
+    if crate::nzb::is_par2_recovery_filename(leaf) {
+        let trimmed_end = leaf.trim_end();
+        let lower_ascii = trimmed_end.to_ascii_lowercase();
+        if let Some(without_par2) = lower_ascii.strip_suffix(".par2") {
+            if let Some(vol_pos) = without_par2.rfind(".vol") {
+                if vol_pos > 0 {
+                    return (&leaf[..vol_pos], &leaf[vol_pos..]);
+                }
+            }
+        }
+    }
+    if let Some(dot_pos) = leaf.rfind('.') {
+        if dot_pos > 0 && dot_pos + 1 < leaf.len() {
+            return (&leaf[..dot_pos], &leaf[dot_pos..]);
+        }
+    }
+    (leaf, "")
+}
+
+/// Deterministically deduplicate a job filename against `used_lower` (case-insensitive and
+/// path-separator normalized so it is collision-free on APFS, NTFS, and ext4).
+///
+/// - First occurrence of `same.bin` returns `"same.bin"`.
+/// - Subsequent collisions receive `.1`, `.2`, ... before the extension (e.g., `"same.1.bin"`,
+///   `"payload.1"`, `".hidden.1"`, `"sub/same.1.bin"`, `"set.1.vol0+8.par2"`).
+pub fn deduplicate_job_filename(raw_name: &str, used_lower: &mut HashSet<String>) -> String {
+    let key = normalized_filename_key(raw_name);
+    if used_lower.insert(key) {
+        return raw_name.to_string();
+    }
+
+    let (dir_prefix, leaf) = match raw_name.rfind(['/', '\\']) {
+        Some(pos) => (&raw_name[..=pos], &raw_name[pos + 1..]),
+        None => ("", raw_name),
+    };
+    let (stem, suffix) = split_dedup_stem_and_suffix(leaf);
+
+    let mut counter = 1usize;
+    loop {
+        let candidate = format!("{dir_prefix}{stem}.{counter}{suffix}");
+        let cand_key = normalized_filename_key(&candidate);
+        if used_lower.insert(cand_key) {
+            return candidate;
+        }
+        counter += 1;
+    }
+}
+
 pub(super) fn insert_job_file_row(
     tx: &Transaction<'_>,
     nzo_id: &str,
     fidx: usize,
     file: &NzbFile,
+    filename: &str,
 ) -> Result<()> {
     let groups_json = serde_json::to_string(&file.groups).unwrap_or_else(|_| "[]".into());
     let mut stmt = tx.prepare_cached(INSERT_JOB_FILE_SQL).map_err(db_err)?;
     stmt.execute(params![
         nzo_id,
         fidx as i64,
-        file.filename,
+        filename,
         file.subject,
         file.poster,
         file.date,
@@ -419,15 +478,17 @@ pub(super) fn insert_nzb_files_and_segments(
         .prepare_cached(INSERT_JOB_SEGMENTS_16_SQL)
         .map_err(db_err)?;
     let mut seg1_stmt = tx.prepare_cached(INSERT_JOB_SEGMENT_SQL).map_err(db_err)?;
+    let mut used_lower: HashSet<String> = HashSet::with_capacity(nzb.files.len());
 
     for (fidx, file) in nzb.files.iter().enumerate() {
         let fidx_i64 = fidx as i64;
+        let dedup_filename = deduplicate_job_filename(&file.filename, &mut used_lower);
         let groups_json = serde_json::to_string(&file.groups).unwrap_or_else(|_| "[]".into());
         file_stmt
             .execute(params![
                 nzo_id,
                 fidx_i64,
-                file.filename,
+                dedup_filename,
                 file.subject,
                 file.poster,
                 file.date,
