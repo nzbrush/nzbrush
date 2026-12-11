@@ -25,6 +25,13 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+/// Optional sequential read-ahead hint for open source files.
+/// `nzbrush-core` intentionally carries no `libc` dependency, so this hook currently relies on
+/// contiguous read patterns (eliminating redundant `lseek` calls) to trigger kernel readahead.
+#[inline]
+fn advise_sequential_read(_file: &File) {}
 
 /// Returns `true` when `a` and `b` are identical paths or resolve to the exact same on-disk
 /// file (protecting case-insensitive filesystems such as APFS/NTFS from unlinking a target via a
@@ -719,9 +726,15 @@ pub(super) fn compute_repair_stripe_and_batch(
     let m_eff = m.max(1);
     let by_stripe_budget = stripe_budget / (m_eff * 2);
     let by_min_slots = effective_budget / (m_eff * 2 + 2);
-    let max_stripe = by_stripe_budget.min(by_min_slots).clamp(4096, 1024 * 1024) & !1usize;
+    let max_stripe = by_stripe_budget
+        .min(by_min_slots)
+        .clamp(4096, 16 * 1024 * 1024)
+        & !1usize;
     let stripe_size = slice_size.min(max_stripe).max(2);
-    let batch_cap = (slot_batch_mem_budget / stripe_size.max(1)).clamp(1, 8);
+    let remaining_for_batches = effective_budget.saturating_sub(2 * m_eff * stripe_size);
+    let max_batch_by_budget = (remaining_for_batches / (2 * stripe_size.max(1))).max(1);
+    let max_batch_by_slot = (slot_batch_mem_budget / stripe_size.max(1)).max(1);
+    let batch_cap = max_batch_by_budget.min(max_batch_by_slot).clamp(1, 8);
     (stripe_size, batch_cap)
 }
 
@@ -754,6 +767,12 @@ pub fn repair_par2_set_cancellable(
             disk_read_bytes: 0,
             zero_copy_renames: Vec::new(),
             all_zero_copy_renames: true,
+            stripes: 0,
+            stripe_size: 0,
+            read_ms: 0,
+            gf_ms: 0,
+            write_ms: 0,
+            sync_ms: 0,
         });
     }
     if !verify.repairable {
@@ -949,10 +968,13 @@ pub fn repair_par2_set_cancellable(
     // Pure rename / byte-shift reconstruction path (0 recovery slices needed).
     if m == 0 {
         let mut temp_guard = TempFileGuard::new();
-        let mut open_ro_files: HashMap<PathBuf, File> = HashMap::new();
+        let mut open_ro_files: HashMap<PathBuf, (File, u64)> = HashMap::new();
         let mut pending_renames: Vec<(PathBuf, PathBuf, String)> = Vec::new();
         let mut copy_buf = vec![0u8; 256 * 1024];
         let mut disk_read_bytes = 0u64;
+        let mut read_dur = Duration::ZERO;
+        let mut write_dur = Duration::ZERO;
+        let mut sync_dur = Duration::ZERO;
 
         for fid in &set.recovery_file_ids {
             let Some(desc) = set.files.get(fid) else {
@@ -971,12 +993,15 @@ pub fn repair_par2_set_cancellable(
             }
             temp_guard.track(tmp_path.clone());
 
+            let t_w_open = Instant::now();
             let mut tmp_file = OpenOptions::new()
                 .create(true)
                 .truncate(true)
                 .read(true)
                 .write(true)
                 .open(&tmp_path)?;
+            let mut tmp_pos = 0u64;
+            write_dur += t_w_open.elapsed();
             let mut full_md5 = Md5::new();
 
             for gs in global_slices.iter().filter(|g| g.file_id == *fid) {
@@ -988,32 +1013,57 @@ pub fn repair_par2_set_cancellable(
                     .file_len
                     .saturating_sub(canonical_off)
                     .min(set.slice_size) as usize;
-                let src_file = match open_ro_files.get_mut(&gs.source_path) {
-                    Some(f) => f,
+                let t_r_open = Instant::now();
+                let (src_file, src_pos) = match open_ro_files.get_mut(&gs.source_path) {
+                    Some(entry) => entry,
                     None => {
                         let f = File::open(&gs.source_path)?;
-                        open_ro_files.insert(gs.source_path.clone(), f);
+                        advise_sequential_read(&f);
+                        open_ro_files.insert(gs.source_path.clone(), (f, 0));
                         open_ro_files.get_mut(&gs.source_path).unwrap()
                     }
                 };
-                src_file.seek(SeekFrom::Start(gs.source_offset))?;
-                tmp_file.seek(SeekFrom::Start(canonical_off))?;
+                if *src_pos != gs.source_offset {
+                    if let Err(e) = src_file.seek(SeekFrom::Start(gs.source_offset)) {
+                        *src_pos = u64::MAX;
+                        return Err(e.into());
+                    }
+                    *src_pos = gs.source_offset;
+                }
+                read_dur += t_r_open.elapsed();
+                if tmp_pos != canonical_off {
+                    let t_w_seek = Instant::now();
+                    tmp_file.seek(SeekFrom::Start(canonical_off))?;
+                    tmp_pos = canonical_off;
+                    write_dur += t_w_seek.elapsed();
+                }
                 let mut rem = want_len;
                 while rem > 0 {
                     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                         return Err(NzbError::Cancelled);
                     }
                     let chunk = rem.min(copy_buf.len());
-                    src_file.read_exact(&mut copy_buf[..chunk])?;
+                    let t_r = Instant::now();
+                    if let Err(e) = src_file.read_exact(&mut copy_buf[..chunk]) {
+                        *src_pos = u64::MAX;
+                        return Err(e.into());
+                    }
+                    *src_pos = src_pos.saturating_add(chunk as u64);
+                    read_dur += t_r.elapsed();
+                    let t_w = Instant::now();
                     tmp_file.write_all(&copy_buf[..chunk])?;
+                    tmp_pos = tmp_pos.saturating_add(chunk as u64);
+                    write_dur += t_w.elapsed();
                     full_md5.update(&copy_buf[..chunk]);
                     disk_read_bytes += chunk as u64;
                     rem -= chunk;
                 }
             }
 
+            let t_sync = Instant::now();
             tmp_file.set_len(desc.length)?;
             tmp_file.sync_data()?;
+            sync_dur += t_sync.elapsed();
             drop(tmp_file);
 
             let actual_full: [u8; 16] = full_md5.finalize().into();
@@ -1083,8 +1133,20 @@ pub fn repair_par2_set_cancellable(
             disk_read_bytes,
             zero_copy_renames: applied_zero_copy_renames,
             all_zero_copy_renames,
+            stripes: 0,
+            stripe_size: 0,
+            read_ms: read_dur.as_millis() as u64,
+            gf_ms: 0,
+            write_ms: write_dur.as_millis() as u64,
+            sync_ms: sync_dur.as_millis() as u64,
         });
     }
+
+    let mut stripes = 0usize;
+    let mut read_dur = Duration::ZERO;
+    let mut gf_dur = Duration::ZERO;
+    let mut write_dur = Duration::ZERO;
+    let mut sync_dur = Duration::ZERO;
 
     let total_input = global_slices.len();
     let constants = input_slice_constants(total_input);
@@ -1105,6 +1167,7 @@ pub fn repair_par2_set_cancellable(
     }
 
     // Build & invert m x m Vandermonde matrix over GF(2^16)
+    let t_mat = Instant::now();
     let mut mat = vec![vec![0u16; 2 * m]; m];
     for r in 0..m {
         let exp = chosen_recovery[r].0;
@@ -1138,7 +1201,7 @@ pub fn repair_par2_set_cancellable(
 
     // Bound stripe size so live stripe buffers (`<= 2 * m` during final multiply transition),
     // double-buffered input batch slots (`2 * batch_cap`), and ~25% scratch/allocator headroom
-    // stay within `max_memory_mb`, while keeping each buffer <= 1 MiB and even for GF(2^16) words.
+    // stay within `max_memory_mb`, while keeping each buffer <= 16 MiB and even for GF(2^16) words.
     let (stripe_size, batch_cap) = compute_repair_stripe_and_batch(slice_size, m, max_memory_mb);
 
     let valid_slice_indices: Vec<usize> = global_slices
@@ -1156,6 +1219,7 @@ pub fn repair_par2_set_cancellable(
         .map(|c| (0..m).map(|r| mat[c][m + r]).collect())
         .collect();
     drop(mat);
+    gf_dur += t_mat.elapsed();
 
     #[cfg(unix)]
     let rec_files: HashMap<&Path, File> = {
@@ -1163,7 +1227,11 @@ pub fn repair_par2_set_cancellable(
         for &(_, src) in &chosen_recovery {
             if let Par2RecoverySliceData::File { path, .. } = src {
                 if !files.contains_key(path.as_path()) {
-                    files.insert(path.as_path(), File::open(path)?);
+                    let f = File::open(path)?;
+                    if stripe_size == slice_size {
+                        advise_sequential_read(&f);
+                    }
+                    files.insert(path.as_path(), f);
                 }
             }
         }
@@ -1172,7 +1240,7 @@ pub fn repair_par2_set_cancellable(
 
     let mut repaired_files_set = std::collections::BTreeSet::new();
     let mut rw_files: HashMap<String, File> = HashMap::new();
-    let mut open_ro_files: HashMap<PathBuf, File> = HashMap::new();
+    let mut open_ro_files: HashMap<PathBuf, (File, u64)> = HashMap::new();
     let mut temp_guard = TempFileGuard::new();
     let mut disk_read_bytes = 0u64;
 
@@ -1217,6 +1285,7 @@ pub fn repair_par2_set_cancellable(
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return Err(NzbError::Cancelled);
         }
+        stripes += 1;
         let stripe_len = (slice_size - stripe_off).min(stripe_size);
         let half_len = stripe_len / 2;
         let tile_words = half_len.clamp(1, TILE_WORDS);
@@ -1310,6 +1379,7 @@ pub fn repair_par2_set_cancellable(
         // Phase 0b: Read ONLY `[stripe_off..stripe_off + stripe_len]` of each chosen recovery
         // slice into bounded per-worker stripe buffers and deinterleave directly into chunks,
         // dropping all temporary recovery read buffers immediately before Phase 1.
+        let t_p0 = Instant::now();
         let p0_workers = (mem_budget / 16 / stripe_len.max(1))
             .clamp(1, active_workers)
             .min(m.max(1));
@@ -1436,6 +1506,7 @@ pub fn repair_par2_set_cancellable(
                 }
             });
         }
+        read_dur += t_p0.elapsed();
         if let Some(err) = p0_err.into_inner().unwrap() {
             return Err(err);
         }
@@ -2124,11 +2195,15 @@ pub fn repair_par2_set_cancellable(
                             break;
                         }
                         let gs = &global_slices[gidx];
-                        let file = match open_ro_files.get_mut(&gs.source_path) {
-                            Some(f) => f,
+                        let t_r = Instant::now();
+                        let (file, cur_pos) = match open_ro_files.get_mut(&gs.source_path) {
+                            Some(entry) => entry,
                             None => match File::open(&gs.source_path) {
                                 Ok(f) => {
-                                    open_ro_files.insert(gs.source_path.clone(), f);
+                                    if stripe_size == slice_size {
+                                        advise_sequential_read(&f);
+                                    }
+                                    open_ro_files.insert(gs.source_path.clone(), (f, 0));
                                     open_ro_files.get_mut(&gs.source_path).unwrap()
                                 }
                                 Err(e) => {
@@ -2146,13 +2221,18 @@ pub fn repair_par2_set_cancellable(
                         if stripe_off < slice_data_len {
                             let read_len = (slice_data_len - stripe_off).min(stripe_len);
                             let read_off = gs.source_offset + (stripe_off as u64);
-                            if let Err(e) = file
-                                .seek(SeekFrom::Start(read_off))
-                                .and_then(|_| file.read_exact(&mut buf[..read_len]))
-                            {
+                            let read_res = if *cur_pos != read_off {
+                                file.seek(SeekFrom::Start(read_off))
+                                    .and_then(|_| file.read_exact(&mut buf[..read_len]))
+                            } else {
+                                file.read_exact(&mut buf[..read_len])
+                            };
+                            if let Err(e) = read_res {
+                                *cur_pos = u64::MAX;
                                 fill_err = Some(e.into());
                                 break;
                             }
+                            *cur_pos = read_off + read_len as u64;
                             disk_read_bytes += read_len as u64;
                             if read_len < stripe_len {
                                 buf[read_len..].fill(0);
@@ -2160,12 +2240,15 @@ pub fn repair_par2_set_cancellable(
                         } else {
                             buf.fill(0);
                         }
+                        read_dur += t_r.elapsed();
+                        let t_coeff = Instant::now();
                         let base = constants[gidx];
                         for &(exp, _) in rec_ref {
                             let coeff = gf_pow(base, exp);
                             guard.coeffs.push(coeff);
                             guard.tables.push(build_nibble_table(coeff));
                         }
+                        gf_dur += t_coeff.elapsed();
                         guard.n_in_batch += 1;
                     }
                 }
@@ -2181,6 +2264,7 @@ pub fn repair_par2_set_cancellable(
 
                 // Wait for workers to finish the previous batch before publishing.
                 {
+                    let t_wait = Instant::now();
                     let mut st = sync_mu_ref.lock().unwrap();
                     while st.done_workers < active_workers && !st.cancelled {
                         st = sync_cv_ref.wait(st).unwrap();
@@ -2188,6 +2272,7 @@ pub fn repair_par2_set_cancellable(
                     if st.cancelled {
                         st.finished = true;
                         sync_cv_ref.notify_all();
+                        gf_dur += t_wait.elapsed();
                         break;
                     }
                     next_batch_ref.store(0, Ordering::Release);
@@ -2195,11 +2280,13 @@ pub fn repair_par2_set_cancellable(
                     st.done_workers = 0;
                     st.gen += 1;
                     sync_cv_ref.notify_all();
+                    gf_dur += t_wait.elapsed();
                 }
                 next_write_slot ^= 1;
             }
 
-            // Signal completion once final batch finishes.
+            // Signal completion once final batch finishes, and wait for workers' final m x m multiply.
+            let t_final = Instant::now();
             {
                 let mut st = sync_mu_ref.lock().unwrap();
                 while st.done_workers < active_workers && !st.cancelled {
@@ -2212,6 +2299,7 @@ pub fn repair_par2_set_cancellable(
             for h in handles {
                 h.join().expect("PAR2 repair worker panicked");
             }
+            gf_dur += t_final.elapsed();
         });
 
         if let Some(err) = io_error {
@@ -2223,6 +2311,7 @@ pub fn repair_par2_set_cancellable(
 
         // Hash chunk outputs directly in ascending order without allocating a duplicate
         // `m * stripe_len` gather matrix, keeping live memory bounded to `<= 2 * m * stripe_len`.
+        let t_hash = Instant::now();
         let chunks_done: Vec<RepairChunk> = chunks
             .into_iter()
             .map(|ch| ch.into_inner().unwrap())
@@ -2279,8 +2368,10 @@ pub fn repair_par2_set_cancellable(
                 }
             });
         }
+        gf_dur += t_hash.elapsed();
 
         // Assemble each recovered slice into a single reusable `1 * stripe_len` buffer and write it.
+        let t_write = Instant::now();
         let mut write_buf = vec![0u8; stripe_len];
         for (c, &gidx) in missing_indices.iter().enumerate() {
             let gs = &global_slices[gidx];
@@ -2337,6 +2428,7 @@ pub fn repair_par2_set_cancellable(
                 repaired_files_set.insert(gs.filename.clone());
             }
         }
+        write_dur += t_write.elapsed();
         drop(chunks_done);
 
         stripe_off += stripe_len;
@@ -2369,12 +2461,14 @@ pub fn repair_par2_set_cancellable(
                         std::fs::create_dir_all(parent)?;
                     }
                     temp_guard.track(tmp_path.clone());
+                    let t_w_open = Instant::now();
                     let f = OpenOptions::new()
                         .create(true)
                         .truncate(true)
                         .read(true)
                         .write(true)
                         .open(&tmp_path)?;
+                    write_dur += t_w_open.elapsed();
                     rw_files.insert(desc.filename.clone(), f);
                     rw_files.get_mut(&desc.filename).unwrap()
                 }
@@ -2391,24 +2485,43 @@ pub fn repair_par2_set_cancellable(
                     .file_len
                     .saturating_sub(canonical_off)
                     .min(set.slice_size) as usize;
-                let src_file = match open_ro_files.get_mut(&gs.source_path) {
-                    Some(f) => f,
+                let t_r_open = Instant::now();
+                let (src_file, src_pos) = match open_ro_files.get_mut(&gs.source_path) {
+                    Some(entry) => entry,
                     None => {
                         let f = File::open(&gs.source_path)?;
-                        open_ro_files.insert(gs.source_path.clone(), f);
+                        advise_sequential_read(&f);
+                        open_ro_files.insert(gs.source_path.clone(), (f, 0));
                         open_ro_files.get_mut(&gs.source_path).unwrap()
                     }
                 };
-                src_file.seek(SeekFrom::Start(gs.source_offset))?;
+                if *src_pos != gs.source_offset {
+                    if let Err(e) = src_file.seek(SeekFrom::Start(gs.source_offset)) {
+                        *src_pos = u64::MAX;
+                        return Err(e.into());
+                    }
+                    *src_pos = gs.source_offset;
+                }
+                read_dur += t_r_open.elapsed();
+                let t_w_seek = Instant::now();
                 dst_file.seek(SeekFrom::Start(canonical_off))?;
+                write_dur += t_w_seek.elapsed();
                 let mut rem = want_len;
                 while rem > 0 {
                     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                         return Err(NzbError::Cancelled);
                     }
                     let chunk = rem.min(copy_buf.len());
-                    src_file.read_exact(&mut copy_buf[..chunk])?;
+                    let t_r = Instant::now();
+                    if let Err(e) = src_file.read_exact(&mut copy_buf[..chunk]) {
+                        *src_pos = u64::MAX;
+                        return Err(e.into());
+                    }
+                    *src_pos = src_pos.saturating_add(chunk as u64);
+                    read_dur += t_r.elapsed();
+                    let t_w = Instant::now();
                     dst_file.write_all(&copy_buf[..chunk])?;
+                    write_dur += t_w.elapsed();
                     disk_read_bytes += chunk as u64;
                     rem -= chunk;
                 }
@@ -2419,6 +2532,7 @@ pub fn repair_par2_set_cancellable(
     drop(open_ro_files);
 
     // Ensure exact target lengths & flush
+    let t_sync = Instant::now();
     for fid in &set.recovery_file_ids {
         if let Some(desc) = set.files.get(fid) {
             if let Some(f) = rw_files.get_mut(&desc.filename) {
@@ -2427,12 +2541,14 @@ pub fn repair_par2_set_cancellable(
             }
         }
     }
+    sync_dur += t_sync.elapsed();
     drop(rw_files);
 
     // Post-repair verification:
     // 1. Verify every reconstructed slice's in-memory MD5 + CRC32 against IFSC checksums (0 extra reads!).
     // 2. For reconstructed staging temp files or files lacking complete IFSC checksums, verify
     //    length + bounded 256 KiB streaming MD5 BEFORE atomically renaming onto canonical paths.
+    let t_fin = Instant::now();
     let mut verified_after = true;
     let md5s = md5_groups.into_iter().flat_map(RepairMd5::finish);
     for (c, (md5, crc_h)) in md5s.zip(crc_hashers).enumerate() {
@@ -2450,8 +2566,10 @@ pub fn repair_par2_set_cancellable(
             }
         }
     }
+    gf_dur += t_fin.elapsed();
 
     if verified_after {
+        let t_post_verify = Instant::now();
         for fid in &set.recovery_file_ids {
             if let Some(desc) = set.files.get(fid) {
                 let target_path = safe_par2_target_path(work_dir, &desc.filename)?;
@@ -2490,6 +2608,7 @@ pub fn repair_par2_set_cancellable(
                 }
             }
         }
+        sync_dur += t_post_verify.elapsed();
     }
 
     if !verified_after {
@@ -2539,6 +2658,12 @@ pub fn repair_par2_set_cancellable(
         disk_read_bytes,
         zero_copy_renames: applied_zero_copy_renames,
         all_zero_copy_renames: false,
+        stripes,
+        stripe_size,
+        read_ms: read_dur.as_millis() as u64,
+        gf_ms: gf_dur.as_millis() as u64,
+        write_ms: write_dur.as_millis() as u64,
+        sync_ms: sync_dur.as_millis() as u64,
     })
 }
 

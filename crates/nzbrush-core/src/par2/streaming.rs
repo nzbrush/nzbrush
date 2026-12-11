@@ -697,6 +697,62 @@ struct RegisteredPar2File {
     spec: Arc<Par2FileSpec>,
 }
 
+/// Lightweight on-disk metadata fingerprint used to detect post-download file tampering
+/// at `stat()` cost (zero disk reads) before trusting cached streaming verification verdicts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DiskFileSignature {
+    len: u64,
+    mtime_sec: i64,
+    mtime_nsec: u32,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl DiskFileSignature {
+    fn from_path(path: &Path) -> Option<Self> {
+        let meta = std::fs::metadata(path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        let (mtime_sec, mtime_nsec, dev, ino) = {
+            use std::os::unix::fs::MetadataExt;
+            (
+                meta.mtime(),
+                u32::try_from(meta.mtime_nsec()).unwrap_or(0),
+                meta.dev(),
+                meta.ino(),
+            )
+        };
+        #[cfg(not(unix))]
+        let (mtime_sec, mtime_nsec) = {
+            let t = meta.modified().ok()?;
+            match t.duration_since(std::time::UNIX_EPOCH) {
+                Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
+                Err(e) => {
+                    let d = e.duration();
+                    if d.subsec_nanos() == 0 {
+                        (-(d.as_secs() as i64), 0)
+                    } else {
+                        (-(d.as_secs() as i64) - 1, 1_000_000_000 - d.subsec_nanos())
+                    }
+                }
+            }
+        };
+        Some(Self {
+            len: meta.len(),
+            mtime_sec,
+            mtime_nsec,
+            #[cfg(unix)]
+            dev,
+            #[cfg(unix)]
+            ino,
+        })
+    }
+}
+
 /// Streaming PAR2 verifier used during download to avoid post-download whole-file re-reads.
 #[derive(Debug, Default)]
 pub struct StreamingPar2Verifier {
@@ -722,6 +778,11 @@ pub struct StreamingPar2Verifier {
     verified: HashMap<String, BTreeMap<usize, bool>>,
     /// Per-file partial slice CRC32 accumulators for multi-article / unaligned slices.
     partial_crcs: HashMap<String, HashMap<usize, PartialSliceCrc>>,
+    /// Recorded on-disk file signatures (`len`, `mtime`, Unix `dev`/`ino`) captured at download
+    /// completion to guard against post-download tampering without re-reading file bytes.
+    /// Intentionally not persisted into `StreamingPar2Snapshot` (snapshots validate disk signatures
+    /// via checkpoint records on restore).
+    file_disk_sigs: HashMap<String, DiskFileSignature>,
     /// Count of slices verified directly from in-memory download stream (0 disk rereads).
     pub streaming_verified_slices: usize,
 }
@@ -1165,6 +1226,7 @@ impl StreamingPar2Verifier {
         if len == 0 {
             return;
         }
+        self.file_disk_sigs.remove(filename);
         let Some(spec) = self.file_spec(filename) else {
             return;
         };
@@ -1198,6 +1260,28 @@ impl StreamingPar2Verifier {
         }
         self.partial_crcs.remove(filename);
         self.restored_verified_fids.remove(filename);
+        self.file_disk_sigs.remove(filename);
+    }
+
+    /// Record the current on-disk metadata signature (`len`, `mtime`, and Unix `dev`/`ino`) for
+    /// `filename` at `path` (if `path` is a regular file). Subsequent Phase 1 / Phase 2 lookups
+    /// call [`Self::disk_signature_matches`] before trusting cached streaming verdicts.
+    pub fn record_file_disk_signature(&mut self, filename: &str, path: &Path) {
+        if let Some(sig) = DiskFileSignature::from_path(path) {
+            self.file_disk_sigs.insert(filename.to_string(), sig);
+        }
+    }
+
+    /// Verify that the on-disk file at `path` still matches the disk signature recorded for
+    /// `filename` via [`Self::record_file_disk_signature`]. Returns `true` when no signature was
+    /// recorded (preserving compatibility for legacy callers and unit tests).
+    pub fn disk_signature_matches(&self, filename: &str, path: &Path) -> bool {
+        match self.file_disk_sigs.get(filename) {
+            Some(expected) => {
+                DiskFileSignature::from_path(path).is_some_and(|actual| actual == *expected)
+            }
+            None => true,
+        }
     }
 
     /// Export all verified slice conclusions and in-progress partial CRC32 runs for clean-shutdown

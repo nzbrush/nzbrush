@@ -305,8 +305,12 @@ pub(super) fn verify_par2_set_phase1_inner(
             continue;
         }
 
-        let cached_map =
-            streaming.and_then(|sv| sv.get_cached_slice_status_for_file(&desc.filename, fid));
+        let cached_map = streaming.and_then(|sv| {
+            if !sv.disk_signature_matches(&desc.filename, &fpath) {
+                return None;
+            }
+            sv.get_cached_slice_status_for_file(&desc.filename, fid)
+        });
 
         if let Some(cached) = cached_map {
             if cached.len() == num_slices {

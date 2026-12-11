@@ -165,6 +165,24 @@ pub struct Par2RepairReport {
     /// pure zero-copy atomic renames, if any, were executed).
     #[serde(default)]
     pub all_zero_copy_renames: bool,
+    /// Number of Reed-Solomon stripe passes executed (`0` when no RS repair ran).
+    #[serde(default)]
+    pub stripes: usize,
+    /// Stripe buffer size in bytes used for RS repair (`0` when no RS repair ran).
+    #[serde(default)]
+    pub stripe_size: usize,
+    /// Wall-clock milliseconds spent reading source and recovery data from disk.
+    #[serde(default)]
+    pub read_ms: u64,
+    /// Wall-clock milliseconds spent in non-overlapped GF(2^16) compute and in-memory hashing.
+    #[serde(default)]
+    pub gf_ms: u64,
+    /// Wall-clock milliseconds spent writing repaired/reconstructed bytes to disk.
+    #[serde(default)]
+    pub write_ms: u64,
+    /// Wall-clock milliseconds spent in `set_len`/`sync_data` and fallback post-repair MD5 verification.
+    #[serde(default)]
+    pub sync_ms: u64,
 }
 
 /// Verify a file's length and full MD5 using a bounded streaming 256 KiB buffer (never loads whole file).
@@ -922,6 +940,9 @@ fn verify_par2_set_phase2_inner(
                                 .map(|p| p.to_string_lossy().replace('\\', "/"));
                             let cached_map = streaming.and_then(|sv| {
                                 extra_rel_name.as_deref().and_then(|name| {
+                                    if !sv.disk_signature_matches(name, extra_path) {
+                                        return None;
+                                    }
                                     sv.get_cached_slice_status_for_verified_alias(
                                         name,
                                         &fid,

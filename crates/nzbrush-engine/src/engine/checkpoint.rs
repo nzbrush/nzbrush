@@ -3007,6 +3007,7 @@ pub(super) async fn reconcile_newly_registered_par2(
                     df.assembler.declared_file_crc32(),
                     true,
                 )?;
+                streaming_par2.record_file_disk_signature(&df.file.filename, &df.fpath);
                 completed_for_du.insert(df.order_idx, Some(df.fpath));
                 drain_direct_unpack_ordered(
                     direct_unpacker,
@@ -3042,6 +3043,7 @@ pub(super) async fn reconcile_newly_registered_par2(
                     if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&df.fpath) {
                         let _ = f.set_len(spec.length);
                     }
+                    streaming_par2.record_file_disk_signature(&df.file.filename, &df.fpath);
                 }
                 if let Some(ref mut du) = direct_unpacker {
                     du.abort("Incomplete/corrupt volume requires PAR2 repair");
@@ -3307,6 +3309,9 @@ pub(super) async fn finalize_or_defer_active_file(
                     return Ok(Some(fail_out));
                 }
             }
+            if !is_par2_on_disk {
+                streaming_par2.record_file_disk_signature(&af.file.filename, &af.fpath);
+            }
             completed_for_du.insert(af.order_idx, Some(af.fpath));
             drain_direct_unpack_ordered(
                 direct_unpacker,
@@ -3428,6 +3433,7 @@ pub(super) async fn finalize_or_defer_active_file(
                         }
                     }
                 }
+                streaming_par2.record_file_disk_signature(&af.file.filename, &af.fpath);
             }
             if !is_par2_on_disk
                 && (!is_ignorable_aux

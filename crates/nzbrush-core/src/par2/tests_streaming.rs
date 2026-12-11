@@ -159,6 +159,12 @@ fn test_file_backed_recovery_and_tight_memory_multi_stripe_repair() {
     let rrep = repair_par2_set_with_limits(&set, dir.path(), &vrep, true, 4, 1).unwrap();
     assert_eq!(rrep.repaired_slices, 10);
     assert!(rrep.verified_after_repair);
+    assert!(
+        rrep.stripes > 1,
+        "1 MiB budget on 128 KiB slices with m=10 must run multiple stripes (got {})",
+        rrep.stripes
+    );
+    assert_eq!(rrep.stripe_size, stripe_1);
     assert_eq!(std::fs::read(&f1).unwrap(), data1);
     assert_eq!(std::fs::read(&f2).unwrap(), data2);
 
@@ -2560,5 +2566,303 @@ fn test_phase2_streaming_cache_negative_zero_prefix_mismatched_set_and_subdir_ke
             Some(&sub_obf)
         );
         assert_eq!(vrep_hit.disk_reread_bytes, 16_384);
+    }
+}
+
+#[test]
+fn test_compute_repair_stripe_and_batch_single_pass_and_budget_invariants() {
+    let assert_within_effective_budget = |slice_size: usize, m: usize, max_memory_mb: usize| {
+        let (stripe_size, batch_cap) =
+            compute_repair_stripe_and_batch(slice_size, m, max_memory_mb);
+        let effective_budget = max_memory_mb.max(1) * 1024 * 1024 * 3 / 4;
+        let peak = (2 * m.max(1) + 2 * batch_cap) * stripe_size;
+        assert_eq!(
+            stripe_size % 2,
+            0,
+            "stripe_size must stay even for GF(2^16)"
+        );
+        assert!((1..=8).contains(&batch_cap));
+        assert!(
+            peak <= effective_budget,
+            "peak buffer bytes ({peak}) exceeded effective_budget ({effective_budget}) for slice={slice_size}, m={m}, mem={max_memory_mb}MiB (stripe={stripe_size}, batch={batch_cap})"
+        );
+        (stripe_size, batch_cap)
+    };
+
+    // Existing tight-memory cases preserve exact peak <= effective_budget invariant.
+    let (s_256, b_256) = assert_within_effective_budget(768_000, 100, 256);
+    assert_eq!(s_256, 768_000);
+    assert_eq!(b_256, 8);
+
+    let (s_64, _) = assert_within_effective_budget(768_000, 140, 64);
+    assert!(s_64 < 768_000);
+
+    let (s_1, _) = assert_within_effective_budget(131_072, 10, 1);
+    assert!(s_1 < 131_072);
+
+    // Typical large-slice cases now fit in 1 single sequential pass (stripe_size == slice_size).
+    for (slice_size, m, mem_mb) in [
+        (3 * 1024 * 1024, 6, 256),
+        (4 * 1024 * 1024, 6, 256),
+        (8 * 1024 * 1024, 2, 256),
+    ] {
+        let (stripe_size, _) = assert_within_effective_budget(slice_size, m, mem_mb);
+        assert_eq!(
+            stripe_size, slice_size,
+            "expected single-pass stripe_size == slice_size for slice={slice_size}, m={m}, mem={mem_mb}MiB"
+        );
+    }
+
+    // Very large m with large slices gracefully splits into multiple stripes within effective_budget.
+    let (s_large_m, _) = assert_within_effective_budget(4 * 1024 * 1024, 80, 256);
+    assert!(
+        s_large_m < 4 * 1024 * 1024,
+        "m=80 with 4 MiB slices at 256 MiB must reduce stripe_size below slice_size"
+    );
+
+    // Slices above 16 MiB clamp cleanly at 16 MiB while honoring effective_budget.
+    let (s_clamp, _) = assert_within_effective_budget(24 * 1024 * 1024, 1, 256);
+    assert_eq!(s_clamp, 16 * 1024 * 1024);
+}
+
+#[test]
+fn test_disk_signature_freshness_guard_phase1_and_phase2() {
+    use std::fs::OpenOptions;
+    use std::io::{Seek, SeekFrom, Write};
+    use std::time::Duration;
+
+    let slice_size = 16_384u64;
+    let total_len = 4 * slice_size as usize;
+
+    // 1. Phase 1 (canonical filename): intact cache hit, mtime tamper rejection, inode-replace rejection.
+    {
+        let dir = tempdir().unwrap();
+        let data = gen_unique_par2_bytes(total_len, 0x1111_2222_3333_4444);
+        let canon = dir.path().join("canon_guard.bin");
+        std::fs::write(&canon, &data).unwrap();
+
+        let par2_paths = create_par2_set(
+            std::slice::from_ref(&canon),
+            dir.path(),
+            "sig_guard_p1",
+            slice_size,
+            &[],
+        )
+        .unwrap();
+        let set = load_par2_files(&par2_paths)
+            .unwrap()
+            .into_values()
+            .next()
+            .unwrap();
+
+        let mut sv = StreamingPar2Verifier::default();
+        sv.register_set(&set);
+        sv.feed_contiguous_range("canon_guard.bin", 0, &data, data.len() as u64);
+        // Unrecorded signature defaults to true for legacy callers.
+        assert!(sv.disk_signature_matches("canon_guard.bin", &canon));
+        sv.record_file_disk_signature("canon_guard.bin", &canon);
+        assert!(sv.disk_signature_matches("canon_guard.bin", &canon));
+
+        // Intact canonical file: 0-reread streaming cache hit in Phase 1.
+        let vrep_ok =
+            verify_par2_set_cancellable(&set, dir.path(), Some(&sv), false, None).unwrap();
+        assert_eq!(vrep_ok.missing_or_damaged_slices, 0);
+        assert!(vrep_ok.files[0].verified_without_reread);
+        assert_eq!(vrep_ok.disk_reread_bytes, 0);
+
+        // Tamper 1 byte in slice 2 (past first 16 KiB) IN-PLACE (same length, same inode, bumped mtime).
+        let orig_meta = std::fs::metadata(&canon).unwrap();
+        let orig_mtime = orig_meta.modified().unwrap();
+        #[cfg(unix)]
+        let orig_ino = {
+            use std::os::unix::fs::MetadataExt;
+            orig_meta.ino()
+        };
+        let tamper_off = 2 * slice_size + 123;
+        {
+            let mut f = OpenOptions::new().write(true).open(&canon).unwrap();
+            f.seek(SeekFrom::Start(tamper_off)).unwrap();
+            f.write_all(&[data[tamper_off as usize] ^ 0xFF]).unwrap();
+            f.set_modified(orig_mtime + Duration::from_secs(2)).unwrap();
+        }
+        let mtime_meta = std::fs::metadata(&canon).unwrap();
+        assert_eq!(mtime_meta.len(), data.len() as u64);
+        assert_ne!(mtime_meta.modified().unwrap(), orig_mtime);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(mtime_meta.ino(), orig_ino);
+        }
+        assert!(!sv.disk_signature_matches("canon_guard.bin", &canon));
+
+        let vrep_mtime =
+            verify_par2_set_cancellable(&set, dir.path(), Some(&sv), false, None).unwrap();
+        assert_eq!(vrep_mtime.missing_or_damaged_slices, 1);
+        assert_eq!(vrep_mtime.files[0].damaged_slices, vec![2]);
+        assert!(!vrep_mtime.files[0].verified_without_reread);
+        assert_eq!(vrep_mtime.disk_reread_bytes, data.len() as u64);
+
+        // Replaced inode with IDENTICAL length AND IDENTICAL mtime, tampered byte in slice 3.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::write(&canon, &data).unwrap();
+            sv.record_file_disk_signature("canon_guard.bin", &canon);
+            let base_meta = std::fs::metadata(&canon).unwrap();
+            let base_mtime = base_meta.modified().unwrap();
+            let base_ino = base_meta.ino();
+
+            let mut tampered = data.clone();
+            tampered[3 * slice_size as usize + 77] ^= 0xAA;
+            let sibling = dir.path().join("canon_guard.bin.replace_tmp");
+            {
+                let mut f = OpenOptions::new()
+                    .create(true)
+                    .truncate(true)
+                    .write(true)
+                    .open(&sibling)
+                    .unwrap();
+                f.write_all(&tampered).unwrap();
+                f.set_modified(base_mtime).unwrap();
+            }
+            std::fs::rename(&sibling, &canon).unwrap();
+
+            let repl_meta = std::fs::metadata(&canon).unwrap();
+            assert_eq!(repl_meta.len(), data.len() as u64);
+            assert_eq!(repl_meta.modified().unwrap(), base_mtime);
+            assert_ne!(repl_meta.ino(), base_ino);
+            assert!(!sv.disk_signature_matches("canon_guard.bin", &canon));
+
+            let vrep_ino =
+                verify_par2_set_cancellable(&set, dir.path(), Some(&sv), false, None).unwrap();
+            assert_eq!(vrep_ino.missing_or_damaged_slices, 1);
+            assert_eq!(vrep_ino.files[0].damaged_slices, vec![3]);
+            assert!(!vrep_ino.files[0].verified_without_reread);
+            assert_eq!(vrep_ino.disk_reread_bytes, data.len() as u64);
+        }
+
+        // `invalidate_byte_range` and `clear_file_state` must clear recorded disk signatures.
+        sv.invalidate_byte_range("canon_guard.bin", 0, 16);
+        assert!(
+            sv.disk_signature_matches("canon_guard.bin", &canon),
+            "invalidate_byte_range must clear stale disk signature"
+        );
+        sv.record_file_disk_signature("canon_guard.bin", &canon);
+        let other_tmp = dir.path().join("other_missing.bin");
+        assert!(!sv.disk_signature_matches("canon_guard.bin", &other_tmp));
+        sv.clear_file_state("canon_guard.bin");
+        assert!(
+            sv.disk_signature_matches("canon_guard.bin", &other_tmp),
+            "clear_file_state must remove recorded disk signature"
+        );
+    }
+
+    // 2. Phase 2 (obfuscated alias file): intact cache hit, mtime tamper rejection, inode-replace rejection.
+    {
+        let dir = tempdir().unwrap();
+        let data = gen_unique_par2_bytes(total_len, 0x5555_6666_7777_8888);
+        let canon = dir.path().join("release_payload.rar");
+        std::fs::write(&canon, &data).unwrap();
+
+        let par2_paths = create_par2_set(
+            std::slice::from_ref(&canon),
+            dir.path(),
+            "sig_guard_p2",
+            slice_size,
+            &[],
+        )
+        .unwrap();
+        let set = load_par2_files(&par2_paths)
+            .unwrap()
+            .into_values()
+            .next()
+            .unwrap();
+
+        let obf_name = "obf_payload_99.bin";
+        let obf = dir.path().join(obf_name);
+        std::fs::rename(&canon, &obf).unwrap();
+
+        let mut sv = StreamingPar2Verifier::default();
+        sv.register_set(&set);
+        sv.try_bind_by_prefix(obf_name, &data[..16_384], None)
+            .unwrap();
+        sv.feed_contiguous_range(obf_name, 0, &data, data.len() as u64);
+        sv.record_file_disk_signature(obf_name, &obf);
+
+        // Intact obfuscated file: Phase 2 hits streaming cache with 0 body reread (only 16 KiB hash_16k).
+        let vrep_ok =
+            verify_par2_set_cancellable(&set, dir.path(), Some(&sv), false, None).unwrap();
+        assert_eq!(vrep_ok.missing_or_damaged_slices, 0);
+        assert!(vrep_ok.files[0].verified_without_reread);
+        assert_eq!(vrep_ok.disk_reread_bytes, 16_384);
+
+        // Tamper slice 2 (past first 16 KiB) IN-PLACE (same length, same inode, bumped mtime).
+        let orig_meta = std::fs::metadata(&obf).unwrap();
+        let orig_mtime = orig_meta.modified().unwrap();
+        #[cfg(unix)]
+        let orig_ino = {
+            use std::os::unix::fs::MetadataExt;
+            orig_meta.ino()
+        };
+        let tamper_off = 2 * slice_size + 250;
+        {
+            let mut f = OpenOptions::new().write(true).open(&obf).unwrap();
+            f.seek(SeekFrom::Start(tamper_off)).unwrap();
+            f.write_all(&[data[tamper_off as usize] ^ 0xFF]).unwrap();
+            f.set_modified(orig_mtime + Duration::from_secs(2)).unwrap();
+        }
+        let mtime_meta = std::fs::metadata(&obf).unwrap();
+        assert_eq!(mtime_meta.len(), data.len() as u64);
+        assert_ne!(mtime_meta.modified().unwrap(), orig_mtime);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(mtime_meta.ino(), orig_ino);
+        }
+
+        let vrep_mtime =
+            verify_par2_set_cancellable(&set, dir.path(), Some(&sv), false, None).unwrap();
+        assert_eq!(vrep_mtime.missing_or_damaged_slices, 1);
+        assert_eq!(vrep_mtime.files[0].damaged_slices, vec![2]);
+        assert!(!vrep_mtime.files[0].verified_without_reread);
+        assert!(vrep_mtime.disk_reread_bytes >= 16_384 + data.len() as u64);
+
+        // Replaced inode with IDENTICAL length AND IDENTICAL mtime, tampered byte in slice 3.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::write(&obf, &data).unwrap();
+            sv.record_file_disk_signature(obf_name, &obf);
+            let base_meta = std::fs::metadata(&obf).unwrap();
+            let base_mtime = base_meta.modified().unwrap();
+            let base_ino = base_meta.ino();
+
+            let mut tampered = data.clone();
+            tampered[3 * slice_size as usize + 512] ^= 0x55;
+            let sibling = dir.path().join("obf_payload_99.bin.replace_tmp");
+            {
+                let mut f = OpenOptions::new()
+                    .create(true)
+                    .truncate(true)
+                    .write(true)
+                    .open(&sibling)
+                    .unwrap();
+                f.write_all(&tampered).unwrap();
+                f.set_modified(base_mtime).unwrap();
+            }
+            std::fs::rename(&sibling, &obf).unwrap();
+
+            let repl_meta = std::fs::metadata(&obf).unwrap();
+            assert_eq!(repl_meta.len(), data.len() as u64);
+            assert_eq!(repl_meta.modified().unwrap(), base_mtime);
+            assert_ne!(repl_meta.ino(), base_ino);
+
+            let vrep_ino =
+                verify_par2_set_cancellable(&set, dir.path(), Some(&sv), false, None).unwrap();
+            assert_eq!(vrep_ino.missing_or_damaged_slices, 1);
+            assert_eq!(vrep_ino.files[0].damaged_slices, vec![3]);
+            assert!(!vrep_ino.files[0].verified_without_reread);
+            assert!(vrep_ino.disk_reread_bytes >= 16_384 + data.len() as u64);
+        }
     }
 }

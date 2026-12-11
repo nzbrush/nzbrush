@@ -2334,6 +2334,9 @@ fn par2_repair_report_zero_copy_rename_metadata() {
             "byte-copy reconstruction on sibling must set all_zero_copy_renames=false"
         );
         assert!(rrep.disk_read_bytes > 0);
+        assert_eq!(rrep.stripes, 0);
+        assert_eq!(rrep.stripe_size, 0);
+        assert_eq!(rrep.gf_ms, 0);
         assert_eq!(rrep.zero_copy_renames, vec![(obf1, f1.clone())]);
         assert_eq!(std::fs::read(&f1).unwrap(), data1);
         assert_eq!(std::fs::read(&f2).unwrap(), data2);
@@ -2410,7 +2413,96 @@ fn par2_repair_report_zero_copy_rename_metadata() {
         assert!(rrep.verified_after_repair);
         assert!(rrep.all_zero_copy_renames);
         assert_eq!(rrep.disk_read_bytes, 0);
+        assert_eq!(rrep.stripes, 0);
+        assert_eq!(rrep.stripe_size, 0);
+        assert_eq!(rrep.read_ms, 0);
+        assert_eq!(rrep.gf_ms, 0);
+        assert_eq!(rrep.write_ms, 0);
+        assert_eq!(rrep.sync_ms, 0);
         assert!(rrep.zero_copy_renames.is_empty());
         assert!(rrep.repaired_files.is_empty());
     }
+}
+
+#[test]
+fn test_multi_mib_slice_single_pass_repair_and_telemetry() {
+    let dir = tempdir().unwrap();
+    let slice_size = 3 * 1024 * 1024usize; // 3 MiB slices (typical large Usenet PAR2)
+    let f1 = dir.path().join("movie.part01.rar");
+    let f2 = dir.path().join("movie.part02.rar");
+
+    // File 1: 4 full 3 MiB slices (12 MiB); File 2: 2 full slices + partial tail slice (~7.2 MiB)
+    let data1 = make_deterministic_bytes(0xA1B2_C3D4_E5F6_0718, 4 * slice_size);
+    let tail_len = 1_234_567usize;
+    let data2 = make_deterministic_bytes(0x5D4E_3F2A_1B0C_9D8E, 2 * slice_size + tail_len);
+    std::fs::write(&f1, &data1).unwrap();
+    std::fs::write(&f2, &data2).unwrap();
+
+    let par2_paths = create_par2_set(
+        &[f1.clone(), f2.clone()],
+        dir.path(),
+        "single_pass_3mib",
+        slice_size as u64,
+        &[(0, 4)],
+    )
+    .unwrap();
+    let set = load_par2_files(&par2_paths)
+        .unwrap()
+        .into_values()
+        .next()
+        .unwrap();
+
+    // Corrupt m = 4 slices across both files, including the trailing partial slice of f2.
+    let mut bad1 = data1.clone();
+    bad1[1024..2048].fill(0xFE); // f1 slice 0
+    bad1[2 * slice_size + 512..2 * slice_size + 1024].fill(0xED); // f1 slice 2
+    std::fs::write(&f1, &bad1).unwrap();
+
+    let mut bad2 = data2.clone();
+    bad2[slice_size + 64..slice_size + 320].fill(0xDC); // f2 slice 1
+    bad2[2 * slice_size + 128..2 * slice_size + 640].fill(0xCB); // f2 partial tail slice 2
+    std::fs::write(&f2, &bad2).unwrap();
+
+    let vrep = verify_par2_set(&set, dir.path(), None).unwrap();
+    assert!(vrep.needs_repair);
+    assert!(vrep.repairable);
+    assert_eq!(vrep.missing_or_damaged_slices, 4);
+
+    let rrep = repair_par2_set_with_limits(&set, dir.path(), &vrep, true, 0, 256).unwrap();
+    assert_eq!(rrep.repaired_slices, 4);
+    assert!(rrep.verified_after_repair);
+    assert_eq!(
+        rrep.stripes, 1,
+        "3 MiB slices with m=4 and 256 MiB budget must execute in 1 single sequential pass"
+    );
+    assert_eq!(rrep.stripe_size, slice_size);
+    // Single-pass reads only the 3 intact slices once (2 in f1 + 1 in f2), zero strided reread!
+    assert_eq!(rrep.disk_read_bytes, (3 * slice_size) as u64);
+    assert_eq!(std::fs::read(&f1).unwrap(), data1);
+    assert_eq!(std::fs::read(&f2).unwrap(), data2);
+
+    // Verify serde roundtrip + backwards-compatible deserialization when telemetry fields are omitted.
+    let json = serde_json::to_string(&rrep).unwrap();
+    let decoded: Par2RepairReport = serde_json::from_str(&json).unwrap();
+    assert_eq!(decoded.stripes, 1);
+    assert_eq!(decoded.stripe_size, slice_size);
+    assert_eq!(decoded.read_ms, rrep.read_ms);
+    assert_eq!(decoded.gf_ms, rrep.gf_ms);
+    assert_eq!(decoded.write_ms, rrep.write_ms);
+    assert_eq!(decoded.sync_ms, rrep.sync_ms);
+
+    let legacy_json = r#"{
+        "set_id": "deadbeef",
+        "repaired_slices": 2,
+        "repaired_files": ["a.bin"],
+        "in_place": true,
+        "verified_after_repair": true
+    }"#;
+    let legacy: Par2RepairReport = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(legacy.stripes, 0);
+    assert_eq!(legacy.stripe_size, 0);
+    assert_eq!(legacy.read_ms, 0);
+    assert_eq!(legacy.gf_ms, 0);
+    assert_eq!(legacy.write_ms, 0);
+    assert_eq!(legacy.sync_ms, 0);
 }

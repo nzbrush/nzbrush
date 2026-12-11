@@ -15,8 +15,10 @@ use archive_ops::{
 };
 use fs_ops::{
     append_broken_suffix, collect_damaged_par2_paths, find_par2_files_with_intact, find_sfv_files,
-    list_non_meta_files, move_dir_contents, publish_directory, resolve_job_target_dir,
-    stage_file_hardlink_or_copy, unique_dir_path, unique_file_path, verify_sfv_files,
+    list_non_meta_files, move_dir_contents, nearest_existing_ancestor,
+    paths_on_different_filesystems, publish_directory, resolve_job_target_dir,
+    stage_file_for_publish, stage_file_hardlink_or_copy, unique_dir_path, unique_file_path,
+    verify_sfv_files, StagingDirGuard,
 };
 
 use crate::fault::FaultInjector;
@@ -174,6 +176,74 @@ fn path_matches_path_set(set: &HashSet<PathBuf>, path: &Path) -> bool {
         }
     }
     false
+}
+
+/// O(1) membership index for matching filesystem paths by exact path, canonical path, or Unix
+/// `(dev, ino)` device+inode identity (avoiding `O(N * M)` linear `stat` scans in publish loops).
+pub(super) struct PathMatchIndex {
+    exact: HashSet<PathBuf>,
+    #[cfg(unix)]
+    dev_inos: HashSet<(u64, u64)>,
+}
+
+impl PathMatchIndex {
+    pub(super) fn from_set(paths: &HashSet<PathBuf>) -> Self {
+        let mut exact = HashSet::with_capacity(paths.len().saturating_mul(2));
+        #[cfg(unix)]
+        let mut dev_inos = HashSet::with_capacity(paths.len());
+
+        for p in paths {
+            exact.insert(p.clone());
+            if let Ok(canon) = std::fs::canonicalize(p) {
+                exact.insert(canon);
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if let Ok(meta) = std::fs::metadata(p) {
+                    if meta.is_file() {
+                        dev_inos.insert((meta.dev(), meta.ino()));
+                    }
+                }
+            }
+        }
+
+        Self {
+            exact,
+            #[cfg(unix)]
+            dev_inos,
+        }
+    }
+
+    pub(super) fn contains(&self, path: &Path) -> bool {
+        if self.exact.is_empty() {
+            return false;
+        }
+        if self.exact.contains(path) {
+            return true;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if !self.dev_inos.is_empty() {
+                if let Ok(meta) = std::fs::metadata(path) {
+                    if meta.is_file() && self.dev_inos.contains(&(meta.dev(), meta.ino())) {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        #[cfg(not(unix))]
+        {
+            if let Ok(canon) = std::fs::canonicalize(path) {
+                if self.exact.contains(&canon) {
+                    return true;
+                }
+            }
+            false
+        }
+    }
 }
 
 fn paths_refer_to_same_dir(a: &Path, b: &Path) -> bool {
@@ -1561,23 +1631,124 @@ fn normalize_lexical_path(path: &Path) -> PathBuf {
     out
 }
 
-#[cfg(any(target_os = "macos", windows))]
-type LogicalComp = String;
-#[cfg(not(any(target_os = "macos", windows)))]
-type LogicalComp = std::ffi::OsString;
+#[cfg(any(target_os = "macos", test))]
+fn swap_first_ascii_case(s: &str) -> Option<String> {
+    let mut out = String::with_capacity(s.len());
+    let mut swapped = false;
+    for c in s.chars() {
+        if !swapped && c.is_ascii_alphabetic() {
+            out.push(if c.is_ascii_lowercase() {
+                c.to_ascii_uppercase()
+            } else {
+                c.to_ascii_lowercase()
+            });
+            swapped = true;
+        } else {
+            out.push(c);
+        }
+    }
+    swapped.then_some(out)
+}
 
-fn path_to_logical_comps(path: &Path) -> Vec<LogicalComp> {
+/// Detect whether the filesystem hosting `dir` is case-insensitive without performing any writes.
+///
+/// - Windows: always `true`.
+/// - macOS: probes an ASCII-alphabetic component on the exact same mount (`dev`) using `stat`
+///   (`paths_refer_to_same_file`) so case-sensitive APFS volumes never fold distinct filenames.
+///   Falls back to `false` (strict exact-case matching) whenever probing is inconclusive.
+/// - Linux and other Unix platforms: `false`.
+pub(super) fn dir_is_case_insensitive(dir: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let _ = dir;
+        true
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        let Some(existing) = nearest_existing_ancestor(dir) else {
+            return false;
+        };
+        let Ok(probe_dir) = std::fs::canonicalize(&existing) else {
+            return false;
+        };
+        let Ok(base_meta) = std::fs::metadata(&probe_dir) else {
+            return false;
+        };
+        let base_dev = base_meta.dev();
+
+        // Walk up ancestors strictly within the same mount (`parent.dev() == base_dev`) so we
+        // never probe a mount-point entry hosted on a different parent filesystem.
+        let mut cur = probe_dir.as_path();
+        while let Some(parent) = cur.parent() {
+            let Ok(parent_meta) = std::fs::metadata(parent) else {
+                break;
+            };
+            if parent_meta.dev() != base_dev {
+                break;
+            }
+            if let Some(alt_name) = cur
+                .file_name()
+                .and_then(|s| s.to_str())
+                .and_then(swap_first_ascii_case)
+            {
+                let swapped = parent.join(alt_name);
+                return paths_refer_to_same_file(cur, &swapped);
+            }
+            cur = parent;
+        }
+
+        // If `probe_dir` is a mount root (or has only non-alphabetic components above it on this
+        // mount), inspect an existing directory or single-link file directly inside `probe_dir`.
+        if let Ok(entries) = std::fs::read_dir(&probe_dir) {
+            for entry in entries.flatten().take(32) {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() {
+                    continue;
+                }
+                let entry_path = entry.path();
+                let Ok(meta) = std::fs::metadata(&entry_path) else {
+                    continue;
+                };
+                if meta.dev() != base_dev || (!ft.is_dir() && meta.nlink() != 1) {
+                    continue;
+                }
+                if let Some(alt_name) = entry.file_name().to_str().and_then(swap_first_ascii_case) {
+                    let swapped = probe_dir.join(alt_name);
+                    return paths_refer_to_same_file(&entry_path, &swapped);
+                }
+            }
+        }
+
+        false
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = dir;
+        false
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum LogicalComp {
+    Exact(std::ffi::OsString),
+    Folded(String),
+}
+
+fn path_to_logical_comps(path: &Path, case_insensitive: bool) -> Vec<LogicalComp> {
     path.components()
         .filter_map(|c| match c {
             std::path::Component::CurDir => None,
             other => {
-                #[cfg(any(target_os = "macos", windows))]
-                {
-                    Some(other.as_os_str().to_string_lossy().to_lowercase())
-                }
-                #[cfg(not(any(target_os = "macos", windows)))]
-                {
-                    Some(other.as_os_str().to_os_string())
+                if case_insensitive {
+                    Some(LogicalComp::Folded(
+                        other.as_os_str().to_string_lossy().to_lowercase(),
+                    ))
+                } else {
+                    Some(LogicalComp::Exact(other.as_os_str().to_os_string()))
                 }
             }
         })
@@ -1610,7 +1781,7 @@ fn resolve_existing_ancestor_path(clean_p: &Path) -> Option<PathBuf> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum LogicalPathKey {
+pub(super) enum LogicalPathKey {
     InWorkDir(Vec<LogicalComp>),
     External(Vec<LogicalComp>),
 }
@@ -1627,34 +1798,45 @@ impl LogicalPathKey {
     }
 }
 
-struct WorkDirPathNormalizer {
+pub(super) struct WorkDirPathNormalizer {
     clean_work: PathBuf,
     work_comps: Vec<LogicalComp>,
     canon_work_comps: Option<Vec<LogicalComp>>,
+    case_insensitive: bool,
 }
 
 impl WorkDirPathNormalizer {
-    fn new(work_dir: &Path) -> Self {
+    pub(super) fn new(work_dir: &Path) -> Self {
+        Self::with_case_sensitivity(work_dir, dir_is_case_insensitive(work_dir))
+    }
+
+    pub(super) fn with_case_sensitivity(work_dir: &Path, case_insensitive: bool) -> Self {
         let clean_work = normalize_lexical_path(work_dir);
-        let work_comps = path_to_logical_comps(&clean_work);
+        let work_comps = path_to_logical_comps(&clean_work, case_insensitive);
         let canon_work_comps = std::fs::canonicalize(&clean_work)
             .ok()
-            .map(|p| path_to_logical_comps(&normalize_lexical_path(&p)));
+            .map(|p| path_to_logical_comps(&normalize_lexical_path(&p), case_insensitive));
         Self {
             clean_work,
             work_comps,
             canon_work_comps,
+            case_insensitive,
         }
     }
 
-    fn key(&self, path: &Path) -> LogicalPathKey {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn is_case_insensitive(&self) -> bool {
+        self.case_insensitive
+    }
+
+    pub(super) fn key(&self, path: &Path) -> LogicalPathKey {
         let joined = if path.is_relative() {
             self.clean_work.join(path)
         } else {
             path.to_path_buf()
         };
         let clean_p = normalize_lexical_path(&joined);
-        let p_comps = path_to_logical_comps(&clean_p);
+        let p_comps = path_to_logical_comps(&clean_p, self.case_insensitive);
 
         if let Some(rel) = strip_logical_prefix(&p_comps, &self.work_comps) {
             return LogicalPathKey::InWorkDir(rel);
@@ -1665,7 +1847,8 @@ impl WorkDirPathNormalizer {
             }
         }
         if let Some(resolved) = resolve_existing_ancestor_path(&clean_p) {
-            let resolved_comps = path_to_logical_comps(&normalize_lexical_path(&resolved));
+            let resolved_comps =
+                path_to_logical_comps(&normalize_lexical_path(&resolved), self.case_insensitive);
             if let Some(ref cw_comps) = self.canon_work_comps {
                 if let Some(rel) = strip_logical_prefix(&resolved_comps, cw_comps) {
                     return LogicalPathKey::InWorkDir(rel);
@@ -1678,6 +1861,150 @@ impl WorkDirPathNormalizer {
         }
         LogicalPathKey::External(p_comps)
     }
+}
+
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    let la = normalize_lexical_path(a);
+    let lb = normalize_lexical_path(b);
+    if la == lb || la.starts_with(&lb) || lb.starts_with(&la) {
+        return true;
+    }
+    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        if ca == cb || ca.starts_with(&cb) || cb.starts_with(&ca) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Probe and prepare a hidden unpack staging directory directly on `target_base` when the job's
+/// publish destination resides on a different filesystem from `job.work_dir` (or when cross-FS
+/// staging is simulated via `FaultInjector::simulate_different_target_fs`).
+///
+/// Returns `Some(remote_unpack_dir)` only when all security, non-overlap, cross-FS, and
+/// writability checks succeed; returns `None` to fall back cleanly to local `work_dir/_UNPACK_`.
+fn try_prepare_target_fs_unpack_staging(
+    cfg: &Config,
+    job: &JobRecord,
+    faults: &FaultInjector,
+) -> Option<PathBuf> {
+    if faults.force_cross_device_copy.load(Ordering::SeqCst) {
+        return None;
+    }
+    let (target_base, _omit_subdir) = resolve_job_target_dir(cfg, &job.category);
+    if assert_within_allowed_roots(&target_base, &cfg.effective_root_dirs()).is_err() {
+        return None;
+    }
+    if paths_overlap(&job.work_dir, &target_base) {
+        return None;
+    }
+
+    let simulate_cross_fs = faults.simulate_different_target_fs.load(Ordering::SeqCst);
+    if !simulate_cross_fs {
+        let ancestor = nearest_existing_ancestor(&target_base)?;
+        if !paths_on_different_filesystems(&job.work_dir, &ancestor) {
+            return None;
+        }
+    }
+
+    if let Err(e) = std::fs::create_dir_all(&target_base) {
+        tracing::warn!(
+            component = "unpack",
+            nzo_id = %job.nzo_id,
+            error = %sanitize_error_paths_for_config(&e.to_string(), cfg),
+            "Target directory unavailable for cross-FS unpack staging; falling back to local staging"
+        );
+        return None;
+    }
+
+    // Re-check canonical overlap and exact target_base device ID after ensuring target_base exists.
+    if paths_overlap(&job.work_dir, &target_base) {
+        return None;
+    }
+    if !simulate_cross_fs && !paths_on_different_filesystems(&job.work_dir, &target_base) {
+        return None;
+    }
+
+    let remote_unpack = target_base.join(format!(
+        ".nzbrush_unpack_{}",
+        nzbrush_core::nzb::sanitize_filename(&job.nzo_id)
+    ));
+    if remote_unpack.exists() {
+        if let Err(e) = std::fs::remove_dir_all(&remote_unpack) {
+            tracing::warn!(
+                component = "unpack",
+                nzo_id = %job.nzo_id,
+                error = %sanitize_error_paths_for_config(&e.to_string(), cfg),
+                "Failed to remove stale target-FS unpack staging dir; falling back to local staging"
+            );
+            return None;
+        }
+    }
+    if let Err(e) = std::fs::create_dir_all(&remote_unpack) {
+        tracing::warn!(
+            component = "unpack",
+            nzo_id = %job.nzo_id,
+            error = %sanitize_error_paths_for_config(&e.to_string(), cfg),
+            "Failed to create target-FS unpack staging dir; falling back to local staging"
+        );
+        return None;
+    }
+
+    // Probe file creation+removal inside `remote_unpack` to detect read-only mounts or ACLs early.
+    let probe = remote_unpack.join(".nzbrush_probe");
+    let probe_res = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+        .map(drop);
+    if let Err(e) = probe_res {
+        let _ = std::fs::remove_dir_all(&remote_unpack);
+        tracing::warn!(
+            component = "unpack",
+            nzo_id = %job.nzo_id,
+            error = %sanitize_error_paths_for_config(&e.to_string(), cfg),
+            "Target-FS unpack staging dir is not writable; falling back to local staging"
+        );
+        return None;
+    }
+    let _ = std::fs::remove_file(&probe);
+
+    Some(remote_unpack)
+}
+
+fn try_prepare_target_fs_publish_staging(cfg: &Config, job: &JobRecord) -> Option<PathBuf> {
+    let (target_base, _omit_subdir) = resolve_job_target_dir(cfg, &job.category);
+    if assert_within_allowed_roots(&target_base, &cfg.effective_root_dirs()).is_err() {
+        return None;
+    }
+    if paths_overlap(&job.work_dir, &target_base) {
+        return None;
+    }
+    let remote_publish = target_base.join(format!(
+        ".nzbrush_publish_{}",
+        nzbrush_core::nzb::sanitize_filename(&job.nzo_id)
+    ));
+    if remote_publish.exists() {
+        if let Err(e) = std::fs::remove_dir_all(&remote_publish) {
+            tracing::warn!(
+                component = "postproc",
+                nzo_id = %job.nzo_id,
+                error = %sanitize_error_paths_for_config(&e.to_string(), cfg),
+                "Failed to remove stale target-FS publish staging dir; falling back to local staging"
+            );
+            return None;
+        }
+    }
+    if let Err(e) = std::fs::create_dir_all(&remote_publish) {
+        tracing::warn!(
+            component = "postproc",
+            nzo_id = %job.nzo_id,
+            error = %sanitize_error_paths_for_config(&e.to_string(), cfg),
+            "Failed to create target-FS publish staging dir; falling back to local staging"
+        );
+        return None;
+    }
+    Some(remote_publish)
 }
 
 /// Compare two paths logically relative to `work_dir` even when one or both paths no longer
@@ -3016,6 +3343,12 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                             in_place = rrep.in_place,
                             verified_after_repair = rrep.verified_after_repair,
                             disk_read_bytes = rrep.disk_read_bytes,
+                            stripes = rrep.stripes,
+                            stripe_size = rrep.stripe_size,
+                            read_ms = rrep.read_ms,
+                            gf_ms = rrep.gf_ms,
+                            write_ms = rrep.write_ms,
+                            sync_ms = rrep.sync_ms,
                             elapsed_ms = repair_elapsed_ms,
                             "PAR2 repair finished"
                         );
@@ -3385,7 +3718,9 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
     }
 
     // Step 2: Unpack (Level >= 2)
-    let unpack_staging = job.work_dir.join(format!("_UNPACK_{}", job.nzo_id));
+    let mut unpack_staging = job.work_dir.join(format!("_UNPACK_{}", job.nzo_id));
+    let mut unpack_on_target_fs = false;
+    let mut remote_staging_guard = StagingDirGuard::new();
     let mut used_direct_unpack = false;
     let mut archive_source_files: HashSet<PathBuf> = HashSet::new();
     let mut extracted_any = false;
@@ -3587,6 +3922,12 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
             }
 
             if !first_archives.is_empty() {
+                if let Some(remote_unpack) = try_prepare_target_fs_unpack_staging(cfg, job, faults)
+                {
+                    remote_staging_guard.track(remote_unpack.clone());
+                    unpack_staging = remote_unpack;
+                    unpack_on_target_fs = true;
+                }
                 let pw_sources = summarize_password_sources(&passwords);
                 tracing::info!(
                     component = "unpack",
@@ -3597,6 +3938,11 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                     password_sources = %pw_sources,
                     flat = cfg.flat_unpack,
                     keep_broken_archives = cfg.keep_broken_archives,
+                    unpack_staging_mode = if unpack_on_target_fs {
+                        "target_fs"
+                    } else {
+                        "local"
+                    },
                     "Archive sets discovered for unpack"
                 );
                 std::fs::create_dir_all(&unpack_staging)?;
@@ -5061,11 +5407,24 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
     }
 
     // Step 3: Assemble staging output directory (respecting Level 2 keep archives vs Level 3 delete archives/par2)
-    let publish_staging = job.work_dir.join(format!("_PUBLISH_{}", job.nzo_id));
-    if publish_staging.exists() {
-        let _ = std::fs::remove_dir_all(&publish_staging);
+    let local_publish_staging = job.work_dir.join(format!("_PUBLISH_{}", job.nzo_id));
+    if local_publish_staging.exists() {
+        let _ = std::fs::remove_dir_all(&local_publish_staging);
     }
-    std::fs::create_dir_all(&publish_staging)?;
+    let mut publish_on_target_fs = false;
+    let publish_staging = if unpack_on_target_fs && extracted_any {
+        if let Some(remote_publish) = try_prepare_target_fs_publish_staging(cfg, job) {
+            remote_staging_guard.track(remote_publish.clone());
+            publish_on_target_fs = true;
+            remote_publish
+        } else {
+            std::fs::create_dir_all(&local_publish_staging)?;
+            local_publish_staging
+        }
+    } else {
+        std::fs::create_dir_all(&local_publish_staging)?;
+        local_publish_staging
+    };
 
     // Gather files to publish alongside their source root so relative subdirectory structure
     // is preserved whenever `flat_unpack == false`.
@@ -5081,6 +5440,7 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
 
     let intact_downloaded_paths =
         collect_intact_prefix_paths(store, &job.nzo_id, &job.work_dir, true);
+    let archive_source_index = PathMatchIndex::from_set(&archive_source_files);
     let work_files = list_non_meta_files(&job.work_dir)?;
     for f in work_files {
         let is_par2 = !claimed_protected_paths.contains(&f)
@@ -5090,7 +5450,7 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                 fs_ops::is_par2_file_path(&f)
             };
         let is_rev = is_rar_rev_file(&f);
-        let is_archive = path_matches_path_set(&archive_source_files, &f);
+        let is_archive = archive_source_index.contains(&f);
 
         if job.pp_level == PostProcessLevel::Delete {
             if is_par2 || is_rev || is_archive {
@@ -5161,7 +5521,11 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
         if let Some(p) = dest.parent() {
             std::fs::create_dir_all(p)?;
         }
-        stage_file_hardlink_or_copy(&src, &dest)?;
+        if unpack_on_target_fs && publish_on_target_fs && src.starts_with(&unpack_staging) {
+            stage_file_for_publish(&src, &dest, true)?;
+        } else {
+            stage_file_hardlink_or_copy(&src, &dest)?;
+        }
         staged_files.push(dest);
     }
     if !deobf_renames.is_empty() {
@@ -5236,6 +5600,9 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
         match cfg.unwanted_extensions_mode {
             UnwantedExtAction::Pause => {
                 let _ = std::fs::remove_dir_all(&publish_staging);
+                if unpack_on_target_fs {
+                    let _ = std::fs::remove_dir_all(&unpack_staging);
+                }
                 if let Ok(files) = list_non_meta_files(&job.work_dir) {
                     if !files.is_empty() {
                         persist_postproc_checkpoint(
@@ -5256,6 +5623,9 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
             }
             UnwantedExtAction::Fail => {
                 let _ = std::fs::remove_dir_all(&publish_staging);
+                if unpack_on_target_fs {
+                    let _ = std::fs::remove_dir_all(&unpack_staging);
+                }
                 script_ctx.unwanted_ext = true;
                 job.fail_message = msg.clone();
                 let script_log = maybe_run_pp_script(
@@ -5359,6 +5729,7 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
 
     let publish_res = tokio::task::spawn_blocking(move || {
         let _enter = span.enter();
+        let mut remote_staging_guard = remote_staging_guard;
         let published_files_opt: Result<Option<Vec<PathBuf>>> = if omit_subdir {
             let r = move_dir_contents(
                 &staging_c,
@@ -5369,10 +5740,15 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
             );
             if r.is_ok() {
                 let _ = std::fs::remove_dir_all(&staging_c);
+                remote_staging_guard.disarm(&staging_c);
             }
             r.map(Some)
         } else {
-            publish_directory(&staging_c, &dest_c, force_cross, &cancel_pub).map(|()| None)
+            let r = publish_directory(&staging_c, &dest_c, force_cross, &cancel_pub);
+            if r.is_ok() {
+                remote_staging_guard.disarm(&staging_c);
+            }
+            r.map(|()| None)
         };
 
         let published_files_opt = match published_files_opt {
@@ -5414,6 +5790,7 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
 
         // Clean up temporary staging & work directory only AFTER `published = true` is durable.
         let _ = std::fs::remove_dir_all(&unpack_c);
+        remote_staging_guard.disarm(&unpack_c);
         let _ = std::fs::remove_dir_all(&work_dir_c);
 
         Ok::<_, NzbError>((dest_c, final_files, job_snap, false))
@@ -5442,6 +5819,11 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
         files = final_files.len(),
         omit_subdir,
         partial = partial_reason.is_some(),
+        publish_staging_mode = if publish_on_target_fs {
+            "target_fs"
+        } else {
+            "local"
+        },
         elapsed_ms = publish_start.elapsed().as_millis() as u64,
         "Published job output"
     );

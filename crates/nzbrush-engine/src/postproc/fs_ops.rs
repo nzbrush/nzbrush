@@ -2597,13 +2597,96 @@ pub(super) fn collect_damaged_par2_paths(
     }
 }
 
-/// linking is unsupported (e.g., exFAT/FAT32 or cross-device).
-pub(super) fn stage_file_hardlink_or_copy(src: &Path, dest: &Path) -> std::io::Result<()> {
-    match std::fs::hard_link(src, dest) {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            std::fs::copy(src, dest)?;
-            Ok(())
+/// Returns `true` when `a` and `b` both exist and reside on different filesystem devices.
+/// Returns `false` if either path cannot be stat'd or on platforms without device IDs.
+pub(super) fn paths_on_different_filesystems(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (std::fs::metadata(a), std::fs::metadata(b)) {
+            (Ok(ma), Ok(mb)) => ma.dev() != mb.dev(),
+            _ => false,
         }
     }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+        false
+    }
+}
+
+/// Walk upward from `path` until an existing filesystem entry is found.
+pub(super) fn nearest_existing_ancestor(path: &Path) -> Option<PathBuf> {
+    let mut cur = path;
+    loop {
+        if cur.exists() {
+            return Some(cur.to_path_buf());
+        }
+        cur = cur.parent()?;
+    }
+}
+
+/// RAII guard that removes tracked hidden staging directories on drop unless explicitly disarmed.
+/// Guarantees zero leaked `.nzbrush_unpack_*` / `.nzbrush_publish_*` directories in `target_base`
+/// across all early-return, pause, error, cancellation, and panic paths.
+#[derive(Debug, Default)]
+pub(super) struct StagingDirGuard {
+    paths: Vec<PathBuf>,
+}
+
+impl StagingDirGuard {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(super) fn track(&mut self, path: PathBuf) {
+        if !self.paths.iter().any(|p| p == &path) {
+            self.paths.push(path);
+        }
+    }
+
+    pub(super) fn disarm(&mut self, path: &Path) {
+        self.paths.retain(|p| p != path);
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn disarm_all(&mut self) {
+        self.paths.clear();
+    }
+}
+
+impl Drop for StagingDirGuard {
+    fn drop(&mut self) {
+        for p in self.paths.drain(..).rev() {
+            let _ = std::fs::remove_dir_all(&p);
+        }
+    }
+}
+
+/// Stage a file into the publish staging directory.
+///
+/// Always tries `hard_link` first (0-copy, preserves `src`).
+/// When `hard_link` fails and `allow_move_on_hardlink_unsupported` is `true` (ONLY for ephemeral
+/// files inside remote `unpack_staging` on the target filesystem, NEVER for `work_dir` source
+/// files), tries `rename` (still 0-copy on NFS/SMB/exFAT/FAT32 mounts lacking hardlink support).
+/// Otherwise falls back to copying `src` to `dest`.
+pub(super) fn stage_file_for_publish(
+    src: &Path,
+    dest: &Path,
+    allow_move_on_hardlink_unsupported: bool,
+) -> std::io::Result<()> {
+    if std::fs::hard_link(src, dest).is_ok() {
+        return Ok(());
+    }
+    if allow_move_on_hardlink_unsupported && std::fs::rename(src, dest).is_ok() {
+        return Ok(());
+    }
+    std::fs::copy(src, dest)?;
+    Ok(())
+}
+
+/// Stage a file via hard-link when on the same filesystem, falling back to a copy if hard-linking
+/// is unsupported (e.g., exFAT/FAT32 or cross-device). Always preserves `src`.
+pub(super) fn stage_file_hardlink_or_copy(src: &Path, dest: &Path) -> std::io::Result<()> {
+    stage_file_for_publish(src, dest, false)
 }

@@ -562,6 +562,8 @@ impl NzbEngine {
                 .is_some_and(|rec| rec.completed && disk_signature_matches(&fpath, rec));
             if !clean {
                 sv.clear_file_state(&file.filename);
+            } else {
+                sv.record_file_disk_signature(&file.filename, &fpath);
             }
         }
         Some(Arc::new(sv))

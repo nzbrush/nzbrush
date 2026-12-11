@@ -12,6 +12,7 @@ pub struct FaultInjector {
     pub fail_at_publish_start: AtomicBool,
     pub fail_after_publish_before_commit: AtomicBool,
     pub force_cross_device_copy: AtomicBool,
+    pub simulate_different_target_fs: AtomicBool,
     pub script_invocations: AtomicUsize,
 }
 
@@ -47,5 +48,7 @@ impl FaultInjector {
         self.fail_after_publish_before_commit
             .store(false, Ordering::SeqCst);
         self.force_cross_device_copy.store(false, Ordering::SeqCst);
+        self.simulate_different_target_fs
+            .store(false, Ordering::SeqCst);
     }
 }
