@@ -102,3 +102,33 @@ async fn rar_without_first_volume_does_not_publish_continuations() {
         assert!(job.final_dir.is_none());
     }
 }
+
+#[tokio::test]
+async fn zip_based_payloads_survive_direct_and_recursive_unpack() {
+    let comic = zip_entries(&[("page.gif", b"GIF89a")]);
+    let epub = zip_entries(&[("mimetype", b"application/epub+zip")]);
+    let jar = zip_entries(&[("META-INF/MANIFEST.MF", b"Manifest-Version: 1.0\n")]);
+    let outer = zip_entries(&[("book.epub", &epub), ("app.JAR", &jar)]);
+    let opaque = zip_entries(&[("from-obfuscated.bin", b"opaque")]);
+    let (_root, job) = download(&[
+        ("comic.CBZ", &comic),
+        ("outer.zip", &outer),
+        ("opaque.dat", &opaque),
+    ])
+    .await;
+    assert_eq!(
+        job.status,
+        nzbrush_core::state::JobStatus::Completed,
+        "{}",
+        job.fail_message
+    );
+    let out = job.final_dir.unwrap();
+    for (name, bytes) in [
+        ("comic.CBZ", comic),
+        ("book.epub", epub),
+        ("app.JAR", jar),
+        ("from-obfuscated.bin", b"opaque".to_vec()),
+    ] {
+        assert_eq!(std::fs::read(out.join(name)).unwrap(), bytes);
+    }
+}

@@ -930,6 +930,17 @@ pub(super) fn find_archive_entrypoints_with_passwords(
         };
         match fmt {
             ArchiveFormat::Rar4 | ArchiveFormat::Rar5 => rar_all.push(f.clone()),
+            // Reader and application packages use ZIP as their container but
+            // must be published intact, including inside an outer archive.
+            ArchiveFormat::Zip
+                if f.extension().and_then(|s| s.to_str()).is_some_and(|ext| {
+                    ["cbz", "epub", "jar"]
+                        .iter()
+                        .any(|known| ext.eq_ignore_ascii_case(known))
+                }) =>
+            {
+                continue
+            }
             ArchiveFormat::SevenZ => sevenz_all.push(f.clone()),
             _ => {}
         }
