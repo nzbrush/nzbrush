@@ -154,6 +154,14 @@ pub struct ServerConfig {
     /// Optional per-server pipelining depth override.
     #[serde(default)]
     pub articles_per_request: Option<usize>,
+    /// Automatically scale per-connection NNTP pipeline depth based on RTT, throughput,
+    /// backlog, and transient error / backpressure signals.
+    #[serde(default = "default_true")]
+    pub adaptive_pipeline: bool,
+    /// Upper ceiling for adaptive NNTP pipeline depth (`0` = automatic ceiling `12`;
+    /// when `> 0`, clamped to `1..=64`).
+    #[serde(default)]
+    pub max_pipeline_depth: usize,
 }
 
 impl Default for ServerConfig {
@@ -182,6 +190,8 @@ impl Default for ServerConfig {
             quota_bytes: 0,
             expire_date: None,
             articles_per_request: None,
+            adaptive_pipeline: true,
+            max_pipeline_depth: 0,
         }
     }
 }
@@ -1021,6 +1031,36 @@ impl LogFormat {
     }
 }
 
+/// Storage I/O scheduling profile controlling write coalescing, active file concurrency,
+/// and multi-archive parallel unpack limits.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StorageIoProfile {
+    #[default]
+    Auto,
+    Ssd,
+    Hdd,
+}
+
+impl StorageIoProfile {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Ssd => "ssd",
+            Self::Hdd => "hdd",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "ssd" | "nvme" | "flash" => Some(Self::Ssd),
+            "hdd" | "rotational" | "raid" => Some(Self::Hdd),
+            _ => None,
+        }
+    }
+}
+
 /// Persistent logging and log-rotation settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LoggingConfig {
@@ -1169,6 +1209,8 @@ pub struct Config {
     pub max_open_file_handles: usize,
     #[serde(default = "default_true")]
     pub direct_write: bool,
+    #[serde(default)]
+    pub storage_io_profile: StorageIoProfile,
     #[serde(default)]
     pub propagation_delay_mins: u64,
     #[serde(default)]
@@ -1346,6 +1388,7 @@ impl Config {
             max_inflight_articles: default_max_inflight(),
             max_open_file_handles: default_max_open_handles(),
             direct_write: true,
+            storage_io_profile: StorageIoProfile::Auto,
             propagation_delay_mins: 0,
             pre_check: false,
             fail_hopeless_jobs: true,

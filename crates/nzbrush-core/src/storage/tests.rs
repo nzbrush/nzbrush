@@ -1524,3 +1524,298 @@ fn test_excess_keep_size_extents_reclaimed_on_authoritative_shrink_and_finalize(
         }
     }
 }
+
+#[test]
+fn storage_io_profile_and_server_adaptive_pipeline_config_serde_compat() {
+    use crate::config::{Config, ServerConfig, StorageIoProfile};
+
+    // Defaults on fresh Config and ServerConfig.
+    let dir = tempdir().unwrap();
+    let cfg = Config::with_base_dir(dir.path().join("base"));
+    assert_eq!(cfg.storage_io_profile, StorageIoProfile::Auto);
+    let srv_def = ServerConfig::default();
+    assert!(srv_def.adaptive_pipeline);
+    assert_eq!(srv_def.max_pipeline_depth, 0);
+
+    // Legacy TOML omitting `storage_io_profile`, `adaptive_pipeline`, and `max_pipeline_depth`
+    // must deserialize cleanly with backwards-compatible defaults.
+    let legacy_toml = r#"
+download_dir = "/tmp/inc"
+complete_dir = "/tmp/comp"
+admin_dir = "/tmp/adm"
+
+[[servers]]
+name = "backbone"
+host = "news.example.com"
+"#;
+    let parsed_legacy: Config = toml::from_str(legacy_toml).unwrap();
+    assert_eq!(parsed_legacy.storage_io_profile, StorageIoProfile::Auto);
+    assert_eq!(parsed_legacy.servers.len(), 1);
+    assert!(parsed_legacy.servers[0].adaptive_pipeline);
+    assert_eq!(parsed_legacy.servers[0].max_pipeline_depth, 0);
+
+    // Explicit lowercase TOML and JSON roundtrips for `auto`, `ssd`, `hdd` and server pipeline opts.
+    for (prof, expected_str) in [
+        (StorageIoProfile::Auto, "auto"),
+        (StorageIoProfile::Ssd, "ssd"),
+        (StorageIoProfile::Hdd, "hdd"),
+    ] {
+        assert_eq!(prof.as_str(), expected_str);
+        assert_eq!(StorageIoProfile::parse_str(expected_str), Some(prof));
+        let json = serde_json::to_string(&prof).unwrap();
+        assert_eq!(json, format!("\"{expected_str}\""));
+        let back: StorageIoProfile = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, prof);
+    }
+
+    let mut custom = cfg.clone();
+    custom.storage_io_profile = StorageIoProfile::Hdd;
+    custom.servers.push(ServerConfig {
+        name: "fixed".into(),
+        host: "127.0.0.1".into(),
+        adaptive_pipeline: false,
+        max_pipeline_depth: 16,
+        ..Default::default()
+    });
+    let toml_path = dir.path().join("nzbrush.toml");
+    custom.save_toml(&toml_path).unwrap();
+    let reloaded = Config::load_toml(&toml_path).unwrap();
+    assert_eq!(reloaded.storage_io_profile, StorageIoProfile::Hdd);
+    assert!(!reloaded.servers[0].adaptive_pipeline);
+    assert_eq!(reloaded.servers[0].max_pipeline_depth, 16);
+}
+
+#[test]
+fn storage_profile_params_and_effective_spill_bytes_memory_invariant() {
+    let mib = 1024 * 1024;
+    let ssd = StorageProfileParams::ssd();
+    assert_eq!(ssd.profile, ResolvedStorageProfile::Ssd);
+    assert_eq!(ssd.direct_write_flush_bytes, 4 * mib);
+    assert_eq!(ssd.direct_write_spill_bytes, 24 * mib);
+    assert_eq!(ssd.max_active_files, 32);
+    assert_eq!(ssd.parallel_unpack_limit, 4);
+
+    let hdd = StorageProfileParams::hdd();
+    assert_eq!(hdd.profile, ResolvedStorageProfile::Hdd);
+    assert_eq!(hdd.direct_write_flush_bytes, 12 * mib);
+    assert_eq!(hdd.direct_write_spill_bytes, 48 * mib);
+    assert_eq!(hdd.max_active_files, 6);
+    assert_eq!(hdd.parallel_unpack_limit, 2);
+
+    for params in [ssd, hdd] {
+        for budget in [0, 8 * mib, 64 * mib, 128 * mib, 256 * mib, 1024 * mib] {
+            let effective_budget = budget.max(params.direct_write_flush_bytes);
+            for active in 0..=64 {
+                let spill = params.effective_spill_bytes(active, budget);
+                let files = active.max(1);
+                assert!(
+                    files * spill <= effective_budget,
+                    "budget invariant violated for {:?} active={active} budget={budget}: {files}*{spill} > {effective_budget}",
+                    params.profile
+                );
+                assert!(spill <= params.direct_write_spill_bytes);
+                if effective_budget / files >= params.direct_write_flush_bytes {
+                    assert!(
+                        spill >= params.direct_write_flush_bytes,
+                        "spill dropped below flush threshold when budget permitted: spill={spill} flush={}",
+                        params.direct_write_flush_bytes
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn linux_sysfs_rotational_md_dm_slave_and_btrfs_mountinfo_parsers() {
+    use super::io_profile::{
+        linux_dev_major, linux_dev_minor, nearest_existing_ancestor,
+        resolve_btrfs_or_mount_rotational, resolve_sysfs_dev_rotational,
+    };
+    use crate::config::StorageIoProfile;
+
+    // Verify Linux 64-bit dev_t major/minor decoding (including minor > 255).
+    let dev_8_1: u64 = (8 << 8) | 1;
+    assert_eq!((linux_dev_major(dev_8_1), linux_dev_minor(dev_8_1)), (8, 1));
+    let dev_259_257: u64 = (259 << 8) | (257 & 0xff) | ((257 & !0xff) << 12);
+    assert_eq!(
+        (linux_dev_major(dev_259_257), linux_dev_minor(dev_259_257)),
+        (259, 257)
+    );
+
+    let tmp = tempdir().unwrap();
+    let missing_leaf = tmp.path().join("nonexistent/a/b/c");
+    assert_eq!(
+        nearest_existing_ancestor(&missing_leaf).unwrap(),
+        tmp.path()
+    );
+
+    // Explicit `Ssd` / `Hdd` overrides always win regardless of OS.
+    assert_eq!(
+        detect_storage_io_profile(&missing_leaf, StorageIoProfile::Hdd),
+        StorageProfileParams::hdd()
+    );
+    assert_eq!(
+        detect_storage_io_profile(&missing_leaf, StorageIoProfile::Ssd),
+        StorageProfileParams::ssd()
+    );
+
+    let sys = tmp.path().join("sys");
+
+    // 1. Direct rotational HDD (`8:0`) and non-rotational NVMe SSD (`259:0`), plus partition `8:1` -> `sda`.
+    std::fs::create_dir_all(sys.join("block/sda/sda1")).unwrap();
+    std::fs::write(sys.join("block/sda/queue_placeholder"), "").ok();
+    std::fs::create_dir_all(sys.join("block/sda/queue")).unwrap();
+    std::fs::write(sys.join("block/sda/queue/rotational"), "1\n").unwrap();
+    std::fs::write(sys.join("block/sda/sda1/partition"), "1\n").unwrap();
+    std::fs::create_dir_all(sys.join("dev/block/8:0/queue")).unwrap();
+    std::fs::write(sys.join("dev/block/8:0/queue/rotational"), "1\n").unwrap();
+    std::fs::create_dir_all(sys.join("dev/block/8:1")).unwrap();
+    std::fs::write(sys.join("dev/block/8:1/partition"), "1\n").unwrap();
+    // Copy partition layout under `block/sdb/sdb1` for direct parent-directory resolution too.
+    std::fs::create_dir_all(sys.join("block/nvme0n1/queue")).unwrap();
+    std::fs::write(sys.join("block/nvme0n1/queue/rotational"), "0\n").unwrap();
+    std::fs::create_dir_all(sys.join("dev/block/259:0/queue")).unwrap();
+    std::fs::write(sys.join("dev/block/259:0/queue/rotational"), "0\n").unwrap();
+
+    assert_eq!(resolve_sysfs_dev_rotational(&sys, 8, 0), Some(true));
+    assert_eq!(resolve_sysfs_dev_rotational(&sys, 259, 0), Some(false));
+    assert_eq!(resolve_sysfs_dev_rotational(&sys, 99, 99), None);
+
+    // 2. Virtual `dm-1` (`253:1`) reporting `queue/rotational = 0` but backed by `slaves/md2` ->
+    //    `slaves/sda1` -> parent disk `block/sda` (`rotational = 1`), matching Synology/Linux LVM-on-MDRAID.
+    std::fs::create_dir_all(sys.join("dev/block/253:1/queue")).unwrap();
+    std::fs::write(sys.join("dev/block/253:1/queue/rotational"), "0\n").unwrap();
+    std::fs::create_dir_all(sys.join("dev/block/253:1/slaves/md2")).unwrap();
+    std::fs::create_dir_all(sys.join("block/md2/queue")).unwrap();
+    std::fs::write(sys.join("block/md2/queue/rotational"), "0\n").unwrap();
+    std::fs::create_dir_all(sys.join("block/md2/slaves/sda1")).unwrap();
+    assert_eq!(
+        resolve_sysfs_dev_rotational(&sys, 253, 1),
+        Some(true),
+        "DM -> MD -> partition slave -> rotational parent disk must resolve to rotational=true"
+    );
+
+    // Pure NVMe MD array (`253:2` -> `slaves/nvme0n1p1` -> `block/nvme0n1` `rotational = 0`).
+    std::fs::create_dir_all(sys.join("dev/block/253:2/slaves/nvme0n1p1")).unwrap();
+    assert_eq!(resolve_sysfs_dev_rotational(&sys, 253, 2), Some(false));
+
+    // 3. Btrfs multi-device HDD RAID5 (`/volume2`, anonymous `0:42` and subvolume `0:43`) alongside
+    //    a separate Btrfs NVMe rootfs (`/`, anonymous `0:25`).
+    std::fs::create_dir_all(sys.join("class/block/dm-1")).unwrap();
+    std::fs::create_dir_all(sys.join("fs/btrfs/uuid-ssd/devices/nvme0n1")).unwrap();
+    std::fs::create_dir_all(sys.join("fs/btrfs/uuid-hdd/devices/dm-1")).unwrap();
+    std::fs::create_dir_all(sys.join("fs/btrfs/uuid-hdd/devices/sda1")).unwrap();
+
+    let mountinfo_path = tmp.path().join("mountinfo");
+    let mountinfo_content = "\
+29 1 0:25 / / rw,relatime shared:1 - btrfs /dev/nvme0n1p1 rw,ssd,space_cache=v2
+48 29 0:42 / /volume2 rw,relatime shared:24 - btrfs /dev/dm-1 rw,ssd,space_cache=v2
+";
+    std::fs::write(&mountinfo_path, mountinfo_content).unwrap();
+
+    // Direct match on `0:42` (`/volume2/downloads`) and subvolume `0:43` (`/volume2/subvol/job`) -> HDD (`true`).
+    let hdd_btrfs = resolve_btrfs_or_mount_rotational(
+        &sys,
+        &mountinfo_path,
+        Path::new("/volume2/downloads"),
+        0,
+        42,
+        |dev| (dev == Path::new("/dev/dm-1")).then_some((253, 1)),
+    );
+    assert_eq!(hdd_btrfs, Some(true));
+
+    let hdd_subvol = resolve_btrfs_or_mount_rotational(
+        &sys,
+        &mountinfo_path,
+        Path::new("/volume2/subvol/job"),
+        0,
+        43,
+        |_| None,
+    );
+    assert_eq!(hdd_subvol, Some(true));
+
+    // Separate SSD Btrfs mount (`/var/tmp`, `0:25`) on the same host must stay `Some(false)` (SSD).
+    let ssd_btrfs = resolve_btrfs_or_mount_rotational(
+        &sys,
+        &mountinfo_path,
+        Path::new("/var/tmp"),
+        0,
+        25,
+        |dev| (dev == Path::new("/dev/nvme0n1p1")).then_some((259, 0)),
+    );
+    assert_eq!(ssd_btrfs, Some(false));
+}
+
+#[test]
+fn adaptive_write_latency_monitor_promotes_auto_ssd_to_hdd_and_recovers() {
+    use crate::config::StorageIoProfile;
+    use std::time::Duration;
+
+    let mon = AdaptiveWriteLatencyMonitor::new(StorageIoProfile::Auto, ResolvedStorageProfile::Ssd);
+    assert_eq!(mon.current_profile(), ResolvedStorageProfile::Ssd);
+    assert_eq!(mon.p95_latency(), None);
+
+    // 15 fast flushes + 1 single outlier (40ms) at sample 16 must NOT false-promote.
+    for _ in 0..15 {
+        mon.record_flush_latency(Duration::from_millis(2));
+    }
+    let after_one_spike = mon.record_flush_latency(Duration::from_millis(40));
+    assert_eq!(mon.sample_count(), 16);
+    assert_eq!(after_one_spike.profile, ResolvedStorageProfile::Ssd);
+
+    // Sustained slow flushes (>= 25ms) push p95 >= 25ms and promote `Auto` to `Hdd`.
+    for _ in 0..4 {
+        mon.record_flush_latency(Duration::from_millis(30));
+    }
+    assert_eq!(mon.current_profile(), ResolvedStorageProfile::Hdd);
+    assert_eq!(mon.current_params(), StorageProfileParams::hdd());
+    assert!(mon.p95_latency().unwrap() >= Duration::from_millis(25));
+
+    // Moderate 8ms latency keeps `Hdd` (hysteresis: requires sustained p95 < 5ms across full 32 window).
+    for _ in 0..32 {
+        mon.record_flush_latency(Duration::from_millis(8));
+    }
+    assert_eq!(mon.current_profile(), ResolvedStorageProfile::Hdd);
+
+    // Sustained fast flushes (< 5ms) across the 32-sample window recover back to `Ssd`.
+    for _ in 0..32 {
+        mon.record_flush_latency(Duration::from_millis(2));
+    }
+    assert_eq!(mon.current_profile(), ResolvedStorageProfile::Ssd);
+    assert_eq!(mon.current_params(), StorageProfileParams::ssd());
+
+    // Explicit `StorageIoProfile::Ssd` never promotes, and physical `Hdd` under `Auto` never demotes.
+    let pinned_ssd =
+        AdaptiveWriteLatencyMonitor::new(StorageIoProfile::Ssd, ResolvedStorageProfile::Ssd);
+    let physical_hdd =
+        AdaptiveWriteLatencyMonitor::new(StorageIoProfile::Auto, ResolvedStorageProfile::Hdd);
+    for _ in 0..32 {
+        pinned_ssd.record_flush_latency(Duration::from_millis(50));
+        physical_hdd.record_flush_latency(Duration::from_millis(1));
+    }
+    assert_eq!(pinned_ssd.current_profile(), ResolvedStorageProfile::Ssd);
+    assert_eq!(physical_hdd.current_profile(), ResolvedStorageProfile::Hdd);
+}
+
+#[test]
+fn fadvise_wrappers_succeed_and_preserve_file_contents() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("fadvise_target.bin");
+    let data: Vec<u8> = (0..128 * 1024).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&path, &data).unwrap();
+
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    advise_sequential(&file).unwrap();
+    advise_willneed(&file, 0, 64 * 1024).unwrap();
+    advise_willneed(&file, 16 * 1024, 0).unwrap(); // explicit 0-len no-op
+    advise_dontneed_safe(&file, 0, 64 * 1024).unwrap();
+    advise_dontneed_safe(&file, 64 * 1024, 0).unwrap(); // explicit 0-len no-op
+    advise_dontneed_safe(&file, u64::MAX - 16, 1024).unwrap(); // overflow-safe clamp
+
+    assert_eq!(std::fs::read(&path).unwrap(), data);
+}

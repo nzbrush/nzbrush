@@ -15,6 +15,7 @@ use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::sync::{mpsc, Notify};
 
 impl ProviderPool {
@@ -73,13 +74,15 @@ impl ProviderPool {
             let c = provider.config_snapshot();
             (c.name.clone(), c.required, c.optional, c.send_group)
         };
-        let depth = self.pipeline_depth_for(&provider).max(1);
+        let initial_depth = self.pipeline_depth_for(&provider).max(1);
 
         let mut permit: Option<tokio::sync::OwnedSemaphorePermit> = None;
         let mut conn: Option<NntpConnection> = None;
         let mut active_group: Option<String> = None;
-        let mut local_in_flight: VecDeque<DynamicQueuedItem> = VecDeque::with_capacity(depth);
-        let mut to_send: Vec<DynamicQueuedItem> = Vec::with_capacity(depth);
+        let mut local_in_flight: VecDeque<DynamicQueuedItem> =
+            VecDeque::with_capacity(initial_depth);
+        let mut sent_times: VecDeque<Instant> = VecDeque::with_capacity(initial_depth);
+        let mut to_send: Vec<DynamicQueuedItem> = Vec::with_capacity(initial_depth);
         let mut terminal_errors: Vec<TerminalErrorEntry> = Vec::new();
         let mut was_ramp_probe = false;
 
@@ -87,6 +90,7 @@ impl ProviderPool {
             if is_dynamic_abort_reads(&control, &internal_stop) {
                 break;
             }
+            let target_depth = self.pipeline_depth_for(&provider).max(1);
 
             // If a high-priority stream needs permits on this provider and we have no commands
             // in flight, immediately return our warm connection + permit and wait until
@@ -113,9 +117,11 @@ impl ProviderPool {
             }
 
             // Step 1: Fill the sliding window ONLY when `stop_sending` is NOT set and not preempted.
+            // If `target_depth` shrank while `local_in_flight.len() >= target_depth`, skip popping
+            // new items until `local_in_flight` naturally drains below `target_depth`.
             let mut hp_preempted = false;
             if !is_dynamic_stop_sending(&control, &internal_stop) {
-                while local_in_flight.len() + to_send.len() < depth {
+                while local_in_flight.len() + to_send.len() < target_depth {
                     if is_dynamic_stop_sending(&control, &internal_stop) {
                         break;
                     }
@@ -367,6 +373,10 @@ impl ProviderPool {
                             conn = Some(c);
                         }
                         Some(Err(e)) => {
+                            sent_times.clear();
+                            if !e.is_no_such_group() {
+                                provider.record_pipeline_backoff();
+                            }
                             if is_dynamic_stop_sending(&control, &internal_stop) {
                                 break;
                             }
@@ -542,7 +552,9 @@ impl ProviderPool {
                             if let Some(e) = group_err {
                                 conn = None;
                                 active_group = None;
+                                sent_times.clear();
                                 provider.record_conn_closed();
+                                provider.record_pipeline_backoff();
                                 if is_dynamic_stop_sending(&control, &internal_stop) {
                                     break;
                                 }
@@ -650,16 +662,23 @@ impl ProviderPool {
                     match flush_res {
                         None => {
                             conn = None;
+                            sent_times.clear();
                             provider.record_conn_closed();
                             break;
                         }
                         Some(Ok(())) => {
+                            let flushed_at = Instant::now();
+                            for _ in 0..to_send.len() {
+                                sent_times.push_back(flushed_at);
+                            }
                             local_in_flight.extend(to_send.drain(..));
                         }
                         Some(Err(e)) => {
                             conn = None;
                             active_group = None;
+                            sent_times.clear();
                             provider.record_conn_closed();
+                            provider.record_pipeline_backoff();
                             if is_dynamic_stop_sending(&control, &internal_stop) {
                                 break;
                             }
@@ -749,6 +768,10 @@ impl ProviderPool {
             };
 
             let mut current = local_in_flight.pop_front().unwrap();
+            let cmd_elapsed = sent_times
+                .pop_front()
+                .map(|t| t.elapsed())
+                .unwrap_or_default();
             provider.on_article_tried();
 
             match outcome {
@@ -831,7 +854,7 @@ impl ProviderPool {
                         }
                     }
 
-                    {
+                    let queue_has_backlog = {
                         let mut st = shared.lock();
                         st.in_flight_total = st.in_flight_total.saturating_sub(1);
                         if st.excess_parked_by_provider[p_idx] > 0
@@ -848,14 +871,24 @@ impl ProviderPool {
                         if st.input_closed && st.in_flight_total == 0 {
                             work_notify.notify_waiters();
                         }
-                    }
+                        !self.is_downstream_backpressured()
+                            && st.queue.iter().any(|q| !q.done_providers[p_idx])
+                    };
+
+                    provider.record_pipeline_batch_success(
+                        1,
+                        wire_bytes.max(blen),
+                        cmd_elapsed,
+                        queue_has_backlog,
+                    );
+                    let post_target_depth = self.pipeline_depth_for(&provider).max(1);
 
                     let mut topup_conn_err: Option<NntpError> = None;
                     if decode_yenc_inline
                         && healthy
                         && !is_dynamic_stop_sending(&control, &internal_stop)
                         && (high_priority || !provider.has_high_priority_waiters())
-                        && local_in_flight.len() < depth
+                        && local_in_flight.len() < post_target_depth
                     {
                         let req_group = if send_group {
                             active_group.as_deref()
@@ -894,19 +927,23 @@ impl ProviderPool {
                                         };
                                         match flush_res {
                                             Some(Ok(())) => {
+                                                sent_times.push_back(Instant::now());
                                                 local_in_flight.push_back(next_q);
                                             }
                                             None => {
                                                 to_send.push(next_q);
                                                 conn = None;
                                                 active_group = None;
+                                                sent_times.clear();
                                                 provider.record_conn_closed();
                                             }
                                             Some(Err(e)) => {
                                                 to_send.push(next_q);
                                                 conn = None;
                                                 active_group = None;
+                                                sent_times.clear();
                                                 provider.record_conn_closed();
+                                                provider.record_pipeline_backoff();
                                                 topup_conn_err = Some(e);
                                             }
                                         }
@@ -1046,6 +1083,7 @@ impl ProviderPool {
                 }
                 Err(e) if healthy => {
                     provider.on_article_failed();
+                    provider.record_pipeline_backoff();
                     tracing::trace!(
                         component = "nntp",
                         server = %srv_name,
@@ -1089,7 +1127,9 @@ impl ProviderPool {
                 Err(e) => {
                     conn = None;
                     active_group = None;
+                    sent_times.clear();
                     provider.record_conn_closed();
+                    provider.record_pipeline_backoff();
                     if !e.is_temporary_provider_backoff() {
                         provider.on_article_failed();
                     }

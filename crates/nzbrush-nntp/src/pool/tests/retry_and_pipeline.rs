@@ -415,8 +415,10 @@ async fn test_sliding_window_keeps_depth_in_flight_continuously() {
     let (port, srv) = spawn_mock_nntp(Arc::clone(&st)).await;
 
     let depth = 4;
+    let mut win_cfg = make_server_cfg("win_srv", port, 0, 1, depth);
+    win_cfg.adaptive_pipeline = false;
     let pool = Arc::new(ProviderPool::new(
-        vec![make_server_cfg("win_srv", port, 0, 1, depth)],
+        vec![win_cfg],
         ProxyConfig::default(),
         depth,
         3,

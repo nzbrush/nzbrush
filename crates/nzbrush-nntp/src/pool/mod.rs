@@ -1,3 +1,4 @@
+mod adaptive_depth;
 mod batch;
 mod dynamic_error;
 mod dynamic_stream;
@@ -10,6 +11,7 @@ mod stream;
 #[cfg(test)]
 mod tests;
 
+pub use adaptive_depth::AdaptivePipelineController;
 pub use runtime::ProviderRuntime;
 
 use crate::client::NntpConnection;
@@ -296,6 +298,7 @@ pub struct ProviderPool {
     providers: Mutex<Vec<Arc<ProviderRuntime>>>,
     proxy: Mutex<ProxyConfig>,
     default_pipeline_depth: AtomicUsize,
+    downstream_backpressure: AtomicBool,
     max_art_tries: AtomicUsize,
     limiter: Arc<BandwidthLimiter>,
     pub total_bytes_downloaded: AtomicU64,
@@ -320,17 +323,23 @@ impl ProviderPool {
             .iter()
             .map(|s| (s.server_name.as_str(), s))
             .collect();
+        let normalized_default_depth = default_pipeline_depth.max(1);
         let providers = servers
             .into_iter()
             .map(|s| {
                 let st = stats_map.get(s.name.as_str()).copied();
-                Arc::new(ProviderRuntime::new(s, st))
+                Arc::new(ProviderRuntime::new_with_default_depth(
+                    s,
+                    st,
+                    normalized_default_depth,
+                ))
             })
             .collect();
         Self {
             providers: Mutex::new(providers),
             proxy: Mutex::new(proxy),
-            default_pipeline_depth: AtomicUsize::new(default_pipeline_depth.max(1)),
+            default_pipeline_depth: AtomicUsize::new(normalized_default_depth),
+            downstream_backpressure: AtomicBool::new(false),
             max_art_tries: AtomicUsize::new(max_art_tries.max(1) as usize),
             limiter: Arc::new(BandwidthLimiter::new(bandwidth_limit_bps)),
             total_bytes_downloaded: AtomicU64::new(0),
@@ -1156,12 +1165,17 @@ impl ProviderPool {
     /// Add or replace a server configuration live in the pool.
     pub fn upsert_server(&self, cfg: ServerConfig) {
         let srv_name = cfg.name.clone();
+        let default_depth = self.default_pipeline_depth.load(Ordering::Relaxed);
         {
             let mut guard = self.providers.lock();
             if let Some(existing) = guard.iter().find(|p| p.matches_name(&cfg.name)) {
-                existing.replace_config_and_reset(cfg);
+                existing.replace_config_and_reset_with_default_depth(cfg, default_depth);
             } else {
-                guard.push(Arc::new(ProviderRuntime::new(cfg, None)));
+                guard.push(Arc::new(ProviderRuntime::new_with_default_depth(
+                    cfg,
+                    None,
+                    default_depth,
+                )));
             }
         }
         self.last_expiry_warn_day.lock().remove(&srv_name);
@@ -1265,8 +1279,26 @@ impl ProviderPool {
             .collect()
     }
 
+    /// Signal or clear downstream storage/cache backpressure across the pool.
+    ///
+    /// When `pressured == true`, adaptive NNTP pipeline depth clamps to `base_depth.min(2)` so
+    /// workers stop over-pipelining into memory pressure without dropping in-flight commands.
+    pub fn set_downstream_backpressure(&self, pressured: bool) {
+        self.downstream_backpressure
+            .store(pressured, Ordering::Relaxed);
+    }
+
+    /// Return `true` when downstream storage/cache backpressure is active.
+    #[inline]
+    pub fn is_downstream_backpressured(&self) -> bool {
+        self.downstream_backpressure.load(Ordering::Relaxed)
+    }
+
     pub fn pipeline_depth_for(&self, provider: &ProviderRuntime) -> usize {
-        provider.pipeline_depth(self.default_pipeline_depth.load(Ordering::Relaxed))
+        provider.pipeline_depth(
+            self.default_pipeline_depth.load(Ordering::Relaxed),
+            self.is_downstream_backpressured(),
+        )
     }
 
     /// Return providers grouped by priority (0 highest .. 99 lowest).

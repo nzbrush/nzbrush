@@ -1,3 +1,4 @@
+mod adaptive_pipeline;
 mod connection_limits;
 mod dynamic_failover;
 mod dynamic_workers;

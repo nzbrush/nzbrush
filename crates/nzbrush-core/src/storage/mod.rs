@@ -1,7 +1,14 @@
+mod fadvise;
+mod io_profile;
 mod pool;
 mod prealloc;
 mod range_set;
 
+pub use fadvise::{advise_dontneed_safe, advise_sequential, advise_willneed};
+pub use io_profile::{
+    detect_storage_io_profile, AdaptiveWriteLatencyMonitor, ResolvedStorageProfile,
+    StorageProfileParams,
+};
 pub use pool::{acquire_article_buf, clear_article_buf_pool, release_article_buf};
 #[cfg(test)]
 use pool::{ARTICLE_BUF_MIN_CAP, ARTICLE_BUF_POOL, ARTICLE_BUF_POOL_MAX_COUNT};

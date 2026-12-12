@@ -476,16 +476,18 @@ impl ProviderPool {
             let c = provider.config_snapshot();
             (c.name.clone(), c.required, c.optional, c.send_group)
         };
-        let depth = self.pipeline_depth_for(&provider).max(1);
+        let initial_depth = self.pipeline_depth_for(&provider).max(1);
 
         let mut conn: Option<NntpConnection> = None;
-        let mut local_in_flight: VecDeque<QueuedItem> = VecDeque::with_capacity(depth);
-        let mut to_send: Vec<QueuedItem> = Vec::with_capacity(depth);
+        let mut local_in_flight: VecDeque<QueuedItem> = VecDeque::with_capacity(initial_depth);
+        let mut sent_times: VecDeque<std::time::Instant> = VecDeque::with_capacity(initial_depth);
+        let mut to_send: Vec<QueuedItem> = Vec::with_capacity(initial_depth);
 
         loop {
             if is_stopped(&cancel, &internal_stop) {
                 break;
             }
+            let depth = self.pipeline_depth_for(&provider).max(1);
 
             // Step 1: Fill the sliding window up to `depth`.
             while local_in_flight.len() + to_send.len() < depth {
@@ -571,7 +573,9 @@ impl ProviderPool {
                                 }
                             }
                             if let Some(e) = group_err {
+                                sent_times.clear();
                                 provider.record_conn_closed();
+                                provider.record_pipeline_backoff();
                                 let need_backoff = e.is_transient_reconnectable();
                                 let should_exit = self.handle_stream_conn_error(
                                     &shared,
@@ -607,6 +611,10 @@ impl ProviderPool {
                             conn = Some(c);
                         }
                         Some(Err(e)) => {
+                            sent_times.clear();
+                            if !e.is_no_such_group() {
+                                provider.record_pipeline_backoff();
+                            }
                             let need_backoff = e.is_transient_reconnectable();
                             let was_limit = e.is_connection_limit();
                             let should_exit = self.handle_stream_conn_error(
@@ -659,15 +667,22 @@ impl ProviderPool {
                     match flush_res {
                         None => {
                             conn = None;
+                            sent_times.clear();
                             provider.record_conn_closed();
                             break;
                         }
                         Some(Ok(())) => {
+                            let flushed_at = std::time::Instant::now();
+                            for _ in 0..to_send.len() {
+                                sent_times.push_back(flushed_at);
+                            }
                             local_in_flight.extend(to_send.drain(..));
                         }
                         Some(Err(e)) => {
                             conn = None;
+                            sent_times.clear();
                             provider.record_conn_closed();
+                            provider.record_pipeline_backoff();
                             let need_backoff = e.is_transient_reconnectable();
                             let should_exit = self.handle_stream_conn_error(
                                 &shared,
@@ -728,6 +743,10 @@ impl ProviderPool {
             };
 
             let mut current = local_in_flight.pop_front().unwrap();
+            let cmd_elapsed = sent_times
+                .pop_front()
+                .map(|t| t.elapsed())
+                .unwrap_or_default();
             provider.on_article_tried();
 
             match outcome {
@@ -739,13 +758,21 @@ impl ProviderPool {
                     self.speed_meter.lock().record(blen);
                     self.limiter.consume(blen).await;
 
-                    {
+                    let queue_has_backlog = {
                         let mut st = shared.lock();
                         st.in_flight_total = st.in_flight_total.saturating_sub(1);
                         if st.in_flight_total == 0 {
                             work_notify.notify_waiters();
                         }
-                    }
+                        !self.is_downstream_backpressured()
+                            && st.queue.iter().any(|q| !q.done_providers[p_idx])
+                    };
+                    provider.record_pipeline_batch_success(
+                        1,
+                        wire_bytes.max(blen),
+                        cmd_elapsed,
+                        queue_has_backlog,
+                    );
 
                     let work_res = FetchWorkResult {
                         id: current.item.id,
@@ -796,6 +823,7 @@ impl ProviderPool {
                 Err(e) if healthy => {
                     // Non-fatal protocol error (e.g., 451): keep connection alive, do not retry on this provider.
                     provider.on_article_failed();
+                    provider.record_pipeline_backoff();
                     tracing::trace!(
                         component = "nntp",
                         server = %srv_name,
@@ -814,7 +842,9 @@ impl ProviderPool {
                     // Connection-breaking error (`503`, transient `502`, `ConnectionLimit`,
                     // `ConnectionClosed`, `Timeout`, `QuotaExceeded`, `AuthFailed`): drop connection!
                     conn = None;
+                    sent_times.clear();
                     provider.record_conn_closed();
+                    provider.record_pipeline_backoff();
                     if !e.is_temporary_provider_backoff() {
                         provider.on_article_failed();
                     }

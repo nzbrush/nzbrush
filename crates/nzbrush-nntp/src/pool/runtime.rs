@@ -1,3 +1,4 @@
+use super::adaptive_depth::AdaptivePipelineController;
 use super::health::{ActiveLimitBackoff, ProviderHealth};
 use super::slots::{ConnSlots, ConnectInFlightGuard, HighPriorityGuard};
 use super::stats::ProviderStats;
@@ -74,6 +75,7 @@ impl HpPreemptTestHook {
 pub struct ProviderRuntime {
     config: Mutex<ServerConfig>,
     tls_config_cache: Mutex<Option<(u64, Arc<rustls::ClientConfig>)>>,
+    adaptive_pipeline: AdaptivePipelineController,
     health: ProviderHealth,
     stats: ProviderStats,
     slots: Arc<ConnSlots>,
@@ -82,15 +84,34 @@ pub struct ProviderRuntime {
 }
 
 impl ProviderRuntime {
+    #[cfg(test)]
     pub(super) fn new(cfg: ServerConfig, initial_stats: Option<&ServerStatsRecord>) -> Self {
+        Self::new_with_default_depth(cfg, initial_stats, 2)
+    }
+
+    pub(super) fn new_with_default_depth(
+        cfg: ServerConfig,
+        initial_stats: Option<&ServerStatsRecord>,
+        default_pipeline_depth: usize,
+    ) -> Self {
         let max_conns = cfg.connections.max(1);
         let quota_bytes = cfg.quota_bytes;
+        let base_depth = cfg
+            .articles_per_request
+            .unwrap_or(default_pipeline_depth)
+            .max(1);
+        let adaptive_pipeline = AdaptivePipelineController::new(
+            base_depth,
+            cfg.adaptive_pipeline,
+            cfg.max_pipeline_depth,
+        );
         let stats = ProviderStats::new(initial_stats);
         let health = ProviderHealth::new(initial_stats.and_then(|s| s.last_error.clone()));
         health.refresh_local_quota(quota_bytes, stats.quota_bytes_used());
         Self {
             config: Mutex::new(cfg),
             tls_config_cache: Mutex::new(None),
+            adaptive_pipeline,
             health,
             stats,
             slots: Arc::new(ConnSlots::new(max_conns)),
@@ -148,9 +169,31 @@ impl ProviderRuntime {
         self.config.lock().name == name
     }
 
+    pub(super) fn update_config(&self, cfg: &ServerConfig, default_pipeline_depth: usize) {
+        let base_depth = cfg
+            .articles_per_request
+            .unwrap_or(default_pipeline_depth)
+            .max(1);
+        self.adaptive_pipeline.update_config(
+            base_depth,
+            cfg.adaptive_pipeline,
+            cfg.max_pipeline_depth,
+        );
+    }
+
+    #[cfg(test)]
     pub(super) fn replace_config_and_reset(&self, cfg: ServerConfig) {
+        self.replace_config_and_reset_with_default_depth(cfg, 2);
+    }
+
+    pub(super) fn replace_config_and_reset_with_default_depth(
+        &self,
+        cfg: ServerConfig,
+        default_pipeline_depth: usize,
+    ) {
         let new_max = cfg.connections.max(1);
         let new_quota_bytes = cfg.quota_bytes;
+        self.update_config(&cfg, default_pipeline_depth);
         {
             let mut cfg_guard = self.config.lock();
             *cfg_guard = cfg;
@@ -199,12 +242,36 @@ impl ProviderRuntime {
         true
     }
 
-    pub(super) fn pipeline_depth(&self, default_depth: usize) -> usize {
-        self.config
-            .lock()
-            .articles_per_request
-            .unwrap_or(default_depth)
-            .max(1)
+    pub fn adaptive_pipeline_controller(&self) -> &AdaptivePipelineController {
+        &self.adaptive_pipeline
+    }
+
+    pub(super) fn pipeline_depth(
+        &self,
+        _default_depth: usize,
+        downstream_backpressured: bool,
+    ) -> usize {
+        self.adaptive_pipeline
+            .effective_depth(downstream_backpressured)
+    }
+
+    pub(super) fn record_pipeline_batch_success(
+        &self,
+        batch_len: usize,
+        wire_bytes: u64,
+        elapsed: Duration,
+        queue_has_backlog: bool,
+    ) {
+        self.adaptive_pipeline.record_batch_success(
+            batch_len,
+            wire_bytes,
+            elapsed,
+            queue_has_backlog,
+        );
+    }
+
+    pub(super) fn record_pipeline_backoff(&self) {
+        self.adaptive_pipeline.record_error_or_timeout();
     }
 
     pub(super) fn retention_matches(retention_days: u32, post_date: Option<i64>) -> bool {
@@ -244,7 +311,12 @@ impl ProviderRuntime {
     pub(super) fn required_unavailable_reason(&self, post_date: Option<i64>) -> Option<String> {
         let (enabled, required, quota_bytes, retention_days) = {
             let cfg = self.config.lock();
-            (cfg.enabled, cfg.required, cfg.quota_bytes, cfg.retention_days)
+            (
+                cfg.enabled,
+                cfg.required,
+                cfg.quota_bytes,
+                cfg.retention_days,
+            )
         };
         if !enabled || !required || !Self::retention_matches(retention_days, post_date) {
             return None;
@@ -671,7 +743,10 @@ mod tests {
         let gen0 = runtime.conn_generation();
 
         // Non-SSL configuration returns None without populating cache.
-        assert!(runtime.tls_client_config(&plain_cfg, gen0).unwrap().is_none());
+        assert!(runtime
+            .tls_client_config(&plain_cfg, gen0)
+            .unwrap()
+            .is_none());
         assert!(runtime.tls_config_cache.lock().is_none());
 
         // Concurrent initial callers converge on a single shared Arc<ClientConfig>.
@@ -748,10 +823,7 @@ mod tests {
         assert!(!Arc::ptr_eq(&first, &replaced_cached));
 
         // Stale-generation call after new generation is populated must NOT clobber it.
-        let _stale_after_populated = runtime
-            .tls_client_config(&ssl_cfg, gen0)
-            .unwrap()
-            .unwrap();
+        let _stale_after_populated = runtime.tls_client_config(&ssl_cfg, gen0).unwrap().unwrap();
         let current_cached = runtime
             .tls_client_config(&updated_cfg, gen_after_replace)
             .unwrap()
