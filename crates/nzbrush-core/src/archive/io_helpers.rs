@@ -170,6 +170,60 @@ pub(super) fn create_unique_rar_extract_file(desired: &Path) -> std::io::Result<
     create_unique_extract_file_with_style(desired, ExtractCollisionStyle::Parens)
 }
 
+std::thread_local! {
+    static SLOT_DESIRED_TARGETS: std::cell::RefCell<Option<std::collections::HashMap<PathBuf, PathBuf>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+struct SlotDesiredTargetsGuard;
+
+impl SlotDesiredTargetsGuard {
+    fn activate() -> Self {
+        SLOT_DESIRED_TARGETS.with(|cell| {
+            *cell.borrow_mut() = Some(std::collections::HashMap::new());
+        });
+        Self
+    }
+
+    fn finish(self) -> std::collections::HashMap<PathBuf, PathBuf> {
+        let map = SLOT_DESIRED_TARGETS
+            .with(|cell| cell.borrow_mut().take())
+            .unwrap_or_default();
+        std::mem::forget(self);
+        map
+    }
+}
+
+impl Drop for SlotDesiredTargetsGuard {
+    fn drop(&mut self) {
+        SLOT_DESIRED_TARGETS.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+    }
+}
+
+pub(super) fn capture_slot_desired_targets<T, F: FnOnce() -> T>(
+    f: F,
+) -> (T, std::collections::HashMap<PathBuf, PathBuf>) {
+    let guard = SlotDesiredTargetsGuard::activate();
+    let out = f();
+    let map = guard.finish();
+    (out, map)
+}
+
+#[inline]
+fn record_slot_desired_target(actual: &Path, desired: &Path) {
+    SLOT_DESIRED_TARGETS.with(|cell| {
+        if let Some(ref mut map) = *cell.borrow_mut() {
+            if actual != desired {
+                map.insert(actual.to_path_buf(), desired.to_path_buf());
+            } else {
+                map.remove(actual);
+            }
+        }
+    });
+}
+
 pub(super) fn create_unique_extract_file_with_style(
     desired: &Path,
     style: ExtractCollisionStyle,
@@ -182,7 +236,11 @@ pub(super) fn create_unique_extract_file_with_style(
         .create_new(true)
         .open(desired)
     {
-        Ok(f) => return Ok((desired.to_path_buf(), f)),
+        Ok(f) => {
+            let actual = desired.to_path_buf();
+            record_slot_desired_target(&actual, desired);
+            return Ok((actual, f));
+        }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(e),
     }
@@ -208,7 +266,10 @@ pub(super) fn create_unique_extract_file_with_style(
             .create_new(true)
             .open(&cand)
         {
-            Ok(f) => return Ok((cand, f)),
+            Ok(f) => {
+                record_slot_desired_target(&cand, desired);
+                return Ok((cand, f));
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
         }
@@ -227,6 +288,7 @@ pub(super) fn create_unique_extract_file_with_style(
         .write(true)
         .create_new(true)
         .open(&fallback)?;
+    record_slot_desired_target(&fallback, desired);
     Ok((fallback, f))
 }
 
@@ -726,14 +788,21 @@ pub struct ExtractReport {
 
 impl ExtractReport {
     /// Move all extracted files recorded in this report from an isolated parallel staging slot
-    /// directory `slot_dir` into `dest_dir` via same-filesystem `std::fs::rename`, preserving
-    /// relative paths, resolving filename collisions with this archive format's collision style,
-    /// and updating `extracted_files`, `corrupt_files`, and `collision_renames` in place.
-    pub fn relocate_from_slot_dir(&mut self, slot_dir: &Path, dest_dir: &Path) -> Result<()> {
+    /// directory `slot_dir` into `dest_dir` via same-filesystem `std::fs::rename`, resolving
+    /// filename collisions against `desired_targets` (each member's original pre-collision target
+    /// inside `slot_dir`) so intra-archive collisions (e.g. `flat_unpack` or duplicate member
+    /// names) never accumulate compounded suffixes (`01_1_1.flac`) across archives, and updating
+    /// `extracted_files`, `corrupt_files`, and `collision_renames` to match sequential extraction.
+    pub fn relocate_from_slot_dir_with_desired(
+        &mut self,
+        slot_dir: &Path,
+        dest_dir: &Path,
+        desired_targets: &std::collections::HashMap<PathBuf, PathBuf>,
+    ) -> Result<()> {
         let style = self.format.collision_style();
         let mut remapped: std::collections::HashMap<PathBuf, PathBuf> =
             std::collections::HashMap::with_capacity(self.extracted_files.len());
-        let mut merge_collisions = 0usize;
+        let mut final_collisions = 0usize;
 
         for ef in &mut self.extracted_files {
             if !ef.is_file() {
@@ -744,7 +813,11 @@ impl ExtractReport {
                         .unwrap_or_else(|| "unknown".into())
                 )));
             }
-            let rel = ef.strip_prefix(slot_dir).map_err(|_| {
+            let desired_in_slot = desired_targets
+                .get(ef.as_path())
+                .map(PathBuf::as_path)
+                .unwrap_or(ef.as_path());
+            let rel = desired_in_slot.strip_prefix(slot_dir).map_err(|_| {
                 NzbError::Archive(format!(
                     "Extracted file '{}' is outside parallel staging slot '{}'",
                     ef.display(),
@@ -755,7 +828,7 @@ impl ExtractReport {
             let actual_dst = move_unique_extract_file_with_style(ef, &desired_dst, style)
                 .map_err(map_write_io_error)?;
             if actual_dst != desired_dst {
-                merge_collisions += 1;
+                final_collisions += 1;
             }
             remapped.insert(ef.clone(), actual_dst.clone());
             *ef = actual_dst;
@@ -766,8 +839,16 @@ impl ExtractReport {
                 *cf = new_path.clone();
             }
         }
-        self.collision_renames += merge_collisions;
+        self.collision_renames = final_collisions;
         Ok(())
+    }
+
+    pub fn relocate_from_slot_dir(&mut self, slot_dir: &Path, dest_dir: &Path) -> Result<()> {
+        self.relocate_from_slot_dir_with_desired(
+            slot_dir,
+            dest_dir,
+            &std::collections::HashMap::new(),
+        )
     }
 }
 

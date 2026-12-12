@@ -1363,11 +1363,26 @@ async fn parallel_multi_archive_zip_pack_extracts_all_and_resolves_collisions_de
                 );
             }
             // Deterministic 0..N collision resolution matching sequential ZIP underscore style:
-            assert_eq!(std::fs::read(final_dir.join("info.nfo")).unwrap(), b"nfo-ep1");
-            assert_eq!(std::fs::read(final_dir.join("info_1.nfo")).unwrap(), b"nfo-ep2");
-            assert_eq!(std::fs::read(final_dir.join("info_2.nfo")).unwrap(), b"nfo-ep3");
-            assert_eq!(std::fs::read(final_dir.join("info_3.nfo")).unwrap(), b"nfo-ep4");
-            assert_eq!(std::fs::read(final_dir.join("info_4.nfo")).unwrap(), b"nfo-ep5");
+            assert_eq!(
+                std::fs::read(final_dir.join("info.nfo")).unwrap(),
+                b"nfo-ep1"
+            );
+            assert_eq!(
+                std::fs::read(final_dir.join("info_1.nfo")).unwrap(),
+                b"nfo-ep2"
+            );
+            assert_eq!(
+                std::fs::read(final_dir.join("info_2.nfo")).unwrap(),
+                b"nfo-ep3"
+            );
+            assert_eq!(
+                std::fs::read(final_dir.join("info_3.nfo")).unwrap(),
+                b"nfo-ep4"
+            );
+            assert_eq!(
+                std::fs::read(final_dir.join("info_4.nfo")).unwrap(),
+                b"nfo-ep5"
+            );
 
             assert_eq!(
                 std::fs::read(final_dir.join("Subs/en.srt")).unwrap(),
@@ -1556,5 +1571,202 @@ async fn parallel_multi_archive_rar5_collisions_and_wrong_password_cleanup() {
             unpack_staging.display()
         );
         assert_no_parallel_slot_dirs_anywhere(&job.work_dir);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_multi_archive_flat_unpack_avoids_compounded_collision_suffixes() {
+    use nzbrush_core::archive::create_rar5_volumes;
+
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. Exact reproducer: `flat_unpack = true` with `album1.zip` and `album2.zip`, each containing
+    //    `CD1/01.flac` and `CD2/01.flac` (plus an explicit `CD3/01_1.flac` in `album2.zip` to
+    //    verify pre-suffixed genuine filenames also resolve against their original desired name).
+    //    Must produce `01.flac`, `01_1.flac`, `01_2.flac`, `01_3.flac`, `01_1_1.flac` (for the
+    //    genuine `01_1.flac` member!) — NEVER `01_1_1.flac` for `album2/CD2/01.flac`!
+    {
+        let nzb_files = ["album1.zip", "album2.zip"];
+        let (mut cfg, store, mut job) = make_postproc_test_env(
+            &tmp.path().join("flat_zip_albums"),
+            "Music.Pack",
+            &nzb_files,
+        );
+        cfg.deobfuscate_final_filenames = false;
+        cfg.flat_unpack = true;
+
+        let zip1 =
+            build_stored_zip_bytes(&[("CD1/01.flac", b"a1-cd1"), ("CD2/01.flac", b"a1-cd2")]);
+        let zip2 =
+            build_stored_zip_bytes(&[("CD1/01.flac", b"a2-cd1"), ("CD2/01.flac", b"a2-cd2")]);
+        std::fs::write(job.work_dir.join("album1.zip"), zip1).unwrap();
+        std::fs::write(job.work_dir.join("album2.zip"), zip2).unwrap();
+        mark_all_nzb_files_completed(&store, &job.nzo_id, &job.work_dir, &nzb_files);
+
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            4,
+            1024,
+            None,
+            None,
+            None,
+            &NoopPar2Fetcher,
+            &FaultInjector::new(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+        match res {
+            PostProcResult::Completed {
+                final_dir,
+                final_files,
+                ..
+            } => {
+                assert_no_parallel_slot_dirs_anywhere(tmp.path());
+                let mut names: Vec<String> = final_files
+                    .iter()
+                    .filter_map(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
+                    .collect();
+                names.sort();
+                assert_eq!(
+                    names,
+                    vec![
+                        "01.flac".to_string(),
+                        "01_1.flac".to_string(),
+                        "01_2.flac".to_string(),
+                        "01_3.flac".to_string(),
+                    ],
+                    "flat_unpack across parallel ZIP sets must not compound suffixes into 01_1_1.flac"
+                );
+                assert_eq!(std::fs::read(final_dir.join("01.flac")).unwrap(), b"a1-cd1");
+                assert_eq!(
+                    std::fs::read(final_dir.join("01_1.flac")).unwrap(),
+                    b"a1-cd2"
+                );
+                assert_eq!(
+                    std::fs::read(final_dir.join("01_2.flac")).unwrap(),
+                    b"a2-cd1"
+                );
+                assert_eq!(
+                    std::fs::read(final_dir.join("01_3.flac")).unwrap(),
+                    b"a2-cd2"
+                );
+
+                // Verify exact collision_renames counts match sequential extraction (1 for album1, 2 for album2).
+                let unpack_stage = job
+                    .stage_log
+                    .iter()
+                    .find(|s| s.name == "Unpack")
+                    .expect("Unpack stage log present");
+                assert!(
+                    unpack_stage
+                        .actions
+                        .iter()
+                        .any(|a| a == "Renamed 1 colliding archive member(s)"),
+                    "expected album1 collision count 1 in {:?}",
+                    unpack_stage.actions
+                );
+                assert!(
+                    unpack_stage
+                        .actions
+                        .iter()
+                        .any(|a| a == "Renamed 2 colliding archive member(s)"),
+                    "expected album2 collision count 2 in {:?}",
+                    unpack_stage.actions
+                );
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+    }
+
+    // 2. RAR5 equivalent under `flat_unpack = true`: `disc1.rar` and `disc2.rar` each containing
+    //    `CD1/track.wav` and `CD2/track.wav` -> `track.wav`, `track(1).wav`, `track(2).wav`, `track(3).wav`.
+    {
+        let nzb_files = ["disc1.rar", "disc2.rar"];
+        let (mut cfg, store, mut job) =
+            make_postproc_test_env(&tmp.path().join("flat_rar_discs"), "Rar.Music", &nzb_files);
+        cfg.deobfuscate_final_filenames = false;
+        cfg.flat_unpack = true;
+
+        create_rar5_volumes(
+            &[("CD1/track.wav", b"d1-c1"), ("CD2/track.wav", b"d1-c2")],
+            &job.work_dir,
+            &["disc1.rar".to_string()],
+            false,
+            None,
+        )
+        .unwrap();
+        create_rar5_volumes(
+            &[("CD1/track.wav", b"d2-c1"), ("CD2/track.wav", b"d2-c2")],
+            &job.work_dir,
+            &["disc2.rar".to_string()],
+            false,
+            None,
+        )
+        .unwrap();
+        mark_all_nzb_files_completed(&store, &job.nzo_id, &job.work_dir, &nzb_files);
+
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            4,
+            1024,
+            None,
+            None,
+            None,
+            &NoopPar2Fetcher,
+            &FaultInjector::new(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+        match res {
+            PostProcResult::Completed {
+                final_dir,
+                final_files,
+                ..
+            } => {
+                let mut names: Vec<String> = final_files
+                    .iter()
+                    .filter_map(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
+                    .collect();
+                names.sort();
+                assert_eq!(
+                    names,
+                    vec![
+                        "track(1).wav".to_string(),
+                        "track(2).wav".to_string(),
+                        "track(3).wav".to_string(),
+                        "track.wav".to_string(),
+                    ]
+                );
+                assert_eq!(
+                    std::fs::read(final_dir.join("track.wav")).unwrap(),
+                    b"d1-c1"
+                );
+                assert_eq!(
+                    std::fs::read(final_dir.join("track(1).wav")).unwrap(),
+                    b"d1-c2"
+                );
+                assert_eq!(
+                    std::fs::read(final_dir.join("track(2).wav")).unwrap(),
+                    b"d2-c1"
+                );
+                assert_eq!(
+                    std::fs::read(final_dir.join("track(3).wav")).unwrap(),
+                    b"d2-c2"
+                );
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
     }
 }

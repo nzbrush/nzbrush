@@ -1,20 +1,48 @@
-use super::super::archive_ops::{
-    collect_rar_candidates, run_extract_in_blocking, run_rar_recovery_in_dir,
-};
+use super::super::archive_ops::{collect_rar_candidates, run_rar_recovery_in_dir};
 use super::super::fs_ops::{list_non_meta_files, sanitize_error_paths_for_config};
 use super::super::par2_helpers::{append_repair_stage_actions, record_rar_repaired_paths};
 use super::super::PostProcResult;
 use super::{apply_outer_extract_outcome, OuterUnpackFoldCtx};
 use nzbrush_core::archive::{
-    detect_archive_format, extract_archive_set_with_options, ArchiveFormat, ExtractOptions,
-    ExtractOutcome,
+    detect_archive_format, extract_archive_set_into_slot, ArchiveFormat, ExtractOptions,
+    ExtractOutcome, PasswordCandidate,
 };
 use nzbrush_core::error::{NzbError, Result};
 use nzbrush_core::state::JobStatus;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
+
+async fn run_extract_into_slot_blocking(
+    arch: &Path,
+    all_files: &[PathBuf],
+    slot_dir: &Path,
+    extract_opts: ExtractOptions,
+    passwords: &[PasswordCandidate],
+    cancel: &Arc<AtomicBool>,
+) -> Result<(ExtractOutcome, HashMap<PathBuf, PathBuf>)> {
+    let arch_c = arch.to_path_buf();
+    let files_c = all_files.to_vec();
+    let slot_c = slot_dir.to_path_buf();
+    let passwords_c = passwords.to_vec();
+    let cancel_c = Arc::clone(cancel);
+    let span = tracing::Span::current();
+    tokio::task::spawn_blocking(move || {
+        let _enter = span.enter();
+        extract_archive_set_into_slot(
+            &arch_c,
+            &files_c,
+            &slot_c,
+            extract_opts,
+            &passwords_c,
+            Some(&cancel_c),
+        )
+    })
+    .await
+    .map_err(|je| NzbError::Archive(format!("Unpack worker panicked: {je}")))?
+}
 
 /// Compute bounded worker concurrency (`1..=4`) for independent outer archive sets.
 pub(super) fn parallel_concurrency_for(archive_count: usize) -> usize {
@@ -66,7 +94,7 @@ struct SlotExtractResult {
     arch_fmt: Option<ArchiveFormat>,
     is_rar: bool,
     elapsed_ms: u64,
-    outcome: Result<ExtractOutcome>,
+    outcome: Result<(ExtractOutcome, HashMap<PathBuf, PathBuf>)>,
 }
 
 /// Extract multiple independent outer archive sets in parallel into isolated per-set staging
@@ -129,7 +157,7 @@ pub(super) async fn unpack_outer_archives_parallel(
                 let start = Instant::now();
                 // Pass ONLY the real user cancellation token `cancel_w` so in-flight sibling sets
                 // never spuriously return `NzbError::Cancelled` when another set hits WrongPassword.
-                let outcome = extract_archive_set_with_options(
+                let outcome = extract_archive_set_into_slot(
                     arch,
                     &work_files_w,
                     slot_dir,
@@ -140,9 +168,11 @@ pub(super) async fn unpack_outer_archives_parallel(
                 let elapsed_ms = start.elapsed().as_millis() as u64;
                 let should_stop = match &outcome {
                     Err(_) => true,
-                    Ok(ExtractOutcome::WrongPassword { .. }) => true,
-                    Ok(ExtractOutcome::Corrupt(_)) => !is_rar || !allow_rar_corrupt_continue,
-                    Ok(ExtractOutcome::Success(_) | ExtractOutcome::PartialCorrupt { .. }) => false,
+                    Ok((ExtractOutcome::WrongPassword { .. }, _)) => true,
+                    Ok((ExtractOutcome::Corrupt(_), _)) => !is_rar || !allow_rar_corrupt_continue,
+                    Ok((ExtractOutcome::Success(_) | ExtractOutcome::PartialCorrupt { .. }, _)) => {
+                        false
+                    }
                 };
                 if should_stop {
                     stop_w.store(true, Ordering::Relaxed);
@@ -203,35 +233,10 @@ pub(super) async fn unpack_outer_archives_parallel(
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| arch.display().to_string());
 
-        let (arch_fmt, is_rar, mut extract_elapsed_ms, mut outcome) = match slot_results[idx].take()
-        {
-            Some(res) => match res.outcome {
-                Ok(o) => (res.arch_fmt, res.is_rar, res.elapsed_ms, o),
-                Err(NzbError::Cancelled) => {
-                    slot_guard.cleanup_now();
-                    let _ = std::fs::remove_dir_all(ctx.unpack_staging);
-                    return Err(NzbError::Cancelled);
-                }
-                Err(e) => {
-                    slot_guard.cleanup_now();
-                    return Err(e);
-                }
-            },
-            None => {
-                let fmt = detect_archive_format(arch);
-                let rar = matches!(fmt, Some(ArchiveFormat::Rar4 | ArchiveFormat::Rar5));
-                let start = Instant::now();
-                let o = match run_extract_in_blocking(
-                    arch,
-                    work_files,
-                    slot_dir,
-                    extract_opts,
-                    ctx.passwords,
-                    ctx.cancel,
-                )
-                .await
-                {
-                    Ok(o) => o,
+        let (arch_fmt, is_rar, mut extract_elapsed_ms, mut outcome, mut desired_targets) =
+            match slot_results[idx].take() {
+                Some(res) => match res.outcome {
+                    Ok((o, desired)) => (res.arch_fmt, res.is_rar, res.elapsed_ms, o, desired),
                     Err(NzbError::Cancelled) => {
                         slot_guard.cleanup_now();
                         let _ = std::fs::remove_dir_all(ctx.unpack_staging);
@@ -241,10 +246,35 @@ pub(super) async fn unpack_outer_archives_parallel(
                         slot_guard.cleanup_now();
                         return Err(e);
                     }
-                };
-                (fmt, rar, start.elapsed().as_millis() as u64, o)
-            }
-        };
+                },
+                None => {
+                    let fmt = detect_archive_format(arch);
+                    let rar = matches!(fmt, Some(ArchiveFormat::Rar4 | ArchiveFormat::Rar5));
+                    let start = Instant::now();
+                    let (o, desired) = match run_extract_into_slot_blocking(
+                        arch,
+                        work_files,
+                        slot_dir,
+                        extract_opts,
+                        ctx.passwords,
+                        ctx.cancel,
+                    )
+                    .await
+                    {
+                        Ok(pair) => pair,
+                        Err(NzbError::Cancelled) => {
+                            slot_guard.cleanup_now();
+                            let _ = std::fs::remove_dir_all(ctx.unpack_staging);
+                            return Err(NzbError::Cancelled);
+                        }
+                        Err(e) => {
+                            slot_guard.cleanup_now();
+                            return Err(e);
+                        }
+                    };
+                    (fmt, rar, start.elapsed().as_millis() as u64, o, desired)
+                }
+            };
 
         if is_rar
             && !*ctx.outer_rar_recovery_attempted
@@ -294,8 +324,11 @@ pub(super) async fn unpack_outer_archives_parallel(
                         r.is_rar
                             && matches!(
                                 r.outcome,
-                                Ok(ExtractOutcome::Corrupt(_)
-                                    | ExtractOutcome::PartialCorrupt { .. })
+                                Ok((
+                                    ExtractOutcome::Corrupt(_)
+                                        | ExtractOutcome::PartialCorrupt { .. },
+                                    _
+                                ))
                             )
                     });
                     if invalidate {
@@ -315,7 +348,7 @@ pub(super) async fn unpack_outer_archives_parallel(
                 append_repair_stage_actions(ctx.stages, sanitized);
                 *work_files = list_non_meta_files(&ctx.job.work_dir)?;
                 let retry_start = Instant::now();
-                outcome = match run_extract_in_blocking(
+                let (retried_outcome, retried_desired) = match run_extract_into_slot_blocking(
                     arch,
                     work_files,
                     slot_dir,
@@ -325,7 +358,7 @@ pub(super) async fn unpack_outer_archives_parallel(
                 )
                 .await
                 {
-                    Ok(o) => o,
+                    Ok(pair) => pair,
                     Err(NzbError::Cancelled) => {
                         slot_guard.cleanup_now();
                         let _ = std::fs::remove_dir_all(ctx.unpack_staging);
@@ -336,6 +369,8 @@ pub(super) async fn unpack_outer_archives_parallel(
                         return Err(e);
                     }
                 };
+                outcome = retried_outcome;
+                desired_targets = retried_desired;
                 extract_elapsed_ms =
                     extract_elapsed_ms.saturating_add(retry_start.elapsed().as_millis() as u64);
             }
@@ -343,13 +378,21 @@ pub(super) async fn unpack_outer_archives_parallel(
 
         match &mut outcome {
             ExtractOutcome::Success(rep) => {
-                rep.relocate_from_slot_dir(slot_dir, ctx.unpack_staging)?;
+                rep.relocate_from_slot_dir_with_desired(
+                    slot_dir,
+                    ctx.unpack_staging,
+                    &desired_targets,
+                )?;
                 if slot_dir.exists() {
                     let _ = std::fs::remove_dir_all(slot_dir);
                 }
             }
             ExtractOutcome::PartialCorrupt { report, .. } => {
-                report.relocate_from_slot_dir(slot_dir, ctx.unpack_staging)?;
+                report.relocate_from_slot_dir_with_desired(
+                    slot_dir,
+                    ctx.unpack_staging,
+                    &desired_targets,
+                )?;
                 if slot_dir.exists() {
                     let _ = std::fs::remove_dir_all(slot_dir);
                 }

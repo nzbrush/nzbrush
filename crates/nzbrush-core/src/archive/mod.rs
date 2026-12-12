@@ -8,12 +8,12 @@ mod sevenz;
 mod tests;
 mod zip_split;
 
-pub(crate) use io_helpers::{is_appledouble, parse_z_split_volume_path};
 pub use io_helpers::{
     detect_archive_format, parse_zip_volume_path, resolve_password_candidates,
     safe_join_extract_path, strip_split_volume_dedup_suffix, ArchiveFormat, ExtractOptions,
     ExtractOutcome, ExtractReport, PasswordCandidate,
 };
+pub(crate) use io_helpers::{is_appledouble, parse_z_split_volume_path};
 pub use rar::{create_rar4_volumes_real, create_rar5_volumes};
 pub use rar_extract::{
     create_rar4_volumes, discover_rar_volumes, discover_rar_volumes_with_passwords,
@@ -80,6 +80,31 @@ pub fn extract_archive_set_cancellable(
         passwords,
         cancel,
     )
+}
+
+/// Extract an archive into an isolated parallel staging slot directory while capturing each
+/// created output file's original pre-collision desired target path inside `slot_dir`, so
+/// [`ExtractReport::relocate_from_slot_dir_with_desired`] resolves collisions identically to
+/// sequential extraction into the shared destination directory.
+pub fn extract_archive_set_into_slot(
+    first_volume: &Path,
+    all_dir_files: &[PathBuf],
+    slot_dir: &Path,
+    options: ExtractOptions,
+    passwords: &[PasswordCandidate],
+    cancel: Option<&AtomicBool>,
+) -> Result<(ExtractOutcome, std::collections::HashMap<PathBuf, PathBuf>)> {
+    let (res, desired_targets) = io_helpers::capture_slot_desired_targets(|| {
+        extract_archive_set_with_options(
+            first_volume,
+            all_dir_files,
+            slot_dir,
+            options,
+            passwords,
+            cancel,
+        )
+    });
+    res.map(|outcome| (outcome, desired_targets))
 }
 
 /// Extract an archive with full extraction options (`flat`, `keep_broken`) and cooperative
