@@ -555,7 +555,7 @@ pub(super) fn canonical_message_id_set<'a>(
 ) -> Option<Vec<String>> {
     let mut ids: Vec<String> = message_ids
         .into_iter()
-        .map(|id| id.trim().trim_matches(|c| c == '<' || c == '>').trim())
+        .map(normalize_message_id)
         .filter(|id| !id.is_empty())
         .map(str::to_string)
         .collect();
@@ -992,4 +992,431 @@ pub(super) fn build_orphan_job_record(
         published: false,
         stage_log: Vec::new(),
     }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct ExistingSegmentInfo {
+    pub(super) seg_number: u32,
+    pub(super) message_id: String,
+    pub(super) declared_bytes: u64,
+    pub(super) state: SegmentState,
+}
+
+pub(super) fn normalize_message_id(id: &str) -> &str {
+    id.trim().trim_matches(|c| c == '<' || c == '>').trim()
+}
+
+fn merge_unique_groups(existing: &[String], incoming: &[String]) -> (Vec<String>, bool) {
+    let mut merged = existing.to_vec();
+    let mut changed = false;
+    for g in incoming.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if !merged.iter().any(|eg| eg == g) {
+            merged.push(g.to_string());
+            changed = true;
+        }
+    }
+    (merged, changed)
+}
+
+pub(super) fn upsert_file_segments(
+    stmt: &mut rusqlite::CachedStatement<'_>,
+    nzo_id: &str,
+    fidx: usize,
+    segments: &[crate::nzb::NzbSegment],
+) -> Result<usize> {
+    let mut changed = 0usize;
+    for seg in segments {
+        changed += stmt
+            .execute(params![
+                nzo_id,
+                fidx as i64,
+                seg.number as i64,
+                seg.message_id,
+                seg.bytes as i64,
+            ])
+            .map_err(db_err)?;
+    }
+    Ok(changed)
+}
+
+pub(super) fn pending_segment_infos(file: &NzbFile) -> Vec<ExistingSegmentInfo> {
+    file.segments
+        .iter()
+        .map(|s| ExistingSegmentInfo {
+            seg_number: s.number,
+            message_id: s.message_id.clone(),
+            declared_bytes: s.bytes,
+            state: SegmentState::Pending,
+        })
+        .collect()
+}
+
+pub(super) fn is_same_source_compatible(
+    existing_segs: &[ExistingSegmentInfo],
+    file: &NzbFile,
+) -> bool {
+    if existing_segs.is_empty() || file.segments.is_empty() {
+        return false;
+    }
+    let existing_by_num: HashMap<u32, &ExistingSegmentInfo> =
+        existing_segs.iter().map(|es| (es.seg_number, es)).collect();
+    let existing_by_id: HashMap<&str, &ExistingSegmentInfo> = existing_segs
+        .iter()
+        .filter_map(|es| {
+            let norm = normalize_message_id(&es.message_id);
+            (!norm.is_empty()).then_some((norm, es))
+        })
+        .collect();
+
+    let mut new_by_num: HashMap<u32, (&str, u64)> = HashMap::with_capacity(file.segments.len());
+    let mut has_overlap = false;
+    let mut max_new_seg = 0u32;
+
+    for seg in &file.segments {
+        let norm_id = normalize_message_id(&seg.message_id);
+        if let Some(&(prev_id, prev_bytes)) = new_by_num.get(&seg.number) {
+            if prev_id != norm_id || prev_bytes != seg.bytes {
+                return false;
+            }
+        } else {
+            new_by_num.insert(seg.number, (norm_id, seg.bytes));
+        }
+        max_new_seg = max_new_seg.max(seg.number);
+
+        if let Some(es) = (!norm_id.is_empty())
+            .then(|| existing_by_id.get(norm_id))
+            .flatten()
+        {
+            if es.seg_number != seg.number
+                || (es.state == SegmentState::Verified && es.declared_bytes != seg.bytes)
+            {
+                return false;
+            }
+            has_overlap = true;
+        }
+        if let Some(es) = existing_by_num.get(&seg.number) {
+            if es.state == SegmentState::Verified
+                && (norm_id.is_empty()
+                    || norm_id != normalize_message_id(&es.message_id)
+                    || seg.bytes != es.declared_bytes)
+            {
+                return false;
+            }
+        }
+    }
+
+    if !has_overlap {
+        return false;
+    }
+
+    // Reject re-segmented supplements that omit trailing existing segments while changing
+    // declared byte sizes of earlier segment numbers (e.g. 3x128 -> 2x192).
+    if existing_segs.iter().any(|es| es.seg_number > max_new_seg)
+        && new_by_num.iter().any(|(&num, &(_, bytes))| {
+            existing_by_num
+                .get(&num)
+                .is_some_and(|es| es.declared_bytes != bytes)
+        })
+    {
+        return false;
+    }
+    true
+}
+
+pub(super) fn job_file_from_nzb(
+    nzo_id: &str,
+    file_index: usize,
+    filename: String,
+    file: &NzbFile,
+    declared_bytes: u64,
+) -> JobFileRecord {
+    JobFileRecord {
+        nzo_id: nzo_id.to_string(),
+        file_index,
+        filename,
+        subject: file.subject.clone(),
+        poster: file.poster.clone(),
+        post_date: file.date,
+        declared_bytes,
+        actual_total_size: None,
+        declared_crc32: None,
+        groups: file.groups.clone(),
+        is_par2: file.is_par2(),
+        is_par2_recovery: file.is_par2_recovery_volume(),
+        completed: false,
+        deleted: false,
+    }
+}
+
+pub(super) fn refresh_file_metadata_in_tx(
+    tx: &Transaction<'_>,
+    nzo_id: &str,
+    ef: &mut JobFileRecord,
+    file: &NzbFile,
+    sum_and_reset_completed: Option<(i64, bool)>,
+) -> Result<()> {
+    let new_post_date = if file.date > 0 && (ef.post_date <= 0 || file.date > ef.post_date) {
+        file.date
+    } else {
+        ef.post_date
+    };
+    let (merged_groups, groups_changed) = merge_unique_groups(&ef.groups, &file.groups);
+    if let Some((sum_declared_bytes, reset_completed)) = sum_and_reset_completed {
+        let groups_json = serde_json::to_string(&merged_groups).unwrap_or_else(|_| "[]".into());
+        tx.execute(
+            "UPDATE job_files
+             SET post_date = ?3, groups_json = ?4, declared_bytes = ?5,
+                 completed = CASE WHEN ?6 != 0 THEN 0 ELSE completed END
+             WHERE nzo_id = ?1 AND file_index = ?2",
+            params![
+                nzo_id,
+                ef.file_index as i64,
+                new_post_date,
+                groups_json,
+                sum_declared_bytes,
+                reset_completed as i32,
+            ],
+        )
+        .map_err(db_err)?;
+        ef.declared_bytes = sum_declared_bytes as u64;
+        if reset_completed {
+            ef.completed = false;
+        }
+    } else if new_post_date != ef.post_date || groups_changed {
+        let groups_json = serde_json::to_string(&merged_groups).unwrap_or_else(|_| "[]".into());
+        tx.execute(
+            "UPDATE job_files SET post_date = ?3, groups_json = ?4
+             WHERE nzo_id = ?1 AND file_index = ?2",
+            params![nzo_id, ef.file_index as i64, new_post_date, groups_json],
+        )
+        .map_err(db_err)?;
+    }
+    ef.post_date = new_post_date;
+    ef.groups = merged_groups;
+    Ok(())
+}
+
+fn read_file_magic(path: &Path) -> ([u8; 8], usize) {
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return ([0u8; 8], 0);
+    };
+    let mut buf = [0u8; 8];
+    let mut total = 0usize;
+    while total < buf.len() {
+        match std::io::Read::read(&mut f, &mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return ([0u8; 8], 0),
+        }
+    }
+    (buf, total)
+}
+
+fn is_par2_magic(buf: &[u8]) -> bool {
+    buf.len() >= 8 && &buf[..8] == b"PAR2\x00PKT"
+}
+
+fn is_archive_or_par2_magic(buf: &[u8]) -> bool {
+    if buf.len() < 4 {
+        return false;
+    }
+    if matches!(&buf[..4], b"PK\x03\x04" | b"PK\x05\x06" | b"PK\x07\x08") {
+        return true;
+    }
+    if buf.len() >= 6 && buf[..6] == [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C] {
+        return true;
+    }
+    if buf.len() >= 7 && &buf[..7] == b"Rar!\x1a\x07\x00" {
+        return true;
+    }
+    buf.len() >= 8 && (&buf[..8] == b"Rar!\x1a\x07\x01\x00" || is_par2_magic(buf))
+}
+
+pub(super) fn file_has_archive_or_par2_magic(path: &Path) -> bool {
+    let (buf, n) = read_file_magic(path);
+    is_archive_or_par2_magic(&buf[..n])
+}
+
+pub(super) fn should_full_replace_archive_release(
+    work_dir: &Path,
+    existing_files: &[JobFileRecord],
+    existing_segs_by_fidx: &HashMap<usize, Vec<ExistingSegmentInfo>>,
+    existing_by_msg_id: &HashMap<&str, Vec<usize>>,
+    new_nzb: &NzbDocument,
+    kept_new_indices: &[usize],
+) -> bool {
+    if kept_new_indices.is_empty() {
+        return false;
+    }
+    let active_existing: Vec<&JobFileRecord> =
+        existing_files.iter().filter(|f| !f.deleted).collect();
+    if active_existing.is_empty() {
+        return false;
+    }
+
+    // 1. Zero shared Message-IDs across all kept files in the new NZB.
+    for &idx in kept_new_indices {
+        for seg in &new_nzb.files[idx].segments {
+            let norm = normalize_message_id(&seg.message_id);
+            if !norm.is_empty() && existing_by_msg_id.contains_key(norm) {
+                return false;
+            }
+        }
+    }
+
+    // 2. New NZB must NOT be a PAR2-only supplement.
+    if !kept_new_indices
+        .iter()
+        .any(|&idx| !new_nzb.files[idx].is_par2())
+    {
+        return false;
+    }
+
+    // 3. Release involves archive/split/PAR2 files (by filename or on-disk magic).
+    let has_work_dir = !work_dir.as_os_str().is_empty();
+    let existing_has_archive_or_par2 = active_existing.iter().any(|f| {
+        f.is_par2
+            || is_archive_or_split_member_filename(&f.filename)
+            || (has_work_dir && file_has_archive_or_par2_magic(&work_dir.join(&f.filename)))
+    });
+    let new_has_archive_or_par2 = kept_new_indices.iter().any(|&idx| {
+        let f = &new_nzb.files[idx];
+        f.is_par2() || is_archive_or_split_member_filename(&f.filename)
+    });
+    if !existing_has_archive_or_par2 && !new_has_archive_or_par2 {
+        return false;
+    }
+
+    // 4. Case-insensitive replacement match distinguishing full release replacement from
+    //    a single-missing-volume additive supplement.
+    let mut new_non_par2_keys: HashSet<String> = HashSet::new();
+    let mut new_par2_keys: HashSet<String> = HashSet::new();
+    for &idx in kept_new_indices {
+        let f = &new_nzb.files[idx];
+        let key = normalized_filename_key(&f.filename);
+        if f.is_par2() {
+            new_par2_keys.insert(key);
+        } else {
+            new_non_par2_keys.insert(key);
+        }
+    }
+
+    let existing_is_par2: Vec<bool> = active_existing
+        .iter()
+        .map(|f| {
+            f.is_par2
+                || (has_work_dir && {
+                    let (buf, n) = read_file_magic(&work_dir.join(&f.filename));
+                    is_par2_magic(&buf[..n])
+                })
+        })
+        .collect();
+
+    let existing_non_par2: Vec<&JobFileRecord> = active_existing
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !existing_is_par2[*i])
+        .map(|(_, f)| *f)
+        .collect();
+
+    let is_completed_or_verified = |f: &JobFileRecord| -> bool {
+        if f.completed {
+            return true;
+        }
+        existing_segs_by_fidx
+            .get(&f.file_index)
+            .is_some_and(|segs| {
+                !segs.is_empty() && segs.iter().all(|s| s.state == SegmentState::Verified)
+            })
+    };
+
+    if existing_non_par2.iter().any(|f| {
+        is_completed_or_verified(f)
+            && new_non_par2_keys.contains(&normalized_filename_key(&f.filename))
+    }) {
+        return true;
+    }
+
+    if new_non_par2_keys.len() >= 2
+        && existing_non_par2
+            .iter()
+            .any(|f| new_non_par2_keys.contains(&normalized_filename_key(&f.filename)))
+    {
+        return true;
+    }
+
+    if !existing_non_par2.is_empty()
+        && existing_non_par2
+            .iter()
+            .all(|f| new_non_par2_keys.contains(&normalized_filename_key(&f.filename)))
+    {
+        return true;
+    }
+
+    active_existing.iter().enumerate().any(|(i, f)| {
+        existing_is_par2[i] && new_par2_keys.contains(&normalized_filename_key(&f.filename))
+    })
+}
+
+pub(super) fn replace_job_files_for_retry_in_tx(
+    tx: &Transaction<'_>,
+    nzo_id: &str,
+    existing_files: &[JobFileRecord],
+    new_nzb: &NzbDocument,
+    kept_new_indices: &[usize],
+) -> Result<(usize, Vec<String>)> {
+    let mut replaced_filenames: Vec<String> = Vec::new();
+    for f in existing_files {
+        if !f.deleted && !replaced_filenames.contains(&f.filename) {
+            replaced_filenames.push(f.filename.clone());
+        }
+    }
+
+    tx.execute(
+        "DELETE FROM job_segments WHERE nzo_id = ?1",
+        params![nzo_id],
+    )
+    .map_err(db_err)?;
+    tx.execute("DELETE FROM job_files WHERE nzo_id = ?1", params![nzo_id])
+        .map_err(db_err)?;
+    delete_clean_restart_rows(tx, nzo_id)?;
+    tx.execute(
+        "DELETE FROM postproc_checkpoints WHERE nzo_id = ?1",
+        params![nzo_id],
+    )
+    .map_err(db_err)?;
+
+    let mut upsert_seg_stmt = tx
+        .prepare_cached(
+            "INSERT INTO job_segments (
+                nzo_id, file_index, seg_number, message_id, declared_bytes, state
+             ) VALUES (?1, ?2, ?3, ?4, ?5, 'pending')
+             ON CONFLICT(nzo_id, file_index, seg_number) DO UPDATE SET
+                message_id = excluded.message_id,
+                declared_bytes = excluded.declared_bytes,
+                state = 'pending',
+                attempts = 0",
+        )
+        .map_err(db_err)?;
+
+    let mut fresh_used_lower: HashSet<String> = HashSet::with_capacity(kept_new_indices.len());
+    let mut added_segments = 0usize;
+    for (new_fidx, &idx) in kept_new_indices.iter().enumerate() {
+        let file = &new_nzb.files[idx];
+        let final_name = deduplicate_job_filename(&file.filename, &mut fresh_used_lower);
+        insert_job_file_row(tx, nzo_id, new_fidx, file, &final_name)?;
+        added_segments +=
+            upsert_file_segments(&mut upsert_seg_stmt, nzo_id, new_fidx, &file.segments)?;
+    }
+
+    if !new_nzb.content_hash.is_empty() {
+        tx.execute(
+            "UPDATE jobs SET content_hash = ?2 WHERE nzo_id = ?1",
+            params![nzo_id, new_nzb.content_hash],
+        )
+        .map_err(db_err)?;
+    }
+
+    Ok((added_segments, replaced_filenames))
 }

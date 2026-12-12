@@ -329,8 +329,9 @@ impl NzbEngine {
                 }
             }
         }
-        // Clear any cached Direct Unpack session and remove stale `_UNPACK_<id>` staging
-        // so Direct Unpack never reuses data extracted from a replaced volume.
+        // Clear any cached Direct Unpack session, clean-resume cache, and stale
+        // `_UNPACK_<id>` staging so retry never reuses data from replaced files.
+        self.clear_clean_resume_cache_for_job(nzo_id);
         let dropped_du = self.paused_direct_unpack_cache.lock().remove(nzo_id);
         drop(dropped_du);
         let staging = work_dir.join(format!("_UNPACK_{nzo_id}"));

@@ -1,214 +1,15 @@
 use super::sql::{
     canonical_message_id_set, db_err, deduplicate_job_filename, insert_job_file_row,
     insert_job_row, insert_nzb_files_and_segments, is_archive_or_split_member_filename,
-    is_sorted_subset, normalized_filename_key, nzb_file_message_id_set, persist_job_file_order,
-    query_rows, row_to_fetching_job, row_to_job, row_to_job_file, row_to_segment,
-    select_non_redundant_nzb_file_indices, should_skip_verified_retry_file, JOB_SELECT_COLS,
+    is_same_source_compatible, is_sorted_subset, job_file_from_nzb, normalized_filename_key,
+    nzb_file_message_id_set, pending_segment_infos, persist_job_file_order, query_rows,
+    refresh_file_metadata_in_tx, replace_job_files_for_retry_in_tx, row_to_fetching_job,
+    row_to_job, row_to_job_file, row_to_segment, select_non_redundant_nzb_file_indices,
+    should_full_replace_archive_release, should_skip_verified_retry_file, upsert_file_segments,
+    ExistingSegmentInfo, JOB_SELECT_COLS,
 };
 use super::*;
 use std::collections::HashSet;
-
-#[derive(Debug, Clone)]
-struct ExistingSegmentInfo {
-    seg_number: u32,
-    message_id: String,
-    declared_bytes: u64,
-    state: SegmentState,
-}
-
-fn normalize_message_id(id: &str) -> &str {
-    id.trim().trim_matches(|c| c == '<' || c == '>').trim()
-}
-
-fn merge_unique_groups(existing: &[String], incoming: &[String]) -> (Vec<String>, bool) {
-    let mut merged = existing.to_vec();
-    let mut changed = false;
-    for g in incoming.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
-        if !merged.iter().any(|eg| eg == g) {
-            merged.push(g.to_string());
-            changed = true;
-        }
-    }
-    (merged, changed)
-}
-
-fn upsert_file_segments(
-    stmt: &mut rusqlite::CachedStatement<'_>,
-    nzo_id: &str,
-    fidx: usize,
-    segments: &[crate::nzb::NzbSegment],
-) -> Result<usize> {
-    let mut changed = 0usize;
-    for seg in segments {
-        changed += stmt
-            .execute(params![
-                nzo_id,
-                fidx as i64,
-                seg.number as i64,
-                seg.message_id,
-                seg.bytes as i64,
-            ])
-            .map_err(db_err)?;
-    }
-    Ok(changed)
-}
-
-fn pending_segment_infos(file: &crate::nzb::NzbFile) -> Vec<ExistingSegmentInfo> {
-    file.segments
-        .iter()
-        .map(|s| ExistingSegmentInfo {
-            seg_number: s.number,
-            message_id: s.message_id.clone(),
-            declared_bytes: s.bytes,
-            state: SegmentState::Pending,
-        })
-        .collect()
-}
-
-fn is_same_source_compatible(
-    existing_segs: &[ExistingSegmentInfo],
-    file: &crate::nzb::NzbFile,
-) -> bool {
-    if existing_segs.is_empty() || file.segments.is_empty() {
-        return false;
-    }
-    let existing_by_num: HashMap<u32, &ExistingSegmentInfo> =
-        existing_segs.iter().map(|es| (es.seg_number, es)).collect();
-    let existing_by_id: HashMap<&str, &ExistingSegmentInfo> = existing_segs
-        .iter()
-        .filter_map(|es| {
-            let norm = normalize_message_id(&es.message_id);
-            (!norm.is_empty()).then_some((norm, es))
-        })
-        .collect();
-
-    let mut new_by_num: HashMap<u32, (&str, u64)> = HashMap::with_capacity(file.segments.len());
-    let mut has_overlap = false;
-    let mut max_new_seg = 0u32;
-
-    for seg in &file.segments {
-        let norm_id = normalize_message_id(&seg.message_id);
-        if let Some(&(prev_id, prev_bytes)) = new_by_num.get(&seg.number) {
-            if prev_id != norm_id || prev_bytes != seg.bytes {
-                return false;
-            }
-        } else {
-            new_by_num.insert(seg.number, (norm_id, seg.bytes));
-        }
-        max_new_seg = max_new_seg.max(seg.number);
-
-        if let Some(es) = (!norm_id.is_empty())
-            .then(|| existing_by_id.get(norm_id))
-            .flatten()
-        {
-            if es.seg_number != seg.number
-                || (es.state == SegmentState::Verified && es.declared_bytes != seg.bytes)
-            {
-                return false;
-            }
-            has_overlap = true;
-        }
-        if let Some(es) = existing_by_num.get(&seg.number) {
-            if es.state == SegmentState::Verified
-                && (norm_id.is_empty()
-                    || norm_id != normalize_message_id(&es.message_id)
-                    || seg.bytes != es.declared_bytes)
-            {
-                return false;
-            }
-        }
-    }
-
-    if !has_overlap {
-        return false;
-    }
-
-    // Reject re-segmented supplements that omit trailing existing segments while changing
-    // declared byte sizes of earlier segment numbers (e.g. 3x128 -> 2x192).
-    if existing_segs.iter().any(|es| es.seg_number > max_new_seg)
-        && new_by_num.iter().any(|(&num, &(_, bytes))| {
-            existing_by_num
-                .get(&num)
-                .is_some_and(|es| es.declared_bytes != bytes)
-        })
-    {
-        return false;
-    }
-    true
-}
-
-fn job_file_from_nzb(
-    nzo_id: &str,
-    file_index: usize,
-    filename: String,
-    file: &crate::nzb::NzbFile,
-    declared_bytes: u64,
-) -> JobFileRecord {
-    JobFileRecord {
-        nzo_id: nzo_id.to_string(),
-        file_index,
-        filename,
-        subject: file.subject.clone(),
-        poster: file.poster.clone(),
-        post_date: file.date,
-        declared_bytes,
-        actual_total_size: None,
-        declared_crc32: None,
-        groups: file.groups.clone(),
-        is_par2: file.is_par2(),
-        is_par2_recovery: file.is_par2_recovery_volume(),
-        completed: false,
-        deleted: false,
-    }
-}
-
-fn refresh_file_metadata_in_tx(
-    tx: &rusqlite::Transaction<'_>,
-    nzo_id: &str,
-    ef: &mut JobFileRecord,
-    file: &crate::nzb::NzbFile,
-    sum_and_reset_completed: Option<(i64, bool)>,
-) -> Result<()> {
-    let new_post_date = if file.date > 0 && (ef.post_date <= 0 || file.date > ef.post_date) {
-        file.date
-    } else {
-        ef.post_date
-    };
-    let (merged_groups, groups_changed) = merge_unique_groups(&ef.groups, &file.groups);
-    if let Some((sum_declared_bytes, reset_completed)) = sum_and_reset_completed {
-        let groups_json = serde_json::to_string(&merged_groups).unwrap_or_else(|_| "[]".into());
-        tx.execute(
-            "UPDATE job_files
-             SET post_date = ?3, groups_json = ?4, declared_bytes = ?5,
-                 completed = CASE WHEN ?6 != 0 THEN 0 ELSE completed END
-             WHERE nzo_id = ?1 AND file_index = ?2",
-            params![
-                nzo_id,
-                ef.file_index as i64,
-                new_post_date,
-                groups_json,
-                sum_declared_bytes,
-                reset_completed as i32,
-            ],
-        )
-        .map_err(db_err)?;
-        ef.declared_bytes = sum_declared_bytes as u64;
-        if reset_completed {
-            ef.completed = false;
-        }
-    } else if new_post_date != ef.post_date || groups_changed {
-        let groups_json = serde_json::to_string(&merged_groups).unwrap_or_else(|_| "[]".into());
-        tx.execute(
-            "UPDATE job_files SET post_date = ?3, groups_json = ?4
-             WHERE nzo_id = ?1 AND file_index = ?2",
-            params![nzo_id, ef.file_index as i64, new_post_date, groups_json],
-        )
-        .map_err(db_err)?;
-    }
-    ef.post_date = new_post_date;
-    ef.groups = merged_groups;
-    Ok(())
-}
 
 impl StateStore {
     pub fn insert_job(&self, job: &JobRecord, nzb: &NzbDocument) -> Result<()> {
@@ -1406,9 +1207,35 @@ impl StateStore {
             .max()
             .unwrap_or(0);
 
-        let mut added_segments = 0usize;
-        let mut replaced_filenames: Vec<String> = Vec::new();
-        {
+        let work_dir: PathBuf = tx
+            .query_row(
+                "SELECT work_dir FROM jobs WHERE nzo_id = ?1",
+                params![nzo_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(db_err)?
+            .map(PathBuf::from)
+            .unwrap_or_default();
+
+        let (added_segments, replaced_filenames) = if should_full_replace_archive_release(
+            &work_dir,
+            &existing_files,
+            &existing_segs_by_fidx,
+            &existing_by_msg_id,
+            new_nzb,
+            &kept_new_indices,
+        ) {
+            replace_job_files_for_retry_in_tx(
+                tx,
+                nzo_id,
+                &existing_files,
+                new_nzb,
+                &kept_new_indices,
+            )?
+        } else {
+            let mut added_segments = 0usize;
+            let mut replaced_filenames: Vec<String> = Vec::new();
             let mut upsert_seg_stmt = tx
                 .prepare_cached(
                     "INSERT INTO job_segments (
@@ -1625,7 +1452,8 @@ impl StateStore {
                 );
                 existing_segs_by_fidx.insert(new_fidx, pending_segment_infos(file));
             }
-        }
+            (added_segments, replaced_filenames)
+        };
 
         if !replaced_filenames.is_empty() {
             tx.execute(
