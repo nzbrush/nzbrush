@@ -806,20 +806,21 @@ async fn watch_scan_preserves_persisted_state_when_mountpoint_dir_becomes_empty_
 
     // st_dev change to parent FS with NOT_MOUNTED and stray local .nzb across repeated ticks +
     // failed load recovery (P3-1) + P2-1 remount on new st_dev != parent_dev:
-    let parent_dev = 100u64;
+    let root_dev = 100u64;
     let mounted_dev = 200u64;
     let remounted_dev = 300u64;
+    let nested_dev = 400u64;
     let not_mounted = watch_dir.join("NOT_MOUNTED");
     std::fs::write(&not_mounted, b"unmounted").unwrap();
     *direct.hydrated_dir.lock() = Some(HydratedWatchDir {
         dir: watch_dir.clone(),
         dev: Some(mounted_dev),
-        parent_dev: Some(parent_dev),
+        ancestor_devs: HashSet::from([root_dev]),
         loaded: true,
         failed: false,
     });
-    // Simulate unmount back onto parent filesystem (cur_dev == parent_dev != mounted_dev).
-    *direct.dev_override.lock() = Some((Some(parent_dev), Some(parent_dev)));
+    // Simulate unmount back onto underlying root filesystem (cur_dev = root_dev ∈ ancestor_devs).
+    *direct.dev_override.lock() = Some((Some(root_dev), HashSet::new()));
     // P3-1: SQLite error on st_dev change must defer scan without overwriting dev or re-ingesting,
     // and deduplicate consecutive error warnings.
     for _ in 0..2 {
@@ -848,8 +849,7 @@ async fn watch_scan_preserves_persisted_state_when_mountpoint_dir_becomes_empty_
         );
     }
     // Stray .nzb AND same-named durable collision written into bare unmounted mountpoint
-    // (cur_dev == parent_dev == baseline_parent_dev != baseline_dev): must STILL protect all
-    // mounted-side persisted rows and never overwrite mounted_dev!
+    // (cur_dev ∈ baseline.ancestor_devs): must STILL protect all mounted-side persisted rows!
     let stray_nzb = watch_dir.join("stray_local.nzb");
     let colliding_stray = batch_zip.clone();
     std::fs::write(&stray_nzb, b"<nzb/>").unwrap();
@@ -859,26 +859,26 @@ async fn watch_scan_preserves_persisted_state_when_mountpoint_dir_becomes_empty_
         let (r_stray, s_stray) = direct.discover_candidates(&watch_dir, false).unwrap();
         assert!(
             r_stray.is_empty() && s_stray.is_empty(),
-            "tick {tick}: stray or same-named file on unmounted parent FS must not bypass guard"
+            "tick {tick}: stray or same-named file on unmounted ancestor FS must not bypass guard"
         );
         assert!(
             direct.take_pruned_paths().is_empty(),
-            "tick {tick}: stray or same-named file on unmounted parent FS must not prune mounted rows"
+            "tick {tick}: stray or same-named file on unmounted ancestor FS must not prune mounted rows"
         );
         assert_eq!(
             direct.hydrated_dir.lock().as_ref().and_then(|h| h.dev),
             Some(mounted_dev),
-            "tick {tick}: mounted st_dev baseline must not be overwritten by parent FS"
+            "tick {tick}: mounted st_dev baseline must not be overwritten by ancestor FS"
         );
     }
     std::fs::remove_file(&stray_nzb).unwrap();
     std::fs::remove_file(&colliding_stray).unwrap();
     std::fs::remove_file(&not_mounted).unwrap();
 
-    // P2-1: Remounted onto a NEW filesystem (remounted_dev != parent_dev) where old files were
-    // deleted and fresh_after_remount.nzb appears -> ingests immediately, updates dev, and prunes
-    // stale records!
-    *direct.dev_override.lock() = Some((Some(remounted_dev), Some(parent_dev)));
+    // P2-1: Remounted onto a NEW filesystem (remounted_dev ∉ ancestor_devs {root_dev}) where old
+    // files were deleted and fresh_after_remount.nzb appears -> ingests immediately, updates dev,
+    // and prunes stale records!
+    *direct.dev_override.lock() = Some((Some(remounted_dev), HashSet::from([root_dev])));
     let new_nzb = watch_dir.join("fresh_after_remount.nzb");
     std::fs::write(&new_nzb, b"<nzb/>").unwrap();
     direct.ensure_hydrated(&watch_dir, || Ok(persisted_before.clone()));
@@ -895,41 +895,113 @@ async fn watch_scan_preserves_persisted_state_when_mountpoint_dir_becomes_empty_
         "stale records from deleted files must be pruned after remount: {pruned_after_remount:?}"
     );
 
-    // Subdirectory inside a remounted filesystem: baseline (200, 200) -> remount (300, 300)
-    // must NOT be misclassified as unmounted_to_parent_fs; ingests new.nzb immediately!
+    // P2-A (Subdirectory under a mount & nested mounts):
+    // 1) Subdirectory `/mnt/nas/watch` (dev=200, ancestors={100}) unmounted to bare host dir
+    //    (dev=100, ancestors={}) with stray/same-name file -> PROTECTED (pruned=0, ready=0)!
+    // 2) Same subdirectory remounted onto new volume (dev=300, ancestors={100}) with new.nzb ->
+    //    ALLOWED (ready=1, pruned=2, dev=300)!
+    // 3) Nested mount `/mnt/nas/nested/watch` (dev=400, ancestors={200, 100}) unmounted to outer
+    //    mount (200) or root (100) with stray file -> PROTECTED in BOTH cases!
     let subdir_scanner = WatchScanner::new();
     *subdir_scanner.hydrated_dir.lock() = Some(HydratedWatchDir {
         dir: watch_dir.clone(),
         dev: Some(mounted_dev),
-        parent_dev: Some(mounted_dev),
+        ancestor_devs: HashSet::from([root_dev]),
         loaded: true,
         failed: false,
     });
-    *subdir_scanner.dev_override.lock() = Some((Some(remounted_dev), Some(remounted_dev)));
+    *subdir_scanner.dev_override.lock() = Some((Some(root_dev), HashSet::new()));
+    subdir_scanner.ensure_hydrated(&watch_dir, || Ok(persisted_before.clone()));
+    assert!(
+        subdir_scanner.discover_candidates(&watch_dir, false).unwrap().0.is_empty(),
+        "unmounted subdirectory layout with stray file must be protected"
+    );
+    assert!(subdir_scanner.take_pruned_paths().is_empty());
+    assert_eq!(
+        subdir_scanner.hydrated_dir.lock().as_ref().and_then(|h| h.dev),
+        Some(mounted_dev)
+    );
+    *subdir_scanner.dev_override.lock() = Some((Some(remounted_dev), HashSet::from([root_dev])));
     subdir_scanner.ensure_hydrated(&watch_dir, || Ok(persisted_before.clone()));
     let (r_subdir, _) = subdir_scanner.discover_candidates(&watch_dir, false).unwrap();
+    assert_eq!(r_subdir.len(), 1, "remounted subdirectory layout must ingest new.nzb");
     assert_eq!(
-        r_subdir.len(),
-        1,
-        "watch_dir as subdirectory of remounted mount must not stall"
-    );
-    assert_eq!(
-        subdir_scanner.hydrated_dir.lock().as_ref().map(|h| (h.dev, h.parent_dev)),
-        Some((Some(remounted_dev), Some(remounted_dev)))
+        subdir_scanner.hydrated_dir.lock().as_ref().and_then(|h| h.dev),
+        Some(remounted_dev)
     );
     assert_eq!(subdir_scanner.take_pruned_paths().len(), 2);
 
-    // Symlinked watch_dir resolves parent dev via canonical target rather than symlink's parent.
+    let nested_scanner = WatchScanner::new();
+    *nested_scanner.hydrated_dir.lock() = Some(HydratedWatchDir {
+        dir: watch_dir.clone(),
+        dev: Some(nested_dev),
+        ancestor_devs: HashSet::from([mounted_dev, root_dev]),
+        loaded: true,
+        failed: false,
+    });
+    for unmounted_dev in [mounted_dev, root_dev] {
+        *nested_scanner.dev_override.lock() = Some((Some(unmounted_dev), HashSet::new()));
+        nested_scanner.ensure_hydrated(&watch_dir, || Ok(persisted_before.clone()));
+        assert!(
+            nested_scanner.discover_candidates(&watch_dir, false).unwrap().0.is_empty(),
+            "nested mount unmounted to dev {unmounted_dev} must protect persisted rows"
+        );
+        assert!(nested_scanner.take_pruned_paths().is_empty());
+        assert_eq!(
+            nested_scanner.hydrated_dir.lock().as_ref().and_then(|h| h.dev),
+            Some(nested_dev)
+        );
+    }
+
+    // P3-A: Non-vacuous symlink and single-segment relative path canonicalization tests.
+    // Removing `std::fs::canonicalize` inside `collect_dev_and_ancestors_with` causes BOTH
+    // assertions below to fail immediately.
     #[cfg(unix)]
     {
         let link_holder = tmp.path().join("link_holder");
         std::fs::create_dir_all(&link_holder).unwrap();
         let sym_watch = link_holder.join("watch_link");
         std::os::unix::fs::symlink(&watch_dir, &sym_watch).unwrap();
-        let sym_scanner = WatchScanner::new();
-        let (sym_cur, sym_parent) = sym_scanner.current_watch_and_parent_devs(&sym_watch);
-        let (real_cur, real_parent) = sym_scanner.current_watch_and_parent_devs(&watch_dir);
-        assert_eq!((sym_cur, sym_parent), (real_cur, real_parent));
+        let canon_watch = std::fs::canonicalize(&watch_dir).unwrap();
+        let canon_link_holder = std::fs::canonicalize(&link_holder).unwrap();
+        let (sym_dev, sym_ancestors) =
+            WatchScanner::collect_dev_and_ancestors_with(&sym_watch, |p| {
+                if p == canon_watch || p == sym_watch {
+                    Some(300)
+                } else if p == link_holder || p == canon_link_holder {
+                    // Distinct filesystem (e.g. /home) holding the symlink itself: must NOT be
+                    // included once canonicalized to `canon_watch`!
+                    Some(999)
+                } else {
+                    Some(100)
+                }
+            });
+        assert_eq!(sym_dev, Some(300));
+        assert!(sym_ancestors.contains(&100), "canonical ancestor dev must be recorded");
+        assert!(
+            !sym_ancestors.contains(&999),
+            "symlink parent FS must NOT leak into canonical ancestor_devs: {sym_ancestors:?}"
+        );
+
+        // Single-segment relative directory path (`src` inside crate cwd): literal `.parent()` is
+        // `""` (returns None), whereas canonicalized path resolves real ancestors.
+        let rel = Path::new("src");
+        assert!(rel.is_dir(), "expected crate-local `src` directory in test cwd");
+        let canon_rel = std::fs::canonicalize(rel).unwrap();
+        let (rel_dev, rel_ancestors) = WatchScanner::collect_dev_and_ancestors_with(rel, |p| {
+            if p.as_os_str().is_empty() {
+                None
+            } else if p == canon_rel || p == rel {
+                Some(200)
+            } else {
+                Some(100)
+            }
+        });
+        assert_eq!(rel_dev, Some(200));
+        assert!(
+            rel_ancestors.contains(&100),
+            "single-segment relative watch_dir must resolve canonical ancestors: {rel_ancestors:?}"
+        );
     }
 
     std::fs::remove_file(&new_nzb).unwrap();

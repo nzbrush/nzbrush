@@ -66,10 +66,17 @@ type WatchFileSig = (u64, Option<SystemTime>);
 struct HydratedWatchDir {
     dir: PathBuf,
     dev: Option<u64>,
-    parent_dev: Option<u64>,
+    /// Distinct ancestor filesystem `st_dev` values strictly different from `dev` along the
+    /// canonical path from `dir`'s parent up to the filesystem root. If `dir` later resolves to
+    /// any `st_dev` in this set (direct mountpoint unmount, subdirectory-under-mount unmount, or
+    /// nested mount unmount), it has reverted to an underlying ancestor filesystem.
+    ancestor_devs: HashSet<u64>,
     loaded: bool,
     failed: bool,
 }
+
+#[cfg(test)]
+type DevOverride = (Option<u64>, HashSet<u64>);
 
 /// Watch-folder state tracking file size/mtime stability across scans to skip half-written files.
 #[derive(Default)]
@@ -78,7 +85,7 @@ pub struct WatchScanner {
     empty_mount_warned: Mutex<bool>,
     hydrate_error_warned: Mutex<bool>,
     #[cfg(test)]
-    dev_override: Mutex<Option<(Option<u64>, Option<u64>)>>,
+    dev_override: Mutex<Option<DevOverride>>,
     seen_sizes: Mutex<HashMap<PathBuf, WatchFileSig>>,
     dispatched_meta: Mutex<HashMap<PathBuf, WatchFileSig>>,
     rejected_files: Mutex<HashMap<PathBuf, WatchFileSig>>,
@@ -202,18 +209,36 @@ impl WatchScanner {
         }
     }
 
-    fn current_watch_and_parent_devs(&self, watch_dir: &Path) -> (Option<u64>, Option<u64>) {
+    fn collect_dev_and_ancestors_with(
+        watch_dir: &Path,
+        mut dev_of: impl FnMut(&Path) -> Option<u64>,
+    ) -> (Option<u64>, HashSet<u64>) {
+        // Canonicalize before walking ancestors so symlinked watch_dirs (e.g.
+        // `~/nzbwatch -> /mnt/nas/watch`) and single-segment relative paths resolve their
+        // ancestors along the real mountpoint's filesystem tree.
+        let resolved = std::fs::canonicalize(watch_dir).unwrap_or_else(|_| watch_dir.to_path_buf());
+        let cur_dev = dev_of(&resolved);
+        let mut ancestors = HashSet::new();
+        if let Some(cur) = cur_dev {
+            let mut next = resolved.parent();
+            while let Some(anc) = next {
+                if let Some(d) = dev_of(anc) {
+                    if d != cur {
+                        ancestors.insert(d);
+                    }
+                }
+                next = anc.parent();
+            }
+        }
+        (cur_dev, ancestors)
+    }
+
+    fn current_watch_dev_and_ancestors(&self, watch_dir: &Path) -> (Option<u64>, HashSet<u64>) {
         #[cfg(test)]
-        if let Some(pair) = *self.dev_override.lock() {
+        if let Some(pair) = self.dev_override.lock().clone() {
             return pair;
         }
-        // Canonicalize before taking `.parent()` so symlinked watch_dirs (e.g.
-        // `~/nzbwatch -> /mnt/nas`) and single-segment relative paths resolve their
-        // parent on the real mountpoint's filesystem tree.
-        let resolved = std::fs::canonicalize(watch_dir).unwrap_or_else(|_| watch_dir.to_path_buf());
-        let cur_dev = Self::watch_dir_dev(&resolved);
-        let parent_dev = resolved.parent().and_then(Self::watch_dir_dev);
-        (cur_dev, parent_dev)
+        Self::collect_dev_and_ancestors_with(watch_dir, Self::watch_dir_dev)
     }
 
     fn is_watchable_or_claim_filename(fname: &str) -> bool {
@@ -232,9 +257,11 @@ impl WatchScanner {
     }
 
     /// Ensure persisted watch state has been hydrated from SQLite for `watch_dir` before scanning.
-    /// If `watch_dir` changed, switched filesystem devices (`st_dev`), or was previously reset
-    /// after disappearing/unmounting (e.g. NAS unmount), in-memory state is cleared and reloaded
-    /// using only records belonging to `watch_dir`.
+    /// If `watch_dir` changed, switched filesystem devices (`st_dev` or ancestor filesystem set),
+    /// or was previously reset after disappearing/unmounting (e.g. NAS unmount), in-memory state
+    /// is cleared and reloaded using only records belonging to `watch_dir`, while preserving the
+    /// mounted device & ancestor-filesystem baseline until `discover_candidates` confirms an
+    /// active/remounted state.
     ///
     /// If `load` fails, `loaded` stays `false` and `failed` is set so `discover_candidates` skips
     /// this tick without updating the device baseline or re-ingesting persisted files, and the
@@ -244,20 +271,20 @@ impl WatchScanner {
         watch_dir: &Path,
         load: impl FnOnce() -> Result<Vec<WatchFileStateRecord>>,
     ) {
-        let (cur_dev, cur_parent_dev) = self.current_watch_and_parent_devs(watch_dir);
+        let (cur_dev, cur_ancestors) = self.current_watch_dev_and_ancestors(watch_dir);
         let mut hydrated_dir = self.hydrated_dir.lock();
         let mut baseline_dev = cur_dev;
-        let mut baseline_parent_dev = cur_parent_dev;
+        let mut baseline_ancestors = cur_ancestors.clone();
         if let Some(prev) = hydrated_dir.as_mut() {
             if prev.dir == watch_dir {
                 let dev_changed = (prev.dev.is_some() && prev.dev != cur_dev)
-                    || (prev.parent_dev.is_some() && prev.parent_dev != cur_parent_dev);
+                    || prev.ancestor_devs != cur_ancestors;
                 if prev.loaded && !prev.failed && !dev_changed {
                     return;
                 }
                 if prev.dev.is_some() {
                     baseline_dev = prev.dev;
-                    baseline_parent_dev = prev.parent_dev;
+                    baseline_ancestors = prev.ancestor_devs.clone();
                 }
                 prev.loaded = false;
                 self.clear_in_memory_state();
@@ -281,7 +308,7 @@ impl WatchScanner {
                 *hydrated_dir = Some(HydratedWatchDir {
                     dir: watch_dir.to_path_buf(),
                     dev: baseline_dev,
-                    parent_dev: baseline_parent_dev,
+                    ancestor_devs: baseline_ancestors,
                     loaded: true,
                     failed: false,
                 });
@@ -305,7 +332,7 @@ impl WatchScanner {
                 *hydrated_dir = Some(HydratedWatchDir {
                     dir: watch_dir.to_path_buf(),
                     dev: baseline_dev,
-                    parent_dev: baseline_parent_dev,
+                    ancestor_devs: baseline_ancestors,
                     loaded: false,
                     failed: true,
                 });
@@ -620,27 +647,17 @@ impl WatchScanner {
             return Ok((ready, in_progress));
         }
 
-        let (cur_dev, cur_parent_dev) = self.current_watch_and_parent_devs(watch_dir);
-        let (baseline_dev, baseline_parent_dev) = {
+        let (cur_dev, cur_ancestors) = self.current_watch_dev_and_ancestors(watch_dir);
+        let (baseline_dev, unmounted_to_ancestor_fs) = {
             let guard = self.hydrated_dir.lock();
-            guard
-                .as_ref()
-                .filter(|prev| prev.dir == watch_dir)
-                .map(|prev| (prev.dev, prev.parent_dev))
-                .unwrap_or((None, None))
+            match guard.as_ref().filter(|prev| prev.dir == watch_dir) {
+                Some(prev) => (
+                    prev.dev,
+                    cur_dev.is_some_and(|cur| prev.ancestor_devs.contains(&cur)),
+                ),
+                None => (None, false),
+            }
         };
-        // Only treat the watch_dir as reverted to its unmounted bare mountpoint when it WAS
-        // previously a mountpoint (`baseline_dev != baseline_parent_dev`) and now sits back on
-        // that exact same parent filesystem (`cur_dev == cur_parent_dev == baseline_parent_dev`).
-        // This distinguishes unmounting a mountpoint from remounting a parent mount that holds
-        // `watch_dir` as a subdirectory (`baseline_dev == baseline_parent_dev`).
-        let unmounted_to_parent_fs = baseline_dev.is_some()
-            && baseline_parent_dev.is_some()
-            && cur_dev.is_some()
-            && cur_parent_dev.is_some()
-            && baseline_dev != baseline_parent_dev
-            && cur_dev == cur_parent_dev
-            && cur_parent_dev == baseline_parent_dev;
         let mut raw_files: Vec<(PathBuf, Option<String>)> = Vec::new();
         for entry_res in std::fs::read_dir(watch_dir)? {
             let entry = match entry_res {
@@ -718,17 +735,17 @@ impl WatchScanner {
         };
 
         if has_durable_state
-            && (unmounted_to_parent_fs || (!any_durable_present && !has_watchable_content))
+            && (unmounted_to_ancestor_fs || (!any_durable_present && !has_watchable_content))
         {
             let mut hydrated_dir = self.hydrated_dir.lock();
             if !std::mem::replace(&mut *self.empty_mount_warned.lock(), true) {
-                if unmounted_to_parent_fs {
+                if unmounted_to_ancestor_fs {
                     tracing::warn!(
                         component = "watch",
                         dir = %watch_dir.display(),
                         baseline_dev = ?baseline_dev,
                         cur_dev = ?cur_dev,
-                        "Watch mountpoint reverted to parent filesystem while durable watch state exists; preserving persisted state until remount"
+                        "Watch directory reverted to an underlying ancestor filesystem while durable watch state exists; preserving persisted state until remount"
                     );
                 } else {
                     tracing::warn!(
@@ -750,14 +767,15 @@ impl WatchScanner {
             return Ok((ready, in_progress));
         }
 
-        // Mounted/active state (durable files are present, watchable/claim files exist, or no
-        // durable state exists): record current device baseline and allow normal scanning/pruning.
+        // Active mounted state (not reverted to an underlying ancestor filesystem, and either
+        // durable files are present, watchable/claim files exist, or no durable state exists):
+        // update the device & ancestor-filesystem baseline and allow normal scanning/pruning.
         {
             let mut hydrated_dir = self.hydrated_dir.lock();
             if let Some(prev) = hydrated_dir.as_mut() {
                 if prev.dir == watch_dir && prev.loaded {
                     prev.dev = cur_dev;
-                    prev.parent_dev = cur_parent_dev;
+                    prev.ancestor_devs = cur_ancestors;
                 }
             }
         }
