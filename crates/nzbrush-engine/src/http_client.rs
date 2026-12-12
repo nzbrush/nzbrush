@@ -75,126 +75,189 @@ fn is_http_or_https_url(url: &str) -> bool {
             .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
 }
 
+#[derive(Debug, Clone)]
+struct HttpProxyEnvSnapshot {
+    env_http: Option<String>,
+    env_https: Option<String>,
+    env_no_proxy: Vec<String>,
+}
+
+impl HttpProxyEnvSnapshot {
+    fn from_env(has_explicit_proxy: bool) -> Self {
+        if has_explicit_proxy {
+            return Self {
+                env_http: None,
+                env_https: None,
+                env_no_proxy: Vec::new(),
+            };
+        }
+        Self {
+            env_http: env_var_nonempty(&["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]),
+            env_https: env_var_nonempty(&["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]),
+            env_no_proxy: parse_env_no_proxy(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SelectedHttpProxyRoute {
+    mode: &'static str,
+    proxy_url: Option<String>,
+    bypassed: bool,
+    reason: &'static str,
+}
+
+fn non_empty_trimmed(opt: Option<&str>) -> Option<&str> {
+    opt.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn has_explicit_http_proxy_config(proxy: &ProxyConfig) -> bool {
+    non_empty_trimmed(proxy.socks5_url.as_deref()).is_some()
+        || non_empty_trimmed(proxy.http_proxy.as_deref()).is_some()
+        || non_empty_trimmed(proxy.https_proxy.as_deref()).is_some()
+}
+
+fn has_wildcard_all_no_proxy(entries: &[String]) -> bool {
+    entries
+        .iter()
+        .flat_map(|s| s.split(','))
+        .any(|tok| tok.trim() == "*")
+}
+
+/// Shared per-URL HTTP proxy routing selector used by both [`explain_http_proxy_route`] and
+/// [`build_http_client`]'s `reqwest::Proxy::custom` callback so diagnostics and actual network
+/// hops (including 30x redirects) never diverge.
+fn select_effective_http_proxy_route(
+    target_url: Option<&reqwest::Url>,
+    fallback_is_https: bool,
+    proxy: &ProxyConfig,
+    env: &HttpProxyEnvSnapshot,
+) -> SelectedHttpProxyRoute {
+    let (target_host, target_port, is_https) = match target_url {
+        Some(u) => (
+            u.host_str().unwrap_or(""),
+            u.port_or_known_default(),
+            u.scheme().eq_ignore_ascii_case("https"),
+        ),
+        None => ("", None, fallback_is_https),
+    };
+
+    if !target_host.is_empty() && is_http_no_proxy(target_host, target_port, &proxy.no_proxy) {
+        return SelectedHttpProxyRoute {
+            mode: "direct",
+            proxy_url: None,
+            bypassed: true,
+            reason: "Matched configured no_proxy bypass rule",
+        };
+    }
+    if !target_host.is_empty() && is_http_no_proxy(target_host, target_port, &env.env_no_proxy) {
+        return SelectedHttpProxyRoute {
+            mode: "direct",
+            proxy_url: None,
+            bypassed: true,
+            reason: "Matched environment NO_PROXY bypass rule",
+        };
+    }
+
+    if has_explicit_http_proxy_config(proxy) {
+        if let Some(socks) = non_empty_trimmed(proxy.socks5_url.as_deref()) {
+            return SelectedHttpProxyRoute {
+                mode: "socks5",
+                proxy_url: Some(normalize_socks5_url(socks)),
+                bypassed: false,
+                reason: "Explicit SOCKS5 proxy takes precedence over HTTP/HTTPS proxy",
+            };
+        }
+        let selected = if is_https {
+            non_empty_trimmed(proxy.https_proxy.as_deref())
+                .or_else(|| non_empty_trimmed(proxy.http_proxy.as_deref()))
+        } else {
+            non_empty_trimmed(proxy.http_proxy.as_deref())
+        };
+        if let Some(pu) = selected {
+            return SelectedHttpProxyRoute {
+                mode: if is_https { "https_proxy" } else { "http_proxy" },
+                proxy_url: Some(normalize_socks5_url(pu)),
+                bypassed: false,
+                reason: "Explicit configured HTTP/HTTPS proxy",
+            };
+        }
+    } else if let Some(env_proxy) = if is_https {
+        env.env_https.as_deref()
+    } else {
+        env.env_http.as_deref()
+    } {
+        return SelectedHttpProxyRoute {
+            mode: "env_proxy",
+            proxy_url: Some(normalize_socks5_url(env_proxy)),
+            bypassed: false,
+            reason: "Fallback to environment proxy variable",
+        };
+    }
+
+    SelectedHttpProxyRoute {
+        mode: "direct",
+        proxy_url: None,
+        bypassed: false,
+        reason: "No proxy configured for this target",
+    }
+}
+
+/// Select the effective `reqwest::Url` proxy (or `None` for direct/bypassed) for `target_url`.
+pub fn select_effective_http_proxy_for_url(
+    target_url: &reqwest::Url,
+    proxy: &ProxyConfig,
+) -> Option<reqwest::Url> {
+    let env = HttpProxyEnvSnapshot::from_env(has_explicit_http_proxy_config(proxy));
+    select_effective_http_proxy_route(Some(target_url), false, proxy, &env)
+        .proxy_url
+        .as_deref()
+        .and_then(parse_proxy_url_for_reqwest_ok)
+}
+
+fn validate_proxy_url_for_reqwest(raw_or_normalized: &str, label: &str) -> Result<reqwest::Url> {
+    let normalized = normalize_socks5_url(raw_or_normalized);
+    let safe_proxy = redact_url_secrets(&normalized);
+    let _ = reqwest::Proxy::all(&normalized).map_err(|e| {
+        let clean = sanitize_reqwest_error(e, &normalized, &safe_proxy);
+        NzbError::Config(format!("Invalid {label} URL {safe_proxy}: {clean}"))
+    })?;
+    parse_proxy_url_for_reqwest_ok(&normalized)
+        .ok_or_else(|| NzbError::Config(format!("Invalid {label} URL {safe_proxy}")))
+}
+
+fn parse_proxy_url_for_reqwest_ok(normalized: &str) -> Option<reqwest::Url> {
+    let mut url = match reqwest::Url::parse(normalized).ok().filter(|u| u.has_host()) {
+        Some(u) => u,
+        None => reqwest::Url::parse(&format!("http://{normalized}")).ok()?,
+    };
+    if url.port().is_none()
+        && matches!(url.scheme(), "socks4" | "socks4a" | "socks5" | "socks5h")
+    {
+        let _ = url.set_port(Some(1080));
+    }
+    Some(url)
+}
+
 /// Explain the exact effective HTTP route selected by [`build_http_client`] for `target_url`,
 /// with proxy credentials redacted.
 pub fn explain_http_proxy_route(proxy: &ProxyConfig, target_url: &str) -> ProxyRouteExplanation {
     let target_url = target_url.trim();
-    let parsed_target = Url::parse(target_url).ok();
+    let parsed_target = reqwest::Url::parse(target_url).ok();
     let target_host = parsed_target
         .as_ref()
         .and_then(|u| u.host_str().map(String::from))
         .unwrap_or_default();
-    let target_port = parsed_target
-        .as_ref()
-        .and_then(|u| u.port_or_known_default());
-
-    let has_explicit_socks = proxy
-        .socks5_url
-        .as_deref()
-        .map(|s| !s.trim().is_empty())
-        .unwrap_or(false);
-    let has_explicit_http = proxy
-        .http_proxy
-        .as_deref()
-        .map(|s| !s.trim().is_empty())
-        .unwrap_or(false);
-    let has_explicit_https = proxy
-        .https_proxy
-        .as_deref()
-        .map(|s| !s.trim().is_empty())
-        .unwrap_or(false);
-    let has_explicit_proxy = has_explicit_socks || has_explicit_http || has_explicit_https;
-
-    let env_no_proxy = if has_explicit_proxy {
-        Vec::new()
-    } else {
-        parse_env_no_proxy()
-    };
-
-    let explicit_bypass = !target_host.is_empty() && is_no_proxy(&target_host, &proxy.no_proxy);
-    let env_bypass =
-        !target_host.is_empty() && is_env_no_proxy(&target_host, target_port, &env_no_proxy);
-
-    if explicit_bypass {
-        return ProxyRouteExplanation {
-            target_url: redact_url_secrets(target_url),
-            target_host,
-            mode: "direct".into(),
-            proxy_url: None,
-            bypassed: true,
-            reason: "Matched configured no_proxy bypass rule".into(),
-        };
-    }
-    if env_bypass {
-        return ProxyRouteExplanation {
-            target_url: redact_url_secrets(target_url),
-            target_host,
-            mode: "direct".into(),
-            proxy_url: None,
-            bypassed: true,
-            reason: "Matched environment NO_PROXY bypass rule".into(),
-        };
-    }
-
-    if has_explicit_proxy {
-        if let Some(ref socks) = proxy.socks5_url {
-            if !socks.trim().is_empty() {
-                let normalized = normalize_socks5_url(socks);
-                return ProxyRouteExplanation {
-                    target_url: redact_url_secrets(target_url),
-                    target_host,
-                    mode: "socks5".into(),
-                    proxy_url: Some(redact_url_secrets(&normalized)),
-                    bypassed: false,
-                    reason: "Explicit SOCKS5 proxy takes precedence over HTTP/HTTPS proxy".into(),
-                };
-            }
-        }
-        let is_https = is_https_url(target_url);
-        let selected = if is_https {
-            proxy
-                .https_proxy
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| proxy.http_proxy.as_deref().filter(|s| !s.trim().is_empty()))
-        } else {
-            proxy.http_proxy.as_deref().filter(|s| !s.trim().is_empty())
-        };
-        if let Some(pu) = selected {
-            let normalized = normalize_socks5_url(pu);
-            return ProxyRouteExplanation {
-                target_url: redact_url_secrets(target_url),
-                target_host,
-                mode: if is_https {
-                    "https_proxy"
-                } else {
-                    "http_proxy"
-                }
-                .into(),
-                proxy_url: Some(redact_url_secrets(&normalized)),
-                bypassed: false,
-                reason: "Explicit configured HTTP/HTTPS proxy".into(),
-            };
-        }
-    } else if let Some(env_proxy) = resolve_env_proxy(target_url) {
-        let normalized = normalize_socks5_url(&env_proxy);
-        return ProxyRouteExplanation {
-            target_url: redact_url_secrets(target_url),
-            target_host,
-            mode: "env_proxy".into(),
-            proxy_url: Some(redact_url_secrets(&normalized)),
-            bypassed: false,
-            reason: "Fallback to environment proxy variable".into(),
-        };
-    }
-
+    let env = HttpProxyEnvSnapshot::from_env(has_explicit_http_proxy_config(proxy));
+    let decision =
+        select_effective_http_proxy_route(parsed_target.as_ref(), is_https_url(target_url), proxy, &env);
     ProxyRouteExplanation {
         target_url: redact_url_secrets(target_url),
         target_host,
-        mode: "direct".into(),
-        proxy_url: None,
-        bypassed: false,
-        reason: "No proxy configured for this target".into(),
+        mode: decision.mode.into(),
+        proxy_url: decision.proxy_url.as_deref().map(redact_url_secrets),
+        bypassed: decision.bypassed,
+        reason: decision.reason.into(),
     }
 }
 
@@ -207,150 +270,50 @@ pub fn build_http_client(
     target_url: &str,
     timeout_secs: u64,
 ) -> Result<reqwest::Client> {
-    let target_url = target_url.trim();
+    let _ = target_url.trim();
     let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(timeout_secs.max(1)))
         .gzip(true)
-        // Always disable implicit OS GUI proxy auto-discovery so proxy routing is 100% deterministic
-        // from `ProxyConfig` and standard proxy environment variables.
+        // Disable built-in OS/env discovery; `Proxy::custom` below evaluates every hop uniformly.
         .no_proxy();
 
-    let has_explicit_socks = proxy
-        .socks5_url
-        .as_deref()
-        .map(|s| !s.trim().is_empty())
-        .unwrap_or(false);
-    let has_explicit_http = proxy
-        .http_proxy
-        .as_deref()
-        .map(|s| !s.trim().is_empty())
-        .unwrap_or(false);
-    let has_explicit_https = proxy
-        .https_proxy
-        .as_deref()
-        .map(|s| !s.trim().is_empty())
-        .unwrap_or(false);
-    let has_explicit_proxy = has_explicit_socks || has_explicit_http || has_explicit_https;
+    let has_explicit_proxy = has_explicit_http_proxy_config(proxy);
+    let env_snap = HttpProxyEnvSnapshot::from_env(has_explicit_proxy);
+    let all_bypassed = has_wildcard_all_no_proxy(&proxy.no_proxy)
+        || (!has_explicit_proxy && has_wildcard_all_no_proxy(&env_snap.env_no_proxy));
 
-    // Attach `reqwest::Proxy` + `reqwest::NoProxy` unconditionally (unless `*` bypasses all hosts)
-    // even when the initial `target_url` matches `no_proxy` (e.g. local `127.0.0.1` Prowlarr), so
-    // the initial request bypasses the proxy while a `302` redirect to an external indexer routes
-    // through the configured proxy.
-    if has_explicit_proxy {
-        let all_bypassed = proxy.no_proxy.iter().any(|s| s.trim() == "*");
-        if !all_bypassed {
-            let no_proxy_csv: String = proxy
-                .no_proxy
-                .iter()
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join(",");
-            let reqwest_no_proxy = if no_proxy_csv.is_empty() {
-                None
+    if !all_bypassed {
+        let mut has_any_proxy = false;
+        if has_explicit_proxy {
+            if let Some(socks) = non_empty_trimmed(proxy.socks5_url.as_deref()) {
+                validate_proxy_url_for_reqwest(socks, "SOCKS5 proxy")?;
+                has_any_proxy = true;
             } else {
-                reqwest::NoProxy::from_string(&no_proxy_csv)
-            };
-
-            if let Some(socks) = proxy.socks5_url.as_deref().filter(|s| !s.trim().is_empty()) {
-                // Force remote DNS resolution by using socks5h:// when socks5:// is given
-                let normalized = normalize_socks5_url(socks);
-                let safe_proxy = redact_url_secrets(&normalized);
-                let p = reqwest::Proxy::all(&normalized)
-                    .map_err(|e| {
-                        let clean = sanitize_reqwest_error(e, &normalized, &safe_proxy);
-                        NzbError::Config(format!("Invalid SOCKS5 proxy URL {safe_proxy}: {clean}"))
-                    })?
-                    .no_proxy(reqwest_no_proxy);
-                builder = builder.proxy(p);
-            } else {
-                let http_pu = proxy.http_proxy.as_deref().filter(|s| !s.trim().is_empty());
-                let https_pu = proxy
-                    .https_proxy
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .or(http_pu);
-                if let Some(pu) = http_pu {
-                    let normalized = normalize_socks5_url(pu);
-                    let safe_proxy = redact_url_secrets(&normalized);
-                    let p = reqwest::Proxy::http(&normalized)
-                        .map_err(|e| {
-                            let clean = sanitize_reqwest_error(e, &normalized, &safe_proxy);
-                            NzbError::Config(format!(
-                                "Invalid HTTP proxy URL {safe_proxy}: {clean}"
-                            ))
-                        })?
-                        .no_proxy(reqwest_no_proxy.clone());
-                    builder = builder.proxy(p);
-                }
-                if let Some(pu) = https_pu {
-                    let normalized = normalize_socks5_url(pu);
-                    let safe_proxy = redact_url_secrets(&normalized);
-                    let p = reqwest::Proxy::https(&normalized)
-                        .map_err(|e| {
-                            let clean = sanitize_reqwest_error(e, &normalized, &safe_proxy);
-                            NzbError::Config(format!(
-                                "Invalid HTTP proxy URL {safe_proxy}: {clean}"
-                            ))
-                        })?
-                        .no_proxy(reqwest_no_proxy);
-                    builder = builder.proxy(p);
+                let http_pu = non_empty_trimmed(proxy.http_proxy.as_deref());
+                let https_pu = non_empty_trimmed(proxy.https_proxy.as_deref()).or(http_pu);
+                for pu in [http_pu, https_pu].into_iter().flatten() {
+                    validate_proxy_url_for_reqwest(pu, "HTTP proxy")?;
+                    has_any_proxy = true;
                 }
             }
-        }
-    } else {
-        let mut combined_no_proxy: Vec<String> = proxy
-            .no_proxy
-            .iter()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        for entry in parse_env_no_proxy() {
-            if !combined_no_proxy
-                .iter()
-                .any(|existing| existing.eq_ignore_ascii_case(&entry))
+        } else {
+            for pu in [env_snap.env_http.as_deref(), env_snap.env_https.as_deref()]
+                .into_iter()
+                .flatten()
             {
-                combined_no_proxy.push(entry);
+                validate_proxy_url_for_reqwest(pu, "environment proxy")?;
+                has_any_proxy = true;
             }
         }
-        let all_env_bypassed = combined_no_proxy.iter().any(|s| s == "*");
-        let _ = target_url;
-        if !all_env_bypassed {
-            let env_np = if combined_no_proxy.is_empty() {
-                None
-            } else {
-                reqwest::NoProxy::from_string(&combined_no_proxy.join(","))
-            };
-            let env_http =
-                env_var_nonempty(&["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]);
-            let env_https =
-                env_var_nonempty(&["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]);
-            if let Some(pu) = env_http {
-                let normalized = normalize_socks5_url(&pu);
-                let safe_proxy = redact_url_secrets(&normalized);
-                let p = reqwest::Proxy::http(&normalized)
-                    .map_err(|e| {
-                        let clean = sanitize_reqwest_error(e, &normalized, &safe_proxy);
-                        NzbError::Config(format!(
-                            "Invalid environment proxy URL {safe_proxy}: {clean}"
-                        ))
-                    })?
-                    .no_proxy(env_np.clone());
-                builder = builder.proxy(p);
-            }
-            if let Some(pu) = env_https {
-                let normalized = normalize_socks5_url(&pu);
-                let safe_proxy = redact_url_secrets(&normalized);
-                let p = reqwest::Proxy::https(&normalized)
-                    .map_err(|e| {
-                        let clean = sanitize_reqwest_error(e, &normalized, &safe_proxy);
-                        NzbError::Config(format!(
-                            "Invalid environment proxy URL {safe_proxy}: {clean}"
-                        ))
-                    })?
-                    .no_proxy(env_np);
-                builder = builder.proxy(p);
-            }
+
+        if has_any_proxy {
+            let proxy_cfg = proxy.clone();
+            builder = builder.proxy(reqwest::Proxy::custom(move |hop_url: &reqwest::Url| {
+                select_effective_http_proxy_route(Some(hop_url), false, &proxy_cfg, &env_snap)
+                    .proxy_url
+                    .as_deref()
+                    .and_then(parse_proxy_url_for_reqwest_ok)
+            }));
         }
     }
 
@@ -383,9 +346,9 @@ fn env_var_nonempty(names: &[&str]) -> Option<String> {
     None
 }
 
+#[cfg(test)]
 fn resolve_env_proxy(target_url: &str) -> Option<String> {
-    let is_https = is_https_url(target_url);
-    if is_https {
+    if is_https_url(target_url) {
         env_var_nonempty(&["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"])
     } else {
         env_var_nonempty(&["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"])
@@ -402,55 +365,130 @@ fn parse_env_no_proxy() -> Vec<String> {
         .collect()
 }
 
-fn is_env_no_proxy(target_host: &str, target_port: Option<u16>, entries: &[String]) -> bool {
-    if entries.is_empty() {
-        return false;
+fn ascii_wildcard_match(pattern: &str, text: &str) -> bool {
+    let (p, t) = (pattern.as_bytes(), text.as_bytes());
+    let (mut pi, mut ti, mut star_pi, mut star_ti) = (0usize, 0usize, None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == b'*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
     }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn ip_matches_cidr(target: std::net::IpAddr, net: std::net::IpAddr, prefix: u8) -> bool {
+    match (target, net) {
+        (std::net::IpAddr::V4(t), std::net::IpAddr::V4(n)) if prefix <= 32 => {
+            prefix == 0 || (u32::from(t) & (u32::MAX << (32 - prefix))) == (u32::from(n) & (u32::MAX << (32 - prefix)))
+        }
+        (std::net::IpAddr::V6(t), std::net::IpAddr::V6(n)) if prefix <= 128 => {
+            prefix == 0 || (u128::from(t) & (u128::MAX << (128 - prefix))) == (u128::from(n) & (u128::MAX << (128 - prefix)))
+        }
+        _ => false,
+    }
+}
+
+fn str_matches_cidr(target_ip: Option<std::net::IpAddr>, cidr: &str) -> bool {
+    let Some((net_s, pref_s)) = cidr.split_once('/') else {
+        return false;
+    };
+    let (Some(tip), Ok(nip), Ok(pref)) = (
+        target_ip,
+        net_s.parse::<std::net::IpAddr>(),
+        pref_s.parse::<u8>(),
+    ) else {
+        return false;
+    };
+    ip_matches_cidr(tip, nip, pref)
+}
+
+fn is_http_no_proxy(target_host: &str, target_port: Option<u16>, entries: &[String]) -> bool {
     let host_lower = target_host
+        .trim()
         .trim_start_matches('[')
         .trim_end_matches(']')
         .to_ascii_lowercase();
-    for raw in entries {
-        let entry = raw.trim().to_ascii_lowercase();
+    if entries.is_empty() || host_lower.is_empty() {
+        return false;
+    }
+    let target_ip: Option<std::net::IpAddr> = host_lower.parse().ok();
+
+    for tok in entries.iter().flat_map(|r| r.split(',')) {
+        let entry = tok.trim().to_ascii_lowercase();
         if entry.is_empty() {
             continue;
         }
         if entry == "*" {
             return true;
         }
-        // Handle `host:port` entries while preserving bracketed IPv6 like `[::1]:8080`
         let (entry_host, entry_port) = if let Some(rest) = entry.strip_prefix('[') {
-            if let Some((h, after)) = rest.split_once(']') {
-                let p = after.strip_prefix(':').and_then(|s| s.parse::<u16>().ok());
-                (h, p)
+            let Some((h, after)) = rest.split_once(']') else { continue };
+            if after.is_empty() {
+                (h, None)
+            } else if let Some(Ok(p)) = after.strip_prefix(':').map(str::parse::<u16>) {
+                (h, Some(p))
+            } else if after.starts_with('/') && str_matches_cidr(target_ip, &format!("{h}{after}")) {
+                return true;
             } else {
-                (entry.as_str(), None)
+                continue;
             }
         } else if entry.matches(':').count() == 1 {
-            if let Some((h, p_str)) = entry.split_once(':') {
-                if let Ok(p) = p_str.parse::<u16>() {
-                    (h, Some(p))
-                } else {
-                    (entry.as_str(), None)
-                }
-            } else {
-                (entry.as_str(), None)
-            }
+            let Some((h, Ok(p))) = entry.split_once(':').map(|(h, p)| (h, p.parse::<u16>())) else {
+                continue;
+            };
+            (h, Some(p))
         } else {
             (entry.as_str(), None)
         };
 
-        if let Some(req_port) = entry_port {
-            if target_port != Some(req_port) {
-                continue;
-            }
+        if entry_host.is_empty() || entry_port.is_some_and(|rp| target_port != Some(rp)) {
+            continue;
         }
-
-        if is_no_proxy(&host_lower, &[entry_host.to_string()]) {
+        if entry_host == "*" {
+            return true;
+        }
+        if entry_host.contains('*') {
+            if ascii_wildcard_match(entry_host, &host_lower) {
+                return true;
+            }
+            continue;
+        }
+        if entry_host.contains('/') {
+            if str_matches_cidr(target_ip, entry_host) {
+                return true;
+            }
+            continue;
+        }
+        if let Ok(eip) = entry_host.parse::<std::net::IpAddr>() {
+            if target_ip == Some(eip) {
+                return true;
+            }
+            continue;
+        }
+        if target_ip.is_none() && is_no_proxy(&host_lower, &[entry_host.to_string()]) {
             return true;
         }
     }
     false
+}
+
+#[cfg(test)]
+fn is_env_no_proxy(target_host: &str, target_port: Option<u16>, entries: &[String]) -> bool {
+    is_http_no_proxy(target_host, target_port, entries)
 }
 
 /// Maximum allowed response body size when fetching an NZB URL (256 MiB, matching `MAX_NZB_BYTES`).
@@ -978,7 +1016,10 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_nzb_url_redacts_secrets_in_errors() {
-        let proxy = ProxyConfig::default();
+        let proxy = ProxyConfig {
+            no_proxy: vec!["127.0.0.1".into()],
+            ..Default::default()
+        };
 
         let err1 = fetch_nzb_url(
             "http://127.0.0.1:9/getnzb?id=1&apikey=TopSecretKey987",
@@ -1584,5 +1625,189 @@ mod tests {
 
         local_srv.abort();
         proxy_srv.abort();
+    }
+
+    #[test]
+    fn no_proxy_host_port_ipv6_wildcard_and_redirect_end_to_end() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        struct EnvRestoreGuard(Vec<(&'static str, Option<String>)>);
+        impl Drop for EnvRestoreGuard {
+            fn drop(&mut self) {
+                for (k, v) in self.0.drain(..) {
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+
+        fn spawn_responder(
+            listener: TcpListener,
+            hits: Arc<AtomicUsize>,
+            handler: fn(&str) -> String,
+        ) -> tokio::task::JoinHandle<()> {
+            tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    let hits = Arc::clone(&hits);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 2048];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        let resp = handler(&String::from_utf8_lossy(&buf[..n]));
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            })
+        }
+
+        let _g = ENV_LOCK.lock().unwrap();
+        let keys = [
+            "HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy",
+            "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy",
+        ];
+        let _restore = EnvRestoreGuard(keys.iter().map(|&k| (k, std::env::var(k).ok())).collect());
+        for &k in &keys {
+            std::env::remove_var(k);
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let proxy_hits = Arc::new(AtomicUsize::new(0));
+            let direct_v4_hits = Arc::new(AtomicUsize::new(0));
+            let direct_v6_hits = Arc::new(AtomicUsize::new(0));
+
+            let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy_port = proxy_listener.local_addr().unwrap().port();
+            let proxy_srv = spawn_responder(proxy_listener, Arc::clone(&proxy_hits), |req| {
+                assert!(req.starts_with("GET http://external.example/"), "got: {req}");
+                "HTTP/1.1 200 OK\r\nContent-Length: 20\r\nConnection: close\r\n\r\n<nzb>via-proxy</nzb>".into()
+            });
+
+            let v4_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let v4_port = v4_listener.local_addr().unwrap().port();
+            let v4_srv = spawn_responder(v4_listener, Arc::clone(&direct_v4_hits), |req| {
+                if req.starts_with("GET /redirect ") {
+                    "HTTP/1.1 302 Found\r\nLocation: http://external.example/redirected.nzb\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
+                } else {
+                    assert!(req.starts_with("GET /direct.nzb "), "expected origin GET, got: {req}");
+                    "HTTP/1.1 200 OK\r\nContent-Length: 20\r\nConnection: close\r\n\r\n<nzb>direct-v4</nzb>".into()
+                }
+            });
+
+            let v6_listener = TcpListener::bind("[::1]:0").await.ok();
+            let v6_port = v6_listener.as_ref().map(|l| l.local_addr().unwrap().port()).unwrap_or(9696);
+            let v6_srv = v6_listener.map(|l| {
+                spawn_responder(l, Arc::clone(&direct_v6_hits), |req| {
+                    assert!(req.starts_with("GET /direct6.nzb "), "expected origin IPv6 GET, got: {req}");
+                    "HTTP/1.1 200 OK\r\nContent-Length: 20\r\nConnection: close\r\n\r\n<nzb>direct-v6</nzb>".into()
+                })
+            });
+
+            let other_port = (19000..=60000)
+                .find(|&p| p != v4_port && p != v6_port && p != proxy_port)
+                .unwrap();
+            let proxy_addr = format!("http://127.0.0.1:{proxy_port}");
+            std::env::set_var("HTTP_PROXY", &proxy_addr);
+            std::env::set_var(
+                "NO_PROXY",
+                format!("127.0.0.1:{v4_port}, localhost:{v4_port}, [::1]:{v6_port}, *.lan"),
+            );
+
+            let empty_cfg = ProxyConfig::default();
+            for url in [
+                format!("http://127.0.0.1:{v4_port}/direct.nzb"),
+                format!("http://localhost:{v4_port}/direct.nzb"),
+                format!("http://[::1]:{v6_port}/direct6.nzb"),
+                "http://prowlarr.lan:9696/api".into(),
+                "http://sub.indexer.lan/get".into(),
+            ] {
+                let exp = explain_http_proxy_route(&empty_cfg, &url);
+                assert!(exp.bypassed && exp.mode == "direct" && exp.proxy_url.is_none(), "{exp:?}");
+                assert!(select_effective_http_proxy_for_url(&Url::parse(&url).unwrap(), &empty_cfg).is_none());
+            }
+            for url in [
+                format!("http://127.0.0.1:{other_port}/other.nzb"),
+                format!("http://localhost:{other_port}/other.nzb"),
+                format!("http://[::1]:{other_port}/other6.nzb"),
+                "http://mylan:9696/api".into(),
+                "http://external.example/get.nzb".into(),
+            ] {
+                let exp = explain_http_proxy_route(&empty_cfg, &url);
+                assert!(!exp.bypassed && exp.mode == "env_proxy", "{exp:?}");
+                assert!(select_effective_http_proxy_for_url(&Url::parse(&url).unwrap(), &empty_cfg).is_some());
+            }
+
+            let v4_url = format!("http://127.0.0.1:{v4_port}/direct.nzb");
+            let res_v4 = fetch_nzb_url(&v4_url, &empty_cfg, 1, 5).await.unwrap();
+            assert_eq!(res_v4.bytes, b"<nzb>direct-v4</nzb>");
+            assert_eq!((direct_v4_hits.load(Ordering::SeqCst), proxy_hits.load(Ordering::SeqCst)), (1, 0));
+
+            if v6_srv.is_some() {
+                let v6_url = format!("http://[::1]:{v6_port}/direct6.nzb");
+                let res_v6 = fetch_nzb_url(&v6_url, &empty_cfg, 1, 5).await.unwrap();
+                assert_eq!(res_v6.bytes, b"<nzb>direct-v6</nzb>");
+                assert_eq!((direct_v6_hits.load(Ordering::SeqCst), proxy_hits.load(Ordering::SeqCst)), (1, 0));
+            }
+
+            // 302 redirect from NO_PROXY host:port -> external URL routes second hop via HTTP_PROXY
+            let redir_url = format!("http://127.0.0.1:{v4_port}/redirect");
+            let res_redir = fetch_nzb_url(&redir_url, &empty_cfg, 1, 5).await.unwrap();
+            assert_eq!(res_redir.bytes, b"<nzb>via-proxy</nzb>");
+            assert_eq!((direct_v4_hits.load(Ordering::SeqCst), proxy_hits.load(Ordering::SeqCst)), (2, 1));
+
+            // Explicit ProxyConfig.no_proxy parity (host:port, [::1], [::1]:port, *.lan)
+            std::env::remove_var("HTTP_PROXY");
+            std::env::remove_var("NO_PROXY");
+            direct_v4_hits.store(0, Ordering::SeqCst);
+            direct_v6_hits.store(0, Ordering::SeqCst);
+            proxy_hits.store(0, Ordering::SeqCst);
+
+            let explicit_cfg = ProxyConfig {
+                http_proxy: Some(proxy_addr),
+                no_proxy: vec![
+                    format!("127.0.0.1:{v4_port}"),
+                    format!("localhost:{v4_port}"),
+                    format!("[::1]:{v6_port}"),
+                    "*.lan".into(),
+                ],
+                ..Default::default()
+            };
+            assert!(explain_http_proxy_route(&explicit_cfg, &format!("http://[::1]:{v6_port}/direct6.nzb")).bypassed);
+            assert!(explain_http_proxy_route(&explicit_cfg, "http://nas.lan/nzb").bypassed);
+            assert_eq!(explain_http_proxy_route(&explicit_cfg, "http://external.example/nzb").mode, "http_proxy");
+
+            let res_cfg_v4 = fetch_nzb_url(&v4_url, &explicit_cfg, 1, 5).await.unwrap();
+            assert_eq!(res_cfg_v4.bytes, b"<nzb>direct-v4</nzb>");
+            assert_eq!((direct_v4_hits.load(Ordering::SeqCst), proxy_hits.load(Ordering::SeqCst)), (1, 0));
+
+            if v6_srv.is_some() {
+                let v6_url = format!("http://[::1]:{v6_port}/direct6.nzb");
+                let res_cfg_v6 = fetch_nzb_url(&v6_url, &explicit_cfg, 1, 5).await.unwrap();
+                assert_eq!(res_cfg_v6.bytes, b"<nzb>direct-v6</nzb>");
+                assert_eq!((direct_v6_hits.load(Ordering::SeqCst), proxy_hits.load(Ordering::SeqCst)), (1, 0));
+            }
+
+            let bare_v6_cfg = ProxyConfig {
+                http_proxy: Some(format!("http://127.0.0.1:{proxy_port}")),
+                no_proxy: vec!["[::1]".into()],
+                ..Default::default()
+            };
+            assert!(explain_http_proxy_route(&bare_v6_cfg, "http://[::1]:8080/a.nzb").bypassed);
+
+            v4_srv.abort();
+            if let Some(h) = v6_srv {
+                h.abort();
+            }
+            proxy_srv.abort();
+        });
     }
 }
