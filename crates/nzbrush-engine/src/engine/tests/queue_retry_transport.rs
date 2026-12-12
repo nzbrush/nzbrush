@@ -915,3 +915,222 @@ async fn run_pre_check_aborts_cleanly_on_cancel_without_creating_work_dir_or_fai
     );
     srv.abort();
 }
+
+#[tokio::test]
+async fn watch_scan_retries_transient_errors_and_caches_permanent_rejections() {
+    let tmp = tempfile::tempdir().unwrap();
+    let watch_dir = tmp.path().join("watch");
+    std::fs::create_dir_all(&watch_dir).unwrap();
+
+    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+    cfg.watch_dir = Some(watch_dir.clone());
+    cfg.no_dupes = DupAction::Ignore;
+    let dl_dir = cfg.download_dir.clone();
+    let engine = NzbEngine::new(cfg).unwrap();
+    engine.pause_global(None).await;
+
+    // Replace `download_dir` with a regular file so `create_dir_all(&work_dir)` fails with
+    // transient `NzbError::Io` during watch-folder ingest.
+    let _ = std::fs::remove_dir_all(&dl_dir);
+    std::fs::write(&dl_dir, b"not-a-directory").unwrap();
+
+    let valid_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+  <file poster="t@test" date="1700000000" subject="&quot;watch_ok.bin&quot; yEnc (1/1)">
+    <groups><group>alt.binaries.test</group></groups>
+    <segments><segment bytes="128" number="1">watch_seg_1@watch.test</segment></segments>
+  </file>
+</nzb>"#;
+    let valid_path = watch_dir.join("valid.nzb");
+    let malformed_path = watch_dir.join("malformed.nzb");
+    let corrupt_zip_path = watch_dir.join("corrupt.zip");
+    std::fs::write(&valid_path, valid_xml).unwrap();
+    std::fs::write(&malformed_path, b"<nzb><unclosed").unwrap();
+    std::fs::write(&corrupt_zip_path, b"PK\x03\x04not_a_valid_zip_archive").unwrap();
+
+    // Scan 1: valid.nzb fails transiently (`NzbError::Io`); malformed.nzb (`Parse`) and
+    // corrupt.zip (`Archive`) fail permanently and are cached in `watch_scanner`.
+    let rep1 = engine.scan_watch_dir(false).await.unwrap();
+    assert!(rep1.enqueued_jobs.is_empty());
+    assert_eq!(rep1.failed_files.len(), 3);
+    assert!(valid_path.exists());
+
+    // Restore `download_dir` and re-scan: `valid.nzb` MUST be retried and ingested, while
+    // `malformed.nzb` and `corrupt.zip` remain suppressed by the rejection cache!
+    std::fs::remove_file(&dl_dir).unwrap();
+    std::fs::create_dir_all(&dl_dir).unwrap();
+
+    let rep2 = engine.scan_watch_dir(false).await.unwrap();
+    assert_eq!(rep2.enqueued_jobs.len(), 1);
+    assert_eq!(rep2.removed_files, vec![valid_path.clone()]);
+    assert!(
+        rep2.failed_files.is_empty(),
+        "malformed/archive rejections must remain cached across scans, got: {:?}",
+        rep2.failed_files
+    );
+
+    // Drop a duplicate NZB (`DupAction::Ignore` -> `Ok(out)` with `accepted == false`):
+    // Scan 3 rejects & caches it; Scan 4 skips it without re-ingesting.
+    let dup_path = watch_dir.join("dup.nzb");
+    std::fs::write(&dup_path, valid_xml).unwrap();
+    let rep3 = engine.scan_watch_dir(false).await.unwrap();
+    assert!(rep3.enqueued_jobs.is_empty());
+    assert_eq!(rep3.failed_files.len(), 1);
+    assert_eq!(rep3.failed_files[0].0, dup_path);
+
+    let rep4 = engine.scan_watch_dir(false).await.unwrap();
+    assert!(rep4.enqueued_jobs.is_empty());
+    assert!(
+        rep4.failed_files.is_empty(),
+        "duplicate rejection must remain cached on subsequent scans"
+    );
+}
+
+#[tokio::test]
+async fn force_category_unpauses_sqlite_state_and_sync_retry_gate_does_not_block_other_jobs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+    cfg.categories = vec![
+        CategoryConfig::default(),
+        CategoryConfig {
+            name: "rush".into(),
+            priority: Some(Priority::Force),
+            pp: Some(PostProcessLevel::Repair),
+            script: Some("rush_post.sh".into()),
+            ..Default::default()
+        },
+        CategoryConfig {
+            name: "hold".into(),
+            priority: Some(Priority::Paused),
+            ..Default::default()
+        },
+    ];
+    let engine = NzbEngine::new(cfg).unwrap();
+    engine.pause_global(None).await;
+
+    let xml_a = br#"<?xml version="1.0" encoding="UTF-8"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+  <file poster="t@test" date="1700000000" subject="&quot;alpha.bin&quot; yEnc (1/1)">
+    <groups><group>alt.binaries.test</group></groups>
+    <segments><segment bytes="128" number="1">alpha_1@force.test</segment></segments>
+  </file>
+</nzb>"#;
+    let xml_b = br#"<?xml version="1.0" encoding="UTF-8"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+  <file poster="t@test" date="1700000000" subject="&quot;beta.bin&quot; yEnc (1/1)">
+    <groups><group>alt.binaries.test</group></groups>
+    <segments><segment bytes="128" number="1">beta_1@force.test</segment></segments>
+  </file>
+</nzb>"#;
+
+    let id_a = engine
+        .add_nzb_bytes("alpha.nzb", xml_a, AddJobOptions::default())
+        .await
+        .unwrap()
+        .nzo_ids[0]
+        .clone();
+    let id_b = engine
+        .add_nzb_bytes("beta.nzb", xml_b, AddJobOptions::default())
+        .await
+        .unwrap()
+        .nzo_ids[0]
+        .clone();
+
+    // 1. Switch `id_a` to `hold` (Paused), then to `rush` (Force) -> SQLite must transition
+    //    `paused = 0` and `status = Queued`!
+    assert!(engine.change_job_category(&id_a, "hold").unwrap());
+    let paused_a = engine.get_job(&id_a).unwrap().unwrap();
+    assert!(paused_a.paused);
+    assert_eq!(paused_a.status, JobStatus::Paused);
+    assert!(engine.paused_jobs.lock().contains(&id_a));
+
+    assert!(engine.change_job_category(&id_a, "rush").unwrap());
+    let forced_a = engine.get_job(&id_a).unwrap().unwrap();
+    assert_eq!(forced_a.category, "rush");
+    assert_eq!(forced_a.priority, Priority::Force);
+    assert_eq!(forced_a.pp_level, PostProcessLevel::Repair);
+    assert_eq!(forced_a.script, "rush_post.sh");
+    assert!(!forced_a.paused);
+    assert_eq!(forced_a.status, JobStatus::Queued);
+    assert!(!engine.paused_jobs.lock().contains(&id_a));
+
+    // 2. When `id_a` is Paused with a verified postproc checkpoint on disk, switching to a
+    //    `Priority::Force` category transitions SQLite directly to `JobStatus::Verifying`!
+    engine.pause_job(&id_a).unwrap();
+    std::fs::create_dir_all(&forced_a.work_dir).unwrap();
+    let f_on_disk = forced_a.work_dir.join("alpha.bin");
+    std::fs::write(&f_on_disk, b"verified-payload").unwrap();
+    let (flen, fmd5) = nzbrush_core::par2::compute_file_prefix_16k_md5(&f_on_disk).unwrap();
+    engine
+        .store
+        .save_postproc_checkpoint(
+            &id_a,
+            &PostProcCheckpoint {
+                stage: "unpack".into(),
+                verified_ok: true,
+                files: vec![PostProcCheckpointFile {
+                    relative_path: "alpha.bin".into(),
+                    file_len: flen,
+                    prefix_16k_md5: fmd5,
+                }],
+            },
+        )
+        .unwrap();
+    assert!(engine.change_job_category(&id_a, "rush").unwrap());
+    let forced_pp_a = engine.get_job(&id_a).unwrap().unwrap();
+    assert!(!forced_pp_a.paused);
+    assert_eq!(forced_pp_a.status, JobStatus::Verifying);
+
+    // 3. Synchronous `retry_job_with_filename` uses a short registration guard on `retry_gate`:
+    //    while `id_a` is suspended mid-retry in `retry_job_with_filename_async`, a sync retry on
+    //    `id_a` is refused immediately, while a sync retry on `id_b` succeeds without blocking and
+    //    cleans up `id_b` from `retry_gate`.
+    engine.store.clear_postproc_checkpoint(&id_a).unwrap();
+    let mut reset_a = engine.get_job(&id_a).unwrap().unwrap();
+    reset_a.status = JobStatus::Paused;
+    reset_a.paused = true;
+    engine.store.update_job_progress(&reset_a).unwrap();
+    engine.pause_job(&id_b).unwrap();
+
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    *engine.retry_pre_apply_hook.lock() = Some(Arc::clone(&barrier));
+    let eng_async = Arc::clone(&engine);
+    let id_a_clone = id_a.clone();
+    let async_retry_task = tokio::spawn(async move {
+        eng_async
+            .retry_job_with_filename_async(&id_a_clone, None, None)
+            .await
+    });
+
+    // Wait until `id_a` has entered `retry_gate` and reached `retry_pre_apply_hook`
+    for _ in 0..100 {
+        if engine.retry_gate.lock().contains(&id_a) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(engine.retry_gate.lock().contains(&id_a));
+
+    // Sync retry on the SAME job (`id_a`) is refused immediately
+    let same_out = engine.retry_job_with_filename(&id_a, None, None).unwrap();
+    assert_eq!(
+        same_out,
+        RetryOutcome::Refused("A retry of this job is already starting".into())
+    );
+
+    // Sync retry on ANOTHER job (`id_b`) completes immediately without waiting for `id_a`
+    let other_out = engine
+        .retry_job_with_filename(&id_b, None, Some("SyncPw".into()))
+        .unwrap();
+    assert_eq!(other_out, RetryOutcome::Started(id_b.clone()));
+    assert!(!engine.retry_gate.lock().contains(&id_b));
+    let resumed_b = engine.get_job(&id_b).unwrap().unwrap();
+    assert_eq!(resumed_b.status, JobStatus::Queued);
+    assert_eq!(resumed_b.password.as_deref(), Some("SyncPw"));
+
+    // Release `id_a`'s async retry and verify its gate entry is removed on completion
+    barrier.wait().await;
+    let async_out = async_retry_task.await.unwrap().unwrap();
+    assert_eq!(async_out, RetryOutcome::Started(id_a.clone()));
+    assert!(!engine.retry_gate.lock().contains(&id_a));
+}

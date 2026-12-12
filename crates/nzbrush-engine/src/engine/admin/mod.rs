@@ -201,11 +201,15 @@ impl NzbEngine {
             None,
             None,
         );
-        let is_postproc_or_terminal = job.status.is_postproc()
-            || matches!(
-                job.status,
-                JobStatus::Completed | JobStatus::Failed | JobStatus::Deleted
-            );
+        let is_terminal = matches!(
+            job.status,
+            JobStatus::Completed | JobStatus::Failed | JobStatus::Deleted
+        );
+        let is_postproc_or_terminal = job.status.is_postproc() || is_terminal;
+        let resume_in_postproc = resolved.priority == Priority::Force
+            && job.status == JobStatus::Paused
+            && !job.published
+            && self.can_resume_in_postproc(&job).unwrap_or(false);
         job.category = resolved.category;
         job.pp_level = resolved.pp_level;
         job.script = resolved.script;
@@ -220,16 +224,29 @@ impl NzbEngine {
                 if job.status == JobStatus::Queued {
                     job.status = JobStatus::Paused;
                 }
+            } else if job.priority == Priority::Force && !is_terminal {
+                job.paused = false;
+                if job.status == JobStatus::Paused {
+                    job.status = if resume_in_postproc {
+                        JobStatus::Verifying
+                    } else {
+                        JobStatus::Queued
+                    };
+                    job.fail_message.clear();
+                }
             }
         }
-        if !self.store.update_job_category(&job)? {
+        if !self
+            .store
+            .update_job_category_with_resume(&job, resume_in_postproc)?
+        {
             return Ok(false);
         }
         if job.priority == Priority::Paused && !is_postproc_or_terminal {
             self.paused_jobs.lock().insert(nzo_id.to_string());
             self.stop_active_streams_for_job(nzo_id);
         } else {
-            if job.priority == Priority::Force {
+            if job.priority == Priority::Force && !is_terminal {
                 self.clear_resume_pause_state(nzo_id);
                 self.pp_provider_paused_jobs.lock().remove(nzo_id);
                 self.queue_was_active.store(true, Ordering::SeqCst);

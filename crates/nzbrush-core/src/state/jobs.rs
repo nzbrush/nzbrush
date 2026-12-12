@@ -390,8 +390,22 @@ impl StateStore {
     /// Category changes inherit these four settings, never progress or ordering.
     /// If the target category's priority is `Paused` and the job is not already in post-processing
     /// or terminal state, atomically marks `paused = 1` (and `status = 'Paused'` when `Queued`).
+    /// If the target category's priority is `Force` and the job is non-terminal, atomically clears
+    /// `paused = 0` and transitions `status = 'Paused'` to `'Queued'`.
     pub fn update_job_category(&self, job: &JobRecord) -> Result<bool> {
+        self.update_job_category_with_resume(job, false)
+    }
+
+    /// Like [`Self::update_job_category`], additionally transitioning `status = 'Paused'` directly
+    /// to `'Verifying'` when `job.priority == Priority::Force`, `resume_in_postproc` is `true`, and
+    /// `published == 0` (matching `change_job_priority(..., Priority::Force)`).
+    pub fn update_job_category_with_resume(
+        &self,
+        job: &JobRecord,
+        resume_in_postproc: bool,
+    ) -> Result<bool> {
         let is_paused_prio = job.priority == Priority::Paused;
+        let is_force_prio = job.priority == Priority::Force;
         let changed = self
             .conn
             .lock()
@@ -408,11 +422,19 @@ impl StateStore {
                     paused = CASE
                         WHEN ?6 AND status NOT IN ('Verifying', 'Repairing', 'Unpacking', 'RunningScript', 'Moving', 'Completed', 'Failed', 'Deleted')
                             THEN 1
+                        WHEN ?9 AND status NOT IN ('Completed', 'Failed', 'Deleted')
+                            THEN 0
                         ELSE paused
                     END,
                     status = CASE
                         WHEN ?6 AND status = 'Queued' THEN 'Paused'
+                        WHEN ?9 AND status = 'Paused' THEN
+                            CASE WHEN ?10 AND published = 0 THEN 'Verifying' ELSE 'Queued' END
                         ELSE status
+                    END,
+                    fail_message = CASE
+                        WHEN ?9 AND status = 'Paused' THEN ''
+                        ELSE fail_message
                     END
                  WHERE nzo_id = ?1",
                 params![
@@ -424,6 +446,8 @@ impl StateStore {
                     is_paused_prio,
                     Priority::Paused.as_i32(),
                     Priority::Normal.as_i32(),
+                    is_force_prio,
+                    resume_in_postproc,
                 ],
             )
             .map_err(db_err)?;

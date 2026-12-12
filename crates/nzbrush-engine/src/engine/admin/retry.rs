@@ -33,14 +33,24 @@ impl NzbEngine {
         )
     }
 
+    fn try_acquire_retry_gate<'a>(&'a self, nzo_id: &'a str) -> Option<RetryGateGuard<'a>> {
+        let mut gate = self.retry_gate.lock();
+        if !gate.insert(nzo_id.to_string()) {
+            return None;
+        }
+        Some(RetryGateGuard {
+            gate: &self.retry_gate,
+            nzo_id,
+        })
+    }
+
     pub fn retry_job_with_filename(
         self: &Arc<Self>,
         nzo_id: &str,
         supplemental_nzb: Option<(&str, &[u8])>,
         new_password: Option<String>,
     ) -> Result<RetryOutcome> {
-        let gate = self.retry_gate.lock();
-        if gate.contains(nzo_id) {
+        let Some(_gate) = self.try_acquire_retry_gate(nzo_id) else {
             let reason = "A retry of this job is already starting";
             tracing::warn!(
                 component = "admin",
@@ -49,7 +59,7 @@ impl NzbEngine {
                 "Retry refused"
             );
             return Ok(RetryOutcome::Refused(reason.into()));
-        }
+        };
         if let Some(job) = self.store.get_job(nzo_id)? {
             return match job.status {
                 JobStatus::Failed => self.retry_failed_job(&job, supplemental_nzb, new_password),
@@ -98,22 +108,15 @@ impl NzbEngine {
         supplemental_nzb: Option<(&str, &[u8])>,
         new_password: Option<String>,
     ) -> Result<RetryOutcome> {
-        let _gate = {
-            let mut gate = self.retry_gate.lock();
-            if !gate.insert(nzo_id.to_string()) {
-                let reason = "A retry of this job is already starting";
-                tracing::warn!(
-                    component = "admin",
-                    nzo_id = %nzo_id,
-                    reason,
-                    "Retry refused"
-                );
-                return Ok(RetryOutcome::Refused(reason.into()));
-            }
-            RetryGateGuard {
-                gate: &self.retry_gate,
-                nzo_id,
-            }
+        let Some(_gate) = self.try_acquire_retry_gate(nzo_id) else {
+            let reason = "A retry of this job is already starting";
+            tracing::warn!(
+                component = "admin",
+                nzo_id = %nzo_id,
+                reason,
+                "Retry refused"
+            );
+            return Ok(RetryOutcome::Refused(reason.into()));
         };
         if let Some(job) = self.store.get_job(nzo_id)? {
             return match job.status {

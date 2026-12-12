@@ -985,6 +985,42 @@ fn state_store_priority_category_guards_resume_progress_and_checkpoint_clears() 
     assert_eq!(after_cat.status, JobStatus::Paused);
     assert_eq!(after_cat.priority, Priority::Paused);
 
+    // Category change resolving to Priority::Force atomically unpauses in SQLite (Queued or Verifying)
+    let mut paused_with_msg = after_cat.clone();
+    paused_with_msg.fail_message = "Paused due to disk space".into();
+    store.update_job_progress(&paused_with_msg).unwrap();
+
+    job.category = "rush".into();
+    job.priority = Priority::Force;
+    assert!(store.update_job_category(&job).unwrap());
+    let after_force_dl = store.get_job(&job.nzo_id).unwrap().unwrap();
+    assert!(!after_force_dl.paused);
+    assert_eq!(after_force_dl.status, JobStatus::Queued);
+    assert_eq!(after_force_dl.priority, Priority::Force);
+    assert!(after_force_dl.fail_message.is_empty());
+
+    // Re-pause and verify `update_job_category_with_resume(..., true)` transitions Paused -> Verifying
+    job.category = "hold".into();
+    job.priority = Priority::Paused;
+    assert!(store.update_job_category(&job).unwrap());
+    assert_eq!(
+        store.get_job(&job.nzo_id).unwrap().unwrap().status,
+        JobStatus::Paused
+    );
+    job.category = "rush_pp".into();
+    job.priority = Priority::Force;
+    assert!(store.update_job_category_with_resume(&job, true).unwrap());
+    let after_force_pp = store.get_job(&job.nzo_id).unwrap().unwrap();
+    assert!(!after_force_pp.paused);
+    assert_eq!(after_force_pp.status, JobStatus::Verifying);
+    assert_eq!(after_force_pp.priority, Priority::Force);
+
+    // Put back into Paused before testing supplemental merge in-place below
+    let mut reset_paused = after_force_pp;
+    reset_paused.status = JobStatus::Paused;
+    reset_paused.paused = true;
+    store.update_job_progress(&reset_paused).unwrap();
+
     // Supplemental merge in-place clears postproc checkpoint and populates fallback meta password
     store
         .save_postproc_checkpoint(

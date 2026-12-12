@@ -35,6 +35,7 @@ impl NzbEngine {
             let raw = match std::fs::read(&cand.path) {
                 Ok(b) => b,
                 Err(e) => {
+                    self.watch_scanner.clear_candidate(&cand.path);
                     tracing::warn!(
                         component = "watch",
                         file = %safe_cand_filename,
@@ -89,7 +90,11 @@ impl NzbEngine {
                     report.failed_files.push((cand.path, reason));
                 }
                 Err(e) => {
-                    self.watch_scanner.record_rejected(&cand.path);
+                    if matches!(e, NzbError::Parse(_) | NzbError::Archive(_)) {
+                        self.watch_scanner.record_rejected(&cand.path);
+                    } else {
+                        self.watch_scanner.clear_candidate(&cand.path);
+                    }
                     tracing::warn!(
                         component = "watch",
                         file = %safe_cand_filename,
