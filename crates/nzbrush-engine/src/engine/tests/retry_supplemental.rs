@@ -164,7 +164,7 @@ async fn supplemental_retry_replaces_completed_rar_volume_from_incompatible_rele
         spawn_mock_nntp_server_with_log(Arc::new(articles), Some(Arc::clone(&fetched_mids))).await;
     let mut cfg = Config::with_base_dir(tmp.path().join("data"));
     cfg.fail_hopeless_jobs = false;
-    cfg.servers = vec![make_sim_server("primary", port, 0, 2)];
+    cfg.servers = vec![make_sim_server("primary", port, 0, 1)];
     let engine = NzbEngine::new(cfg).unwrap();
 
     let nzo_id = engine
@@ -389,7 +389,7 @@ async fn supplemental_retry_replaces_stale_par2_without_reverting_release_b_to_r
                 .await;
         let mut cfg = Config::with_base_dir(tmp.path().join("data"));
         cfg.fail_hopeless_jobs = false;
-        cfg.servers = vec![make_sim_server("primary", port, 0, 2)];
+        cfg.servers = vec![make_sim_server("primary", port, 0, 1)];
         let engine = NzbEngine::new(cfg).unwrap();
 
         let nzo_id = engine
@@ -593,7 +593,7 @@ async fn supplemental_retry_replaces_three_volume_rar_with_two_volume_release_wi
         spawn_mock_nntp_server_with_log(Arc::new(articles), Some(Arc::clone(&fetched_mids))).await;
     let mut cfg = Config::with_base_dir(tmp.path().join("data"));
     cfg.fail_hopeless_jobs = false;
-    cfg.servers = vec![make_sim_server("primary", port, 0, 2)];
+    cfg.servers = vec![make_sim_server("primary", port, 0, 1)];
     let engine = NzbEngine::new(cfg).unwrap();
 
     let nzo_id = engine
@@ -849,7 +849,7 @@ async fn supplemental_retry_handles_obfuscated_case_changed_and_missing_trailing
                 .await;
         let mut cfg = Config::with_base_dir(tmp.path().join("data"));
         cfg.fail_hopeless_jobs = false;
-        cfg.servers = vec![make_sim_server("primary", port, 0, 2)];
+        cfg.servers = vec![make_sim_server("primary", port, 0, 1)];
         let engine = NzbEngine::new(cfg).unwrap();
 
         let nzo_id = engine
@@ -1038,7 +1038,7 @@ async fn supplemental_retry_partial_multi_volume_and_nfo_preserves_completed_par
                 .await;
         let mut cfg = Config::with_base_dir(tmp.path().join("data"));
         cfg.fail_hopeless_jobs = false;
-        cfg.servers = vec![make_sim_server("primary", port, 0, 2)];
+        cfg.servers = vec![make_sim_server("primary", port, 0, 1)];
         let engine = NzbEngine::new(cfg).unwrap();
 
         let nzo_id = engine
@@ -1203,7 +1203,7 @@ async fn supplemental_retry_multi_episode_pack_preserves_untouched_episode1_and_
         spawn_mock_nntp_server_with_log(Arc::new(articles), Some(Arc::clone(&fetched_mids))).await;
     let mut cfg = Config::with_base_dir(tmp.path().join("data"));
     cfg.fail_hopeless_jobs = false;
-    cfg.servers = vec![make_sim_server("primary", port, 0, 2)];
+    cfg.servers = vec![make_sim_server("primary", port, 0, 1)];
     let engine = NzbEngine::new(cfg).unwrap();
 
     let nzo_id = engine
@@ -1449,7 +1449,7 @@ async fn supplemental_retry_replaces_republished_episode_despite_shared_nfo_and_
                 .await;
         let mut cfg = Config::with_base_dir(tmp.path().join("data"));
         cfg.fail_hopeless_jobs = false;
-        cfg.servers = vec![make_sim_server("primary", port, 0, 2)];
+        cfg.servers = vec![make_sim_server("primary", port, 0, 1)];
         let engine = NzbEngine::new(cfg).unwrap();
 
         let nzo_id = engine
@@ -1595,7 +1595,7 @@ async fn supplemental_retry_replacement_updates_auto_password_and_saved_job_nzb(
     let (port, srv_handle) = spawn_mock_nntp_server_with_log(Arc::new(articles), None).await;
     let mut cfg = Config::with_base_dir(tmp.path().join("data"));
     cfg.fail_hopeless_jobs = false;
-    cfg.servers = vec![make_sim_server("primary", port, 0, 2)];
+    cfg.servers = vec![make_sim_server("primary", port, 0, 1)];
     let engine = NzbEngine::new(cfg).unwrap();
 
     let nzo_id = engine
