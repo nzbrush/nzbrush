@@ -1,8 +1,9 @@
 use super::sql::{
     canonical_message_id_set, db_err, deduplicate_job_filename, insert_job_file_row,
-    insert_job_row, insert_nzb_files_and_segments, is_sorted_subset, normalized_filename_key,
-    nzb_file_message_id_set, persist_job_file_order, query_rows, row_to_fetching_job, row_to_job,
-    row_to_job_file, row_to_segment, select_non_redundant_nzb_file_indices, JOB_SELECT_COLS,
+    insert_job_row, insert_nzb_files_and_segments, is_archive_or_split_member_filename,
+    is_sorted_subset, normalized_filename_key, nzb_file_message_id_set, persist_job_file_order,
+    query_rows, row_to_fetching_job, row_to_job, row_to_job_file, row_to_segment,
+    select_non_redundant_nzb_file_indices, should_skip_verified_retry_file, JOB_SELECT_COLS,
 };
 use super::*;
 use std::collections::HashSet;
@@ -1462,6 +1463,17 @@ impl StateStore {
                         && existing_segs
                             .iter()
                             .all(|s| s.state == SegmentState::Verified);
+                    let is_complete_verified = all_existing_verified
+                        || existing_file
+                            .as_ref()
+                            .is_some_and(|f| f.completed && existing_segs.is_empty());
+                    let is_par2 =
+                        existing_file.as_ref().is_some_and(|f| f.is_par2) || file.is_par2();
+                    let is_archive_member = is_par2
+                        || is_archive_or_split_member_filename(&file.filename)
+                        || existing_file
+                            .as_ref()
+                            .is_some_and(|f| is_archive_or_split_member_filename(&f.filename));
                     let same_source_ok =
                         !is_deleted && is_same_source_compatible(existing_segs, file);
 
@@ -1513,41 +1525,25 @@ impl StateStore {
                         }
                         continue;
                     } else if is_deleted
-                        || all_existing_verified
-                        || existing_file
-                            .as_ref()
-                            .is_some_and(|f| f.completed && existing_segs.is_empty())
+                        || (is_complete_verified
+                            && !(job_has_incomplete_files && is_archive_member && !is_par2))
                     {
-                        // Case 1: Skip already-complete verified non-PAR2 file when the job failed
-                        // due to incomplete sibling files and the replacement has plausible size.
-                        if !is_deleted && all_existing_verified && job_has_incomplete_files {
-                            if let Some(ef) = existing_file.as_ref() {
-                                let new_decl = file.declared_bytes();
-                                let ref_bytes =
-                                    ef.declared_bytes.max(ef.actual_total_size.unwrap_or(0));
-                                if ef.completed
-                                    && !ef.is_par2
-                                    && new_nzb_name_counts
-                                        .get(&normalized_filename_key(&file.filename))
-                                        .copied()
-                                        .unwrap_or(0)
-                                        == 1
-                                    && new_decl > 0
-                                    && ref_bytes > 0
-                                    && new_decl
-                                        .abs_diff(ref_bytes)
-                                        .checked_mul(10)
-                                        .is_some_and(|d| d <= ref_bytes.max(new_decl))
-                                {
-                                    continue;
-                                }
-                            }
+                        // Case 1: Skip already-complete verified standalone non-archive file when
+                        // the job failed due to incomplete sibling files and size is plausible.
+                        if !is_deleted
+                            && all_existing_verified
+                            && job_has_incomplete_files
+                            && !is_archive_member
+                            && existing_file.as_ref().is_some_and(|ef| {
+                                should_skip_verified_retry_file(ef, file, &new_nzb_name_counts)
+                            })
+                        {
+                            continue;
                         }
                         // Otherwise fall through to allocate a fresh file_index.
                     } else {
-                        // Case 3: Incompatible replacement of an incomplete existing file —
-                        // cleanly replace segments and metadata in place and mark stale file
-                        // for on-disk deletion.
+                        // Case 3: Incompatible replacement of an incomplete existing file, or of a
+                        // completed archive/split volume member during a download-failed retry.
                         let fidx_i64 = existing_fidx as i64;
                         tx.execute(
                             "DELETE FROM job_segments WHERE nzo_id = ?1 AND file_index = ?2",

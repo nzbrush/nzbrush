@@ -48,7 +48,7 @@ async fn spawn_mock_nntp_server(
     spawn_mock_nntp_server_with_log(articles, None).await
 }
 
-async fn spawn_mock_nntp_server_with_log(
+pub(super) async fn spawn_mock_nntp_server_with_log(
     articles: Arc<HashMap<String, Vec<u8>>>,
     fetched_mids: Option<Arc<parking_lot::Mutex<Vec<String>>>>,
 ) -> (u16, tokio::task::JoinHandle<()>) {
@@ -126,7 +126,7 @@ async fn spawn_mock_nntp_server_with_log(
     (port, handle)
 }
 
-fn make_sim_server(name: &str, port: u16, priority: u8, connections: usize) -> ServerConfig {
+pub(super) fn make_sim_server(name: &str, port: u16, priority: u8, connections: usize) -> ServerConfig {
     ServerConfig {
         name: name.into(),
         display_name: name.into(),
@@ -1634,7 +1634,7 @@ async fn retry_in_place_incompatible_supplemental_deletes_stale_file_before_down
     srv_handle.abort();
 }
 
-fn build_multipart_file_xml_fragment(
+pub(super) fn build_multipart_file_xml_fragment(
     filename: &str,
     date: i64,
     parts: &[(&str, &[u8])],

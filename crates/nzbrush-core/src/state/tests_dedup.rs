@@ -1135,3 +1135,339 @@ fn subset_duplicate_nzb_files_are_dropped_in_both_orders_chains_and_merge_retry(
     };
     assert_eq!(nzb_deduplicated_declared_bytes(&empty_nzb), 0);
 }
+
+#[test]
+fn is_archive_or_split_member_filename_classifies_archives_and_standalone_media() {
+    use super::sql::is_archive_or_split_member_filename;
+
+    for archive in [
+        "rel.part01.rar",
+        "REL.PART02.RAR",
+        "dir/sub\\pack.rev",
+        "pack.r00",
+        "pack.R99",
+        "pack.r100",
+        "pack.s00",
+        "pack.t42",
+        "pack.z01",
+        "pack.z99",
+        "pack.7z",
+        "pack.zip",
+        "pack.tar",
+        "pack.tgz",
+        "pack.tbz2",
+        "pack.txz",
+        "pack.gz",
+        "pack.bz2",
+        "pack.xz",
+        "pack.lz4",
+        "pack.zst",
+        "pack.7z.001",
+        "pack.zip.001",
+        "pack.rar.001",
+        "movie.mkv.001",
+        "split.0001",
+        "rel.par2",
+        "rel.vol00+02.PAR2",
+        "rel.par",
+        "rel.sfv",
+        "rel.md5",
+        "rel.sha1",
+        "rel.sha256",
+    ] {
+        assert!(
+            is_archive_or_split_member_filename(archive),
+            "expected archive/split classification for {archive}"
+        );
+    }
+
+    for standalone in [
+        "ep1.mkv",
+        "movie.mp4",
+        "subs.srt",
+        "release.nfo",
+        "sample.01",
+        "file.r1",
+        "noext",
+        ".rar",
+    ] {
+        assert!(
+            !is_archive_or_split_member_filename(standalone),
+            "expected standalone classification for {standalone}"
+        );
+    }
+}
+
+#[test]
+fn merge_retry_nzb_replaces_completed_rar_volume_on_incompatible_supplemental_source() {
+    let dir = tempdir().unwrap();
+    let store = StateStore::open(dir.path().join("state.db")).unwrap();
+
+    let make_file = |filename: &str, prefix: &str, seg_bytes: u64, date: i64| crate::nzb::NzbFile {
+        poster: "p@ex".into(),
+        date,
+        subject: format!("\"{filename}\" yEnc (1/3)"),
+        filename: filename.into(),
+        groups: vec!["alt.binaries.test".into()],
+        segments: (1..=3u32)
+            .map(|n| crate::nzb::NzbSegment {
+                number: n,
+                bytes: seg_bytes,
+                message_id: format!("{prefix}-{n}@ex"),
+            })
+            .collect(),
+    };
+
+    let orig = crate::nzb::NzbDocument {
+        meta: Default::default(),
+        files: vec![
+            make_file("rel.part01.rar", "orig-p1", 128, 1_650_000_000),
+            make_file("rel.part02.rar", "orig-p2", 128, 1_650_000_000),
+        ],
+        content_hash: "h_p102_orig".into(),
+    };
+    let job = JobRecord {
+        nzo_id: "nzo_p102_rar_incompat".into(),
+        name: "RarIncompatRetry".into(),
+        source: JobSource {
+            kind: "upload".into(),
+            origin: "orig.nzb".into(),
+            original_filename: Some("orig.nzb".into()),
+        },
+        category: "*".into(),
+        priority: Priority::Normal,
+        pp_level: PostProcessLevel::Unpack,
+        script: String::new(),
+        password: None,
+        status: JobStatus::Failed,
+        paused: false,
+        fail_message: "Missing segment 2 in rel.part02.rar".into(),
+        recovered_incomplete: false,
+        recovered_files: 0,
+        recovered_segments: 0,
+        warnings: Vec::new(),
+        content_hash: "h_p102_orig".into(),
+        failure_url: None,
+        work_dir: dir.path().join("work_p102_incompat"),
+        final_dir: None,
+        queue_order: 1,
+        created_at: 1_650_000_100,
+        completed_at: Some(1_650_000_200),
+        bytes_total: 768,
+        bytes_downloaded: 600,
+        post_date: Some(1_650_000_000),
+        retry_count: 0,
+        pre_check_done: false,
+        duplicate_of: None,
+        published: false,
+        stage_log: Vec::new(),
+    };
+    store.insert_job(&job, &orig).unwrap();
+
+    // `rel.part01.rar`: completed & all 3 segments verified.
+    for n in 1..=3u32 {
+        store
+            .mark_segment_verified(&job.nzo_id, 0, n, u64::from(n - 1) * 120, 120, n)
+            .unwrap();
+    }
+    store
+        .update_job_file_meta(&job.nzo_id, 0, Some(360), Some(0x1111_2222), true)
+        .unwrap();
+
+    // `rel.part02.rar`: seg 1 & 3 verified, seg 2 missing, file incomplete.
+    store
+        .mark_segment_verified(&job.nzo_id, 1, 1, 0, 120, 11)
+        .unwrap();
+    store
+        .mark_segment_verified(&job.nzo_id, 1, 3, 240, 120, 13)
+        .unwrap();
+    store
+        .mark_segments_state_batch(&job.nzo_id, 1, &[(2, SegmentState::Missing, 2)])
+        .unwrap();
+
+    // Supplemental NZB from a DIFFERENT release (different Message-IDs, identical byte sizes).
+    let sup = crate::nzb::NzbDocument {
+        meta: Default::default(),
+        files: vec![
+            make_file("rel.part01.rar", "sup-p1", 128, 1_750_000_000),
+            make_file("rel.part02.rar", "sup-p2", 128, 1_750_000_000),
+        ],
+        content_hash: "h_p102_sup".into(),
+    };
+
+    let (added, replaced) = store.merge_retry_nzb_detailed(&job.nzo_id, &sup).unwrap();
+    assert_eq!(
+        added, 6,
+        "both RAR volumes must be queued for fresh download"
+    );
+    assert_eq!(
+        replaced,
+        vec!["rel.part01.rar".to_string(), "rel.part02.rar".to_string()]
+    );
+
+    let files = store.get_job_files(&job.nzo_id).unwrap();
+    assert_eq!(
+        files.len(),
+        2,
+        "must replace in place without duplicating volumes"
+    );
+    let names: Vec<&str> = files.iter().map(|f| f.filename.as_str()).collect();
+    assert_eq!(names, vec!["rel.part01.rar", "rel.part02.rar"]);
+    assert!(
+        !files[0].completed,
+        "rel.part01.rar must be reset to incomplete"
+    );
+    assert!(
+        !files[1].completed,
+        "rel.part02.rar must be reset to incomplete"
+    );
+
+    for (fidx, prefix) in [(0usize, "sup-p1"), (1usize, "sup-p2")] {
+        let segs = store.get_file_segments(&job.nzo_id, fidx).unwrap();
+        assert_eq!(segs.len(), 3);
+        assert!(
+            segs.iter().all(|s| s.state == SegmentState::Pending),
+            "all segments of file {fidx} must be pending"
+        );
+        for (i, seg) in segs.iter().enumerate() {
+            assert_eq!(seg.message_id, format!("{prefix}-{}@ex", i + 1));
+        }
+    }
+
+    let updated = store.get_job(&job.nzo_id).unwrap().unwrap();
+    assert_eq!(updated.bytes_downloaded, 0);
+}
+
+#[test]
+fn merge_retry_nzb_reuses_completed_rar_volume_on_same_source_supplemental() {
+    let dir = tempdir().unwrap();
+    let store = StateStore::open(dir.path().join("state.db")).unwrap();
+
+    let make_file = |filename: &str, segs: &[(u32, &str)], date: i64| crate::nzb::NzbFile {
+        poster: "p@ex".into(),
+        date,
+        subject: format!("\"{filename}\" yEnc (1/{})", segs.len()),
+        filename: filename.into(),
+        groups: vec!["alt.binaries.test".into()],
+        segments: segs
+            .iter()
+            .map(|(n, mid)| crate::nzb::NzbSegment {
+                number: *n,
+                bytes: 128,
+                message_id: (*mid).into(),
+            })
+            .collect(),
+    };
+
+    let orig = crate::nzb::NzbDocument {
+        meta: Default::default(),
+        files: vec![
+            make_file(
+                "rel.part01.rar",
+                &[(1, "same-p1-1@ex"), (2, "same-p1-2@ex")],
+                1_650_000_000,
+            ),
+            // Original NZB is missing seg 2 of rel.part02.rar
+            make_file("rel.part02.rar", &[(1, "same-p2-1@ex")], 1_650_000_000),
+        ],
+        content_hash: "h_p102_same_orig".into(),
+    };
+    let job = JobRecord {
+        nzo_id: "nzo_p102_rar_same".into(),
+        name: "RarSameSourceRetry".into(),
+        source: JobSource {
+            kind: "upload".into(),
+            origin: "orig.nzb".into(),
+            original_filename: Some("orig.nzb".into()),
+        },
+        category: "*".into(),
+        priority: Priority::Normal,
+        pp_level: PostProcessLevel::Unpack,
+        script: String::new(),
+        password: None,
+        status: JobStatus::Failed,
+        paused: false,
+        fail_message: "Missing segment 2 in rel.part02.rar".into(),
+        recovered_incomplete: false,
+        recovered_files: 0,
+        recovered_segments: 0,
+        warnings: Vec::new(),
+        content_hash: "h_p102_same_orig".into(),
+        failure_url: None,
+        work_dir: dir.path().join("work_p102_same"),
+        final_dir: None,
+        queue_order: 1,
+        created_at: 1_650_000_100,
+        completed_at: Some(1_650_000_200),
+        bytes_total: 384,
+        bytes_downloaded: 360,
+        post_date: Some(1_650_000_000),
+        retry_count: 0,
+        pre_check_done: false,
+        duplicate_of: None,
+        published: false,
+        stage_log: Vec::new(),
+    };
+    store.insert_job(&job, &orig).unwrap();
+
+    // `rel.part01.rar`: completed & all segments verified.
+    store
+        .mark_segment_verified(&job.nzo_id, 0, 1, 0, 120, 1)
+        .unwrap();
+    store
+        .mark_segment_verified(&job.nzo_id, 0, 2, 120, 120, 2)
+        .unwrap();
+    store
+        .update_job_file_meta(&job.nzo_id, 0, Some(240), Some(0x3333_4444), true)
+        .unwrap();
+
+    // `rel.part02.rar`: seg 1 verified, file incomplete.
+    store
+        .mark_segment_verified(&job.nzo_id, 1, 1, 0, 120, 3)
+        .unwrap();
+
+    // Same-source supplemental NZB: `rel.part01.rar` shares exact Message-IDs, `rel.part02.rar` adds seg 2.
+    let sup = crate::nzb::NzbDocument {
+        meta: Default::default(),
+        files: vec![
+            make_file(
+                "rel.part01.rar",
+                &[(1, "same-p1-1@ex"), (2, "same-p1-2@ex")],
+                1_650_000_000,
+            ),
+            make_file(
+                "rel.part02.rar",
+                &[(1, "same-p2-1@ex"), (2, "same-p2-2@ex")],
+                1_650_000_000,
+            ),
+        ],
+        content_hash: "h_p102_same_sup".into(),
+    };
+
+    let (added, replaced) = store.merge_retry_nzb_detailed(&job.nzo_id, &sup).unwrap();
+    assert_eq!(
+        added, 1,
+        "only missing seg 2 of rel.part02.rar should be queued"
+    );
+    assert!(
+        replaced.is_empty(),
+        "same-source RAR retry must not mark any volume for replacement: {replaced:?}"
+    );
+
+    let files = store.get_job_files(&job.nzo_id).unwrap();
+    assert_eq!(files.len(), 2);
+    assert!(
+        files[0].completed,
+        "same-source rel.part01.rar must stay completed"
+    );
+
+    let p1_segs = store.get_file_segments(&job.nzo_id, 0).unwrap();
+    assert_eq!(p1_segs.len(), 2);
+    assert!(p1_segs.iter().all(|s| s.state == SegmentState::Verified));
+
+    let p2_segs = store.get_file_segments(&job.nzo_id, 1).unwrap();
+    assert_eq!(p2_segs.len(), 2);
+    assert_eq!(p2_segs[0].state, SegmentState::Verified);
+    assert_eq!(p2_segs[1].state, SegmentState::Pending);
+    assert_eq!(p2_segs[1].message_id, "same-p2-2@ex");
+}

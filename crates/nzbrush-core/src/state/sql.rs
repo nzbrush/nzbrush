@@ -405,6 +405,72 @@ pub(crate) fn normalized_filename_key(name: &str) -> String {
     name.replace('\\', "/").to_lowercase()
 }
 
+/// Returns `true` for any archive, split-archive volume, or parity/checksum filename
+/// (matched case-insensitively on its basename) whose bytes cannot safely be mixed
+/// across incompatible releases.
+pub(super) fn is_archive_or_split_member_filename(filename: &str) -> bool {
+    let leaf = filename.rsplit(['/', '\\']).next().unwrap_or(filename);
+    let Some((stem, ext)) = leaf.rsplit_once('.') else {
+        return false;
+    };
+    if stem.is_empty() || ext.is_empty() {
+        return false;
+    }
+    let ext = ext.to_ascii_lowercase();
+    if matches!(
+        ext.as_str(),
+        "rar"
+            | "rev"
+            | "7z"
+            | "zip"
+            | "tar"
+            | "tgz"
+            | "tbz2"
+            | "txz"
+            | "gz"
+            | "bz2"
+            | "xz"
+            | "lz4"
+            | "zst"
+            | "par2"
+            | "par"
+            | "sfv"
+            | "md5"
+            | "sha1"
+            | "sha256"
+    ) {
+        return true;
+    }
+    let bytes = ext.as_bytes();
+    if (3..=4).contains(&bytes.len()) && bytes.iter().all(u8::is_ascii_digit) {
+        return true;
+    }
+    bytes.len() >= 3
+        && (b'r'..=b'z').contains(&bytes[0])
+        && bytes[1..].iter().all(u8::is_ascii_digit)
+}
+
+pub(super) fn should_skip_verified_retry_file(
+    ef: &JobFileRecord,
+    file: &NzbFile,
+    new_nzb_name_counts: &HashMap<String, usize>,
+) -> bool {
+    let new_decl = file.declared_bytes();
+    let ref_bytes = ef.declared_bytes.max(ef.actual_total_size.unwrap_or(0));
+    ef.completed
+        && new_nzb_name_counts
+            .get(&normalized_filename_key(&file.filename))
+            .copied()
+            .unwrap_or(0)
+            == 1
+        && new_decl > 0
+        && ref_bytes > 0
+        && new_decl
+            .abs_diff(ref_bytes)
+            .checked_mul(10)
+            .is_some_and(|d| d <= ref_bytes.max(new_decl))
+}
+
 use crate::par2::split_dedup_stem_and_suffix;
 
 /// Deterministically deduplicate a job filename against `used_lower` (case-insensitive and
