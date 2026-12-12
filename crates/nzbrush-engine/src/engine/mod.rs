@@ -342,9 +342,9 @@ pub struct NzbEngine {
     active_download_ids: Mutex<HashSet<String>>,
     /// Resumed jobs currently feeding a local RAR volume, before starting their NNTP stream.
     local_unpack_ids: Mutex<HashSet<String>>,
-    /// Live Direct Unpack sessions of running downloads: consumed-volume counter and the set's
-    /// volume count when the NZB names a single RAR set.
-    direct_unpack_progress: Mutex<HashMap<String, DirectUnpackProgress>>,
+    /// Live Direct Unpack sessions of running downloads: consumed-volume counter, optional
+    /// single-set volume count, and active background OS worker teardown barriers.
+    pub(in crate::engine) direct_unpack_progress: DirectUnpackProgressMap,
     active_postproc_ids: Mutex<HashSet<String>>,
     /// Stop flags of running post-processing workers (see [`PostProcCancel`]).
     postproc_cancel: Mutex<HashMap<String, PostProcCancel>>,
@@ -450,9 +450,15 @@ impl NzbEngine {
     /// known, the current volume alone when it is not, `None` when Direct Unpack is idle.
     pub fn direct_unpack_progress(&self, nzo_id: &str) -> Option<String> {
         let guard = self.direct_unpack_progress.lock();
-        let (counter, total) = guard.get(nzo_id)?;
+        let (counter, total) = guard.get(nzo_id)?.live.as_ref()?;
         let done = counter.load(Ordering::Relaxed);
         format_direct_unpack_progress(done, *total)
+    }
+
+    /// Wait for any active background `nzbrush-direct-unpack` OS thread for `nzo_id` to
+    /// finish completely (including `DirectUnpacker::drop` / `_UNPACK_<nzo_id>` cleanup).
+    pub(in crate::engine) async fn await_direct_unpack_worker_exit(&self, nzo_id: &str) {
+        await_direct_unpack_worker_exit_in(&self.direct_unpack_progress, nzo_id).await;
     }
 
     /// API `cancel_pp`: abort the running post-processing of `nzo_id`. The worker stops at
@@ -1140,8 +1146,79 @@ impl Par2FetchProgress {
     }
 }
 
-/// Consumed-volume counter of a live Direct Unpack session and its set's volume count.
-type DirectUnpackProgress = (Arc<AtomicUsize>, Option<usize>);
+/// Completion barrier for a background `nzbrush-direct-unpack` OS thread.
+/// Signaled strictly after `run_direct_unpack_worker` and `DirectUnpacker::drop`
+/// (including `_UNPACK_<nzo_id>` removal) have completely finished.
+pub(in crate::engine) struct DirectUnpackWorkerBarrier {
+    done: AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl DirectUnpackWorkerBarrier {
+    pub(in crate::engine) fn new() -> Self {
+        Self {
+            done: AtomicBool::new(false),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    pub(in crate::engine) fn is_done(&self) -> bool {
+        self.done.load(Ordering::Acquire)
+    }
+
+    pub(in crate::engine) fn signal_done(&self) {
+        self.done.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    pub(in crate::engine) async fn wait(&self) {
+        if self.is_done() {
+            return;
+        }
+        let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.is_done() {
+            return;
+        }
+        notified.await;
+    }
+}
+
+/// Live Direct Unpack state for a job: consumed-volume counter and set volume count while
+/// downloading, plus teardown barriers for any spawned `nzbrush-direct-unpack` OS threads.
+#[derive(Default)]
+pub(in crate::engine) struct DirectUnpackProgress {
+    pub(in crate::engine) live: Option<(Arc<AtomicUsize>, Option<usize>)>,
+    pub(in crate::engine) barriers: Vec<Arc<DirectUnpackWorkerBarrier>>,
+}
+
+pub(in crate::engine) type DirectUnpackProgressMap = Mutex<HashMap<String, DirectUnpackProgress>>;
+
+pub(in crate::engine) async fn await_direct_unpack_worker_exit_in(
+    progress_map: &DirectUnpackProgressMap,
+    nzo_id: &str,
+) {
+    loop {
+        let pending: Vec<Arc<DirectUnpackWorkerBarrier>> = {
+            let mut guard = progress_map.lock();
+            let Some(entry) = guard.get_mut(nzo_id) else {
+                return;
+            };
+            entry.barriers.retain(|b| !b.is_done());
+            if entry.barriers.is_empty() {
+                if entry.live.is_none() {
+                    guard.remove(nzo_id);
+                }
+                return;
+            }
+            entry.barriers.clone()
+        };
+        for barrier in &pending {
+            barrier.wait().await;
+        }
+    }
+}
 
 fn format_direct_unpack_progress(done: usize, total: Option<usize>) -> Option<String> {
     if done == 0 {
@@ -1184,7 +1261,14 @@ struct DirectUnpackProgressGuard<'a> {
 
 impl Drop for DirectUnpackProgressGuard<'_> {
     fn drop(&mut self) {
-        self.map.lock().remove(&self.nzo_id);
+        let mut guard = self.map.lock();
+        if let Some(entry) = guard.get_mut(&self.nzo_id) {
+            entry.live = None;
+            entry.barriers.retain(|b| !b.is_done());
+            if entry.barriers.is_empty() {
+                guard.remove(&self.nzo_id);
+            }
+        }
     }
 }
 

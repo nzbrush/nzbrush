@@ -37,7 +37,10 @@ impl Drop for ExpiryDispatchGuard {
 impl NzbEngine {
     fn load_propagation_job_files(&self, nzo_id: &str) -> Result<Vec<JobFileRecord>> {
         #[cfg(test)]
-        if self.propagation_post_date_fail_query.load(Ordering::Acquire) {
+        if self
+            .propagation_post_date_fail_query
+            .load(Ordering::Acquire)
+        {
             return Err(NzbError::Storage(
                 "injected job_files query failure".to_string(),
             ));
@@ -1159,6 +1162,7 @@ impl NzbEngine {
             })
             .unwrap_or_default();
         let job_id = job.nzo_id.clone();
+        self.await_direct_unpack_worker_exit(&job.nzo_id).await;
         let pp_span = tracing::error_span!("postproc", nzo_id = %job_id);
         let pp_outcome = {
             let pp = run_post_processing(

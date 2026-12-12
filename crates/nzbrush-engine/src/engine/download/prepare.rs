@@ -138,6 +138,7 @@ impl NzbEngine {
         dl_start: Instant,
         bytes_downloaded_at_start: u64,
     ) -> Result<DownloadPrepOutcome<'a>> {
+        self.await_direct_unpack_worker_exit(&job.nzo_id).await;
         std::fs::create_dir_all(&job.work_dir)?;
         self.pool.allow_backup_auth_probe_for_new_job();
         let cooldown_warnings_at_start = self.pool.active_backup_auth_cooldown_warnings();
@@ -259,6 +260,7 @@ impl NzbEngine {
                 {
                     Some(st)
                 } else {
+                    st.unpacker.detach_unpack_dir();
                     drop(st);
                     None
                 }
@@ -291,7 +293,10 @@ impl NzbEngine {
                 ))
             }
         } else {
-            drop(cached_du);
+            if let Some(mut st) = cached_du {
+                st.unpacker.detach_unpack_dir();
+                drop(st);
+            }
             None
         };
         let du_total_vols = single_rar_set_volume_count(
@@ -316,11 +321,14 @@ impl NzbEngine {
             du_tracker,
             next_du_order,
             completed_for_du,
+            Some(&self.direct_unpack_progress),
         );
         let du_progress = du_session.progress_handle().map(|handle| {
             self.direct_unpack_progress
                 .lock()
-                .insert(job.nzo_id.clone(), (handle, du_total_vols));
+                .entry(job.nzo_id.clone())
+                .or_default()
+                .live = Some((handle, du_total_vols));
             DirectUnpackProgressGuard {
                 map: &self.direct_unpack_progress,
                 nzo_id: job.nzo_id.clone(),

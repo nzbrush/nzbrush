@@ -14,6 +14,12 @@ impl NzbEngine {
         &self,
         job: &mut JobRecord,
     ) -> Result<DownloadPhaseOutcome> {
+        let res = self.download_job_files_inner(job).await;
+        self.await_direct_unpack_worker_exit(&job.nzo_id).await;
+        res
+    }
+
+    async fn download_job_files_inner(&self, job: &mut JobRecord) -> Result<DownloadPhaseOutcome> {
         const DB_BATCH_SIZE: usize = 512;
         const DB_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
         const DIRECT_WRITE_FLUSH_THRESHOLD: usize = 4 * 1024 * 1024; // 4 MiB sequential flush

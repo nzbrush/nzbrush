@@ -72,11 +72,22 @@ enum WorkerExit {
     Paused(Box<PausedWorkerExit>),
 }
 
+struct BarrierExitGuard {
+    barrier: Arc<DirectUnpackWorkerBarrier>,
+}
+
+impl Drop for BarrierExitGuard {
+    fn drop(&mut self) {
+        self.barrier.signal_done();
+    }
+}
+
 struct ActiveWorker {
     cmd_tx: Option<std_mpsc::Sender<WorkerCommand>>,
     shared: Arc<WorkerShared>,
     done_rx: Option<oneshot::Receiver<WorkerExit>>,
     progress: Arc<AtomicUsize>,
+    _barrier: Arc<DirectUnpackWorkerBarrier>,
 }
 
 /// Asynchronous coordinator offloading `DirectUnpacker` disk probes, RAR4/RAR5 header parsing,
@@ -99,6 +110,7 @@ impl DirectUnpackSession {
         du_tracker: DirectUnpackTracker,
         next_du_order: usize,
         completed_for_du: BTreeMap<usize, Option<PathBuf>>,
+        progress_map: Option<&DirectUnpackProgressMap>,
     ) -> Self {
         Self::new_with_shared(
             nzo_id,
@@ -107,6 +119,7 @@ impl DirectUnpackSession {
             next_du_order,
             completed_for_du,
             Arc::new(WorkerShared::new()),
+            progress_map,
         )
     }
 
@@ -117,6 +130,7 @@ impl DirectUnpackSession {
         next_du_order: usize,
         completed_for_du: BTreeMap<usize, Option<PathBuf>>,
         shared: Arc<WorkerShared>,
+        progress_map: Option<&DirectUnpackProgressMap>,
     ) -> Self {
         let enabled = du_tracker.enabled;
         let total_vols = du_tracker.total_vols;
@@ -130,6 +144,23 @@ impl DirectUnpackSession {
                 disabled_tracker: Some(du_tracker),
                 worker: None,
             };
+        };
+
+        let barrier = Arc::new(DirectUnpackWorkerBarrier::new());
+        if let Some(map) = progress_map {
+            let mut guard = map.lock();
+            guard.retain(|_, entry| {
+                entry.barriers.retain(|b| !b.is_done());
+                entry.live.is_some() || !entry.barriers.is_empty()
+            });
+            guard
+                .entry(nzo_id.to_string())
+                .or_default()
+                .barriers
+                .push(Arc::clone(&barrier));
+        }
+        let exit_guard = BarrierExitGuard {
+            barrier: Arc::clone(&barrier),
         };
 
         let progress = du.progress_handle();
@@ -146,26 +177,29 @@ impl DirectUnpackSession {
         match std::thread::Builder::new()
             .name("nzbrush-direct-unpack".into())
             .spawn(move || {
-                let Some((du, tracker)) = init_for_thread.lock().take() else {
-                    return;
-                };
-                tracing::dispatcher::with_default(&dispatch, || {
-                    let span = tracing::error_span!(
-                        parent: &parent_span,
-                        "direct_unpack",
-                        nzo_id = %nzo_id_owned
-                    );
-                    let _enter = span.enter();
-                    run_direct_unpack_worker(
-                        nzo_id_owned,
-                        du,
-                        tracker,
-                        initial_order,
-                        cmd_rx,
-                        shared_for_thread,
-                        done_tx,
-                    );
-                });
+                let _exit_guard = exit_guard;
+                {
+                    let Some((du, tracker)) = init_for_thread.lock().take() else {
+                        return;
+                    };
+                    tracing::dispatcher::with_default(&dispatch, || {
+                        let span = tracing::error_span!(
+                            parent: &parent_span,
+                            "direct_unpack",
+                            nzo_id = %nzo_id_owned
+                        );
+                        let _enter = span.enter();
+                        run_direct_unpack_worker(
+                            nzo_id_owned,
+                            du,
+                            tracker,
+                            initial_order,
+                            cmd_rx,
+                            shared_for_thread,
+                            done_tx,
+                        );
+                    });
+                }
             }) {
             Ok(_join_handle) => Self {
                 enabled: true,
@@ -179,6 +213,7 @@ impl DirectUnpackSession {
                     shared,
                     done_rx: Some(done_rx),
                     progress,
+                    _barrier: barrier,
                 }),
             },
             Err(e) => {
@@ -195,9 +230,22 @@ impl DirectUnpackSession {
                         du.abort("Failed to spawn Direct Unpack background thread");
                         let du_opt = Some(du);
                         tr.observe(nzo_id, &du_opt, "<spawn>");
+                        if let Some(mut du) = du_opt {
+                            du.detach_unpack_dir();
+                            drop(du);
+                        }
                         tr
                     })
                     .unwrap_or_else(|| DirectUnpackTracker::new(false, total_vols));
+                if let Some(map) = progress_map {
+                    let mut guard = map.lock();
+                    if let Some(entry) = guard.get_mut(nzo_id) {
+                        entry.barriers.retain(|b| !b.is_done());
+                        if entry.live.is_none() && entry.barriers.is_empty() {
+                            guard.remove(nzo_id);
+                        }
+                    }
+                }
                 Self {
                     enabled: false,
                     total_vols,
@@ -316,7 +364,10 @@ impl DirectUnpackSession {
         };
 
         *worker.shared.shutdown_mode.lock() = ShutdownMode::Pause;
-        worker.shared.stop_immediately.store(true, Ordering::Release);
+        worker
+            .shared
+            .stop_immediately
+            .store(true, Ordering::Release);
         drop(worker.cmd_tx.take());
 
         if let Some(done_rx) = worker.done_rx.take() {
@@ -411,7 +462,10 @@ impl DirectUnpackSession {
         };
 
         *worker.shared.shutdown_mode.lock() = ShutdownMode::AbortAndDrop;
-        worker.shared.stop_immediately.store(true, Ordering::Release);
+        worker
+            .shared
+            .stop_immediately
+            .store(true, Ordering::Release);
         drop(worker.cmd_tx.take());
 
         if let Some(done_rx) = worker.done_rx.take() {
@@ -433,7 +487,10 @@ impl Drop for DirectUnpackSession {
     fn drop(&mut self) {
         if let Some(mut worker) = self.worker.take() {
             *worker.shared.shutdown_mode.lock() = ShutdownMode::AbortAndDrop;
-            worker.shared.stop_immediately.store(true, Ordering::Release);
+            worker
+                .shared
+                .stop_immediately
+                .store(true, Ordering::Release);
             drop(worker.cmd_tx.take());
         }
     }
@@ -583,7 +640,10 @@ fn run_direct_unpack_worker(
             }
             if let Some(ref mut du) = du_opt {
                 if du.is_aborted() {
-                    drop(du_opt.take());
+                    if let Some(mut aborted_du) = du_opt.take() {
+                        aborted_du.detach_unpack_dir();
+                        drop(aborted_du);
+                    }
                 } else {
                     du.flush_active_files();
                 }
@@ -616,7 +676,10 @@ fn run_direct_unpack_worker(
             let abort_reason = du_opt
                 .as_ref()
                 .and_then(|du| du.abort_reason().map(str::to_string));
-            drop(du_opt.take());
+            if let Some(mut du) = du_opt.take() {
+                du.detach_unpack_dir();
+                drop(du);
+            }
             let _ = done_tx.send(WorkerExit::Finished(Box::new(DirectUnpackFinalState {
                 was_started,
                 was_aborted,
@@ -705,6 +768,7 @@ mod tests {
             0,
             BTreeMap::new(),
             Arc::clone(&shared),
+            None,
         );
         let progress = session.progress_handle().expect("progress handle");
 
@@ -772,11 +836,8 @@ mod tests {
         let unpack_dir = tmp.path().join("_UNPACK_nzo_ooo");
 
         let shared = Arc::new(WorkerShared::new());
-        let du = DirectUnpacker::with_password_strings(
-            unpack_dir,
-            false,
-            vec!["secret-pw".to_string()],
-        );
+        let du =
+            DirectUnpacker::with_password_strings(unpack_dir, false, vec!["secret-pw".to_string()]);
         let tracker = DirectUnpackTracker::new(true, 3);
         let mut session = DirectUnpackSession::new_with_shared(
             "nzo_ooo",
@@ -785,6 +846,7 @@ mod tests {
             0,
             BTreeMap::new(),
             Arc::clone(&shared),
+            None,
         );
 
         // Complete out of order: 2, then 0, then 1.
@@ -798,7 +860,9 @@ mod tests {
         assert_eq!(session.next_du_order(), 3);
 
         let local_unpack_ids = Mutex::new(HashSet::new());
-        let final_state = session.finish_and_commit(&local_unpack_ids, "nzo_ooo").await;
+        let final_state = session
+            .finish_and_commit(&local_unpack_ids, "nzo_ooo")
+            .await;
         assert!(final_state.was_started);
         assert!(!final_state.was_aborted);
         assert_eq!(*shared.test_fed_orders.lock(), vec![0, 1, 2]);
@@ -843,6 +907,7 @@ mod tests {
             0,
             BTreeMap::new(),
             Arc::clone(&shared1),
+            None,
         );
 
         // Queue volumes 0, 1, 2 (leaving 3 for after resume); wait until vol 0 unpacked on worker
@@ -893,6 +958,7 @@ mod tests {
             next_du_order,
             completed_for_du,
             Arc::clone(&shared2),
+            None,
         );
         session2.drain_ready();
         session2.record_completed_volume(3, &vols[3].0, Some(vols[3].1.clone()));
@@ -943,6 +1009,7 @@ mod tests {
             0,
             BTreeMap::new(),
             Arc::clone(&shared),
+            None,
         );
 
         // Queue volumes 0, 1, 2; wait until vol 0 creates `_UNPACK_nzo_abort/movie.bin`.
@@ -957,10 +1024,7 @@ mod tests {
         assert!(unpack_dir.exists());
 
         // Abort due to corrupt volume 3 while volumes 1 & 2 are still sitting in `cmd_rx`!
-        session.abort(
-            "Incomplete/corrupt volume requires PAR2 repair",
-            &vols[3].0,
-        );
+        session.abort("Incomplete/corrupt volume requires PAR2 repair", &vols[3].0);
         session.record_completed_volume(3, &vols[3].0, None);
         {
             let (lock, cvar) = &*abort_signaled;
@@ -1001,6 +1065,7 @@ mod tests {
             DirectUnpackTracker::new(true, 4),
             0,
             BTreeMap::new(),
+            None,
         );
         let progress2 = session_drop.progress_handle().unwrap();
         session_drop.record_completed_volume(0, &vols[0].0, Some(vols[0].1.clone()));
@@ -1019,5 +1084,336 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn session_drop_and_immediate_reentry_awaits_worker_teardown_without_race_deletion() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = NzbEngine::new(Config::with_base_dir(tmp.path().join("data"))).unwrap();
+        let (expected, vols) = make_rar_volumes(&tmp.path().join("vols"), 3, 192 * 1024);
+        let nzo_id = "nzo_reentry_race";
+        let work_dir = tmp.path().join("work");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let unpack_dir = work_dir.join(format!("_UNPACK_{nzo_id}"));
+
+        // Gate Session #1 at volume 2 (`order_idx == 1`) AFTER volume 1 (`order_idx == 0`)
+        // has already extracted partial `movie.bin` into `_UNPACK_<nzo_id>`.
+        let entered_vol1 = Arc::new(Barrier::new(2));
+        let release_vol1 = Arc::new((StdMutex::new(false), Condvar::new()));
+        let ev1 = Arc::clone(&entered_vol1);
+        let rv1 = Arc::clone(&release_vol1);
+
+        let mut shared1 = WorkerShared::new();
+        shared1.test_on_before_volume = Some(Arc::new(move |order_idx| {
+            if order_idx == 1 {
+                ev1.wait();
+                let (lock, cvar) = &*rv1;
+                let mut released = lock.lock().unwrap();
+                while !*released {
+                    released = cvar.wait(released).unwrap();
+                }
+            }
+        }));
+        let shared1 = Arc::new(shared1);
+
+        let du1 = DirectUnpacker::with_password_strings(
+            unpack_dir.clone(),
+            false,
+            vec!["secret-pw".to_string()],
+        );
+        let mut session1 = DirectUnpackSession::new_with_shared(
+            nzo_id,
+            Some(du1),
+            DirectUnpackTracker::new(true, vols.len()),
+            0,
+            BTreeMap::new(),
+            Arc::clone(&shared1),
+            Some(&engine.direct_unpack_progress),
+        );
+        session1.record_completed_volume(0, &vols[0].0, Some(vols[0].1.clone()));
+        session1.record_completed_volume(1, &vols[1].0, Some(vols[1].1.clone()));
+
+        tokio::task::spawn_blocking(move || {
+            entered_vol1.wait();
+        })
+        .await
+        .unwrap();
+        assert!(
+            unpack_dir.join("movie.bin").is_file(),
+            "Session #1 must have written partial movie.bin before blocking on volume 2"
+        );
+
+        // Drop Session #1 mid-flight (simulating `?` early error return or aborted Tokio task).
+        drop(session1);
+
+        // Immediately spawn re-entry attempt #2 on the exact same `_UNPACK_<nzo_id>`, gated by
+        // `await_direct_unpack_worker_exit` just like `prepare_download_phase` / `download_job_files`.
+        let barrier_completed = Arc::new(AtomicBool::new(false));
+        let barrier_completed_for_task = Arc::clone(&barrier_completed);
+        let engine_for_reentry = Arc::clone(&engine);
+        let unpack_dir_for_reentry = unpack_dir.clone();
+        let work_dir_for_reentry = work_dir.clone();
+        let vols_for_reentry = vols.clone();
+        let reentry_task = tokio::spawn(async move {
+            engine_for_reentry
+                .await_direct_unpack_worker_exit(nzo_id)
+                .await;
+            barrier_completed_for_task.store(true, Ordering::Release);
+
+            // Session #1's `DirectUnpacker::drop` (including detach + `remove_dir_all`) MUST have
+            // completely finished before `await_direct_unpack_worker_exit` returned.
+            assert!(
+                !unpack_dir_for_reentry.exists(),
+                "old _UNPACK_ must already be removed before re-entry proceeds"
+            );
+            let leftover_unpack: Vec<_> = std::fs::read_dir(&work_dir_for_reentry)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with("_UNPACK_"))
+                .collect();
+            assert!(
+                leftover_unpack.is_empty(),
+                "no _UNPACK_ or _UNPACK_DEAD_ directory may remain: {leftover_unpack:?}"
+            );
+
+            let du2 = DirectUnpacker::with_password_strings(
+                unpack_dir_for_reentry,
+                false,
+                vec!["secret-pw".to_string()],
+            );
+            let mut session2 = DirectUnpackSession::new(
+                nzo_id,
+                Some(du2),
+                DirectUnpackTracker::new(true, vols_for_reentry.len()),
+                0,
+                BTreeMap::new(),
+                Some(&engine_for_reentry.direct_unpack_progress),
+            );
+            for (idx, (name, path)) in vols_for_reentry.iter().enumerate() {
+                session2.record_completed_volume(idx, name, Some(path.clone()));
+            }
+            let final_state = session2
+                .finish_and_commit(&engine_for_reentry.local_unpack_ids, nzo_id)
+                .await;
+            engine_for_reentry
+                .await_direct_unpack_worker_exit(nzo_id)
+                .await;
+            final_state
+        });
+
+        // Hold worker #1 blocked for 50ms and verify re-entry is still waiting on the barrier.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !barrier_completed.load(Ordering::Acquire),
+            "await_direct_unpack_worker_exit must block while worker #1 is still in-flight"
+        );
+
+        {
+            let (lock, cvar) = &*release_vol1;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+
+        let final_state2 = reentry_task.await.unwrap();
+        assert!(final_state2.was_started && !final_state2.was_aborted);
+        let report2 = final_state2
+            .report
+            .expect("Session #2 DirectUnpack report must commit cleanly");
+        assert_eq!(report2.extracted_files.len(), 1);
+        assert!(
+            unpack_dir.join("movie.bin").is_file(),
+            "Session #2's extracted file in _UNPACK_<nzo_id> must survive 100% intact"
+        );
+        assert_eq!(
+            std::fs::read(&report2.extracted_files[0]).unwrap(),
+            expected
+        );
+        assert!(!engine.direct_unpack_progress.lock().contains_key(nzo_id));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn download_job_files_error_and_all_exit_modes_await_worker_teardown_cleanly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+        cfg.direct_unpack = true;
+        let engine = NzbEngine::new(cfg).unwrap();
+        let (expected, vols) = make_rar_volumes(&tmp.path().join("vols"), 3, 192 * 1024);
+
+        // 1. Normal completion (`finish_and_commit`) + `await_direct_unpack_worker_exit`
+        {
+            let id = "nzo_exit_normal";
+            let unpack_dir = tmp.path().join(format!("_UNPACK_{id}"));
+            let du = DirectUnpacker::with_password_strings(
+                unpack_dir.clone(),
+                false,
+                vec!["secret-pw".to_string()],
+            );
+            let mut session = DirectUnpackSession::new(
+                id,
+                Some(du),
+                DirectUnpackTracker::new(true, vols.len()),
+                0,
+                BTreeMap::new(),
+                Some(&engine.direct_unpack_progress),
+            );
+            for (idx, (name, path)) in vols.iter().enumerate() {
+                session.record_completed_volume(idx, name, Some(path.clone()));
+            }
+            let st = session
+                .finish_and_commit(&engine.local_unpack_ids, id)
+                .await;
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                engine.await_direct_unpack_worker_exit(id),
+            )
+            .await
+            .expect("normal exit barrier must not hang");
+            let report = st.report.expect("committed report");
+            assert_eq!(std::fs::read(&report.extracted_files[0]).unwrap(), expected);
+            assert!(!engine.direct_unpack_progress.lock().contains_key(id));
+        }
+
+        // 2. Pause (`pause_and_into_parts`) + `await_direct_unpack_worker_exit`
+        {
+            let id = "nzo_exit_pause";
+            let unpack_dir = tmp.path().join(format!("_UNPACK_{id}"));
+            let du = DirectUnpacker::with_password_strings(
+                unpack_dir.clone(),
+                false,
+                vec!["secret-pw".to_string()],
+            );
+            let mut session = DirectUnpackSession::new(
+                id,
+                Some(du),
+                DirectUnpackTracker::new(true, vols.len()),
+                0,
+                BTreeMap::new(),
+                Some(&engine.direct_unpack_progress),
+            );
+            session.record_completed_volume(0, &vols[0].0, Some(vols[0].1.clone()));
+            let progress = session.progress_handle().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while progress.load(Ordering::Relaxed) < 1 {
+                assert!(Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let (paused_du, _, _, _) = session.pause_and_into_parts().await;
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                engine.await_direct_unpack_worker_exit(id),
+            )
+            .await
+            .expect("pause exit barrier must not hang");
+            assert!(paused_du.is_some());
+            assert!(unpack_dir.join("movie.bin").is_file());
+            assert!(!engine.direct_unpack_progress.lock().contains_key(id));
+            drop(paused_du);
+        }
+
+        // 3. Explicit abort (`abort_and_shutdown`) + `await_direct_unpack_worker_exit`
+        {
+            let id = "nzo_exit_abort";
+            let unpack_dir = tmp.path().join(format!("_UNPACK_{id}"));
+            let du = DirectUnpacker::with_password_strings(
+                unpack_dir.clone(),
+                false,
+                vec!["secret-pw".to_string()],
+            );
+            let mut session = DirectUnpackSession::new(
+                id,
+                Some(du),
+                DirectUnpackTracker::new(true, vols.len()),
+                0,
+                BTreeMap::new(),
+                Some(&engine.direct_unpack_progress),
+            );
+            session.record_completed_volume(0, &vols[0].0, Some(vols[0].1.clone()));
+            let progress = session.progress_handle().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while progress.load(Ordering::Relaxed) < 1 {
+                assert!(Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let _ = session.abort_and_shutdown().await;
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                engine.await_direct_unpack_worker_exit(id),
+            )
+            .await
+            .expect("abort exit barrier must not hang");
+            assert!(!unpack_dir.exists());
+            assert!(!engine.direct_unpack_progress.lock().contains_key(id));
+        }
+
+        // 4. End-to-end `download_job_files` early `?` error return awaits worker teardown
+        // synchronously before returning to the caller.
+        let vol0_len = std::fs::metadata(&vols[0].1).unwrap().len();
+        let vol1_len = std::fs::metadata(&vols[1].1).unwrap().len();
+        let nzb_xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+  <file poster="tester" date="1700000000" subject="rel [1/2] - &quot;rel.part1.rar&quot; yEnc (1/1)">
+    <groups><group>alt.binaries.test</group></groups>
+    <segments>
+      <segment bytes="{vol0_len}" number="1">seg1@nzbrush.invalid</segment>
+    </segments>
+  </file>
+  <file poster="tester" date="1700000000" subject="rel [2/2] - &quot;rel.part2.rar&quot; yEnc (1/1)">
+    <groups><group>alt.binaries.test</group></groups>
+    <segments>
+      <segment bytes="{vol1_len}" number="1">seg2@nzbrush.invalid</segment>
+    </segments>
+  </file>
+</nzb>"#
+        );
+        let add = engine
+            .add_nzb_bytes(
+                "rel.nzb",
+                nzb_xml.as_bytes(),
+                AddJobOptions {
+                    name: Some("RelTearDownJob".into()),
+                    password: Some("secret-pw".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let nzo_id = add.nzo_ids[0].clone();
+        let mut job = engine.get_job(&nzo_id).unwrap().unwrap();
+        std::fs::create_dir_all(&job.work_dir).unwrap();
+        let files = engine.get_job_files(&nzo_id).unwrap();
+        let part1 = files
+            .iter()
+            .find(|f| f.filename == "rel.part1.rar")
+            .unwrap();
+        std::fs::copy(&vols[0].1, job.work_dir.join("rel.part1.rar")).unwrap();
+        engine
+            .update_job_file_meta(&nzo_id, part1.file_index, Some(vol0_len), None, true)
+            .unwrap();
+
+        // Force `admit_next_pending_file` for `rel.part2.rar` inside `stream_loop` to exit via `?`
+        // right after `prepare_download_phase` has spawned `DirectUnpackSession` and enqueued
+        // pre-completed `rel.part1.rar` onto the background OS thread.
+        engine.open_handles_sem.close();
+        let res = tokio::time::timeout(Duration::from_secs(5), engine.download_job_files(&mut job))
+            .await
+            .expect("download_job_files error teardown must not hang");
+        assert!(matches!(res, Err(NzbError::Storage(_))));
+
+        let unpack_dir = job.work_dir.join(format!("_UNPACK_{nzo_id}"));
+        assert!(
+            !unpack_dir.exists(),
+            "_UNPACK_<nzo_id> must already be removed before download_job_files returns Err"
+        );
+        let leftover: Vec<_> = std::fs::read_dir(&job.work_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("_UNPACK_"))
+            .collect();
+        assert!(
+            leftover.is_empty(),
+            "no _UNPACK_DEAD_ may remain: {leftover:?}"
+        );
+        assert!(!engine.direct_unpack_progress.lock().contains_key(&nzo_id));
     }
 }
