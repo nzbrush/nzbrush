@@ -1,6 +1,20 @@
 use super::super::*;
 use super::{redact_braced_passwords, sanitize_log_filename};
 
+fn is_permanent_watch_ingest_error(err: &NzbError) -> bool {
+    match err {
+        NzbError::Parse(_)
+        | NzbError::Archive(_)
+        | NzbError::Config(_)
+        | NzbError::SecurityBoundary(_) => true,
+        NzbError::Io(io_err) => matches!(
+            io_err.kind(),
+            std::io::ErrorKind::InvalidData | std::io::ErrorKind::InvalidInput
+        ),
+        _ => false,
+    }
+}
+
 impl NzbEngine {
     // =========================================================================
     // Watch Folder, RSS, Indexers, Schedules
@@ -90,7 +104,7 @@ impl NzbEngine {
                     report.failed_files.push((cand.path, reason));
                 }
                 Err(e) => {
-                    if matches!(e, NzbError::Parse(_) | NzbError::Archive(_)) {
+                    if is_permanent_watch_ingest_error(&e) {
                         self.watch_scanner.record_rejected(&cand.path);
                     } else {
                         self.watch_scanner.clear_candidate(&cand.path);
@@ -246,7 +260,7 @@ impl NzbEngine {
                     script: eval.script.clone().or_else(|| feed.script.clone()),
                     priority: eval.priority.or(feed.priority),
                     source_kind: "rss".into(),
-                    source_origin: format!("{}:{}", feed.name, entry.url),
+                    source_origin: redact_url_secrets(&entry.url),
                     ..Default::default()
                 };
 
@@ -378,7 +392,7 @@ impl NzbEngine {
                 script: eval.script.clone().or_else(|| feed.script.clone()),
                 priority: eval.priority.or(feed.priority),
                 source_kind: "rss".into(),
-                source_origin: format!("{}:{}", feed.name, item.url),
+                source_origin: redact_url_secrets(&item.url),
                 ..Default::default()
             };
             if let Ok(out) = self.add_nzb_url(&item.url, opts).await {
@@ -501,5 +515,46 @@ impl NzbEngine {
             }
         }
         Ok(count)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_permanent_watch_ingest_error;
+    use nzbrush_core::error::NzbError;
+    use std::io::{Error as IoError, ErrorKind};
+
+    #[test]
+    fn permanent_vs_transient_watch_ingest_error_classification() {
+        for perm in [
+            NzbError::Parse("bad xml".into()),
+            NzbError::Archive("corrupt zip".into()),
+            NzbError::Config("script_dir is not configured".into()),
+            NzbError::SecurityBoundary("invalid script name".into()),
+            NzbError::Io(IoError::new(ErrorKind::InvalidData, "bad stream")),
+            NzbError::Io(IoError::new(ErrorKind::InvalidInput, "corrupt deflate")),
+        ] {
+            assert!(
+                is_permanent_watch_ingest_error(&perm),
+                "expected permanent rejection for {perm:?}"
+            );
+        }
+
+        for transient in [
+            NzbError::Io(IoError::new(ErrorKind::PermissionDenied, "locked")),
+            NzbError::Io(IoError::new(ErrorKind::StorageFull, "enospc")),
+            NzbError::Io(IoError::new(ErrorKind::NotFound, "enoent")),
+            NzbError::Io(IoError::new(ErrorKind::Interrupted, "eintr")),
+            NzbError::Io(IoError::new(ErrorKind::WouldBlock, "eagain")),
+            NzbError::Io(IoError::new(ErrorKind::TimedOut, "etimedout")),
+            NzbError::Database("busy".into()),
+            NzbError::Cancelled,
+            NzbError::DiskFull("full".into()),
+        ] {
+            assert!(
+                !is_permanent_watch_ingest_error(&transient),
+                "expected transient retry for {transient:?}"
+            );
+        }
     }
 }

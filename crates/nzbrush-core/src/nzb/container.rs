@@ -225,7 +225,9 @@ fn extract_zip_container(filename: &str, data: &[u8]) -> Result<Vec<ExtractedNzb
         if elower.ends_with(".nzb") {
             let mut header = [0; 4];
             let length = entry.size().min(4) as usize;
-            entry.read_exact(&mut header[..length])?;
+            entry
+                .read_exact(&mut header[..length])
+                .map_err(|e| NzbError::Archive(format!("ZIP read error on '{ename}': {e}")))?;
             if crate::archive::is_appledouble(&ename, &header[..length]) {
                 continue;
             }

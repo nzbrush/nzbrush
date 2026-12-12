@@ -1186,3 +1186,215 @@ async fn rss_preview_matches_actual_enqueue_category_resolution() {
 
     srv.abort();
 }
+
+fn build_corrupt_deflate_zip_bytes() -> Vec<u8> {
+    let entry_name = b"corrupt.nzb";
+    let corrupt_payload = [0xFFu8; 16];
+    let comp_size = corrupt_payload.len() as u32;
+    let uncomp_size = 64u32;
+    let crc32 = 0x1234_5678u32;
+    let name_len = entry_name.len() as u16;
+
+    let mut zip_bytes = Vec::new();
+    zip_bytes.extend_from_slice(&[0x50, 0x4B, 0x03, 0x04]);
+    zip_bytes.extend_from_slice(&20u16.to_le_bytes());
+    zip_bytes.extend_from_slice(&0u16.to_le_bytes());
+    zip_bytes.extend_from_slice(&8u16.to_le_bytes()); // Deflate
+    zip_bytes.extend_from_slice(&0u16.to_le_bytes());
+    zip_bytes.extend_from_slice(&0u16.to_le_bytes());
+    zip_bytes.extend_from_slice(&crc32.to_le_bytes());
+    zip_bytes.extend_from_slice(&comp_size.to_le_bytes());
+    zip_bytes.extend_from_slice(&uncomp_size.to_le_bytes());
+    zip_bytes.extend_from_slice(&name_len.to_le_bytes());
+    zip_bytes.extend_from_slice(&0u16.to_le_bytes());
+    zip_bytes.extend_from_slice(entry_name);
+    zip_bytes.extend_from_slice(&corrupt_payload);
+
+    let cd_offset = zip_bytes.len() as u32;
+    zip_bytes.extend_from_slice(&[0x50, 0x4B, 0x01, 0x02]);
+    zip_bytes.extend_from_slice(&20u16.to_le_bytes());
+    zip_bytes.extend_from_slice(&20u16.to_le_bytes());
+    zip_bytes.extend_from_slice(&0u16.to_le_bytes());
+    zip_bytes.extend_from_slice(&8u16.to_le_bytes());
+    zip_bytes.extend_from_slice(&0u16.to_le_bytes());
+    zip_bytes.extend_from_slice(&0u16.to_le_bytes());
+    zip_bytes.extend_from_slice(&crc32.to_le_bytes());
+    zip_bytes.extend_from_slice(&comp_size.to_le_bytes());
+    zip_bytes.extend_from_slice(&uncomp_size.to_le_bytes());
+    zip_bytes.extend_from_slice(&name_len.to_le_bytes());
+    zip_bytes.extend_from_slice(&0u16.to_le_bytes());
+    zip_bytes.extend_from_slice(&0u16.to_le_bytes());
+    zip_bytes.extend_from_slice(&0u16.to_le_bytes());
+    zip_bytes.extend_from_slice(&0u16.to_le_bytes());
+    zip_bytes.extend_from_slice(&0u32.to_le_bytes());
+    zip_bytes.extend_from_slice(&0u32.to_le_bytes());
+    zip_bytes.extend_from_slice(entry_name);
+    let cd_size = (zip_bytes.len() as u32) - cd_offset;
+
+    zip_bytes.extend_from_slice(&[0x50, 0x4B, 0x05, 0x06]);
+    zip_bytes.extend_from_slice(&0u16.to_le_bytes());
+    zip_bytes.extend_from_slice(&0u16.to_le_bytes());
+    zip_bytes.extend_from_slice(&1u16.to_le_bytes());
+    zip_bytes.extend_from_slice(&1u16.to_le_bytes());
+    zip_bytes.extend_from_slice(&cd_size.to_le_bytes());
+    zip_bytes.extend_from_slice(&cd_offset.to_le_bytes());
+    zip_bytes.extend_from_slice(&0u16.to_le_bytes());
+    zip_bytes
+}
+
+#[tokio::test]
+async fn watch_scan_caches_corrupt_deflate_zip_and_pre_script_config_error_as_rejected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let watch_dir = tmp.path().join("watch");
+    std::fs::create_dir_all(&watch_dir).unwrap();
+
+    // 1. Corrupt-deflate `.zip` fails once on the ingest pass and is cached as rejected
+    //    across subsequent two-pass stability scans (no infinite retry loop).
+    let mut cfg = Config::with_base_dir(tmp.path().join("data1"));
+    cfg.watch_dir = Some(watch_dir.clone());
+    let engine = NzbEngine::new(cfg).unwrap();
+
+    let corrupt_zip_path = watch_dir.join("corrupt_deflate.zip");
+    std::fs::write(&corrupt_zip_path, build_corrupt_deflate_zip_bytes()).unwrap();
+
+    let scan1 = engine.scan_watch_dir(true).await.unwrap();
+    assert_eq!(scan1.skipped_in_progress, vec![corrupt_zip_path.clone()]);
+    assert!(scan1.failed_files.is_empty());
+
+    let scan2 = engine.scan_watch_dir(true).await.unwrap();
+    assert_eq!(scan2.failed_files.len(), 1, "scan2 report: {scan2:?}");
+    assert_eq!(scan2.failed_files[0].0, corrupt_zip_path);
+    assert!(scan2.enqueued_jobs.is_empty());
+
+    let scan3 = engine.scan_watch_dir(true).await.unwrap();
+    assert!(
+        scan3.failed_files.is_empty() && scan3.skipped_in_progress.is_empty(),
+        "corrupt zip must stay cached as rejected on scan 3: {scan3:?}"
+    );
+    let scan4 = engine.scan_watch_dir(true).await.unwrap();
+    assert!(
+        scan4.failed_files.is_empty() && scan4.skipped_in_progress.is_empty(),
+        "corrupt zip must NOT retry on scan 4: {scan4:?}"
+    );
+
+    // 2. Watch file failing `pre_script` with `NzbError::Config` (`pre_script = Some("missing.sh")`,
+    //    unconfigured `script_dir`) is also cached as rejected and not retried forever until touched.
+    let watch_dir2 = tmp.path().join("watch2");
+    std::fs::create_dir_all(&watch_dir2).unwrap();
+    let mut cfg2 = Config::with_base_dir(tmp.path().join("data2"));
+    cfg2.watch_dir = Some(watch_dir2.clone());
+    cfg2.pre_script = Some("missing.sh".into());
+    cfg2.script_dir = None;
+    let engine2 = NzbEngine::new(cfg2).unwrap();
+
+    let valid_nzb = br#"<?xml version="1.0" encoding="UTF-8"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+  <file poster="p@test" date="1700000000" subject='"watch.bin" yEnc (1/1)'>
+    <groups><group>alt.binaries.test</group></groups>
+    <segments><segment bytes="512" number="1">watch-pre-err@test</segment></segments>
+  </file>
+</nzb>"#;
+    let pre_err_path = watch_dir2.join("pre_script_cfg_err.nzb");
+    std::fs::write(&pre_err_path, valid_nzb).unwrap();
+
+    let p_scan1 = engine2.scan_watch_dir(true).await.unwrap();
+    assert_eq!(p_scan1.skipped_in_progress, vec![pre_err_path.clone()]);
+    assert!(p_scan1.failed_files.is_empty());
+
+    let p_scan2 = engine2.scan_watch_dir(true).await.unwrap();
+    assert_eq!(p_scan2.failed_files.len(), 1, "p_scan2 report: {p_scan2:?}");
+    assert_eq!(p_scan2.failed_files[0].0, pre_err_path);
+    assert!(p_scan2.failed_files[0].1.contains("script_dir"));
+
+    let p_scan3 = engine2.scan_watch_dir(true).await.unwrap();
+    assert!(
+        p_scan3.failed_files.is_empty() && p_scan3.skipped_in_progress.is_empty(),
+        "pre_script Config error must stay cached on scan 3: {p_scan3:?}"
+    );
+    let p_scan4 = engine2.scan_watch_dir(true).await.unwrap();
+    assert!(
+        p_scan4.failed_files.is_empty() && p_scan4.skipped_in_progress.is_empty(),
+        "pre_script Config error must NOT retry on scan 4: {p_scan4:?}"
+    );
+
+    // Touching/modifying the file on disk invalidates the rejection cache so it retries once.
+    let mut touched = valid_nzb.to_vec();
+    touched.push(b'\n');
+    std::fs::write(&pre_err_path, &touched).unwrap();
+
+    let p_scan5 = engine2.scan_watch_dir(true).await.unwrap();
+    assert_eq!(p_scan5.skipped_in_progress, vec![pre_err_path.clone()]);
+    assert!(p_scan5.failed_files.is_empty());
+
+    let p_scan6 = engine2.scan_watch_dir(true).await.unwrap();
+    assert_eq!(p_scan6.failed_files.len(), 1);
+    let p_scan7 = engine2.scan_watch_dir(true).await.unwrap();
+    assert!(p_scan7.failed_files.is_empty() && p_scan7.skipped_in_progress.is_empty());
+}
+
+#[tokio::test]
+async fn add_nzb_url_redacts_secrets_from_persisted_job_source_origin() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let body = br#"<?xml version="1.0" encoding="UTF-8"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+  <file poster="p@test" date="1700000000" subject='"sync.bin" yEnc (1/1)'>
+    <groups><group>alt.binaries.test</group></groups>
+    <segments><segment bytes="512" number="1">sync-origin-redact@test</segment></segments>
+  </file>
+</nzb>"#
+        .to_vec();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let body = body.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/x-nzb\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+                let _ = sock.flush().await;
+            });
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+    cfg.proxy.no_proxy = vec!["127.0.0.1".into()];
+    let engine = NzbEngine::new(cfg).unwrap();
+
+    let out = engine
+        .add_nzb_url(
+            &format!("http://127.0.0.1:{port}/valid.nzb?apikey=SyncSecretKey777"),
+            AddJobOptions {
+                source_kind: "rss".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(out.accepted);
+    let job = engine.get_job(&out.nzo_ids[0]).unwrap().unwrap();
+    assert!(
+        !job.source.origin.contains("SyncSecretKey777"),
+        "sync add_nzb_url must redact API key in job.source.origin: {}",
+        job.source.origin
+    );
+    assert!(
+        job.source.origin.starts_with("http://127.0.0.1:"),
+        "job.source.origin must preserve http:// URL prefix for script URL env var: {}",
+        job.source.origin
+    );
+
+    srv.abort();
+}

@@ -1013,7 +1013,88 @@ fn test_strip_container_suffix_trims_leading_and_trailing_whitespace_on_fallback
 
         let owned = extract_nzbs_from_container_owned(raw_name, gz_bytes.clone()).unwrap();
         assert_eq!(owned.len(), 1);
-        assert_eq!(owned[0].name, expected);
+        assert_eq!(owned.first().unwrap().name, expected);
         assert_eq!(owned[0].bytes, xml);
     }
+}
+
+#[test]
+fn test_corrupt_deflate_zip_entry_returns_archive_error_not_io_error() {
+    // Construct an in-memory ZIP archive with a single Deflate (method 8) `.nzb` entry
+    // declaring uncompressed_size = 64 (>= 32) whose compressed deflate stream bytes are
+    // corrupted (`0xFF, 0xFF, ...`, invalid RFC 1951 BTYPE=0b11).
+    let entry_name = b"corrupt.nzb";
+    let corrupt_payload = [0xFFu8; 16];
+    let comp_size = corrupt_payload.len() as u32;
+    let uncomp_size = 64u32;
+    let crc32 = 0x1234_5678u32;
+    let name_len = entry_name.len() as u16;
+
+    let mut zip_bytes = Vec::new();
+    // Local file header (PK\x03\x04)
+    zip_bytes.extend_from_slice(&[0x50, 0x4B, 0x03, 0x04]);
+    zip_bytes.extend_from_slice(&20u16.to_le_bytes()); // version needed
+    zip_bytes.extend_from_slice(&0u16.to_le_bytes()); // flags
+    zip_bytes.extend_from_slice(&8u16.to_le_bytes()); // method 8 = Deflate
+    zip_bytes.extend_from_slice(&0u16.to_le_bytes()); // mod time
+    zip_bytes.extend_from_slice(&0u16.to_le_bytes()); // mod date
+    zip_bytes.extend_from_slice(&crc32.to_le_bytes());
+    zip_bytes.extend_from_slice(&comp_size.to_le_bytes());
+    zip_bytes.extend_from_slice(&uncomp_size.to_le_bytes());
+    zip_bytes.extend_from_slice(&name_len.to_le_bytes());
+    zip_bytes.extend_from_slice(&0u16.to_le_bytes()); // extra len
+    zip_bytes.extend_from_slice(entry_name);
+    zip_bytes.extend_from_slice(&corrupt_payload);
+
+    // Central directory header (PK\x01\x02)
+    let cd_offset = zip_bytes.len() as u32;
+    zip_bytes.extend_from_slice(&[0x50, 0x4B, 0x01, 0x02]);
+    zip_bytes.extend_from_slice(&20u16.to_le_bytes()); // version made by
+    zip_bytes.extend_from_slice(&20u16.to_le_bytes()); // version needed
+    zip_bytes.extend_from_slice(&0u16.to_le_bytes()); // flags
+    zip_bytes.extend_from_slice(&8u16.to_le_bytes()); // method 8 = Deflate
+    zip_bytes.extend_from_slice(&0u16.to_le_bytes()); // mod time
+    zip_bytes.extend_from_slice(&0u16.to_le_bytes()); // mod date
+    zip_bytes.extend_from_slice(&crc32.to_le_bytes());
+    zip_bytes.extend_from_slice(&comp_size.to_le_bytes());
+    zip_bytes.extend_from_slice(&uncomp_size.to_le_bytes());
+    zip_bytes.extend_from_slice(&name_len.to_le_bytes());
+    zip_bytes.extend_from_slice(&0u16.to_le_bytes()); // extra len
+    zip_bytes.extend_from_slice(&0u16.to_le_bytes()); // comment len
+    zip_bytes.extend_from_slice(&0u16.to_le_bytes()); // disk start
+    zip_bytes.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+    zip_bytes.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+    zip_bytes.extend_from_slice(&0u32.to_le_bytes()); // local header offset
+    zip_bytes.extend_from_slice(entry_name);
+    let cd_size = (zip_bytes.len() as u32) - cd_offset;
+
+    // End of central directory record (PK\x05\x06)
+    zip_bytes.extend_from_slice(&[0x50, 0x4B, 0x05, 0x06]);
+    zip_bytes.extend_from_slice(&0u16.to_le_bytes()); // disk num
+    zip_bytes.extend_from_slice(&0u16.to_le_bytes()); // cd start disk
+    zip_bytes.extend_from_slice(&1u16.to_le_bytes()); // entries on disk
+    zip_bytes.extend_from_slice(&1u16.to_le_bytes()); // total entries
+    zip_bytes.extend_from_slice(&cd_size.to_le_bytes());
+    zip_bytes.extend_from_slice(&cd_offset.to_le_bytes());
+    zip_bytes.extend_from_slice(&0u16.to_le_bytes()); // comment len
+
+    // Verify ZipArchive parses headers and fails only when reading entry payload bytes.
+    let mut za = zip::ZipArchive::new(std::io::Cursor::new(&zip_bytes)).unwrap();
+    {
+        let entry = za.by_index(0).unwrap();
+        assert_eq!(entry.compression(), zip::CompressionMethod::Deflated);
+        assert!(entry.size() >= 32);
+    }
+
+    let err = extract_nzbs_from_container("corrupt_deflate.zip", &zip_bytes).unwrap_err();
+    assert!(
+        matches!(err, NzbError::Archive(ref m) if m.contains("ZIP read error on 'corrupt.nzb'")),
+        "expected NzbError::Archive (not NzbError::Io), got {err:?}"
+    );
+
+    let owned_err = extract_nzbs_from_container_owned("corrupt_deflate.zip", zip_bytes).unwrap_err();
+    assert!(
+        matches!(owned_err, NzbError::Archive(_)),
+        "expected NzbError::Archive from owned variant, got {owned_err:?}"
+    );
 }

@@ -126,7 +126,7 @@ impl NzbEngine {
         if opts.source_kind.is_empty() {
             opts.source_kind = "url".into();
         }
-        opts.source_origin = url.to_string();
+        opts.source_origin = redact_url_secrets(url);
         opts.original_filename = Some(fname.clone());
 
         let log_dnzb_name = fetched
@@ -400,6 +400,8 @@ impl NzbEngine {
                             return;
                         }
                         Err(e) => {
+                            // SABnzbd parity: keep `fail_message` as `"URL Fetching failed; Empty NZB file {fname}"`
+                            // across corrupt containers while `Some(&err_s)` records the detailed error in `Fetch` stage_log.
                             let err_s = e.to_string();
                             eng.fail_url_placeholder(
                                 &bg_nzo_id,

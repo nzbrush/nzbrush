@@ -416,6 +416,9 @@ fn str_matches_cidr(target_ip: Option<std::net::IpAddr>, cidr: &str) -> bool {
     ip_matches_cidr(tip, nip, pref)
 }
 
+/// Match `target_host` (and optional `target_port`) against `NO_PROXY` rules.
+/// Domain suffixes `.example.com` and `example.com` match both bare `example.com` and subdomains
+/// (standard `curl`/Go `NO_PROXY` suffix rule), whereas wildcard `*.example.com` matches subdomains only.
 fn is_http_no_proxy(target_host: &str, target_port: Option<u16>, entries: &[String]) -> bool {
     let host_lower = target_host
         .trim()
