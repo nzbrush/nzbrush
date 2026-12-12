@@ -13,6 +13,7 @@ enum StatErrorAction {
     Continue,
     AbortTemporary(NntpError),
     AbortRequired(RequiredServerFailure),
+    AbortRequiredDeferred(TemporaryProviderUnavailable),
 }
 
 impl ProviderPool {
@@ -34,13 +35,43 @@ impl ProviderPool {
                 self.apply_connection_limit_backoff(provider, &err);
             }
             if is_required {
+                let tu = if let Some(snap) =
+                    provider.active_limit_backoff_snapshot(std::time::Instant::now())
+                {
+                    TemporaryProviderUnavailable {
+                        server_name: srv_name.clone(),
+                        reason: snap.reason,
+                        retry_after_secs: self.pause_secs_for_cooldown(snap.remaining),
+                        manual_resume_required: snap.round > super::MAX_AUTO_RETRY_LIMIT_ROUNDS,
+                        scope: ProviderWaitScope::GlobalQueue,
+                        wave_id: snap.wave_id,
+                        from_active_backoff: false,
+                        success_epoch_at_failure: snap.success_epoch,
+                        single_retry_only: false,
+                    }
+                } else {
+                    let base = *self.connection_limit_backoff_base.lock();
+                    TemporaryProviderUnavailable {
+                        server_name: srv_name.clone(),
+                        reason: err.to_string(),
+                        retry_after_secs: self.pause_secs_for_cooldown(base),
+                        manual_resume_required: false,
+                        scope: ProviderWaitScope::GlobalQueue,
+                        wave_id: 0,
+                        from_active_backoff: false,
+                        success_epoch_at_failure: provider.success_epoch(),
+                        single_retry_only: false,
+                    }
+                };
                 tracing::debug!(
                     component = "nntp",
                     server = %srv_name,
+                    backoff_secs = tu.retry_after_secs,
+                    manual_resume_required = tu.manual_resume_required,
                     reason = %safe_nntp_err(&err),
                     "Required server returned temporary backoff error during STAT pre-check; deferring"
                 );
-                return StatErrorAction::AbortTemporary(err);
+                return StatErrorAction::AbortRequiredDeferred(tu);
             }
             *last_limit_err = Some(err);
             return StatErrorAction::Continue;
@@ -117,28 +148,16 @@ impl ProviderPool {
 
         // If an enabled retention-matching `required` server is currently in active
         // connection-limit backoff, defer immediately without querying backup/fill servers.
-        {
-            let now = std::time::Instant::now();
-            let guard = self.providers.lock();
-            for p in guard.iter() {
-                let cfg = p.config_snapshot();
-                if cfg.enabled
-                    && cfg.required
-                    && ProviderRuntime::retention_matches(cfg.retention_days, post_date)
-                {
-                    if let Some(snap) = p.active_limit_backoff_snapshot(now) {
-                        tracing::debug!(
-                            component = "nntp",
-                            server = %cfg.name,
-                            reason = %snap.reason,
-                            "STAT pre-check deferred: required server in active backoff"
-                        );
-                        return StatCheckResult::TemporaryError(NntpError::ConnectionLimit(
-                            snap.reason,
-                        ));
-                    }
-                }
-            }
+        if let Some(tu) = self.required_provider_in_backoff(post_date, &empty_excluded) {
+            tracing::debug!(
+                component = "nntp",
+                server = %tu.server_name,
+                backoff_secs = tu.retry_after_secs,
+                manual_resume_required = tu.manual_resume_required,
+                reason = %tu.reason,
+                "STAT pre-check deferred: required server in active backoff"
+            );
+            return StatCheckResult::RequiredDeferred(tu);
         }
 
         let groups = self.priority_groups(post_date);
@@ -207,6 +226,9 @@ impl ProviderPool {
                             StatErrorAction::AbortRequired(rf) => {
                                 return StatCheckResult::RequiredFailure(rf);
                             }
+                            StatErrorAction::AbortRequiredDeferred(tu) => {
+                                return StatCheckResult::RequiredDeferred(tu);
+                            }
                             StatErrorAction::AbortTemporary(err) => {
                                 return StatCheckResult::TemporaryError(err);
                             }
@@ -234,6 +256,9 @@ impl ProviderPool {
                                 match action {
                                     StatErrorAction::AbortRequired(rf) => {
                                         return StatCheckResult::RequiredFailure(rf);
+                                    }
+                                    StatErrorAction::AbortRequiredDeferred(tu) => {
+                                        return StatCheckResult::RequiredDeferred(tu);
                                     }
                                     StatErrorAction::AbortTemporary(err) => {
                                         return StatCheckResult::TemporaryError(err);
@@ -274,6 +299,9 @@ impl ProviderPool {
                         match action {
                             StatErrorAction::AbortRequired(rf) => {
                                 return StatCheckResult::RequiredFailure(rf);
+                            }
+                            StatErrorAction::AbortRequiredDeferred(tu) => {
+                                return StatCheckResult::RequiredDeferred(tu);
                             }
                             StatErrorAction::AbortTemporary(err) => {
                                 return StatCheckResult::TemporaryError(err);
@@ -334,6 +362,7 @@ impl ProviderPool {
                 "Required server '{}' failed: {}",
                 rf.server_name, rf.reason
             ))),
+            StatCheckResult::RequiredDeferred(tu) => Err(NntpError::ConnectionLimit(tu.reason)),
             StatCheckResult::TemporaryError(e) => Err(e),
         }
     }
@@ -391,6 +420,28 @@ impl ProviderPool {
                     .collect(),
                 required_failure: Some(rf),
                 temporary_unavailable: None,
+                auth_failure: None,
+                provider_warnings,
+                quota_alerts,
+            };
+        }
+
+        if let Some(tu) = self.required_provider_in_backoff(post_date, excluded_servers) {
+            tracing::warn!(
+                component = "nntp",
+                server = %tu.server_name,
+                backoff_secs = tu.retry_after_secs,
+                scope = ?tu.scope,
+                manual_resume_required = tu.manual_resume_required,
+                reason = %tu.reason,
+                "Batch fetch deferred: required server in active backoff"
+            );
+            return BatchFetchOutcome {
+                results: (0..n)
+                    .map(|_| Err(NntpError::ConnectionLimit(tu.reason.clone())))
+                    .collect(),
+                required_failure: None,
+                temporary_unavailable: Some(tu),
                 auth_failure: None,
                 provider_warnings,
                 quota_alerts,

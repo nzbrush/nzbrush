@@ -1370,8 +1370,9 @@ async fn test_local_quota_reset_baseline_and_manual_resume_remote_quota_separati
 #[tokio::test]
 async fn test_stat_article_checked_required_transient_errors_defer_without_touching_backup() {
     // 1. Required primary returning 482 ConnectionLimit + healthy backup:
-    //    - 1st STAT returns TemporaryError(ConnectionLimit) (NOT RequiredFailure) with 0 backup requests.
-    //    - 2nd STAT during active backoff also returns TemporaryError(ConnectionLimit) with 0 backup requests.
+    //    - 1st STAT returns RequiredDeferred(GlobalQueue) (NOT RequiredFailure / TemporaryError) with 0 backup requests.
+    //    - 2nd STAT during active backoff also returns RequiredDeferred(GlobalQueue) with 0 backup requests.
+    //    - fetch_batch and fetch_stream_by_file during active backoff return temporary_unavailable with 0 backup requests.
     {
         let primary_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let primary_port = primary_listener.local_addr().unwrap().port();
@@ -1413,21 +1414,24 @@ async fn test_stat_article_checked_required_transient_errors_defer_without_touch
         primary_cfg.required = true;
         let backup_cfg = make_server_cfg("healthy_backup_limit", backup_port, 1, 1, 1);
 
-        let pool = ProviderPool::new(
+        let pool = Arc::new(ProviderPool::new(
             vec![primary_cfg, backup_cfg],
             ProxyConfig::default(),
             1,
             1,
             0,
             &[],
-        );
+        ));
         pool.set_connection_limit_backoff_base(Duration::from_secs(5));
 
         match pool.stat_article_checked("<limit1@test>", None, None).await {
-            StatCheckResult::TemporaryError(NntpError::ConnectionLimit(_)) => {}
-            other => panic!(
-                "expected TemporaryError(ConnectionLimit) on 482 STAT, got {other:?}"
-            ),
+            StatCheckResult::RequiredDeferred(tu) => {
+                assert_eq!(tu.server_name, "req_primary_limit");
+                assert_eq!(tu.scope, ProviderWaitScope::GlobalQueue);
+                assert!(!tu.manual_resume_required);
+                assert!(!tu.from_active_backoff);
+            }
+            other => panic!("expected RequiredDeferred on 482 STAT, got {other:?}"),
         }
         assert_eq!(primary_stat_calls.load(Ordering::SeqCst), 1);
         assert_eq!(
@@ -1438,16 +1442,72 @@ async fn test_stat_article_checked_required_transient_errors_defer_without_touch
 
         // 2nd STAT while required primary is in active limit backoff must still defer without touching backup.
         match pool.stat_article_checked("<limit1@test>", None, None).await {
-            StatCheckResult::TemporaryError(NntpError::ConnectionLimit(_)) => {}
-            other => panic!(
-                "expected TemporaryError(ConnectionLimit) during required backoff, got {other:?}"
-            ),
+            StatCheckResult::RequiredDeferred(tu) => {
+                assert_eq!(tu.server_name, "req_primary_limit");
+                assert_eq!(tu.scope, ProviderWaitScope::GlobalQueue);
+                assert!(tu.from_active_backoff);
+            }
+            other => panic!("expected RequiredDeferred during required backoff, got {other:?}"),
         }
         assert_eq!(primary_stat_calls.load(Ordering::SeqCst), 1);
         assert_eq!(
             backup_state.connections_accepted.load(Ordering::SeqCst),
             0,
             "backup server must still receive 0 requests while required primary is backed off"
+        );
+
+        // fetch_batch while required primary is in backoff must defer with 0 backup requests.
+        let batch = pool
+            .fetch_batch(&["<limit1@test>".to_string()], None, None)
+            .await;
+        assert!(batch.required_failure.is_none());
+        let batch_tu = batch
+            .temporary_unavailable
+            .expect("fetch_batch must report temporary_unavailable during required backoff");
+        assert_eq!(batch_tu.server_name, "req_primary_limit");
+        assert_eq!(batch_tu.scope, ProviderWaitScope::GlobalQueue);
+        assert!(matches!(
+            batch.results[0],
+            Err(NntpError::ConnectionLimit(_))
+        ));
+        assert_eq!(
+            backup_state.connections_accepted.load(Ordering::SeqCst),
+            0,
+            "fetch_batch must send 0 requests to backup while required primary is in backoff"
+        );
+
+        // fetch_stream_by_file while required primary is in backoff must defer with 0 backup requests.
+        let (wtx, wrx) = mpsc::channel(4);
+        let (rtx, _rrx) = mpsc::channel(4);
+        wtx.send((
+            DynamicWorkItem {
+                item: FetchWorkItem {
+                    id: 0,
+                    message_id: "<limit1@test>".into(),
+                    expected_bytes: 0,
+                },
+                group: None,
+                excluded_servers: Vec::new(),
+            },
+            None,
+        ))
+        .await
+        .unwrap();
+        drop(wtx);
+        let summary = pool
+            .fetch_stream_by_file(wrx, FetchStreamOptions::default(), rtx, StreamControl::new())
+            .await;
+        assert!(summary.required_failure.is_none());
+        let stream_tu = summary.temporary_unavailable.expect(
+            "fetch_stream_by_file must report temporary_unavailable during required backoff",
+        );
+        assert_eq!(stream_tu.server_name, "req_primary_limit");
+        assert_eq!(stream_tu.scope, ProviderWaitScope::GlobalQueue);
+        assert_eq!(summary.cancelled_items.len(), 1);
+        assert_eq!(
+            backup_state.connections_accepted.load(Ordering::SeqCst),
+            0,
+            "fetch_stream_by_file must send 0 requests to backup while required primary is in backoff"
         );
 
         primary_srv.abort();

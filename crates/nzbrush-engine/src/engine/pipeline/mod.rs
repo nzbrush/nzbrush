@@ -23,6 +23,7 @@ pub(super) enum PreCheckOutcome {
     Passed,
     FailedEarly,
     RequiredServerFailed(RequiredServerFailure),
+    RequiredDeferred(TemporaryProviderUnavailable),
     AbortedRemoved,
     Interrupted,
 }
@@ -255,6 +256,19 @@ impl NzbEngine {
                         );
                         return Ok(PreCheckOutcome::RequiredServerFailed(rf));
                     }
+                    StatCheckResult::RequiredDeferred(tu) => {
+                        tracing::warn!(
+                            component = "pipeline",
+                            nzo_id = %job.nzo_id,
+                            server = %tu.server_name,
+                            backoff_secs = tu.retry_after_secs,
+                            manual_resume = tu.manual_resume_required,
+                            reason = %tu.reason,
+                            decision = "defer_required_backoff",
+                            "Pre-check deferred: required server in temporary backoff"
+                        );
+                        return Ok(PreCheckOutcome::RequiredDeferred(tu));
+                    }
                     StatCheckResult::TemporaryError(err) => {
                         let missing_pct = if checked == 0 {
                             0.0
@@ -404,6 +418,35 @@ impl NzbEngine {
                         "pre_check",
                     )
                     .await?;
+                    return Ok(true);
+                }
+                PreCheckOutcome::RequiredDeferred(tu) => {
+                    for st in self.pool.all_stats() {
+                        let _ = self.store.upsert_server_stats(&st);
+                    }
+                    let srv = tu.server_name.clone();
+                    let reason = tu.reason.clone();
+                    let backoff_secs = tu.retry_after_secs;
+                    let scope = tu.scope;
+                    let manual_resume = tu.manual_resume_required;
+                    let failed = self
+                        .apply_provider_limit_pause(&mut job, tu, JobStatus::Queued, 0)
+                        .await?;
+                    tracing::warn!(
+                        component = "pipeline",
+                        nzo_id = %job.nzo_id,
+                        server = %srv,
+                        reason = %reason,
+                        backoff_secs,
+                        scope = ?scope,
+                        manual_resume,
+                        exhausted_failed = failed,
+                        "Pre-check deferred/paused due to required provider temporary limit"
+                    );
+                    if failed {
+                        drop(_guard);
+                        self.check_idle_and_end_of_queue().await?;
+                    }
                     return Ok(true);
                 }
                 PreCheckOutcome::AbortedRemoved => {

@@ -1610,3 +1610,266 @@ async fn propagation_delay_uses_newest_valid_non_future_file_date_and_respects_f
         srv.abort();
     }
 }
+
+#[tokio::test]
+async fn pre_check_required_server_connection_limit_502_defers_and_recovers_without_backup() {
+    use nzbrush_core::yenc::encode_yenc;
+    use nzbrush_nntp::protocol::dot_stuff_body;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    // Build a 3-segment single-file NZB so we can verify primary serves ALL 3 BODY requests.
+    let part_len = 64usize;
+    let total_parts = 3usize;
+    let full_len = part_len * total_parts;
+    let payload: Vec<u8> = (0..full_len)
+        .map(|i| (((i * 29) ^ 0xA5) & 0xFF) as u8)
+        .collect();
+    let file_crc = crc32fast::hash(&payload);
+    let fname = "req_limit_recover.bin";
+    let mut bodies = HashMap::new();
+    let mut seg_xml = String::new();
+    for p in 0..total_parts {
+        let start = p * part_len;
+        let end = start + part_len;
+        let mid = format!("req_p101_seg{}@engine.test", p + 1);
+        let yenc = encode_yenc(
+            &payload[start..end],
+            fname,
+            128,
+            Some((
+                (p + 1) as u32,
+                total_parts as u32,
+                (start + 1) as u64,
+                end as u64,
+                full_len as u64,
+                if p + 1 == total_parts {
+                    Some(file_crc)
+                } else {
+                    None
+                },
+            )),
+        );
+        bodies.insert(format!("<{mid}>"), yenc);
+        seg_xml.push_str(&format!(
+            "      <segment bytes=\"{part_len}\" number=\"{}\">{mid}</segment>\n",
+            p + 1
+        ));
+    }
+    let nzb_xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n\
+         \x20 <file poster=\"t\" date=\"1700000000\" subject=\"req_p101 [1/1] - &quot;{fname}&quot; yEnc (1/{total_parts})\">\n\
+         \x20   <groups><group>alt.binaries.test</group></groups>\n\
+         \x20   <segments>\n{seg_xml}    </segments>\n\
+         \x20 </file>\n\
+         </nzb>"
+    );
+
+    // Required primary rejects the first connection's STAT with `502 Too many connections`,
+    // then serves STAT + all 3 BODY commands cleanly on subsequent connections.
+    let primary_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let primary_port = primary_listener.local_addr().unwrap().port();
+    let primary_conns = Arc::new(AtomicUsize::new(0));
+    let primary_stat = Arc::new(AtomicUsize::new(0));
+    let primary_body = Arc::new(AtomicUsize::new(0));
+    let primary_srv = tokio::spawn({
+        let bodies = Arc::new(bodies.clone());
+        let conns = Arc::clone(&primary_conns);
+        let stat_calls = Arc::clone(&primary_stat);
+        let body_calls = Arc::clone(&primary_body);
+        async move {
+            while let Ok((socket, _)) = primary_listener.accept().await {
+                let conn_idx = conns.fetch_add(1, Ordering::SeqCst);
+                let bodies = Arc::clone(&bodies);
+                let stat_calls = Arc::clone(&stat_calls);
+                let body_calls = Arc::clone(&body_calls);
+                tokio::spawn(async move {
+                    let (r, mut w) = socket.into_split();
+                    if w.write_all(b"200 Primary Ready\r\n").await.is_err() {
+                        return;
+                    }
+                    let _ = w.flush().await;
+                    let mut br = BufReader::new(r);
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        let Ok(n) = br.read_line(&mut line).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        let cmd = line.trim();
+                        if cmd.starts_with("QUIT") {
+                            let _ = w.write_all(b"205 Bye\r\n").await;
+                            break;
+                        } else if cmd.starts_with("AUTHINFO USER ") {
+                            let _ = w.write_all(b"381 Pass required\r\n").await;
+                            let _ = w.flush().await;
+                        } else if cmd.starts_with("AUTHINFO PASS ") {
+                            if conn_idx == 0 {
+                                let _ = w.write_all(b"502 Too many connections\r\n").await;
+                                let _ = w.flush().await;
+                                break;
+                            }
+                            let _ = w.write_all(b"281 Auth ok\r\n").await;
+                            let _ = w.flush().await;
+                        } else if cmd.starts_with("GROUP ") {
+                            let _ = w.write_all(b"211 0 0 0 alt.binaries.test\r\n").await;
+                            let _ = w.flush().await;
+                        } else if let Some(mid) = cmd.strip_prefix("STAT ") {
+                            stat_calls.fetch_add(1, Ordering::SeqCst);
+                            let mid = mid.trim();
+                            let resp = if bodies.contains_key(mid) {
+                                format!("223 0 {mid}\r\n")
+                            } else {
+                                "430 Missing\r\n".to_string()
+                            };
+                            if w.write_all(resp.as_bytes()).await.is_err() {
+                                break;
+                            }
+                            let _ = w.flush().await;
+                        } else if let Some(mid) = cmd.strip_prefix("BODY ") {
+                            body_calls.fetch_add(1, Ordering::SeqCst);
+                            let mid = mid.trim();
+                            if let Some(body) = bodies.get(mid) {
+                                let mut resp = format!("222 0 {mid}\r\n").into_bytes();
+                                resp.extend_from_slice(&dot_stuff_body(body));
+                                if w.write_all(&resp).await.is_err() {
+                                    break;
+                                }
+                                let _ = w.flush().await;
+                            } else {
+                                let _ = w.write_all(b"430 Missing\r\n").await;
+                                let _ = w.flush().await;
+                            }
+                        }
+                    }
+                });
+            }
+        }
+    });
+
+    let (backup_port, backup_stat, backup_body, backup_srv) =
+        spawn_pipeline_mock_nntp(bodies, PreCheckStatMode::Ok223).await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+    cfg.pre_check = true;
+    cfg.servers = vec![
+        ServerConfig {
+            name: "req_primary".into(),
+            host: "127.0.0.1".into(),
+            port: primary_port,
+            username: "u".into(),
+            password: "p".into(),
+            priority: 0,
+            connections: 2,
+            required: true,
+            ..Default::default()
+        },
+        ServerConfig {
+            name: "backup_block".into(),
+            host: "127.0.0.1".into(),
+            port: backup_port,
+            priority: 1,
+            connections: 2,
+            required: false,
+            ..Default::default()
+        },
+    ];
+    let engine = NzbEngine::new(cfg).unwrap();
+    engine
+        .pool
+        .set_connection_limit_backoff_base(Duration::from_millis(100));
+
+    let add = engine
+        .add_nzb_bytes(
+            "req_p101.nzb",
+            nzb_xml.as_bytes(),
+            AddJobOptions {
+                name: Some("ReqPreCheck_Limit502".into()),
+                pp: Some(PostProcessLevel::Download),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let nzo_id = add.nzo_ids[0].clone();
+
+    // 1. First download_next_job(): required primary hits `502 Too many connections` during
+    //    pre-check auth -> defers via timed auto-retry global pause (`Queued`, 0 backup requests).
+    assert!(engine.download_next_job().await.unwrap());
+    assert!(
+        engine.is_global_paused(),
+        "required primary 502 connection limit during pre-check must apply timed global pause"
+    );
+    assert!(
+        !engine.provider_auth_paused.load(Ordering::SeqCst),
+        "502 connection limit must NOT trigger permanent manual auth pause"
+    );
+    let job_mid = engine.store.get_job(&nzo_id).unwrap().unwrap();
+    assert_eq!(job_mid.status, JobStatus::Queued);
+    assert!(!job_mid.paused);
+    assert!(
+        !job_mid.pre_check_done,
+        "deferred pre-check must not mark pre_check_done=true"
+    );
+    assert_eq!(primary_body.load(Ordering::SeqCst), 0);
+    assert_eq!(backup_stat.load(Ordering::SeqCst), 0);
+    assert_eq!(backup_body.load(Ordering::SeqCst), 0);
+
+    // While timed pause is active, download_next_job() must not touch backup either.
+    assert!(!engine.download_next_job().await.unwrap());
+    assert_eq!(backup_stat.load(Ordering::SeqCst), 0);
+    assert_eq!(backup_body.load(Ordering::SeqCst), 0);
+
+    // 2. Sleep past timed auto-retry expiry, auto-resume, and complete download + postproc.
+    tokio::time::sleep(Duration::from_millis(1150)).await;
+    assert!(
+        engine.check_timed_pause_expiry(),
+        "timed provider limit pause must auto-resume after expiry"
+    );
+    assert!(!engine.is_global_paused());
+
+    assert!(engine.download_next_job().await.unwrap());
+    engine.postproc_next_job().await.unwrap();
+
+    let job_done = engine.store.get_job(&nzo_id).unwrap().unwrap();
+    assert_eq!(
+        job_done.status,
+        JobStatus::Completed,
+        "job must complete cleanly after required backoff expires (fail={})",
+        job_done.fail_message
+    );
+    assert!(job_done.pre_check_done);
+    assert_eq!(
+        primary_body.load(Ordering::SeqCst),
+        3,
+        "required primary must serve all 3 BODY requests"
+    );
+    assert!(
+        primary_stat.load(Ordering::SeqCst) >= 1,
+        "required primary must pass pre-check STAT after recovery"
+    );
+    assert_eq!(
+        backup_stat.load(Ordering::SeqCst),
+        0,
+        "backup server must receive 0 STAT requests"
+    );
+    assert_eq!(
+        backup_body.load(Ordering::SeqCst),
+        0,
+        "backup server must receive 0 BODY requests"
+    );
+    let hist = engine.store.get_history_item(&nzo_id).unwrap().unwrap();
+    assert_eq!(hist.status, "Completed");
+    assert_eq!(
+        std::fs::read(PathBuf::from(&hist.path).join(fname)).unwrap(),
+        payload
+    );
+
+    primary_srv.abort();
+    backup_srv.abort();
+}

@@ -86,6 +86,26 @@ impl ProviderPool {
             return summary;
         }
 
+        if let Some(tu) =
+            self.required_provider_in_backoff(options.post_date, &options.excluded_servers)
+        {
+            tracing::warn!(
+                component = "nntp",
+                server = %tu.server_name,
+                backoff_secs = tu.retry_after_secs,
+                scope = ?tu.scope,
+                manual_resume_required = tu.manual_resume_required,
+                reason = %tu.reason,
+                "Dynamic stream deferred: required server in active backoff"
+            );
+            summary.temporary_unavailable = Some(tu);
+            while let Ok(w) = work_rx.try_recv() {
+                let (w, _) = split(w);
+                summary.cancelled_items.push(w.item);
+            }
+            return summary;
+        }
+
         let prio_groups: Vec<Vec<Arc<ProviderRuntime>>> = self
             .priority_groups(options.post_date)
             .into_iter()
@@ -309,6 +329,28 @@ impl ProviderPool {
                         let mut st = all_states[0].lock();
                         if st.required_failure.is_none() {
                             st.required_failure = Some(rf);
+                        }
+                        st.cancelled_out.push(w.item);
+                        internal_stop.store(true, Ordering::SeqCst);
+                        control.notify.notify_waiters();
+                        break;
+                    }
+
+                    if let Some(tu) = feeder_pool
+                        .required_provider_in_backoff(effective_date, &corrupt_excluded)
+                    {
+                        tracing::warn!(
+                            component = "nntp",
+                            server = %tu.server_name,
+                            backoff_secs = tu.retry_after_secs,
+                            scope = ?tu.scope,
+                            manual_resume_required = tu.manual_resume_required,
+                            reason = %tu.reason,
+                            "Dynamic stream deferred: required server in active backoff for item"
+                        );
+                        let mut st = all_states[0].lock();
+                        if st.temporary_unavailable.is_none() {
+                            st.temporary_unavailable = Some(tu);
                         }
                         st.cancelled_out.push(w.item);
                         internal_stop.store(true, Ordering::SeqCst);

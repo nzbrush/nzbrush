@@ -219,6 +219,26 @@ impl ProviderRuntime {
         Some((priority, name, reason))
     }
 
+    pub(super) fn required_backoff_info(
+        &self,
+        post_date: Option<i64>,
+        excluded_servers: &std::collections::HashSet<String>,
+        now: Instant,
+    ) -> Option<(u8, String, ActiveLimitBackoff)> {
+        let (priority, name, retention_days) = {
+            let cfg = self.config.lock();
+            if !cfg.enabled || !cfg.required || excluded_servers.contains(&cfg.name) {
+                return None;
+            }
+            (cfg.priority, cfg.name.clone(), cfg.retention_days)
+        };
+        if !Self::retention_matches(retention_days, post_date) {
+            return None;
+        }
+        let snap = self.active_limit_backoff_snapshot(now)?;
+        Some((priority, name, snap))
+    }
+
     pub(super) fn active_auth_cooldown_warning(&self) -> Option<String> {
         let (enabled, name) = {
             let cfg = self.config.lock();

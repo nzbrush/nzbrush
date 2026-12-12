@@ -199,6 +199,10 @@ pub enum StatCheckResult {
     /// A `required` provider is unavailable or failed during `STAT`; callers must NOT fall
     /// through to backup servers or proceed to download, and should pause the global queue.
     RequiredFailure(RequiredServerFailure),
+    /// A `required` provider is in active connection-limit / temporary-auth backoff during `STAT`;
+    /// callers must NOT fall through to backup servers or proceed to download, and should apply
+    /// timed auto-retry deferral (`GlobalQueue`) without permanently auth-pausing.
+    RequiredDeferred(TemporaryProviderUnavailable),
     /// A non-required provider/network error prevented confirming absence; callers should defer
     /// to main download retries/failover rather than failing early.
     TemporaryError(NntpError),
@@ -984,6 +988,40 @@ impl ProviderPool {
         best.map(|(_, server_name, reason)| RequiredServerFailure {
             server_name,
             reason,
+        })
+    }
+
+    /// If any enabled `required` provider matching `post_date` retention (and not in
+    /// `excluded_servers`) is currently in active connection-limit / temporary-auth backoff,
+    /// return its [`TemporaryProviderUnavailable`] (`GlobalQueue`) so callers defer immediately
+    /// without falling through to lower-priority backup/fill providers.
+    pub(super) fn required_provider_in_backoff(
+        &self,
+        post_date: Option<i64>,
+        excluded_servers: &HashSet<String>,
+    ) -> Option<TemporaryProviderUnavailable> {
+        let now = Instant::now();
+        let guard = self.providers.lock();
+        let mut best: Option<(u8, String, health::ActiveLimitBackoff)> = None;
+        for p in guard.iter() {
+            if let Some((prio, name, snap)) =
+                p.required_backoff_info(post_date, excluded_servers, now)
+            {
+                if best.as_ref().is_none_or(|(bp, _, _)| prio < *bp) {
+                    best = Some((prio, name, snap));
+                }
+            }
+        }
+        best.map(|(_, server_name, snap)| TemporaryProviderUnavailable {
+            server_name,
+            reason: snap.reason,
+            retry_after_secs: self.pause_secs_for_cooldown(snap.remaining),
+            manual_resume_required: snap.round > MAX_AUTO_RETRY_LIMIT_ROUNDS,
+            scope: ProviderWaitScope::GlobalQueue,
+            wave_id: snap.wave_id,
+            from_active_backoff: true,
+            success_epoch_at_failure: snap.success_epoch,
+            single_retry_only: false,
         })
     }
 
