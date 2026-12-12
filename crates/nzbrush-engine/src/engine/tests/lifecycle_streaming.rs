@@ -1735,3 +1735,163 @@ async fn watch_scan_ingested_claim_remove_failure_cleans_up_without_duplicating(
         "watch_file_state must be empty after cleanup"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_unpack_offloads_encrypted_compressed_rar_and_records_stage_summary() {
+    use nzbrush_core::archive::create_rar4_volumes_real;
+    use nzbrush_core::yenc::encode_yenc;
+    use nzbrush_nntp::protocol::dot_stuff_body;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let src_dir = tmp.path().join("src_vols");
+    std::fs::create_dir_all(&src_dir).unwrap();
+
+    let payload: Vec<u8> = (0..256 * 1024usize)
+        .map(|i| ((i * 31 + (i >> 7)) & 0xFF) as u8)
+        .collect();
+    let vol_names = vec![
+        "show.part1.rar".to_string(),
+        "show.part2.rar".to_string(),
+        "show.part3.rar".to_string(),
+        "show.part4.rar".to_string(),
+    ];
+    let vol_paths = create_rar4_volumes_real(
+        &[("episode.bin", payload.as_slice())],
+        &src_dir,
+        &vol_names,
+        true,
+        Some("du-bg-pass"),
+    )
+    .unwrap();
+
+    let mut bodies: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut nzb = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n",
+    );
+    // Intentionally list volumes out of order in NZB to exercise volume sorting + background DU worker.
+    for idx in [2usize, 0, 3, 1] {
+        let vname = &vol_names[idx];
+        let vbytes = std::fs::read(&vol_paths[idx]).unwrap();
+        let mid = format!("bg-du-{idx}@test.local");
+        let encoded = encode_yenc(
+            &vbytes,
+            vname,
+            128,
+            Some((
+                1,
+                1,
+                1,
+                vbytes.len() as u64,
+                vbytes.len() as u64,
+                Some(crc32fast::hash(&vbytes)),
+            )),
+        );
+        bodies.insert(format!("<{mid}>"), encoded);
+        nzb.push_str(&format!(
+            "  <file poster=\"t@t\" date=\"1700000000\" subject=\"&quot;{vname}&quot; yEnc (1/1)\">\n\
+             \x20   <groups><group>alt.binaries.test</group></groups>\n\
+             \x20   <segments><segment bytes=\"{}\" number=\"1\">{mid}</segment></segments>\n\
+             \x20 </file>\n",
+            vbytes.len()
+        ));
+    }
+    nzb.push_str("</nzb>\n");
+
+    let bodies = Arc::new(bodies);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv_bodies = Arc::clone(&bodies);
+    let srv = tokio::spawn(async move {
+        while let Ok((sock, _)) = listener.accept().await {
+            let bmap = Arc::clone(&srv_bodies);
+            tokio::spawn(async move {
+                let (r, mut w) = sock.into_split();
+                let mut reader = BufReader::new(r);
+                let _ = w.write_all(b"200 sim ready\r\n").await;
+                let mut line = String::new();
+                while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                    let cmd = line.trim();
+                    if cmd.eq_ignore_ascii_case("QUIT") {
+                        let _ = w.write_all(b"205 bye\r\n").await;
+                        break;
+                    }
+                    if let Some(mid) = cmd
+                        .strip_prefix("BODY ")
+                        .or_else(|| cmd.strip_prefix("body "))
+                    {
+                        let mid = mid.trim();
+                        if let Some(raw) = bmap.get(mid) {
+                            let mut resp = format!("222 0 {mid}\r\n").into_bytes();
+                            resp.extend_from_slice(&dot_stuff_body(raw));
+                            let _ = w.write_all(&resp).await;
+                        } else {
+                            let _ = w.write_all(b"430 missing\r\n").await;
+                        }
+                        let _ = w.flush().await;
+                    }
+                    line.clear();
+                }
+            });
+        }
+    });
+
+    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+    cfg.direct_unpack = true;
+    cfg.direct_write = true;
+    cfg.servers = vec![ServerConfig {
+        name: "bg_du_sim".into(),
+        display_name: "bg_du_sim".into(),
+        host: "127.0.0.1".into(),
+        port,
+        connections: 3,
+        priority: 0,
+        enabled: true,
+        timeout_secs: 10,
+        ..Default::default()
+    }];
+
+    let eng = NzbEngine::new(cfg).unwrap();
+    let add = eng
+        .add_nzb_bytes(
+            "show{{du-bg-pass}}.nzb",
+            nzb.as_bytes(),
+            AddJobOptions::default(),
+        )
+        .await
+        .unwrap();
+    let nzo_id = add.nzo_ids[0].clone();
+    let loops = eng.spawn_background_loops();
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let hist = loop {
+        assert!(Instant::now() < deadline, "Direct Unpack job timed out");
+        let list = eng.store.list_history(false, false, None, None).unwrap();
+        if let Some(h) = list.into_iter().find(|h| h.nzo_id == nzo_id) {
+            break h;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    };
+    assert_eq!(hist.status, "Completed");
+    assert!(
+        hist.stage_log.iter().any(|s| {
+            s.name == "Download"
+                && s.actions
+                    .iter()
+                    .any(|a| a.contains("Direct Unpack: completed (1 file)"))
+        }),
+        "Download stage_log must record Direct Unpack completion: {:?}",
+        hist.stage_log
+    );
+    let storage = PathBuf::from(&hist.storage);
+    let delivered = if storage.is_file() {
+        storage
+    } else {
+        storage.join("show.bin")
+    };
+    assert_eq!(std::fs::read(&delivered).unwrap(), payload);
+
+    loops.abort_all();
+    srv.abort();
+}

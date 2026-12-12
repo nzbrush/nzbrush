@@ -3,6 +3,7 @@ use super::super::checkpoint::{
     DownloadPhaseOutcome,
 };
 use super::super::*;
+use super::DirectUnpackSession;
 use nzbrush_core::storage::FileAssembler;
 
 impl NzbEngine {
@@ -355,9 +356,7 @@ impl NzbEngine {
         active_files: &mut HashMap<usize, ActiveFileState>,
         deferred_tentative: &mut Vec<DeferredTentativeFile>,
         streaming_par2: &mut StreamingPar2Verifier,
-        direct_unpacker: &mut Option<DirectUnpacker>,
-        completed_for_du: &mut BTreeMap<usize, Option<PathBuf>>,
-        next_du_order: &mut usize,
+        du_session: &mut DirectUnpackSession,
         missing_data_segments: &mut usize,
         metrics: &Arc<nzbrush_core::storage::StorageMetrics>,
         has_par2_recovery: bool,
@@ -465,12 +464,10 @@ impl NzbEngine {
                         true,
                     )?;
                     streaming_par2.record_file_disk_signature(&df.file.filename, &df.fpath);
-                    completed_for_du.insert(df.order_idx, Some(df.fpath));
-                    NzbEngine::drain_direct_unpack_ordered(
-                        direct_unpacker,
-                        completed_for_du,
-                        next_du_order,
-                        DirectUnpacker::feed_volume,
+                    du_session.record_completed_volume(
+                        df.order_idx,
+                        &df.file.filename,
+                        Some(df.fpath),
                     );
                 }
                 Err(NzbError::DiskFull(msg)) => {
@@ -536,16 +533,11 @@ impl NzbEngine {
                         }
                         streaming_par2.record_file_disk_signature(&df.file.filename, &df.fpath);
                     }
-                    if let Some(ref mut du) = direct_unpacker {
-                        du.abort("Incomplete/corrupt volume requires PAR2 repair");
-                    }
-                    completed_for_du.insert(df.order_idx, None);
-                    NzbEngine::drain_direct_unpack_ordered(
-                        direct_unpacker,
-                        completed_for_du,
-                        next_du_order,
-                        DirectUnpacker::feed_volume,
+                    du_session.abort(
+                        "Incomplete/corrupt volume requires PAR2 repair",
+                        &df.file.filename,
                     );
+                    du_session.record_completed_volume(df.order_idx, &df.file.filename, None);
                     if !(par2_verify_enabled && has_par2_recovery)
                         && !(had_overlap && full_auth_verify)
                     {
@@ -571,9 +563,7 @@ impl NzbEngine {
         active_files: &mut HashMap<usize, ActiveFileState>,
         deferred_tentative: &mut Vec<DeferredTentativeFile>,
         streaming_par2: &mut StreamingPar2Verifier,
-        direct_unpacker: &mut Option<DirectUnpacker>,
-        completed_for_du: &mut BTreeMap<usize, Option<PathBuf>>,
-        next_du_order: &mut usize,
+        du_session: &mut DirectUnpackSession,
         missing_data_segments: &mut usize,
         metrics: &Arc<nzbrush_core::storage::StorageMetrics>,
         has_confirmed_recovery: &mut bool,
@@ -763,9 +753,7 @@ impl NzbEngine {
                    job: &mut JobRecord,
                    active_files: &mut HashMap<usize, ActiveFileState>,
                    deferred_tentative: &mut Vec<DeferredTentativeFile>,
-                   direct_unpacker: &mut Option<DirectUnpacker>,
-                   completed_for_du: &mut BTreeMap<usize, Option<PathBuf>>,
-                   next_du_order: &mut usize,
+                   du_session: &mut DirectUnpackSession,
                    missing_data_segments: &mut usize|
                    -> Result<Option<DownloadPhaseOutcome>> {
                 if let Some(sets) = sets_opt {
@@ -782,9 +770,7 @@ impl NzbEngine {
                             active_files,
                             deferred_tentative,
                             streaming_par2,
-                            direct_unpacker,
-                            completed_for_du,
-                            next_du_order,
+                            du_session,
                             missing_data_segments,
                             metrics,
                             effective_has_recovery,
@@ -812,9 +798,7 @@ impl NzbEngine {
                         job,
                         active_files,
                         deferred_tentative,
-                        direct_unpacker,
-                        completed_for_du,
-                        next_du_order,
+                        du_session,
                         missing_data_segments,
                     )
                     .await?
@@ -825,13 +809,7 @@ impl NzbEngine {
                 if !is_par2_on_disk {
                     streaming_par2.record_file_disk_signature(&af.file.filename, &af.fpath);
                 }
-                completed_for_du.insert(af.order_idx, Some(af.fpath));
-                NzbEngine::drain_direct_unpack_ordered(
-                    direct_unpacker,
-                    completed_for_du,
-                    next_du_order,
-                    DirectUnpacker::feed_volume,
-                );
+                du_session.record_completed_volume(af.order_idx, &af.file.filename, Some(af.fpath));
                 Ok(None)
             }
             Err(NzbError::DiskFull(msg)) => {
@@ -941,9 +919,7 @@ impl NzbEngine {
                         job,
                         active_files,
                         deferred_tentative,
-                        direct_unpacker,
-                        completed_for_du,
-                        next_du_order,
+                        du_session,
                         missing_data_segments,
                     )
                     .await?
@@ -988,17 +964,12 @@ impl NzbEngine {
                         || nzbrush_core::archive::parse_rar_volume_name(&af.file.filename)
                             .is_some())
                 {
-                    if let Some(ref mut du) = direct_unpacker {
-                        du.abort("Incomplete/corrupt volume requires PAR2 repair");
-                    }
+                    du_session.abort(
+                        "Incomplete/corrupt volume requires PAR2 repair",
+                        &af.file.filename,
+                    );
                 }
-                completed_for_du.insert(af.order_idx, None);
-                NzbEngine::drain_direct_unpack_ordered(
-                    direct_unpacker,
-                    completed_for_du,
-                    next_du_order,
-                    DirectUnpacker::feed_volume,
-                );
+                du_session.record_completed_volume(af.order_idx, &af.file.filename, None);
 
                 // Per-file check: an unprotected file with conflicting yEnc sizes or conflicting
                 // overlapping segments fails immediately unless THIS file itself is missing its

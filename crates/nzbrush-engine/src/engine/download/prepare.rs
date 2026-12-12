@@ -6,9 +6,9 @@ use super::super::checkpoint::{
 use super::super::ingest::sanitize_log_filename;
 use super::super::*;
 use super::{
-    compute_download_pipeline_limits, DirectUnpackTracker, DownloadPipelineTelemetry,
-    DownloadPrepOutcome, PreparedDownload, SegmentDispatchMeta, ServerDownloadStats,
-    TelemetryEvent,
+    compute_download_pipeline_limits, DirectUnpackSession, DirectUnpackTracker,
+    DownloadPipelineTelemetry, DownloadPrepOutcome, PreparedDownload, SegmentDispatchMeta,
+    ServerDownloadStats, TelemetryEvent,
 };
 
 /// Leading bytes of a completed on-disk data file, read off the async worker so phase start never
@@ -207,7 +207,7 @@ impl NzbEngine {
         let mut next_du_order: usize = 0;
         let mut completed_for_du: BTreeMap<usize, Option<PathBuf>> = BTreeMap::new();
         let mut du_resumed_from_pause = false;
-        let mut direct_unpacker: Option<DirectUnpacker> = if cfg.direct_unpack
+        let direct_unpacker: Option<DirectUnpacker> = if cfg.direct_unpack
             && job.pp_level.as_i32() >= PostProcessLevel::Unpack.as_i32()
         {
             let name_pw = extract_braced_password_after_cat_prefix(&job.name).or_else(|| {
@@ -310,10 +310,17 @@ impl NzbEngine {
                 .unwrap_or("unknown");
             du_tracker.mark_resumed_from_pause(&job.nzo_id, first_vol);
         }
-        let du_progress = direct_unpacker.as_ref().map(|du| {
+        let mut du_session = DirectUnpackSession::new(
+            &job.nzo_id,
+            direct_unpacker,
+            du_tracker,
+            next_du_order,
+            completed_for_du,
+        );
+        let du_progress = du_session.progress_handle().map(|handle| {
             self.direct_unpack_progress
                 .lock()
-                .insert(job.nzo_id.clone(), (du.progress_handle(), du_total_vols));
+                .insert(job.nzo_id.clone(), (handle, du_total_vols));
             DirectUnpackProgressGuard {
                 map: &self.direct_unpack_progress,
                 nzo_id: job.nzo_id.clone(),
@@ -358,18 +365,15 @@ impl NzbEngine {
                 "Resuming directly in post-processing from verified disk state"
             );
             self.clear_clean_resume_cache_for_job(&job.nzo_id);
-            let du_was_started = direct_unpacker.as_ref().is_some_and(|du| du.is_started());
-            let du_was_aborted = direct_unpacker.as_ref().is_some_and(|du| du.is_aborted());
-            let du_abort_reason = direct_unpacker
-                .as_ref()
-                .and_then(|du| du.abort_reason().map(str::to_string));
-            let du_report = direct_unpacker.and_then(|du| du.finish());
+            let du_final = du_session
+                .finish_and_commit(&self.local_unpack_ids, &job.nzo_id)
+                .await;
             let (du_log_summary, _) = NzbEngine::format_direct_unpack_summary(
-                &du_tracker,
-                du_was_started,
-                du_was_aborted,
-                du_abort_reason.as_deref(),
-                du_report.as_ref(),
+                &du_final.tracker,
+                du_final.was_started,
+                du_final.was_aborted,
+                du_final.abort_reason.as_deref(),
+                du_final.report.as_ref(),
             );
             tracing::info!(
                 component = "download",
@@ -392,7 +396,7 @@ impl NzbEngine {
             return Ok(DownloadPrepOutcome::Early(
                 DownloadPhaseOutcome::ReadyForPostProc {
                     streaming_par2: Box::new(StreamingPar2Verifier::default()),
-                    direct_unpack_report: du_report.map(Box::new),
+                    direct_unpack_report: du_final.report.map(Box::new),
                     bytes_tried: job.bytes_downloaded.max(job.bytes_total),
                 },
             ));
@@ -483,6 +487,7 @@ impl NzbEngine {
         let per_server: BTreeMap<String, ServerDownloadStats> = BTreeMap::new();
         let mut pending_files: VecDeque<(usize, JobFileRecord)> = VecDeque::new();
         let mut completed_recovery_candidates: Vec<PathBuf> = Vec::new();
+        du_session.clear_pending_completed_cache();
         for (order_idx, mut file) in ordered_files.into_iter().enumerate() {
             let fpath = job.work_dir.join(&file.filename);
             if file.completed && fpath.is_file() {
@@ -540,23 +545,8 @@ impl NzbEngine {
                     file_total_segs
                         .insert(file.file_index, (file.filename.clone(), file_seg_count));
                     files_resumed += 1;
-                    if order_idx >= next_du_order {
-                        let du_fname = file.filename.clone();
-                        completed_for_du.insert(order_idx, Some(fpath));
-                        NzbEngine::drain_direct_unpack_ordered(
-                            &mut direct_unpacker,
-                            &mut completed_for_du,
-                            &mut next_du_order,
-                            |du, path| {
-                                self.local_unpack_ids.lock().insert(job.nzo_id.clone());
-                                let _activity = ActiveJobGuard {
-                                    set: &self.local_unpack_ids,
-                                    nzo_id: job.nzo_id.clone(),
-                                };
-                                du.feed_volume(path)
-                            },
-                        );
-                        du_tracker.observe(&job.nzo_id, &direct_unpacker, &du_fname);
+                    if order_idx >= du_session.next_du_order() {
+                        du_session.record_completed_volume(order_idx, &file.filename, Some(fpath));
                     }
                     continue;
                 } else {
@@ -601,7 +591,7 @@ impl NzbEngine {
             segments_total,
             bytes_total = job.bytes_total,
             bytes_left = job.bytes_total.saturating_sub(job.bytes_downloaded),
-            direct_unpack = direct_unpacker.is_some(),
+            direct_unpack = du_session.is_enabled(),
             streaming_par2 = cfg.par2_streaming_verify,
             "Download phase started"
         );
@@ -631,12 +621,9 @@ impl NzbEngine {
 
         if pending_files.is_empty() {
             self.clear_clean_resume_cache_for_job(&job.nzo_id);
-            let du_was_started = direct_unpacker.as_ref().is_some_and(|du| du.is_started());
-            let du_was_aborted = direct_unpacker.as_ref().is_some_and(|du| du.is_aborted());
-            let du_abort_reason = direct_unpacker
-                .as_ref()
-                .and_then(|du| du.abort_reason().map(str::to_string));
-            let du_report = direct_unpacker.and_then(|du| du.finish());
+            let du_final = du_session
+                .finish_and_commit(&self.local_unpack_ids, &job.nzo_id)
+                .await;
             self.finalize_download_summary_and_stage(
                 job,
                 cfg,
@@ -649,11 +636,11 @@ impl NzbEngine {
                 &per_server,
                 &file_missing_segs,
                 &streaming_par2,
-                &du_tracker,
-                du_was_started,
-                du_was_aborted,
-                du_abort_reason.as_deref(),
-                du_report.as_ref(),
+                &du_final.tracker,
+                du_final.was_started,
+                du_final.was_aborted,
+                du_final.abort_reason.as_deref(),
+                du_final.report.as_ref(),
                 None,
                 true,
                 &telemetry,
@@ -662,7 +649,7 @@ impl NzbEngine {
             return Ok(DownloadPrepOutcome::Early(
                 DownloadPhaseOutcome::ReadyForPostProc {
                     streaming_par2: Box::new(streaming_par2),
-                    direct_unpack_report: du_report.map(Box::new),
+                    direct_unpack_report: du_final.report.map(Box::new),
                     bytes_tried: job.bytes_downloaded,
                 },
             ));
@@ -675,10 +662,7 @@ impl NzbEngine {
             persisted_clean_files,
             persisted_clean_crc_flags,
             job_file_crc_flags,
-            direct_unpacker,
-            next_du_order,
-            completed_for_du,
-            du_tracker,
+            du_session,
             _du_progress: du_progress,
             segments_total,
             segments_ok,
@@ -712,9 +696,7 @@ impl NzbEngine {
         job_file_crc_flags: &HashMap<usize, (bool, bool)>,
         active_files: &mut HashMap<usize, ActiveFileState>,
         deferred_tentative: &mut Vec<DeferredTentativeFile>,
-        direct_unpacker: &mut Option<DirectUnpacker>,
-        completed_for_du: &mut BTreeMap<usize, Option<PathBuf>>,
-        next_du_order: &mut usize,
+        du_session: &mut DirectUnpackSession,
         missing_data_segments: &mut usize,
         has_confirmed_recovery: &mut bool,
         uninspected_recovery_candidates: &mut HashSet<usize>,
@@ -724,7 +706,6 @@ impl NzbEngine {
         segments_missing: &mut u64,
         file_missing_segs: &mut BTreeMap<usize, (String, u64, u64)>,
         file_total_segs: &HashMap<usize, (String, u64)>,
-        du_tracker: &mut DirectUnpackTracker,
         telemetry: &mut DownloadPipelineTelemetry,
         dispatch_meta: &mut Vec<SegmentDispatchMeta>,
         ready_to_send: &mut VecDeque<(DynamicWorkItem, usize)>,
@@ -1097,9 +1078,7 @@ impl NzbEngine {
                 active_files,
                 deferred_tentative,
                 streaming_par2,
-                direct_unpacker,
-                completed_for_du,
-                next_du_order,
+                du_session,
                 missing_data_segments,
                 &self.limiter.metrics,
                 has_confirmed_recovery,
@@ -1122,7 +1101,6 @@ impl NzbEngine {
                     missing_delta,
                 );
             }
-            du_tracker.observe(&job.nzo_id, direct_unpacker, &af_name);
             NzbEngine::log_file_completed(
                 &job.nzo_id,
                 af_idx,

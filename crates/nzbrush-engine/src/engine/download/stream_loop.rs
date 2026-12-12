@@ -31,10 +31,7 @@ impl NzbEngine {
             mut persisted_clean_files,
             mut persisted_clean_crc_flags,
             job_file_crc_flags,
-            mut direct_unpacker,
-            mut next_du_order,
-            mut completed_for_du,
-            mut du_tracker,
+            mut du_session,
             _du_progress,
             segments_total,
             mut segments_ok,
@@ -87,6 +84,7 @@ impl NzbEngine {
                 "Download stopped before stream start"
             );
             control.request_abort();
+            let _ = du_session.abort_and_shutdown().await;
             self.clear_clean_resume_cache_for_job(&job.nzo_id);
             return Ok(DownloadPhaseOutcome::Cancelled);
         }
@@ -102,6 +100,7 @@ impl NzbEngine {
                 "Download paused due to shutdown"
             );
             control.request_stop_sending();
+            let _ = du_session.abort_and_shutdown().await;
             let mut empty_active = HashMap::new();
             let mut empty_deferred = Vec::new();
             self.persist_clean_restart_checkpoint(
@@ -131,6 +130,8 @@ impl NzbEngine {
             self.clean_par2_cache
                 .lock()
                 .insert(job.nzo_id.clone(), streaming_par2);
+            let (mut direct_unpacker, _du_tracker, next_du_order, completed_for_du) =
+                du_session.pause_and_into_parts().await;
             self.save_paused_direct_unpack(
                 &job.nzo_id,
                 &mut direct_unpacker,
@@ -328,9 +329,7 @@ impl NzbEngine {
                             &job_file_crc_flags,
                             &mut active_files,
                             &mut deferred_tentative,
-                            &mut direct_unpacker,
-                            &mut completed_for_du,
-                            &mut next_du_order,
+                            &mut du_session,
                             &mut missing_data_segments,
                             &mut has_confirmed_recovery,
                             &mut uninspected_recovery_candidates,
@@ -340,7 +339,6 @@ impl NzbEngine {
                             &mut segments_missing,
                             &mut file_missing_segs,
                             &file_total_segs,
-                            &mut du_tracker,
                             &mut telemetry,
                             &mut dispatch_meta,
                             &mut ready_to_send,
@@ -885,9 +883,7 @@ impl NzbEngine {
                                             &mut active_files,
                                             &mut deferred_tentative,
                                             &mut streaming_par2,
-                                            &mut direct_unpacker,
-                                            &mut completed_for_du,
-                                            &mut next_du_order,
+                                            &mut du_session,
                                             &mut missing_data_segments,
                                             &self.limiter.metrics,
                                             &mut has_confirmed_recovery,
@@ -915,7 +911,6 @@ impl NzbEngine {
                                                 missing_delta,
                                             );
                                         }
-                                        du_tracker.observe(&job.nzo_id, &direct_unpacker, &af_name);
                                         NzbEngine::log_file_completed(
                                             &job.nzo_id,
                                             af_idx,
@@ -1405,9 +1400,7 @@ impl NzbEngine {
                                 &mut active_files,
                                 &mut deferred_tentative,
                                 &mut streaming_par2,
-                                &mut direct_unpacker,
-                                &mut completed_for_du,
-                                &mut next_du_order,
+                                &mut du_session,
                                 &mut missing_data_segments,
                                 &self.limiter.metrics,
                                 &mut has_confirmed_recovery,
@@ -1432,7 +1425,6 @@ impl NzbEngine {
                                     missing_delta,
                                 );
                             }
-                            du_tracker.observe(&job.nzo_id, &direct_unpacker, &af_name);
                             NzbEngine::log_file_completed(
                                 &job.nzo_id,
                                 af_idx,
@@ -1510,10 +1502,7 @@ impl NzbEngine {
                 persisted_clean_files,
                 persisted_clean_crc_flags,
                 streaming_par2,
-                direct_unpacker,
-                completed_for_du,
-                next_du_order,
-                du_tracker,
+                du_session,
                 stats_dirty_segs,
                 missing_data_segments,
                 total_bytes_tried,

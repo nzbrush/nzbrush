@@ -1,7 +1,10 @@
+mod direct_unpack_worker;
 mod par2_finalize;
 mod prepare;
 mod stream_loop;
 mod summary;
+
+use direct_unpack_worker::DirectUnpackSession;
 
 use super::checkpoint::{ActiveFileState, DeferredTentativeFile, DownloadPhaseOutcome};
 use super::ingest::sanitize_log_filename;
@@ -139,10 +142,7 @@ struct PreparedDownload<'a> {
     persisted_clean_files: HashMap<usize, CleanRestartFileRecord>,
     persisted_clean_crc_flags: HashMap<usize, (bool, bool)>,
     job_file_crc_flags: HashMap<usize, (bool, bool)>,
-    direct_unpacker: Option<DirectUnpacker>,
-    next_du_order: usize,
-    completed_for_du: BTreeMap<usize, Option<PathBuf>>,
-    du_tracker: DirectUnpackTracker,
+    du_session: DirectUnpackSession,
     _du_progress: Option<DirectUnpackProgressGuard<'a>>,
     segments_total: u64,
     segments_ok: u64,
@@ -174,10 +174,7 @@ struct DownloadTeardownState {
     persisted_clean_files: HashMap<usize, CleanRestartFileRecord>,
     persisted_clean_crc_flags: HashMap<usize, (bool, bool)>,
     streaming_par2: StreamingPar2Verifier,
-    direct_unpacker: Option<DirectUnpacker>,
-    completed_for_du: BTreeMap<usize, Option<PathBuf>>,
-    next_du_order: usize,
-    du_tracker: DirectUnpackTracker,
+    du_session: DirectUnpackSession,
     stats_dirty_segs: usize,
     missing_data_segments: usize,
     total_bytes_tried: u64,
@@ -334,31 +331,6 @@ impl NzbEngine {
             pending_states.clear();
         }
         Ok(())
-    }
-
-    fn drain_direct_unpack_ordered(
-        direct_unpacker: &mut Option<DirectUnpacker>,
-        completed_for_du: &mut BTreeMap<usize, Option<PathBuf>>,
-        next_du_order: &mut usize,
-        feed: impl Fn(&mut DirectUnpacker, &Path) -> Result<bool>,
-    ) {
-        while let Some(entry) = completed_for_du.remove(next_du_order) {
-            *next_du_order += 1;
-            if let (Some(fpath), Some(du)) = (entry, direct_unpacker.as_mut()) {
-                let is_rar = nzbrush_core::archive::detect_archive_format(&fpath)
-                    .map(|f| {
-                        matches!(
-                            f,
-                            nzbrush_core::archive::ArchiveFormat::Rar4
-                                | nzbrush_core::archive::ArchiveFormat::Rar5
-                        )
-                    })
-                    .unwrap_or(false);
-                if is_rar && !du.is_aborted() && (du.is_started() || is_first_rar_volume(&fpath)) {
-                    let _ = feed(du, &fpath);
-                }
-            }
-        }
     }
 
     #[allow(clippy::too_many_arguments)]
