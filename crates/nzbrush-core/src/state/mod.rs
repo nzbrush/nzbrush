@@ -1,7 +1,10 @@
 mod jobs;
 mod records;
 mod retry_merge;
+mod segments;
 mod sql;
+
+pub use segments::FileSegmentSummary;
 
 use sql::{collect_par2_flag_updates, db_err};
 pub use sql::{

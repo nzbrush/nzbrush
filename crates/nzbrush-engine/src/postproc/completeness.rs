@@ -288,28 +288,11 @@ pub(super) fn is_content_verified_duplicate_of_base_with_zero_opt(
     matched_nonzero_blocks > 0
 }
 
-pub(super) fn count_incomplete_segments(segs: &[JobSegmentRecord]) -> usize {
-    let missing_or_failed = segs
-        .iter()
-        .filter(|s| matches!(s.state, SegmentState::Missing | SegmentState::Failed))
-        .count();
-    let has_verified = segs.iter().any(|s| s.state == SegmentState::Verified);
-    let pending_count = segs
-        .iter()
-        .filter(|s| s.state == SegmentState::Pending)
-        .count();
-    missing_or_failed
-        + if has_verified && pending_count > 0 {
-            pending_count
-        } else {
-            0
-        }
-}
-
 /// Returns true when every NZB-listed segment of `file` downloaded and passed yEnc segment
 /// verification, yet `FileAssembler::finalize()` never marked the file completed (for example,
 /// when an NZB omits middle/trailing `<segment>` entries leaving a coverage gap, or whole-file
 /// CRC32 / size-conflict verification failed).
+#[cfg(test)]
 pub(super) fn file_has_incomplete_assembly(
     file: &JobFileRecord,
     segs: &[JobSegmentRecord],
@@ -520,6 +503,7 @@ fn collect_intact_sibling_candidates(
         }
     };
 
+    let seg_summaries = store.get_job_file_segment_summaries(nzo_id)?;
     for other in job_files {
         if other.deleted || other.is_par2 || other.is_par2_recovery {
             continue;
@@ -552,12 +536,13 @@ fn collect_intact_sibling_candidates(
                             .map_or(m.len() > 0, |sz| sz > 0 && m.len() == sz)
                 })
                 .unwrap_or(false);
-            if size_ok {
-                let other_segs = store.get_file_segments(nzo_id, other.file_index)?;
-                count_incomplete_segments(&other_segs) == 0
-            } else {
-                false
-            }
+            size_ok
+                && seg_summaries
+                    .get(&other.file_index)
+                    .copied()
+                    .unwrap_or_default()
+                    .incomplete_segment_count()
+                    == 0
         } else {
             false
         };
@@ -698,6 +683,7 @@ pub(super) async fn run_completeness_gate(
 ) -> Result<Option<String>> {
     let allow_dup_cleanup = job.pp_level.as_i32() >= PostProcessLevel::Repair.as_i32();
     let job_files = store.get_job_files(&job.nzo_id)?;
+    let seg_summaries = store.get_job_file_segment_summaries(&job.nzo_id)?;
     let mut incomplete_candidates = Vec::new();
     let mut vanished_completed_candidates = Vec::new();
     for f in &job_files {
@@ -707,15 +693,19 @@ pub(super) async fn run_completeness_gate(
         if is_rar_rev_file(Path::new(&f.filename)) {
             continue;
         }
-        let segs = store.get_file_segments(&job.nzo_id, f.file_index)?;
-        let incomplete_segs = count_incomplete_segments(&segs);
-        let incomplete_assembly = incomplete_segs == 0 && file_has_incomplete_assembly(f, &segs);
+        let sum = seg_summaries
+            .get(&f.file_index)
+            .copied()
+            .unwrap_or_default();
+        let incomplete_segs = sum.incomplete_segment_count();
+        let incomplete_assembly = incomplete_segs == 0 && sum.has_incomplete_assembly(f.completed);
         if incomplete_segs == 0 && !incomplete_assembly {
             if !extracted_any && f.completed && !job.work_dir.join(&f.filename).exists() {
-                vanished_completed_candidates.push((f, segs.len()));
+                vanished_completed_candidates.push((f, sum.total_count));
             }
             continue;
         }
+        let segs = store.get_file_segments(&job.nzo_id, f.file_index)?;
         incomplete_candidates.push((f, segs, incomplete_segs, incomplete_assembly));
     }
     if incomplete_candidates.is_empty() && vanished_completed_candidates.is_empty() {

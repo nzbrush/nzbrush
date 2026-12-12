@@ -24,12 +24,10 @@ use archive_ops::{collect_rar_candidates, run_rar_recovery_in_dir};
 use archive_ops::{find_archive_entrypoints_for_job, NestedPar2Mutations};
 #[cfg(test)]
 use completeness::{
-    consume_matching_reconstructed_spec, is_absent_multivolume_archive_dedup_sibling,
-    is_content_verified_duplicate_of_base,
+    consume_matching_reconstructed_spec, file_has_incomplete_assembly,
+    is_absent_multivolume_archive_dedup_sibling, is_content_verified_duplicate_of_base,
 };
-use completeness::{
-    count_incomplete_segments, file_has_incomplete_assembly, run_completeness_gate,
-};
+use completeness::run_completeness_gate;
 #[cfg(test)]
 use du_reuse::{
     apply_nested_par2_mutations, dir_is_case_insensitive, evaluate_direct_unpack_reuse,
@@ -1445,6 +1443,7 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                         && !is_quick_check_ignored_file(&f.filename, &cfg.quick_check_ext_ignore)
                 })
                 .count();
+            let seg_summaries_rr = store.get_job_file_segment_summaries(&job.nzo_id)?;
             let mut has_uncovered_incomplete = false;
             for f in &job_files_rr {
                 if f.deleted || f.is_par2 || f.is_par2_recovery {
@@ -1453,8 +1452,11 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                 if is_rar_rev_file(Path::new(&f.filename)) {
                     continue;
                 }
-                let segs = store.get_file_segments(&job.nzo_id, f.file_index)?;
-                if count_incomplete_segments(&segs) == 0 && !file_has_incomplete_assembly(f, &segs)
+                let sum = seg_summaries_rr
+                    .get(&f.file_index)
+                    .copied()
+                    .unwrap_or_default();
+                if sum.incomplete_segment_count() == 0 && !sum.has_incomplete_assembly(f.completed)
                 {
                     continue;
                 }
@@ -1523,6 +1525,7 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
             let sfv_files = find_sfv_files(&job.work_dir)?;
             if !sfv_files.is_empty() {
                 let sfv_job_files = store.get_job_files(&job.nzo_id)?;
+                let sfv_seg_summaries = store.get_job_file_segment_summaries(&job.nzo_id)?;
                 let mut incomplete_job_paths: HashSet<PathBuf> = HashSet::new();
                 for f in &sfv_job_files {
                     if f.deleted {
@@ -1532,9 +1535,12 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                     if path_matches_path_set(&rar_repaired_paths, &fpath) {
                         continue;
                     }
-                    let segs = store.get_file_segments(&job.nzo_id, f.file_index)?;
-                    if count_incomplete_segments(&segs) > 0
-                        || file_has_incomplete_assembly(f, &segs)
+                    let sum = sfv_seg_summaries
+                        .get(&f.file_index)
+                        .copied()
+                        .unwrap_or_default();
+                    if sum.incomplete_segment_count() > 0
+                        || sum.has_incomplete_assembly(f.completed)
                     {
                         insert_normalized_path(&mut incomplete_job_paths, fpath);
                     }

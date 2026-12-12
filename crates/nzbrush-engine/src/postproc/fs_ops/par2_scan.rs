@@ -1,5 +1,5 @@
 use nzbrush_core::error::Result;
-use nzbrush_core::state::{JobFileRecord, SegmentState, StateStore};
+use nzbrush_core::state::{JobFileRecord, StateStore};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -1158,6 +1158,7 @@ pub(crate) fn collect_intact_prefix_paths_for_files(
     allow_partial_verified_prefix: bool,
 ) -> HashSet<PathBuf> {
     let mut out = HashSet::new();
+    let seg_summaries = store.get_job_file_segment_summaries(nzo_id).ok();
     for f in files {
         if f.deleted {
             continue;
@@ -1173,30 +1174,25 @@ pub(crate) fn collect_intact_prefix_paths_for_files(
                     continue;
                 }
             }
-            let segs_ok = match store.get_file_segments(nzo_id, f.file_index) {
-                Ok(segs) if !segs.is_empty() => {
-                    segs.iter().all(|s| s.state == SegmentState::Verified)
-                        || segs.iter().any(|s| {
-                            s.state == SegmentState::Verified
-                                && s.offset == Some(0)
-                                && s.decoded_len.is_some_and(|l| l >= 8)
-                        })
+            let segs_ok = match seg_summaries
+                .as_ref()
+                .and_then(|m| m.get(&f.file_index))
+            {
+                Some(sum) if sum.total_count > 0 => {
+                    sum.all_verified() || sum.has_verified_prefix_8b
                 }
                 _ => true,
             };
             if segs_ok {
                 out.insert(path);
             }
-        } else if allow_partial_verified_prefix {
-            if let Ok(segs) = store.get_file_segments(nzo_id, f.file_index) {
-                if segs.iter().any(|s| {
-                    s.state == SegmentState::Verified
-                        && s.offset == Some(0)
-                        && s.decoded_len.is_some_and(|l| l >= 8)
-                }) {
-                    out.insert(path);
-                }
-            }
+        } else if allow_partial_verified_prefix
+            && seg_summaries
+                .as_ref()
+                .and_then(|m| m.get(&f.file_index))
+                .is_some_and(|sum| sum.has_verified_prefix_8b)
+        {
+            out.insert(path);
         }
     }
     out

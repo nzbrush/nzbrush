@@ -488,6 +488,8 @@ impl NzbEngine {
         let mut pending_files: VecDeque<(usize, JobFileRecord)> = VecDeque::new();
         let mut completed_recovery_candidates: Vec<PathBuf> = Vec::new();
         du_session.clear_pending_completed_cache();
+        let seg_summaries = self.store.get_job_file_segment_summaries(&job.nzo_id)?;
+        let mut meta_updates: Vec<(usize, Option<u64>, Option<u32>, bool)> = Vec::new();
         for (order_idx, mut file) in ordered_files.into_iter().enumerate() {
             let fpath = job.work_dir.join(&file.filename);
             if file.completed && fpath.is_file() {
@@ -514,13 +516,12 @@ impl NzbEngine {
                     if let Some(ref spec) = auth_spec {
                         if file.actual_total_size != Some(spec.length) {
                             file.actual_total_size = Some(spec.length);
-                            let _ = self.store.update_job_file_meta(
-                                &job.nzo_id,
+                            meta_updates.push((
                                 file.file_index,
                                 Some(spec.length),
                                 file.declared_crc32,
                                 true,
-                            );
+                            ));
                         }
                     }
                     if !file.is_par2 && !from_in_memory_cache {
@@ -535,11 +536,11 @@ impl NzbEngine {
                             streaming_par2.clear_file_state(&file.filename);
                         }
                     }
-                    let file_seg_count = self
-                        .store
-                        .get_file_segments(&job.nzo_id, file.file_index)
-                        .map(|s| s.len() as u64)
-                        .unwrap_or(0);
+                    let file_seg_count = seg_summaries
+                        .get(&file.file_index)
+                        .copied()
+                        .unwrap_or_default()
+                        .total_count as u64;
                     segments_total = segments_total.saturating_add(file_seg_count);
                     segments_ok = segments_ok.saturating_add(file_seg_count);
                     file_total_segs
@@ -555,28 +556,28 @@ impl NzbEngine {
                         file.actual_total_size = Some(spec.length);
                     }
                     file.completed = false;
-                    self.store.update_job_file_meta(
-                        &job.nzo_id,
+                    meta_updates.push((
                         file.file_index,
                         file.actual_total_size,
                         file.declared_crc32,
                         false,
-                    )?;
+                    ));
                 }
             }
-            if let Ok(segs) = self.store.get_file_segments(&job.nzo_id, file.file_index) {
-                let total = segs.len() as u64;
-                let verified = segs
-                    .iter()
-                    .filter(|s| s.state == SegmentState::Verified)
-                    .count() as u64;
-                segments_total = segments_total.saturating_add(total);
-                segments_ok = segments_ok.saturating_add(verified);
-                segments_pending = segments_pending.saturating_add(total.saturating_sub(verified));
-                file_total_segs.insert(file.file_index, (file.filename.clone(), total));
-            }
+            let sum = seg_summaries
+                .get(&file.file_index)
+                .copied()
+                .unwrap_or_default();
+            let total = sum.total_count as u64;
+            let verified = sum.verified_count as u64;
+            segments_total = segments_total.saturating_add(total);
+            segments_ok = segments_ok.saturating_add(verified);
+            segments_pending = segments_pending.saturating_add(total.saturating_sub(verified));
+            file_total_segs.insert(file.file_index, (file.filename.clone(), total));
             pending_files.push_back((order_idx, file));
         }
+        self.store
+            .update_job_files_meta_batch(&job.nzo_id, &meta_updates)?;
 
         let files_pending = pending_files.len();
         tracing::info!(
@@ -750,7 +751,7 @@ impl NzbEngine {
         .with_fault_probe(self.faults.storage_fault_probe());
 
         // Guard against edge-case migrated/resumed rows marked Verified without offset/len
-        let raw_segments = self.store.get_file_segments(&job.nzo_id, file.file_index)?;
+        let mut raw_segments = self.store.get_file_segments(&job.nzo_id, file.file_index)?;
         let mut untracked_bytes = 0u64;
         let untracked_verified: Vec<(u32, SegmentState, u32)> = raw_segments
             .iter()
@@ -771,6 +772,16 @@ impl NzbEngine {
                 file.file_index,
                 &untracked_verified,
             )?;
+            for s in &mut raw_segments {
+                if s.state == SegmentState::Verified
+                    && (s.offset.is_none() || s.decoded_len.is_none())
+                {
+                    s.state = SegmentState::Pending;
+                    s.offset = None;
+                    s.decoded_len = None;
+                    s.crc32 = None;
+                }
+            }
             if untracked_bytes > 0 {
                 job.bytes_downloaded = job.bytes_downloaded.saturating_sub(untracked_bytes);
                 self.store.update_job_progress(job)?;
@@ -785,9 +796,18 @@ impl NzbEngine {
 
         // Restore cleanly paused files with zero disk re-reads, or reconcile off-thread
         // on crash recovery / restart / external file modification.
-        let persisted_verified = self
-            .store
-            .get_verified_segments_for_file(&job.nzo_id, file.file_index)?;
+        let persisted_verified: Vec<nzbrush_core::storage::VerifiedSegmentRecord> = raw_segments
+            .iter()
+            .filter(|s| s.state == SegmentState::Verified)
+            .filter_map(|s| {
+                Some(nzbrush_core::storage::VerifiedSegmentRecord {
+                    seg_number: s.seg_number,
+                    offset: s.offset?,
+                    len: s.decoded_len?,
+                    crc32: s.crc32?,
+                })
+            })
+            .collect();
         let persisted_verified_len = persisted_verified.len();
         let mut verified_segment_count = persisted_verified_len;
         let cached_resume = self
@@ -986,6 +1006,15 @@ impl NzbEngine {
                     .collect();
                 self.store
                     .mark_segments_state_batch(&job.nzo_id, file.file_index, &reset_batch)?;
+                for s in &mut raw_segments {
+                    if invalidated_segs.binary_search(&s.seg_number).is_ok() {
+                        s.state = SegmentState::Pending;
+                        s.attempts = 0;
+                        s.offset = None;
+                        s.decoded_len = None;
+                        s.crc32 = None;
+                    }
+                }
             }
             if invalidated_bytes > 0 {
                 job.bytes_downloaded = job.bytes_downloaded.saturating_sub(invalidated_bytes);
@@ -1021,9 +1050,8 @@ impl NzbEngine {
             }
         }
 
-        let segments = self.store.get_file_segments(&job.nzo_id, file.file_index)?;
-        let total_segments = segments.len() as u64;
-        let pending: Vec<JobSegmentRecord> = segments
+        let total_segments = raw_segments.len() as u64;
+        let pending: Vec<JobSegmentRecord> = raw_segments
             .into_iter()
             .filter(|s| s.state != SegmentState::Verified)
             .collect();
