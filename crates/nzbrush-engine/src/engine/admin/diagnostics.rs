@@ -415,7 +415,8 @@ impl NzbEngine {
         let cfg = self.config_snapshot();
         let (entries, url_errors) = fetch_rss_feed_detailed(&cfg, feed).await;
         let existing = self.store.list_rss_items(&feed.name)?;
-        let is_first_poll = existing.is_empty();
+        let is_first_poll =
+            !(self.store.is_rss_feed_initialized(&feed.name)? || !existing.is_empty());
         let existing_by_guid: HashMap<String, String> = existing
             .iter()
             .map(|i| (i.guid.clone(), i.status.clone()))

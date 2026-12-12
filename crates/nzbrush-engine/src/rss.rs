@@ -47,9 +47,17 @@ pub struct RssPollReport {
 }
 
 /// Parse RSS 2.0 / Newznab XML feed into entries.
+///
+/// Rejects Newznab `<error .../>` API error responses, non-RSS/HTML documents, empty bodies,
+/// missing `<channel>` in `<rss>` feeds, and truncated/unclosed XML documents so callers never
+/// misinterpret an error response as a valid empty feed.
 pub fn parse_rss_xml(xml: &str) -> Result<Vec<ParsedRssEntry>> {
     let mut reader = Reader::from_str(xml);
     let mut entries = Vec::new();
+    let mut depth = 0usize;
+    let mut root_tag: Option<String> = None;
+    let mut root_closed = false;
+    let mut saw_channel = false;
     let mut in_item = false;
     let mut cur_tag = String::new();
     let mut title = String::new();
@@ -70,7 +78,9 @@ pub fn parse_rss_xml(xml: &str) -> Result<Vec<ParsedRssEntry>> {
                     let s = e
                         .unescape()
                         .map(|t| t.into_owned())
-                        .unwrap_or_else(|_| unescape_xml_lenient(&String::from_utf8_lossy(e.as_ref())));
+                        .unwrap_or_else(|_| {
+                            unescape_xml_lenient(&String::from_utf8_lossy(e.as_ref()))
+                        });
                     text_buf.push_str(&s);
                 }
                 continue;
@@ -83,6 +93,15 @@ pub fn parse_rss_xml(xml: &str) -> Result<Vec<ParsedRssEntry>> {
             }
             Ok(Event::End(e)) => {
                 let local = String::from_utf8_lossy(e.local_name().as_ref()).to_ascii_lowercase();
+                if depth == 0 {
+                    return Err(NzbError::Parse(format!(
+                        "Unexpected closing RSS XML tag </{local}>"
+                    )));
+                }
+                depth -= 1;
+                if depth == 0 && root_tag.is_some() {
+                    root_closed = true;
+                }
                 if local == "item" && in_item {
                     in_item = false;
                     let final_url = if !enclosure_url.is_empty() {
@@ -141,6 +160,56 @@ pub fn parse_rss_xml(xml: &str) -> Result<Vec<ParsedRssEntry>> {
         };
 
         let local = String::from_utf8_lossy(e.local_name().as_ref()).to_ascii_lowercase();
+        if depth == 0 {
+            if root_tag.is_some() {
+                return Err(NzbError::Parse(format!(
+                    "Unexpected trailing root element <{local}> in RSS XML"
+                )));
+            }
+            if local == "error" {
+                let mut code = String::new();
+                let mut desc = String::new();
+                for attr in e.attributes().flatten() {
+                    let k = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
+                    let v = attr
+                        .unescape_value()
+                        .map(|s| s.into_owned())
+                        .unwrap_or_else(|_| {
+                            unescape_xml_lenient(&String::from_utf8_lossy(attr.value.as_ref()))
+                        });
+                    if k == "code" {
+                        code = v;
+                    } else if k == "description" {
+                        desc = v;
+                    }
+                }
+                let msg = match (code.is_empty(), desc.is_empty()) {
+                    (false, false) => format!("RSS indexer API error (code {code}): {desc}"),
+                    (false, true) => format!("RSS indexer API error (code {code})"),
+                    (true, false) => format!("RSS indexer API error: {desc}"),
+                    (true, true) => "RSS indexer API returned <error> response".to_string(),
+                };
+                return Err(NzbError::Parse(msg));
+            }
+            if !matches!(local.as_str(), "rss" | "rdf" | "feed") {
+                return Err(NzbError::Parse(format!(
+                    "Response is not a valid RSS/Atom feed (root <{local}>)"
+                )));
+            }
+            root_tag = Some(local.clone());
+            if is_empty_event {
+                root_closed = true;
+            } else {
+                depth += 1;
+            }
+            continue;
+        }
+        if !is_empty_event {
+            depth += 1;
+        }
+        if local == "channel" {
+            saw_channel = true;
+        }
         if local == "item" {
             if !is_empty_event {
                 in_item = true;
@@ -201,6 +270,20 @@ pub fn parse_rss_xml(xml: &str) -> Result<Vec<ParsedRssEntry>> {
                 text_buf.clear();
             }
         }
+    }
+
+    if root_tag.is_none() {
+        return Err(NzbError::Parse("Empty RSS response".into()));
+    }
+    if depth != 0 || !root_closed || in_item {
+        return Err(NzbError::Parse(
+            "Truncated or unclosed RSS XML document".into(),
+        ));
+    }
+    if root_tag.as_deref() == Some("rss") && !saw_channel {
+        return Err(NzbError::Parse(
+            "Malformed RSS feed missing <channel>".into(),
+        ));
     }
 
     Ok(entries)
@@ -638,5 +721,44 @@ mod tests {
         );
         assert_eq!(entries[0].category, "TV & Animation");
         assert_eq!(entries[0].size_bytes, 2_097_152);
+    }
+
+    #[test]
+    fn parse_rss_xml_rejects_api_errors_html_and_truncated_xml_while_accepting_valid_empty_feeds() {
+        let api_err = r#"<?xml version="1.0" encoding="UTF-8"?>
+<error code="100" description="Incorrect user credentials"/>"#;
+        let err = parse_rss_xml(api_err).expect_err("Newznab <error> must fail parsing");
+        assert!(err.to_string().contains("100"));
+        assert!(err.to_string().contains("Incorrect user credentials"));
+
+        let html = "<!DOCTYPE html><html><body><h1>Login Required</h1></body></html>";
+        assert!(
+            parse_rss_xml(html).is_err(),
+            "HTML login page must not be treated as a valid empty RSS feed"
+        );
+
+        let truncated = r#"<?xml version="1.0"?><rss version="2.0"><channel><item><title>E01"#;
+        assert!(
+            parse_rss_xml(truncated).is_err(),
+            "Truncated RSS XML must fail parsing"
+        );
+
+        assert!(
+            parse_rss_xml("").is_err(),
+            "Empty body must not be treated as valid RSS"
+        );
+        assert!(
+            parse_rss_xml("<rss version=\"2.0\"></rss>").is_err(),
+            "<rss> without <channel> must fail parsing"
+        );
+
+        let valid_empty = r#"<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>Empty</title></channel></rss>"#;
+        assert!(parse_rss_xml(valid_empty).unwrap().is_empty());
+
+        let valid_self_closing_channel = r#"<rss version="2.0"><channel/></rss>"#;
+        assert!(parse_rss_xml(valid_self_closing_channel).unwrap().is_empty());
+
+        let valid_empty_atom = r#"<feed xmlns="http://www.w3.org/2005/Atom"></feed>"#;
+        assert!(parse_rss_xml(valid_empty_atom).unwrap().is_empty());
     }
 }
